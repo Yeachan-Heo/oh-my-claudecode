@@ -5,6 +5,12 @@ interface TaskReadDeps {
 }
 /** Lease window granted by claim, renewal, and recovery adoption. */
 export declare const TASK_CLAIM_LEASE_MS: number;
+/**
+ * Lease window for claim, renewal, and recovery adoption. OMC_TEAM_TASK_LEASE_MS
+ * overrides the default; values that are not a positive number fall back to
+ * TASK_CLAIM_LEASE_MS, and larger values are capped at 4 h.
+ */
+export declare function taskLeaseMs(): number;
 export interface TaskDependencyFields {
     id?: unknown;
     depends_on?: unknown;
@@ -115,4 +121,3 @@ export interface RequeueRecoveredTaskInput {
 export declare function requeueRecoveredTask(input: RequeueRecoveredTaskInput, deps: RecoveryTaskTransitionDeps): Promise<TaskRecoveryRequeueResult>;
 export declare function adoptRecoveryReservations(taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, deps: RecoveryTaskTransitionDeps): Promise<TaskRecoveryAdoptionResult[]>;
 export {};
-//# sourceMappingURL=tasks.d.ts.map

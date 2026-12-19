@@ -49,4 +49,3 @@ export function verifyCheckEvidence(stateRoot, sessionId) {
         return check.passed === true;
     });
 }
-//# sourceMappingURL=check-evidence.js.map

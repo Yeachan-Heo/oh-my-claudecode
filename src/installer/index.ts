@@ -17,7 +17,7 @@ import { compareVersions } from '../utils/semver-compare.js';
 import { execSync } from 'child_process';
 import {
   isWindows,
-  getHooksSettingsConfig,
+  HOOKS_SETTINGS_CONFIG_NODE,
 } from './hooks.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
@@ -32,6 +32,8 @@ import { getOmcRoot } from '../lib/worktree-paths.js';
 import { syncOmcLearnedUserSkillsForClaudeCode } from '../utils/user-skill-compat.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { applyExtraDisallowedToolsToMarkdown, getExtraDisallowedTools, isPlainYamlToken } from '../agents/utils.js';
+import { renderPlaybookSelector } from '../agents/native-guidance.js';
+import { loadPlaybookCatalog, type PlaybookCatalog } from '../features/builtin-skills/playbooks.js';
 import { executeClaudeMdTransaction, isClaudeMdEnabledInConfig } from './claude-md-transaction.js';
 import { HISTORICAL_AGENT_OWNERSHIP, type HistoricalAgentOwnership } from './historical-agent-ownership.js';
 import entitlementManifest from '../config/builtin-skill-entitlements.json' with { type: 'json' };
@@ -715,7 +717,7 @@ function configureInstallerSettings(
 
     const shouldConfigureSettingsHooks = (!context.runningAsPlugin || !!context.allowPluginHookRefresh) && !pluginHandlesHooks;
     if (shouldConfigureSettingsHooks) {
-      const desiredHooks = getHooksSettingsConfig().hooks as Record<string, HookGroup[]>;
+      const desiredHooks = HOOKS_SETTINGS_CONFIG_NODE.hooks as Record<string, HookGroup[]>;
 
       for (const [eventType, newOmcGroups] of Object.entries(desiredHooks)) {
         const currentGroups = (existingHooks[eventType] as HookGroup[] | undefined) ?? [];
@@ -1823,7 +1825,7 @@ function upsertYamlStringField(frontmatter: string, key: string, value: string):
   return `${frontmatter.trimEnd()}\n${line}`;
 }
 
-function renderCompactPluginSkillShim(skillDirName: string, content: string): string {
+function renderCompactPluginSkillShim(skillDirName: string, content: string, selector: string): string {
   const parsed = parseFrontmatter(content);
   let frontmatter = extractFrontmatterBlock(content) ?? `name: ${skillDirName}`;
   const rawDescription = getFrontmatterStringValue(parsed.metadata, 'short_description')
@@ -1835,25 +1837,43 @@ function renderCompactPluginSkillShim(skillDirName: string, content: string): st
   frontmatter = upsertYamlStringField(frontmatter, 'description', description);
   frontmatter = upsertYamlStringField(frontmatter, 'omc-full-body', fullBodyRelPath);
 
-  return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nThe plugin root is the directory containing both \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`. Do not resolve \`${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\` under this shim's \`skills/${skillDirName}/\` directory.\n`;
+  const selectorBlock = selector ? `\n${selector}\n` : '';
+  return `---\n${frontmatter.trim()}\n---\n\n${PLUGIN_COMPACT_SKILL_SHIM_MARKER}\nRead and follow the full skill body at \`${'${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT}}'}/${PLUGIN_FULL_SKILL_BODIES_DIR}/${skillDirName}/SKILL.md\`.\nPlugin root: parent of \`skills/\` and \`${PLUGIN_FULL_SKILL_BODIES_DIR}/\`; not \`skills/${skillDirName}/\`.\n${selectorBlock}`;
 }
 
-export function compactPluginSkillPayload(targetRoot: string): { compacted: number; totalBytes: number; errors: string[] } {
+/** Keep the shared bounded selector only for catalog-owning skills. */
+function renderCompactPlaybookSelector(catalog: PlaybookCatalog | undefined, skillDirName: string): string {
+  if (!catalog) return '';
+  const owner = skillDirName.trim().toLowerCase().replace(/^omc-(plan|review)$/, '$1');
+  return renderPlaybookSelector(owner, catalog);
+}
+
+/** Manual-only skills (`disable-model-invocation: true`) are not listed to the model, so their shim costs no model context. */
+function isModelInvocableSkill(content: string): boolean {
+  return parseFrontmatter(content).metadata['disable-model-invocation'] !== 'true';
+}
+
+/**
+ * `totalBytes` counts every compacted shim; `contextBytes` counts only the shims
+ * of model-invocable skills, which are the ones that enter model context.
+ */
+export function compactPluginSkillPayload(targetRoot: string): { compacted: number; totalBytes: number; contextBytes: number; errors: string[] } {
   const skillsDir = join(targetRoot, 'skills');
   const fullBodiesDir = join(targetRoot, PLUGIN_FULL_SKILL_BODIES_DIR);
   const errors: string[] = [];
   let compacted = 0;
   let totalBytes = 0;
+  let contextBytes = 0;
 
   if (!existsSync(skillsDir)) {
-    return { compacted, totalBytes, errors };
+    return { compacted, totalBytes, contextBytes, errors };
   }
 
   try {
     mkdirSync(fullBodiesDir, { recursive: true });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { compacted, totalBytes, errors: [`Failed to create ${fullBodiesDir}: ${message}`] };
+    return { compacted, totalBytes, contextBytes, errors: [`Failed to create ${fullBodiesDir}: ${message}`] };
   }
 
   const skillEntries = (() => {
@@ -1867,7 +1887,20 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
   })();
 
   if (!skillEntries) {
-    return { compacted, totalBytes, errors };
+    return { compacted, totalBytes, contextBytes, errors };
+  }
+
+  // Validate an existing catalog once, before rewriting any skills. Payloads
+  // without a catalog still receive compact shims without selectors.
+  let catalog: PlaybookCatalog | undefined;
+  const catalogPath = join(skillsDir, 'map', 'playbooks', 'index.json');
+  if (existsSync(catalogPath)) {
+    try {
+      catalog = loadPlaybookCatalog(skillsDir);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { compacted, totalBytes, contextBytes, errors: [`Failed to read the bundled playbook catalog at ${catalogPath}: ${message}`] };
+    }
   }
 
   for (const entry of skillEntries) {
@@ -1883,9 +1916,11 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
       rmSync(archivedSkillDir, { recursive: true, force: true });
       cpSync(skillDir, archivedSkillDir, { recursive: true, force: true });
 
-      const shim = renderCompactPluginSkillShim(entry.name, content);
+      const shim = renderCompactPluginSkillShim(entry.name, content, renderCompactPlaybookSelector(catalog, entry.name));
       writeFileSync(skillPath, shim);
-      totalBytes += Buffer.byteLength(shim, 'utf-8');
+      const shimBytes = Buffer.byteLength(shim, 'utf-8');
+      totalBytes += shimBytes;
+      if (isModelInvocableSkill(content)) contextBytes += shimBytes;
       compacted += 1;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1893,7 +1928,7 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
     }
   }
 
-  return { compacted, totalBytes, errors };
+  return { compacted, totalBytes, contextBytes, errors };
 }
 
 export function copyPluginSyncPayload(sourceRoot: string, targetRoots: string[]): { synced: boolean; errors: string[] } {

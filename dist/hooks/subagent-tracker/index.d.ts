@@ -12,6 +12,9 @@
  * Locking:  withFileLockSync from file-lock.ts (O_CREAT|O_EXCL advisory lock)
  */
 import { type WorktreeDirtyEvidence } from './worktree-evidence.js';
+import { resolveSubagentReport } from './report-source.js';
+import { type TreeBinding } from '../../lib/tree-binding.js';
+export { resolveSubagentReport };
 export interface SubagentInfo {
     agent_id: string;
     agent_type: string;
@@ -29,12 +32,18 @@ export interface SubagentInfo {
     output_summary?: string;
     tool_usage?: ToolUsageEntry[];
     token_usage?: TokenUsage;
+    /** Set on stop when the transcript total is above OMC_SUBAGENT_TOKEN_LIMIT. */
+    token_limit_exceeded?: boolean;
     model?: string;
     synthetic?: boolean;
     telemetry_status?: "unmatched_stop";
     telemetry_note?: string;
     /** Bounded dirty-worktree evidence recorded on abnormal termination (#3663). */
     worktree_evidence?: WorktreeDirtyEvidence;
+    /** Completion-gate reminders already sent for this agent (OMC_SUBAGENT_STOP_GATE=1). */
+    stop_gate_attempts?: number;
+    /** Tree binding at the start of a reviewer agent (code-reviewer, architect, critic); the stop compares it. */
+    startBinding?: TreeBinding;
 }
 export interface ToolUsageEntry {
     tool_name: string;
@@ -60,7 +69,12 @@ export interface TokenUsage {
     input_tokens: number;
     output_tokens: number;
     cache_read_tokens: number;
+    /** Written by the transcript total; absent on records from older state. */
+    cache_creation_tokens?: number;
     cost_usd: number;
+    /** The total is a lower bound: a budget, size cap or missing usage cut the transcript read short. */
+    partial?: boolean;
+    partial_reason?: "deadline" | "size-cap" | "no-usage-records";
 }
 export interface SubagentTrackingState {
     agents: SubagentInfo[];
@@ -95,9 +109,21 @@ export interface SubagentStopInput {
     output?: string;
     /** @deprecated The SDK does not provide a success field. Use inferred status instead. */
     success?: boolean;
+    /** True when this Stop follows a block of a Stop hook of the same agent. */
+    stop_hook_active?: boolean;
+    last_assistant_message?: string;
+    /** Transcript of the stopped subagent; its assistant rows carry the token usage. */
+    agent_transcript_path?: string;
+}
+export interface SubagentStopOptions {
+    /** Clock in ms (test seam). Defaults to Date.now. */
+    now?: () => number;
 }
 export interface HookOutput {
     continue: boolean;
+    /** 'block' sends `reason` back to the agent, which then keeps working (SubagentStop). */
+    decision?: "block";
+    reason?: string;
     hookSpecificOutput?: {
         hookEventName: string;
         additionalContext?: string;
@@ -105,6 +131,7 @@ export interface HookOutput {
         stale_agents?: string[];
     };
     suppressOutput?: boolean;
+    systemMessage?: string;
 }
 export interface AgentIntervention {
     type: "timeout" | "deadlock" | "excessive_cost" | "file_conflict";
@@ -189,7 +216,7 @@ export declare function processSubagentStart(input: SubagentStartInput): HookOut
 /**
  * Process SubagentStop event
  */
-export declare function processSubagentStop(input: SubagentStopInput): HookOutput;
+export declare function processSubagentStop(input: SubagentStopInput, options?: SubagentStopOptions): HookOutput;
 /**
  * Cleanup stale agents (mark as failed)
  */
@@ -306,4 +333,3 @@ export declare function handleSubagentStop(input: SubagentStopInput): Promise<Ho
  * Clear all tracking state (for testing or cleanup)
  */
 export declare function clearTrackingState(directory: string, sessionId?: string): void;
-//# sourceMappingURL=index.d.ts.map

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, console, setTimeout, clearTimeout, Buffer */
 
 /**
  * OMC Persistent Mode Hook (Node.js)
@@ -1202,6 +1203,36 @@ function stopProgressEnabled() {
   return String(process.env.OMC_JEV_STOP_PROGRESS ?? "").trim() === "1";
 }
 
+// OMC_JEV_STOP_BACKGROUND_WAIT=1 (inside the OMC_JEV_STOP_PROGRESS=1 branch): a Stop while the session waits on its own
+// background work is released without spending the block counter. Any other value leaves the progress branch unchanged.
+function stopBackgroundWaitEnabled() {
+  return String(process.env.OMC_JEV_STOP_BACKGROUND_WAIT ?? "").trim() === "1";
+}
+
+// OMC_JEV_STOP_CONTEXT_OUTPUT=1: the ultragoal Stop block carries its text in hookSpecificOutput.additionalContext
+// instead of reason. Any other value keeps reason.
+function stopContextOutputEnabled() {
+  return String(process.env.OMC_JEV_STOP_CONTEXT_OUTPUT ?? "").trim() === "1";
+}
+
+function nonEmptyWait(value) {
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === "object") return Object.keys(value).length > 0;
+  return typeof value === "number" && value > 0;
+}
+
+// The Stop payload waits on background work when background_tasks or session_crons is a non-empty array, a non-empty
+// object or a positive count.
+function waitsOnBackgroundWork(data) {
+  return nonEmptyWait(data?.background_tasks) || nonEmptyWait(data?.session_crons);
+}
+
+// The ultragoal Stop block output: reason by default, additionalContext with OMC_JEV_STOP_CONTEXT_OUTPUT=1.
+function stopBlockOutput(reason) {
+  if (stopContextOutputEnabled()) return { decision: "block", hookSpecificOutput: { hookEventName: "Stop", additionalContext: reason } };
+  return { decision: "block", reason };
+}
+
 // With OMC_JEV_STOP_PROGRESS=1 the Stop rows go to denials.jsonl in the Jev log directory (the writer never throws): a
 // release row and an end row for the ultragoal release at the progress threshold, at the reinforcement ceiling and on the
 // acknowledged blocked exit. The other releases of the Stop write no row.
@@ -1913,6 +1944,55 @@ async function boundDelegated(delegated, { directory, omcRoot, sessionId, task }
   return contextText.cleanHookOutput(delegated, { identifiers: [request?.story_id], substitutions });
 }
 
+// --- Task list Stop reminder (opt-in: OMC_TASK_LIST=1 and OMC_TASK_LIST_STOP=1) ---
+
+// Ids of the tasks that the native task store still holds as incomplete. Without the built dist the check is not there, so none is confirmed.
+async function nativeIncompleteTaskIds(sessionId) {
+  try {
+    const { checkIncompleteTasks } = await import(pathToFileURL(join(__dirname, "..", "dist", "hooks", "todo-continuation", "index.js")).href);
+    return new Set(checkIncompleteTasks(sessionId).tasks.map((task) => task.id));
+  } catch {
+    return new Set();
+  }
+}
+
+// The reason of the task-list Stop reminder, or null when this Stop is released. The reminders are counted in the marks of the session per
+// version of the main list (its `updates`), so a change of the list starts the count again and one version gets at most STOP_REMINDERS_MAX blocks.
+async function taskListStopReminder(data, sessionId) {
+  if (process.env.OMC_TASK_LIST !== "1" || process.env.OMC_TASK_LIST_STOP !== "1") return null;
+  if (data.stop_hook_active === true) return null;
+  const taskList = await import(pathToFileURL(join(__dirname, "lib", "jev-task-list.mjs")).href);
+  if (taskList.skipped("stop")) return null;
+  // An assistant that asks the user is waiting for an answer, not leaving work undone.
+  if (boundLastAssistantMessage(data.last_assistant_message)?.endsWith("?")) return null;
+  const env = await taskList.hookEnv(data);
+  const record = taskList.readList(sessionId, taskList.MAIN, env);
+  if (!record || !Array.isArray(record.items)) return null;
+  const open = [];
+  let native = null;
+  for (const [index, item] of record.items.entries()) {
+    if (item.status !== "pending" && item.status !== "in_progress") continue;
+    if (item.id !== undefined) {
+      native ??= await nativeIncompleteTaskIds(sessionId);
+      if (!native.has(item.id)) continue;
+    }
+    open.push({ n: index + 1, content: item.content, status: item.status });
+  }
+  if (open.length === 0) return null;
+  const updates = Number.isInteger(record.updates) ? record.updates : 0;
+  const marks = await import(pathToFileURL(join(__dirname, "lib", "task-list-marks.mjs")).href);
+  const notes = await import(pathToFileURL(join(__dirname, "lib", "task-list-notes.mjs")).href);
+  let reminder = null;
+  const saved = marks.updateMarks(sessionId, env, (current) => {
+    const count = current.stop?.updates === updates && Number.isInteger(current.stop?.count) ? current.stop.count : 0;
+    if (count >= notes.STOP_REMINDERS_MAX) return current;
+    reminder = count + 1;
+    return { ...current, stop: { updates, count: reminder } };
+  });
+  if (!saved || reminder === null) return null;
+  return notes.stopReminder(open, reminder);
+}
+
 async function main() {
   try {
     contextText = await loadContextText();
@@ -2328,6 +2408,14 @@ async function main() {
           const maxReinforcements = ultragoal.state.max_reinforcements || 50;
           const progressState = readStopProgressState(ultragoal.state);
 
+          // Waiting on the session's own background work is neither done nor a counted block: the Stop is released
+          // and the block counter and the progress state are left as they are.
+          if (stopBackgroundWaitEnabled() && waitsOnBackgroundWork(data)) {
+            writeStopReleaseRow({ action: "stop-background-wait", totalBlocks: progressState.totalBlocks }, sessionId, stateDir, maxReinforcements);
+            emit({ continue: true, suppressOutput: true, systemMessage: "[ULTRAGOAL] Stop released: the session waits on its own background work (background_tasks/session_crons); the block counter is not spent." });
+            return;
+          }
+
           // The acknowledged blocked exit: the agent declared itself blocked
           // in the final message, the counter is not spent and the state is
           // not rewritten on this path.
@@ -2368,7 +2456,7 @@ async function main() {
                 return;
               }
               writeJsonFile(ultragoal.path, ultragoal.state);
-              emit({ decision: "block", reason: `[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.` });
+              emit(stopBlockOutput(`[ULTRAGOAL: BLOCKED] ${blocksAfter} Stop blocks without progress (progress condition: work-state hash and the calls between blocks, threshold ${MAX_BLOCKS_WITHOUT_PROGRESS + 1}). End the turn with a line \`BLOCKED: <reason, at least 20 characters>\`; do not continue the loop.`));
               return;
             }
             writeStopReleaseRow({ action: "stop-progress-release", blocksWithoutProgress: blocksAfter, totalBlocks: totalBlocksAfter, reasonCode: "timeout" }, sessionId, stateDir, maxReinforcements);
@@ -2405,7 +2493,7 @@ async function main() {
             reason = errorGuidance + reason;
           }
 
-          emit({ decision: "block", reason });
+          emit(stopBlockOutput(reason));
           return;
         }
         const newCount = (ultragoal.state.reinforcement_count || 0) + 1;
@@ -2439,7 +2527,7 @@ async function main() {
           reason = errorGuidance + reason;
         }
 
-        emit({ decision: "block", reason });
+        emit(stopBlockOutput(reason));
         return;
       }
     }
@@ -2686,6 +2774,15 @@ async function main() {
       }
     }
 
+
+    // Task list reminder: a Stop while the main list has open tasks is blocked; see taskListStopReminder.
+    if (hasValidSessionId) {
+      const reminder = await taskListStopReminder(data, sessionId);
+      if (reminder) {
+        emit({ decision: "block", reason: reminder });
+        return;
+      }
+    }
 
     // No blocking needed
     if (sessionId && shouldSendIdleNotification(stateDir)) {

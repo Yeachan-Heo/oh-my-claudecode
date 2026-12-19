@@ -274,6 +274,11 @@ describe.each([
     }
   }, 600_000);
 
+  it('masks a quoted Cookie and Authorization value of a JSON header object', () => {
+    // The trigger as a tool input or a result holds the header names in quotes, so the colon follows a quote, and the value starts after a quote.
+    expect(mask('{"headers":{"Cookie":"sid=abc123","Authorization":"Basic dXNlcjpwYXNz"}}')).toBe('{"headers":{"Cookie":"***","Authorization":"Basic ***"}}');
+  });
+
   it('keeps what the Authorization, mysql, JWT and KEY= rules mask', () => {
     const cases = [
       ['Authorization: Bearer abcdefghijklmnop1234', 'Authorization: Bearer ***'],

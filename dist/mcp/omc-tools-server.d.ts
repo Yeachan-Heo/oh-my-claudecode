@@ -1,9 +1,9 @@
 /**
  * OMC Tools Server - In-process MCP server for custom tools
  *
- * Exposes 18 custom tools (12 LSP, 2 AST, 1 python_repl, 3 skills) via the Claude Agent SDK's
- * createSdkMcpServer helper for local Node.js Agent SDK integrations. This is not a VS Code
- * extension host or CI runner by itself.
+ * Exposes the tools of the standalone registry (tool-registry.ts), plus the interop tools when
+ * OMC_INTEROP_TOOLS_ENABLED=1, via the Claude Agent SDK's createSdkMcpServer helper for local
+ * Node.js Agent SDK integrations. This is not a VS Code extension host or CI runner by itself.
  */
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
 /**
@@ -13,6 +13,8 @@ export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js
  * Tools in disabled groups (via OMC_DISABLE_TOOLS) are excluded at startup.
  */
 export declare const omcToolsServer: import("@anthropic-ai/claude-agent-sdk").McpSdkServerConfigWithInstance;
+/** Async callers share the same eagerly constructed ESM singleton. */
+export declare function getOmcToolsServer(): Promise<import("@anthropic-ai/claude-agent-sdk").McpSdkServerConfigWithInstance>;
 /**
  * Tool names in MCP format for allowedTools configuration.
  * Only includes tools that are enabled (not disabled via OMC_DISABLE_TOOLS).
@@ -31,6 +33,8 @@ interface ToolNameFilterOptions {
     includeSharedMemory?: boolean;
     includeDeepinit?: boolean;
     includeWiki?: boolean;
+    includeTaskList?: boolean;
+    includeAgentResult?: boolean;
 }
 /**
  * Get tool names filtered by category.
@@ -41,4 +45,3 @@ export declare function getOmcToolNames(options?: ToolNameFilterOptions): string
  * Test-only helper for deterministic category-filter verification independent of env startup state.
  */
 export declare function _getAllToolNamesForTests(options?: ToolNameFilterOptions): string[];
-//# sourceMappingURL=omc-tools-server.d.ts.map

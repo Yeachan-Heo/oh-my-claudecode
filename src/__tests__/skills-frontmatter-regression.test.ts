@@ -1,9 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createBuiltinSkills, clearSkillsCache } from '../features/builtin-skills/skills.js';
+import { parseTools } from '../agents/utils.js';
+import { parseFrontmatter } from '../utils/frontmatter.js';
 
 const requireFromHere = createRequire(import.meta.url);
 const yaml = requireFromHere('js-yaml') as { load: (source: string) => unknown };
@@ -19,12 +22,12 @@ const SHIM_DESCRIPTION_BUDGET = 240;
 // Includes the registered omc- prefixes on plan and review.
 // Raising a limit: change the constant in the same PR that adds the always-on
 // text, and state the new size and the reason in that PR's description.
-const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 14908;
+const ALWAYS_ON_SKILL_AND_COMMAND_CHARS = 14972;
 const ALWAYS_ON_AGENT_DESCRIPTION_CHARS = 1528;
 
-function shippedSkillNames(): string[] {
-  return readdirSync(SKILLS_DIR, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && existsSync(join(SKILLS_DIR, entry.name, 'SKILL.md')))
+function shippedSkillNames(skillsDir: string = SKILLS_DIR): string[] {
+  return readdirSync(skillsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(skillsDir, entry.name, 'SKILL.md')))
     .map((entry) => entry.name)
     .sort();
 }
@@ -52,6 +55,22 @@ function parseShippedSkillFrontmatter(skillName: string): Record<string, unknown
 function listingEntryLength(name: string, description: unknown): number {
   const text = typeof description === 'string' ? description : '';
   return `oh-my-claudecode:${name}`.length + text.length;
+}
+
+/** Characters of the always-on skill and command listing; manual skills are skipped. */
+function skillAndCommandListingChars(skillsDir: string, commandsDir: string): number {
+  let chars = 0;
+  for (const skillName of shippedSkillNames(skillsDir)) {
+    const metadata = parseMarkdownFrontmatter(join(skillsDir, skillName, 'SKILL.md'));
+    if (metadata['disable-model-invocation'] === true) continue;
+    const registeredName = typeof metadata.name === 'string' && metadata.name ? metadata.name : skillName;
+    chars += listingEntryLength(registeredName, metadata.description);
+  }
+  for (const file of markdownFiles(commandsDir)) {
+    const metadata = parseMarkdownFrontmatter(join(commandsDir, file));
+    chars += listingEntryLength(file.slice(0, -'.md'.length), metadata.description);
+  }
+  return chars;
 }
 
 describe('shipped skill frontmatter', () => {
@@ -92,17 +111,7 @@ describe('shipped skill frontmatter', () => {
   });
 
   it('ratchets the always-on listing size of skills, commands and agents', () => {
-    let skillAndCommandChars = 0;
-    for (const skillName of shippedSkillNames()) {
-      const metadata = parseShippedSkillFrontmatter(skillName);
-      if (metadata['disable-model-invocation'] === true) continue;
-      const registeredName = typeof metadata.name === 'string' && metadata.name ? metadata.name : skillName;
-      skillAndCommandChars += listingEntryLength(registeredName, metadata.description);
-    }
-    for (const file of markdownFiles(COMMANDS_DIR)) {
-      const metadata = parseMarkdownFrontmatter(join(COMMANDS_DIR, file));
-      skillAndCommandChars += listingEntryLength(file.slice(0, -'.md'.length), metadata.description);
-    }
+    const skillAndCommandChars = skillAndCommandListingChars(SKILLS_DIR, COMMANDS_DIR);
     expect(skillAndCommandChars, 'skill and command listing characters').toBeLessThanOrEqual(ALWAYS_ON_SKILL_AND_COMMAND_CHARS);
 
     let agentDescriptionChars = 0;
@@ -112,6 +121,86 @@ describe('shipped skill frontmatter', () => {
       agentDescriptionChars += (description as string).length;
     }
     expect(agentDescriptionChars, 'agent description characters').toBeLessThanOrEqual(ALWAYS_ON_AGENT_DESCRIPTION_CHARS);
+  });
+});
+
+describe('always-on listing counts model-invocable skills only', () => {
+  let tempRoot: string;
+
+  beforeEach(() => {
+    tempRoot = mkdtempSync(join(tmpdir(), 'omc-listing-manual-'));
+  });
+
+  afterEach(() => {
+    rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  it('skips a skill with disable-model-invocation: true and counts the model-invocable one', () => {
+    const skillsDir = join(tempRoot, 'skills');
+    const commandsDir = join(tempRoot, 'commands');
+    mkdirSync(commandsDir, { recursive: true });
+    mkdirSync(join(skillsDir, 'manual-only'), { recursive: true });
+    mkdirSync(join(skillsDir, 'auto-invoked'), { recursive: true });
+    writeFileSync(
+      join(skillsDir, 'manual-only', 'SKILL.md'),
+      '---\nname: manual-only\ndescription: Manual entrypoint text that the model never lists\ndisable-model-invocation: true\n---\n\nBody.\n',
+    );
+    writeFileSync(
+      join(skillsDir, 'auto-invoked', 'SKILL.md'),
+      '---\nname: auto-invoked\ndescription: Model entrypoint\n---\n\nBody.\n',
+    );
+
+    // 'oh-my-claudecode:auto-invoked' (29) + 'Model entrypoint' (16); the manual skill adds nothing.
+    expect(skillAndCommandListingChars(skillsDir, commandsDir)).toBe(45);
+  });
+});
+
+const READ_ONLY_TOOL_AGENTS = [
+  'analyst', 'architect', 'code-reviewer', 'critic', 'document-specialist', 'explore', 'scientist',
+  'security-reviewer', 'verifier',
+];
+const DELEGATING_AGENTS = ['architect', 'code-reviewer', 'security-reviewer'];
+const MCP_TOOL_NAMES = ['mcp__plugin_oh-my-claudecode_t__*', 'mcp__t__*'];
+const TEAM_TOOL_NAMES = ['SendMessage', 'TaskList', 'TaskGet', 'TaskUpdate'];
+
+function agentToolsList(name: string): string[] | undefined {
+  const value = parseFrontmatter(readFileSync(join(AGENTS_DIR, `${name}.md`), 'utf-8')).metadata.tools;
+  return value?.split(',').map((tool) => tool.trim());
+}
+
+describe('bundled agent tools allowlist', () => {
+  it.each(READ_ONLY_TOOL_AGENTS)('%s allows the OMC MCP and team tools but not Write or Edit', (name) => {
+    const tools = agentToolsList(name);
+    expect(tools, `${name} tools`).toBeDefined();
+    expect(tools, `${name} Write`).not.toContain('Write');
+    expect(tools, `${name} Edit`).not.toContain('Edit');
+    for (const tool of [...MCP_TOOL_NAMES, ...TEAM_TOOL_NAMES]) {
+      expect(tools, `${name} ${tool}`).toContain(tool);
+    }
+  });
+
+  it.each(DELEGATING_AGENTS)('%s can delegate through Agent and Task', (name) => {
+    const tools = agentToolsList(name);
+    expect(tools, `${name} Agent`).toContain('Agent');
+    expect(tools, `${name} Task`).toContain('Task');
+  });
+
+  it('keeps the browser tool for verifier', () => {
+    expect(agentToolsList('verifier')).toContain('mcp__Claude_Browser__*');
+  });
+
+  it('leaves the other agents without a tools allowlist', () => {
+    for (const file of markdownFiles(AGENTS_DIR)) {
+      const name = file.slice(0, -'.md'.length);
+      if (READ_ONLY_TOOL_AGENTS.includes(name)) continue;
+      expect(agentToolsList(name), `${name} tools`).toBeUndefined();
+    }
+  });
+
+  it('gives the SDK path the SDK form of the OMC MCP server name only', () => {
+    const tools = parseTools('explore');
+    expect(tools).toContain('mcp__t__*');
+    expect(tools).not.toContain('mcp__plugin_oh-my-claudecode_t__*');
   });
 });
 

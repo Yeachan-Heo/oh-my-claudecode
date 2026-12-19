@@ -24,6 +24,16 @@ async function withTempCwd<T>(run: (cwd: string) => Promise<T>): Promise<T> {
   }
 }
 
+const DONE_LINE = 'ultragoal: DONE (all stories resolved)';
+
+async function writeCleanQualityGate(cwd: string): Promise<void> {
+  await writeFile(join(cwd, 'quality.json'), JSON.stringify({
+    aiSlopCleaner: { status: 'passed', evidence: 'cleaner ran' },
+    verification: { status: 'passed', commands: ['npm test'], evidence: 'tests passed' },
+    codeReview: { recommendation: 'APPROVE', architectStatus: 'CLEAR', evidence: 'review clean' },
+  }));
+}
+
 function captureConsole() {
   const out: string[] = [];
   const err: string[] = [];
@@ -63,6 +73,8 @@ describe('omc ultragoal CLI', () => {
     expect(joined).toMatch(/Artifacts[^\n]*[\s\S]*\.omc\/ultragoal\/brief\.md/);
     expect(joined).toMatch(/Claude \/goal integration/);
     expect(joined).toMatch(/Plugin-only installs.*oh-my-claudecode\.js/);
+    expect(joined).toContain('code-reviewer and architect agents');
+    expect(joined).not.toContain('$code-review');
     expect(joined).not.toMatch(/\bomx\b/);
   });
 
@@ -81,6 +93,32 @@ describe('omc ultragoal CLI', () => {
 
       const ledger = await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8');
       expect(ledger).toMatch(/"event":"plan_created"/);
+    });
+  });
+
+  it('record-user-blocker appends the ledger row and leaves the active goal in progress', async () => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);
+      await ultragoalCommand(['complete-goals', '--json']);
+      captured.out.length = 0;
+
+      await ultragoalCommand(['record-user-blocker', '--goal-id', 'G001-first', '--evidence', 'the staging deploy key is needed and only the user holds it', '--json']);
+      expect(process.exitCode).toBe(0);
+      const result = JSON.parse(captured.out.join('')) as { blockedGoal: { id: string; status: string } };
+      expect(result.blockedGoal).toMatchObject({ id: 'G001-first', status: 'in_progress' });
+      const ledger = await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8');
+      expect(ledger).toMatch(/"event":"goal_user_blocked"/);
+    });
+  });
+
+  it('record-user-blocker refuses evidence shorter than 20 characters', async () => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first']);
+      const before = await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8');
+      await ultragoalCommand(['record-user-blocker', '--goal-id', 'G001-first', '--evidence', 'x']);
+      expect(process.exitCode).toBe(1);
+      expect(captured.err.join('\n')).toMatch(/at least 20 characters/);
+      expect(await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8')).toBe(before);
     });
   });
 
@@ -194,6 +232,61 @@ describe('omc ultragoal CLI', () => {
 
       const updated = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/goals.json'), 'utf-8')) as { goals: Array<{ status: string }> };
       expect(updated.goals[0]?.status).toBe('complete');
+    });
+  });
+
+  it('prints the DONE line in status only after the final story checkpoint', async () => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand([
+        'create-goals',
+        '--brief', 'brief',
+        '--goal', 'First::Complete first milestone.',
+        '--goal', 'Second::Complete second milestone.',
+      ]);
+      const plan = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/goals.json'), 'utf-8')) as { claudeObjective: string };
+      const snapshot = JSON.stringify({ goal: { objective: plan.claudeObjective, status: 'active' } });
+      await writeCleanQualityGate(cwd);
+
+      await ultragoalCommand(['complete-goals']);
+      captured.out.length = 0;
+      await ultragoalCommand(['checkpoint', '--goal-id', 'G001-first', '--status', 'complete', '--evidence', 'first done', '--claude-goal-json', snapshot]);
+      expect(captured.out.join('\n')).not.toContain(DONE_LINE);
+
+      await ultragoalCommand(['complete-goals']);
+      captured.out.length = 0;
+      await ultragoalCommand(['checkpoint', '--goal-id', 'G002-second', '--status', 'complete', '--evidence', 'final done', '--claude-goal-json', snapshot, '--quality-gate-json', 'quality.json']);
+      expect(process.exitCode).toBe(0);
+      expect(captured.out).toContain(DONE_LINE);
+
+      captured.out.length = 0;
+      await ultragoalCommand(['status']);
+      expect(captured.out).toContain(DONE_LINE);
+    });
+  });
+
+  it('prints the DONE line when a review-blocked story is followed by a completed repair story', async () => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::Complete first milestone.']);
+      const plan = JSON.parse(await readFile(join(cwd, '.omc/ultragoal/goals.json'), 'utf-8')) as { claudeObjective: string };
+      const snapshot = JSON.stringify({ goal: { objective: plan.claudeObjective, status: 'active' } });
+      await writeCleanQualityGate(cwd);
+
+      await ultragoalCommand(['complete-goals']);
+      await ultragoalCommand([
+        'record-review-blockers',
+        '--goal-id', 'G001-first',
+        '--title', 'Resolve final code-review blockers',
+        '--objective', 'Fix the review findings and rerun the final gates.',
+        '--evidence', 'review found a blocking issue',
+        '--claude-goal-json', snapshot,
+      ]);
+      expect(process.exitCode).toBe(0);
+
+      await ultragoalCommand(['complete-goals']);
+      captured.out.length = 0;
+      await ultragoalCommand(['checkpoint', '--goal-id', 'G002-resolve-final-code-review-blockers', '--status', 'complete', '--evidence', 'repair done', '--claude-goal-json', snapshot, '--quality-gate-json', 'quality.json']);
+      expect(process.exitCode).toBe(0);
+      expect(captured.out).toContain(DONE_LINE);
     });
   });
 

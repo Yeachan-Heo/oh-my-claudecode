@@ -169,4 +169,3 @@ export class GiteaProvider {
         return null;
     }
 }
-//# sourceMappingURL=gitea.js.map

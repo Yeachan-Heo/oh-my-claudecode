@@ -17,4 +17,3 @@ export declare function renderPrd(state: PrdStateForHud | null): string | null;
  * Format: US-002 (2/5)
  */
 export declare function renderPrdWithProgress(state: PrdStateForHud | null): string | null;
-//# sourceMappingURL=prd.d.ts.map

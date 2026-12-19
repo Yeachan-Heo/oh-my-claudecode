@@ -59,4 +59,3 @@ export { pollLoop };
  * Reads config from file to avoid config injection via command line.
  */
 export declare function pollLoopWithConfigFile(configPath: string): Promise<void>;
-//# sourceMappingURL=daemon.d.ts.map

@@ -26,9 +26,10 @@ export declare function runDirectoryDiagnostics(directory: string, strategy?: Di
 /**
  * Format LSP aggregation results into standard format
  */
-export declare function formatLspResult(result: LspAggregationResult): DirectoryDiagnosticResult;
+export declare function formatLspResult(result: LspAggregationResult, options?: {
+    grouped?: boolean;
+}): DirectoryDiagnosticResult;
 export type { TscDiagnostic, TscResult } from './tsc-runner.js';
 export type { LspDiagnosticWithFile, LspAggregationResult } from './lsp-aggregator.js';
 export { runTscDiagnostics } from './tsc-runner.js';
 export { runLspAggregatedDiagnostics } from './lsp-aggregator.js';
-//# sourceMappingURL=index.d.ts.map

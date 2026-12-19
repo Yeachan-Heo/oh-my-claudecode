@@ -56,11 +56,12 @@ describe.skipIf(process.platform === 'win32')('advisor model for the rescue cons
     const state = { ...hook.initialState(), signature: 'sig0123456789abc', repeats: 2 };
     const sessions = [{}, { OMC_PROVIDER_ADVISOR_JOURNAL: '1' }, { OMC_PROVIDER_ADVISOR_INPUT: '1' }, { OMC_PROVIDER_ADVISOR_JOURNAL: '1', OMC_PROVIDER_ADVISOR_INPUT: '1' }];
     for (const session of sessions) {
-      const text = hook.rescuePackage('sig0123456789abc', 2, 'FAIL tests/x.mjs: 2 tests failed', state, { limit: 2 }, 'provider-advisor', { ...session, OMC_PROVIDER: 'acme' });
+      const text = hook.rescuePackage('sig0123456789abc', 2, 'FAIL tests/x.mjs: 2 tests failed', state, { limit: 2 }, 'provider-advisor', { ...session, OMC_PROVIDER: 'acme', OMC_PROVIDER_STATE_DIR: TMP });
       const command = /exactly this command \(by its bare name\):\n {2}([\s\S]*?)\nA successful consultation/.exec(text)[1];
       check(command.startsWith('provider-advisor'), command);
       check((session.OMC_PROVIDER_ADVISOR_JOURNAL === '1') === command.includes('--event test-failure --failure-no 2'), `the event flags follow the journal switch: ${command}`);
-      check((session.OMC_PROVIDER_ADVISOR_INPUT === '1') === command.includes('DECISION:'), `the DECISION field follows the input switch: ${command}`);
+      const question = readFileSync(/< "([^"]*)"/.exec(command)[1], 'utf8');
+      check((session.OMC_PROVIDER_ADVISOR_INPUT === '1') === question.includes('DECISION:'), `the DECISION field follows the input switch: ${question}`);
       const before = rowCount();
       const r = spawnSync('/bin/sh', ['-c', command.replace(/^provider-advisor/, '"$NODE" "$ADVISOR"')], {
         encoding: 'utf8',
@@ -80,7 +81,7 @@ describe.skipIf(process.platform === 'win32')('advisor model for the rescue cons
     const session = advisorControls(lead);
     check(!('OMC_PROVIDER_ADVISOR_PROTOCOL' in session) && session.OMC_PROVIDER_ADVISOR_INPUT === '1' && session.OMC_PROVIDER_ADVISOR_JOURNAL === '1', js(session));
     const state = { ...hook.initialState(), signature: 'sig0123456789abc', repeats: 2 };
-    const text = hook.rescuePackage('sig0123456789abc', 2, 'FAIL tests/x.mjs: 2 tests failed', state, { limit: 2 }, 'provider-advisor', { ...session, OMC_PROVIDER: 'acme' });
+    const text = hook.rescuePackage('sig0123456789abc', 2, 'FAIL tests/x.mjs: 2 tests failed', state, { limit: 2 }, 'provider-advisor', { ...session, OMC_PROVIDER: 'acme', OMC_PROVIDER_STATE_DIR: TMP });
     const command = /exactly this command \(by its bare name\):\n {2}([\s\S]*?)\nA successful consultation/.exec(text)[1];
     const r = spawnSync('/bin/sh', ['-c', command.replace(/^provider-advisor/, '"$NODE" "$ADVISOR"')], {
       encoding: 'utf8',

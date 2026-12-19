@@ -104,24 +104,41 @@ describe.skipIf(process.platform === 'win32')('provider hook rescue', () => {
     const cmd = 'node --test tests/x.mjs';
     expect(answer(post(cmd, failedRun(2), 's1')), 'the first failure without a decision').toBe(null);
     const r2 = answer(post(cmd, failedRun(2), 's1'));
-    expect(r2 && r2.hookSpecificOutput.additionalContext && r2.hookSpecificOutput.additionalContext.includes('provider-advisor "RESCUE:'), 'a hint with the consultation command').toBeTruthy();
+    expect(r2 && r2.hookSpecificOutput.additionalContext && /provider-advisor < "[^"]*\.question\.txt"/.test(r2.hookSpecificOutput.additionalContext), 'a hint with the consultation command').toBeTruthy();
     const r3 = answer(pre(cmd, 's1'));
-    expect(r3 && r3.hookSpecificOutput.permissionDecision === 'deny' && /provider-advisor "RESCUE:/.test(r3.hookSpecificOutput.permissionDecisionReason), 'a denial of the third run with a request for a consultation').toBeTruthy();
+    expect(r3 && r3.hookSpecificOutput.permissionDecision === 'deny' && /provider-advisor < "[^"]*\.question\.txt"/.test(r3.hookSpecificOutput.permissionDecisionReason), 'a denial of the third run with a request for a consultation').toBeTruthy();
     expect(r3.hookSpecificOutput.permissionDecisionReason.includes('test stdout'), 'the denial has no raw command output (only the redacted error line)').toBe(false);
     expect(readLog().map((row) => row.event), 'log').toEqual(['failure', 'hint', 'denial']);
   });
 
-  it('(4b) the consultation command the denial prescribes holds no expansion marker ($, a backtick, <(, >(, a backslash, < or >) and no pipe sign: the two-expansion rule and the pipe rule of the guard would refuse it, and the consultation that resets the counter would never run', () => {
+  it('(4b) the consultation command the denial prescribes holds no expansion marker and no pipe sign, whatever the error line holds: the error line goes to the question file (redacted), and the command gives that file to the advisor on stdin', () => {
     clean();
     const cmd = 'node --test tests/x.mjs';
     const failing = 'Exit code 1\n$b `x` <(y) >(z) | python3 x C:\\dir\\ $c 2 tests failed';
     answer(post(cmd, failing, 's4b'));
     answer(post(cmd, failing, 's4b'));
     const r = answer(pre(cmd, 's4b'));
-    const consult = /provider-advisor "RESCUE:[^\n]*/.exec(r?.hookSpecificOutput?.permissionDecisionReason ?? '');
+    const consult = /exactly this command \(by its bare name\):\n {2}([\s\S]*?)\nA successful consultation/.exec(r?.hookSpecificOutput?.permissionDecisionReason ?? '');
     expect(consult, 'the denial prescribes the consultation').not.toBe(null);
-    expect(/[$`\\<>|]/.test(consult[0]), `a marker in: ${consult[0]}`).toBe(false);
-    expect(guard.reason(consult[0], guard.guardConfig({ OMC_PROVIDER_GUARD: js({ allowedCommands: ['provider-advisor'] }) })), `the guard refuses the consultation: ${consult[0]}`).toBe(null);
+    const command = consult[1];
+    expect(/^provider-advisor < "[^"]*\.question\.txt"$/.test(command), `the command redirects the question file: ${command}`).toBe(true);
+    expect(/[$`\\|]/.test(command), `a marker in: ${command}`).toBe(false);
+    expect(guard.reason(command, guard.guardConfig({ OMC_PROVIDER_GUARD: js({ allowedCommands: ['provider-advisor'] }) })), `the guard refuses the consultation: ${command}`).toBe(null);
+    const question = readFileSync(/< "([^"]*)"/.exec(command)[1], 'utf8');
+    expect(question.startsWith('RESCUE: signature '), `the question file: ${question}`).toBe(true);
+    expect(question.includes('tests failed'), 'the error line is in the question file').toBe(true);
+  });
+
+  it('(4c) the consultation command the denial prescribes passes the guard for an error line with stop and environment words ("Cannot set properties of undefined"): the word rules refuse those words anywhere in the command text, so the error line must not stand in the command', () => {
+    clean();
+    const cmd = 'node --test tests/x.mjs';
+    const failing = 'Exit code 1\n2 tests failed\nCannot set properties of undefined';
+    answer(post(cmd, failing, 's4c'));
+    answer(post(cmd, failing, 's4c'));
+    const r = answer(pre(cmd, 's4c'));
+    const consult = /exactly this command \(by its bare name\):\n {2}([\s\S]*?)\nA successful consultation/.exec(r?.hookSpecificOutput?.permissionDecisionReason ?? '');
+    expect(consult, 'the denial prescribes the consultation').not.toBe(null);
+    expect(guard.reason(consult[1], guard.guardConfig({ OMC_PROVIDER_GUARD: js({ allowedCommands: ['provider-advisor'] }) })), `the guard refuses the consultation: ${consult[1]}`).toBe(null);
   });
 
   it('(5) measure (2), scenario 2: after a consultation the counter is 0; the next run is let through', () => {
@@ -311,7 +328,7 @@ describe.skipIf(process.platform === 'win32')('provider hook rescue', () => {
   it('model note of the rescue package: the model is checked against the profile of the session (loaded like the advisor does), so a model that the profile lists gets no note, a model outside its list gets the note, and without a profiles file the built-in list applies', () => {
     mkdirSync(join(tmp.dir, 'note-profile'), { recursive: true });
     const profiles = writeProfile(join(tmp.dir, 'note-profile'), { advisor: { defaultModel: 'haiku', models: ['haiku', 'sonnet'] } });
-    const base = { PATH: process.env.PATH, HOME: tmp.home, OMC_PROVIDER: 'acme', OMC_PROVIDER_PROFILES_FILE: profiles.env.OMC_PROVIDER_PROFILES_FILE };
+    const base = { PATH: process.env.PATH, HOME: tmp.home, OMC_PROVIDER: 'acme', OMC_PROVIDER_STATE_DIR: join(tmp.dir, 'note-state'), OMC_PROVIDER_PROFILES_FILE: profiles.env.OMC_PROVIDER_PROFILES_FILE };
     const state = { ...R.initialState(), consultations: 0 };
     const pack = (override, source = base) => R.rescuePackage('sig0123456789abc', 2, 'boom', state, { limit: 2 }, 'provider-advisor', { ...source, ...override });
     const NOTE = /OMC_PROVIDER_ADVISOR_MODEL has a disallowed value/;

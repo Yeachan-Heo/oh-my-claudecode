@@ -358,7 +358,7 @@ describe('HUD stdin rate limits', () => {
 describe('HUD stdin cache path is session-scoped', () => {
   let tmpRoot: string;
   let originalCwd: string;
-  const envKeys = ['CLAUDE_SESSION_ID', 'CLAUDECODE_SESSION_ID'] as const;
+  const envKeys = ['CLAUDE_SESSION_ID', 'CLAUDECODE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID'] as const;
   const savedEnv: Partial<Record<(typeof envKeys)[number], string | undefined>> = {};
 
   beforeEach(() => {
@@ -507,6 +507,16 @@ describe('HUD stdin cache path is session-scoped', () => {
     writeStdinCache(stdin);
 
     const expected = join(tmpRoot, '.omc', 'state', 'sessions', 'secondary-session', 'hud-stdin-cache.json');
+    expect(existsSync(expected)).toBe(true);
+  });
+
+  it('falls through to CLAUDE_CODE_SESSION_ID, the variable Bash commands get, when the other session variables are unset', () => {
+    process.env.CLAUDE_CODE_SESSION_ID = 'host-bash-session';
+    const stdin = makeStdin({ cwd: tmpRoot });
+
+    writeStdinCache(stdin);
+
+    const expected = join(tmpRoot, '.omc', 'state', 'sessions', 'host-bash-session', 'hud-stdin-cache.json');
     expect(existsSync(expected)).toBe(true);
   });
 

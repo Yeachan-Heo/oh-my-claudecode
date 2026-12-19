@@ -6,6 +6,7 @@
  * Cross-platform: Windows, macOS, Linux
  */
 
+import process from 'node:process';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, renameSync, unlinkSync } from 'fs';
@@ -20,9 +21,14 @@ import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
 import { recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
+import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -99,9 +105,13 @@ const PREEMPTIVE_COOLDOWN_MS = readPositiveIntegerEnv(
   'OMC_PREEMPTIVE_COMPACTION_COOLDOWN_MS',
   DEFAULT_PREEMPTIVE_COOLDOWN_MS,
 );
-const PREEMPTIVE_LARGE_OUTPUT_TOOLS = new Set(['read', 'grep', 'glob', 'bash', 'webfetch', 'task', 'taskcreate', 'taskupdate', 'taskoutput']);
+const PREEMPTIVE_LARGE_OUTPUT_TOOLS = new Set(['read', 'grep', 'glob', 'bash', 'webfetch', 'task', 'agent', 'taskcreate', 'taskupdate', 'taskoutput']);
 const QUIET_LEVEL = getQuietLevel();
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
+// The successful `omc ultragoal record-user-blocker` call, and the session mark it leaves for the AskUserQuestion guard
+// (pre-tool-enforcer.mjs, OMC_ULTRAGOAL_ASK_GUARD=1). The mark is read and consumed there.
+const ULTRAGOAL_RECORD_BLOCKER_PATTERN = /^ultragoal\s+record-user-blocker(?:\s|$)/;
+const ULTRAGOAL_ASK_GUARD_MARK = 'ultragoal-ask-guard.json';
 
 function getQuietLevel() {
   const parsed = Number.parseInt(process.env.OMC_QUIET || '0', 10);
@@ -795,10 +805,14 @@ export function summarizeAgentResult(output, maxChars = AGENT_OUTPUT_SUMMARY_LIM
   return `${normalized.slice(0, Math.max(0, maxChars - 20)).trimEnd()} … [truncated]`;
 }
 
+function isAgentDelegationTool(toolName) {
+  return typeof toolName === 'string' && /^(?:task|agent)$/i.test(toolName);
+}
+
 function clipToolOutputForAnalysis(toolName, output) {
   if (typeof output !== 'string') return { clipped: '', wasTruncated: false };
 
-  const isAgentResultTool = toolName === 'Task' || toolName === 'TaskCreate' || toolName === 'TaskUpdate' || toolName === 'TaskOutput';
+  const isAgentResultTool = isAgentDelegationTool(toolName) || toolName === 'TaskCreate' || toolName === 'TaskUpdate' || toolName === 'TaskOutput';
   if (!isAgentResultTool || output.length <= AGENT_OUTPUT_ANALYSIS_LIMIT) {
     return { clipped: output, wasTruncated: false };
   }
@@ -1077,8 +1091,11 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
     toolInput = {},
   } = options;
   let message = '';
+  const normalizedToolName = isAgentDelegationTool(toolName)
+    ? `${toolName[0].toUpperCase()}${toolName.slice(1).toLowerCase()}`
+    : toolName;
 
-  switch (toolName) {
+  switch (normalizedToolName) {
     case 'Bash':
       if (isNonZeroExitWithOutput(toolOutput)) {
         // Non-zero exit with valid output — warning, not error (issue #960)
@@ -1093,6 +1110,7 @@ function generateMessage(toolName, toolOutput, sessionId, toolCount, directory, 
       break;
 
     case 'Task':
+    case 'Agent':
     case 'TaskCreate':
     case 'TaskUpdate': {
       const agentSummary = getAgentCompletionSummary(directory, QUIET_LEVEL, sessionId);
@@ -1182,6 +1200,51 @@ function combineMessages(...messages) {
   return messages.filter(Boolean).join(' | ');
 }
 
+// The answer of the task list tool: updatedToolOutput replaces the output the model reads. This is the one place that picks the field.
+function listReplyOutput(text) {
+  return { updatedToolOutput: [{ type: 'text', text }] };
+}
+
+const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
+
+/**
+ * Composes what the hook returns beside its analysis, with OMC_REDACT_TOOL_OUTPUT=1: the message, masked with the profile of
+ * the result, and the replacement of the tool result, present only when masking changed something. Each part is skipped on its
+ * own failure, with a notice and a log row, and the other parts still apply. Returns `{ message, updatedToolOutput, rows }`;
+ * `rows` are the redaction log rows the caller writes. A tool in NO_REPLACE keeps its result and gets a notice instead.
+ */
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS } = {}) {
+  const composed = { message, updatedToolOutput: undefined, rows: [] };
+  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') return composed;
+
+  const toolName = data.tool_name || data.toolName || '';
+  const rawResponse = data.tool_response || data.toolOutput || '';
+  const notices = [];
+  try {
+    const result = redactToolResponse(toolName, rawResponse, { budgetMs });
+    if (NO_REPLACE.has(toolName)) {
+      if (result.changed) {
+        notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
+        composed.rows.push({ tool_name: toolName, size: result.chars, reason: 'no-replace' });
+      }
+    } else {
+      if (result.unscanned > 0) composed.rows.push({ tool_name: toolName, size: result.unscanned, reason: 'budget' });
+      if (result.changed) composed.updatedToolOutput = result.value;
+    }
+  } catch {
+    notices.push(REDACT_FAILED_NOTICE);
+    composed.rows.push({ tool_name: toolName, reason: 'error' });
+  }
+
+  try {
+    composed.message = maskHighConfidenceSecrets(message);
+  } catch {
+    if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
+  }
+  composed.message = combineMessages(composed.message, ...notices);
+  return composed;
+}
+
 async function main() {
   if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
@@ -1191,6 +1254,8 @@ async function main() {
   try {
     const input = await readStdin();
     const data = JSON.parse(input);
+    // Opt-in shape probe of the tool result (OMC_PROBE_TOOL_RESPONSE=<file>): records the shape and never changes the answer.
+    if (process.env.OMC_PROBE_TOOL_RESPONSE) appendToolResponseProbe(process.env.OMC_PROBE_TOOL_RESPONSE, data);
     contextText = await loadContextText();
     await setJevHookContext(data);
 
@@ -1218,11 +1283,69 @@ async function main() {
     const directory = data.cwd || data.directory || process.cwd();
     const toolInput = data.tool_input || data.toolInput || {};
 
+    // Opt-in ultragoal question guard (OMC_ULTRAGOAL_ASK_GUARD=1): only a successful call leaves the mark (PostToolUse does not
+    // fire for a failed call). The mark is written atomically; a write that fails leaves no mark, so the next question is refused.
+    const markSessionId = data.session_id || data.sessionId || '';
+    if (toolName === 'Bash' && String(process.env.OMC_ULTRAGOAL_ASK_GUARD ?? '').trim() === '1' && SESSION_ID_ALLOWLIST.test(markSessionId)
+      && matchesOmcCliSubcommand(toolInput.command, ULTRAGOAL_RECORD_BLOCKER_PATTERN)) {
+      try {
+        const markDir = join(await resolveOmcStateRoot(directory), 'state', 'sessions', markSessionId);
+        mkdirSync(markDir, { recursive: true });
+        atomicWriteFileSync(join(markDir, ULTRAGOAL_ASK_GUARD_MARK), JSON.stringify({ pending: new Date().toISOString() }));
+      } catch { /* best-effort: the mark is missing, so the next question is refused */ }
+    }
+    // Opt-in task list (OMC_TASK_LIST=1): this hook saves the list call, so the list needs no hook of its own (see jev-task-list.mjs).
+    // Only the task list tool answers with the list; the host's own list tools keep their output.
+    let listRecord = null;
+    let listOutput = null;
+    if (process.env.OMC_TASK_LIST === '1') {
+      try {
+        const lib = await import(pathToFileURL(join(__dirname, 'lib', 'jev-task-list.mjs')).href);
+        if (lib.isListTool(toolName, lib.agentKey(data)) && !lib.skipped('post-tool-use')) {
+          listRecord = lib.recordListCall(data, await lib.hookEnv(data));
+          if (lib.LIST_TOOL_RE.test(toolName)) {
+            // A call the list does not take is named first. Without a saved list the call is judged on an empty one, and a call that carries items
+            // and was not saved keeps the host's output.
+            const refusal = listRecord || toolInput.items === undefined ? lib.updateRejection(listRecord?.items ?? [], toolInput) : null;
+            const listText = listRecord ? lib.renderList(listRecord) : null;
+            const text = refusal ? [`Not applied: ${refusal}`, listText].filter(Boolean).join('\n') : listText;
+            if (text) listOutput = listReplyOutput(text);
+          }
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
     // Work-state registry of the opt-in Jev compaction point (changed files, git, open tasks, last error).
     if ((process.env.OMC_JEV || '').includes('compaction')) {
       try {
-        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data);
+        (await import(pathToFileURL(join(__dirname, 'lib', 'jev-compaction-state.mjs')).href)).recordCompactionState('post', data, process.env, listRecord);
       } catch { /* never breaks the hook */ }
+    }
+
+    // On-request handoff (opt-in OMC_HANDOFF=1): a successful write of the handoff file records the marker that a later /clear injects.
+    if (process.env.OMC_HANDOFF === '1' && structuredWriteSuccess) {
+      try {
+        const { recordHandoffWrite } = await import(pathToFileURL(join(__dirname, 'lib', 'handoff-inject.mjs')).href);
+        recordHandoffWrite(await resolveOmcStateRoot(directory), {
+          sessionId: data.session_id || data.sessionId || '',
+          directory,
+          filePath: toolInput.file_path || toolInput.path || '',
+        });
+      } catch { /* best-effort: never breaks the hook */ }
+    }
+
+    // Plan pointer (opt-in OMC_PLAN_REMINDER=1): the plan that ExitPlanMode names, or a Write or Edit of a plan file, is tied to this project.
+    if (process.env.OMC_PLAN_REMINDER === '1') {
+      try {
+        const { recordPlanPointer } = await import(pathToFileURL(join(__dirname, 'lib', 'plan-reminder.mjs')).href);
+        recordPlanPointer(await resolveOmcStateRoot(directory), {
+          directory,
+          sessionId: data.session_id || data.sessionId || '',
+          toolName,
+          toolInput,
+          toolResponse: rawResponse,
+        });
+      } catch { /* best-effort: never breaks the hook */ }
     }
 
     // Update session statistics
@@ -1236,8 +1359,7 @@ async function main() {
 
     // Process <remember> tags from Task agent output
     if (
-      toolName === 'Task' ||
-      toolName === 'task' ||
+      isAgentDelegationTool(toolName) ||
       toolName === 'TaskCreate' ||
       toolName === 'TaskUpdate'
     ) {
@@ -1270,25 +1392,41 @@ async function main() {
       }
     }
 
-    // Generate contextual message
-    const message = combineMessages(
-      generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
-        wasTruncated,
-        rawLength: toolOutput.length,
-        structuredWriteSuccess,
-        structuredWriteFailure,
-        toolInput,
-      }),
-      await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+    // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
+    const composed = composeToolOutput(
+      data,
+      combineMessages(
+        generateMessage(toolName, clippedToolOutput, sessionId, toolCount, directory, {
+          wasTruncated,
+          rawLength: toolOutput.length,
+          structuredWriteSuccess,
+          structuredWriteFailure,
+          toolInput,
+        }),
+        await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+      ),
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
     const response = { continue: true };
-    if (message) {
-      response.hookSpecificOutput = {
-        hookEventName: 'PostToolUse',
-        additionalContext: message
-      };
+    const hookOutput = {};
+    const additionalContext = combineMessages(composed.message, listOutput?.additionalContext);
+    if (additionalContext) hookOutput.additionalContext = additionalContext;
+    if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
+    if (listOutput) {
+      const { additionalContext: _additionalContext, ...listFields } = listOutput;
+      Object.assign(hookOutput, listFields);
+    }
+    if (Object.keys(hookOutput).length > 0) {
+      response.hookSpecificOutput = { hookEventName: 'PostToolUse', ...hookOutput };
+    }
+
+    // The redaction log holds names, sizes and reasons only, never the text. Its write never breaks the hook.
+    if (composed.rows.length > 0) {
+      try {
+        const stateRoot = await resolveOmcStateRoot(directory);
+        appendRedactRows(join(stateRoot, 'state', 'tool-output-redact', 'redact.jsonl'), composed.rows);
+      } catch { /* best-effort */ }
     }
 
     // With the text cleaning switch on the message is cleaned and bounded where it is emitted, whatever branch composed it.

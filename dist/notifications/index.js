@@ -10,11 +10,11 @@
  *   await notify('session-start', { sessionId, projectPath, ... });
  */
 export { dispatchNotifications, sendDiscord, sendDiscordBot, sendTelegram, sendSlack, sendSlackBot, sendWebhook, } from "./dispatcher.js";
-export { formatNotification, formatSessionStart, formatSessionStop, formatSessionEnd, formatSessionIdle, formatAskUserQuestion, formatAgentCall, parseTmuxTail, } from "./formatter.js";
+export { formatNotification, formatSessionStart, formatSessionEnd, formatSessionIdle, formatAskUserQuestion, formatAgentCall, parseTmuxTail, } from "./formatter.js";
 export { getCurrentTmuxSession, getCurrentTmuxPaneId, getCurrentHerdrPaneId, getTeamTmuxSessions, getTeamHerdrWorkspaces, formatTmuxInfo, } from "./tmux.js";
 export { getNotificationConfig, isEventEnabled, getEnabledPlatforms, getVerbosity, getTmuxTailLines, isEventAllowedByVerbosity, shouldIncludeTmuxTail, } from "./config.js";
 export { getHookConfig, resolveEventTemplate, resetHookConfigCache, mergeHookConfigIntoNotificationConfig, } from "./hook-config.js";
-export { interpolateTemplate, getDefaultTemplate, validateTemplate, computeTemplateVariables, } from "./template-engine.js";
+export { interpolateTemplate, validateTemplate, computeTemplateVariables, } from "./template-engine.js";
 export { verifySlackSignature, isTimestampValid, validateSlackEnvelope, validateSlackMessage, SlackConnectionStateTracker, } from "./slack-socket.js";
 export { redactTokens } from "./redact.js";
 import { getNotificationConfig, isEventEnabled, getVerbosity, getTmuxTailLines, isEventAllowedByVerbosity, shouldIncludeTmuxTail, } from "./config.js";
@@ -90,7 +90,7 @@ export async function notify(event, data) {
         // Capture tmux tail for events that benefit from it
         if (shouldIncludeTmuxTail(verbosity) &&
             payload.tmuxPaneId &&
-            (event === "session-idle" || event === "session-end" || event === "session-stop")) {
+            (event === "session-idle" || event === "session-end")) {
             try {
                 const { isHerdrPaneId } = await import("../team/tmux-session.js");
                 const tailLines = getTmuxTailLines(config);
@@ -193,9 +193,3 @@ export async function notify(event, data) {
         return null;
     }
 }
-export { sendCustomWebhook, sendCustomCli, dispatchCustomIntegrations, } from "./dispatcher.js";
-export { getCustomIntegrationsConfig, getCustomIntegrationsForEvent, hasCustomIntegrationsEnabled, detectLegacyOpenClawConfig, migrateLegacyOpenClawConfig, } from "./config.js";
-export { CUSTOM_INTEGRATION_PRESETS, getPresetList, getPreset, isValidPreset, } from "./presets.js";
-export { TEMPLATE_VARIABLES, getVariablesForEvent, getVariableDocumentation, } from "./template-variables.js";
-export { validateCustomIntegration, checkDuplicateIds, sanitizeArgument, } from "./validation.js";
-//# sourceMappingURL=index.js.map

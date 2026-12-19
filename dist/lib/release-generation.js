@@ -217,4 +217,52 @@ export function generateReleaseBody(version, changelog, contributors, prevTag, r
     }
     return body;
 }
-//# sourceMappingURL=release-generation.js.map
+// GitHub's heading-to-anchor rule: lowercase, drop punctuation, spaces become hyphens.
+function headingAnchor(heading) {
+    return heading.toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ /g, '-');
+}
+/**
+ * Stamps `## Unreleased: <title>` headings in the MIGRATION guide with the release version.
+ * Table-of-contents labels and `#unreleased-…` anchors in the same text follow; `anchors`
+ * lists every old and new anchor so other files can follow too.
+ */
+export function stampUnreleasedMigrationHeadings(content, version) {
+    const lines = content.split('\n');
+    const titles = new Set();
+    const anchors = [];
+    for (const line of lines) {
+        const heading = /^## Unreleased: (.+)$/.exec(line);
+        if (!heading)
+            continue;
+        titles.add(heading[1]);
+        anchors.push({
+            from: headingAnchor(`Unreleased: ${heading[1]}`),
+            to: headingAnchor(`v${version}: ${heading[1]}`),
+        });
+    }
+    // Only heading lines and table-of-contents lines carry the title. Matching them per line keeps
+    // a title that is a prefix of another ("Team Instance" vs "Team Instance Ownership") intact.
+    const stamped = lines.map((line) => {
+        const heading = /^## Unreleased: (.+)$/.exec(line);
+        if (heading)
+            return `## v${version}: ${heading[1]}`;
+        const toc = /^- \[Unreleased: (.+?)\]\(/.exec(line);
+        if (toc && titles.has(toc[1]))
+            return line.replace(`- [Unreleased: ${toc[1]}]`, () => `- [v${version}: ${toc[1]}]`);
+        return line;
+    }).join('\n');
+    return { content: rewriteAnchorLinks(stamped, anchors, '#'), anchors };
+}
+// Rewrites `<prefix><from>)` to `<prefix><to>)`. The closing parenthesis keeps each match exact,
+// so one anchor cannot match another that starts with it.
+function rewriteAnchorLinks(text, anchors, prefix) {
+    let updated = text;
+    for (const { from, to } of anchors) {
+        updated = updated.replaceAll(`${prefix}${from})`, `${prefix}${to})`);
+    }
+    return updated;
+}
+/** Rewrites `MIGRATION.md#<from>)` links in another file (e.g. docs/REFERENCE.md) to the stamped anchors. */
+export function rewriteMigrationLinks(reference, anchors) {
+    return rewriteAnchorLinks(reference, anchors, 'MIGRATION.md#');
+}

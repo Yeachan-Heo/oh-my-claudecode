@@ -14,12 +14,14 @@
 import { describe, expect, it, beforeAll, afterAll } from "vitest";
 import { spawn, spawnSync } from "child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync, realpathSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
 } from "fs";
 import { tmpdir } from "os";
@@ -32,7 +34,7 @@ import { canonicalJson } from "../../descriptor.js";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // src/graph/__tests__/runtime -> repo root
 const REPO_ROOT = join(__dirname, "..", "..", "..", "..");
-const CLI_ENTRY = join(REPO_ROOT, "dist", "cli", "index.js");
+let cliEntry = join(REPO_ROOT, "dist", "cli", "index.js");
 const FIXTURE_PATH = join(__dirname, "fixtures", "simple-linear.json");
 const FIXTURE = JSON.parse(readFileSync(FIXTURE_PATH, "utf8")) as {
   run_id: string;
@@ -66,15 +68,15 @@ const FRESHNESS_SOURCES = [
  */
 function builtCliLooksCurrent(): boolean {
   try {
-    return readFileSync(CLI_ENTRY, "utf8").includes("--runs-root");
+    return readFileSync(cliEntry, "utf8").includes("--runs-root");
   } catch {
     return false;
   }
 }
 
 function distIsStale(): boolean {
-  if (!existsSync(CLI_ENTRY) || !builtCliLooksCurrent()) return true;
-  const builtAt = statSync(CLI_ENTRY).mtimeMs;
+  if (!existsSync(cliEntry) || !builtCliLooksCurrent()) return true;
+  const builtAt = statSync(cliEntry).mtimeMs;
   return FRESHNESS_SOURCES.some((rel) => {
     const source = join(REPO_ROOT, rel);
     return existsSync(source) && statSync(source).mtimeMs > builtAt;
@@ -84,20 +86,27 @@ function distIsStale(): boolean {
 let distReady: Promise<void> | null = null;
 
 /** Builds dist once per process when missing or older than runtime sources. */
-function ensureDist(): Promise<void> {
+function ensureDist(baseDir: string): Promise<void> {
   if (distReady === null) {
     distReady = (async () => {
       if (!distIsStale()) return;
       const require = createRequire(import.meta.url);
       const tscEntry = require.resolve("typescript/bin/tsc");
-      const built = spawnSync(process.execPath, [tscEntry], {
+      // Preserve ESM and dependency resolution without overwriting tracked dist.
+      copyFileSync(join(REPO_ROOT, "package.json"), join(baseDir, "package.json"));
+      for (const dir of ["node_modules", "scripts", "native"]) {
+        symlinkSync(join(REPO_ROOT, dir), join(baseDir, dir), "junction");
+      }
+      const outDir = join(baseDir, "dist");
+      cliEntry = join(outDir, "cli", "index.js");
+      const built = spawnSync(process.execPath, [tscEntry, "--outDir", outDir], {
         cwd: REPO_ROOT,
         stdio: "pipe",
         timeout: 300_000,
       });
       // Fail loudly: a silently failed build leaves a stale CLI that dies
       // mid-test with an unrelated-looking usage error.
-      if (built.status !== 0 || !existsSync(CLI_ENTRY)) {
+      if (built.status !== 0 || !existsSync(cliEntry)) {
         throw new Error(
           `dist build failed (exit ${String(built.status)}):\n${built.stderr?.toString() ?? "(no stderr)"}`,
         );
@@ -135,7 +144,7 @@ function spawnGraphRun(runsRoot: string, markerDir: string): RunningCli {
   }
   const child = spawn(
     process.execPath,
-    [CLI_ENTRY, "graph", "run", FIXTURE_PATH, "--runs-root", runsRoot],
+    [cliEntry, "graph", "run", FIXTURE_PATH, "--runs-root", runsRoot],
     {
       cwd: REPO_ROOT,
       env,
@@ -207,10 +216,11 @@ function journalRecords(runDir: string): ParsedJournalRecord[] {
 }
 
 describe("e2e crash recovery via spawned CLI (AC-2/AC-3)", () => {
-  let baseDir: string | undefined;
+  let baseDir: string;
 
   beforeAll(async () => {
-    await ensureDist();
+    baseDir = mkdtempSync(join(realpathSync(tmpdir()), "omc-graph-e2e-crash-"));
+    await ensureDist(baseDir);
   }, 300_000);
 
   afterAll(() => {
@@ -220,7 +230,6 @@ describe("e2e crash recovery via spawned CLI (AC-2/AC-3)", () => {
   });
 
   it("resumes a killed run without re-executing journaled nodes and converges to the direct-run projection", async () => {
-    baseDir = mkdtempSync(join(realpathSync(tmpdir()), "omc-graph-e2e-crash-"));
     const runsRoot = join(baseDir, "runs-resume");
     const markers = join(baseDir, "markers-resume");
     const directRunsRoot = join(baseDir, "runs-direct");

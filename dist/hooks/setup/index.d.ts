@@ -87,4 +87,3 @@ export declare function processSetupMaintenance(input: SetupInput): Promise<Hook
  * Process setup hook based on trigger type
  */
 export declare function processSetup(input: SetupInput): Promise<HookOutput>;
-//# sourceMappingURL=index.d.ts.map

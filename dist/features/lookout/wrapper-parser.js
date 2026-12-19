@@ -12,4 +12,3 @@ export function parseXargsOption(value) {
     }
     return value.startsWith("-") ? 1 : null;
 }
-//# sourceMappingURL=wrapper-parser.js.map

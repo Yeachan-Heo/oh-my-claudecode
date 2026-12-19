@@ -9,6 +9,7 @@ import { readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
 import type {
+  FeishuNotificationConfig,
   NotificationConfig,
   NotificationEvent,
   NotificationPlatform,
@@ -170,6 +171,23 @@ export function parseMentionAllowedMentions(
 }
 
 /**
+ * Parse Feishu / Lark open IDs (ou_...) from a comma-separated environment variable.
+ * Returns an empty array when nothing valid is listed; an empty list rejects every sender.
+ */
+function parseFeishuOpenIds(envValue: string | undefined): string[] {
+  if (!envValue) return [];
+  return envValue
+    .split(",")
+    .map((id) => id.trim())
+    .filter((id) => /^ou_[A-Za-z0-9]+$/.test(id));
+}
+
+/** Feishu domain from OMC_FEISHU_DOMAIN: "lark" selects open.larksuite.com, anything else open.feishu.cn. */
+function parseFeishuDomain(envValue: string | undefined): "feishu" | "lark" {
+  return envValue?.trim() === "lark" ? "lark" : "feishu";
+}
+
+/**
  * Build notification config from environment variables.
  * This enables zero-config notification setup - just set env vars in .zshrc.
  */
@@ -241,6 +259,22 @@ export function buildConfigFromEnv(): NotificationConfig | null {
       botToken: slackBotToken,
       channelId: slackBotChannel,
       mention: validateSlackMention(process.env.OMC_SLACK_MENTION),
+    };
+    hasAnyPlatform = true;
+  }
+
+  // Feishu / Lark (app credentials + group chat). The switch is OMC_FEISHU=1, checked by isPlatformActivated.
+  const feishuAppId = process.env.OMC_FEISHU_APP_ID;
+  const feishuAppSecret = process.env.OMC_FEISHU_APP_SECRET;
+  const feishuChatId = process.env.OMC_FEISHU_CHAT_ID;
+  if (process.env.OMC_FEISHU === "1" && feishuAppId && feishuAppSecret && feishuChatId) {
+    config.feishu = {
+      enabled: true,
+      appId: feishuAppId,
+      appSecret: feishuAppSecret,
+      chatId: feishuChatId,
+      domain: parseFeishuDomain(process.env.OMC_FEISHU_DOMAIN),
+      authorizedOpenIds: parseFeishuOpenIds(process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS),
     };
     hasAnyPlatform = true;
   }
@@ -326,6 +360,11 @@ function mergeEnvIntoFileConfig(
       ...merged.slack,
       mention: validateSlackMention(merged.slack.mention),
     };
+  }
+
+  // Feishu: env supplies the whole block when the file has none
+  if (!merged.feishu && envConfig.feishu) {
+    merged.feishu = envConfig.feishu;
   }
 
   // Merge slack-bot
@@ -565,6 +604,7 @@ function isPlatformActivated(platform: NotificationPlatform): boolean {
     return process.env.OMC_DISCORD === "1";
   if (platform === "slack" || platform === "slack-bot")
     return process.env.OMC_SLACK === "1";
+  if (platform === "feishu") return process.env.OMC_FEISHU === "1";
   if (platform === "webhook") return process.env.OMC_WEBHOOK === "1";
   return false;
 }
@@ -591,6 +631,7 @@ export function isEventEnabled(
       (isPlatformActivated("telegram") && config.telegram?.enabled) ||
       (isPlatformActivated("slack") && config.slack?.enabled) ||
       (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
+      (isPlatformActivated("feishu") && config.feishu?.enabled) ||
       (isPlatformActivated("webhook") && config.webhook?.enabled)
     );
   }
@@ -602,6 +643,7 @@ export function isEventEnabled(
     (isPlatformActivated("telegram") && eventConfig.telegram?.enabled) ||
     (isPlatformActivated("slack") && eventConfig.slack?.enabled) ||
     (isPlatformActivated("slack-bot") && eventConfig["slack-bot"]?.enabled) ||
+    (isPlatformActivated("feishu") && eventConfig.feishu?.enabled) ||
     (isPlatformActivated("webhook") && eventConfig.webhook?.enabled)
   ) {
     return true;
@@ -614,6 +656,7 @@ export function isEventEnabled(
     (isPlatformActivated("telegram") && config.telegram?.enabled) ||
     (isPlatformActivated("slack") && config.slack?.enabled) ||
     (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
+    (isPlatformActivated("feishu") && config.feishu?.enabled) ||
     (isPlatformActivated("webhook") && config.webhook?.enabled)
   );
 }
@@ -666,6 +709,7 @@ export function getEnabledPlatforms(
   checkPlatform("telegram");
   checkPlatform("slack");
   checkPlatform("slack-bot");
+  checkPlatform("feishu");
   checkPlatform("webhook");
 
   return platforms;
@@ -693,7 +737,7 @@ const REPLY_PLATFORM_EVENTS: (NotificationEvent | "session-stop")[] = [
  */
 function getEnabledReplyPlatformConfig<T extends { enabled: boolean }>(
   config: NotificationConfig,
-  platform: "discord-bot" | "telegram" | "slack-bot",
+  platform: "discord-bot" | "telegram" | "slack-bot" | "feishu",
 ): T | undefined {
   const topLevel = config[platform] as T | undefined;
   if (topLevel?.enabled) {
@@ -733,6 +777,11 @@ export function getReplyListenerPlatformConfig(
   slackAppToken?: string;
   slackBotToken?: string;
   slackChannelId?: string;
+  feishuAppId?: string;
+  feishuAppSecret?: string;
+  feishuChatId?: string;
+  feishuDomain?: "feishu" | "lark";
+  authorizedFeishuOpenIds?: string[];
 } {
   if (!config) return {};
 
@@ -752,7 +801,17 @@ export function getReplyListenerPlatformConfig(
       "slack-bot",
     );
 
+  // Feishu is replied to only with OMC_FEISHU=1 (the same switch as sending)
+  const feishuConfig = isPlatformActivated("feishu")
+    ? getEnabledReplyPlatformConfig<FeishuNotificationConfig>(config, "feishu")
+    : undefined;
+
   return {
+    feishuAppId: feishuConfig?.appId,
+    feishuAppSecret: feishuConfig?.appSecret,
+    feishuChatId: feishuConfig?.chatId,
+    feishuDomain: feishuConfig?.domain,
+    authorizedFeishuOpenIds: feishuConfig?.authorizedOpenIds,
     telegramBotToken: telegramConfig?.botToken || config.telegram?.botToken,
     telegramChatId: telegramConfig?.chatId || config.telegram?.chatId,
     discordBotToken:
@@ -884,7 +943,10 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
     notifConfig,
     "slack-bot",
   );
-  if (!hasDiscordBot && !hasTelegram && !hasSlackBot) return null;
+  const hasFeishu =
+    isPlatformActivated("feishu") &&
+    !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
+  if (!hasDiscordBot && !hasTelegram && !hasSlackBot && !hasFeishu) return null;
 
   // Read reply-specific config
   const raw = readRawConfig();

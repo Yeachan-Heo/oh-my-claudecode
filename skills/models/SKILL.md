@@ -60,17 +60,30 @@ Per role (canonical names: `orchestrator`, `planner`, `analyst`, `architect`,
 
 ## Workflow
 
-1. Show current resolution: read the active config file(s) and print each
-   configured role with provider/model/effort, marking defaults.
-2. Ask what to change — one role at a time, offering the tiers and, when the
-   user has provider CLIs installed, cross-provider options. Confirm each
-   choice before writing.
-3. Write the block with a single atomic edit to the project config unless the
-   user asks for user scope. Preserve every other key and all comments where
-   the format allows.
-4. Re-read the file and print the resulting resolution for confirmation.
-5. Warn on provider CLIs that are not installed (`codex`, `gemini`, `grok`,
-   `cursor-agent`, `agy`) — routing to a missing CLI fails closed at team start.
+1. Read the active config file(s) and show each role's resolved
+   provider/model/effort, marking defaults and their source. Preserve intentional
+   choices, including older model IDs. Treat a value as an obsolete default
+   only when version or migration evidence identifies it as such. Explain any
+   proposed replacement; age alone is not evidence.
+2. Ask for the desired reasoning budget and role changes. Keep unchanged
+   choices. Offer only values supported by this runtime's config validator and
+   the selected provider/model. A tier name resolving successfully does not
+   prove that an explicit model ID is entitled. Check existing CLI availability
+   without reading credentials or making billed model calls. CLI presence,
+   account entitlement, and usable credentials are separate facts. Mark unknown
+   availability rather than promising access.
+3. Show the complete proposed role map, reasoning budget, scope, and diff.
+   Confirm them together before any write. A budget is a user choice, not
+   permission to silently raise effort or replace a model family.
+4. Apply only the confirmed block with one atomic edit to the project config
+   unless the user chose user scope. Preserve unrelated keys and comments.
+   Re-running an unchanged confirmed map is a no-op, not another appended
+   routing block. Do not create a separate pstack model configuration.
+5. Reload through OMC's config resolver and compare the resulting resolution
+   with the confirmed map. Report validation failures without claiming the
+   routing works. Warn on missing provider CLIs (`codex`, `gemini`, `grok`,
+   `cursor-agent`, `agy`); do not install them or acquire access as part of
+   this wizard.
 
 ## Panel diversity check
 
@@ -84,7 +97,10 @@ out before the run starts.
 ## Notes
 
 - This skill only writes configuration. It never starts a team, spawns
-  agents, or changes model routing for an already-running team.
+  agents, or changes model routing for an already-running team. Confirmed
+  `team.roleRouting` changes apply to newly started teams only. In-session
+  Agent calls use their own model/effort fields and host-supported values;
+  this wizard does not rewrite them.
 - `delegationRouting` is partially deprecated: entries routing to the
   external Codex/Gemini providers should migrate into `team.roleRouting`;
   valid Claude Task routes (including `agentType` and fallback settings)

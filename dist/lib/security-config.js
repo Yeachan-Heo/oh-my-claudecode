@@ -8,10 +8,12 @@
  *    - "strict": all security features enabled
  *    - unset/other: per-feature defaults apply
  *
- * 2. Config file (.claude/omc.jsonc or ~/.config/claude-omc/config.jsonc)
- *    security section — granular overrides (highest precedence)
+ * 2. Config files — security section, granular overrides
+ *    - ~/.config/claude-omc/config.jsonc (user): baseline over defaults
+ *    - .claude/omc.jsonc (project): can only tighten the user settings
+ *      (a flag applies only when true; hardMaxIterations only when lower)
  *
- * Precedence: config file > OMC_SECURITY env var > defaults (all off)
+ * Precedence: config files > OMC_SECURITY env var > defaults (all off)
  */
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
@@ -26,6 +28,14 @@ const DEFAULTS = {
     disableRemoteMcp: false,
     disableExternalLLM: false,
 };
+const TIGHTENING_FLAGS = [
+    "restrictToolPaths",
+    "pythonSandbox",
+    "disableProjectSkills",
+    "disableAutoUpdate",
+    "disableRemoteMcp",
+    "disableExternalLLM",
+];
 const STRICT_OVERRIDES = {
     restrictToolPaths: true,
     pythonSandbox: true,
@@ -58,30 +68,43 @@ function sanitizeSecurityOverrides(raw) {
     }
     return result;
 }
-/**
- * Load the security section from config files.
- * Checks project config first, then user config.
- */
-function loadSecurityFromConfigFiles() {
-    const paths = [
-        join(process.cwd(), ".claude", "omc.jsonc"),
-        join(getConfigDir(), "claude-omc", "config.jsonc"),
-    ];
-    for (const configPath of paths) {
-        if (!existsSync(configPath))
-            continue;
-        try {
-            const content = readFileSync(configPath, "utf-8");
-            const parsed = parseJsonc(content);
-            if (parsed?.security && typeof parsed.security === "object" && !Array.isArray(parsed.security)) {
-                return sanitizeSecurityOverrides(parsed.security);
-            }
-        }
-        catch {
-            // Ignore parse errors
+/** Read and sanitize the security section of one config file; empty when absent or unreadable. */
+function readSecurityOverrides(configPath) {
+    if (!existsSync(configPath))
+        return {};
+    try {
+        const content = readFileSync(configPath, "utf-8");
+        const parsed = parseJsonc(content);
+        if (parsed?.security && typeof parsed.security === "object" && !Array.isArray(parsed.security)) {
+            return sanitizeSecurityOverrides(parsed.security);
         }
     }
+    catch {
+        // Ignore parse errors
+    }
     return {};
+}
+/**
+ * Load the security overrides from the user config (baseline) and the project config.
+ * The project config can only tighten: a flag applies only when true, and
+ * hardMaxIterations applies only when it is positive and below the current cap
+ * (0 means unlimited, so any positive project cap tightens it).
+ */
+function loadSecurityFromConfigFiles() {
+    const user = readSecurityOverrides(join(getConfigDir(), "claude-omc", "config.jsonc"));
+    const project = readSecurityOverrides(join(process.cwd(), ".claude", "omc.jsonc"));
+    const merged = { ...user };
+    for (const flag of TIGHTENING_FLAGS) {
+        if (project[flag] === true)
+            merged[flag] = true;
+    }
+    const projectCap = project.hardMaxIterations;
+    if (projectCap !== undefined && projectCap > 0) {
+        const currentCap = merged.hardMaxIterations ?? DEFAULTS.hardMaxIterations;
+        if (currentCap === 0 || projectCap < currentCap)
+            merged.hardMaxIterations = projectCap;
+    }
+    return merged;
 }
 /**
  * Resolve the full security configuration.
@@ -150,4 +173,3 @@ export function isRemoteMcpDisabled() {
 export function isExternalLLMDisabled() {
     return getSecurityConfig().disableExternalLLM;
 }
-//# sourceMappingURL=security-config.js.map

@@ -25,4 +25,3 @@ export declare function extractPromptText(parts: Array<{
     text?: string;
     [key: string]: unknown;
 }>): string;
-//# sourceMappingURL=magic-keywords.d.ts.map

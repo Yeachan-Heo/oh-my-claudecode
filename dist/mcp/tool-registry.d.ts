@@ -13,6 +13,7 @@
  * excluded: they live in the separate "team" MCP server (bridge/team-mcp.cjs).
  */
 import { type ToolCategory } from '../constants/index.js';
+import { type OptInEnv } from '../tools/opt-in-tools.js';
 import { z } from 'zod';
 /** Minimal tool definition shape shared across all tool families. */
 export interface ToolDef {
@@ -34,15 +35,15 @@ export interface ToolDef {
         isError?: boolean;
     }>;
 }
-/** All tools exposed by the standalone server, in registration order. */
+/**
+ * All tools exposed by the standalone server, in registration order. The environment is passed in so tests can build
+ * the list for any setting without changing process.env.
+ */
+export declare function buildAllTools(env?: OptInEnv): ToolDef[];
+/** All tools of the standalone server, read from process.env when the module loads. */
 export declare const allTools: ToolDef[];
 /** Tools currently enabled for standalone ListTools after OMC_DISABLE_TOOLS filtering. */
-export declare function getEnabledTools(envValue?: string): ToolDef[];
-export declare function zodToJsonSchema(schema: z.ZodRawShape | z.ZodObject<z.ZodRawShape>): {
-    type: 'object';
-    properties: Record<string, unknown>;
-    required: string[];
-};
+export declare function getEnabledTools(envValue?: string, tools?: ToolDef[]): ToolDef[];
 /** The exact payload returned by the ListTools MCP handler. */
 export interface ListToolsEntry {
     name: string;
@@ -58,7 +59,6 @@ export interface ListToolsEntry {
  * Build the ListTools response payload exactly as standalone-server.ts sends it.
  * Tests call this directly to exercise the same code path as the live server.
  */
-export declare function buildListToolsResponse(envValue?: string): {
+export declare function buildListToolsResponse(envValue?: string, tools?: ToolDef[]): {
     tools: ListToolsEntry[];
 };
-//# sourceMappingURL=tool-registry.d.ts.map

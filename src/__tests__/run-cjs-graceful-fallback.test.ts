@@ -558,8 +558,6 @@ describe('run.cjs trusted hook Worker selection', () => {
 
   it.each([
     ['context-guard-stop.mjs', 'Stop'],
-    ['workflow-drift-guard.mjs', 'Stop'],
-    ['code-simplifier.mjs', 'Stop'],
     ['pre-compact.mjs', 'PreCompact'],
     ['permission-handler.mjs', 'PermissionRequest'],
   ])('uses a Worker for exact trusted lightweight hook %s', (script, event) => {
@@ -570,10 +568,14 @@ describe('run.cjs trusted hook Worker selection', () => {
     expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'worker' });
   });
 
-  it('keeps budget-guard on the generic child path, not a Worker', () => {
-    const root = join(tmpDir, 'budget-guard-child-root');
-    const target = join(root, 'scripts', 'budget-guard.mjs');
-    createTrustedPlugin(root, { 'budget-guard.mjs': workerProbe }, 'Stop');
+  it.each([
+    ['budget-guard.mjs', 'Stop'],
+    ['workflow-drift-guard.mjs', 'Stop'],
+    ['code-simplifier.mjs', 'Stop'],
+  ])('keeps %s on the generic child path, not a Worker', (script, event) => {
+    const root = join(tmpDir, `${script}-child-root`);
+    const target = join(root, 'scripts', script);
+    createTrustedPlugin(root, { [script]: workerProbe }, event);
 
     expect(run(target, { CLAUDE_PLUGIN_ROOT: root })).toMatchObject({ status: 0, stdout: 'child' });
   });
@@ -625,6 +627,49 @@ describe('run.cjs trusted hook Worker selection', () => {
 
     expect(result.status, result.stderr).toBe(0);
     expect(Date.now() - started).toBeLessThan(12000);
+  });
+
+  // The timeout hooks/hooks.json declares for one script, in milliseconds.
+  function manifestTimeoutMs(script: string): number {
+    const hooks = JSON.parse(readFileSync(join(__dirname, '..', '..', 'hooks', 'hooks.json'), 'utf-8')).hooks as Record<
+      string,
+      Array<{ hooks: Array<{ command: string; args?: string[]; timeout: number }> }>
+    >;
+    for (const groups of Object.values(hooks)) {
+      for (const group of groups) {
+        for (const hook of group.hooks) {
+          if ([hook.command, ...(hook.args ?? [])].join(' ').endsWith(`/scripts/${script}`)) return hook.timeout * 1000;
+        }
+      }
+    }
+    throw new Error(`${script} has no hooks.json entry`);
+  }
+
+  it.each([
+    ['workflow-drift-guard.mjs', 'All done, everything is fixed and ready to merge.'],
+    ['code-simplifier.mjs', 'Done.'],
+  ])('fails open within its manifest timeout when git stalls for %s', (script, message) => {
+    if (process.platform === 'win32') return;
+    const root = join(__dirname, '..', '..');
+    const target = join(root, 'scripts', script);
+    const fixture = join(tmpDir, `stalled-git-${script}`);
+    const fakeBin = join(tmpDir, `stalled-git-bin-${script}`);
+    // A .git entry makes the state-root probe run git instead of skipping it.
+    mkdirSync(join(fixture, '.git'), { recursive: true });
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'git'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+
+    const started = Date.now();
+    const result = run(target, {
+      CLAUDE_PLUGIN_ROOT: root,
+      PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`,
+      DISABLE_OMC: '',
+      OMC_SKIP_HOOKS: '',
+    }, [], JSON.stringify({ cwd: fixture, hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: message }));
+    const elapsed = Date.now() - started;
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(elapsed).toBeLessThan(manifestTimeoutMs(script));
   });
 
   it('executes the real post-tool verifier entrypoint inside its trusted Worker', () => {

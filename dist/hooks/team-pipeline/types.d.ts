@@ -50,9 +50,3 @@ export interface TeamPipelineState {
     updated_at: string;
     completed_at: string | null;
 }
-export interface TeamTransitionResult {
-    ok: boolean;
-    state: TeamPipelineState;
-    reason?: string;
-}
-//# sourceMappingURL=types.d.ts.map
