@@ -44,4 +44,12 @@ describe('manual skill contract', () => {
       expect(Buffer.byteLength(text, 'utf8')).toBeLessThan(maxBytes);
     });
   }
+
+  it('compress-file is a manual skill, so the contract checks apply to it', () => {
+    expect(MANUAL_SKILLS.map((skill) => skill.name)).toContain('compress-file');
+  });
+
+  it('compress-file is routed from the skill map', () => {
+    expect(readFileSync(join(ROOT, 'skills', 'map', 'SKILL.md'), 'utf8')).toContain('compress-file');
+  });
 });

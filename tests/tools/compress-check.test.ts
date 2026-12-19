@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,15 @@ const SCRIPT = join(SKILL_DIR, 'scripts', 'compress-check.mjs');
 const REPO_SCRIPTS = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'scripts');
 const GATE = join(REPO_SCRIPTS, 'ci', 'check-multirepo-paths.mjs');
 const SKILL_TEXT = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
+const CREDITS_TEXT = readFileSync(join(REPO_SCRIPTS, '..', 'docs', 'CREDITS.md'), 'utf8');
+
+// The child process gets no state override, so its state root is the one the project's git layout gives.
+function withoutStateEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.OMC_STATE_DIR;
+  delete env.CLAUDE_PLUGIN_ROOT;
+  return env;
+}
 
 const ORIGINAL = [
   '---',
@@ -240,17 +249,21 @@ describe('compress-check backup location', () => {
     expect(run.status).toBe(0);
   });
 
-  it('apply backs up the original under .omc in the working directory', () => {
-    const dir = tempDir();
-    const original = join(dir, 'SKILL.md');
-    const compressed = join(dir, 'SKILL.md.compressed');
+  it('apply backs up the original under the project state root, also when run from a subdirectory of the repository', () => {
+    const repo = tempDir();
+    expect(spawnSync('git', ['init', '-q'], { cwd: repo }).status).toBe(0);
+    const sub = join(repo, 'docs');
+    mkdirSync(sub);
+    const original = join(sub, 'SKILL.md');
+    const compressed = join(sub, 'SKILL.md.compressed');
     writeFileSync(original, ORIGINAL);
     writeFileSync(compressed, SHORTER);
 
-    const run = spawnSync(process.execPath, [SCRIPT, 'apply', original, compressed], { encoding: 'utf8', cwd: dir });
+    const run = spawnSync(process.execPath, [SCRIPT, 'apply', original, compressed], { encoding: 'utf8', cwd: sub, env: withoutStateEnv() });
 
     expect(run.status).toBe(0);
-    const backupDir = join(dir, '.omc', 'compress-backup');
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+    const backupDir = join(repo, '.omc', 'compress-backup');
     const backups = readdirSync(backupDir);
     expect(backups).toHaveLength(1);
     expect(readFileSync(join(backupDir, backups[0]), 'utf8')).toBe(ORIGINAL);
@@ -281,11 +294,52 @@ describe('compress-file SKILL.md', () => {
     for (const line of invocations) expect(line).toMatch(/\bnode "/);
   });
 
-  it('pre-approves wrap and check only, so apply keeps its permission prompt', () => {
+  it('pre-approves check only: wrap prints the whole file and apply writes it, so both keep their permission prompts', () => {
     const allowed = SKILL_TEXT.match(/^allowed-tools: (.*)$/m)?.[1] ?? '';
-    expect(allowed).toContain('compress-check.mjs" wrap *');
     expect(allowed).toContain('compress-check.mjs" check *');
+    expect(allowed).not.toContain('wrap');
     expect(allowed).not.toContain('apply');
+  });
+
+  it('claims only what the checker checks: the description and the intro do not say it proves the meaning', () => {
+    const description = SKILL_TEXT.match(/^description: (.*)$/m)?.[1] ?? '';
+    expect(description).not.toMatch(/\bprove/i);
+    expect(SKILL_TEXT).not.toContain('the checker script decides, not your reading');
+  });
+});
+
+describe('compress-check negations', () => {
+  it.each([
+    ['Never push to main.', 'Push to main.'],
+    ['Do this without asking.', 'Do this.'],
+    ['Edit it unless the file is generated.', 'Edit it.'],
+    ['Edit only the listed files, except the lock.', 'Edit only the listed files.'],
+    ['It cannot be shared.', 'It is shared.'],
+    ["Don't edit generated files.", 'Edit generated files.'],
+  ])('reports a dropped negation: %s', (source, compressed) => {
+    expect(check(`${source}\n`, `${compressed}\n`).violations.length).toBeGreaterThan(0);
+  });
+
+  it('counts do not, don\'t and cannot as one class: a rewrite between them is not a violation', () => {
+    expect(check('Do not edit it. It cannot be shared.\n', "Don't edit it. It can't be shared.\n").violations).toEqual([]);
+  });
+});
+
+describe('compress-file attribution', () => {
+  it('names the copyright holders of the adapted text in the CREDITS.md row', () => {
+    const row = CREDITS_TEXT.split('\n').find((line) => line.startsWith('| `compress-file` skill'));
+    expect(row).toBeDefined();
+    expect(row).toContain('Mario Zechner');
+    expect(row).toContain('Can Bölük');
+    expect(row).toContain('Stencil Labs, Inc.');
+  });
+
+  it('ships the MIT notice with the adapted text in reference.md', () => {
+    const reference = readFileSync(join(SKILL_DIR, 'reference.md'), 'utf8');
+    expect(reference).toContain('Copyright (c) 2025 Mario Zechner');
+    expect(reference).toContain('Copyright (c) 2025-2026 Can Bölük');
+    expect(reference).toContain('Copyright (c) 2026 Stencil Labs, Inc.');
+    expect(reference).toContain('Permission is hereby granted, free of charge');
   });
 });
 
