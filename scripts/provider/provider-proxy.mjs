@@ -1053,6 +1053,7 @@ function startServer(opts, auth, clientToken, onReady) {
     status: 'ok',
     port,
     upstream: opts.upstream.target,
+    translation: translationOf(opts),
     limit,
     active: gate.active,
     queued: gate.queued,
@@ -1744,6 +1745,16 @@ const normalizeTarget = (text) => String(text ?? '').trim().replace(/\/+$/, '');
 // Concurrency limit of the server: per account with the pool, otherwise the global limit.
 const limitOf = (opts) => (opts.pool ? opts.profile.accountPool.maxConcurrencyPerAccount : opts.maxConcurrency);
 
+// The translation the server applies: the model id and wireApi of each tier, when a tier translates. A running server keeps the models it
+// started with, so `start` replaces it when this value differs. Empty without translation, so a profile without it matches a server that
+// predates this field (its health document has no `translation`).
+const TIER_ORDER = ['opus', 'sonnet', 'haiku'];
+const translationOf = (opts) => {
+  const models = opts.profile ? opts.profile.models : null;
+  if (!wire.usesTranslation(models)) return '';
+  return JSON.stringify(TIER_ORDER.map((tier) => [models[tier]?.id ?? null, models[tier]?.wireApi ?? 'anthropic']));
+};
+
 // Start check. Without the pool one key source must yield a key. With the pool at least one account must; accounts
 // without a usable key are named by id and left out of the pool.
 function checkKeys(opts, env) {
@@ -1773,6 +1784,10 @@ async function commandStart(opts, env) {
       return false;
     }
     const health = await proxyState.probeHealth(state.port, HEALTH_TIMEOUT_MS);
+    if (health && (health.translation ?? '') !== translationOf(opts)) {
+      await stopServer(dir, state);
+      return false;
+    }
     const limit = health ? health.limit : '?';
     const note = health && limit !== limitOf(opts) ? '; changing the limit requires stop and start' : '';
     process.stdout.write(`already running pid=${state.pid} port=${state.port} limit=${limit}${note}\n`);

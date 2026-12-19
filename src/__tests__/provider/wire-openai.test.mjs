@@ -195,6 +195,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
   });
 
   it('chat-completions stream: the full Anthropic event sequence arrives, with pings during a pause', async () => {
+    // The pause spans three 1 s ping ticks, so at least one tick finds the stream idle for 1 s even when the first tick runs a few ms early.
     const fake = await fakeProvider((rec, res) => {
       sseHead(res);
       chunk(res, { id: 'c1', choices: [{ delta: { content: 'a' }, finish_reason: null }] });
@@ -205,7 +206,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
         chunk(res, { id: 'c1', choices: [], usage: { prompt_tokens: 4, completion_tokens: 3 } });
         res.write('data: [DONE]\n\n');
         res.end();
-      }, 1500);
+      }, 3500);
     });
     const c = newCase('stream');
     const port = await startProxy(c, fake.url);
@@ -222,7 +223,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     } finally {
       await c.stop();
     }
-  });
+  }, 15000);
 
   it('chat-completions tools: split argument fragments join into the input; the tool id is mapped and maps back in tool_result', async () => {
     const fake = await fakeProvider((rec, res, n) => {

@@ -3,10 +3,13 @@
 # Owner-run only: it needs a provider profile that reaches a real endpoint with a provider key.
 #   OMC_PROVIDER_PROFILE=<profile> OMC_PROVIDER_PROFILES_FILE=<file> scripts/provider/probe-model-window.sh
 # OMC_PROVIDER_PROFILES_FILE must be set: the temporary HOME hides the default profile path.
+# Key file paths in the profile must be absolute: the temporary HOME hides the real home, so a `~/` path fails with exit 3.
 # The profile must map the levels to the model ids m-small and m-big. The script runs in a temporary HOME,
 # never in the real ~/.claude or ~/.omc, and prints the /autocompact report of each level.
-# With the switch on the default level gets CLAUDE_CODE_MAX_CONTEXT_TOKENS; this probe sets only that
-# variable and a modelSettings window for m-big, then reports what the host shows.
+# The catalog switch (OMC_PROVIDER_MODEL_CATALOG) is unset for the probe: with it on, the launcher sets
+# CLAUDE_CODE_MAX_CONTEXT_TOKENS itself and replaces the value below. With it off, the env block of the
+# settings file reaches the session unchanged, so the probe sets CLAUDE_CODE_MAX_CONTEXT_TOKENS there,
+# and a modelSettings window for m-big.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,12 +22,12 @@ mkdir -p "$HOME"
 settings="$sandbox/settings.json"
 cat > "$settings" <<'JSON'
 {
+  "env": { "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "128000" },
   "modelSettings": { "m-big": { "autoCompactWindow": 150000 } }
 }
 JSON
 
-export CLAUDE_CODE_MAX_CONTEXT_TOKENS=128000
-unset CLAUDE_CODE_AUTO_COMPACT_WINDOW
+unset OMC_PROVIDER_MODEL_CATALOG
 
 for level in m-small m-big; do
   echo "== level $level"
