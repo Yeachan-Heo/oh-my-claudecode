@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
@@ -637,4 +638,333 @@ describe("provider session guard", () => {
     expect(result.status).toBe(3);
     expect(result.stderr).toContain("OMC_PROVIDER");
   });
+});
+
+// llm_dump redaction of query strings, credential-named body keys and count settings.
+const LLM_REDACT_PROBE = `import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import llm_dump
+
+url = llm_dump._redact_url("https://generativelanguage.googleapis.com/v1beta/models/x:generateContent?key=AIzaSyA1234567890abcdefghijk&alt=sse&api_key=abc123")
+body = {
+    "apiKey": "opaque-api-key-1",
+    "accessToken": "opaque-access-2",
+    "refreshTokens": ["opaque-refresh-3"],
+    "auth_token": "opaque-auth-4",
+    "session_token": "opaque-session-5",
+    "private_key": "opaque-private-6",
+    "secret_key": "opaque-secret-7",
+    "openai_api_key": "opaque-openai-8",
+    "credentials": {"user": "opaque-user-9"},
+    "max_tokens_per_minute": 5000,
+    "maxTokensPerRequest": 4096,
+    "token_count": 12,
+    "max_tokens": 1024,
+    "session_id": "keep-session-id",
+}
+decoded = llm_dump._decode(json.dumps(body).encode("utf-8"))["json"]
+print(json.dumps({"url": url, "body": decoded}))
+`;
+
+// capture_state text redaction: credential names are replaced, count settings keep their values.
+const CAPTURE_STATE_REDACT_PROBE = `import sys
+
+sys.path.insert(0, sys.argv[1])
+import capture_state
+
+print(capture_state.redact_text("max_tokens_per_minute = 5000\\nmaxTokensPerRequest: 4096\\napi_key = opaque-cs-key\\n--api-key opaque-flag-key"))
+`;
+
+describe("llm_dump.py and capture_state.py credential names", () => {
+  it("redacts credential query values and credential-named body keys, and keeps count settings", () => {
+    const probe = join(work, "llm-names-probe.py");
+    writeFileSync(probe, LLM_REDACT_PROBE, "utf-8");
+    const result = run("python3", [probe, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub() } });
+    expect(result.status, result.stderr).toBe(0);
+    const { url, body } = JSON.parse(result.stdout);
+    expect(url).not.toContain("AIzaSy");
+    expect(url).not.toContain("abc123");
+    expect(url).toContain("alt=sse");
+    expect(body).toEqual({
+      apiKey: "[REDACTED]",
+      accessToken: "[REDACTED]",
+      refreshTokens: "[REDACTED]",
+      auth_token: "[REDACTED]",
+      session_token: "[REDACTED]",
+      private_key: "[REDACTED]",
+      secret_key: "[REDACTED]",
+      openai_api_key: "[REDACTED]",
+      credentials: "[REDACTED]",
+      max_tokens_per_minute: 5000,
+      maxTokensPerRequest: 4096,
+      token_count: 12,
+      max_tokens: 1024,
+      session_id: "keep-session-id",
+    });
+  });
+
+  it("keeps the value of a count setting in capture_state text redaction and still redacts api keys", () => {
+    const probe = join(work, "cs-names-probe.py");
+    writeFileSync(probe, CAPTURE_STATE_REDACT_PROBE, "utf-8");
+    const result = run("python3", [probe, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub() } });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("max_tokens_per_minute = 5000");
+    expect(result.stdout).toContain("maxTokensPerRequest: 4096");
+    expect(result.stdout).not.toContain("opaque-cs-key");
+    expect(result.stdout).not.toContain("opaque-flag-key");
+  });
+
+  it("does not leave __pycache__ in the tracked skill scripts when the probes import the modules", () => {
+    const cache = join(FEATURE_SCRIPTS, "__pycache__");
+    rmSync(cache, { recursive: true, force: true });
+    const probe = join(work, "pycache-probe.py");
+    writeFileSync(probe, REDACT_PROBE, "utf-8");
+    const result = run("python3", [probe, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub() } });
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(cache)).toBe(false);
+  });
+});
+
+describe("capture_state.py roots", () => {
+  it("snapshots the Codex state root named by CODEX_HOME, as claude-code honours CLAUDE_CONFIG_DIR", () => {
+    const codexHome = join(work, "codex-home");
+    mkdirSync(codexHome, { recursive: true });
+    writeFileSync(join(codexHome, "config.toml"), "model = 'x'\n", "utf-8");
+    const out = join(work, "codex-state");
+    const result = run("python3", [CAPTURE_STATE, "snapshot", out, "--agent", "codex"], {
+      env: { CODEX_HOME: codexHome, HOME: join(work, "codex-empty-home") },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(join(out, "state-manifest.json"), "utf-8")).root).toBe(realpathSync(codexHome));
+  });
+
+  it("warns on stderr when the state root does not exist, so an empty snapshot is not read as no change", () => {
+    const result = run("python3", [CAPTURE_STATE, "snapshot", join(work, "codex-missing"), "--agent", "codex"], {
+      env: { CODEX_HOME: join(work, "no-such-codex-home") },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain("does not exist");
+  });
+});
+
+describe("compare_traces.py request pairing", () => {
+  const message = { role: "user", content_hash: "h-user" };
+  const haiku = {
+    method: "POST",
+    url_path: "/v1/messages",
+    model: "haiku",
+    stream: true,
+    response_status: 200,
+    body_keys: ["messages", "model"],
+    body_values: {},
+    messages: [message],
+    tools: [],
+  };
+  const main = {
+    ...haiku,
+    model: "main",
+    tools: [{ name: "read_file", type: "custom", description_hash: "d1", required: ["path"], properties: {}, schema: {} }],
+  };
+
+  it("pairs requests by method, path and model, so an extra auxiliary call is reported alone", () => {
+    const ref = join(work, "pair-ref.json");
+    const cand = join(work, "pair-cand.json");
+    writeFileSync(ref, JSON.stringify({ request_count: 2, requests: [haiku, main] }), "utf-8");
+    writeFileSync(cand, JSON.stringify({ request_count: 1, requests: [main] }), "utf-8");
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("request[0].missing_in_right");
+    expect(result.stdout).not.toContain("tools_count");
+    expect(result.stdout).not.toContain("message_roles");
+  });
+});
+
+describe("run_tmux_capture.sh pane environment and file modes", () => {
+  function tmuxEnvRun(name: string, extraEnv: Record<string, string>) {
+    const binDir = join(work, `${name}-bin`);
+    mkdirSync(binDir, { recursive: true });
+    const fake = join(binDir, "tmux");
+    writeFileSync(fake, FAKE_TMUX, "utf-8");
+    chmodSync(fake, 0o755);
+    const log = join(work, `${name}.log`);
+    const outDir = join(work, name);
+    const result = run("bash", [TMUX_CAPTURE, outDir, "echo", "hi"], {
+      env: {
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        TMUX_LOG: log,
+        REPRO_TMUX_SETTLE_SECONDS: "0",
+        REPRO_TMUX_KEEP_SESSION: "",
+        OMC_PROVIDER: "",
+        ...extraEnv,
+      },
+    });
+    return { result, calls: readFileSync(log, "utf-8"), outDir };
+  }
+
+  it("passes the proxy and CA variables of the caller into the pane, which a running tmux server would not inherit", () => {
+    const { result, calls } = tmuxEnvRun("tmux-proxy", {
+      HTTPS_PROXY: "http://127.0.0.1:18080",
+      NODE_EXTRA_CA_CERTS: "/tmp/mitm-ca.pem",
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const respawn = calls.split("\n").find((line) => line.startsWith("respawn-pane")) ?? "";
+    expect(respawn).toContain("HTTPS_PROXY=http://127.0.0.1:18080");
+    expect(respawn).toContain("NODE_EXTRA_CA_CERTS=/tmp/mitm-ca.pem");
+  });
+
+  it("writes its output files readable by the owner only", () => {
+    const { result, outDir } = tmuxEnvRun("tmux-modes", {});
+    expect(result.status, result.stderr).toBe(0);
+    for (const file of ["command.txt", "tmux-pane.txt", "tmux-session.txt"]) {
+      expect(statSync(join(outDir, file)).mode & 0o077, file).toBe(0);
+    }
+  });
+});
+
+describe("run_with_mitm.sh redaction of env.txt", () => {
+  it("keeps a flag value, a quoted header value and a spaced NAME=value out of env.txt", async () => {
+    const port = await freePort();
+    const binDir = join(work, "mitm-redact-bin");
+    mkdirSync(binDir, { recursive: true });
+    const fake = join(binDir, "mitmdump");
+    writeFileSync(fake, FAKE_MITMDUMP, "utf-8");
+    chmodSync(fake, 0o755);
+    const home = join(work, "mitm-redact-home");
+    mkdirSync(home, { recursive: true });
+    const outDir = join(work, "mitm-redact-run");
+    const result = run(
+      "bash",
+      [
+        join(FEATURE_SCRIPTS, "run_with_mitm.sh"),
+        outDir,
+        "--",
+        "echo",
+        "--api-key",
+        "opaque7f3a",
+        "Authorization: Bearer opaque7f3b",
+        "SECRET_TOKEN=a b-secret",
+      ],
+      {
+        env: {
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          HOME: home,
+          REPRO_PROXY_PORT: String(port),
+          REPRO_MITM_DRAIN_SECONDS: "0",
+        },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const envText = readFileSync(join(outDir, "env.txt"), "utf-8");
+    expect(envText).toContain("command=");
+    expect(envText).not.toContain("opaque7f3a");
+    expect(envText).not.toContain("opaque7f3b");
+    expect(envText).not.toContain("b-secret");
+  }, 90_000);
+});
+
+describe("agent-reproduce docs", () => {
+  it("names CODEX_HOME as the codex state root in the capture table and in SKILL.md", () => {
+    expect(readFileSync(join(FEATURE_SKILL, "references", "capture-workflow.md"), "utf-8")).toContain("`CODEX_HOME`");
+    expect(readFileSync(join(FEATURE_SKILL, "SKILL.md"), "utf-8")).toContain("CODEX_HOME");
+  });
+
+  it("says that the default tmux run is a startup snapshot, next to the Claude Code example", () => {
+    expect(readFileSync(join(FEATURE_SKILL, "SKILL.md"), "utf-8")).toContain("2 seconds");
+  });
+
+  it("says the HTTP and terminal captures are separate runs, not one combined recipe", () => {
+    expect(readFileSync(join(FEATURE_SKILL, "SKILL.md"), "utf-8")).toMatch(/separate runs/);
+  });
+});
+
+// The paired runner's branches: identical, differing, empty, unreadable and state-snapshot outcomes.
+describe("run_pair_capture.sh outcomes", () => {
+  function pairRun(name: string, port: number, reference: string, target: string, extraEnv: Record<string, string> = {}) {
+    const binDir = join(work, `${name}-bin`);
+    mkdirSync(binDir, { recursive: true });
+    const fake = join(binDir, "mitmdump");
+    writeFileSync(fake, FAKE_MITMDUMP, "utf-8");
+    chmodSync(fake, 0o755);
+    const home = join(work, `${name}-home`);
+    mkdirSync(home, { recursive: true });
+    const outDir = join(work, name);
+    const result = run("bash", [join(ALIGN_SCRIPTS, "run_pair_capture.sh"), outDir, reference, target], {
+      env: {
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        HOME: home,
+        REPRO_PROXY_PORT: String(port),
+        REPRO_MITM_DRAIN_SECONDS: "0",
+        OMC_PROVIDER: "",
+        ...extraEnv,
+      },
+    });
+    return { result, outDir };
+  }
+
+  // A one-record capture file; the wrapped command copies it into REPRO_CAPTURE_OUT, which run_with_mitm.sh sets.
+  function capture(name: string, body: object): string {
+    const path = join(work, `${name}.jsonl`);
+    writeFileSync(
+      path,
+      JSON.stringify({ request: { method: "POST", url: "https://x/v1/messages", headers: {}, body: { json: body } }, response: { status_code: 200 } }) + "\n",
+      "utf-8",
+    );
+    return `cp '${path}' "$REPRO_CAPTURE_OUT"`;
+  }
+
+  const baseBody = {
+    model: "claude-test",
+    stream: true,
+    max_tokens: 1024,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ name: "read_file", description: "read", input_schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }],
+  };
+  const laxBody = {
+    ...baseBody,
+    tools: [{ ...baseBody.tools[0], input_schema: { ...baseBody.tools[0].input_schema, required: [] } }],
+  };
+
+  it("reports identical captures as compare_status=0 and exits 0", async () => {
+    const same = capture("pair-same", baseBody);
+    const { result, outDir } = pairRun("pair-same", await freePort(), same, same);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("compare_status=0");
+    expect(readFileSync(join(outDir, "trace.diff"), "utf-8")).toContain("No normalized trace differences found.");
+  }, 120_000);
+
+  it("reports a differing tool schema as compare_status=1 and names the tool in trace.diff", async () => {
+    const { result, outDir } = pairRun("pair-lax", await freePort(), capture("pair-ref-lax", baseBody), capture("pair-lax", laxBody));
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("compare_status=1");
+    expect(readFileSync(join(outDir, "trace.diff"), "utf-8")).toContain("read_file");
+  }, 120_000);
+
+  it("refuses to compare two empty captures", async () => {
+    const { result, outDir } = pairRun("pair-empty", await freePort(), "true", "true");
+    expect(result.status).toBe(1);
+    expect(readFileSync(join(outDir, "trace.diff"), "utf-8")).toContain("Both captures produced empty traces.");
+  }, 120_000);
+
+  it("marks a capture that cannot be normalized as compare_status=2", async () => {
+    const { result, outDir } = pairRun("pair-missing", await freePort(), 'rm -f "$REPRO_CAPTURE_OUT"', "true");
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("compare_status=2");
+    expect(readFileSync(join(outDir, "trace.diff"), "utf-8")).toContain("Trace normalization failed.");
+  }, 120_000);
+
+  it("snapshots the reference state before and after its run when REPRO_REFERENCE_AGENT is set", async () => {
+    const claudeDir = join(work, "pair-state-claude");
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(join(claudeDir, "settings.json"), '{"theme":"dark"}\n', "utf-8");
+    const same = capture("pair-state", baseBody);
+    const { outDir } = pairRun("pair-state", await freePort(), same, same, {
+      REPRO_REFERENCE_AGENT: "claude-code",
+      CLAUDE_CONFIG_DIR: claudeDir,
+    });
+    expect(existsSync(join(outDir, "reference", "state-before", "state-manifest.json"))).toBe(true);
+    expect(existsSync(join(outDir, "reference", "state-after", "state-manifest.json"))).toBe(true);
+    expect(existsSync(join(outDir, "reference", "state-diff", "state-diff.md"))).toBe(true);
+  }, 120_000);
 });

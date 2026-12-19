@@ -5,8 +5,10 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { allTools } from '../../src/mcp/tool-registry.js';
 
@@ -183,11 +185,90 @@ describe('repo-hygiene example workflow', () => {
     expect(steps.some((step) => step.run?.includes('claude') || step.run?.includes('/oh-my-claudecode:'))).toBe(false);
   });
 
-  it('keeps the work directory outside the checkout', () => {
-    const { jobs } = hygieneWorkflow();
-    for (const name of ['scan', 'fix', 'publish'] as const) {
-      expect(jobs[name].env?.WORKDIR, `${name} job`).toContain('runner.temp');
+  it('runs no package manager, interpreter or script in publish, the job that holds contents: write', () => {
+    for (const step of hygieneWorkflow().jobs.publish.steps) {
+      expect(step.run ?? '', step.name ?? step.uses ?? '').not.toMatch(/\b(npm|npx|node|make|python3?|bash|sh|claude|yarn|pnpm)\b|\.\//);
     }
+  });
+
+  it('sets job-level env only to contexts GitHub allows there, and WORKDIR in each step that uses it', () => {
+    const { jobs } = hygieneWorkflow();
+    for (const [name, job] of Object.entries(jobs)) {
+      // jobs.<job_id>.env is evaluated without the runner context (github, needs, strategy, matrix, vars, secrets, inputs only).
+      for (const [key, value] of Object.entries(job.env ?? {})) {
+        expect(value, `${name} job env ${key}`).not.toMatch(/\$\{\{\s*(runner|env|steps|job)\./);
+      }
+      const users = job.steps.filter((step) => step.run?.includes('$WORKDIR'));
+      expect(users.length, `${name} steps that use WORKDIR`).toBeGreaterThan(0);
+      for (const step of users) {
+        expect(step.env?.WORKDIR, `${name}: ${step.name ?? 'unnamed step'}`).toContain('runner.temp');
+      }
+    }
+  });
+
+  it('checks the applied commits for .github/ after git am and before the push, and catches a quoted header', () => {
+    const steps = hygieneWorkflow().jobs.publish.steps;
+    const checkStep = steps.find((step) => step.name === 'Check the applied commits do not touch .github/');
+    expect(checkStep?.run, 'post-apply check step').toBeDefined();
+    const checkIndex = steps.indexOf(checkStep as WorkflowStep);
+    expect(checkIndex).toBeGreaterThan(steps.findIndex((step) => step.run?.includes('git -c core.hooksPath=/dev/null am')));
+    expect(checkIndex).toBeLessThan(steps.findIndex((step) => step.run?.includes('git push')));
+
+    // Applies one patch with git am in a fresh repository, then runs the workflow's check step there.
+    const applyAndCheck = (patch: string): number | null => {
+      const repo = mkdtempSync(join(tmpdir(), 'hygiene-check-'));
+      try {
+        const git = (args: string[]) => spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+        for (const args of [['init', '-q'], ['config', 'user.name', 'test'], ['config', 'user.email', 'test@example.com']]) {
+          expect(git(args).status).toBe(0);
+        }
+        writeFileSync(join(repo, 'README.md'), 'base\n');
+        expect(git(['add', 'README.md']).status).toBe(0);
+        expect(git(['commit', '-q', '-m', 'base']).status).toBe(0);
+        const base = git(['rev-parse', 'HEAD']).stdout.trim();
+        const patchPath = join(tmpdir(), `hygiene-check-${base}.patch`);
+        writeFileSync(patchPath, patch);
+        const am = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', 'am', patchPath], { cwd: repo, encoding: 'utf8' });
+        expect(am.status, am.stderr).toBe(0);
+        rmSync(patchPath, { force: true });
+        const result = spawnSync('bash', ['-c', checkStep?.run ?? 'false'], {
+          cwd: repo,
+          encoding: 'utf8',
+          env: { ...process.env, BASE: base },
+        });
+        return result.status;
+      } finally {
+        rmSync(repo, { recursive: true, force: true });
+      }
+    };
+    const patch = (a: string, b: string) =>
+      [
+        'From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001',
+        'From: Test <test@example.com>',
+        'Date: Mon, 1 Jan 2024 00:00:00 +0000',
+        'Subject: [PATCH] add a file',
+        '',
+        `diff --git ${a} ${b}`,
+        'new file mode 100644',
+        '--- /dev/null',
+        `+++ ${b}`,
+        '@@ -0,0 +1 @@',
+        '+hi',
+        '',
+      ].join('\n');
+    // git apply reads a C-style quoted name, so \056 is a dot: this patch writes .github/x.txt and has no literal '.github/' in its text.
+    expect(applyAndCheck(patch('"a/\\056github/x.txt"', '"b/\\056github/x.txt"'))).not.toBe(0);
+    expect(applyAndCheck(patch('a/src/x.txt', 'b/src/x.txt'))).toBe(0);
+  });
+
+  it('stops the scan and fix jobs when the phase writes failure.md, and prints report-only.md', () => {
+    const { jobs } = hygieneWorkflow();
+    for (const name of ['scan', 'fix'] as const) {
+      const stop = jobs[name].steps.find((step) => step.run?.includes('failure.md'));
+      expect(stop?.run, `${name} failure.md step`).toContain('GITHUB_STEP_SUMMARY');
+      expect(stop?.run, `${name} failure.md step`).toContain('exit 1');
+    }
+    expect(jobs.scan.steps.find((step) => step.run?.includes('report-only.md'))?.run).toContain('GITHUB_STEP_SUMMARY');
   });
 
   it('uploads the hidden findings directory and fails the upload when nothing is written', () => {
@@ -245,6 +326,21 @@ describe('repo-hygiene documents match the workflow', () => {
     expect(read('skills/repo-hygiene/SKILL.md')).toContain('The work directory is outside the checkout');
     expect(read('skills/repo-hygiene/references/fix.md')).toContain('outside the checkout');
   });
+
+  it('grants the fix model exactly the git subcommands its instructions name, and asks no undo that the grant lacks', () => {
+    const fixRun = hygieneWorkflow().jobs.fix.steps.find((step) => step.run?.includes('repo-hygiene fix'))?.run ?? '';
+    const granted = new Set([...fixRun.matchAll(/Bash\(git (\w+):\*\)/g)].map((match) => match[1]));
+    const fix = read('skills/repo-hygiene/references/fix.md');
+    for (const match of fix.matchAll(/\bgit (\w+)/g)) {
+      expect(granted.has(match[1]), `fix.md names git ${match[1]}, which the fix job does not grant`).toBe(true);
+    }
+    expect(fix).not.toMatch(/delete files you created/);
+  });
+
+  it('says in the header that the workflow does not install the plugin its prompts call', () => {
+    const header = read('skills/repo-hygiene/example-workflow.yml').split('\n').slice(0, 5).join('\n');
+    expect(header).toContain('the workflow does not install');
+  });
 });
 
 describe('find-simplifications base branch', () => {
@@ -260,5 +356,27 @@ describe('find-simplifications base branch', () => {
 
   it('declares itself maintainer-only, because it is wired to this repository', () => {
     expect(read('skills/find-simplifications/SKILL.md')).toContain("Maintainer-only: targets this repo's `dev` branch");
+  });
+
+  it('marks its map row maintainer-only, since the map sends any user to it', () => {
+    expect(read('skills/map/SKILL.md')).toMatch(/`find-simplifications`[^\n]*maintainer-only/);
+  });
+
+  it('resolves the ledger against the main checkout, not the survey worktree it deletes', () => {
+    const survey = read('skills/find-simplifications/references/survey.md');
+    expect(survey).toContain('git rev-parse --show-toplevel');
+    expect(survey).toContain('$root/.omc/audit/ledger.md');
+  });
+
+  it('lists the statuses the ledger needs: approved, and a dropped status for each killing step', () => {
+    const skill = read('skills/find-simplifications/SKILL.md');
+    for (const status of ['approved', 'dropped-recency', 'dropped-own-file', 'dropped-wiring', 'dropped-design-doc', 'dropped-hidden-consumers']) {
+      expect(skill, status).toContain(`\`${status}\``);
+    }
+  });
+
+  it('records every recency drop, so no step drops silently', () => {
+    expect(read('skills/find-simplifications/SKILL.md')).not.toMatch(/silently/);
+    expect(read('skills/find-simplifications/references/survey.md')).not.toMatch(/silently/);
   });
 });

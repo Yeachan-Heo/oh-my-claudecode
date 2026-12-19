@@ -60,8 +60,36 @@ describe('NOTICE-qwen-code.md derived references', () => {
 });
 
 describe('NOTICE-qwen-code.md coverage', () => {
+  it('lists every Markdown file under the four ported skills, header or not', () => {
+    const listed = new Set(ADAPTED.map((entry) => entry.file));
+    for (const skill of ['agent-reproduce-align', 'agent-reproduce-feature', 'repo-hygiene', 'find-simplifications']) {
+      for (const path of filesUnder(join(REPO_ROOT, 'skills', skill))) {
+        if (!path.endsWith('.md')) continue;
+        const rel = relative(REPO_ROOT, path).split(sep).join('/');
+        expect(listed.has(rel), `${rel} has no NOTICE row`).toBe(true);
+      }
+    }
+  });
+
   it('ships in the npm package, so the attribution reaches installs that carry the scripts', () => {
     expect(PACKAGE.files).toContain('NOTICE-qwen-code.md');
+  });
+
+  it('ships the Apache-2.0 License text in the npm package, and NOTICE names it', () => {
+    expect(PACKAGE.files).toContain('LICENSES/Apache-2.0.txt');
+    const license = readFileSync(join(REPO_ROOT, 'LICENSES', 'Apache-2.0.txt'), 'utf8');
+    expect(license).toContain('Apache License');
+    expect(license).toContain('Version 2.0, January 2004');
+    expect(NOTICE).toContain('LICENSES/Apache-2.0.txt');
+  });
+
+  it('states the upstream copyright position and says which files were modified', () => {
+    expect(NOTICE).toMatch(/^Upstream copyright notices:/m);
+    expect(NOTICE).toContain('## Modified files');
+  });
+
+  it.each(ADAPTED)('says that $file was modified', ({ file }) => {
+    expect(NOTICE).toContain(`- \`${file}\`: modified`);
   });
 
   it('lists every skill file that carries a qwen-code credit', () => {

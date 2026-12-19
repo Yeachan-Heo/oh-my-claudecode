@@ -67,3 +67,12 @@ describe('retired-name stub skills (5.0.0)', () => {
     });
   });
 });
+
+describe('docs/MIGRATION.md retired-name step', () => {
+  it('separates the names with no stub, which are pruned, from the eleven stubs, which are installed', () => {
+    const migration = readFileSync(join(REPO_ROOT, 'docs', 'MIGRATION.md'), 'utf-8');
+    const step = migration.split('\n2. Run `omc setup`')[1]?.split('\n3. ')[0] ?? '';
+    expect(step).toContain('stub');
+    expect(step).not.toContain('no manual cleanup needed');
+  });
+});
