@@ -4,8 +4,8 @@
  * A session has no daemon. Its record says whether a turn is running (status running, with the adapter and owner
  * pids and the control socket); between turns it is idle and the next turn resumes the agent session.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { AcpError } from './jsonrpc.js';
@@ -46,6 +46,53 @@ function sessionsDir(cwd: string): string {
   const dir = join(acpDir(cwd), 'sessions');
   mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+/**
+ * Claim of a session's turn: .omc/state/acp/<id>.claim, created exclusively (O_EXCL) and holding the owner's pid. Two turns of one session
+ * cannot both hold it; a claim whose owner process is gone is stale and is taken over.
+ */
+export function claimSessionTurn(cwd: string, id: string): () => void {
+  const path = join(acpDir(cwd), `${id}.claim`);
+  mkdirSync(dirname(path), { recursive: true });
+  const busy = () => new AcpError('ACP_SESSION_BUSY', `ACP_SESSION_BUSY: session ${id} has a running turn`);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(path, 'wx');
+      try {
+        writeSync(fd, String(process.pid));
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        try {
+          unlinkSync(path);
+        } catch {
+          // Already removed.
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const owner = Number(readFileSync(path, 'utf8'));
+      if (Number.isInteger(owner) && owner > 0 && isPidAlive(owner)) throw busy();
+      try {
+        unlinkSync(path);
+      } catch {
+        // Taken over by another claimant: the next attempt decides.
+      }
+    }
+  }
+  throw busy();
+}
+
+/** A pid that is running, or that belongs to another user (EPERM). */
+export function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 /** Control socket of a running turn: .omc/state/acp/<id>.sock. */

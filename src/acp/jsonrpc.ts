@@ -38,8 +38,6 @@ export interface JsonRpcHandlers {
   /** Answers a request from the agent; the returned value is the result, a thrown error becomes a JSON-RPC error. */
   onRequest(method: string, params: unknown, id: number | string): Promise<unknown>;
   onNotification(method: string, params: unknown): void;
-  /** The stream is unusable (message too large, or it ended); pending requests are rejected. */
-  onFatal(error: AcpError): void;
 }
 
 interface Pending {
@@ -91,7 +89,7 @@ export class JsonRpcPeer {
     this.write({ jsonrpc: '2.0', id, error: { code, message } });
   }
 
-  /** Rejects every pending request and ignores further input. Safe to call more than once. */
+  /** Rejects every pending request and ignores further input (message too large, a failed handler, or the stream ended). Safe to call more than once. */
   fail(error: AcpError): void {
     if (this.failed) return;
     this.failed = error;

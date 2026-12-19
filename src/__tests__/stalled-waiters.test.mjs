@@ -133,3 +133,40 @@ describe('stalled waiters', () => {
     expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([]);
   });
 });
+
+describe('stalled waiters: who is named', () => {
+  let omcRoot;
+  let teamDir;
+
+  beforeEach(() => {
+    omcRoot = mkdtempSync(join(tmpdir(), 'stalled-waiters-filter-'));
+    teamDir = join(omcRoot, 'state', 'team', 'alpha');
+    mkdirSync(join(teamDir, 'mailbox'), { recursive: true });
+    writeFileSync(join(teamDir, 'manifest.json'), JSON.stringify({ leader: { session_id: SESSION } }));
+  });
+
+  afterEach(() => {
+    rmSync(omcRoot, { recursive: true, force: true });
+  });
+
+  const request = (to) => ({ message_id: 'm1', from_worker: 'worker-1', to_worker: to, body: 'ACK', created_at: MINUTES_AGO });
+
+  it('names nobody for a team led by another session', () => {
+    writeFileSync(join(teamDir, 'manifest.json'), JSON.stringify({ leader: { session_id: 'sess-other' } }));
+    writeFileSync(join(teamDir, 'mailbox', 'leader-fixed.json'), JSON.stringify({ messages: [request('leader-fixed')] }));
+
+    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([]);
+  });
+
+  it('names nobody for a message addressed to a worker other than the leader', () => {
+    writeFileSync(join(teamDir, 'mailbox', 'leader-fixed.json'), JSON.stringify({ messages: [request('worker-2')] }));
+
+    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([]);
+  });
+
+  it('reads an undelivered message from the legacy jsonl mailbox', () => {
+    writeFileSync(join(teamDir, 'mailbox', 'leader-fixed.jsonl'), `${JSON.stringify(request('leader-fixed'))}\n`);
+
+    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([expect.objectContaining({ id: 'worker-1', messageIds: ['m1'] })]);
+  });
+});

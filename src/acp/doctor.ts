@@ -69,16 +69,26 @@ function signalGroup(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
+export interface ReapResult {
+  /** Ids of the records closed. */
+  reaped: string[];
+  /** Records closed whose adapter is still running, but cannot be identified (no start time was saved): the pid is kept in the record. */
+  unstopped: Array<{ id: string; pid: number }>;
+}
+
 /**
  * Stops the adapters of orphaned records: status running, the turn's owner process gone, and not updated for
- * REAP_AGE_MS. The record is closed. Returns the ids reaped.
+ * REAP_AGE_MS. The record is closed. An adapter that is still running but has no saved start time cannot be told from a reused pid,
+ * so it is not signalled: its pid stays in the record and the result names it.
  */
-export async function reapOrphans(cwd: string, now: number = Date.now()): Promise<string[]> {
-  const reaped: string[] = [];
+export async function reapOrphans(cwd: string, now: number = Date.now()): Promise<ReapResult> {
+  const result: ReapResult = { reaped: [], unstopped: [] };
   for (const record of listSessions(cwd)) {
     if (record.status !== 'running') continue;
     if (record.ownerPid !== undefined && isPidAlive(record.ownerPid)) continue;
     if (now - Date.parse(record.updatedAt) < REAP_AGE_MS) continue;
+    const unidentified =
+      record.adapterPid !== undefined && record.adapterStartedAt === undefined && isPidAlive(record.adapterPid);
     if (isRecordedAdapterAlive(record)) {
       signalGroup(record.adapterPid!, 'SIGTERM');
       await waitForExit(record.adapterPid!, REAP_ESCALATION_MS);
@@ -92,10 +102,12 @@ export async function reapOrphans(cwd: string, now: number = Date.now()): Promis
     delete next.ownerPid;
     delete next.adapterPid;
     delete next.adapterStartedAt;
+    if (unidentified) next.adapterPid = record.adapterPid;
     saveSession(touch(next));
-    reaped.push(record.id);
+    if (unidentified) result.unstopped.push({ id: record.id, pid: record.adapterPid! });
+    else result.reaped.push(record.id);
   }
-  return reaped;
+  return result;
 }
 
 /**

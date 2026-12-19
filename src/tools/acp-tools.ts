@@ -13,6 +13,8 @@ import { runAcpTurn } from '../acp/turn.js';
 import type { ToolDef } from '../mcp/tool-registry.js';
 
 export const ACP_REPLY_MAX_BYTES = 8000;
+/** A turn without a timeout input is cancelled after this many seconds: the tool call is never left waiting on an adapter forever. */
+export const ACP_TOOL_DEFAULT_TIMEOUT_SECONDS = 600;
 
 /** Clips a reply to at most ACP_REPLY_MAX_BYTES, on a character boundary, and names the full stream. */
 export function clipReply(text: string, eventsPath: string): string {
@@ -30,6 +32,11 @@ const schema = {
   cwd: z.string().optional().describe('Project directory (default: the server working directory)'),
   mode: z.enum(['run', 'session']).optional().describe('run (default) is one-shot; session keeps the agent session for resume'),
   resume: z.string().optional().describe('Continue this session: its id, its label, or the project last session'),
+  timeout: z
+    .number()
+    .positive()
+    .optional()
+    .describe(`Cancel the turn after this many seconds (default ${ACP_TOOL_DEFAULT_TIMEOUT_SECONDS})`),
 };
 
 const acpRunTool: ToolDef = {
@@ -56,8 +63,11 @@ const acpRunTool: ToolDef = {
         permission: permissionContext(config, false),
         mode: resumed || input.mode === 'session' ? 'session' : 'run',
         ...(resumed ? { resume: resumed } : {}),
+        timeoutMs: Math.round((input.timeout ?? ACP_TOOL_DEFAULT_TIMEOUT_SECONDS) * 1000),
       });
-      return { content: [{ type: 'text', text: clipReply(result.text, result.eventsPath) }] };
+      // A reply that did not end normally (cancelled, refused, max tokens) says so: the text alone reads as a finished answer.
+      const stopped = result.stopReason === 'end_turn' ? '' : `\n[stopped: ${result.stopReason}]`;
+      return { content: [{ type: 'text', text: `${clipReply(result.text, result.eventsPath)}${stopped}` }] };
     } catch (error) {
       return { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true };
     }

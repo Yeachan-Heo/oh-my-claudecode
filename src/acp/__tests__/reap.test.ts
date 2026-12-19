@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { saveSession, type SessionRecord } from '../registry.js';
+import { readSession, saveSession, type SessionRecord } from '../registry.js';
 import { processStartedAt } from '../process-identity.js';
 import { projectWithAlias, runAcp, useAcpEnv } from './support.js';
 
@@ -43,20 +43,52 @@ function running(cwd: string, id: string, fields: Partial<SessionRecord>): Sessi
   };
 }
 
-describe('omc acp doctor --reap', () => {
+/** Kills a stand-in's process group; a group that is already gone is fine. */
+function killGroup(pid: number): void {
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    // already gone
+  }
+}
+
+// The start time of an adapter comes from `ps -o lstart=` (process-identity.ts): without ps the reap cannot tell the stand-ins apart.
+const PS_AVAILABLE = processStartedAt(process.pid) !== undefined;
+
+describe.skipIf(!PS_AVAILABLE)('omc acp doctor --reap', () => {
   useAcpEnv();
 
   it('stops the adapter of a record whose owner is gone and that has not been updated for 15 minutes', async () => {
     const { cwd } = projectWithAlias(['--mode', 'pong']);
     const adapter = adapterStandIn();
-    saveSession(running(cwd, 'acp-orphan', { ownerPid: await deadPid(), adapterPid: adapter, adapterStartedAt: processStartedAt(adapter) }));
+    try {
+      saveSession(running(cwd, 'acp-orphan', { ownerPid: await deadPid(), adapterPid: adapter, adapterStartedAt: processStartedAt(adapter) }));
 
-    const output = await runAcp(['doctor', '--reap', '--cwd', cwd]);
+      const output = await runAcp(['doctor', '--reap', '--cwd', cwd]);
 
-    expect(output).toContain('reaped: acp-orphan');
-    expect(isAlive(adapter)).toBe(false);
-    const after = await runAcp(['sessions', '--cwd', cwd]);
-    expect(after[0]).toContain('\tclosed\t');
+      expect(output).toContain('reaped: acp-orphan');
+      expect(isAlive(adapter)).toBe(false);
+      const after = await runAcp(['sessions', '--cwd', cwd]);
+      expect(after[0]).toContain('\tclosed\t');
+    } finally {
+      killGroup(adapter);
+    }
+  }, 20_000);
+
+  it('keeps the pid of an adapter it cannot identify, does not signal it, and says it is not stopped', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    const adapter = adapterStandIn();
+    try {
+      saveSession(running(cwd, 'acp-unknown', { ownerPid: await deadPid(), adapterPid: adapter }));
+
+      const output = await runAcp(['doctor', '--reap', '--cwd', cwd]);
+
+      expect(output).toContain(`closed, adapter not stopped (pid ${adapter}): acp-unknown`);
+      expect(isAlive(adapter)).toBe(true);
+      expect(readSession(cwd, 'acp-unknown')?.adapterPid).toBe(adapter);
+    } finally {
+      killGroup(adapter);
+    }
   }, 20_000);
 
   it('leaves a record that was updated within 15 minutes', async () => {

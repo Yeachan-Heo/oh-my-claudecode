@@ -29,6 +29,11 @@ export const PENDING_DIR = 'agent-declarations';
 export const PENDING_TTL_MS = 2 * 60_000;
 /** The longest declaration block, in bytes. */
 export const DECLARATION_MAX_BYTES = 4096;
+/**
+ * The largest value one agent_yield call may carry, in bytes of its JSON. Masking and validating a call is bounded by it, so one call
+ * cannot hold the PreToolUse hook for long. A larger value is refused with the reason, and nothing is stored.
+ */
+export const YIELD_VALUE_MAX_BYTES = 256 * 1024;
 /** The fewest and the most steps of a declaration. */
 export const STEPS_MIN = 2;
 export const STEPS_MAX = 8;
@@ -356,6 +361,9 @@ function maskLeaves(value) {
 export function recordYield(omcRoot, sessionId, agentId, input) {
   const file = yieldRecordFile(omcRoot, sessionId, agentId);
   if (!file) return undefined;
+  if (Buffer.byteLength(JSON.stringify(input ?? null), 'utf8') > YIELD_VALUE_MAX_BYTES) {
+    return { refusal: `The agent_yield value is larger than ${YIELD_VALUE_MAX_BYTES} bytes. Yield a smaller value, or write the bulk to a file and yield its path.` };
+  }
   mkdirSync(dirname(file), { recursive: true });
   const locked = withStateFileLockSync(file, () => {
     const record = readYieldRecord(file) ?? emptyRecord(sessionId, agentId);

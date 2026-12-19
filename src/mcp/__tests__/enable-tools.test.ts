@@ -165,6 +165,12 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   it('leaves a group that is disabled out of the instructions', () => {
     expect(optInInstructions({ OMC_ENABLE_TOOLS: 'sqlite', OMC_DISABLE_TOOLS: 'sqlite' })).toBeUndefined();
   });
+
+  it('gives the acp instruction only together with the ACP switch, as it registers acp_run only then', () => {
+    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp' })).toBeUndefined();
+    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1' })).toContain('acp_run');
+    expect(optInInstructions({ OMC_ENABLE_TOOLS: 'acp', OMC_ACP: '1', OMC_DISABLE_TOOLS: 'acp' })).toBeUndefined();
+  });
 });
 
 describe('standalone server start with an unknown group name', () => {

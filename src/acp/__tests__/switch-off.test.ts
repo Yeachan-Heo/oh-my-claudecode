@@ -47,4 +47,16 @@ describe('ACP switch unset (default off)', () => {
     await expect(runAcp(['sessions', '--cwd', cwd])).rejects.toMatchObject({ code: 'ACP_DISABLED' });
     await expect(runAcp(['doctor', '--cwd', cwd, '--reap'])).rejects.toMatchObject({ code: 'ACP_DISABLED' });
   });
+
+  it('doctor <alias> (the --version probe), status, steer, cancel and close reject with ACP_DISABLED and start no adapter', async () => {
+    const { cwd, log } = projectWithAlias(['--mode', 'pong']);
+    delete process.env.OMC_ACP;
+
+    await expect(runAcp(['doctor', 'stub', '--cwd', cwd])).rejects.toMatchObject({ code: 'ACP_DISABLED' });
+    await expect(runAcp(['status', '--cwd', cwd])).rejects.toMatchObject({ code: 'ACP_DISABLED' });
+    await expect(runAcp(['steer', '--cwd', cwd, '--message', 'x'])).rejects.toMatchObject({ code: 'ACP_DISABLED' });
+    await expect(runAcp(['cancel', '--cwd', cwd])).rejects.toMatchObject({ code: 'ACP_DISABLED' });
+    await expect(runAcp(['close', '--cwd', cwd])).rejects.toMatchObject({ code: 'ACP_DISABLED' });
+    expect(existsSync(log)).toBe(false);
+  });
 });

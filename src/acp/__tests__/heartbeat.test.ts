@@ -5,10 +5,17 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readSession, saveSession, type SessionRecord } from '../registry.js';
 import { beatSession } from '../turn.js';
+
+// The record is written through fs.renameSync: the spy shows it, with the real behaviour kept.
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return { ...actual, renameSync: vi.fn(actual.renameSync) };
+});
 
 const OLD = '2000-01-01T00:00:00.000Z';
 
@@ -49,9 +56,11 @@ describe('session heartbeat', () => {
     expect(() => beatSession(cwd, 'acp-missing')).not.toThrow();
   });
 
-  it('saves the record by rename: only the record file remains in the sessions directory', () => {
+  it('saves the record by renaming a complete temporary file over the record path', () => {
+    vi.mocked(fs.renameSync).mockClear();
     saveSession(record);
 
+    expect(fs.renameSync).toHaveBeenCalledWith(expect.stringContaining('.tmp.'), join(sessionsDir, `${record.id}.json`));
     expect(readdirSync(sessionsDir)).toEqual([`${record.id}.json`]);
     expect(readSession(cwd, record.id)?.id).toBe(record.id);
   });

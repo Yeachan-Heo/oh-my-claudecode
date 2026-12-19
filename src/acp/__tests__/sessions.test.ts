@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -6,6 +6,16 @@ import { describe, expect, it } from 'vitest';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { resolveSessionTarget, saveSession, socketPathFor } from '../registry.js';
 import { projectWithAlias, runAcp, useAcpEnv } from './support.js';
+
+/** Polls until the stub has logged the line: the adapter has the prompt (or has asked for permission), not merely a running record. */
+async function waitForLog(log: string, line: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (existsSync(log) && readFileSync(log, 'utf8').includes(line)) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`the stub did not log "${line}"`);
+}
 
 const OLD = '2000-01-01T00:00:00.000Z';
 
@@ -16,16 +26,6 @@ async function deadPid(): Promise<number> {
   return child.pid!;
 }
 
-/** Polls until the project's session list has the label in the given status. */
-async function waitForStatus(cwd: string, label: string, status: string): Promise<void> {
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline) {
-    const lines = await runAcp(['sessions', '--cwd', cwd]);
-    if (lines.some((line) => line.includes(`\t${status}\t${label}\t`))) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(`session ${label} did not reach ${status}`);
-}
 
 describe('omc acp spawn, sessions, steer and cancel (end to end through the stub agent)', () => {
   useAcpEnv();
@@ -64,7 +64,7 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
   it('queues a steer sent during a turn and sends it as the next prompt of the session', async () => {
     const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '2000']);
     const turn = runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
-    await waitForStatus(cwd, 'demo', 'running');
+    await waitForLog(log, 'prompt ping');
     await runAcp(['steer', 'demo', '--cwd', cwd, '--message', 'do X']);
     await turn;
 
@@ -74,7 +74,7 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
   it('cancel ends a turn at once with exit code 130 and answers a held permission request as cancelled', async () => {
     const { cwd, log } = projectWithAlias(['--mode', 'block', '--kind', 'edit'], { permissions: 'ask' });
     const turn = runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
-    await waitForStatus(cwd, 'demo', 'running');
+    await waitForLog(log, 'permission requested');
     const cancelledAt = Date.now();
     await runAcp(['cancel', 'demo', '--cwd', cwd]);
     await turn;
@@ -87,9 +87,9 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
   }, 20_000);
 
   it('cancel ends a turn the adapter does not answer after the grace period', async () => {
-    const { cwd } = projectWithAlias(['--mode', 'pong', '--delay-ms', '5000']);
+    const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '5000']);
     const turn = runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
-    await waitForStatus(cwd, 'demo', 'running');
+    await waitForLog(log, 'prompt ping');
     const cancelledAt = Date.now();
     await runAcp(['cancel', 'demo', '--cwd', cwd]);
     await turn;
@@ -142,9 +142,9 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
   });
 
   it('cancel ends a turn even while a control connection stays open and sends nothing', async () => {
-    const { cwd } = projectWithAlias(['--mode', 'pong', '--delay-ms', '3000']);
+    const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '3000']);
     const turn = runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
-    await waitForStatus(cwd, 'demo', 'running');
+    await waitForLog(log, 'prompt ping');
     const socket = createConnection(socketPathFor(cwd, resolveSessionTarget(cwd, 'demo').id));
     try {
       await new Promise((resolve, reject) => {
@@ -158,6 +158,17 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
     }
 
     expect(process.exitCode).toBe(130);
+  }, 20_000);
+
+  it('holds the stop-signal handlers only while a session turn runs', async () => {
+    const { cwd, log } = projectWithAlias(['--mode', 'pong', '--delay-ms', '1500']);
+    const before = process.listenerCount('SIGTERM');
+    const turn = runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
+    await waitForLog(log, 'prompt ping');
+
+    expect(process.listenerCount('SIGTERM')).toBe(before + 1);
+    await turn;
+    expect(process.listenerCount('SIGTERM')).toBe(before);
   }, 20_000);
 
   it('steer with no running turn fails with ACP_SESSION_IDLE', async () => {

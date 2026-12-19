@@ -47,7 +47,7 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
-import { acpCommand } from './commands/acp.js';
+import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -1721,6 +1721,10 @@ if (hookArg) {
   // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
   // and child processes inherit VITEST from the parent vitest worker, which
   // would cause the CLI to silently exit with no output.
+  // `omc acp` actions are async and reject with AcpError: a one-line report instead of a stack. Any other rejection stays fatal.
+  process.on('unhandledRejection', (error) => {
+    if (!reportAcpError(error)) throw error;
+  });
   try {
     program.parse();
   } catch (error) {

@@ -5,7 +5,7 @@
  *   {"op":"cancel"}              cancel the turn (session/cancel)
  */
 import { existsSync, unlinkSync } from 'node:fs';
-import { createConnection, createServer, type Server } from 'node:net';
+import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { AcpError } from './jsonrpc.js';
 
 export type ControlRequest = { op: 'steer'; text: string } | { op: 'cancel' };
@@ -19,10 +19,32 @@ export interface ControlServer {
   close(): Promise<void>;
 }
 
-/** Listens on the socket path for one turn; the path is removed when the server closes. */
+/** A socket that a live server answers on: a turn of this session is running. */
+function isLive(path: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const probe = createConnection(path);
+    probe.once('connect', () => {
+      probe.destroy();
+      resolve(true);
+    });
+    probe.once('error', () => resolve(false));
+  });
+}
+
+/**
+ * Listens on the socket path for one turn; the path is removed when the server closes. A socket file that a live server still answers
+ * on is not taken over: the session has a running turn (ACP_SESSION_BUSY). Close destroys the connections still open, so a client that
+ * sends nothing cannot hold the close.
+ */
 export async function listenControl(path: string, handlers: ControlHandlers): Promise<ControlServer> {
-  if (existsSync(path)) unlinkSync(path);
+  if (existsSync(path)) {
+    if (await isLive(path)) throw new AcpError('ACP_SESSION_BUSY', `ACP_SESSION_BUSY: a turn is already listening on ${path}`);
+    unlinkSync(path);
+  }
+  const sockets = new Set<Socket>();
   const server: Server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
     let buffered = '';
     socket.setEncoding('utf8');
     socket.on('data', (chunk: string) => {
@@ -45,6 +67,7 @@ export async function listenControl(path: string, handlers: ControlHandlers): Pr
           if (existsSync(path)) unlinkSync(path);
           resolve();
         });
+        for (const socket of sockets) socket.destroy();
       }),
   };
 }

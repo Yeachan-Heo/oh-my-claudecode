@@ -303,6 +303,16 @@ describe("main Stop: host background_tasks and session_crons decide (OMC_BG_JOBS
     expect(output.suppressOutput).toBe(true);
     expect(output.decision).toBeUndefined();
   });
+
+  it("with the switch off, a stale HUD entry still silences the stop, and the host job list is not read", () => {
+    activeTeam(f);
+    staleHudJob(f);
+
+    const output = runStop(f, { background_tasks: [{ id: "b9", type: "shell", status: "running", command: "npm test" }], session_crons: [] }, {});
+
+    expect(output.continue).toBe(true);
+    expect(output.decision).toBeUndefined();
+  });
 });
 
 describe("team loop: stalled waiters (OMC_BG_JOBS_GATE=1)", () => {

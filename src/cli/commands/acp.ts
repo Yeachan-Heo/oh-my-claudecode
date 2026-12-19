@@ -16,6 +16,17 @@ import { AcpError } from '../../acp/jsonrpc.js';
 /** Exit code of a turn that was cancelled (SIGINT convention). */
 const EXIT_CANCELLED = 130;
 
+/**
+ * Prints an ACP failure as one line on stderr and sets exit code 1. Returns false for any other error, which the caller keeps.
+ * Every async `omc acp` action rejects with AcpError on a failure; the CLI entry hands those rejections here.
+ */
+export function reportAcpError(error: unknown): boolean {
+  if (!(error instanceof AcpError)) return false;
+  console.error(`${error.code}: ${error.message}`);
+  process.exitCode = 1;
+  return true;
+}
+
 interface SpawnOptions {
   cwd: string;
   task: string;
@@ -26,8 +37,14 @@ interface SpawnOptions {
   timeout?: string;
 }
 
+/** --timeout in seconds: a positive number, otherwise ACP_CONFIG_INVALID (a typo must not mean no limit). */
 function turnTimeoutMs(timeout: string | undefined): number | undefined {
-  return timeout ? Number(timeout) * 1000 : undefined;
+  if (timeout === undefined) return undefined;
+  const seconds = Number(timeout);
+  if (timeout.trim() === '' || !Number.isFinite(seconds) || seconds <= 0) {
+    throw new AcpError('ACP_CONFIG_INVALID', `--timeout must be a positive number of seconds, got "${timeout}"`);
+  }
+  return Math.round(seconds * 1000);
 }
 
 async function spawnTurn(alias: string | undefined, options: SpawnOptions): Promise<void> {
@@ -148,8 +165,11 @@ export function acpCommand(): Command {
     .action(async (alias: string | undefined, options: { cwd: string; reap?: boolean }) => {
       assertAcpEnabled();
       if (options.reap) {
-        const reaped = await reapOrphans(options.cwd);
+        const { reaped, unstopped } = await reapOrphans(options.cwd);
         console.log(`reaped: ${reaped.length > 0 ? reaped.join(', ') : 'none'}`);
+        for (const entry of unstopped) {
+          console.log(`closed, adapter not stopped (pid ${entry.pid}): ${entry.id}`);
+        }
         return;
       }
       const config = loadAcpConfig(options.cwd);

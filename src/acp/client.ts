@@ -90,6 +90,28 @@ export interface OpenOptions {
   env?: NodeJS.ProcessEnv;
   onUpdate(params: unknown): void;
   permission: PermissionContext;
+  /** Limit for the spawn and the initialize handshake: the turn's timeout, so a silent adapter cannot block the start. */
+  timeoutMs?: number;
+}
+
+/**
+ * Rejects with ACP_TURN_TIMEOUT when the promise does not settle within ms. Undefined ms means no limit. The timer is cleared on settle.
+ */
+export function withDeadline<T>(promise: Promise<T>, ms: number | undefined, what: string): Promise<T> {
+  if (ms === undefined) return promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new AcpError('ACP_TURN_TIMEOUT', `ACP turn exceeded ${ms} ms while waiting for ${what}`)), ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
+/** The error with the tail of the adapter's stderr appended, when the error came from the adapter stream and the tail is not empty. */
+export function withAdapterStderr(error: unknown, stderr: string): unknown {
+  const tail = stderr.trim();
+  if (!(error instanceof AcpError) || tail === '' || error.code === 'ACP_TURN_TIMEOUT') return error;
+  if (error.message.includes('(adapter stderr:')) return error;
+  return new AcpError(error.code, `${error.message} (adapter stderr: ${tail})`);
 }
 
 interface InitializeResult {
@@ -109,6 +131,8 @@ export class AcpConnection {
 
   static async open(options: OpenOptions): Promise<AcpConnection> {
     const env = options.env ?? process.env;
+    // Read before the spawn: an invalid limit (ACP_CONFIG_INVALID) must not leave an adapter running.
+    const limit = maxMessageBytes(env);
     const child = spawn(options.spec.command, options.spec.args, {
       cwd: options.cwd,
       env: adapterEnv(options.spec.envAllow, env),
@@ -133,9 +157,8 @@ export class AcpConnection {
         onNotification: (method, params) => {
           if (method === 'session/update') options.onUpdate(params);
         },
-        onFatal: () => signalAdapter(child, 'SIGTERM'),
       },
-      maxMessageBytes(env),
+      limit,
     );
     // A command that cannot start (ENOENT, EACCES) emits 'error' and never 'spawn'. Without a listener that 'error' is an uncaught
     // exception that ends the host process. The listener fails the peer; the spawn outcome below is awaited before initialize is sent.
@@ -148,14 +171,22 @@ export class AcpConnection {
     });
     try {
       // Waits for the outcome of the spawn: stdout can end before 'error' is emitted, and that must not be the reported reason.
-      await new Promise<void>((resolve, reject) => {
-        child.once('spawn', () => resolve());
-        child.once('error', (error) => reject(failure(error)));
-      });
-      const init = (await peer.request('initialize', {
-        protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      })) as InitializeResult;
+      await withDeadline(
+        new Promise<void>((resolve, reject) => {
+          child.once('spawn', () => resolve());
+          child.once('error', (error) => reject(failure(error)));
+        }),
+        options.timeoutMs,
+        'the adapter to start',
+      );
+      const init = (await withDeadline(
+        peer.request('initialize', {
+          protocolVersion: PROTOCOL_VERSION,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        }),
+        options.timeoutMs,
+        'initialize',
+      )) as InitializeResult;
       return new AcpConnection(
         child,
         peer,
@@ -166,6 +197,7 @@ export class AcpConnection {
       );
     } catch (error) {
       signalAdapter(child, 'SIGKILL');
+      if (error instanceof AcpError && error.code === 'ACP_TURN_TIMEOUT') throw error;
       const reason = error instanceof Error ? error.message : String(error);
       const tail = stderrTail.trim();
       throw new AcpError('ACP_ADAPTER_FAILED', tail ? `${reason} (adapter stderr: ${tail})` : reason);
@@ -174,6 +206,11 @@ export class AcpConnection {
 
   get pid(): number | undefined {
     return this.child.pid;
+  }
+
+  /** Stops the adapter's process group at once, without waiting: for a signal handler, which cannot await. */
+  stopNow(): void {
+    signalAdapter(this.child, 'SIGTERM');
   }
 
   async newSession(cwd: string): Promise<string> {

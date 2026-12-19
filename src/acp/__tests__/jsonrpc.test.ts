@@ -17,7 +17,6 @@ function peerWith(onNotification: () => void, onRequest: () => Promise<unknown> 
     {
       onRequest: async () => onRequest(),
       onNotification: () => onNotification(),
-      onFatal: () => undefined,
     },
     0,
   );

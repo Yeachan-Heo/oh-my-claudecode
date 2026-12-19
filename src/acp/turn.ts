@@ -9,16 +9,26 @@ import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import type { AcpAgentSpec } from './config.js';
-import { AcpConnection } from './client.js';
+import { AcpConnection, withAdapterStderr, withDeadline } from './client.js';
 import { listenControl, type ControlServer } from './control.js';
 import { AcpError } from './jsonrpc.js';
 import type { PermissionContext } from './permissions.js';
 import { processStartedAt } from './process-identity.js';
-import { readSession, saveSession, socketPathFor, touch, type SessionRecord } from './registry.js';
+import {
+  claimSessionTurn,
+  isPidAlive,
+  readSession,
+  saveSession,
+  socketPathFor,
+  touch,
+  type SessionRecord,
+} from './registry.js';
 
 /** After a cancel the adapter gets this long to answer the prompt before the turn ends anyway. */
 const CANCEL_GRACE_MS = 1000;
 const HEARTBEAT_MS = 60_000;
+/** Signals that end the owner process. The adapter has its own process group, so the terminal does not reach it: the turn stops it. */
+const STOP_SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 export interface TurnOptions {
   alias: string;
@@ -26,7 +36,7 @@ export interface TurnOptions {
   cwd: string;
   task: string;
   model?: string;
-  /** Cancels the prompt after this many milliseconds and fails the turn with ACP_TURN_TIMEOUT. */
+  /** Cancels the prompt after this many milliseconds and fails the turn with ACP_TURN_TIMEOUT. Also bounds the start (spawn, initialize, session). */
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   permission: PermissionContext;
@@ -58,10 +68,18 @@ export function eventsPathFor(cwd: string, id: string): string {
 export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
   const cwd = resolve(options.cwd);
   const resume = options.resume;
+  const isSession = options.mode === 'session';
   if (resume?.status === 'closed') throw new AcpError('ACP_SESSION_CLOSED', `ACP_SESSION_CLOSED: session ${resume.id} is closed`);
-  if (resume?.status === 'running') throw new AcpError('ACP_SESSION_BUSY', `ACP_SESSION_BUSY: session ${resume.id} has a running turn`);
+  // A running record names its owner: only a live owner makes the session busy. A dead owner leaves a stale record, which resumes.
+  if (resume?.status === 'running' && resume.ownerPid !== undefined && isPidAlive(resume.ownerPid)) {
+    throw new AcpError('ACP_SESSION_BUSY', `ACP_SESSION_BUSY: session ${resume.id} has a running turn`);
+  }
   if (resume && !resume.agentSessionId) {
     throw new AcpError('ACP_RESUME_UNSUPPORTED', `ACP_RESUME_UNSUPPORTED: session ${resume.id} has no agent session to continue`);
+  }
+  if (isSession && process.platform === 'win32') {
+    // The control socket is a file path, which Node on Windows does not accept for IPC: refused before the adapter starts.
+    throw new AcpError('ACP_PLATFORM_UNSUPPORTED', 'ACP_PLATFORM_UNSUPPORTED: session mode needs a POSIX host (its control socket is a file path)');
   }
   const now = new Date().toISOString();
   const base: SessionRecord = resume ?? {
@@ -75,7 +93,8 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
     updatedAt: now,
   };
   const eventsPath = eventsPathFor(cwd, base.id);
-  const isSession = options.mode === 'session';
+  // The exclusive claim is what makes two turns of one session impossible; the status check above only gives the clearer error.
+  const releaseClaim = claimSessionTurn(cwd, base.id);
 
   let text = '';
   const queue: string[] = [];
@@ -89,6 +108,15 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
   let connection: AcpConnection | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let stopReason: string | undefined;
+  const onSignal = (signal: NodeJS.Signals) => {
+    // Stops the adapter at once (this handler cannot await), records the turn as ended, then lets the signal end the process.
+    connection?.stopNow();
+    if (connection) recordTurnEnd(cwd, base, isSession, `interrupted by ${signal}`);
+    releaseClaim();
+    for (const stop of STOP_SIGNALS) process.off(stop, onSignal);
+    process.kill(process.pid, signal);
+  };
+  for (const stop of STOP_SIGNALS) process.on(stop, onSignal);
   try {
     connection = await AcpConnection.open({
       spec: options.spec,
@@ -104,10 +132,11 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
         }
       },
       permission: options.permission,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     });
     const sessionId = resume
-      ? await connection.resumeSession(resume.agentSessionId!, cwd)
-      : await connection.newSession(cwd);
+      ? await withDeadline(connection.resumeSession(resume.agentSessionId!, cwd), options.timeoutMs, 'session/resume')
+      : await withDeadline(connection.newSession(cwd), options.timeoutMs, 'session/new');
     const adapterStartedAt = connection.pid !== undefined ? processStartedAt(connection.pid) : undefined;
     const running: SessionRecord = {
       ...base,
@@ -139,7 +168,7 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
         },
       });
     }
-    if (options.model) await connection.setModel(sessionId, options.model);
+    if (options.model) await withDeadline(connection.setModel(sessionId, options.model), options.timeoutMs, 'session/set_model');
 
     stopReason = await promptWithLimits(connection, sessionId, options.task, cancelled, options.timeoutMs);
     while (queue.length > 0 && !cancelRequested) {
@@ -149,12 +178,17 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
     // Set in the same synchronous step as the queue check: a steer after this point is refused.
     accepting = false;
     return { text, stopReason, record: running, eventsPath };
+  } catch (error) {
+    // A failure after the adapter started carries its stderr: the reason is usually there.
+    throw connection ? withAdapterStderr(error, connection.stderr) : error;
   } finally {
     accepting = false;
     if (heartbeat) clearInterval(heartbeat);
     await control?.close();
     await connection?.close();
     if (connection) recordTurnEnd(cwd, base, isSession, stopReason);
+    releaseClaim();
+    for (const stop of STOP_SIGNALS) process.off(stop, onSignal);
   }
 }
 
