@@ -13,6 +13,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'co-change', maxBytes: 6000 },
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'screenpipe', maxBytes: 4096 },
+  { name: 'webchat', maxBytes: 1400 },
 ];
 
 describe('manual-only skill contract', () => {

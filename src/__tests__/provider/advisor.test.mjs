@@ -364,6 +364,20 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     const w1 = require('../../../scripts/provider/lib/advisor-input.cjs').verifyPath('.credentials.json', TMP);
     check(w1.refusal && w1.refusal.includes('credential pattern'), js(w1));
   });
+  it('(K11w) verifyPath with the Windows separators: a path under the worktree is read; a protected component, a key file or a path outside is refused', () => {
+    const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const win = require('node:path').win32;
+    const base = 'C:\\repo';
+    // realpath on Windows returns backslash paths; the injected realpath returns the path it is given
+    const verify = (raw) => inputLib.verifyPath(raw, base, { realpathFn: (p) => p, pathApi: win });
+    check(verify('src\\a.ts').real === 'C:\\repo\\src\\a.ts', js(verify('src\\a.ts')));
+    check(verify('c:\\repo\\src\\a.ts').real !== undefined, js(verify('c:\\repo\\src\\a.ts')));
+    check(/component \.git/.test(verify('.git\\config').refusal ?? ''), js(verify('.git\\config')));
+    check(/component/.test(verify('C:\\repo\\.GIT\\config').refusal ?? ''), js(verify('C:\\repo\\.GIT\\config')));
+    check(/component/.test(verify('.claude\\settings.json').refusal ?? ''), js(verify('.claude\\settings.json')));
+    check(/key file/.test(verify('keys\\.env').refusal ?? ''), js(verify('keys\\.env')));
+    check(/outside the worktree/.test(verify('..\\outside.txt').refusal ?? ''), js(verify('..\\outside.txt')));
+  });
 
   // ===== Journal of explicit advice and cost (OMC_PROVIDER_ADVISOR_JOURNAL=1; off by default) =====
   const journalOn = (extra = {}) => ({ OMC_TEAM_WORKER: 'job-0002', OMC_PROVIDER_ADVISOR_JOURNAL: '1', ...extra });
