@@ -98,6 +98,22 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
 
 </How_To_Use>
 
+## Iron Law
+
+```text
+NO STORY COMPLETE WITHOUT CHECKPOINT EVIDENCE AND A CLEAN FINAL GATE
+```
+
+## Rationalization table
+
+| Excuse | Reality |
+|--------|---------|
+| "The story works, so I can mark it complete now" | A story completes only through `checkpoint` with evidence. |
+| "The final review had only minor notes" | A finding without a criterion or evidence is a caveat. A finding that cites one blocks the round: record it with `record-review-blockers`. |
+| "The /goal snapshot is obvious, I can skip it" | The checkpoint carries the `--claude-goal-json` snapshot, which OMC checks for consistency. |
+| "I can start another story while this one is blocked" | Only one story is active. Resume or finish it before starting another. |
+| "The ledger does not matter, I know what is done" | The ledger is the durable state across sessions. Record every event. |
+
 <Important_Limitations>
 - The shell cannot invoke or mutate Claude Code `/goal` state. `omc ultragoal` only persists durable artifacts and prints instructions that the active Claude agent reads and acts on in-session.
 - Snapshots passed via `--claude-goal-json` are model-supplied proof of the active `/goal` state; OMC validates them for textual consistency with the plan's expected objective and ledger event, but it cannot independently observe Claude `/goal` state. They do not satisfy the PreToolUse `/goal` guard, which requires an actual active `/goal` — a host-injected snapshot or the native `/goal` the user set in-session.
@@ -110,3 +126,10 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
 - **Session id source:** OMC_SESSION_ID env var wins in CLI contexts; hook payload data.session_id wins in hook contexts.
 - **Plan id (when applicable):** Two runs in the same workspace will conflict on shared plan artifacts. Use distinct session IDs (the hook payload session_id is already isolated per Claude Code session), or pass `--plan-id` to keep parallel ultragoal runs on separate ledgers.
 - **Parallel verdict:** supported (each session writes its own session-scoped state)
+
+## Terminal State
+
+```text
+This phase is complete ONLY when `omc ultragoal status` ends with `ultragoal: DONE (all stories resolved)`.
+Then invoke `verify` to check the aggregate `/goal` condition against current evidence before reporting completion.
+```

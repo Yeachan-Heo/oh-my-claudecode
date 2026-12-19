@@ -11,6 +11,12 @@ change it is judging.
 This is the canonical review workflow. `ai-slop-cleaner` is an opt-in lane
 within it.
 
+## Iron Law
+
+```text
+NO FINDING REPORTED WITHOUT A VERIFIED FAILURE SCENARIO
+```
+
 ## Goal
 Find what is actually wrong, ranked by severity, with enough detail to act on.
 
@@ -45,6 +51,16 @@ Keep each sub-agent brief under ~400 words and pointed at one axis. Aggregate wi
 - Advisory by default — review informs, it does not gate. Hard gates (release,
   security, destructive operations) stay separate and fail closed.
 
+## Rationalization table
+
+| Excuse | Reality |
+|--------|---------|
+| "This is only style, it does not matter" | No finding is reported without a verified failure scenario. |
+| "It looks wrong, I will flag it without checking" | Verify before reporting. A plausible finding that does not reproduce is noise. |
+| "The author obviously meant this" | Check intent against the task, spec, or ticket, and quote its source line. |
+| "I will fix it myself to save time" | Review never authors the change it judges. Hand the fix back to the author. |
+| "Everything is severe, so rank it high" | State severity honestly; do not pad the list to look thorough. |
+
 ## Output
 - Findings, most-severe first, each with file, line, and concrete failure scenario
 - What was checked and found clean
@@ -55,3 +71,10 @@ Keep each sub-agent brief under ~400 words and pointed at one axis. Aggregate wi
 Before finalizing the review, check the existing merged OMC `qualityGates["omc-review"]` entries (project stage entries replace the user list; see `docs/quality-gates-configuration.md`). If there are no entries, do not call `omc quality-gates list`, spawn gate tasks, or add a Quality Gates section or gate records to the review output. If there is at least one entry, call `omc quality-gates list --stage omc-review --json` and show every validation error. For each available gate, spawn one independent Claude Code `Task` that loads the named skill from `resolvedPath`, reviews the same changes, and returns `VERDICT: PASS` or `VERDICT: BLOCK` plus findings. Use the configured model override when present; do not pass another reviewer's output to the gate. Reuse the same gate lane if the change is revised and reviewed again.
 
 When gates are configured, record `{ gate, mode, verdict }` for each gate in a Quality Gates section of the review output. Unresolved skills are `gate_unavailable` with a visible warning, never PASS; they do not fail the review stage. A blocking `BLOCK` makes the overall result `REQUEST CHANGES`; advisory results are informational and never block.
+
+## Terminal State
+
+```text
+This phase is complete ONLY when every finding has file, line, severity and a failure scenario, or the result states no findings, and every configured gate has a verdict.
+Then invoke `verify` to prove any fix against the same scenario, only when there are findings to fix. With no findings, report and stop. Do not author the fix from here.
+```
