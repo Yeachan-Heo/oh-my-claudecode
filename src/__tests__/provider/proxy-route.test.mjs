@@ -5,7 +5,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
@@ -82,7 +82,7 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
   }
 
   // A case: profile "acme" with a key file, the router section given (or none), and the module that reads route-config.json.
-  function newCase(name, router) {
+  function newCase(name, router, models = MODELS) {
     counter++;
     const dir = join(tmp.dir, `${name}-${counter}`);
     mkdirSync(join(dir, 'home'), { recursive: true });
@@ -114,7 +114,7 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
       '};',
       '',
     ].join('\n'));
-    const profile = { baseUrl: 'https://llm.acme.example/v1', accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: keyFile } }], models: MODELS };
+    const profile = { baseUrl: 'https://llm.acme.example/v1', accounts: [{ id: 'main', label: 'main', type: 'api-key', key: { file: keyFile } }], models };
     if (router !== undefined) profile.router = { enabled: true, module: c.moduleFile, virtualModels: [VIRTUAL], timeoutMs: 1000, ...router };
     writeFileSync(c.file, `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: profile } }, null, 2)}\n`, { mode: 0o600 });
     c.env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: c.file };
@@ -138,12 +138,12 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
   }
 
   // Client request through the gateway. The body is a string (sent as it is) or an object.
-  function post(port, body, session = 'sess-1', path = '/v1/messages') {
+  function post(port, body, session = 'sess-1', path = '/v1/messages', method = 'POST') {
     const payload = typeof body === 'string' ? body : JSON.stringify(body);
     const headers = { 'content-type': 'application/json', authorization: 'Bearer client-placeholder' };
     if (session !== null) headers['x-claude-code-session-id'] = session;
     return new Promise((done, fail) => {
-      const req = http.request({ host: '127.0.0.1', port, method: 'POST', path, headers }, (res) => {
+      const req = http.request({ host: '127.0.0.1', port, method, path, headers }, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => done({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
@@ -328,5 +328,115 @@ describe.skipIf(process.platform === 'win32')('gateway request routing (router.*
     expect(failed.text).toBe('{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}');
     const direct = await post(port, JSON.stringify({ model: 'acme-large', max_tokens: 8, messages: [{ role: 'user', content: 'x' }] }), 'sess-e3');
     expect(direct.text).toBe('{"type":"message","model":"acme-small"}');
+  });
+
+  it('(a) a router profile without models.haiku routes: the haiku tier takes the sonnet id', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('nohaiku', {}, { opus: MODELS.opus, sonnet: MODELS.sonnet, default: 'sonnet' });
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, fake.url);
+    expect((await post(port, JSON.stringify(text('hi')))).status).toBe(200);
+    expect(routeLog(c)[0].models).toEqual({ opus: 'acme-large', sonnet: 'acme-large', haiku: 'acme-large' });
+  });
+
+  it('(b) a routed request asks the provider for an uncompressed answer', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('identity', {});
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, fake.url);
+    expect((await post(port, JSON.stringify(text('hi')))).status).toBe(200);
+    expect(fake.seen[0].headers['accept-encoding']).toBe('identity');
+  });
+
+  it('(c) a session state file older than the state TTL is deleted when the gateway starts; a fresh one stays', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('prune', {});
+    setRoute(c, { model: 'acme-small' });
+    let port = await startGateway(c, fake.url);
+    expect((await post(port, JSON.stringify(text('a')), 'sess-old')).status).toBe(200);
+    expect((await post(port, JSON.stringify(text('b')), 'sess-new')).status).toBe(200);
+    const old = join(c.stateDir, 'route', 'sess-old.json');
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 3600_000);
+    utimesSync(old, eightDaysAgo, eightDaysAgo);
+    await run(['stop', '--state-dir', c.stateDir], c.env);
+    port = await startGateway(c, fake.url);
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(join(c.stateDir, 'route', 'sess-new.json'))).toBe(true);
+  });
+
+  it('(c) the route journal moves to one previous file when it passes its size cap', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('journal', {});
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, fake.url);
+    expect((await post(port, JSON.stringify(text('one')), 'sess-j')).status).toBe(200);
+    const file = join(c.stateDir, 'route', 'journal.jsonl');
+    writeFileSync(file, `${'x'.repeat(1023)}\n`.repeat(9 * 1024));
+    expect((await post(port, JSON.stringify(text('two')), 'sess-j')).status).toBe(200);
+    expect(statSync(`${file}.1`).size).toBeGreaterThan(8 * 1024 * 1024);
+    expect(journal(c)).toHaveLength(1);
+  });
+
+  it('(a) OMC_PROVIDER_ROUTER=1 applies to the main profile only: a fallback profile without a router still starts', async () => {
+    const c = newCase('fallback-env', { enabled: false });
+    const doc = JSON.parse(readFileSync(c.file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, fallbackProfile: 'backup' };
+    doc.profiles.backup = {
+      baseUrl: 'https://llm.acme.example/v1',
+      accounts: [{ id: 'gamma', label: 'gamma', type: 'api-key', key: { file: join(c.dir, 'fake.key') } }],
+      models: MODELS,
+      stateDir: join(c.dir, 'state-backup'),
+      accountPool: { enabled: true },
+    };
+    writeFileSync(c.file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    c.env = { ...c.env, OMC_PROVIDER_ROUTER: '1' };
+    const started = await run(['start', '--profile', 'acme', '--state-dir', c.stateDir, '--port', '0', '--client-token', 'none'], c.env);
+    expect(started.code, started.err).toBe(0);
+    gateways.push(async () => { await run(['stop', '--state-dir', c.stateDir], c.env); });
+  });
+
+  it('(a) router.enabled false leaves a virtual model id unchanged; OMC_PROVIDER_ROUTER=1 turns the router on for one run', async () => {
+    const fake = await fakeProvider();
+    const body = `{"model":"${VIRTUAL}","messages":[{"role":"user","content":"hi"}]}`;
+    const off = newCase('disabled', { enabled: false });
+    setRoute(off, { model: 'acme-small' });
+    const offPort = await startGateway(off, fake.url);
+    expect((await post(offPort, body)).status).toBe(200);
+    expect(fake.seen[0].body).toBe(body);
+    expect(routeLog(off)).toHaveLength(0);
+
+    const on = newCase('env-switch', { enabled: false });
+    setRoute(on, { model: 'acme-small' });
+    on.env = { ...on.env, OMC_PROVIDER_ROUTER: '1' };
+    const onPort = await startGateway(on, fake.url);
+    expect((await post(onPort, body)).status).toBe(200);
+    expect(fake.seen[1].body).toBe(body.replace(`"${VIRTUAL}"`, '"acme-small"'));
+    expect(routeLog(on)).toHaveLength(1);
+  });
+
+  it('(f) a virtual model id on another path or method, and any other model, reach the provider unchanged and the module is not called', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('paths', {});
+    setRoute(c, { model: 'acme-small' });
+    const port = await startGateway(c, fake.url);
+    const virtual = JSON.stringify(text('count'));
+    expect((await post(port, virtual, 'sess-p', '/v1/messages/count_tokens')).status).toBe(200);
+    expect(fake.seen.at(-1).url).toBe('/v1/messages/count_tokens');
+    expect(fake.seen.at(-1).body).toBe(virtual);
+    expect((await post(port, virtual, 'sess-p', '/v1/messages', 'GET')).status).toBe(200);
+    expect(fake.seen.at(-1).method).toBe('GET');
+    expect(fake.seen.at(-1).body).toBe(virtual);
+    const other = JSON.stringify({ model: 'acme-large', max_tokens: 16, messages: [{ role: 'user', content: 'x' }] });
+    expect((await post(port, other, 'sess-p')).status).toBe(200);
+    expect(fake.seen.at(-1).body).toBe(other);
+    expect(routeLog(c)).toHaveLength(0);
+    const health = await new Promise((done, fail) => {
+      http.get({ host: '127.0.0.1', port, path: '/health' }, (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => done(Buffer.concat(chunks).toString('utf8')));
+      }).on('error', fail);
+    });
+    expect(JSON.parse(health).routes).toBe(0);
   });
 });

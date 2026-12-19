@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile } from './_helpers.mjs';
 
@@ -126,6 +127,7 @@ function sessionStart(payload, { cwd, env }) {
 const hitsOf = (state, method, path) => state.hits.filter((h) => h.method === method && h.path === path);
 const digestOf = (out) => out.match(/snapshot digest: ([0-9a-f]{64})/)?.[1];
 const taskOf = (out) => out.match(/task ([0-9a-f]{16})/)?.[1];
+const errorLine = (customId, message) => JSON.stringify({ custom_id: customId, response: null, error: { code: 'invalid_request_error', message } });
 const outputLine = (customId, { content = '', finish = 'stop', status = 200 } = {}) => JSON.stringify({
   id: `req_${customId}`,
   custom_id: customId,
@@ -164,6 +166,24 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const outFile = `file-out-${id}`;
     state.outputs[outFile] = `${lines.join('\n')}\n`;
     Object.assign(state.batches[id], { status: 'completed', output_file_id: outFile });
+  };
+  // Ends a batch without an output file (failed, expired, cancelled), or with only an error file (lines null, errors given).
+  const endWith = (id, status, { lines = null, errors = null } = {}) => {
+    const batch = state.batches[id];
+    batch.status = status;
+    if (lines !== null) {
+      batch.output_file_id = `file-out-${id}`;
+      state.outputs[batch.output_file_id] = `${lines.join('\n')}\n`;
+    }
+    if (errors !== null) {
+      batch.error_file_id = `file-err-${id}`;
+      state.outputs[batch.error_file_id] = `${errors.join('\n')}\n`;
+    }
+  };
+  const submitIn = async (root, name, body) => {
+    writeFileSync(join(root, name), `${JSON.stringify(body, null, 2)}\n`);
+    const dry = await run(['run', name, '--dry-run'], { cwd: root, env });
+    return run(['run', name, '--expect', digestOf(dry.stdout)], { cwd: root, env });
   };
 
   beforeAll(async () => {
@@ -337,5 +357,215 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const on = await sessionStart(payload, { cwd: project, env: sessionEnv });
     expect(on?.systemMessage).toMatch(/task [0-9a-f]{16}: 1 delivered/);
     expect(readFileSync(join(project, 'session/s.md'), 'utf8')).toBe('S-OUT');
+  });
+
+  it('a batch that ends without an output file settles its items: failed, expired, cancelled, and completed with only an error file', async () => {
+    const endings = [['failed', {}], ['expired', {}], ['cancelled', {}], ['completed', { errors: [errorLine('e#1', 'bad line')] }]];
+    for (const [index, [status, ending]] of endings.entries()) {
+      const real = await submit(`plan-end-${index}.json`, plan([{ id: 'e', source: 'a.md', target: `ends/${index}.md` }]));
+      expect(real.status).toBe(0);
+      const task = taskOf(real.stdout);
+      endWith(lastBatch(), status, ending);
+      const out = await run(['collect', task], { cwd: project, env });
+      expect(out.status, status).toBe(0);
+      expect(out.stdout, status).toContain('1 failed');
+      const listed = await run(['list'], { cwd: project, env });
+      expect(listed.stdout, status).toMatch(new RegExp(`${task}\\s+collected`));
+      expect(existsSync(join(project, `ends/${index}.md`)), status).toBe(false);
+    }
+  });
+
+  it('results: tool_calls, function_call, content_filter and an unknown finish reason are not delivered; an error line or a status other than 200 is errored', async () => {
+    const ids = ['t', 'f', 'c', 'u', 'e', 's'];
+    const real = await submit('plan-mix.json', plan(ids.map((id) => ({ id, source: 'a.md', target: `mix/${id}.md` }))));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    complete(lastBatch(), [
+      outputLine('t#1', { content: 'T-OUT', finish: 'tool_calls' }),
+      outputLine('f#1', { content: 'F-OUT', finish: 'function_call' }),
+      outputLine('c#1', { content: 'C-OUT', finish: 'content_filter' }),
+      outputLine('u#1', { content: 'U-OUT', finish: 'surprise' }),
+      errorLine('e#1', 'bad line'),
+      outputLine('s#1', { content: 'S-OUT', status: 500 }),
+    ]);
+    const out = await run(['collect', task], { cwd: project, env });
+    expect(out.status).toBe(0);
+    expect(out.stdout).toContain('0 delivered, 6 failed');
+    expect(out.stdout).toContain('stop_reason refusal');
+    expect(out.stdout).toContain('stop_reason tool_use');
+    expect(out.stdout).toContain('stop_reason surprise');
+    expect(out.stdout).toContain('errored: bad line');
+    expect(out.stdout).toContain('errored: HTTP 500');
+    for (const id of ids) expect(existsSync(join(project, `mix/${id}.md`))).toBe(false);
+  });
+
+  it('a held submission is named with --batch on the OpenAI wire: the batch built on its input file is adopted and collected', async () => {
+    state.upload = 'drop';
+    const real = await submit('plan-named.json', plan([{ id: 'w', source: 'a.md', target: 'named/w.md' }]));
+    expect(real.status).toBe(1);
+    const task = taskOf(real.stdout) ?? taskOf(real.stderr);
+    const held = await run(['collect', task], { cwd: project, env });
+    expect(held.stdout).toContain('held');
+    // The console shows the batch the lost upload was meant for: a batch on the uploaded file that carries the item's request.
+    const fileId = Object.keys(state.files).find((id) => state.files[id].includes('"custom_id":"w#1"'));
+    const created = await fetch(`${state.origin}/v1/batches`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ input_file_id: fileId, endpoint: ENDPOINT, completion_window: '24h' }),
+    });
+    const batchId = (await created.json()).id;
+    complete(batchId, [outputLine('w#1', { content: 'W-OUT' })]);
+    const named = await run(['collect', task, '--batch', batchId], { cwd: project, env });
+    expect(named.status, named.stderr).toBe(0);
+    expect(named.stdout).toContain('named for attempt 1');
+    expect(named.stdout).toContain('1 delivered');
+    expect(readFileSync(join(project, 'named/w.md'), 'utf8')).toBe('W-OUT');
+  });
+
+  it('clean --force deletes a settled record after the key changed; without --force the record is kept', async () => {
+    const real = await submit('plan-clean-key.json', plan([{ id: 'k', source: 'a.md', target: 'clean/k.md' }]));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    complete(lastBatch(), [outputLine('k#1', { content: 'K-OUT' })]);
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
+    const rotated = { ...env, [KEY_ENV]: 'sk-rotated-placeholder' };
+    const kept = await run(['clean', task], { cwd: project, env: rotated });
+    expect(kept.status).not.toBe(0);
+    const forced = await run(['clean', task, '--force'], { cwd: project, env: rotated });
+    expect(forced.status, forced.stderr).toBe(0);
+    expect(forced.stdout).toContain('record deleted');
+    expect((await run(['list'], { cwd: project, env })).stdout).not.toMatch(new RegExp(task));
+  });
+
+  it('clean removes the input file of a settled task whose batch is gone from the provider', async () => {
+    const real = await submit('plan-clean-gone.json', plan([{ id: 'g', source: 'a.md', target: 'clean/g.md' }]));
+    expect(real.status).toBe(0);
+    const task = taskOf(real.stdout);
+    const batchId = lastBatch();
+    const inputFile = state.batches[batchId].input_file_id;
+    complete(batchId, [outputLine('g#1', { content: 'G-OUT' })]);
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
+    expect(state.files[inputFile]).toBeDefined();
+    delete state.batches[batchId];
+    const out = await run(['clean', task], { cwd: project, env });
+    expect(out.status, out.stderr).toBe(0);
+    expect(state.files[inputFile]).toBeUndefined();
+  });
+
+  it('collect --all-ready: flag refusals, the project filter and the batch.* environment overrides', async () => {
+    for (const args of [['collect', '--all-ready', '--wait'], ['collect', '--all-ready', '--timeout', '5'], ['collect', '--all-ready', '--batch', 'batch_x'], ['collect', '--project']]) {
+      const refused = await run(args, { cwd: project, env });
+      expect(refused.status, args.join(' ')).not.toBe(0);
+      expect(refused.stderr, args.join(' ')).toMatch(/all-ready|--project/);
+    }
+
+    const projectTwo = join(tmp.dir, 'project-two');
+    mkdirSync(projectTwo, { recursive: true });
+    writeFileSync(join(projectTwo, 'a.md'), 'source a\n');
+    const one = await submit('plan-filter.json', plan([{ id: 'g', source: 'a.md', target: 'filter/g.md' }]));
+    const taskOne = taskOf(one.stdout);
+    complete(lastBatch(), [outputLine('g#1', { content: 'G-OUT' })]);
+    const two = await submitIn(projectTwo, 'plan-other.json', plan([{ id: 'h', source: 'a.md', target: 'two/h.md' }]));
+    const taskTwo = taskOf(two.stdout);
+    complete(lastBatch(), [outputLine('h#1', { content: 'H-OUT' })]);
+
+    const ready = await run(['collect', '--all-ready', '--project'], { cwd: project, env });
+    expect(ready.status).toBe(0);
+    expect(ready.stdout).toContain(`task ${taskOne}`);
+    expect(ready.stdout).not.toContain(taskTwo);
+    expect(readFileSync(join(project, 'filter/g.md'), 'utf8')).toBe('G-OUT');
+    expect(existsSync(join(projectTwo, 'two/h.md'))).toBe(false);
+    expect((await run(['list'], { cwd: project, env })).stdout).toMatch(new RegExp(`${taskTwo}\\s+submitted`));
+
+    const bare = writeProfile(join(tmp.dir, 'bare'), { batch: { wireApi: 'openai-compatible', apiKeyEnv: KEY_ENV } });
+    const overridden = { ...env, OMC_PROVIDER_PROFILES_FILE: bare.file, OMC_BATCH_BASE_URL: `${state.origin}/v1` };
+    const checked = await run(['check'], { cwd: project, env: overridden });
+    expect(checked.status, checked.stderr).toBe(0);
+    expect(checked.stdout).toContain('accepted the key');
+  });
+});
+
+// The OpenAI-compatible wire on its own: a loopback server answers each request with the handler.
+describe('the OpenAI-compatible wire on its own', () => {
+  const openai = createRequire(import.meta.url)('../../../scripts/provider/lib/batch-client-openai.cjs');
+  const UNIT_KEY = 'sk-unit-placeholder';
+  const send = (res, status, body) => {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
+  async function rawServer(handler) {
+    const hits = [];
+    const server = createServer((req, res) => {
+      hits.push({ method: req.method, url: req.url, auth: req.headers.authorization ?? null });
+      handler(req, res, hits.length);
+    });
+    await new Promise((done) => server.listen(0, '127.0.0.1', done));
+    return {
+      origin: `http://127.0.0.1:${server.address().port}`,
+      hits,
+      close: () => new Promise((done) => { server.closeAllConnections(); server.close(() => done()); }),
+    };
+  }
+
+  it('results: a body that stops flowing for longer than the idle limit fails as a WireError', async () => {
+    const srv = await rawServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/jsonl' });
+      res.write(`${outputLine('x#1', { content: 'X' })}\n`);
+      setTimeout(() => res.end(), 1500);
+    });
+    try {
+      await expect(openai.results({ baseUrl: `${srv.origin}/v1`, apiKey: UNIT_KEY, resultsUrl: `${srv.origin}/v1/files/f/content`, idleMs: 200 }))
+        .rejects.toBeInstanceOf(openai.WireError);
+    } finally {
+      await srv.close();
+    }
+  }, 10000);
+
+  it('reads retry a 503 answer: the batch is read again and answered', async () => {
+    const srv = await rawServer((req, res, count) => {
+      if (count === 1) {
+        send(res, 503, { error: { message: 'busy' } });
+        return;
+      }
+      send(res, 200, { id: 'batch_r', status: 'in_progress' });
+    });
+    try {
+      const got = await openai.status({ baseUrl: `${srv.origin}/v1`, apiKey: UNIT_KEY, remoteId: 'batch_r' });
+      expect(srv.hits).toHaveLength(2);
+      expect(got.processingStatus).toBe('in_progress');
+    } finally {
+      await srv.close();
+    }
+  }, 10000);
+
+  it('list follows the after cursor and stops at the first page older than notBefore', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const pages = {
+      '': { data: [{ id: 'b3', created_at: now }, { id: 'b2', created_at: now - 10 }], has_more: true },
+      b2: { data: [{ id: 'b1', created_at: now - 3600 }], has_more: true },
+      b1: { data: [{ id: 'b0', created_at: now - 7200 }], has_more: false },
+    };
+    const srv = await rawServer((req, res) => {
+      const after = new URL(req.url, 'http://x').searchParams.get('after') ?? '';
+      send(res, 200, { object: 'list', ...pages[after] });
+    });
+    try {
+      const batches = await openai.list({ baseUrl: `${srv.origin}/v1`, apiKey: UNIT_KEY, notBefore: (now - 60) * 1000 });
+      expect(batches.map((batch) => batch.remoteId)).toEqual(['b3', 'b2', 'b1']);
+      expect(srv.hits).toHaveLength(2);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('results refuses a results URL on another origin before any request is sent', async () => {
+    const srv = await rawServer((req, res) => send(res, 200, {}));
+    try {
+      await expect(openai.results({ baseUrl: `${srv.origin}/v1`, apiKey: UNIT_KEY, resultsUrl: 'http://elsewhere.example/v1/files/f/content' }))
+        .rejects.toThrow(/endpoint origin/);
+      expect(srv.hits).toHaveLength(0);
+    } finally {
+      await srv.close();
+    }
   });
 });
