@@ -242,7 +242,7 @@ async function promptWithLimits(
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       connection.cancel(sessionId);
-      reject(new AcpError('ACP_TURN_TIMEOUT', `ACP turn exceeded ${timeoutMs} ms`));
+      reject(new AcpError('ACP_TURN_TIMEOUT', `ACP_TURN_TIMEOUT: ACP turn exceeded ${timeoutMs} ms`));
     }, timeoutMs);
   });
   try {

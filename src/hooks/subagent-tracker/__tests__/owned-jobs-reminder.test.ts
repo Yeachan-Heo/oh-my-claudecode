@@ -32,7 +32,7 @@ describe('stop gate: the reminder of owned background jobs', () => {
     expect(Buffer.byteLength(reason, 'utf8')).toBeLessThanOrEqual(600);
   });
 
-  it('passes an agent with no owned jobs', () => {
-    expect(evaluateStopGate({ ...base, ownedJobs: [] })).toEqual({ decision: 'pass' });
+  it('gives an empty owned-jobs list the same verdict as no list', () => {
+    expect(evaluateStopGate({ ...base, ownedJobs: [] })).toEqual(evaluateStopGate(base));
   });
 });

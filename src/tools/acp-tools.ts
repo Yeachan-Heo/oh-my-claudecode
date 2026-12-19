@@ -36,7 +36,7 @@ const schema = {
     .number()
     .positive()
     .optional()
-    .describe(`Cancel the turn after this many seconds (default ${ACP_TOOL_DEFAULT_TIMEOUT_SECONDS})`),
+    .describe(`Seconds (default ${ACP_TOOL_DEFAULT_TIMEOUT_SECONDS})`),
 };
 
 const acpRunTool: ToolDef = {

@@ -80,6 +80,17 @@ export function signalAdapter(
   }
 }
 
+/**
+ * Kills a child that failed to start its session and waits for its exit, so the pid is gone when the error reaches the caller. A child
+ * that never spawned has no pid and no exit to wait for.
+ */
+async function stopChild(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit');
+  signalAdapter(child, 'SIGKILL');
+  await exited;
+}
+
 function killTreeWithTaskkill(pid: number): ChildProcess {
   return spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
 }
@@ -101,7 +112,7 @@ export function withDeadline<T>(promise: Promise<T>, ms: number | undefined, wha
   if (ms === undefined) return promise;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new AcpError('ACP_TURN_TIMEOUT', `ACP turn exceeded ${ms} ms while waiting for ${what}`)), ms);
+    timer = setTimeout(() => reject(new AcpError('ACP_TURN_TIMEOUT', `ACP_TURN_TIMEOUT: ACP turn exceeded ${ms} ms while waiting for ${what}`)), ms);
   });
   return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }
@@ -196,7 +207,7 @@ export class AcpConnection {
         () => stderrTail,
       );
     } catch (error) {
-      signalAdapter(child, 'SIGKILL');
+      await stopChild(child);
       if (error instanceof AcpError && error.code === 'ACP_TURN_TIMEOUT') throw error;
       const reason = error instanceof Error ? error.message : String(error);
       const tail = stderrTail.trim();
