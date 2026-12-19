@@ -6,13 +6,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const hook = join(root, 'scripts', 'persistent-mode.mjs');
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
-const SWITCHES = { OMC_TASK_LIST: '1', OMC_TASK_LIST_STOP: '1' };
+// Gates are read with the switch of gate nodes (OMC_GRAPH_WAITS=1): the hook and the list calls of these tests both read it.
+const SWITCHES = { OMC_TASK_LIST: '1', OMC_TASK_LIST_STOP: '1', OMC_GRAPH_WAITS: '1' };
 const SLOW = 60_000;
 const TODOS = [
   { content: 'Alpha', status: 'completed' },
@@ -23,6 +24,14 @@ const PARTIAL = 'Done with the first part.';
 
 const created: string[] = [];
 let calls = 0;
+
+beforeAll(() => {
+  process.env.OMC_GRAPH_WAITS = '1';
+});
+
+afterAll(() => {
+  delete process.env.OMC_GRAPH_WAITS;
+});
 
 interface Fixture { project: string; home: string; logs: string; claudeConfigDir: string }
 
@@ -211,5 +220,24 @@ describe('task-list Stop reminder', () => {
     const r = String(stop(f, sid, { last: PARTIAL }).reason);
     expect(r).toContain('1 open task (Reminder 1/3)');
     expect(r).toContain('2. Write notes');
+  }, SLOW);
+
+  it('counts a task whose gate failed (a closed pull request, a failed run) as open work', () => {
+    const f = makeFixture();
+    const sid = 'stop-gate-failed';
+    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Merge', status: 'pending', gate: { type: 'gh_pr', number: 7 } }] });
+    // `omc gate check --tasks` found the pull request closed without a merge: the state it writes is 'failed'.
+    const env = { OMC_TASK_LIST_LOG_DIR: f.logs };
+    L.setGateStates(L.listPath(sid, L.MAIN, env) as string, () => 'failed', env);
+    const r = String(stop(f, sid, { last: PARTIAL }).reason ?? '');
+    expect(r).toContain('Reminder 1/3');
+  }, SLOW);
+
+  it('counts a timer gate whose time has come without a gate check', () => {
+    const f = makeFixture();
+    const sid = 'stop-gate-timer';
+    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Publish', status: 'pending', gate: { type: 'timer', until: '2020-01-01T00:00:00Z' } }] });
+    const r = String(stop(f, sid, { last: PARTIAL }).reason ?? '');
+    expect(r).toContain('Reminder 1/3');
   }, SLOW);
 });

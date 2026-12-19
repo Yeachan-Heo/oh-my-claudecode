@@ -486,14 +486,17 @@ describe('omc ultragoal CLI', () => {
 });
 
 describe('omc ultragoal start-next --basis (OMC_QUOTA_HORIZON=1)', () => {
-  const KEYS = ['OMC_QUOTA_HORIZON', 'CLAUDE_SESSION_ID'] as const;
+  // The host sets CLAUDE_CODE_SESSION_ID in Bash commands, and only that variable: the CLI must find the session with it.
+  const KEYS = ['OMC_QUOTA_HORIZON', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_SESSION_ID', 'CLAUDECODE_SESSION_ID'] as const;
   let saved: Record<string, string | undefined>;
   let captured: ReturnType<typeof captureConsole>;
 
   beforeEach(() => {
     saved = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
     process.env.OMC_QUOTA_HORIZON = '1';
-    process.env.CLAUDE_SESSION_ID = 's1';
+    delete process.env.CLAUDE_SESSION_ID;
+    delete process.env.CLAUDECODE_SESSION_ID;
+    process.env.CLAUDE_CODE_SESSION_ID = 's1';
     captured = captureConsole();
     process.exitCode = 0;
   });

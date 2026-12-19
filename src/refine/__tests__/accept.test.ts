@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { baselineOf, judgeRound, recordAssessment, stopReason, type ScoredJudge } from '../accept.js';
 import type { JudgeAssessment } from '../judges.js';
-import { initRun, loadRunRubric } from '../ledger.js';
+import { beginPair, initRun, loadRunRubric } from '../ledger.js';
 
 type Assessment = { pairId: string; sha256: string; judges: JudgeAssessment[] };
 
@@ -99,6 +99,12 @@ describe('recording an assessment', () => {
   let candidate: string;
   let runDir: string;
 
+  // A judge pair is reserved (beginPair) before its assessment is recorded, as the judge command does.
+  const record = (options: Parameters<typeof recordAssessment>[0]) => {
+    beginPair(options.runDir, options.assessment.pairId);
+    return recordAssessment(options);
+  };
+
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'refine-accept-'));
     candidate = join(root, 'candidate.md');
@@ -113,7 +119,7 @@ describe('recording an assessment', () => {
         { provider: 'codex', ok: true, criteria: allScores(3), blockers: [] },
       ],
     };
-    recordAssessment({ runDir, round: 0, candidatePath: candidate, assessment: baseline, guardsPassed: true });
+    record({ runDir, round: 0, candidatePath: candidate, assessment: baseline, guardsPassed: true });
   });
 
   afterEach(() => {
@@ -132,7 +138,7 @@ describe('recording an assessment', () => {
       judges: [{ provider: 'claude', ok: true, criteria: allScores(4), blockers: [] }],
     };
     expect(() =>
-      recordAssessment({ runDir, round: 1, candidatePath: candidate, assessment: one, guardsPassed: true }),
+      record({ runDir, round: 1, candidatePath: candidate, assessment: one, guardsPassed: true }),
     ).toThrow(/two judge/);
   });
 
@@ -146,7 +152,7 @@ describe('recording an assessment', () => {
       ],
     };
     expect(() =>
-      recordAssessment({ runDir, round: 1, candidatePath: candidate, assessment: two, guardsPassed: true }),
+      record({ runDir, round: 1, candidatePath: candidate, assessment: two, guardsPassed: true }),
     ).toThrow(/sha256/);
   });
 
@@ -159,7 +165,7 @@ describe('recording an assessment', () => {
         { provider: 'codex', ok: true, criteria: allScores(4), blockers: [] },
       ],
     };
-    const row = recordAssessment({ runDir, round: 1, candidatePath: candidate, assessment: two, guardsPassed: true });
+    const row = record({ runDir, round: 1, candidatePath: candidate, assessment: two, guardsPassed: true });
     expect(row.targetMet).toBe(true);
     expect(row.kept).toBe(true);
   });
@@ -173,7 +179,7 @@ describe('recording an assessment', () => {
         { provider: 'codex', ok: false, error: 'timeout' },
       ],
     };
-    const row = recordAssessment({ runDir, round: 1, candidatePath: candidate, assessment: incomplete, guardsPassed: true });
+    const row = record({ runDir, round: 1, candidatePath: candidate, assessment: incomplete, guardsPassed: true });
     expect(row.verdict).toBe('incomplete');
     expect(row.kept).toBe(false);
     expect(row.progress).toBe(false);

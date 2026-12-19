@@ -111,6 +111,13 @@ describe("gate node descriptor", () => {
     ).not.toThrow();
   });
 
+  it("rejects a gate whose fixed edge enters a join (a gate result would skip the join's branch accounting)", () => {
+    const input = gateDescriptor();
+    const nodes = [...input.nodes, { id: "join", kind: "join", title: "Join" } as unknown as GraphDescriptorInput["nodes"][number]];
+    const edges = input.edges.map((edge) => (edge.id === "e-wait-next" ? { ...edge, to: "join" } : edge));
+    expect(() => sealGraphDescriptor({ ...input, nodes, edges })).toThrow(/gate node wait must not point at join join/);
+  });
+
   it("rejects a gate with two fixed outgoing edges", () => {
     const input = gateDescriptor();
     const edges = [
