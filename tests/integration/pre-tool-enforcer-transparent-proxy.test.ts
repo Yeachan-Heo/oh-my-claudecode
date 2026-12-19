@@ -67,7 +67,8 @@ describe("pre-tool-enforcer.mjs: loopback proxy of omc --headroom", () => {
     expect(result.status, result.stderr).toBe(0);
     const text = result.stdout.trim();
     if (text === "") return null;
-    const output = JSON.parse(text.split("\n").pop() ?? "{}") as { hookSpecificOutput?: { permissionDecision?: string } };
+    // The hook prints one JSON document, possibly over several lines.
+    const output = JSON.parse(text) as { hookSpecificOutput?: { permissionDecision?: string } };
     return output.hookSpecificOutput?.permissionDecision ?? null;
   }
 
