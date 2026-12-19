@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { isDeepStrictEqual } from 'util';
@@ -259,8 +259,17 @@ function loadRegistryFromDisk(path: string): UnifiedMcpRegistry {
 function ensureParentDir(path: string): void {
   const parent = dirname(path);
   if (!existsSync(parent)) {
-    mkdirSync(parent, { recursive: true });
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
   }
+}
+
+/**
+ * Writes a file that holds MCP entries, which can carry credentials in their args. The file is 0600 before the new
+ * content goes in, so an existing file with a wider mode is never readable by other users while it is written.
+ */
+function writePrivateFileSync(path: string, content: string): void {
+  if (existsSync(path)) chmodSync(path, 0o600);
+  writeFileSync(path, content, { mode: 0o600 });
 }
 
 interface ManagedServerState {
@@ -363,7 +372,7 @@ function bootstrapRegistryFromClaude(settings: Record<string, unknown>, registry
   }
 
   ensureParentDir(registryPath);
-  writeFileSync(registryPath, JSON.stringify(registry, null, 2));
+  writePrivateFileSync(registryPath, JSON.stringify(registry, null, 2));
   return registry;
 }
 
@@ -1214,7 +1223,7 @@ export function syncUnifiedMcpRegistryTargets(
 
   if (claude.changed) {
     ensureParentDir(claudeConfigPath);
-    writeFileSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2));
+    writePrivateFileSync(claudeConfigPath, JSON.stringify(claude.claudeConfig, null, 2));
   }
 
   let codexChanged = false;
@@ -1222,7 +1231,7 @@ export function syncUnifiedMcpRegistryTargets(
   const nextCodexConfig = syncCodexConfigToml(currentCodexConfig, registry);
   if (nextCodexConfig.changed) {
     ensureParentDir(codexConfigPath);
-    writeFileSync(codexConfigPath, nextCodexConfig.content);
+    writePrivateFileSync(codexConfigPath, nextCodexConfig.content);
     codexChanged = true;
   }
 
@@ -1265,7 +1274,7 @@ export function addUnifiedMcpRegistryEntry(
 
   const registryPath = getUnifiedMcpRegistryPath();
   ensureParentDir(registryPath);
-  writeFileSync(registryPath, JSON.stringify({ ...registry, [name]: entry }, null, 2));
+  writePrivateFileSync(registryPath, JSON.stringify({ ...registry, [name]: entry }, null, 2));
 
   return syncUnifiedMcpRegistryTargets({}).result;
 }

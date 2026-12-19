@@ -765,6 +765,7 @@ omc mcp add @owner/server --scope project --yes             # Claude Code projec
 - A server with inputs always runs over stdio; its input values are passed as the `--config` JSON of the Smithery CLI
 - `--input key=value` is repeatable. A missing required input, an unknown key, or a value that does not match its type (number, true/false) stops the command before anything is written
 - Sensitive input values are never printed; they are removed from error output of `claude`
+- A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry, the Claude config and the Codex `config.toml` are written with mode `0600`, and a directory created for them with mode `0700`
 - Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
 - Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
 
