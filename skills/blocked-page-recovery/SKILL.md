@@ -16,7 +16,7 @@ Use this when a page will not fetch: 403 or 429, a Cloudflare "Just a moment..."
 1. Wayback Machine  - archive.org "available" API (snapshot + timestamp)
 2. archive.today    - domain rotation: archive.ph, .md, .li, .is
 3. Jina Reader      - only if JINA_API_KEY is set (live server-side render)
-4. API-first pivot  - same-host API, .json, feed or sitemap (`--pivot`, needs OMC_PAGE_RECOVERY=1)
+4. API-first pivot  - same-host JSON API or .json answer (`--pivot`, needs OMC_PAGE_RECOVERY=1)
 5. Real browser     - the browser tool, the last and most expensive resort
 ```
 
@@ -28,9 +28,15 @@ Run steps 1 to 3 in one shot:
 node "${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs" "<url>" --json
 ```
 
-The script tries each route in order, rejects bad bodies (see "Fake successes"), and prints the first genuine copy with its provenance. Exit code 0 means recovered, 3 means no route worked. The JSON `tried` list holds one `{route, outcome}` entry per attempt (`ok`, `none`, `rate_limited`, `stub`, `too_small`, `error`). On failure `next.pivot` lists the same-host addresses for step 4 and `next.browser` names the browser layer.
+The script tries each route in order, rejects bad bodies (see "Fake successes"), and prints the first genuine copy with its provenance. Exit code 0 means recovered, 3 means no route worked. The JSON `tried` list holds one `{route, outcome}` entry per attempt (`ok`, `none`, `rate_limited`, `stub`, `too_small`, `not_json`, `error`), and `{route: "budget", outcome: "exhausted"}` when the time budget stops the run. On failure `next.pivot` lists the same-host addresses for step 4 and `next.browser` names the browser layer.
 
-Step 4 runs in the same call with `--pivot` and `OMC_PAGE_RECOVERY=1`. It queries at most six same-host addresses, in the order of `next.pivot`, never GraphQL. See [API-first pivot](#api-first-pivot).
+Step 4 is a second call, and only after the user agrees to requests to the blocked site (see Privacy). The user sets `OMC_PAGE_RECOVERY=1` in their own environment; never add it to a command yourself. Without the variable `--pivot` sends nothing:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs" "<url>" --json --pivot
+```
+
+It queries at most six same-host addresses, in the order of `next.pivot`, never GraphQL. See [API-first pivot](#api-first-pivot).
 
 ## Privacy
 
@@ -48,6 +54,7 @@ Every recovered copy carries a provenance. Keep it when you cite:
 |-------|-----------|-------------|
 | Wayback, archive.today | `snapshot` | Cite WITH the snapshot date, for example "as archived 2026-08-01". Never present a snapshot as the live page. |
 | Jina Reader | `live` | A server-side re-render of the live page. Cite it normally. |
+| `api-pivot` | `live` | A same-host JSON answer from the address in `source`. It is an API answer, not the article page: say which address it came from, and never present it as the article. |
 
 If the user needs current data (prices, availability, breaking news), a snapshot is context, not an answer. Say so and state its age.
 
@@ -68,6 +75,8 @@ Bot walls guard the HTML far more than the data behind it. After two or three bl
 - `/api/...`, `/graphql`, or a `.json` variant of the page URL
 - an RSS or Atom feed (`/feed`, `/rss`, or a `<link rel="alternate">` in a copy you recovered)
 - a sitemap (`/sitemap.xml`) that names canonical URLs which may not be gated
+
+A pivot hit must be a JSON object. A 200 HTML page, feed or sitemap is refused with `not_json` and is never recovered as the page. Feeds and sitemaps stay in `next.pivot` as leads: read them and report them as leads, not as the article.
 
 ## Proxy relays: do not use them
 

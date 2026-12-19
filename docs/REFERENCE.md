@@ -1079,7 +1079,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `beads`                   | Persistent task memory with the bd tracker for multi-session work, dependencies and compaction recovery | `/oh-my-claudecode:beads`        |
 | `benchmark-checklist`     | Vet a measured speedup or regression before reporting or acting on it          | `/oh-my-claudecode:benchmark-checklist`     |
 | `blast-radius`            | Map what a change could break beyond the diff; prove safety by running code     | `/oh-my-claudecode:blast-radius`            |
-| `blocked-page-recovery`   | Recover a blocked page (403, 429, paywall) from dated archive copies; `OMC_PAGE_RECOVERY=1` adds a hint after a blocked WebFetch (plugin hooks only; the installer's hook templates do not read it) | `/oh-my-claudecode:blocked-page-recovery`   |
+| `blocked-page-recovery`   | Recover a blocked page (403, 429, paywall) from dated archive copies; `OMC_PAGE_RECOVERY=1` adds a hint after a blocked WebFetch, and also permits `recover-page.mjs --pivot` (same-host requests to the blocked site, at most six). The hint is plugin hooks only; the installer's hook templates do not read it. | `/oh-my-claudecode:blocked-page-recovery`   |
 | `blue-green-deploy`       | Two-colour deploy procedure: read-only preflight, operator-run swap and rollback | `/oh-my-claudecode:blue-green-deploy`       |
 | `bro`                     | Restate the last message in plain language, keeping every fact                  | `/oh-my-claudecode:bro`                     |
 | `browser`                 | Controlled Chrome through Playwright MCP: profiles, shared sessions, dialog guard, doctor | `/oh-my-claudecode:browser`                 |

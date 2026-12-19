@@ -60,6 +60,15 @@ const INTERNAL_SUFFIX = /\.(local|internal|lan|corp|home|home\.arpa|intranet|loc
 const JINA_TITLE_LINE = /^\s*Title:([^\n]*)/;
 const decoder = new TextDecoder();
 
+function isJsonObject(text) {
+  try {
+    const value = JSON.parse(text);
+    return typeof value === 'object' && value !== null;
+  } catch {
+    return false;
+  }
+}
+
 function isHttpUrl(value) {
   try {
     const { protocol } = new URL(value);
@@ -91,13 +100,16 @@ export function refusalReason(url, { allowPrivate = false } = {}) {
   return null;
 }
 
-/** One GET. Its timeout is the route timeout, capped at the time left in the budget (ctx.deadline). */
-async function get(ctx, url, headers = {}) {
+/**
+ * One GET. Its timeout is the route timeout, capped at the time left in the budget (ctx.deadline). `redirect` is 'follow'
+ * for the archive routes; a pivot candidate is requested with 'manual', so a redirect from the blocked host is a reply, not a request.
+ */
+async function get(ctx, url, headers = {}, redirect = 'follow') {
   const left = ctx.deadline - ctx.now();
   try {
     const res = await ctx.fetch(url, {
       headers: { 'user-agent': USER_AGENT, ...headers },
-      redirect: 'follow',
+      redirect,
       signal: globalThis.AbortSignal.timeout(Math.max(1, Math.min(ROUTE_TIMEOUT_MS, left))),
     });
     return { status: res.status, bytes: new Uint8Array(await res.arrayBuffer()), source: res.url || url };
@@ -134,6 +146,8 @@ export function validateBody(bytes, floorKey, targetUrl) {
   // A small page whose only job is bouncing back to the blocked host (the AMP-cache failure mode).
   if (small && REDIRECT_STUB_RE.test(text) && text.includes(new URL(targetUrl).hostname)) return 'stub';
   if (bytes.length < MIN_BODY_BYTES[floorKey]) return 'too_small';
+  // A pivot hit is an API answer. A catch-all host, a feed or a sitemap answers 200 in another format: not a copy.
+  if (floorKey === 'api_pivot' && !isJsonObject(text)) return 'not_json';
   return null;
 }
 
@@ -211,13 +225,14 @@ async function tryJina(url, ctx) {
 
 /**
  * API-first pivot: query the same-host candidates in order. GraphQL is reported
- * but never queried, and at most PIVOT_QUERY_LIMIT requests are sent.
+ * but never queried, and at most PIVOT_QUERY_LIMIT requests are sent. Only a JSON
+ * object is a hit; feeds and sitemaps stay in next.pivot as leads.
  */
 async function tryPivot(candidates, ctx) {
   const queries = candidates.filter((candidate) => new URL(candidate).pathname !== '/graphql').slice(0, PIVOT_QUERY_LIMIT);
   for (const candidate of queries) {
     if (outOfBudget(ctx)) return null;
-    const copy = await get(ctx, candidate);
+    const copy = await get(ctx, candidate, {}, 'manual');
     if (record(ctx, 'api-pivot', 'api_pivot', copy, candidate) === 'ok') return hitOf('api-pivot', 'live', null, copy);
   }
   return null;
@@ -302,6 +317,9 @@ export function pivotCandidates(url, html = '') {
 }
 
 export function provenanceNote(result) {
+  if (result.route === 'api-pivot') {
+    return `NOTE: live API answer from ${result.source}, not the article page. Say so when you cite it.\n`;
+  }
   if (result.provenance !== 'snapshot') return '';
   const date = result.snapshot_date ? ` from ${result.snapshot_date}` : '';
   return `NOTE: archived snapshot${date}, not the live page. Cite it with its date.\n`;

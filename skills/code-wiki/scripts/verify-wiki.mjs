@@ -3,9 +3,10 @@
 // Usage: node verify-wiki.mjs <wiki-dir> [--root REPO]
 //
 // Checks every Markdown page at the top level and in modules/ and diagrams/: each Mermaid block has a known diagram
-// type, a closed fence, balanced brackets and at most 50 distinct node identifiers. Pages in modules/ must cite only
-// existing repository files and lines, and backticked repository paths must exist. README.md must link only existing
-// module pages. .codewiki-state.json must name the repository HEAD in `source_sha`.
+// type and a closed fence; flowchart, graph and stateDiagram blocks have balanced brackets; flowchart and graph blocks
+// have at most 50 distinct node identifiers. Pages in modules/ must cite only existing repository files and lines, and
+// backticked repository paths must exist. Fenced code is not checked, and `host:port` text is not a citation. README.md
+// must link only existing module pages. .codewiki-state.json must name the repository HEAD in `source_sha`.
 // Prints {ok, problems:[{file,line,kind}]} as JSON; exits 1 when a problem is found and 2 on a usage error. `line` is
 // 1-based; 0 means the whole file. Kinds: path_missing, line_out_of_range, mermaid_unterminated, mermaid_unknown_type,
 // mermaid_unbalanced, mermaid_too_many_nodes, module_missing, state_missing, state_invalid, head_unavailable, state_stale.
@@ -34,9 +35,18 @@ const NON_NODE_LINE = /^(subgraph|end|classDef|class|style|linkStyle|click|direc
 const BACKTICK = /`([^`\n]+)`/g;
 // A repository-relative path with at least one directory part and a file extension. `path:line` is left to citations().
 const PATH_TOKEN = /^[\w.@-]+(?:\/[\w.@-]+)+\.[A-Za-z0-9]+$/;
+// Extensions that make `name.ext:digits` a file citation. Without one, `127.0.0.1:8080` is a host address.
+const SOURCE_EXT = /\.(c|cc|cfg|cjs|conf|cpp|cs|css|go|h|hpp|html|ini|java|js|json|jsx|kt|lock|md|mjs|mts|php|py|rb|rs|scss|sh|sql|swift|toml|ts|tsx|txt|xml|ya?ml)$/i;
 const MODULE_LINK = /\]\((modules\/[^)\s]+\.md)\)/g;
 const PAIRS = { '(': ')', '[': ']', '{': '}' };
 const CLOSERS = new Set(Object.values(PAIRS));
+// Only these types use brackets in their own syntax. The others (ER cardinality, async arrows, numbered messages, class
+// members) do not, so their brackets are not checked.
+const BRACKET_TYPE = /^(flowchart|graph|stateDiagram(-v2)?)\b/;
+const FLOW_TYPE = /^(flowchart|graph)\b/;
+// The flowchart asymmetric shape `A>text]`. The identifier must start a word, so `A[x>y]` is not matched.
+const ASYMMETRIC = /(?:^|[\s&])[A-Za-z0-9_]+>[^\]\n]*\]/g;
+const FLOW_ARROW = /-\.->|-\.-|==>|-->|---|==|--|&/g;
 
 function usage() {
   process.stderr.write('usage: verify-wiki.mjs <wiki-dir> [--root REPO]\n');
@@ -76,17 +86,21 @@ function markdownPages(wikiDir) {
   return pages;
 }
 
-// Counts distinct identifiers on node lines. Labels, edge labels, classes and message text are removed first.
+// Counts distinct node identifiers of a flowchart or graph line. Labels, edge labels, class suffixes and arrows are
+// removed first, so their words are not nodes.
 function countNodes(lines) {
   const ids = new Set();
   for (const { text } of lines) {
     const code = text.trim().replace(/%%.*$/, '').trim();
     if (code === '' || NON_NODE_LINE.test(code) || DIAGRAM_TYPE.test(code)) continue;
     const nodes = code
-      .replace(/"[^"]*"/g, '')
-      .replace(/:.*$/, '')
+      .replace(/:::[\w-]+/g, ' ')
+      .replace(/"[^"]*"/g, ' ')
+      .replace(/--\s+[^>-]+?\s+-->/g, ' ')
       .replace(/\|[^|]*\|/g, ' ')
-      .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, ' ');
+      .replace(ASYMMETRIC, ' ')
+      .replace(/\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, ' ')
+      .replace(FLOW_ARROW, ' ');
     for (const match of nodes.matchAll(/[A-Za-z_][\w-]*/g)) ids.add(match[0]);
   }
   return ids.size;
@@ -96,7 +110,7 @@ function countNodes(lines) {
 function unbalancedLine(lines) {
   const stack = [];
   for (const { text, line } of lines) {
-    const code = text.replace(/%%.*$/, '').replace(/"[^"]*"/g, '');
+    const code = text.replace(/%%.*$/, '').replace(/"[^"]*"/g, '').replace(ASYMMETRIC, ' ');
     for (const ch of code) {
       if (Object.hasOwn(PAIRS, ch)) {
         stack.push({ ch, line });
@@ -111,12 +125,15 @@ function unbalancedLine(lines) {
 
 function checkMermaidBlock(file, block, problems) {
   const meaningful = block.body.filter(({ text }) => text.trim() !== '' && !text.trim().startsWith('%%'));
-  if (meaningful.length === 0 || !DIAGRAM_TYPE.test(meaningful[0].text.trim())) {
+  const type = meaningful[0]?.text.trim() ?? '';
+  if (!DIAGRAM_TYPE.test(type)) {
     problems.push({ file, line: block.line, kind: 'mermaid_unknown_type' });
   }
-  const unbalanced = unbalancedLine(block.body);
-  if (unbalanced !== null) problems.push({ file, line: unbalanced, kind: 'mermaid_unbalanced' });
-  if (countNodes(meaningful.slice(1)) > MAX_NODES) {
+  if (BRACKET_TYPE.test(type)) {
+    const unbalanced = unbalancedLine(block.body);
+    if (unbalanced !== null) problems.push({ file, line: unbalanced, kind: 'mermaid_unbalanced' });
+  }
+  if (FLOW_TYPE.test(type) && countNodes(meaningful.slice(1)) > MAX_NODES) {
     problems.push({ file, line: block.line, kind: 'mermaid_too_many_nodes' });
   }
 }
@@ -138,17 +155,36 @@ function checkMermaidFences(file, lines, problems) {
   if (fence?.mermaid) problems.push({ file, line: fence.line, kind: 'mermaid_unterminated' });
 }
 
+// A citation names a file when its path has a directory part or a source or doc extension. `127.0.0.1:8080` and
+// `api.example.com:443` are host addresses, not citations.
+function isFileCitation(path) {
+  return path.includes('/') || SOURCE_EXT.test(path);
+}
+
+// Module pages are checked outside fenced code. A backticked path is repository-root-relative, and it is checked only when
+// its first segment is a directory of the repository, so an example or runtime path such as `dist/index.js` is not reported.
 function checkModulePage(ctx, file, lines, problems) {
+  let fenced = false;
   lines.forEach((text, index) => {
+    if (FENCE.test(text)) {
+      fenced = !fenced;
+      return;
+    }
+    if (fenced) return;
     const line = index + 1;
     for (const match of citations(text)) {
+      if (!isFileCitation(match[1])) continue;
       const kind = citationKind(ctx, match[1], match[2], match[3]);
       if (kind === 'missing-file') problems.push({ file, line, kind: 'path_missing' });
       if (kind === 'line-out-of-range') problems.push({ file, line, kind: 'line_out_of_range' });
     }
     for (const match of text.matchAll(BACKTICK)) {
       const token = match[1];
-      if (PATH_TOKEN.test(token) && resolveRepoFile(ctx.root, token) === null) {
+      if (
+        PATH_TOKEN.test(token) &&
+        isDirectory(join(ctx.root, token.split('/')[0])) &&
+        resolveRepoFile(ctx.root, token) === null
+      ) {
         problems.push({ file, line, kind: 'path_missing' });
       }
     }

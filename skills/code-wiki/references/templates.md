@@ -81,7 +81,9 @@ flowchart TD
 
 ## Key Files
 
-- [`<module>/<file>`](<link>) - <what it does>
+Backticked paths are repository-root-relative, for example `src/auth/login.ts`, not relative to the module.
+
+- [`<repo/relative/path/to/file>`](<link>) - <what it does>
 
 ## Public API
 
