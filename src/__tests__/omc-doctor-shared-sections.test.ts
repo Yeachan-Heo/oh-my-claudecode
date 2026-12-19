@@ -574,8 +574,34 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
       const fix = section('fix-missing-claude-md');
       expect(fix).not.toContain('WebFetch');
       expect(fix).not.toContain('raw.githubusercontent.com');
-      expect(fix).toContain('bash "$(dirname "$(dirname "$S")")/scripts/setup-claude-md.sh" global');
-      expect(fix).toContain('backs up an existing file to `CLAUDE.md.bak-<UTC time>-<pid>` before it changes it');
+      expect(fix).toContain('bash "$(dirname "$(dirname "$S")")/scripts/setup-claude-md.sh" global "$STYLE"');
+      // The guide names the backup as the script makes it: no fixed .bak name; the path comes from the script's output.
+      expect(fix).toContain('backs up an existing file before it changes it');
+      expect(fix).toContain('`Coordinator backup:`');
+      expect(fix).not.toContain('.bak-<UTC time>');
+    });
+
+    // The block runs with its coordinator call replaced by a function that prints the layout style it passes, so the test
+    // sees which style the block picks without running the script.
+    test.skipIf(!posix)('the CLAUDE.md fix keeps a file-split layout: a CLAUDE-omc.md selects preserve, without one the style is overwrite', () => {
+      const block = bashBlocks().find((b) => b.includes('setup-claude-md.sh')) ?? '';
+      expect(block).not.toBe('');
+      const dir = mkdtempSync(path.join(tmpdir(), 'omc-doctor-claude-md-'));
+      const styleOf = () => {
+        const run = spawnSync('bash', ['-c', `bash() { echo "\${@:2}"; }\n${runnable(block)}`], {
+          encoding: 'utf8',
+          timeout: 30_000,
+          env: { ...process.env, CLAUDE_CONFIG_DIR: dir, HOME: dir, USERPROFILE: dir, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: ROOT },
+        });
+        return { status: run.status, out: run.stdout.trim() };
+      };
+      try {
+        expect(styleOf()).toEqual({ status: 0, out: 'global overwrite' });
+        writeFileSync(path.join(dir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n');
+        expect(styleOf()).toEqual({ status: 0, out: 'global preserve' });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     test('the legacy section names the rule once: a destination that does not exist yet, never a fixed .bak name', () => {
