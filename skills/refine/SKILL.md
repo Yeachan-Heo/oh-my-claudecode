@@ -1,6 +1,6 @@
 ---
 name: refine
-description: Point-and-fix loop for a draft plan, code change, prose, visual artifact or PRD. Freezes a rubric profile before the baseline, has a fresh critic score each criterion, lets an executor fix the lowest criterion on a copy, and stops on pass, at the round limit, or after two rounds without aggregate gain. Use when a verdict must rest on per-criterion evidence rather than one opinion.
+description: Point-and-fix loop for a draft plan, code change, prose, visual artifact or PRD. Snapshots the shipped rubric profile at the first scoring call, has a fresh critic score each criterion, lets an executor fix the lowest criterion on a copy, and stops on pass, at the round limit, or after two rounds without aggregate gain. Use when a verdict must rest on per-criterion evidence rather than one opinion.
 argument-hint: "<artifact-path> [--profile plan|code-change|prose-proposal|visual-artifact|general-artifact|prd] [--max-rounds N]"
 disable-model-invocation: true
 metadata:
@@ -12,7 +12,7 @@ metadata:
 
 # Refine
 
-Score an artifact against a rubric that is frozen before the baseline, fix the lowest criterion, and score again. The profiles, the 0-4 scale, the criterion minimum of 3 and the aggregate target of 95 come from `references/rubrics.json`, ported from the claude-octopus refinement rubrics (MIT). The script computes every number; the model never adds the weights.
+Score an artifact against a rubric profile snapshotted at the first scoring call, fix the lowest criterion, and score again. The profiles, the 0-4 scale, the criterion minimum of 3 and the aggregate target of 95 come from `references/rubrics.json`, ported from the claude-octopus refinement rubrics (MIT). The script computes every number; the model never adds the weights.
 
 ## Arguments
 
@@ -28,7 +28,7 @@ Run state lives in `.omc/artifacts/refine/<slug>-<timestamp>/`: `rubric.json`, `
 
 **1. Guards before the baseline.** Choose the checks that can really run: the repository's tests, link checks, rendering at desktop and narrow width, or a user-supplied acceptance command. Record in `guards.md` what was actually run and its result. A missing tool or unavailable source is `unverified`, never `pass`. Label human or model judgments as such.
 
-**2. Baseline score.** Spawn a fresh `oh-my-claudecode:critic` through Task. It gets no history from earlier rounds. It scores each criterion from 0 to 4 with evidence against the anchors, and writes `null` for a criterion it cannot check. Then run the script; its first call freezes the rubric:
+**2. Baseline score.** Spawn a fresh `oh-my-claudecode:critic` through Task. It gets no history from earlier rounds. It scores each criterion from 0 to 4 with evidence against the anchors, and writes `null` for a criterion it cannot check. Then run the script. Its first call writes `rubric.json` and `rubric.lock`, a snapshot of the shipped profile; a later call whose profile differs exits 4. The lock covers only the profile; anchors and scores are not locked:
 
 ```
 node "${CLAUDE_PLUGIN_ROOT}/scripts/rubric-score.mjs" --run-dir <run-dir> --profile <profile> --scores '<json array, one entry per criterion>'
