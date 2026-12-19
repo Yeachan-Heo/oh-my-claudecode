@@ -15,17 +15,19 @@ import { stripLeadingUtf8Bom } from './utf8-bom.mjs';
 const TAG_LINE_MAX = 120;
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 
-/** The line that opens a Read result: [PATH#TAG], at most 120 characters. The path is cut from the left when it is too long. */
+/**
+ * The line that opens a Read result: [PATH#TAG], at most 120 characters. A path that would make the line longer is not cut,
+ * because a cut path names another file. Such a file gets no tag line, like a directory.
+ */
 export function hashlineTagLine(displayPath, text) {
-  const tag = `#${snapshotTag(text)}]`;
-  const room = TAG_LINE_MAX - 1 - tag.length;
-  const path = displayPath.length > room ? displayPath.slice(displayPath.length - room) : displayPath;
-  return `[${path}${tag}`;
+  const line = `[${displayPath}#${snapshotTag(text)}]`;
+  return line.length <= TAG_LINE_MAX ? line : '';
 }
 
 /**
- * The tag line for a Read that the hook sees. '' when the file cannot be read as a regular file of a size that fits, so a
- * Read is never refused by the hook. The tag is taken over the text without a UTF-8 BOM, which is the text edit_file checks.
+ * The tag line for a Read that the hook sees. '' when the file cannot be read as a regular file of a size that fits, or when
+ * its tag line would be too long, so a Read is never refused by the hook. The tag is taken over the text without a UTF-8
+ * BOM, which is the text edit_file checks.
  */
 export function hashlineForRead({ displayPath, filePath }) {
   try {
