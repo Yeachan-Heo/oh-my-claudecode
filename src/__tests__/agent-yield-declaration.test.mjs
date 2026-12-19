@@ -1,10 +1,11 @@
+/* global process */
 /**
  * Declaration of an Agent call (OMC_AGENT_YIELD=1): the omc-yield, omc-steps and omc-workpool blocks of the prompt, the step that is due,
  * the pending record that the subagent start adopts, and the Agent PreToolUse hook (scripts/pre-tool-enforcer.mjs, run for real).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {

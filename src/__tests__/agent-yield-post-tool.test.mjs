@@ -1,3 +1,4 @@
+/* global process, Buffer */
 /**
  * PostToolUse of an Agent call with OMC_AGENT_YIELD=1: the value the subagent yielded is added to the parent's context, at most 4 KB, and
  * nothing is added when the subagent yielded nothing or the switch is off. Runs scripts/post-tool-verifier.mjs for real.

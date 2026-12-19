@@ -1,3 +1,4 @@
+/* global process, Buffer */
 /**
  * Opt-in structured result (OMC_AGENT_YIELD=1): the rules of agent_yield in scripts/lib/agent-yield.mjs (pure), and the PreToolUse
  * hook that checks each call against the declaration of its agent and records it (scripts/pre-tool-enforcer.mjs, run for real).

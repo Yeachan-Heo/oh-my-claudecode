@@ -1,3 +1,4 @@
+/* global process */
 /**
  * Steps and the structured result at the end of a subagent (OMC_AGENT_YIELD=1): a due step goes to the subagent at each SubagentStop, the
  * completion gate holds a declared result that agent_yield has not submitted, and the saved result carries what was yielded.
