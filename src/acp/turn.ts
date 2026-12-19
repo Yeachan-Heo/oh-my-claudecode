@@ -120,10 +120,7 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
       ...(adapterStartedAt !== undefined ? { adapterStartedAt } : {}),
     };
     saveSession(touch(running));
-    heartbeat = setInterval(() => {
-      const latest = readSession(cwd, running.id);
-      if (latest) saveSession(touch(latest));
-    }, HEARTBEAT_MS);
+    heartbeat = setInterval(() => beatSession(cwd, running.id), HEARTBEAT_MS);
     heartbeat.unref();
 
     if (isSession) {
@@ -158,6 +155,19 @@ export async function runAcpTurn(options: TurnOptions): Promise<TurnResult> {
     await control?.close();
     await connection?.close();
     if (connection) recordTurnEnd(cwd, base, isSession, stopReason);
+  }
+}
+
+/**
+ * One liveness beat: rewrites the record's updatedAt. It runs from a timer, where a throw would end the MCP server process, so a failed
+ * beat (a disk error, a record cut short by a concurrent write) is ignored; the turn's end writes the record again.
+ */
+export function beatSession(cwd: string, id: string): void {
+  try {
+    const latest = readSession(cwd, id);
+    if (latest) saveSession(touch(latest));
+  } catch {
+    // Ignored: the beat is only a liveness signal.
   }
 }
 

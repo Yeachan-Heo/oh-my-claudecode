@@ -4,8 +4,9 @@
  * A session has no daemon. Its record says whether a turn is running (status running, with the adapter and owner
  * pids and the control socket); between turns it is idle and the next turn resumes the agent session.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { AcpError } from './jsonrpc.js';
 
@@ -56,8 +57,9 @@ export function socketPathFor(cwd: string, id: string): string {
   return path;
 }
 
+/** Writes the record atomically: a concurrent reader (the heartbeat, another omc acp command) never sees a truncated file. */
 export function saveSession(record: SessionRecord): void {
-  writeFileSync(join(sessionsDir(record.cwd), `${record.id}.json`), `${JSON.stringify(record, null, 2)}\n`);
+  atomicWriteJsonSync(join(sessionsDir(record.cwd), `${record.id}.json`), record);
 }
 
 export function readSession(cwd: string, id: string): SessionRecord | undefined {

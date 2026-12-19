@@ -1246,7 +1246,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
 }
 
 // Opt-in structured result (OMC_AGENT_YIELD=1): after an Agent call that returned, the value its subagent yielded through agent_yield is
-// added to the context of the parent, at most 4 KB, with the way to read the saved report (agent_result, OMC_AGENT_RESULT=1). The record is
+// added to the context of the parent, at most 4 KB, with the way to read the full value (agent_result with structured: true, OMC_AGENT_RESULT=1). The record is
 // the one the PreToolUse hook wrote (scripts/lib/agent-yield.mjs). Undefined when the subagent yielded nothing or the switch is off.
 const AGENT_YIELD_CONTEXT_MAX_BYTES = 4096;
 
@@ -1263,10 +1263,11 @@ async function agentYieldMessage(toolName, data, rawResponse, directory) {
     const json = JSON.stringify(structured);
     const truncated = Buffer.byteLength(json, 'utf8') > AGENT_YIELD_CONTEXT_MAX_BYTES;
     const value = truncated ? json.slice(0, AGENT_YIELD_CONTEXT_MAX_BYTES) : json;
+    // The full value is read back only through agent_result, which exists with OMC_AGENT_RESULT=1; without it the cut is final.
     const saved = process.env.OMC_AGENT_RESULT === '1'
-      ? ` The full report is saved: read it with agent_result (id ${agentId}).`
+      ? ` The full result is saved: read it with agent_result (id ${agentId}, structured: true).`
       : '';
-    return `Structured result of agent ${agentId} (agent_yield): ${value}${truncated ? ' ...(cut; the record holds the rest)' : ''}${saved}`;
+    return `Structured result of agent ${agentId} (agent_yield): ${value}${truncated ? ' ...(cut)' : ''}${saved}`;
   } catch {
     return undefined;
   }

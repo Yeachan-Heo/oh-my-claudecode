@@ -3521,6 +3521,8 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
 }
 
 function evaluateAcpRunGuard(toolName, data, stateDir) {
+  // Off unless OMC_ACP=1: without the switch no omc acp_run tool exists, and a foreign tool of the same name is not ours to refuse.
+  if (process.env.OMC_ACP !== '1') return null;
   if (!ACP_RUN_TOOL_RE.test(toolName ?? '')) return null;
   let reason = null;
   if (data?.permission_mode === 'plan') {

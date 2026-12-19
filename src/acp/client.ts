@@ -42,11 +42,35 @@ export function adapterEnv(
   return out;
 }
 
-/** Signals the adapter's process group (POSIX) or the adapter alone where groups do not exist. */
-export function signalAdapter(child: ChildProcess, signal: NodeJS.Signals): void {
+/**
+ * Stops the adapter's whole process tree. On POSIX the adapter's process group is signalled. Windows has no process group, and the adapter
+ * is started through cmd.exe (shell: true): a kill of that shell leaves the adapter and its children running. There taskkill /T /F ends the
+ * tree, and the plain kill of the shell is only the fallback when taskkill cannot run or fails.
+ */
+export function signalAdapter(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+  platform: NodeJS.Platform = process.platform,
+  spawnTaskkill: (pid: number) => ChildProcess = killTreeWithTaskkill,
+): void {
   if (child.pid === undefined) return;
+  if (platform === 'win32') {
+    const killer = spawnTaskkill(child.pid);
+    const fallback = () => {
+      try {
+        child.kill(signal);
+      } catch {
+        // The process is already gone.
+      }
+    };
+    killer.on('error', fallback);
+    killer.on('exit', (code) => {
+      if (code !== 0) fallback();
+    });
+    return;
+  }
   try {
-    process.kill(process.platform === 'win32' ? child.pid : -child.pid, signal);
+    process.kill(-child.pid, signal);
   } catch {
     try {
       child.kill(signal);
@@ -54,6 +78,10 @@ export function signalAdapter(child: ChildProcess, signal: NodeJS.Signals): void
       // The process is already gone.
     }
   }
+}
+
+function killTreeWithTaskkill(pid: number): ChildProcess {
+  return spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
 }
 
 export interface OpenOptions {
