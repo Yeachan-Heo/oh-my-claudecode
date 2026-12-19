@@ -84,11 +84,10 @@ describe('maskJevState: the options of a command line that carry a credential, b
   it('has the rows it says it has', () => {
     expect(rows.map((row) => row.opt)).toEqual([
       '--password', '--passwd', '--pass', '--token', '--secret', '--api-key', '--apikey', '--access-token', '--auth-token', '--client-secret', '--http-password', '--ftp-password', '--proxy-password', '--oauth2-bearer', '--cookie',
-      '--user', '--proxy-user', '-u', '-U', '-b', '-p', '-p', '-a',
+      '--user', '--proxy-user', '-u', '-U', '-b', '-p', '-a',
     ]);
-    expect(Object.keys(PROGRAMS)).toEqual(['mysql', 'curl', 'redis-cli', 'login']);
-    expect(PROGRAMS.login).toEqual(['login']);
-    expect(PROGRAMS.mysql).toEqual(['mysql', 'mysqldump', 'mysqladmin', 'mariadb', 'sshpass']);
+    expect(Object.keys(PROGRAMS)).toEqual(['password', 'curl', 'redis-cli']);
+    expect(PROGRAMS.password).toEqual(['mysql', 'mysqldump', 'mysqladmin', 'mariadb', 'sshpass', 'login']);
   });
 
   describe.each(rows.map((row) => [row.opt, row]))('%s', (_opt, row) => {
@@ -284,15 +283,15 @@ describe('maskJevState: random commands, each with one option, against the table
   const seeded = (seed) => () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
   const KEY = 'Zq7xK9mW';
   // [a program as written, its kind]
-  const programs = [['mysql', 'mysql'], ['mysqldump', 'mysql'], ['mariadb', 'mysql'], ['sshpass', 'mysql'], ['curl', 'curl'], ['redis-cli', 'redis-cli'], ['MYSQL.EXE', 'mysql'], ['/usr/bin/curl', 'curl'], ['docker exec db mysql', 'mysql'], ['tool', ''], ['sh -c', '']];
+  const programs = [['mysql', 'password'], ['mysqldump', 'password'], ['mariadb', 'password'], ['sshpass', 'password'], ['docker login', 'password'], ['curl', 'curl'], ['redis-cli', 'redis-cli'], ['MYSQL.EXE', 'password'], ['/usr/bin/curl', 'curl'], ['docker exec db mysql', 'password'], ['tool', ''], ['sh -c', '']];
   // [the option written out with a value builder, the kind of program it needs]. A builder gets a value maker: (prefix, plain) => text
   const options = [
     [(v) => `-u ${v('u:')}`, ''], [(v) => `-u${v('u:')}`, ''], [(v) => `-u=${v('u:')}`, ''], [(v) => `--user ${v('u:')}`, ''], [(v) => `--user=${v('u:')}`, ''], [(v) => `--USER=${v('u:')}`, ''],
     [(v) => `-sSu ${v('u:')}`, ''], [(v) => `-sSu${v('u:')}`, ''], [(v) => `-U ${v('u:')}`, 'curl'], [(v) => `--proxy-user ${v('u:')}`, ''],
-    [(v) => `-p ${v('')}`, 'mysql'], [(v) => `-p${v('')}`, 'mysql'], [(v) => `-sNp${v('')}`, 'mysql'], [(v) => `-a ${v('')}`, 'redis-cli'], [(v) => `-a${v('')}`, 'redis-cli'],
+    [(v) => `-p ${v('')}`, 'password'], [(v) => `-p${v('')}`, 'password'], [(v) => `-sNp${v('')}`, 'password'], [(v) => `-a ${v('')}`, 'redis-cli'], [(v) => `-a${v('')}`, 'redis-cli'],
     [(v) => `--password ${v('')}`, ''], [(v) => `--password=${v('')}`, ''], [(v) => `--token ${v('')}`, ''], [(v) => `--api-key=${v('')}`, ''], [(v) => `--ftp-password ${v('')}`, ''],
     [(v) => `-H "Authorization: Bearer ${v('', true)}"`, ''], [(v) => `-H 'Authorization: Basic ${v('', true)}'`, ''], [(v) => `Authorization: Digest a="b", c="${v('', true)}"`, ''],
-    [(v) => `'-u' '${v('u:', true)}'`, ''], [(v) => `"-p" "${v('', true)}"`, 'mysql'], [(v) => `"--user=${v('u:', true)}"`, ''],
+    [(v) => `'-u' '${v('u:', true)}'`, ''], [(v) => `"-p" "${v('', true)}"`, 'password'], [(v) => `"--user=${v('u:', true)}"`, ''],
   ];
   const fill = ['-v', '-e "select 1; select 2"', '-h host', '-P 3306', '--port=22', 'db', 'x', '--', "-H 'A: b'"];
   const values = [(p) => `${p}${KEY}`, (p) => `'${p}a b ${KEY}'`, (p) => `"${p}a ${KEY}"`, (p) => `${p}a\\ ${KEY}`, (p) => `${p}'x'${KEY}`];

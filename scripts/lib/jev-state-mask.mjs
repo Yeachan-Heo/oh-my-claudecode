@@ -209,15 +209,14 @@ const PAIR_VALUE = new Set(['value', 'parameter_value']);
 // A long name is read in any case, a short letter is case sensitive (`-U` is not `-u`, and `-P` of mysql takes a port). `value` is 'all'
 // (the value is the credential) or 'user' (`name:password`: the password, the part after the first colon, is). `program`: the option
 // is a credential only after a program of this kind in the same command (in an array: before it in the list; in text: before it in
-// the same command, which a new line, `|`, `;` or `&` outside quotes ends), as -p is for the mysql family and sshpass, and for `login` (the
-// password after -p of docker login, podman login, helm registry login, oc login and skopeo login; ssh -p is not). `flags` are the short flags
-// of the program that take no value and may stand before the letter in a cluster.
+// the same command, which a new line, `|`, `;` or `&` outside quotes ends), as -p is for the programs that take the password after it: the
+// mysql family, sshpass and the `login` subcommand (docker login, podman login, helm registry login, oc login, skopeo login; ssh -p is
+// not). `flags` are the short flags of the program that take no value and may stand before the letter in a cluster.
 // To know another option, add a row here: both paths and the grid test (src/__tests__/jev-state-mask-options.test.mjs) take it from it.
 export const PROGRAMS = Object.freeze({
-  mysql: Object.freeze(['mysql', 'mysqldump', 'mysqladmin', 'mariadb', 'sshpass']),
+  password: Object.freeze(['mysql', 'mysqldump', 'mysqladmin', 'mariadb', 'sshpass', 'login']),
   curl: Object.freeze(['curl']),
   'redis-cli': Object.freeze(['redis-cli']),
-  login: Object.freeze(['login']), // the subcommand of docker, podman, helm, oc and skopeo that takes a password after -p
 });
 const CURL_FLAGS = '0123469aBfgGhiIjJklLMnNOpqRsSvVZ#';
 const MYSQL_FLAGS = '?ABbCcEfGHiILnNoqrstTUvVwWX';
@@ -227,8 +226,7 @@ export const CREDENTIAL_OPTIONS = Object.freeze([
   { letter: 'u', flags: CURL_FLAGS, value: 'user' },
   { letter: 'U', flags: CURL_FLAGS, value: 'user', program: 'curl' },
   { letter: 'b', flags: CURL_FLAGS, value: 'all', program: 'curl' },
-  { letter: 'p', flags: MYSQL_FLAGS, value: 'all', program: 'mysql' },
-  { letter: 'p', flags: '', value: 'all', program: 'login' },
+  { letter: 'p', flags: MYSQL_FLAGS, value: 'all', program: 'password' },
   { letter: 'a', flags: '', value: 'all', program: 'redis-cli' },
 ].map(Object.freeze));
 
