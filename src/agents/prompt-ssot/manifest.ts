@@ -11,7 +11,7 @@ import type { PromptSsotManifest } from './types.js';
 
 export const PROMPT_SSOT_MANIFEST: PromptSsotManifest = {
   schemaVersion: 1,
-  sourceRevision: '2026-12-18.1',
+  sourceRevision: '2026-12-19.1',
   requiredSections: ['policy/operating-principles', 'safety/hard-boundaries', 'policy/autonomy'],
   projections: [
     {

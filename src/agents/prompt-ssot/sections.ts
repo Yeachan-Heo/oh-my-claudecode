@@ -39,7 +39,7 @@ export const PROMPT_SECTIONS: readonly PromptSection[] = [
     owner: 'prompt-ssot-owner',
     version: 1,
     body: `## Autonomy
-Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask only for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth.`,
+Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask only for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth. Skills that define their own approval gates take precedence over this block.`,
   },
   {
     id: 'policy/delegation-rules',

@@ -1,15 +1,15 @@
 <!-- PROMPT-SSOT:GENERATED
 schemaVersion: 1
 projection: coordinator
-sourceRevision: 2026-12-18.1
+sourceRevision: 2026-12-19.1
 overlay.provider: none
 overlay.modelTier: none
-sha256: c6069789dc62947c82c18dec16ae377f902e573c9f5908736091af04967c83a4
+sha256: f1fdf43226a9e4b23027a3401906c452c26627da1184573d68197defdbb462e6
 Regenerate: npm run prompt-ssot:build. Do not edit by hand.
 -->
 
 ## Autonomy
-Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask only for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth.
+Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask only for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth. Skills that define their own approval gates take precedence over this block.
 
 ## Cancellation
 Cancel an execution mode when work is done and verified, or when blocked and unable to proceed.

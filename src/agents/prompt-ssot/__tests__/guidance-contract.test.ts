@@ -22,6 +22,19 @@ function section(id: string): string {
   return found.body;
 }
 
+function docsBlock(tag: string): string {
+  const docs = readFileSync(join(root, 'docs', 'CLAUDE.md'), 'utf8');
+  const open = `<${tag}>`;
+  const start = docs.indexOf(open);
+  const end = docs.indexOf(`</${tag}>`);
+  if (start === -1 || end === -1) throw new Error(`missing <${tag}> block in docs/CLAUDE.md`);
+  return docs.slice(start + open.length, end);
+}
+
+function normalise(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
 describe('guidance contract', () => {
   it('declares policy/autonomy as a required policy section', () => {
     const autonomy = PROMPT_SECTIONS.find((s) => s.id === 'policy/autonomy');
@@ -55,5 +68,16 @@ describe('guidance contract', () => {
     expect(autonomy).toContain('Outcome first:');
     const verification = docs.slice(docs.indexOf('<verification>'), docs.indexOf('</verification>'));
     expect(verification).toContain(LOOP_SENTENCE);
+  });
+
+  it('keeps the docs/CLAUDE.md autonomy block equal to the policy/autonomy section', () => {
+    const heading = /^## Autonomy\s*/;
+    expect(section('policy/autonomy')).toMatch(heading);
+    const policy = section('policy/autonomy').replace(heading, '');
+    expect(normalise(docsBlock('autonomy'))).toBe(normalise(policy));
+  });
+
+  it('keeps the docs/CLAUDE.md autonomy block free of ALWAYS, NEVER and MUST', () => {
+    expect(docsBlock('autonomy')).not.toMatch(/\b(ALWAYS|NEVER|MUST)\b/);
   });
 });
