@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, sym
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { encodeBackup } from '../../../features/backup/format.js';
+import { encodeBackup, sha256Hex } from '../../../features/backup/format.js';
 import { PART_BYTES } from '../../../features/backup/constants.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import {
@@ -39,6 +39,33 @@ function editRecord(text: string, number: number, edit: (record: Record<string, 
     return JSON.stringify(record);
   });
   return `${lines.join('\n')}\n`;
+}
+
+/** The lines of an archive text, without the final newline. */
+function linesOf(text: string): string[] {
+  return text.trimEnd().split('\n');
+}
+
+/**
+ * Recomputes every record's `prev` link and the seal from the lines as they are, so that the only
+ * broken check in the archive is the one the test edited.
+ */
+function rechain(lines: string[]): string {
+  const header = lines[0] ?? '';
+  const out = [header];
+  let prev = sha256Hex(header);
+  let records = 0;
+  for (const line of lines.slice(1)) {
+    const record = JSON.parse(line) as Record<string, unknown>;
+    if (record.kind === 'seal') continue;
+    records++;
+    record.prev = prev;
+    const next = JSON.stringify(record);
+    out.push(next);
+    prev = sha256Hex(next);
+  }
+  out.push(JSON.stringify({ kind: 'seal', records, chain_sha256: prev }));
+  return `${out.join('\n')}\n`;
 }
 
 function write(path: string, content: string | Buffer): void {
@@ -108,6 +135,7 @@ describe('omc backup', () => {
       const config = files.get('omc-config/omc-config.json')?.toString('utf8') ?? '';
       expect(config).toContain('"botToken": "[redacted]"');
       expect(config).not.toContain('123:abc');
+      expect(logged).toContain(`state_root ${omcRoot}`);
       expect(logged.some((line) => line.startsWith('archive_sha256 '))).toBe(true);
     });
 
@@ -161,6 +189,16 @@ describe('omc backup', () => {
       expect(decodeFiles(readFileSync(file, 'utf8')).has('link.md')).toBe(false);
     });
 
+    it('fails and writes nothing when the state root does not exist', async () => {
+      const missing = join(root, 'missing-central');
+
+      const { code, file } = await exportTo('absent.ndjson', { env: { OMC_STATE_DIR: missing } });
+
+      expect(code).toBe(1);
+      expect(existsSync(file)).toBe(false);
+      expect(errored.join('\n')).toMatch(/no state files under .*missing-central/);
+    });
+
     it('refuses to overwrite an existing archive', async () => {
       expect((await exportTo('once.ndjson')).code).toBe(0);
 
@@ -191,6 +229,8 @@ describe('omc backup', () => {
   });
 
   describe('verify', () => {
+    const header = { createdAt: '2026-12-18T00:00:00.000Z', omcVersion: '0.0.0', projectId: 'p' };
+
     async function exportedArchive(): Promise<string> {
       const { code, file } = await exportTo('archive.ndjson');
       expect(code).toBe(0);
@@ -240,6 +280,84 @@ describe('omc backup', () => {
 
       expect(await backupVerifyCommand(file, { expectedSha256: '0'.repeat(64) })).toBe(1);
       expect(errored.join('\n')).toMatch(/expected value/);
+    });
+
+    it('rejects a record removed from the middle of the chain', async () => {
+      const lines = linesOf(await exportedArchive());
+      lines.splice(2, 1);
+
+      expect(await backupVerifyCommand(writeArchive('dropped.ndjson', `${lines.join('\n')}\n`))).toBe(1);
+      expect(errored.join('\n')).toMatch(/record 2 prev mismatch/);
+    });
+
+    it('rejects two records swapped in the chain', async () => {
+      const lines = linesOf(await exportedArchive());
+      [lines[2], lines[3]] = [lines[3] ?? '', lines[2] ?? ''];
+
+      expect(await backupVerifyCommand(writeArchive('swapped.ndjson', `${lines.join('\n')}\n`))).toBe(1);
+      expect(errored.join('\n')).toMatch(/record 2 prev mismatch/);
+    });
+
+    it('rejects a seal whose chain hash differs from the last record', async () => {
+      const lines = linesOf(await exportedArchive());
+      const seal = JSON.parse(lines[lines.length - 1] ?? '') as Record<string, unknown>;
+      seal.chain_sha256 = '0'.repeat(64);
+      lines[lines.length - 1] = JSON.stringify(seal);
+
+      expect(await backupVerifyCommand(writeArchive('seal-chain.ndjson', `${lines.join('\n')}\n`))).toBe(1);
+      expect(errored.join('\n')).toMatch(/seal chain mismatch/);
+    });
+
+    it('rejects a seal whose record count differs from the records', async () => {
+      const lines = linesOf(await exportedArchive());
+      const seal = JSON.parse(lines[lines.length - 1] ?? '') as Record<string, unknown>;
+      seal.records = Number(seal.records) + 1;
+      lines[lines.length - 1] = JSON.stringify(seal);
+
+      expect(await backupVerifyCommand(writeArchive('seal-count.ndjson', `${lines.join('\n')}\n`))).toBe(1);
+      expect(errored.join('\n')).toMatch(/seal record count mismatch/);
+    });
+
+    it('rejects a record that follows the seal', async () => {
+      const lines = linesOf(await exportedArchive());
+
+      expect(await backupVerifyCommand(writeArchive('after-seal.ndjson', `${lines.join('\n')}\n${lines[1] ?? ''}\n`))).toBe(1);
+      expect(errored.join('\n')).toMatch(/seal is not the last line/);
+    });
+
+    it('rejects a file whose last part is missing at the seal', async () => {
+      const text = encodeBackup(header, [{ path: 'big.bin', mode: 0o644, data: randomBytes(PART_BYTES + 10) }]).text;
+      const lines = linesOf(text);
+      lines.splice(2, 1);
+
+      expect(await backupVerifyCommand(writeArchive('missing-part.ndjson', rechain(lines)))).toBe(1);
+      expect(errored.join('\n')).toMatch(/file big\.bin is missing parts/);
+    });
+
+    it('rejects parts that are out of order', async () => {
+      const text = encodeBackup(header, [{ path: 'big.bin', mode: 0o644, data: randomBytes(PART_BYTES + 10) }]).text;
+      const lines = linesOf(text);
+      [lines[1], lines[2]] = [lines[2] ?? '', lines[1] ?? ''];
+
+      expect(await backupVerifyCommand(writeArchive('part-order.ndjson', rechain(lines)))).toBe(1);
+      expect(errored.join('\n')).toMatch(/record 1 part order/);
+    });
+
+    it('rejects a path that appears twice', async () => {
+      const text = encodeBackup(header, [
+        { path: 'a.txt', mode: 0o644, data: Buffer.from('one') },
+        { path: 'a.txt', mode: 0o644, data: Buffer.from('two') },
+      ]).text;
+
+      expect(await backupVerifyCommand(writeArchive('repeat.ndjson', text))).toBe(1);
+      expect(errored.join('\n')).toMatch(/record 2 repeats path a\.txt/);
+    });
+
+    it.each([0o1000, -1])('rejects a file mode of %i', async (mode) => {
+      const text = encodeBackup(header, [{ path: 'a.txt', mode, data: Buffer.from('x') }]).text;
+
+      expect(await backupVerifyCommand(writeArchive(`mode-${mode}.ndjson`, text))).toBe(1);
+      expect(errored.join('\n')).toMatch(/record 1 has a bad mode/);
     });
 
     it('rejects a path that would leave the restore root', async () => {
