@@ -79,7 +79,7 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
   const observe: ToolDefinition<typeof observeSchema> = {
     name: 'desktop_observe',
     description:
-      'Reads the accessibility tree of a desktop window (Linux X11, AT-SPI). The first call, or a call after a change the tree cannot be diffed for, returns mode "full" with a reason. Later calls return mode "diff" with only the changed elements, or mode "no_change". Elements that can be acted on carry a token; pass it to desktop_act.',
+      'Reads the accessibility tree of a desktop window (Linux X11, AT-SPI). The first call, or a call after a change the tree cannot be diffed for, returns mode "full" with a reason. Later calls return mode "diff" with only the changed elements, or mode "no_change". Elements that can be acted on carry a token; pass it to desktop_act. A text longer than the helper limit is cut and its element carries textTruncated: true.',
     category: TOOL_CATEGORIES.DESKTOP,
     annotations: { readOnlyHint: true, openWorldHint: false },
     schema: observeSchema,

@@ -30,6 +30,8 @@ export interface ViewNode {
   role: string;
   name: string;
   text: string | null;
+  /** Present and true only when the text was cut at the helper's per-node limit: the caller must not read it as the whole value. */
+  textTruncated?: boolean;
   actions: string[];
   states: string[];
 }
@@ -100,7 +102,7 @@ function sameIdentity(a: NativeIdentity, b: NativeIdentity): boolean {
 }
 
 function contentKey(node: ViewNode): string {
-  return JSON.stringify([node.id, node.parent, node.role, node.name, node.text, node.actions, node.states]);
+  return JSON.stringify([node.id, node.parent, node.role, node.name, node.text, node.textTruncated === true, node.actions, node.states]);
 }
 
 function pickView(node: ViewNode): ViewNode {
@@ -110,6 +112,7 @@ function pickView(node: ViewNode): ViewNode {
     role: node.role,
     name: node.name,
     text: node.text,
+    ...(node.textTruncated === true ? { textTruncated: true } : {}),
     actions: node.actions,
     states: node.states,
   };
@@ -186,6 +189,7 @@ export class DesktopRevisionEngine {
       role: node.role,
       name: node.name,
       text: node.text ?? null,
+      ...(node.textTruncated === true ? { textTruncated: true } : {}),
       actions: node.actions,
       states: node.states,
       identity: node.identity,

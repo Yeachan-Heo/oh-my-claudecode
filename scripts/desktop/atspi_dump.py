@@ -105,6 +105,14 @@ def _text(acc, node):
         node["text_truncated"] = True
 
 
+def _read_text(acc):
+    # The whole text of the element, or None without a text interface. set_text reads it back with no cut.
+    text = acc.get_text_iface()
+    if text is None:
+        return None
+    return text.get_text(0, text.get_character_count())
+
+
 def dump(request, Atspi):
     matches = [entry for entry in _windows(Atspi) if entry[0].get_name() == request["window"]]
     if len(matches) == 0:
@@ -188,7 +196,7 @@ def act(request, Atspi):
         if "focused" not in _states(acc, Atspi):
             raise HelperError("no_focused_text_input", "The text field did not take focus.")
         editable.set_text_contents(request["action"]["text"])
-        if _text(acc) != request["action"]["text"]:
+        if _read_text(acc) != request["action"]["text"]:
             raise HelperError("write_not_applied", "The text field does not hold the new text.")
     elif kind == "click":
         component = acc.get_component_iface()
