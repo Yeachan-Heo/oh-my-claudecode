@@ -5,6 +5,14 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ultragoalCommand } from '../ultragoal.js';
 
+// An inherited GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE would point git at another repository. The git calls below and
+// buildValidationPlan read the same environment, so every GIT_ variable is stubbed away before the first git call.
+function scrubGitEnv(): void {
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('GIT_')) vi.stubEnv(key, undefined);
+  }
+}
+
 function git(cwd: string, args: string[]): void {
   execFileSync('git', args, {
     cwd,
@@ -20,6 +28,7 @@ describe('ultragoal validation-plan', () => {
   let err: string[];
 
   beforeEach(async () => {
+    scrubGitEnv();
     cwd = await mkdtemp(join(tmpdir(), 'omc-validation-plan-cli-'));
     original = process.cwd();
     process.chdir(cwd);
@@ -40,6 +49,7 @@ describe('ultragoal validation-plan', () => {
   afterEach(async () => {
     process.chdir(original);
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     process.exitCode = undefined;
     await rm(cwd, { recursive: true, force: true });
   });
@@ -51,6 +61,41 @@ describe('ultragoal validation-plan', () => {
     expect(payload.level).toBe('low');
     expect(payload.lanes).toEqual(['qa']);
     expect(payload.paths).toEqual(['docs/guide.md', 'docs/notes.md']);
+  });
+
+  it('a declared --risk high raises the docs-only change to the high level with all five lanes', async () => {
+    await ultragoalCommand(['validation-plan', '--risk', 'high', '--json']);
+    const payload = JSON.parse(out.join('')) as { level: string; lanes: string[] };
+    expect(payload.level).toBe('high');
+    expect(payload.lanes).toEqual(['unit', 'types-lint', 'qa', 'code-review', 'architect-review']);
+  });
+
+  it('accepts the --risk=high form', async () => {
+    await ultragoalCommand(['validation-plan', '--risk=high', '--json']);
+    expect((JSON.parse(out.join('')) as { level: string }).level).toBe('high');
+  });
+
+  it('with --base naming the commit before HEAD, counts that commit and the uncommitted file', async () => {
+    await mkdir(join(cwd, 'hooks'), { recursive: true });
+    await writeFile(join(cwd, 'hooks', 'hooks.json'), '{}\n');
+    git(cwd, ['add', 'hooks/hooks.json']);
+    git(cwd, ['commit', '-q', '-m', 'hook']);
+    await ultragoalCommand(['validation-plan', '--base', 'HEAD~1', '--json']);
+    const payload = JSON.parse(out.join('')) as { level: string; paths: string[]; note?: string };
+    expect(payload.paths).toEqual(['docs/notes.md', 'hooks/hooks.json']);
+    expect(payload.level).toBe('high');
+    expect(payload.note).toBeUndefined();
+  });
+
+  it('prints the level, lanes, base and each path in text mode', async () => {
+    await ultragoalCommand(['validation-plan']);
+    const text = out.join('\n');
+    expect(text).toMatch(/^validation level: low$/m);
+    expect(text).toMatch(/^lanes: qa$/m);
+    expect(text).toMatch(/^base: [0-9a-f]{40}$/m);
+    expect(text).toMatch(/^path: docs\/guide\.md$/m);
+    expect(text).toMatch(/^path: docs\/notes\.md$/m);
+    expect(text).not.toMatch(/^note:/m);
   });
 
   it('rejects an unknown --risk value', async () => {

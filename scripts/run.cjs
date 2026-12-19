@@ -1195,6 +1195,7 @@ module.exports = {
   desiredTimeoutCushionMs,
   platformTimeoutCushionMs,
   runGenericChild,
+  runWorker,
   resolveGenericChildCommand,
   resolveGenericChildStdio,
   disableOmcPreCheck,

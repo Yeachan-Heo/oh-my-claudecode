@@ -122,6 +122,23 @@ describe('run.cjs crash log (OMC_CRASH_LOG=1)', () => {
     expect(existsSync(pluginData)).toBe(false);
   });
 
+  it('a worker hook that exits 3 writes one exit-nonzero row with exit_code 3', async () => {
+    // The trusted-manifest path runs hooks in a worker thread; its exit goes through the same journal call.
+    const hook = writeHook('worker3.mjs', 'process.exit(3);');
+    expect(await runCjs.runWorker(hook, null, 5000)).toBe(3);
+    const rows = rowsIn(logDir);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'exit-nonzero', hook: 'worker3.mjs', exit_code: 3 });
+  });
+
+  it('a worker hook that sleeps past its limit writes one timeout row and run.cjs still exits 0', async () => {
+    const hook = writeHook('worker-sleep.mjs', 'setInterval(() => {}, 1000);');
+    expect(await runCjs.runWorker(hook, null, 300)).toBe(0);
+    const rows = rowsIn(logDir);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'timeout', hook: 'worker-sleep.mjs', exit_code: 0 });
+  });
+
   it('without OMC_CRASH_LOG=1 nothing is written', async () => {
     delete process.env.OMC_CRASH_LOG;
     const hook = writeHook('exit3.cjs', 'process.exit(3);');

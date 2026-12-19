@@ -28,10 +28,11 @@ function writeChart(agent: string, updatedAt: number): void {
   }));
 }
 
-// The subagent tracker's file of the session: the completion time of each agent it still knows.
+// The subagent tracker's state file of the session (subagent-tracking-state.json, the name readTrackingState reads): the
+// completion time of each agent it still knows.
 function writeTracker(agents: Array<{ agent_id: string; completed_at?: string }>): void {
   mkdirSync(sessionDir(), { recursive: true });
-  writeFileSync(join(sessionDir(), 'subagent-tracking.json'), JSON.stringify({ agents }));
+  writeFileSync(join(sessionDir(), 'subagent-tracking-state.json'), JSON.stringify({ agents }));
 }
 
 beforeEach(() => {
@@ -47,15 +48,16 @@ afterEach(() => {
 });
 
 describe('readVisibleMetricCharts (HUD)', () => {
-  it('hides the charts of an agent that completed more than 10 minutes ago and shows one that completed recently', () => {
-    writeChart('done-long-ago', NOW - 20 * MINUTE);
-    writeChart('done-recently', NOW - 2 * MINUTE);
+  it('judges an agent by its tracker completion time, not by its last chart update', () => {
+    // Updated 20 minutes ago but completed 1 minute ago: shown. Updated 1 minute ago but completed 11 minutes ago: hidden.
+    writeChart('old-update-recent-finish', NOW - 20 * MINUTE);
+    writeChart('recent-update-old-finish', NOW - 1 * MINUTE);
     writeTracker([
-      { agent_id: 'done-long-ago', completed_at: new Date(NOW - 11 * MINUTE).toISOString() },
-      { agent_id: 'done-recently', completed_at: new Date(NOW - 1 * MINUTE).toISOString() },
+      { agent_id: 'old-update-recent-finish', completed_at: new Date(NOW - 1 * MINUTE).toISOString() },
+      { agent_id: 'recent-update-old-finish', completed_at: new Date(NOW - 11 * MINUTE).toISOString() },
     ]);
     const shown = readVisibleMetricCharts(directory, SESSION, NOW).map((entry) => entry.agent);
-    expect(shown).toEqual(['done-recently']);
+    expect(shown).toEqual(['old-update-recent-finish']);
   });
 
   it('shows a running agent that the tracker lists without a completion time', () => {
@@ -69,6 +71,12 @@ describe('readVisibleMetricCharts (HUD)', () => {
     writeChart('pruned', NOW - 11 * MINUTE);
     writeTracker([]);
     expect(readVisibleMetricCharts(directory, SESSION, NOW)).toEqual([]);
+  });
+
+  it('judges an agent by its own update time when the tracker file is missing', () => {
+    writeChart('no-tracker-old', NOW - 11 * MINUTE);
+    writeChart('no-tracker-recent', NOW - 1 * MINUTE);
+    expect(readVisibleMetricCharts(directory, SESSION, NOW).map((entry) => entry.agent)).toEqual(['no-tracker-recent']);
   });
 
   it('shows the main thread while its last update is within 30 minutes', () => {

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { readCrashRows, recordCrash } from '../../scripts/lib/crash-log.cjs';
-import { listCrashGroups, showCrash } from '../cli/commands/crash.js';
+import { crashListCommand, crashReportCommand, listCrashGroups, showCrash, type CrashGroup } from '../cli/commands/crash.js';
 
 const runCjs = require('../../scripts/run.cjs');
 
@@ -58,6 +58,7 @@ describe('omc crash list and show', () => {
     writeFileSync(hook, 'process.exit(3);');
     const keys = ['HOME', 'USERPROFILE', 'CLAUDE_PLUGIN_DATA', 'OMC_CRASH_LOG', 'OMC_CRASH_LOG_DIR'] as const;
     const saved = keys.map((key) => [key, process.env[key]] as const);
+    let listed: CrashGroup[] = [];
     process.env.HOME = home;
     process.env.USERPROFILE = home;
     process.env.CLAUDE_PLUGIN_DATA = join(directory, 'plugin-data');
@@ -65,15 +66,38 @@ describe('omc crash list and show', () => {
     delete process.env.OMC_CRASH_LOG_DIR;
     try {
       await runCjs.runGenericChild(hook, [], 5000, null);
+      // The reader of `omc crash list` with no explicit directory: the same default under HOME as the writer.
+      listed = listCrashGroups();
     } finally {
       for (const [key, value] of saved) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
     }
-    // The row sits in the default directory under HOME, where `omc crash list` (no OMC_CRASH_LOG_DIR) reads it.
     expect(existsSync(join(home, '.omc', 'state', 'crash', 'crashes.jsonl'))).toBe(true);
     expect(readCrashRows(join(home, '.omc', 'state', 'crash'))).toHaveLength(1);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({ kind: 'exit-nonzero', hook: 'exit3.cjs', count: 1 });
+  });
+
+  it('the signature that `omc crash list` prints is the one that `show` and `report` accept', () => {
+    recordCrash({ component: 'hook', hook: 'a.mjs', kind: 'exit-nonzero', exitCode: 3 }, env);
+    recordCrash({ component: 'hook', hook: 'a.mjs', kind: 'exit-nonzero', exitCode: 3 }, env);
+    const savedDir = process.env.OMC_CRASH_LOG_DIR;
+    process.env.OMC_CRASH_LOG_DIR = env.OMC_CRASH_LOG_DIR;
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
+    try {
+      crashListCommand({});
+    } finally {
+      spy.mockRestore();
+      if (savedDir === undefined) delete process.env.OMC_CRASH_LOG_DIR;
+      else process.env.OMC_CRASH_LOG_DIR = savedDir;
+    }
+    const printed = lines[0].split(/\s+/)[0];
+    expect(printed).toMatch(/^[0-9a-f]{64}$/);
+    expect(showCrash(printed, env)).toHaveLength(2);
+    expect(crashReportCommand(printed, { env })).toMatchObject({ status: 'preview' });
   });
 
   it('omc crash list --json prints the groups as JSON through the CLI', async () => {

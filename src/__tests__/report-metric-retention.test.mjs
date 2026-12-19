@@ -138,3 +138,59 @@ describe('report_metric session-end cleanup', () => {
     expect(existsSync(fresh)).toBe(true);
   });
 });
+
+describe('report_metric writer lock', () => {
+  const TOOL = 'mcp__plugin_oh-my-claudecode_t__report_metric';
+  let root;
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-report-metric-lock-'));
+  });
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  async function setup(name) {
+    vi.stubEnv('OMC_STATE_DIR', join(root, 'central'));
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', undefined);
+    const cwd = join(root, name);
+    mkdirSync(cwd, { recursive: true });
+    const omcRoot = await resolveOmcStateRoot(cwd);
+    return { cwd, omcRoot };
+  }
+
+  it('does not write an agent file while another writer holds its lock, and writes it after the lock is released', async () => {
+    const { cwd, omcRoot } = await setup('held');
+    const sessionId = 'lock-held-session';
+    const dir = metricsDir(omcRoot, sessionId);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'a1.json');
+    const lock = `${file}.lock`;
+    const held = { title: 'held', rows: [{ label: 'a', value: 1 }] };
+    writeFileSync(lock, '');
+    const pending = recordReportMetric({ tool_name: TOOL, tool_input: held, session_id: sessionId, cwd, agent_id: 'a1' }, NOW);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(existsSync(file)).toBe(false);
+    rmSync(lock);
+    expect(await pending).toBe(true);
+    expect(readReportMetricCharts(omcRoot, sessionId)).toEqual([{ agent: 'a1', updated_at: NOW, charts: [held] }]);
+  });
+
+  it('takes over a lock left by a writer that stopped, so the chart is still written', async () => {
+    const { cwd, omcRoot } = await setup('stale');
+    const sessionId = 'lock-stale-session';
+    const dir = metricsDir(omcRoot, sessionId);
+    mkdirSync(dir, { recursive: true });
+    const lock = join(dir, 'a2.json.lock');
+    writeFileSync(lock, '');
+    const minuteAgo = (Date.now() - 60_000) / 1000;
+    utimesSync(lock, minuteAgo, minuteAgo);
+    const chart = { title: 'stale', rows: [{ label: 'a', value: 2 }] };
+    expect(await recordReportMetric({ tool_name: TOOL, tool_input: chart, session_id: sessionId, cwd, agent_id: 'a2' }, NOW)).toBe(true);
+    expect(readReportMetricCharts(omcRoot, sessionId)).toEqual([{ agent: 'a2', updated_at: NOW, charts: [chart] }]);
+    expect(existsSync(lock)).toBe(false);
+  });
+});

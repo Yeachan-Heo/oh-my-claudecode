@@ -11,6 +11,13 @@ import { findLatestCheckpointForRestore, restorePreCompactCheckpoint } from '../
 import { preparePreCompactCheckpointRestore } from '../../../scripts/lib/precompact-restore.mjs';
 import * as contextTextWriters from '../../../scripts/lib/context-text-sanitize.mjs';
 
+// Counts each load of the ultragoal module: the module must not be loaded on a PreCompact with OMC_PRECOMPACT_MODES off.
+const artifactsLoads = vi.hoisted(() => vi.fn());
+vi.mock('../../ultragoal/artifacts.js', async (importOriginal) => {
+  artifactsLoads();
+  return importOriginal();
+});
+
 function makePreCompactInput(project: string, sessionId: string): PreCompactInput {
   return {
     session_id: sessionId,
@@ -134,6 +141,20 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
     });
   });
 
+  it('checkpoints the stop-block count of the ultragoal state as its cycle, and restores it', async () => {
+    const sessionId = 'ultragoal-cycle-session';
+    writeUltragoalPlan(project);
+    expect(writeModeState('ultragoal', { active: true, session_id: sessionId, stopProgress: { blocks: 3 } }, project, sessionId)).toBe(true);
+
+    await processPreCompact(makePreCompactInput(project, sessionId));
+
+    expect(findLatestCheckpointForRestore(project, sessionId)).toMatchObject({
+      ok: true,
+      checkpoint: { active_modes: { ultragoal: { cycle: 3, story: 'G002-second' } } },
+    });
+    expect(restorePreCompactCheckpoint(project, sessionId)?.text).toContain('- ultragoal (cycle 3) story G002-second');
+  });
+
   it('checkpoints neither the ralplan phase nor the ultragoal story unless OMC_PRECOMPACT_MODES=1', async () => {
     vi.stubEnv('OMC_PRECOMPACT_MODES', undefined);
     const sessionId = 'modes-off-session';
@@ -147,5 +168,17 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
     if (!found.ok) throw new Error(`no checkpoint: ${found.reason}`);
     expect(found.checkpoint.active_modes).toEqual({});
     expect(restorePreCompactCheckpoint(project, sessionId)?.text ?? '').not.toContain('ultragoal');
+  });
+
+  it('does not load the ultragoal module on a PreCompact with OMC_PRECOMPACT_MODES unset', async () => {
+    vi.stubEnv('OMC_PRECOMPACT_MODES', undefined);
+    artifactsLoads.mockClear();
+    // A fresh copy of the hook module: its imports run again, so a static import of the ultragoal module shows up as a load.
+    vi.resetModules();
+    const hook = await import('../pre-compact/index.js');
+
+    await hook.processPreCompact(makePreCompactInput(project, 'lazy-load-session'));
+
+    expect(artifactsLoads).not.toHaveBeenCalled();
   });
 });

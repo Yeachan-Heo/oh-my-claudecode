@@ -58,6 +58,19 @@ describe("deep-interview --crystallize", () => {
     expect(section).toContain("Final_Checklist");
   });
 
+  it("drops the interview score from the Phase 5 question and option 5, since no score is measured in this mode", () => {
+    const section = crystallizeSection();
+    expect(section).toContain("`Your spec is ready.`");
+    expect(section).toContain("without the `(ambiguity: {score}%)` clause");
+    expect(section).toContain("without the `(current: {score}%)` clause");
+  });
+
+  it("says that the approval gate checks only Skill() calls, so a keyword trigger or a typed command is outside it", () => {
+    const section = crystallizeSection();
+    expect(section).toContain("only `Skill()` calls");
+    expect(section).toContain("keyword trigger");
+  });
+
   it("records the approval in its own spec-approval state, not in the deep-interview state the release write replaces", () => {
     const section = crystallizeSection();
     expect(section).toContain('state_write(mode="spec-approval"');

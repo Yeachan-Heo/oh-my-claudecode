@@ -52,6 +52,18 @@ describe('selectValidationLanes', () => {
     expect(selectValidationLanes(['scripts/pre-tool-enforcer.mjs']).level).toBe('high');
   });
 
+  it('a doc under docs/ stays low even when its name contains a high-risk word', () => {
+    expect(selectValidationLanes(['docs/HOOKS.md']).level).toBe('low');
+    expect(selectValidationLanes(['docs/api/x.md']).level).toBe('low');
+    expect(selectValidationLanes(['docs/migration-guide.md']).level).toBe('low');
+  });
+
+  it('an executable prompt in skills/, agents/ or commands/ is not documentation: its level is medium', () => {
+    for (const path of ['skills/ralph/SKILL.md', 'agents/critic.md', 'commands/ultragoal.md']) {
+      expect(selectValidationLanes([path]).level).toBe('medium');
+    }
+  });
+
   it('an empty change set is the low level with the qa lane', () => {
     expect(selectValidationLanes([])).toEqual({ level: 'low', lanes: ['qa'] });
   });
