@@ -101,8 +101,15 @@ are in scope.
    blocking, and the exact commands you ran. Every claim carries its
    evidence.
 
-Poll with `gh pr checks --watch` or a sleep loop at a stated interval; state
-the interval. Stop when the PR is merge-ready, merged, closed, or the user
+With `OMC_PR_WATCH=1`, do not poll: run `omc pr-watch add <url>` for the PR
+(add `--session <id>` for this session) and wait. The watch reads the PR for you
+and delivers `[omc pr-watch]` events (CI failure, merge conflict, new head,
+state change, new comments) to this session, waking it when idle. Act on each
+event with the steps above, and stop the watch with `omc pr-watch rm <url>`
+once the PR is merged or closed.
+
+Without the switch, poll with `gh pr checks --watch` or a sleep loop at a stated
+interval; state the interval. Stop when the PR is merge-ready, merged, closed, or the user
 says stop, and say which.
 
 ## The verdict policy
