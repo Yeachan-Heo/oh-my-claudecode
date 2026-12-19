@@ -29,13 +29,13 @@ for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/learn-codebase" "${
 ```
 
    For each file in that list, read each page with the Read tool: `offset` is the page's first line and `limit` is its last line minus its first line plus one. A file with one page is read in one call. Mark each file done (step 3). Run `--next` again, and repeat until `remaining` is 0.
-3. When a file is read in full, run its mark in one bash call, with the locator in front:
+3. When a file is read in full, run its mark in one bash call, with the locator in front. Pass the path exactly as `--next` printed it, as one single-quoted argument. A `'` in the path becomes `'\''`. Never put a path inside double quotes: a file name can contain `$(...)` or backticks, and the shell would run them:
 
 ```bash
-for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/learn-codebase" "${OMC_PLUGIN_ROOT:-}/skills/learn-codebase"; do [ -f "$H/scripts/list-sources.mjs" ] && break; H=; done; [ -n "$H" ] && node "$H/scripts/list-sources.mjs" --done "<path>"
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/learn-codebase" "${OMC_PLUGIN_ROOT:-}/skills/learn-codebase"; do [ -f "$H/scripts/list-sources.mjs" ] && break; H=; done; [ -n "$H" ] && node "$H/scripts/list-sources.mjs" --done '<path>'
 ```
 
 4. After a context compaction, or when unsure what is left, run `--next` as in step 2. Its `remaining` field is the count still to read, and its list resumes from the first unread file.
 5. Skip only binary and empty files, as the manifest reports them. Apply no other filter of your own.
-6. The progress file is `.omc/learn-codebase/progress.json`. It persists across sessions; to read everything again, delete it.
+6. The progress file is `learn-codebase/progress.json` under the OMC state root (`.omc/` at the top of the repository or of the workspace, or `OMC_STATE_DIR`). It persists across sessions; to read everything again, delete it.
 7. Report: "read N of M text files; skipped K binary files" followed by the list of binary paths.

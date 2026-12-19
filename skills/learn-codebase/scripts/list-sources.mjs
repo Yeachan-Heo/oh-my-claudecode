@@ -3,7 +3,7 @@
 //   --manifest         a header (file counts and a token estimate) and the paths of the binary and empty files
 //   --next [N]         the next N text files not yet recorded as read, with their pages, and the count still
 //                      remaining (N defaults to 20 and is at most 100); this is what to resume from after a compaction
-//   --done <path>      records that a text file has been read (kept in .omc/learn-codebase/progress.json)
+//   --done <path>      records that a text file has been read (kept under the OMC state root, learn-codebase/progress.json)
 // Files are the git-tracked files when the directory is in a git repository; otherwise the tree is walked, skipping
 // .git. Symbolic links and other non-regular files are not listed.
 
@@ -11,8 +11,9 @@ import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import process from 'node:process';
-import { posix } from 'node:path';
+import { join, posix, resolve } from 'node:path';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 hardenWindowsExeSearch();
 
@@ -20,8 +21,10 @@ const PAGE_LINES = 500;
 const BINARY_PROBE_BYTES = 8000;
 const DEFAULT_NEXT = 20;
 const MAX_NEXT = 100;
-const PROGRESS_DIR = '.omc/learn-codebase';
-const PROGRESS_FILE = `${PROGRESS_DIR}/progress.json`;
+// The progress file lives under the OMC state root of the directory the script runs in, so a subdirectory or a workspace
+// resumes the same file, and OMC_STATE_DIR is honoured.
+const PROGRESS_DIR = join(await resolveOmcStateRoot(process.cwd()), 'learn-codebase');
+const PROGRESS_FILE = join(PROGRESS_DIR, 'progress.json');
 const USAGE = 'usage: list-sources.mjs --manifest | --next [N] | --done <path>';
 
 function fail(message, status = 1) {
@@ -54,7 +57,7 @@ function walkFiles(dir = '', out = []) {
   for (const entry of readdirSync(dir || '.', { withFileTypes: true })) {
     if (entry.name === '.git') continue;
     const rel = dir ? `${dir}/${entry.name}` : entry.name;
-    if (rel === PROGRESS_DIR) continue;
+    if (resolve(rel) === PROGRESS_DIR) continue;
     if (entry.isDirectory()) walkFiles(rel, out);
     else out.push(rel);
   }

@@ -38,7 +38,8 @@ Fan out in parallel:
 
 - `oh-my-claudecode:explore` gathers structural evidence: interactive element counts, nesting depth, repeated patterns, dead props, with file:line for each count.
 - `oh-my-claudecode:designer` gathers visual evidence from source tokens and components, or from a running surface: spacing and type scales, colour count, lowest contrast, which states exist (empty, loading, error, success, focus, disabled).
-- `oh-my-claudecode:analyst` gathers copy and honesty evidence: every user-facing string with file:line, inflated claims, dark patterns, and label-to-behaviour mismatches.
+- `oh-my-claudecode:analyst` gathers copy and honesty evidence: every user-facing string with file:line, the primary task steps, inflated claims, dark patterns, and label-to-behaviour mismatches.
+- `oh-my-claudecode:explore` gathers weight and friction evidence for principles 8 and 9: initial JavaScript bytes, request count, reduced-motion gating, dark mode, and autoplaying media. A number that cannot be measured is reported as a known gap, not estimated.
 
 Subagents collect facts only and never score. The field list each one returns is in `references/subagent-field-contracts.md`. Reject any finding without a source citation and redeploy that subagent. Write the consolidated `01-evidence.md`.
 

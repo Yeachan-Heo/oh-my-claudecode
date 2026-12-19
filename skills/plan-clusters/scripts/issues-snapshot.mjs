@@ -94,6 +94,10 @@ async function listOpen(repo, type) {
   let total = 0;
   for (let page = 1; page <= MAX_SEARCH_PAGES; page += 1) {
     const result = await searchPage(repo, type, page);
+    // The search sets incomplete_results when it timed out: its total and its items are then not the whole backlog.
+    if (result.incomplete_results === true) {
+      throw new Error('incomplete: search reported incomplete_results; nothing written, rerun the snapshot');
+    }
     total = result.total_count;
     let added = 0;
     for (const item of result.items) {

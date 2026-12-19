@@ -39,6 +39,7 @@ Principles: 3, 5, 7, 8.
 Principles: 2, 4, 6.
 
 - Every user-facing string with file:line.
+- Primary task steps: the steps a user takes to complete the primary task, in order, each with file:line (principle 2).
 - Flagged inflations: superlatives and claims without backing in the code or the product.
 - Flagged dark patterns: forced continuity, hidden cost, fake scarcity, confirmshaming, each with location.
 - Flagged jargon or unclear labels, with a plain replacement proposed.

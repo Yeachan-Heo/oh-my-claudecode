@@ -9,7 +9,7 @@
  * hours 6 to 24.
  *
  *   release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--probe-json ARGV]... [--window-hours 24]
- *   release-watch.mjs sweep TAG
+ *   release-watch.mjs sweep TAG [--acknowledge-gaps]
  *   release-watch.mjs triage TAG ISSUE...
  *
  * Exit codes: 0 when the sweep printed and no surface failed, 1 when a surface failed or the state cannot be used,
@@ -50,7 +50,7 @@ const PACKAGE_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const ISSUE_PATTERN = /^[1-9]\d*$/;
 const USAGE =
   'usage: release-watch.mjs start --repo OWNER/REPO --tag TAG [--package NAME] [--probe-json ARGV]... [--window-hours 1-24]' +
-  ' | sweep TAG | triage TAG ISSUE...';
+  ' | sweep TAG [--acknowledge-gaps] | triage TAG ISSUE...';
 
 /**
  * Seconds until the next check. A surface that is pending, failing or new keeps the 45 s cadence at any age; a steady
@@ -196,10 +196,13 @@ async function readState(tag) {
 }
 
 function parseSweep(args) {
-  const { values, probes, positional } = parseOptions(args);
-  if (positional.length !== 1 || values.size > 0 || probes.length > 0) throw usage('sweep takes exactly one TAG');
+  const acknowledgeGaps = args.includes('--acknowledge-gaps');
+  const { values, probes, positional } = parseOptions(args.filter((arg) => arg !== '--acknowledge-gaps'));
+  if (positional.length !== 1 || values.size > 0 || probes.length > 0) {
+    throw usage('sweep takes exactly one TAG and optionally --acknowledge-gaps');
+  }
   if (!TAG_PATTERN.test(positional[0])) throw usage('TAG must be a release tag such as v1.2.3');
-  return positional[0];
+  return { tag: positional[0], acknowledgeGaps };
 }
 
 function parseTriage(args) {
@@ -403,13 +406,18 @@ function countMissed(state, nowMs) {
   return lateSeconds > state.last_delay_seconds ? Math.floor(lateSeconds / state.last_delay_seconds) : 0;
 }
 
-async function sweep(tag) {
+/**
+ * --acknowledge-gaps is the explicit way out of a window that missed checks: the gaps are recorded in the history and
+ * the count is cleared, so a finished window can be done. Without it the count is kept and the window stays open.
+ */
+async function sweep({ tag, acknowledgeGaps }) {
   const state = await readState(tag);
   const nowMs = Date.now();
   const startedMs = Date.parse(state.started_at);
   const windowEndMs = startedMs + state.window_hours * HOUR_S * 1000;
-  const missedNow = countMissed(state, nowMs);
-  const missedChecks = state.missed_checks + missedNow;
+  const gaps = state.missed_checks + countMissed(state, nowMs);
+  const acknowledged = acknowledgeGaps ? gaps : 0;
+  const missedChecks = acknowledgeGaps ? 0 : gaps;
   const surfaces = await probeSurfaces(state);
   const unsettled = surfaces.some((item) => item.status === 'fail' || item.status === 'pending');
   const clean = surfaces.every((item) => item.status === 'ok');
@@ -424,7 +432,10 @@ async function sweep(tag) {
     missed_checks: missedChecks,
     unsettled,
     done,
-    history: [...state.history, { at: iso(nowMs), statuses }].slice(-HISTORY_LIMIT),
+    history: [
+      ...state.history,
+      { at: iso(nowMs), statuses, ...(acknowledged > 0 ? { acknowledged_gaps: acknowledged } : {}) },
+    ].slice(-HISTORY_LIMIT),
   });
   return {
     tag,

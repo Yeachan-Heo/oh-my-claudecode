@@ -11,7 +11,7 @@ A release is not finished when its publish command returns. This skill keeps a p
 
 ## Identity of the release
 
-Pin the release before the first sweep: the tag, the commit it resolves to, and the npm package and version when one is published. `start` records these and refuses a tag that does not resolve to a commit on GitHub. Every sweep reads the tag from GitHub again, not from the local clone, and fails `source-ci` when it no longer points to the pinned commit.
+Pin the release before the first sweep: the tag, the commit it resolves to, and the npm package and version when one is published. `start` records these and refuses a tag that does not resolve to a commit on GitHub. Every sweep reads the tag from GitHub again, not from the local clone, and fails `source-ci` when the tag points to another commit than the pinned one. A tag that cannot be read (deleted, or GitHub unreachable) is `unavailable`, a coverage gap, not a failure.
 
 ## Surfaces
 
@@ -38,6 +38,8 @@ The window opens at `start` and closes at `window_open_until`. It is done only w
 A finding late in the window returns the cadence to 45 s until the surface settles.
 
 `missed_checks` counts checks that were due and not run. A sweep that finds its schedule overdue by more than one interval counts them and reports the window as open. Never present an overdue window as clean.
+
+A window with missed checks cannot be done until they are acknowledged. After you have judged the gaps, run `sweep TAG --acknowledge-gaps`: the count is cleared, the gaps are kept in `history` as `acknowledged_gaps`, and a finished window is reported done when every surface is `ok`.
 
 ## Running the watch
 

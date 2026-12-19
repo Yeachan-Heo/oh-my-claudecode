@@ -33,7 +33,7 @@ bd sql "CALL dolt_conflicts_resolve('--ours', '<table>')"
 bd sql "CALL dolt_conflicts_resolve('--theirs', '<table>')"
 ```
 
-The form with a table argument is not verified against the Dolt documentation. Before you run it, check the argument order with the Dolt version in use. If the call fails, stop and report the error. Do not fall back to a bulk resolution.
+The Dolt procedure `DOLT_CONFLICTS_RESOLVE(<option>, <table>)` takes the option first and then the table names. If the call fails, stop and report the error. Do not fall back to a bulk resolution.
 
 ## 4. Verify
 
@@ -49,11 +49,23 @@ bd list --json > /dev/null || echo "bd list failed: fix this before pushing"
 
 Do not pipe `bd list --json` into `head`. A pipe hides the exit code of `bd`, so a failure looks like success.
 
-## 5. Push
+## 5. Commit the Merge
+
+Resolving the rows does not finish the merge. Commit it, so the resolution is part of the history that is pushed:
+
+```bash
+bd sql "CALL DOLT_COMMIT('-a', '-m', 'resolve dolt conflicts')"
+```
+
+If the commit fails, stop and report the error. Do not push an uncommitted merge.
+
+## 6. Push
 
 ```bash
 bd dolt push
 ```
+
+The push must exit 0. If it fails, report the error; do not retry with a force option.
 
 ## Legacy JSONL Conflicts
 

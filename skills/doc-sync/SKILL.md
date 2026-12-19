@@ -11,7 +11,7 @@ Run this after a change ships to bring the project's markdown back in line with 
 
 ## Caps
 
-- At most 30 markdown files, depth 2. The scanner skips `node_modules`, `.git`, `vendor`, and `.claude`. If it reports `capped: true`, say which files were not scanned.
+- At most 30 markdown files, depth 2. The scanner lists tracked files only, and skips `node_modules`, `.git`, `vendor`, `.claude` and `.omc`. If it reports `capped: true`, say which files were not scanned.
 - Never edit a document the scanner marks `dirty: true`. Someone is editing it. Name it in the report.
 - Never edit a `risky_sections` heading or the prose under it. Ask the user.
 - CHANGELOG entries are append-only. Never delete or rewrite an existing entry.
@@ -28,7 +28,9 @@ node "$H/scripts/doc-sync-scan.mjs" scan
 
 The base is `HEAD~1` on `main` or `master`. On any other branch it is the merge base with the first of `main`, `master`, `origin/HEAD`, `origin/main`, `origin/master` that exists. If no base exists, the scanner exits 1 before anything is edited. Tell the user to fetch the default branch and rerun. Do not guess a base.
 
-The output has `base`, `diff_stat`, `capped`, and `docs`. Each doc has `path`, `dirty`, `risky_sections`, and `stale`. Each `stale` entry is `{kind, old, new}`, where `kind` is `path` (a renamed or deleted file mentioned in backticks, quotes, or a link) or `version` (an old version string that changed in `package.json`, `pyproject.toml`, `Cargo.toml`, or `VERSION`).
+If the output has a `warning`, stop: the diff is empty, so the scan says nothing about the change. Ask the user for the base and rerun with `--base REF`. Do not report the docs as clean.
+
+The output has `base`, `diff_stat`, `capped`, and `docs`, and `warning` when the diff is empty. Each doc has `path`, `dirty`, `risky_sections`, and `stale`. Each `stale` entry is `{kind, old, new}`, where `kind` is `path` (a renamed or deleted file mentioned in backticks, quotes, or a link) or `version` (an old version string that changed in `package.json`, `pyproject.toml`, `Cargo.toml`, or `VERSION`).
 
 ## Step 2: Mechanical fixes
 

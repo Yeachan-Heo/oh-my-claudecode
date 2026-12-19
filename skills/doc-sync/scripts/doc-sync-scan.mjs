@@ -4,15 +4,14 @@
 // rules from claude-octopus .claude/skills/skill-doc-sync/SKILL.md (MIT): the comparison-base order, the risky heading
 // list, and the path and version staleness checks. Node built-ins only.
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
 const DOC_CAP = 30;
 const DOC_DEPTH = 2;
-const SKIP_DIRS = new Set(['node_modules', '.git', 'vendor', '.claude']);
+const SKIP_DIRS = new Set(['node_modules', '.git', 'vendor', '.claude', '.omc']);
 const BASE_REFS = [
   'refs/heads/main',
   'refs/heads/master',
@@ -56,20 +55,15 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function findMarkdownDocs(root) {
-  const found = [];
-  function walk(dir, depth) {
-    for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
-      const rel = dir === '' ? entry.name : `${dir}/${entry.name}`;
-      if (entry.isDirectory()) {
-        if (depth < DOC_DEPTH && !SKIP_DIRS.has(entry.name)) walk(rel, depth + 1);
-      } else if (entry.isFile() && entry.name.endsWith('.md')) {
-        found.push(rel);
-      }
-    }
-  }
-  walk('', 1);
-  return found.sort();
+// Tracked markdown only, at most DOC_DEPTH path segments deep, outside SKIP_DIRS. An untracked or ignored draft is not
+// listed, so it is never reported as clean or edited. Root documents sort first, then the deeper ones.
+function findMarkdownDocs() {
+  const tracked = git(['ls-files', '-z']).split('\0').filter((path) => path.endsWith('.md'));
+  return tracked
+    .filter((path) => path.split('/').length <= DOC_DEPTH)
+    .filter((path) => !path.split('/').slice(0, -1).some((dir) => SKIP_DIRS.has(dir)))
+    .filter((path) => existsSync(path))
+    .sort((a, b) => a.split('/').length - b.split('/').length || (a < b ? -1 : a > b ? 1 : 0));
 }
 
 function resolveBase(explicit) {
@@ -200,7 +194,7 @@ function scan(args) {
   const base = resolveBase(explicitBase);
   const facts = diffFacts(base);
   const dirty = dirtyDocs();
-  const found = findMarkdownDocs(process.cwd());
+  const found = findMarkdownDocs();
   const docs = found.slice(0, DOC_CAP).map((path) => {
     const text = readFileSync(path, 'utf8');
     return {
@@ -210,12 +204,16 @@ function scan(args) {
       stale: staleFindings(text, facts),
     };
   });
+  const diffStat = git(['diff', '--stat', '-M', base, 'HEAD']);
   const result = {
     base,
-    diff_stat: git(['diff', '--stat', '-M', base, 'HEAD']),
+    diff_stat: diffStat,
     capped: found.length > DOC_CAP,
     docs,
   };
+  if (diffStat === '') {
+    result.warning = 'the diff against the base is empty, so the base may be HEAD; pass --base REF or ask the user for the base';
+  }
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 }
 
