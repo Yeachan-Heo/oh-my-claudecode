@@ -456,10 +456,10 @@ process.exit(code);
     check(z.verdict && z.verdict.status === 'completed' && !('result_raw' in z.verdict) && !Number.isNaN(Date.parse(z.verdict_ts)), js({ verdict: z.verdict, ts: z.verdict_ts }));
   });
 
-  it('(L7b) the opportunistic sweep after the first result removes the OMC task, and a repeated result still prints the report: it is kept in the task file beside the verdict', async () => {
+  // A task whose OMC result is `report`, run through its first result: the sweep after it removes the team and the OMC task (a repository with only its base
+  // commit: the sweep's leader event holds). Returns the task file after the sweep, and the parsed output of the repeated result, which runs without the OMC task.
+  const sweptReport = async (id, report) => {
     const f = fixture();
-    const id = 'ccc33333';
-    // The sweep is a leader event only in a repository: with no worker branch left, the base commit is the whole check.
     mkdirSync(f.cwd, { recursive: true });
     const git = (args) => spawnSync('git', args, { cwd: f.cwd, encoding: 'utf8' });
     expect(git(['init', '-q']).status).toBe(0);
@@ -470,15 +470,39 @@ process.exit(code);
     git(['commit', '-q', '-m', 'base']);
     f.put(id, { id, team: `ptask-${id}-x`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: `ptask-${id} x` });
     const task = { id: 'task-1', subject: `ptask-${id} x`, status: 'completed', owner: 'worker-1' };
-    const first = f.scenario({ listTasks: { ok: true, data: { count: 1, tasks: [task] } }, readTask: { 'task-1': { ...task, result: 'REPORT-TEXT' } } });
+    const first = f.scenario({ listTasks: { ok: true, data: { count: 1, tasks: [task] } }, readTask: { 'task-1': { ...task, result: report } } });
     const rr = f.run(['result', id], first);
-    check(rr.status === 0 && JSON.parse(rr.stdout).result_raw === 'REPORT-TEXT', `first result: ${js({ s: rr.status, o: rr.stdout.slice(0, 300), e: rr.stderr.slice(0, 200) })}`);
+    check(rr.status === 0 && JSON.parse(rr.stdout).result_raw === report, `first result: ${js({ s: rr.status, o: rr.stdout.slice(0, 300), e: rr.stderr.slice(0, 200) })}`);
     check(await waitFor(() => typeof (f.task(id) || {}).cleaned === 'string', 10000), `cleaned stamp: ${js(f.task(id))}`);
-    const verdict = (f.task(id) || {}).verdict;
-    check(verdict && verdict.status === 'completed' && !('result_raw' in verdict), `the verdict: ${js(verdict)}`);
     const gone = f.scenario({ listTasks: { ok: true, data: { count: 0, tasks: [] } } });
     const again = f.run(['result', id], gone);
-    check(again.status === 0 && JSON.parse(again.stdout).result_raw === 'REPORT-TEXT', `repeated result: ${js({ s: again.status, o: again.stdout.slice(0, 300), e: again.stderr.slice(0, 200) })}`);
+    check(again.status === 0, `repeated result: ${js({ s: again.status, o: again.stdout.slice(0, 300), e: again.stderr.slice(0, 200) })}`);
+    return { z: f.task(id), out: JSON.parse(again.stdout) };
+  };
+
+  it('(L7b) the opportunistic sweep after the first result removes the OMC task, and a repeated result still prints the report: it is kept in the task file beside the verdict', async () => {
+    const id = 'ccc33333';
+    const { z, out } = await sweptReport(id, 'REPORT-TEXT');
+    const verdict = z.verdict;
+    check(verdict && verdict.status === 'completed' && !('result_raw' in verdict), `the verdict: ${js(verdict)}`);
+    check(out.result_raw === 'REPORT-TEXT' && z.result_saved === 'REPORT-TEXT', js({ out, saved: z.result_saved }));
+  });
+
+  it('(L7c) the report kept after the sweep masks the credential shapes only: a 40-hex commit SHA and a long identifier stay readable, an sk- key is masked', async () => {
+    const sha = '3f2a9c1d5e7b8a0c4d6e1f2a3b4c5d6e7f8a9b0c';
+    const identifier = 'feature_x-long-identifier-name-here-for-test';
+    const report = `committed ${sha} on ${identifier} with key sk-abcdefghijklmnopqrstuvwx`;
+    const { z, out } = await sweptReport('ddd44444', report);
+    const masked = `committed ${sha} on ${identifier} with key sk-[REDACTED]`;
+    check(out.result_raw === masked && z.result_saved === masked, js({ out: out.result_raw, saved: z.result_saved }));
+    check(!('result_saved_truncated' in z) && out.result_saved_truncated === undefined, js({ saved: z.result_saved_truncated, out: out.result_saved_truncated }));
+  });
+
+  it('(L7d) a report over the cap is kept cut to 262144 characters: the cut is marked in the task file and in the repeated output, and no surrogate pair is split', async () => {
+    const kept = `${'x'.repeat(262143)}\u{1F600}`; // the emoji is the 262144th character: the cut keeps it whole
+    const { z, out } = await sweptReport('eee55555', `${kept}tail`);
+    check(z.result_saved === kept && out.result_raw === kept, js({ len: z.result_saved?.length, out: out.result_raw?.length }));
+    check(z.result_saved_truncated === true && out.result_saved_truncated === true, js({ z: z.result_saved_truncated, out: out.result_saved_truncated }));
   });
 
   it('(L8) result with a fake result module (OMC_PROVIDER_TASK_RESULT_MODULE): evaluation fields + result_raw; the verdict written without result_raw; no task journal module: stderr about the journal, the output without header', async () => {
