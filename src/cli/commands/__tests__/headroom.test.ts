@@ -63,6 +63,44 @@ function writeHeadroomPidfile(pid: number, port: number): void {
   writeFileSync(headroomStatePath(), JSON.stringify({ pid, port }));
 }
 
+/** Resolves once GET /health on 127.0.0.1:<port> answers 200; rejects after about 5 s. */
+async function waitForHealth(port: number): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/health`);
+      await response.body?.cancel();
+      if (response.status === 200) return;
+    } catch {
+      // not listening yet
+    }
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+  }
+  throw new Error(`no GET /health 200 on 127.0.0.1:${port}`);
+}
+
+/**
+ * A live node process whose command line is `node -e <script> -- <argv...>`. With `listenPort` it
+ * answers GET /health on that loopback port; without it the process only stays alive.
+ */
+async function spawnCommandLine(argv: string[], listenPort?: number): Promise<{ pid: number; kill: () => void }> {
+  const serve = listenPort === undefined
+    ? ''
+    : `require('http').createServer((req, res) => res.end()).listen(${listenPort}, '127.0.0.1');`;
+  const child = spawn(process.execPath, ['-e', `${serve}setInterval(() => {}, 1000);`, '--', ...argv], { stdio: 'ignore' });
+  const kill = () => { child.kill(); };
+  const pid = child.pid;
+  if (pid === undefined) throw new Error('command-line process did not start');
+  if (listenPort !== undefined) {
+    try {
+      await waitForHealth(listenPort);
+    } catch (error) {
+      kill();
+      throw error;
+    }
+  }
+  return { pid, kill };
+}
+
 describe('omc headroom', () => {
   let root: string;
   let bin: string;
@@ -206,6 +244,60 @@ describe('omc headroom', () => {
       expect(logged.join('\n')).not.toContain('running');
     } finally {
       foreign.kill();
+    }
+  });
+
+  it('status and stop ignore a healthy proxy whose pidfile records another port', async () => {
+    const port = await freePort();
+    const proxy = await spawnCommandLine(['fake-headroom', 'proxy', '--port', String(port)], port);
+    try {
+      const recorded = await freePort();
+      writeHeadroomPidfile(proxy.pid, recorded);
+      expect(await headroomStatusCommand()).toBe(1);
+      expect(logged).toContain('stopped');
+
+      writeHeadroomPidfile(proxy.pid, recorded);
+      expect(headroomStopCommand()).toBe(0);
+      await new Promise((resolve) => { setTimeout(resolve, 300); });
+      expect(isProcessAlive(proxy.pid)).toBe(true);
+    } finally {
+      proxy.kill();
+    }
+  });
+
+  it.each([
+    ['does not name headroom', ['proxy-stub', 'proxy']],
+    ['does not name the proxy subcommand', ['fake-headroom', 'serve']],
+  ])('a healthy process on the recorded port whose command line %s is not the proxy', async (_label, argv) => {
+    const port = await freePort();
+    const other = await spawnCommandLine([...argv, '--port', String(port)], port);
+    try {
+      writeHeadroomPidfile(other.pid, port);
+      expect(await headroomStatusCommand()).toBe(1);
+      expect(logged).toContain('stopped');
+
+      writeHeadroomPidfile(other.pid, port);
+      expect(headroomStopCommand()).toBe(0);
+      await new Promise((resolve) => { setTimeout(resolve, 300); });
+      expect(isProcessAlive(other.pid)).toBe(true);
+    } finally {
+      other.kill();
+    }
+  });
+
+  it('status reports a headroom proxy process that does not answer GET /health as stopped, and stop still ends it', async () => {
+    const port = await freePort();
+    const hung = await spawnCommandLine(['fake-headroom', 'proxy', '--port', String(port)]);
+    try {
+      writeHeadroomPidfile(hung.pid, port);
+      expect(await headroomStatusCommand()).toBe(1);
+      expect(logged).toContain('stopped');
+      expect(readHeadroomState()).toEqual({ pid: hung.pid, port });
+
+      expect(headroomStopCommand()).toBe(0);
+      expect(await waitUntilDead(hung.pid)).toBe(true);
+    } finally {
+      hung.kill();
     }
   });
 

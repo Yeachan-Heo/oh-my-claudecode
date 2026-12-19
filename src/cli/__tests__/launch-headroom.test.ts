@@ -86,6 +86,13 @@ function spawnForeignProcess(): ChildProcess {
   return child;
 }
 
+/** A live process on the command line of a headroom proxy that never listens, so GET /health fails. */
+function spawnHungProxy(port: number): ChildProcess {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', 'fake-headroom', 'proxy', '--port', String(port)], { stdio: 'ignore' });
+  if (child.pid === undefined) throw new Error('hung proxy did not start');
+  return child;
+}
+
 function writeState(pid: number, port: number): void {
   mkdirSync(dirname(headroomStatePath()), { recursive: true });
   writeFileSync(headroomStatePath(), JSON.stringify({ pid, port }));
@@ -167,6 +174,21 @@ describe('resolveHeadroomLaunch', () => {
     writeState(child.pid as number, 18787);
     const result = await resolveHeadroomLaunch({ ...apiKeyEnv });
     expect(result.ok).toBe(false);
+  });
+
+  it('refuses a pidfile whose pid is a running headroom proxy on another port', async () => {
+    const proxy = await startFakeProxy(await freePort());
+    proxies.push(proxy);
+    writeState(proxy.pid as number, await freePort());
+    expect(await resolveHeadroomLaunch({ ...apiKeyEnv })).toEqual({ ok: false, message: expect.stringContaining('not running') });
+  });
+
+  it('refuses a pidfile whose pid is a headroom proxy process that does not answer GET /health', async () => {
+    const port = await freePort();
+    const hung = spawnHungProxy(port);
+    foreign.push(hung);
+    writeState(hung.pid as number, port);
+    expect(await resolveHeadroomLaunch({ ...apiKeyEnv })).toEqual({ ok: false, message: expect.stringContaining('not running') });
   });
 
   it('returns the loopback address, the port allowance and the transparent marker, with the Remote Control notice', async () => {
