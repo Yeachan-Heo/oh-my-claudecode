@@ -276,6 +276,15 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asArgv(['docker', 'login', '--password-stdin', '-u', 'me'])).toEqual(['docker', 'login', '--password-stdin', '-u', 'me']);
     expect(asArgv(['docker', 'run', '-p', '8080:80'])).toEqual(['docker', 'run', '-p', '8080:80']);
   });
+
+  it('does not mask the -p of a command that only mentions login (a file, a name, a host)', () => {
+    expect(asText(`git log -S login -p src/auth.ts`)).toBe('git log -S login -p src/auth.ts');
+    expect(asText(`docker run --name login -p 80:80 img`)).toBe('docker run --name login -p 80:80 img');
+    expect(asText(`python login.py -p 5`)).toBe('python login.py -p 5');
+    expect(asText(`ssh login.example.com -p 2222`)).toBe('ssh login.example.com -p 2222');
+    expect(asArgv(['git', 'log', '-S', 'login', '-p', 'src/auth.ts'])).toEqual(['git', 'log', '-S', 'login', '-p', 'src/auth.ts']);
+    expect(asArgv(['ssh', 'login.cluster.edu', '-p', '2222'])).toEqual(['ssh', 'login.cluster.edu', '-p', '2222']);
+  });
 });
 
 describe('maskJevState: random commands, each with one option, against the table', () => {
