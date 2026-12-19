@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const REPO_ROOT = join(import.meta.dirname, '../..');
 const PROBE = join(REPO_ROOT, 'scripts', 'tool-prompt-probe.mjs');
@@ -23,8 +24,42 @@ interface ProbeReport {
   panel: Array<{ provider: string; samples: number; errors: string[]; lines: ProbeLine[] }>;
 }
 
+const tmpDirs: string[] = [];
+
+afterAll(() => {
+  for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
+});
+
 function runProbe(args: string[], env: NodeJS.ProcessEnv = process.env) {
   return spawnSync(process.execPath, [PROBE, ...args], { cwd: REPO_ROOT, encoding: 'utf8', env, timeout: 120_000 });
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+// Stands in for `omc ask` the way the real one answers (scripts/run-provider-advisor.js): it writes an
+// advisor artifact whose "## Raw output" block holds the answer, then prints only the artifact's path.
+function fakeOmcAsk(answer: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'prompt-craft-ask-'));
+  tmpDirs.push(dir);
+  const answerPath = join(dir, 'answer.txt');
+  const artifactPath = join(dir, 'artifact.md');
+  const bin = join(dir, 'omc');
+  writeFileSync(answerPath, answer);
+  writeFileSync(bin, [
+    '#!/bin/sh',
+    `artifact=${shellQuote(artifactPath)}`,
+    '{',
+    "  printf '%s\\n' '# claude advisor artifact' '' '## Final prompt' '' 'prompt' '' '## Raw output' '' '```text'",
+    `  cat ${shellQuote(answerPath)}`,
+    "  printf '%s\\n' '```' '' '## Concise summary' '' 'summary' ''",
+    '} > "$artifact"',
+    'printf \'%s\\n\' "$artifact"',
+    '',
+  ].join('\n'));
+  chmodSync(bin, 0o755);
+  return bin;
 }
 
 // Stands in for `omc ask`: a fixture script that prints a fixed answer.
@@ -54,6 +89,15 @@ describe('tool-prompt-probe --show', () => {
 });
 
 describe('tool-prompt-probe scoring', () => {
+  afterAll(() => {
+    // Tracked fixtures must keep their modes: the release job asserts a clean tree after the suite.
+    const status = spawnSync('git', ['status', '--porcelain', '--', 'tests/fixtures/prompt-craft'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+    });
+    expect(status.stdout).toBe('');
+  });
+
   it('marks every real line recovered and stable when the answer is the real prompt', () => {
     const result = runProbe([
       '--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo',
@@ -79,6 +123,22 @@ describe('tool-prompt-probe scoring', () => {
     expect(lines.length).toBeGreaterThan(0);
     for (const line of lines) {
       expect(line, line.text).toMatchObject({ recovered: false, stable: false });
+    }
+  });
+});
+
+describe('tool-prompt-probe reads the answer from the advisor artifact', () => {
+  it('marks every real line recovered when ask prints the path of an artifact holding the real prompt', () => {
+    const result = runProbe([
+      '--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo',
+      '--ask-bin', fakeOmcAsk(readFileSync(TEMPLATE, 'utf8')),
+    ]);
+    expect(result.status, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout) as ProbeReport;
+    const lines = report.panel[0]?.lines ?? [];
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) {
+      expect(line, line.text).toMatchObject({ recovered: true, stable: true });
     }
   });
 });
