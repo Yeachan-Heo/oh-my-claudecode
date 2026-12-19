@@ -6380,6 +6380,43 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('releases the task reservation of a recovery refused after the reservation, and ends it as final', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('reserved-then-refused');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          // The task is reserved before the split; the binary changes during the split, so the spawn is refused.
+          await replaceCodexBinary(binaryPath);
+          return splitDefault(...args);
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+
+        // A second attempt is refused before it reserves anything: it starts no spawn and splits no pane.
+        const splitsBeforeRetry = mocks.splitTeamWorkerPaneWithEvidence.mock.calls.length;
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(mocks.splitTeamWorkerPaneWithEvidence).toHaveBeenCalledTimes(splitsBeforeRetry);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('leaves an adopted pane alone when its descriptor check fails for a reason other than attestation', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
