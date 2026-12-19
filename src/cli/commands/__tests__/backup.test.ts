@@ -221,14 +221,57 @@ describe('omc backup', () => {
       expect(config).toContain('"maxTokens": 4096');
     });
 
-    it('refuses a state root larger than the archive limit before it encodes anything, and writes nothing', async () => {
-      write(join(omcRoot, 'huge.bin'), Buffer.alloc(128 * 1024 * 1024 + 1));
+    it('masks the credentials that sit outside an env block: MCP headers and URLs, top-level AWS and database keys, passphrase, dsn, authorization, apiKeys and secrets', async () => {
+      write(
+        join(claudeDir, '.omc-config.json'),
+        JSON.stringify({
+          mcpServers: { remote: { url: 'https://user:url-secret@mcp.example/sse', headers: { Authorization: 'Bearer header-secret' } } },
+          AWS_SECRET_ACCESS_KEY: 'top-aws-secret',
+          DATABASE_URL: 'postgres://u:db-secret@host/db',
+          passphrase: 'phrase-secret',
+          dsn: 'https://dsn-secret@sentry.example/1',
+          authorization: 'auth-secret',
+          apiKeys: ['plural-key-secret'],
+          secrets: { vault: 'vault-secret' },
+          keyboard: 'keyboard-visible',
+          maxTokens: 4096,
+        }),
+      );
+
+      const { code, file } = await exportTo('headers-masked.ndjson');
+      const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+
+      expect(code).toBe(0);
+      for (const secret of ['url-secret', 'header-secret', 'top-aws-secret', 'db-secret', 'phrase-secret', 'dsn-secret', 'auth-secret', 'plural-key-secret', 'vault-secret']) {
+        expect(config).not.toContain(secret);
+      }
+      expect(config).toContain('"keyboard": "keyboard-visible"');
+      expect(config).toContain('"maxTokens": 4096');
+    });
+
+    it('refuses a state root larger than the archive limit before it reads the file that takes it over, and writes nothing', async () => {
+      write(join(omcRoot, 'huge.bin'), '');
+      truncateSync(join(omcRoot, 'huge.bin'), 128 * 1024 * 1024 + 1); // sparse where the file system allows it: no buffer of that size is made
 
       const { code, file } = await exportTo('too-big.ndjson');
 
       expect(code).toBe(1);
       expect(existsSync(file)).toBe(false);
-      expect(errored.some((line) => line.includes('limit'))).toBe(true);
+      expect(errored.some((line) => line.includes('over the archive limit of 134217728 bytes (at huge.bin)'))).toBe(true);
+    });
+
+    it('refuses an --out inside the state root, directly or through a symbolic link, and writes nothing there', async () => {
+      const inside = join(omcRoot, 'backups', 'b1.ndjson');
+      const alias = join(root, 'alias');
+      symlinkSync(omcRoot, alias);
+
+      const direct = await exportTo('unused.ndjson', { out: inside });
+      const viaLink = await exportTo('unused.ndjson', { out: join(alias, 'backups', 'b2.ndjson') });
+
+      expect(direct.code).toBe(1);
+      expect(viaLink.code).toBe(1);
+      expect(existsSync(inside)).toBe(false);
+      expect(errored.filter((line) => line.includes('is inside the state root'))).toHaveLength(2);
     });
 
     it('exports a configuration file that is a symbolic link, masked as the file it points to', async () => {
@@ -461,6 +504,18 @@ describe('omc backup', () => {
 
       expect(await backupVerifyCommand(writeArchive('escape.ndjson', text))).toBe(1);
       expect(errored.join('\n')).toMatch(/record 1 has an unsafe path/);
+    });
+  });
+
+  describe('archive limit', () => {
+    it('encodeBackup refuses a text one byte over the limit, and encodes a text of exactly the limit whole', () => {
+      const header = { createdAt: '2026-12-18T00:00:00.000Z', omcVersion: '0.0.0', projectId: 'p' };
+      const files = [{ path: 'a.txt', mode: 0o644, data: Buffer.from('abc') }];
+      const whole = encodeBackup(header, files).text;
+      const size = Buffer.byteLength(whole);
+
+      expect(encodeBackup(header, files, size).text).toBe(whole);
+      expect(() => encodeBackup(header, files, size - 1)).toThrow(`over the archive limit of ${size - 1} bytes`);
     });
   });
 

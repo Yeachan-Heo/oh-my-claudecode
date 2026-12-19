@@ -35,6 +35,13 @@ describe('messageGroups', () => {
     expect(groups[0]).toMatchObject({ from: 0, to: 2, kind: 'locked' });
   });
 
+  it('a result row that also carries text (a host reminder, or one an earlier compaction left) does not open a group', () => {
+    const withText = { role: 'user', text: 'Result note\n<system-reminder id="jev-1">kept</system-reminder>', toolUses: [], toolResults: [{ tool_use_id: 't1', text: 'ok', isError: false }] };
+    const rows = [user('first'), assistant('a'), user('second'), assistant('run', [call('t1')]), withText, user('third'), assistant('end')];
+    const groups = messageGroups(rows);
+    expect(groups.map((g) => [g.from, g.to, g.kind, g.preview])).toEqual([[0, 1, 'locked', 'first'], [2, 4, 'free', 'second'], [5, 6, 'locked', 'third']]);
+  });
+
   it('a group with a tool_use that has no result in the same group is locked', () => {
     const rows = [
       user('first'),
@@ -53,7 +60,8 @@ describe('messageGroups', () => {
     const rows = [
       user('first'),
       assistant('run', [call('t1')]),
-      { role: 'user', text: 'second, with the result', toolUses: [], toolResults: [{ tool_use_id: 't1', text: 'ok', isError: false }] },
+      user('second'),
+      results(['t1', 'ok']),
       user('third'),
       assistant('ok'),
       user('fourth'),

@@ -5992,4 +5992,33 @@ describe('jev-compaction module: /cut removes chosen message groups from the con
     expect(await s.say('confirm')).toBe('cut requested: groups 2, 3');
     expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([]);
   });
+
+  // The point on in shadow (a key is needed for the mode to be on at all): the cut runs without a request and writes its record.
+  const SHADOW_CUT_ENV = { ...CUT_ENV, OMC_JEV: 'compaction:shadow', TYPESAFE_API_KEY: 'test-key' };
+
+  it('with the compaction point on a confirmed cut writes one cut record: the groups, the counts and no agent', async () => {
+    const s = session(fourGroups(), SHADOW_CUT_ENV);
+    await s.say('list');
+    await s.say('2-3');
+    expect(await s.say('confirm')).toBe('cut requested: groups 2, 3');
+    expect(s.fake.calls.fetch).toHaveLength(0);
+    expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([expect.objectContaining({
+      ts: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/), point: 'compaction', event: 'cut', session_id: 'sess-1', agent_id: null,
+      trigger: 'plugin', result: 'cut', cut_groups: [2, 3], messages_before: 10, messages_after: 5,
+    })]);
+    expect(s.fake.records().find((r) => r.event === 'cut').chars_removed).toBeGreaterThan(0);
+  });
+
+  it('with the compaction point on a confirmed cut that no longer matches writes a cut record with result skipped and removes nothing', async () => {
+    const rows = fourGroups();
+    const s = session(rows, SHADOW_CUT_ENV);
+    await s.say('list');
+    await s.say('2');
+    const changed = rows.map((m) => (m.text === 'Question two' ? Object.freeze({ ...m, text: 'Question changed' }) : m));
+    s.fake.$.session.compact = async () => s.handlers['session.compact'](s.fake.$, Object.freeze({ trigger: 'plugin', messages: changed }), s.next);
+    expect(await s.say('confirm')).toBe('cut refused: cut: the selection no longer matches');
+    expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([expect.objectContaining({
+      event: 'cut', result: 'skipped', agent_id: null, cut_groups: [2], messages_before: 10, messages_after: 10, chars_removed: 0,
+    })]);
+  });
 });
