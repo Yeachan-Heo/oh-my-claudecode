@@ -9,6 +9,7 @@
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { callModel } = require('./model-call.cjs');
+const { loadProfile, stateDirOf } = require('./profile.cjs');
 
 const PLACEHOLDER = '[image omitted: handled by the vision model in an earlier turn]';
 const TIER_NAMES = ['opus', 'sonnet', 'haiku'];
@@ -16,6 +17,7 @@ const TIER_NAMES = ['opus', 'sonnet', 'haiku'];
 const DESCRIPTION_LIMIT = 6000;
 const BRIDGE_ATTEMPTS = 2;
 const DESCRIBE_PROMPT = 'Describe this image in plain text: visible text, numbers, paths and layout. Answer with the description only.';
+const QUESTION_PROMPT = 'Answer this question about the image in plain text, with the answer only:';
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const SETTINGS_FILE = join('route', 'vision-settings.json');
 
@@ -123,8 +125,9 @@ function mainHasVision(profile, model) {
 }
 
 // Text of one image from the vision model (the bridge). Throws VisionError 502 when every attempt fails.
-async function describe(profile, ref, image, { env, timeoutMs }) {
-  const request = { max_tokens: 1024, messages: [{ role: 'user', content: [image, { type: 'text', text: DESCRIBE_PROMPT }] }] };
+async function describe(profile, ref, image, { env, timeoutMs, question }) {
+  const prompt = question === undefined ? DESCRIBE_PROMPT : `${QUESTION_PROMPT} ${question}`;
+  const request = { max_tokens: 1024, messages: [{ role: 'user', content: [image, { type: 'text', text: prompt }] }] };
   for (let attempt = 0; attempt < BRIDGE_ATTEMPTS; attempt++) {
     try {
       const answer = await callModel(profile, ref, request, { env, timeoutMs });
@@ -137,6 +140,34 @@ async function describe(profile, ref, image, { env, timeoutMs }) {
     }
   }
   throw new VisionError(502, 'vision bridge failed');
+}
+
+// The vision model a caller without the gateway uses: `model` (OMC_VISION_MODEL, the name of an extra model with vision true), or else
+// the first extra model with vision true, as the bridge of prepareTurn does. Throws VisionError 400 when there is none.
+function visionRef(profile, model) {
+  const visionModels = Object.keys(profile.extraModels).filter((name) => profile.extraModels[name].vision === true);
+  if (typeof model === 'string' && model.trim() !== '') {
+    const name = model.trim();
+    if (!visionModels.includes(name)) throw new VisionError(400, 'OMC_VISION_MODEL names no vision model of the profile');
+    return name;
+  }
+  if (visionModels.length === 0) throw new VisionError(400, 'the profile has no vision model');
+  return visionModels[0];
+}
+
+// Whether the main model reads images: the default tier of the profile (the model the launch sets as ANTHROPIC_MODEL) has vision true.
+function mainModelReadsImages(profile) {
+  const tier = profile.models[profile.models.default] ?? profile.models.sonnet;
+  return tier.vision === true;
+}
+
+// Text of one image from the profile's vision model, with no gateway: the vision tool and the Read hook call it. The timeout is the
+// one of the bridge (visionTimeoutFor), with the profile's vision.timeoutMs as the fallback. Throws VisionError or the profile error.
+async function describeWithProfile(image, { env = process.env, model, question } = {}) {
+  const profile = loadProfile(env);
+  const ref = visionRef(profile, model);
+  const timeoutMs = visionTimeoutFor(stateDirOf(profile, env), ref, profile.vision.timeoutMs);
+  return describe(profile, ref, image, { env, timeoutMs, question });
 }
 
 // The body to send for an image request, or null when it goes as it came (no images, or a model that reads images).
@@ -188,4 +219,5 @@ async function prepareTurn(body, profile, { env = process.env, stateDir, fallbac
 
 module.exports = {
   PLACEHOLDER, VisionError, prepareTurn, turnStart, imagesFrom, rewriteImages, mainHasVision, parseTimeoutMs, readVisionSettings, visionTimeoutFor, SETTINGS_FILE,
+  visionRef, mainModelReadsImages, describeWithProfile,
 };
