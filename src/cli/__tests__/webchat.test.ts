@@ -96,6 +96,20 @@ describe('omc webchat copy', () => {
     expect(existsSync(join(tempDir, 'out.txt'))).toBe(false);
   });
 
+  it('reads a relative --add path from the directory it runs in, not from the repository root', async () => {
+    mkdirSync(join(tempDir, 'sub'));
+    writeFileSync(join(tempDir, 'a.txt'), 'root file\n');
+    writeFileSync(join(tempDir, 'sub', 'a.txt'), 'sub file\n');
+    process.chdir(join(tempDir, 'sub'));
+
+    await runWebchat(['copy', '--add', 'a.txt', 'change it']);
+
+    expect(process.exitCode).toBeUndefined();
+    const out = outFile();
+    expect(out).toContain('=== file sub/a.txt ===\nsub file');
+    expect(out).not.toContain('root file');
+  });
+
   it('adds the tracked file list with --map and cuts it at OMC_WEBCHAT_MAP_BYTES', async () => {
     writeFileSync(join(tempDir, 'a1.txt'), 'x\n');
     writeFileSync(join(tempDir, 'a2.txt'), 'x\n');
@@ -176,6 +190,17 @@ describe('omc webchat paste', () => {
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  it('reads the answer from the clipboard through OMC_WEBCHAT_PASTE_CMD and applies it', async () => {
+    writeFileSync(join(tempDir, 'a.txt'), 'one\n');
+    writeFileSync(join(tempDir, 'reply.md'), `a.txt\n${FENCE}\n<<<<<<< SEARCH\none\n=======\nONE\n>>>>>>> REPLACE\n${FENCE}\n`);
+    process.env.OMC_WEBCHAT_PASTE_CMD = 'cat reply.md';
+
+    await runWebchat(['paste']);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(readFileSync(join(tempDir, 'a.txt'), 'utf-8')).toBe('ONE\n');
   });
 
   it('--dry-run checks the blocks and writes nothing', async () => {

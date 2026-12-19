@@ -131,6 +131,36 @@ describe('startAiCommentWatch with a tmux sink', () => {
   });
 });
 
+describe('startAiCommentWatch when a delivery fails', () => {
+  it('reports the failed delivery, keeps the comment unsent, and does not stop the watch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-ai-comments-fail-'));
+    const repo = join(dir, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const omcRoot = join(dir, 'omc');
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: () => false,
+    });
+    try {
+      writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
+      await waitFor(() => errors.some((line) => line.includes('delivery of a.py failed')));
+
+      expect(errors.join('\n')).toContain('retried on the next change of the file');
+      expect(existsSync(join(omcRoot, 'state', 'watch', 'sent.json'))).toBe(false);
+    } finally {
+      watch.close();
+      console.error = originalError;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('startAiCommentWatch with the channel sink and the state root inside the repository', () => {
   it('sends an action comment once and does not read its own inbox files', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'omc-ai-comments-inbox-'));

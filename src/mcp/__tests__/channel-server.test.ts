@@ -1,4 +1,5 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { EventEmitter } from 'node:events';
@@ -111,6 +112,40 @@ describe('omc-channel server', () => {
     const params = received[0].params as { content: string };
     expect(Buffer.byteLength(params.content)).toBeLessThanOrEqual(CHANNEL_CONTENT_MAX_BYTES);
     expect(params.content.endsWith('\ufffd')).toBe(false);
+  });
+
+  it('delivers an entry once when two servers poll the same inbox', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'shared.json'), JSON.stringify({ content: 'once', meta: { kind: 'action' } }));
+
+    const counts = await Promise.all([deliverChannelInbox(server, inbox), deliverChannelInbox(server, inbox)]);
+    await waitFor(() => received.length >= 1);
+    await sleep(50);
+
+    expect(counts.reduce((a, b) => a + b, 0)).toBe(1);
+    expect(received).toHaveLength(1);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['shared.json']);
+  });
+
+  it('leaves an entry in the inbox when its send fails, so the next poll sends it', async () => {
+    const failing = { notification: async () => { throw new Error('transport closed'); } } as unknown as Server;
+    writeFileSync(join(inbox, 'f.json'), JSON.stringify({ content: 'retry me', meta: { kind: 'note' } }));
+
+    await expect(deliverChannelInbox(failing, inbox)).rejects.toThrow('transport closed');
+
+    expect(existsSync(join(inbox, 'f.json'))).toBe(true);
+    expect(existsSync(join(inbox, 'done', 'f.json'))).toBe(false);
+  });
+
+  it('moves an unparseable entry to done/ without a notification', async () => {
+    const sent: unknown[] = [];
+    const recording = { notification: async (n: unknown) => { sent.push(n); } } as unknown as Server;
+    writeFileSync(join(inbox, 'bad.json'), 'not json');
+
+    expect(await deliverChannelInbox(recording, inbox)).toBe(0);
+
+    expect(sent).toEqual([]);
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['bad.json']);
   });
 
   it('stops polling the inbox when stdin ends, so an entry written later is left in the inbox', async () => {

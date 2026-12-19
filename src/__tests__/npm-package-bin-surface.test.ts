@@ -53,6 +53,7 @@ type PluginShippingSurface = {
 const CLI_BIN_TARGET = "bin/oh-my-claudecode.js";
 const SUPPORTED_CLI_ALIASES = ["oh-my-claudecode", "omc"] as const;
 const GENERATED_RUNTIME_ENTRYPOINTS = new Set([
+  "bridge/channel-mcp.cjs",
   "bridge/claude-md-coordinator.cjs",
   "bridge/cli.cjs",
   "bridge/mcp-server.cjs",

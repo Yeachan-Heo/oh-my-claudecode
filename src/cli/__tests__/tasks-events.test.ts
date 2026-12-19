@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -100,6 +101,72 @@ describe('omc tasks events', () => {
     expect(result.stdout).toBe('Pruned 1 records');
     const names = readdirSync(join(LOGS, 'journal')).filter((n) => /^\d{12}\.json$/.test(n)).sort();
     expect(names).toEqual(['000000000005.json', '000000000006.json', '000000000007.json', '000000000008.json', '000000000009.json']);
+  });
+
+  it('releases an open stdin when a follow run is refused for a checkpoint below the window', async () => {
+    const stdin = new PassThrough();
+    const endListeners = stdin.listenerCount('end');
+    const result = await events(['tail'], { since: '2', follow: true, exitOnStdinEof: true, stdin, write: () => {} });
+
+    expect(result.code).toBe(2);
+    expect(stdin.isPaused()).toBe(true);
+    expect(stdin.listenerCount('end')).toBe(endListeners);
+    stdin.destroy();
+  });
+
+  it('refuses serve with the journal off, before any port is bound', async () => {
+    const result = await events(['serve'], { processEnv: env({ OMC_TASK_JOURNAL: '0' }) });
+
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_disabled' });
+  });
+
+  it('answers a port that is not a number in range with the usage', async () => {
+    const result = await events(['serve'], { port: '70000' });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toMatch(/^Usage: omc tasks events/);
+  });
+
+  it('reports a port that is already in use as an error and does not throw', async () => {
+    const blocker = createServer();
+    await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = blocker.address() as { port: number };
+    try {
+      const result = await events(['serve'], { port: String(port), write: () => {} });
+
+      expect(result.code).toBe(1);
+      expect(result.stderr).toMatch(/^Not served: /);
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+  });
+});
+
+describe('the retention values in the env block of settings.json', () => {
+  const retainLogs = () => join(TMP, 'retain-settings-logs');
+
+  beforeAll(() => {
+    // Eight list changes; no retention floor is in the process environment, so nothing is pruned while they are written.
+    for (let n = 1; n <= 8; n += 1) {
+      L.recordListCall(
+        { session_id: 'retain-session', tool_name: LIST_TOOL, tool_input: { items: Array.from({ length: n }, (_, i) => ({ content: `task ${i + 1}`, status: 'pending' })) }, tool_use_id: `retain-${n}` },
+        env({ OMC_TASK_LIST_LOG_DIR: retainLogs(), OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      );
+    }
+  });
+
+  it('prunes by the row floor set only in settings.json, with an empty process environment', async () => {
+    const result = await tasksCommand(['events', 'prune'], {
+      cwd: CWD,
+      processEnv: {},
+      settings: { env: { OMC_TASK_LIST: '1', OMC_TASK_JOURNAL: '1', OMC_TASK_LIST_LOG_DIR: retainLogs(), OMC_TASK_JOURNAL_RETAIN_ROWS: '5', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' } },
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe('Pruned 3 records');
+    const names = readdirSync(join(retainLogs(), 'journal')).filter((n) => /^\d{12}\.json$/.test(n)).sort();
+    expect(names).toEqual(['000000000004.json', '000000000005.json', '000000000006.json', '000000000007.json', '000000000008.json']);
   });
 });
 

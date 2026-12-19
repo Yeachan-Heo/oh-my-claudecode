@@ -5,7 +5,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import process from 'node:process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -87,6 +87,44 @@ describe('event journal of the task lists', () => {
     expect(third).toMatchObject({ v: 1, seq: 3, session_id: sid, agent: 'main', tool: LIST_TOOL });
     expect(third.items[0].status).toBe('completed');
     expect(typeof third.ts).toBe('string');
+    expect([recordOf(c, 1).op, recordOf(c, 2).op, third.op]).toEqual(['replace', 'start', 'done']);
+  }, CASE_MS);
+
+  it('names the operation of each kind of call in its record', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
+    const sid = 'journal-ops';
+    const call = (n, tool, input, response = { content: [{ type: 'text', text: 'ok' }] }) => ({ ...listCall(sid, n, input), tool_name: tool, tool_response: response });
+    await hook(c, call(1, 'TodoWrite', { todos: [{ content: 'Delta', status: 'pending' }] }), environment);
+    await hook(c, call(2, LIST_TOOL, { advance: true }), environment);
+    await hook(c, call(3, 'TaskCreate', { subject: 'Gamma' }, { task: { id: '7' } }), environment);
+    await hook(c, call(4, 'TaskUpdate', { taskId: '7', status: 'completed' }), environment);
+    await hook(c, call(5, 'TaskUpdate', { taskId: '7', status: 'pending' }), environment);
+
+    expect(recordNames(c)).toHaveLength(5);
+    expect([1, 2, 3, 4, 5].map((n) => recordOf(c, n).op)).toEqual(['replace', 'advance', 'create', 'complete', 'update']);
+  }, CASE_MS);
+
+  it('writes one record for a fold of several pending calls, and its op names the last call', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
+    const sid = 'journal-fold';
+    // While another holder has the list lock, each call is kept as an event and no fold publishes: three events wait in the folder.
+    const lock = `${L.listPath(sid, 'main', environment)}.lock`;
+    mkdirSync(dirname(lock), { recursive: true });
+    writeFileSync(lock, 'held by another fold');
+    await hook(c, listCall(sid, 1, { items: [{ content: 'Alpha', status: 'pending' }, { content: 'Beta', status: 'pending' }] }), environment);
+    await hook(c, listCall(sid, 2, { start: 1 }), environment);
+    await hook(c, listCall(sid, 3, { done: [1] }), environment);
+    expect(recordNames(c)).toEqual([]);
+
+    rmSync(lock, { force: true });
+    L.syncList(sid, 'main', environment);
+
+    expect(recordNames(c)).toEqual(['000000000001.json']);
+    const record = recordOf(c, 1);
+    expect(record.op).toBe('done');
+    expect(record.items.map((item) => item.status)).toEqual(['completed', 'pending']);
   }, CASE_MS);
 
   it('writes nothing while OMC_TASK_JOURNAL is not 1', async () => {
@@ -172,6 +210,39 @@ describe('retention of the event journal', () => {
 
     expect(recordNames(c)).toEqual(['000000000997.json', '000000000998.json', '000000000999.json']);
   }, CASE_MS);
+
+  it('numbers the next record after the highest one on disk when journal/seq is missing', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
+    seedJournal(c, 5, [4, 5]);
+    rmSync(join(journalDir(c), 'seq'));
+
+    await hook(c, listCall('seq-missing', 1, { items: itemsTo(1, 'seq') }), environment);
+
+    expect(recordNames(c)).toEqual(['000000000004.json', '000000000005.json', '000000000006.json']);
+    expect(recordOf(c, 6).seq).toBe(6);
+  }, CASE_MS);
+
+  it('numbers the next record after the highest one on disk when journal/seq is corrupt', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1' });
+    seedJournal(c, '12\n13', [11, 12]);
+
+    await hook(c, listCall('seq-corrupt', 1, { items: itemsTo(1, 'seq') }), environment);
+
+    expect(recordNames(c)).toEqual(['000000000011.json', '000000000012.json', '000000000013.json']);
+    expect(recordOf(c, 13).seq).toBe(13);
+  }, CASE_MS);
+
+  it('stops a read at a listed record that cannot be read, and refuses a checkpoint before it', () => {
+    const c = fresh();
+    seedJournal(c, 3, [1, 2, 3]);
+    writeFileSync(join(journalDir(c), '000000000002.json'), 'not json');
+    const environment = envFor(c);
+
+    expect(L.readJournal(0, 100, environment)).toMatchObject({ truncated: false, records: [{ seq: 1 }] });
+    expect(L.readJournal(1, 100, environment)).toMatchObject({ truncated: true, since: 1, floor: 3, records: [] });
+  });
 
   it('reports a checkpoint below the head as truncated when every record is pruned away, and not the head itself', () => {
     const c = fresh();

@@ -30,6 +30,16 @@ describe('detectAiComments', () => {
     expect(detectAiComments('a.js', 'y = "a AI! b"')).toEqual([]);
   });
 
+  it('ignores a marker inside a quoted string on a line that also has a later comment', () => {
+    expect(detectAiComments('a.py', 'msg = "see #1 AI!"\n')).toEqual([]);
+    expect(detectAiComments('a.py', 'msg = "see #1" # AI!\n')).toEqual([expect.objectContaining({ line: 1, kind: 'action' })]);
+  });
+
+  it('finds no comment in Markdown or plain text, where a heading is not a comment', () => {
+    expect(detectAiComments('README.md', '# What is AI?\n')).toEqual([]);
+    expect(detectAiComments('notes.txt', '// AI! do x\n')).toEqual([]);
+  });
+
   it('ignores lowercase ai', () => {
     expect(detectAiComments('a.js', '// ai! lower')).toEqual([]);
   });

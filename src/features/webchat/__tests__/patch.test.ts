@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyWebchatBlocks, parseWebchatBlocks } from '../patch.js';
@@ -130,6 +130,61 @@ describe('applyWebchatBlocks', () => {
     applyWebchatBlocks(root, blocks, { dryRun: false });
 
     expect(readFileSync(join(root, 'settings.py'), 'utf-8')).toBe('API_KEY = "abcdefghijklmnop1234"\nDEBUG = 2\n');
+  });
+
+  it('keeps the CRLF line endings of the file for SEARCH text, REPLACE text and a whole-file answer', () => {
+    writeFileSync(join(root, 'a.txt'), 'alpha\r\nbeta\r\n');
+    writeFileSync(join(root, 'b.txt'), 'old\r\n');
+    const blocks = [
+      ...parseWebchatBlocks('a.txt\n<<<<<<< SEARCH\nalpha\nbeta\n=======\none\ntwo\n>>>>>>> REPLACE\n'),
+      ...parseWebchatBlocks(`b.txt\n${FENCE}\nnew\nlines\n${FENCE}\n`),
+    ];
+
+    applyWebchatBlocks(root, blocks, { dryRun: false });
+
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('one\r\ntwo\r\n');
+    expect(readFileSync(join(root, 'b.txt'), 'utf-8')).toBe('new\r\nlines\r\n');
+  });
+
+  it('matches a SEARCH that ends a file with no final newline, and keeps the file without one', () => {
+    writeFileSync(join(root, 'a.txt'), 'alpha\nbeta');
+    const blocks = parseWebchatBlocks('a.txt\n<<<<<<< SEARCH\nbeta\n=======\ngamma\n>>>>>>> REPLACE\n');
+
+    applyWebchatBlocks(root, blocks, { dryRun: false });
+
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('alpha\ngamma');
+  });
+
+  it('restores the files already written when a later write fails, and writes nothing else', () => {
+    if (process.getuid?.() === 0) return; // root writes into a read-only directory, so the failure cannot be made here
+    mkdirSync(join(root, 'locked'));
+    writeFileSync(join(root, 'a.txt'), 'one\n');
+    writeFileSync(join(root, 'locked', 'b.txt'), 'two\n');
+    const blocks = [
+      ...parseWebchatBlocks('a.txt\n<<<<<<< SEARCH\none\n=======\nONE\n>>>>>>> REPLACE\n'),
+      ...parseWebchatBlocks('locked/b.txt\n<<<<<<< SEARCH\ntwo\n=======\nTWO\n>>>>>>> REPLACE\n'),
+    ];
+    chmodSync(join(root, 'locked'), 0o555);
+    try {
+      expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/nothing was left applied/);
+    } finally {
+      chmodSync(join(root, 'locked'), 0o755);
+    }
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('one\n');
+    expect(readFileSync(join(root, 'locked', 'b.txt'), 'utf-8')).toBe('two\n');
+  });
+
+  it('reads a whole-file block opened with more backticks than the fence inside it', () => {
+    const outer = '````';
+    const text = `a.md\n${outer}md\n# T\n${FENCE}sh\nls\n${FENCE}\n${outer}\n`;
+
+    expect(parseWebchatBlocks(text)).toEqual([{ kind: 'file', path: 'a.md', content: `# T\n${FENCE}sh\nls\n${FENCE}\n` }]);
+  });
+
+  it('refuses a whole-file block cut at an inner fence, and writes nothing', () => {
+    const text = `README.md\n${FENCE}\n# T\n${FENCE}sh\nls\n${FENCE}\n${FENCE}\n`;
+
+    expect(() => parseWebchatBlocks(text)).toThrow(/unclosed code fence/);
   });
 
   it.each([
