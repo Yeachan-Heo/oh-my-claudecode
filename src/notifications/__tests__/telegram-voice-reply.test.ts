@@ -72,7 +72,7 @@ let emptyDir: string;
 let oldPath: string | undefined;
 let consoleError: ReturnType<typeof vi.spyOn>;
 
-const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_NOTIFY_VERBOSITY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_CMD", "FAKE_FFMPEG_LOG"];
+const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_CMD", "FAKE_FFMPEG_LOG"];
 const oldEnv: Record<string, string | undefined> = {};
 
 /** A tiny executable run by the same Node binary: no shell, no PATH lookup of node. */
@@ -135,6 +135,7 @@ beforeEach(() => {
   process.env.USERPROFILE = home;
   process.env.OMC_NOTIFY_VERBOSITY = "session";
   process.env.OMC_VOICE_TELEGRAM_REPLY = "1";
+  process.env.OMC_NOTIFY_LAST_REPLY = "1";
   process.env.OMC_VOICE_TTS_CMD = `${join(binDir, "tts")} {text_path} {audio_path}`;
   process.env.PATH = `${binDir}${delimiter}${oldPath ?? ""}`;
   consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -204,6 +205,16 @@ describe("session-idle reply as a voice note", () => {
     await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
 
     expect(bodyOf("/sendVoice")).toHaveLength(0);
+  });
+
+  it("sends nothing by voice without OMC_NOTIFY_LAST_REPLY=1, because the voice note reads the same reply text", async () => {
+    delete process.env.OMC_NOTIFY_LAST_REPLY;
+    writeVoiceOrigin(new Date().toISOString());
+
+    await notify("session-idle", { sessionId: "s", lastAssistantMessage: "Done." });
+
+    expect(bodyOf("/sendVoice")).toHaveLength(0);
+    expect(bodyOf("/sendMessage")).toHaveLength(1);
   });
 
   it("sends nothing by voice without OMC_VOICE_TELEGRAM_REPLY=1", async () => {
