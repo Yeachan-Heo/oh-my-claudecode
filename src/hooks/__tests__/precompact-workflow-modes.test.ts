@@ -11,7 +11,6 @@ import { findLatestCheckpointForRestore, restorePreCompactCheckpoint } from '../
 import { registryPath } from '../../../scripts/lib/jev-compaction-state.mjs';
 // @ts-expect-error SessionStart helper is a JS module loaded directly by the tests.
 import { preparePreCompactCheckpointRestore } from '../../../scripts/lib/precompact-restore.mjs';
-// @ts-expect-error Text cleaning module is a JS module loaded directly by the tests.
 import * as contextTextWriters from '../../../scripts/lib/context-text-sanitize.mjs';
 
 function makePreCompactInput(project: string, sessionId: string): PreCompactInput {
