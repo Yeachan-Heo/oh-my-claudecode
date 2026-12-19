@@ -2,12 +2,12 @@
  * `omc tasks` (src/cli/commands/tasks.ts) over the list storage the hooks write (scripts/lib/jev-task-list.mjs). Every case uses
  * a temporary log directory and Claude Code configuration directory.
  */
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as L from '../../../../scripts/lib/jev-task-list.mjs';
-import { tasksCommand } from '../tasks.js';
+import { tasksCommand, type TasksOptions } from '../tasks.js';
 
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
 
@@ -28,8 +28,8 @@ function saveList(sid: string, items: Array<{ content: string; status: string }>
   );
 }
 
-function run(args: Parameters<typeof tasksCommand>[0]) {
-  return tasksCommand(args, { cwd: CWD, processEnv: env() });
+function run(options: TasksOptions = {}) {
+  return tasksCommand([], { cwd: CWD, processEnv: env(), ...options });
 }
 
 beforeAll(() => {
@@ -85,23 +85,23 @@ describe('tasksCommand', () => {
     expect(lists[1].items).toHaveLength(2);
   });
 
-  it('without a session, lists the newest session that has a list', async () => {
-    const older = session();
-    const newer = session();
-    saveList(older, [{ content: 'Old', status: 'pending' }]);
-    const past = new Date('2020-01-01T00:00:00Z');
-    utimesSync(join(LOGS, 'lists', older, 'main.json'), past, past);
-    saveList(newer, [{ content: 'New', status: 'pending' }]);
+  it('without --session, reads the session of CLAUDE_CODE_SESSION_ID and refuses when the variable is not set', async () => {
+    const mine = session();
+    const other = session();
+    saveList(other, [{ content: 'Other', status: 'pending' }]);
+    saveList(mine, [{ content: 'Mine', status: 'pending' }]);
 
-    const lists = JSON.parse((await run({ json: true })).stdout);
+    const refused = await run({ json: true });
+    expect(refused.code).toBe(1);
+    expect(refused.stdout).toContain('--session');
 
-    expect(lists.map((list: { session_id: string }) => list.session_id)).toEqual([newer]);
-    // The first pending task auto-starts when a task_list call arrives and nothing is in progress.
-    expect(lists[0].items).toEqual([{ content: 'New', status: 'in_progress' }]);
+    const lists = JSON.parse((await run({ json: true, processEnv: { ...env(), CLAUDE_CODE_SESSION_ID: mine } })).stdout);
+
+    expect(lists.map((list: { session_id: string }) => list.session_id)).toEqual([mine]);
+    expect(lists[0].items).toEqual([{ content: 'Mine', status: 'in_progress' }]); // the first pending task starts when none is in progress
   });
 
   it('prints an empty JSON array and exits 0 when there is no list', async () => {
-    expect(await run({ json: true })).toEqual({ code: 0, stdout: '[]' });
     expect(await run({ session: session(), json: true })).toEqual({ code: 0, stdout: '[]' });
   });
 
@@ -136,7 +136,7 @@ describe('tasksCommand', () => {
     const sid = session();
     saveList(sid, [{ content: 'Hidden', status: 'pending' }]);
 
-    const result = await tasksCommand({ session: sid }, { cwd: CWD, processEnv: { OMC_TASK_LIST_LOG_DIR: LOGS } });
+    const result = await tasksCommand([], { session: sid, cwd: CWD, processEnv: { OMC_TASK_LIST_LOG_DIR: LOGS } });
 
     expect(result).toEqual({ code: 0, stdout: '(no task lists) (OMC_TASK_LIST is not 1, so no list is read)' });
   });
@@ -153,10 +153,116 @@ describe('tasksCommand', () => {
     saveList(sid, [{ content: 'From settings', status: 'pending' }]);
     writeFileSync(join(CONFIG, 'settings.json'), JSON.stringify({ env: { OMC_TASK_LIST_LOG_DIR: LOGS } }));
 
-    const result = await tasksCommand({ session: sid, json: true }, { cwd: CWD, processEnv: { OMC_TASK_LIST: '1' } });
+    const result = await tasksCommand([], { session: sid, json: true, cwd: CWD, processEnv: { OMC_TASK_LIST: '1' } });
     const lists = JSON.parse(result.stdout);
 
     expect(result.code).toBe(0);
     expect(lists.map((list: { items: Array<{ content: string }> }) => list.items[0].content)).toEqual(['From settings']);
+  });
+});
+
+describe('tasksCommand edits of the main list (user edits)', () => {
+  const seedMain = (sid: string, items: Array<{ content: string; status: string }> = [
+    { content: 'Alpha', status: 'in_progress' },
+    { content: 'Beta', status: 'pending' },
+    { content: 'Gamma', status: 'pending' },
+  ]) => saveList(sid, items);
+  const edit = (argv: string[], options: TasksOptions = {}) => tasksCommand(argv, { cwd: CWD, processEnv: env(), ...options });
+  const mainOf = (sid: string) => L.readList(sid, L.MAIN, env());
+
+  it('drop by number marks the task abandoned, prints the list, and records the edit as the user\'s', async () => {
+    const sid = session();
+    seedMain(sid);
+    const result = await edit(['drop', '2'], { session: sid });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout.split('\n').slice(1)).toEqual(['  1. [>] Alpha', '  2. [-] Beta', '  3. [ ] Gamma']);
+    expect(mainOf(sid)?.items.map((x) => x.status)).toEqual(['in_progress', 'abandoned', 'pending']);
+    expect(mainOf(sid)?.user_edit).toEqual({ ts: expect.any(String) });
+  });
+
+  it('done by task text marks that task completed', async () => {
+    const sid = session();
+    seedMain(sid);
+    const result = await edit(['done', 'Beta'], { session: sid });
+
+    expect(result.code).toBe(0);
+    expect(mainOf(sid)?.items.map((x) => x.status)).toEqual(['in_progress', 'completed', 'pending']);
+  });
+
+  it('a task text of several words is joined from the arguments', async () => {
+    const sid = session();
+    seedMain(sid, [{ content: 'Write docs now', status: 'pending' }]);
+    expect((await edit(['drop', 'Write', 'docs', 'now'], { session: sid })).code).toBe(0);
+    expect(mainOf(sid)?.items.map((x) => x.status)).toEqual(['abandoned']);
+  });
+
+  it('append adds a pending task at the end of the list', async () => {
+    const sid = session();
+    seedMain(sid);
+    const result = await edit(['append', 'Write', 'docs'], { session: sid });
+
+    expect(result.code).toBe(0);
+    expect(mainOf(sid)?.items).toHaveLength(4);
+    expect(mainOf(sid)?.items.at(-1)).toEqual({ content: 'Write docs', status: 'pending' });
+  });
+
+  it('edits the session of CLAUDE_CODE_SESSION_ID when no --session is given', async () => {
+    const sid = session();
+    seedMain(sid);
+    expect((await edit(['drop', '3'], { processEnv: { ...env(), CLAUDE_CODE_SESSION_ID: sid } })).code).toBe(0);
+    expect(mainOf(sid)?.items.map((x) => x.status)).toEqual(['in_progress', 'pending', 'abandoned']);
+  });
+
+  it('refuses a number out of the list, with the reason, and changes nothing', async () => {
+    const sid = session();
+    seedMain(sid);
+    const result = await edit(['drop', '9'], { session: sid });
+
+    expect(result).toEqual({ code: 1, stdout: 'Not applied: no task 9 (list has 3)' });
+    expect(mainOf(sid)?.user_edit).toBeUndefined();
+  });
+
+  it('refuses a task text that is not in the list, and one that matches two tasks', async () => {
+    const sid = session();
+    seedMain(sid, [{ content: 'Same', status: 'pending' }, { content: 'Same', status: 'pending' }]);
+
+    expect(await edit(['done', 'Nope'], { session: sid })).toEqual({ code: 1, stdout: 'Not applied: no task "Nope"' });
+    expect(await edit(['done', 'Same'], { session: sid })).toEqual({ code: 1, stdout: 'Not applied: "Same" matches 2 tasks, use its number' });
+    expect(mainOf(sid)?.items.map((x) => x.status)).toEqual(['in_progress', 'pending']);
+  });
+
+  it('refuses an append of more than 2000 characters', async () => {
+    const sid = session();
+    seedMain(sid);
+    expect(await edit(['append', 'x'.repeat(2001)], { session: sid })).toEqual({ code: 1, stdout: 'Not applied: the text is longer than 2000 characters' });
+  });
+
+  it('refuses an edit with --agent, since no agent would be told about it', async () => {
+    const sid = session();
+    seedMain(sid);
+    expect(await edit(['done', '1'], { session: sid, agent: 'a1' })).toEqual({ code: 1, stdout: 'Only the main list can be edited' });
+    expect(mainOf(sid)?.items.map((x) => x.status)).toEqual(['in_progress', 'pending', 'pending']);
+  });
+
+  it('refuses an edit while OMC_TASK_LIST is not 1, and when the session has no list', async () => {
+    const sid = session();
+    seedMain(sid);
+    expect(await edit(['done', '1'], { session: sid, processEnv: { OMC_TASK_LIST_LOG_DIR: LOGS } })).toEqual({
+      code: 1,
+      stdout: 'Not applied: OMC_TASK_LIST is not 1',
+    });
+    const missing = session();
+    expect(await edit(['done', '1'], { session: missing })).toEqual({ code: 1, stdout: `Not applied: no task list in session ${missing}` });
+  });
+
+  it('prints the usage for an unknown action or a missing value', async () => {
+    const sid = session();
+    seedMain(sid);
+    for (const argv of [['frob', '1'], ['done'], ['append']]) {
+      const result = await edit(argv, { session: sid });
+      expect(result.code, argv.join(' ')).toBe(1);
+      expect(result.stdout, argv.join(' ')).toMatch(/^Usage: omc tasks/);
+    }
   });
 });

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, console, setTimeout, clearTimeout, Buffer */
 
 /**
  * OMC Persistent Mode Hook (Node.js)
@@ -1943,6 +1944,55 @@ async function boundDelegated(delegated, { directory, omcRoot, sessionId, task }
   return contextText.cleanHookOutput(delegated, { identifiers: [request?.story_id], substitutions });
 }
 
+// --- Task list Stop reminder (opt-in: OMC_TASK_LIST=1 and OMC_TASK_LIST_STOP=1) ---
+
+// Ids of the tasks that the native task store still holds as incomplete. Without the built dist the check is not there, so none is confirmed.
+async function nativeIncompleteTaskIds(sessionId) {
+  try {
+    const { checkIncompleteTasks } = await import(pathToFileURL(join(__dirname, "..", "dist", "hooks", "todo-continuation", "index.js")).href);
+    return new Set(checkIncompleteTasks(sessionId).tasks.map((task) => task.id));
+  } catch {
+    return new Set();
+  }
+}
+
+// The reason of the task-list Stop reminder, or null when this Stop is released. The reminders are counted in the marks of the session per
+// version of the main list (its `updates`), so a change of the list starts the count again and one version gets at most STOP_REMINDERS_MAX blocks.
+async function taskListStopReminder(data, sessionId) {
+  if (process.env.OMC_TASK_LIST !== "1" || process.env.OMC_TASK_LIST_STOP !== "1") return null;
+  if (data.stop_hook_active === true) return null;
+  const taskList = await import(pathToFileURL(join(__dirname, "lib", "jev-task-list.mjs")).href);
+  if (taskList.skipped("stop")) return null;
+  // An assistant that asks the user is waiting for an answer, not leaving work undone.
+  if (boundLastAssistantMessage(data.last_assistant_message)?.endsWith("?")) return null;
+  const env = await taskList.hookEnv(data);
+  const record = taskList.readList(sessionId, taskList.MAIN, env);
+  if (!record || !Array.isArray(record.items)) return null;
+  const open = [];
+  let native = null;
+  for (const [index, item] of record.items.entries()) {
+    if (item.status !== "pending" && item.status !== "in_progress") continue;
+    if (item.id !== undefined) {
+      native ??= await nativeIncompleteTaskIds(sessionId);
+      if (!native.has(item.id)) continue;
+    }
+    open.push({ n: index + 1, content: item.content, status: item.status });
+  }
+  if (open.length === 0) return null;
+  const updates = Number.isInteger(record.updates) ? record.updates : 0;
+  const marks = await import(pathToFileURL(join(__dirname, "lib", "task-list-marks.mjs")).href);
+  const notes = await import(pathToFileURL(join(__dirname, "lib", "task-list-notes.mjs")).href);
+  let reminder = null;
+  const saved = marks.updateMarks(sessionId, env, (current) => {
+    const count = current.stop?.updates === updates && Number.isInteger(current.stop?.count) ? current.stop.count : 0;
+    if (count >= notes.STOP_REMINDERS_MAX) return current;
+    reminder = count + 1;
+    return { ...current, stop: { updates, count: reminder } };
+  });
+  if (!saved || reminder === null) return null;
+  return notes.stopReminder(open, reminder);
+}
+
 async function main() {
   try {
     contextText = await loadContextText();
@@ -2724,6 +2774,15 @@ async function main() {
       }
     }
 
+
+    // Task list reminder: a Stop while the main list has open tasks is blocked; see taskListStopReminder.
+    if (hasValidSessionId) {
+      const reminder = await taskListStopReminder(data, sessionId);
+      if (reminder) {
+        emit({ decision: "block", reason: reminder });
+        return;
+      }
+    }
 
     // No blocking needed
     if (sessionId && shouldSendIdleNotification(stateDir)) {
