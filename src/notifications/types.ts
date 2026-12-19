@@ -17,6 +17,7 @@ export type NotificationEvent =
   | "ask-user-question"
   | "agent-call"
   | "approval-request"
+  | "human-ask"
   | "cron-output";
 
 /** Supported notification platforms */
@@ -166,6 +167,7 @@ export interface NotificationConfig {
     "ask-user-question"?: EventNotificationConfig;
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
+    "human-ask"?: EventNotificationConfig;
     "cron-output"?: EventNotificationConfig;
   };
 }

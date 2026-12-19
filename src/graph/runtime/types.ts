@@ -147,6 +147,12 @@ export interface ProjectionSnapshotEnvelope {
   readonly epoch: number;
   /** seq of the last journal record reflected in this snapshot. */
   readonly saved_at_seq: number;
+  /**
+   * Set only on the initial snapshot (seq -1) of a run that suspended with
+   * nothing committed: the one state in which a run may resume without
+   * journal history. Absent once the run has resumed or committed.
+   */
+  readonly suspended_before_first_commit?: true;
   readonly projection: GraphSchedulerProjection;
 }
 

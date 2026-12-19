@@ -71,7 +71,7 @@
     },
     {
       "name": "OMC_CRON",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
@@ -487,7 +487,7 @@
     },
     {
       "name": "OMC_PLANS",
-      "class": "internal"
+      "class": "public"
     },
     {
       "name": "OMC_PLUGIN_ROOT",

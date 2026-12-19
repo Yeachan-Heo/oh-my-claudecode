@@ -15,13 +15,13 @@
 
 import { Command } from 'commander';
 import { spawnSync } from 'child_process';
+import { createHash } from 'crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
 import { extname, join, relative, resolve, sep } from 'path';
 import { notify } from '../../notifications/index.js';
 import {
   buildSchedulePlan,
   defaultIntakeRunner,
-  filterCrontabLines,
   type IntakeRunner,
 } from './intake.js';
 
@@ -101,12 +101,37 @@ function scriptsDir(cwd: string): string {
   return join(cwd, '.omc', 'cron-scripts');
 }
 
-function jobMarker(name: string): string {
-  return `# omc-cron:${name}`;
+/** Stable id of a project: the crontab marker and the task name carry it, so one job name can exist in many projects. */
+function projectId(cwd: string): string {
+  return createHash('sha256').update(cwd).digest('hex').slice(0, 12);
 }
 
-function taskName(name: string): string {
-  return `OMC Cron ${name}`;
+function jobMarker(name: string, cwd: string): string {
+  return `# omc-cron:${name}:${projectId(cwd)}`;
+}
+
+function taskName(name: string, cwd: string): string {
+  return `OMC Cron ${name} ${projectId(cwd)}`;
+}
+
+/**
+ * The crontab lines that belong to job `name` of project `cwd`, kept apart from
+ * the same job name in another project. A line written before the marker had a
+ * project id ends with `# omc-cron:<name>` and is matched only through its own
+ * `--cwd`. Returns the other lines.
+ */
+function keepOtherJobLines(existing: string, name: string, cwd: string): string[] {
+  const marker = jobMarker(name, cwd);
+  const legacyEnd = `# omc-cron:${name}`;
+  const legacyCommand = `cron run ${name} --cwd "${cwd}"`;
+  return existing
+    .split('\n')
+    .filter((line) => line.trim().length > 0)
+    .filter((line) => {
+      const trimmed = line.trimEnd();
+      if (trimmed.endsWith(marker)) return false;
+      return !(trimmed.endsWith(legacyEnd) && trimmed.includes(legacyCommand));
+    });
 }
 
 function readJobs(cwd: string): CronJob[] {
@@ -280,6 +305,9 @@ export function addCronJob(options: AddCronOptions, overrides: Partial<CronEnv> 
   const unknownPlatform = platforms.find((platform) => !(CRON_PLATFORMS as readonly string[]).includes(platform));
   if (unknownPlatform) return refuse(`unknown platform "${unknownPlatform}": use ${CRON_PLATFORMS.join(', ')}`);
   if (deliver === 'local' && platforms.length > 0) return refuse('platforms apply only to deliver notify');
+  if (deliver === 'notify' && platforms.length === 0) {
+    return refuse('no notification platform given: pass --platform (telegram, discord, slack, webhook) or use --deliver local');
+  }
 
   const timeoutSec = options.timeoutSec ?? DEFAULT_TIMEOUT_SEC;
   if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > MAX_TIMEOUT_SEC) {
@@ -302,23 +330,26 @@ export function addCronJob(options: AddCronOptions, overrides: Partial<CronEnv> 
   const jobs = readJobs(cwd);
   if (jobs.some((job) => job.name === name)) return refuse(`job "${name}" already exists; remove it first`);
 
-  const runCommand = `${quoteArg(env.execPath, env.platform)} ${quoteArg(env.cliPath, env.platform)} cron run ${name} --cwd "${cwd}"`;
+  const command = `${quoteArg(env.execPath, env.platform)} ${quoteArg(env.cliPath, env.platform)} cron run ${name} --cwd "${cwd}"`;
+  // The scheduler starts the job with a bare environment, so the switch that
+  // registers `cron` is set on the scheduled command itself.
+  const runCommand = env.platform === 'win32' ? `cmd /c "set OMC_CRON=1&& ${command}"` : `OMC_CRON=1 ${command}`;
   const plan = buildSchedulePlan(
     env.platform as 'linux' | 'darwin' | 'win32',
     expr,
     runCommand,
-    { taskName: taskName(name), marker: jobMarker(name) },
+    { taskName: taskName(name, cwd), marker: jobMarker(name, cwd) },
   );
   if ('refused' in plan) return refuse(plan.refused);
 
   const error = plan.platform === 'cron'
-    ? rewriteCrontab(env, cwd, (existing) => filterCrontabLines(existing, false, plan.crontabLine, jobMarker(name)))
+    ? rewriteCrontab(env, cwd, (existing) => [...keepOtherJobLines(existing, name, cwd), plan.crontabLine].join('\n'))
     : createScheduledTask(env, cwd, plan.schtaskArgs ?? []);
   if (error) return refuse(`job ${name} not registered: ${error}`);
 
   const job: CronJob = { name, cron: expr, script: script.relPath, deliver, platforms: platforms as CronPlatform[], timeoutSec };
   writeJobs(cwd, [...jobs, job]);
-  return { exitCode: 0, message: `job ${name} registered (${plan.platform === 'cron' ? plan.crontabLine : `scheduled task ${taskName(name)}`})` };
+  return { exitCode: 0, message: `job ${name} registered (${plan.platform === 'cron' ? plan.crontabLine : `scheduled task ${taskName(name, cwd)}`})` };
 }
 
 function createScheduledTask(env: CronEnv, cwd: string, args: string[]): string | undefined {
@@ -339,7 +370,7 @@ export function removeCronJob(options: { cwd: string; name: string }, overrides:
 
   const error = env.platform === 'win32'
     ? deleteScheduledTask(env, cwd, options.name)
-    : rewriteCrontab(env, cwd, (existing) => filterCrontabLines(existing, true, undefined, jobMarker(options.name)));
+    : rewriteCrontab(env, cwd, (existing) => keepOtherJobLines(existing, options.name, cwd).join('\n'));
   if (error) return refuse(`job ${options.name} not removed: ${error}`);
 
   writeJobs(cwd, jobs.filter((job) => job.name !== options.name));
@@ -347,7 +378,7 @@ export function removeCronJob(options: { cwd: string; name: string }, overrides:
 }
 
 function deleteScheduledTask(env: CronEnv, cwd: string, name: string): string | undefined {
-  const remove = env.runner('schtasks', ['/Delete', '/TN', taskName(name), '/F'], { cwd });
+  const remove = env.runner('schtasks', ['/Delete', '/TN', taskName(name, cwd), '/F'], { cwd });
   return remove.status !== 0 ? `schtasks could not delete the task:\n${remove.stderr.trim().slice(0, 400)}` : undefined;
 }
 

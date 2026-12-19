@@ -511,6 +511,10 @@ export function writeHumanAnswer(options: {
     ...(options.decidedBy !== undefined ? { decided_by: options.decidedBy } : {}),
   };
   withApprovalOperations(runDir, DECISIONS_COMPONENTS, true, (operations) => {
+    // The first answer stands: a second one must not replace it before the runner polls.
+    if (operations.readDir().includes(artifactFileName(options.activationId))) {
+      throw new Error(`question "${options.activationId}" in run "${options.runId}" is already answered`);
+    }
     writeOperationFileAtomically(
       operations,
       artifactFileName(options.activationId),

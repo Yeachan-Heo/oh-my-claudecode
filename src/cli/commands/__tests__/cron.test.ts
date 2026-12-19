@@ -111,7 +111,7 @@ describe('cron registration (crontab)', () => {
     writeScript('.omc/cron-scripts/disk.sh', 'printf "ok\\n"\n');
 
     const result = cron.addCronJob(
-      { cwd, name: 'disk', cron: '*/5 * * * *', script: '.omc/cron-scripts/disk.sh' },
+      { cwd, name: 'disk', cron: '*/5 * * * *', script: '.omc/cron-scripts/disk.sh', platforms: ['telegram'] },
       { runner: host.runner, platform: 'linux', execPath: '/usr/bin/node', cliPath: '/opt/omc/bin/omc.js' },
     );
 
@@ -171,8 +171,8 @@ describe('cron registration (crontab)', () => {
     mkdirSync(join(otherCwd, '.omc', 'cron-scripts'), { recursive: true });
     writeFileSync(join(otherCwd, '.omc', 'cron-scripts', 'backup.sh'), 'true\n');
 
-    expect(cron.addCronJob({ cwd, name: 'backup', cron: '0 2 * * *', script: '.omc/cron-scripts/backup.sh' }, env).exitCode).toBe(0);
-    expect(cron.addCronJob({ cwd: otherCwd, name: 'backup', cron: '0 3 * * *', script: '.omc/cron-scripts/backup.sh' }, env).exitCode).toBe(0);
+    expect(cron.addCronJob({ cwd, name: 'backup', cron: '0 2 * * *', script: '.omc/cron-scripts/backup.sh', platforms: ['telegram'] }, env).exitCode).toBe(0);
+    expect(cron.addCronJob({ cwd: otherCwd, name: 'backup', cron: '0 3 * * *', script: '.omc/cron-scripts/backup.sh', platforms: ['telegram'] }, env).exitCode).toBe(0);
     const backupLines = () => host.state.table.split('\n').filter((line) => line.includes('cron run backup'));
     expect(backupLines()).toHaveLength(2);
 
@@ -204,8 +204,8 @@ describe('cron registration (crontab)', () => {
     const env = { runner: host.runner, platform: 'linux' as const, execPath: '/usr/bin/node', cliPath: '/opt/omc/bin/omc.js' };
     writeScript('.omc/cron-scripts/disk.sh', 'true\n');
     writeScript('.omc/cron-scripts/diskx.sh', 'true\n');
-    cron.addCronJob({ cwd, name: 'disk', cron: '0 * * * *', script: '.omc/cron-scripts/disk.sh' }, env);
-    cron.addCronJob({ cwd, name: 'diskx', cron: '0 * * * *', script: '.omc/cron-scripts/diskx.sh' }, env);
+    cron.addCronJob({ cwd, name: 'disk', cron: '0 * * * *', script: '.omc/cron-scripts/disk.sh', platforms: ['telegram'] }, env);
+    cron.addCronJob({ cwd, name: 'diskx', cron: '0 * * * *', script: '.omc/cron-scripts/diskx.sh', platforms: ['telegram'] }, env);
 
     const result = cron.removeCronJob({ cwd, name: 'disk' }, env);
 
@@ -249,7 +249,7 @@ describe('cron registration (crontab)', () => {
     writeScript('.omc/cron-scripts/disk.sh', 'true\n');
 
     const result = cron.addCronJob(
-      { cwd, name: 'disk', cron: '0 6 * * *', script: '.omc/cron-scripts/disk.sh' },
+      { cwd, name: 'disk', cron: '0 6 * * *', script: '.omc/cron-scripts/disk.sh', platforms: ['telegram'] },
       { runner: host.runner, platform: 'win32', execPath: 'C:\\node.exe', cliPath: 'C:\\omc.js' },
     );
 

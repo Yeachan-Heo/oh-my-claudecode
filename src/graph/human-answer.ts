@@ -4,7 +4,7 @@
  * caller's `fileOf`, so each side decides how a file is resolved and trusted.
  */
 
-import { isAbsolute, normalize, relative } from "node:path";
+import { isAbsolute, normalize, relative, sep } from "node:path";
 
 import type {
   GraphHumanAnswer,
@@ -130,5 +130,6 @@ export function storedFileValue(
 /** True when `path` names something strictly below `root` (both already resolved). */
 export function isInsideRoot(root: string, path: string): boolean {
   const rel = relative(root, path);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+  // A name such as `..notes.txt` is inside the root; only `..` itself and `../...` leave it.
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }

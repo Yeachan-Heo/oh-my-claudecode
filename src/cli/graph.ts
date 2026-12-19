@@ -8,7 +8,7 @@
 import { Command, type CommanderError } from 'commander';
 import chalk from 'chalk';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import {
   canonicalJson,
   parseSealedGraphDescriptor,
@@ -242,17 +242,14 @@ async function runAction(
     projectRoot: process.cwd(),
     notifier: async (request, record) => {
       const { notify } = await import('../notifications/index.js');
-      await notify('approval-request', {
+      // Its own event, without approval correlation: a reply to an approval-request is recorded as an approval
+      // decision, and a question's answer is only the answer file.
+      await notify('human-ask', {
         sessionId: record.run_id,
         question: request.prompt_text,
         message: questionMessage(request, record),
         projectPath: process.cwd(),
         reason: `graph question: ${record.node_id}`,
-        approval: {
-          runsRoot: resolve(runsRoot),
-          runId: record.run_id,
-          activationId: record.activation_id,
-        },
       });
     },
   });
@@ -525,7 +522,8 @@ Exit codes:
         if (options.to !== undefined) {
           mkdirSync(options.to, { recursive: true });
           for (const artifact of artifacts) {
-            writeFileSync(join(options.to, artifact.name), artifact.bytes);
+            // wx: never follow a link or overwrite a file already at the destination.
+            writeFileSync(join(options.to, artifact.name), artifact.bytes, { flag: 'wx' });
           }
         }
       } catch (error) {

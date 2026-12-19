@@ -799,17 +799,21 @@ export async function runGraph(
     // descriptors are the sole exception; their journal is created by the
     // first committed transition below.
     const records = await journal.readAll();
+    let resumesSuspension = false;
     if (!descriptorIsFresh && records.length === 0) {
       // The only legitimate empty history is a run that suspended before its
-      // first commit: its snapshot is still the initial one (seq -1). A
-      // snapshot that records commits means the journal was removed.
+      // first commit: the runner marks that snapshot (see the suspension below)
+      // and no step has run by then. An interrupted first step leaves the
+      // initial snapshot without the mark, and a snapshot that records commits
+      // means the journal was removed; both are refused.
       const snapshot = await store.load();
-      const neverCommitted =
+      resumesSuspension =
         snapshot !== null &&
+        snapshot.suspended_before_first_commit === true &&
         snapshot.saved_at_seq === -1 &&
         canonicalJson(snapshot.projection) ===
           canonicalJson(initialRunProjection(stored));
-      if (!neverCommitted) {
+      if (!resumesSuspension) {
         throw new GraphSchedulerError(
           "transition_fenced",
           `persisted descriptor for run ${runId} has no committed journal history`,
@@ -817,7 +821,8 @@ export async function runGraph(
       }
     }
     let projection = initialRunProjection(stored);
-    if (descriptorIsFresh) {
+    if (descriptorIsFresh || resumesSuspension) {
+      // Resuming drops the mark: from here on an interrupted first step is refused again.
       await store.save({
         schema_version: 1,
         descriptor_hash: stored.descriptor_hash,
@@ -1268,6 +1273,20 @@ export async function runGraph(
       // then drain all settled entries (several may complete together).
       if (inflight.length > 0 || pendingAsks.size > 0) {
         if (inflight.length === 0 && options.suspendWhenBlocked === true) {
+          if (nextSeq === 0) {
+            // Nothing is committed yet and nothing has run: mark the initial
+            // snapshot so a rerun may resume it (see the empty-history check).
+            await store.save({
+              schema_version: 1,
+              descriptor_hash: stored.descriptor_hash,
+              run_id: stored.run_id,
+              revision_id: stored.revision_id,
+              epoch,
+              saved_at_seq: -1,
+              suspended_before_first_commit: true,
+              projection,
+            }, () => fence.assertEpoch(epoch));
+          }
           terminalResult = {
             terminal: "suspended",
             run_id: runId,

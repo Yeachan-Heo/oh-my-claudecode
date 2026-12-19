@@ -190,15 +190,13 @@ export function buildSchedulePlan(platform: 'linux' | 'darwin' | 'win32', expr: 
   return { platform: 'schtasks', schtaskArgs: ['/Create', '/TN', identity.taskName, '/SC', 'DAILY', '/ST', `${hh}:${mm}`, '/TR', runCommand, '/F'] };
 }
 
-/** Keep (remove=false) or drop (remove=true) the crontab lines that end with
- * `marker`. Matching on the line end keeps `# omc-cron:a` from matching
- * `# omc-cron:ab`. When installing (remove=false), `installLine` is appended
- * after the cleanup. */
-export function filterCrontabLines(existing: string, remove: boolean, installLine?: string, marker: string = CRONTAB_MARKER): string {
+/** Keep (remove=false) or drop (remove=true) the marked crontab lines. When
+ * installing (remove=false), `installLine` is appended after the cleanup. */
+export function filterCrontabLines(existing: string, remove: boolean, installLine?: string): string {
   const kept = existing
     .split('\n')
     .filter((line) => line.trim().length > 0)
-    .filter((line) => !line.trimEnd().endsWith(marker));
+    .filter((line) => !line.includes(CRONTAB_MARKER));
   if (!remove && installLine) kept.push(installLine);
   return kept.join('\n');
 }

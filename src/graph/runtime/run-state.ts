@@ -110,8 +110,9 @@ export function classifyRunFiles(runId: string, files: RunFileTexts, epochCeilin
     throw error;
   }
   if (records.length === 0) {
-    // The runtime refuses a persisted descriptor without committed history; only a run that was just initialized, and
-    // has the initial snapshot to show for it, is a run that has not committed anything yet.
+    // The runtime resumes a persisted descriptor without committed history only from a suspension (the snapshot's
+    // suspended_before_first_commit mark) and refuses every other case. This offline read only requires the initial
+    // snapshot, so a run that has committed nothing reads as in progress.
     const problem = initialSnapshotProblem(files.projection, descriptor);
     if (problem !== null) return unreadable("no-history", `descriptor.json has no committed journal history and no initial snapshot (${problem})`);
   }
