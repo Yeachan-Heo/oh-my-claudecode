@@ -739,7 +739,7 @@ export type TaskReadiness =
 /** Result of claiming a task */
 export type ClaimTaskResult =
   | { ok: true; task: TeamTaskV2; claimToken: string }
-  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable'; dependencies?: string[] };
+  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable'; dependencies?: string[]; reason?: string };
 
 /** Result of transitioning a task status */
 export type TransitionTaskResult =

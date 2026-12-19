@@ -114,7 +114,8 @@ describe('stack sync text', () => {
       title: `Second${controls} layer`,
       state: 'upstream-updated-stale',
     });
-    expect(prompt).not.toMatch(/[\u0000-\u001f\u007f]/);
+    // Line breaks separate the prompt's steps; every other control character must be gone.
+    expect(prompt).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f]/);
     expect(prompt).toContain('Layer title: Second[31m layer');
   });
 });

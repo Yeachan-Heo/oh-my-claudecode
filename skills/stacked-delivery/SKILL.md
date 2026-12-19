@@ -57,9 +57,14 @@ blockers. Only an open layer can be actionable; for a closed or unknown layer, t
 command gives no sync prompt.
 
 The printed prompt covers git status, fetch, rebase and retarget, tests, and a report
-of the new head SHA. It does not grant rebase, force-push, merge, or messaging
-authority; the skill's rules above still apply. Hand the prompt to the layer only
-after a human confirms it. A changed head SHA invalidates earlier receipts for that layer.
+of the new head SHA. It asks the layer to rebase only after a human confirms the
+prompt. Push, force-push, merge, and messaging authority stay with the human; the
+skill's rules above still apply. Hand the prompt to the layer only after a human
+confirms it. A changed head SHA invalidates earlier receipts for that layer.
+
+Limit: when the parent branch is deleted after its PR merged, GitHub retargets the
+layer to the default branch. The command then finds no parent PR and reports
+`unknown`, so that case gets no retarget prompt. Retarget that layer by hand.
 
 ## Record and read a receipt
 

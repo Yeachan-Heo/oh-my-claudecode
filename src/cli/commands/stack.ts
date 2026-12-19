@@ -19,6 +19,8 @@ const STACK_HELP = `Usage: omc stack status [--branch B] [--prompt]
 
 Classify a dependent layer of a PR stack against its parent PR. Read-only.
 Requires OMC_TEAM_STACK_BASE=1 and the gh CLI.
+A parent branch deleted after its PR merged retargets the layer to the default
+branch; the parent is then not found and the state is unknown.
 
 Options:
   --branch B   Layer branch (default: current branch)

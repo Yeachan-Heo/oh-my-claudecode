@@ -741,13 +741,14 @@ export async function teamClaimTask(
     writeAtomic,
     launchAttemptId: process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID,
     prepareWorktree: () => {
-      if (baseOwner === undefined) return true;
-      if (baseOwner === null || !isStackBaseEnabled()) return false;
+      if (baseOwner === undefined) return undefined;
+      if (baseOwner === null) return 'the base task has no owner yet';
+      if (!isStackBaseEnabled()) return 'stacked tasks need OMC_TEAM_STACK_BASE=1';
       try {
         advanceWorkerWorktreeToBase(teamName, workerName, cwd, baseOwner);
-        return true;
-      } catch {
-        return false;
+        return undefined;
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
       }
     },
   });

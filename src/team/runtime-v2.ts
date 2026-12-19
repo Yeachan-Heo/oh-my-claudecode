@@ -1915,6 +1915,7 @@ const CLAIM_ERROR_CODES = new Set([
   "claim_conflict",
   "invalid_input",
   "operation_failed",
+  "stack_base_unavailable",
   "task_not_found",
   "worker_not_found",
 ]);

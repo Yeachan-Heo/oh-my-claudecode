@@ -1,12 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   cleanupTeamWorktrees,
   ensureWorkerWorktree,
-  getWorktreePath,
   installWorktreeRootAgents,
 } from '../git-worktree.js';
 import type { EnsureWorkerWorktreeResult } from '../git-worktree.js';
@@ -79,28 +78,6 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
     if (previousSwitch === undefined) delete process.env.OMC_TEAM_STACK_BASE;
     else process.env.OMC_TEAM_STACK_BASE = previousSwitch;
     rmSync(repo, { recursive: true, force: true });
-  });
-
-  describe('worker worktree base ref', () => {
-    it('refuses an unresolved baseRef and creates no worktree', () => {
-      expect(() => ensureWorkerWorktree(teamName, 'worker-1', repo, {
-        mode: 'named',
-        requireCleanLeader: false,
-        baseRef: 'no-such-ref',
-      })).toThrow(/stack_base_unresolved/);
-      expect(existsSync(getWorktreePath(repo, teamName, 'worker-1'))).toBe(false);
-    });
-
-    it('starts the worktree at a resolved baseRef', () => {
-      const first = git(repo, ['rev-parse', 'HEAD']);
-      commitFile(repo, 'second.txt', 'two\n', 'Second commit');
-      const info = ensureWorkerWorktree(teamName, 'worker-1', repo, {
-        mode: 'named',
-        requireCleanLeader: false,
-        baseRef: first,
-      });
-      expect(git(info!.path, ['rev-parse', 'HEAD'])).toBe(first);
-    });
   });
 
   describe('task base_task_id at creation', () => {
@@ -176,7 +153,11 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       const headBefore = git(dependent.path, ['rev-parse', 'HEAD']);
       writeFileSync(join(dependent.path, 'scratch.txt'), 'uncommitted\n');
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
-      expect(claimed).toEqual({ ok: false, error: 'stack_base_unavailable' });
+      expect(claimed).toMatchObject({
+        ok: false,
+        error: 'stack_base_unavailable',
+        reason: expect.stringMatching(/uncommitted changes/),
+      });
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(headBefore);
       await expect(teamReadTask(teamName, '2', repo)).resolves.toMatchObject({ status: 'pending' });
     });

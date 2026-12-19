@@ -10,9 +10,10 @@ import { delimiter, join } from 'node:path';
 import { stackCommand } from '../commands/stack.js';
 
 const FAKE_GH = `#!/bin/sh
-# gh pr view REF --json FIELDS: prints the JSON file of REF, or fails like gh does for an unknown branch.
-ref="$3"
-if [ -f "$FAKE_GH_DATA/$ref.json" ]; then cat "$FAKE_GH_DATA/$ref.json"; else echo "no pull requests found" >&2; exit 1; fi
+# gh pr view REF --json FIELDS: prints the JSON file of REF (a slash in REF is a underscore in the file name),
+# or fails like gh does for an unknown branch.
+file="$FAKE_GH_DATA/$(printf '%s' "$3" | tr '/' '_').json"
+if [ -f "$file" ]; then cat "$file"; else echo "no pull requests found" >&2; exit 1; fi
 `;
 
 const SHA_A = 'a'.repeat(40);
@@ -37,7 +38,7 @@ function commit(name: string, message: string): string {
 }
 
 function fakePr(ref: string, view: Record<string, unknown>): void {
-  writeFileSync(join(data, `${ref}.json`), JSON.stringify(view));
+  writeFileSync(join(data, `${ref.replace(/\//g, '_')}.json`), JSON.stringify(view));
 }
 
 function output(lines: string[]): string {

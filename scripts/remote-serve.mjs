@@ -21,6 +21,9 @@ import {
   readCeiling,
   releaseSlot,
 } from './lib/remote-runs.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const KEEPALIVE_MS = 15_000;
 const KILL_GRACE_MS = 1_000;
@@ -44,6 +47,7 @@ let finished = false;
 let cancelled = false;
 let child;
 let slot;
+let runId;
 let keepaliveTimer;
 let killTimer;
 let completion;
@@ -63,7 +67,7 @@ function finish() {
   finished = true;
   clearInterval(keepaliveTimer);
   clearTimeout(killTimer);
-  releaseSlot(slot);
+  releaseSlot(slot, runId);
   process.stdin.destroy();
 }
 
@@ -141,7 +145,7 @@ function handleClaudeLine(line) {
 function onClose(code, signal) {
   clearInterval(keepaliveTimer);
   clearTimeout(killTimer);
-  releaseSlot(slot);
+  releaseSlot(slot, runId);
   if (cancelled) {
     finish();
     return;
@@ -164,6 +168,7 @@ function startRun(request) {
   }
   const mode = permissionAtMost(requested, readCeiling());
   const id = randomUUID();
+  runId = id;
   slot = acquireSlot(grant, { pid: process.pid, id, started: new Date().toISOString(), workspace });
   if (slot === undefined) {
     throw new RemoteError('grant_limit', `this grant already has ${REMOTE_SLOT_LIMIT} runs in progress`);
@@ -199,7 +204,7 @@ function startRun(request) {
     stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
   });
   child.on('error', (error) => {
-    releaseSlot(slot);
+    releaseSlot(slot, runId);
     fail('claude_unavailable', error.message);
   });
   child.on('close', onClose);

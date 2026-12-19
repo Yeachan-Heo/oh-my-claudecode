@@ -1,14 +1,18 @@
 /* global process */
 // Shared state of the remote task runner on the host that runs the tasks: the config root, the trusted workspaces,
 // the permission ceiling and the run slots of each grant. scripts/remote-serve.mjs and `omc remote` both use it.
-// The files live in the OMC config root: OMC_HOME when it is set, otherwise ~/.omc.
+// The files live in the OMC config root, the same root as getGlobalOmcConfigRoot() in src/utils/paths.ts.
 
-import { mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { randomUUID } from 'crypto';
+import { linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { isAbsolute, join, relative, sep } from 'path';
 
 /** Run slots per grant. A run holds one slot until it settles. */
 export const REMOTE_SLOT_LIMIT = 16;
+/** A slot file that does not parse and is younger than this is a write in progress; an older one was left by a crash. */
+const PENDING_SLOT_MS = 60_000;
 export const GRANT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Permission modes, least permissive first. A request above the ceiling is lowered to it. */
@@ -23,9 +27,15 @@ export class RemoteError extends Error {
   }
 }
 
+/** The config root: OMC_HOME, else the XDG config root on Linux, else ~/.omc (macOS and Windows). */
 export function remoteRoot() {
   const explicit = process.env.OMC_HOME?.trim();
-  return explicit ? explicit : join(homedir(), '.omc');
+  if (explicit) return explicit;
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    const home = process.platform === 'win32' ? (process.env.USERPROFILE || process.env.HOME || homedir()) : (process.env.HOME || homedir());
+    return join(home, '.omc');
+  }
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'omc');
 }
 
 function readJsonFile(path, fallback, code) {
@@ -98,6 +108,32 @@ export function pidAlive(pid) {
   }
 }
 
+/** The start time of a process, so a pid that was reused by another process is not taken for the runner. Null when unknown. */
+export function processStart(pid) {
+  if (process.platform === 'win32') return null;
+  if (process.platform === 'linux') {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      // Field 22 is the start time; the fields after the command name start at its closing parenthesis.
+      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether the run of a slot record is still alive: its pid runs, and it is still the process that wrote the record. */
+function runnerAlive(record) {
+  if (!pidAlive(record.pid)) return false;
+  if (record.pidStart === undefined || record.pidStart === null) return true;
+  return processStart(record.pid) === record.pidStart;
+}
+
 function runsDir(grant) {
   return join(remoteRoot(), 'remote-runs', grant);
 }
@@ -119,20 +155,42 @@ function removeQuietly(path) {
   }
 }
 
-/** The record of a slot file: null when there is none, { pending: true } while another run is writing it. */
-function readSlot(path) {
+/** The text of a slot file, or null when there is none. */
+function readSlotText(path) {
   try {
-    return JSON.parse(readFileSync(path, 'utf8'));
+    return readFileSync(path, 'utf8');
   } catch (error) {
     if (error.code === 'ENOENT') return null;
-    if (error instanceof SyntaxError) return { pending: true };
     throw error;
   }
 }
 
+function isFreshWrite(path) {
+  try {
+    return Date.now() - statSync(path).mtimeMs < PENDING_SLOT_MS;
+  } catch {
+    return false;
+  }
+}
+
+/** The record a slot file holds: null when the slot is free, { pending: true } while a write is in progress. */
+function slotRecord(path, text) {
+  if (text === null) return null;
+  try {
+    const record = JSON.parse(text);
+    return typeof record === 'object' && record !== null ? record : null;
+  } catch {
+    return isFreshWrite(path) ? { pending: true } : null;
+  }
+}
+
+function readSlot(path) {
+  return slotRecord(path, readSlotText(path));
+}
+
 function slotHeld(record) {
   if (record === null) return false;
-  return record.pending === true || pidAlive(record.pid);
+  return record.pending === true || runnerAlive(record);
 }
 
 function heldSlots(grant) {
@@ -146,30 +204,53 @@ export function freeSlots(grant) {
 }
 
 /**
- * Takes the first free slot of the grant and writes `record` into it. Returns the slot path, or undefined when every
- * slot is held by a live run. A slot whose run has died is taken over.
+ * Creates a slot file that already holds its full text: the text is written to a staging file and linked into place,
+ * so no reader sees a partial record. Returns false when the slot file exists.
+ */
+function createSlot(path, text) {
+  const staging = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(staging, text, { mode: 0o600 });
+    linkSync(staging, path);
+    return true;
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    removeQuietly(staging);
+  }
+}
+
+/** Removes a dead slot only while it still holds the text that was read, so a run that took it meanwhile keeps it. */
+function removeIfUnchanged(path, text) {
+  if (text !== null && readSlotText(path) === text) removeQuietly(path);
+}
+
+/**
+ * Takes the first free slot of the grant and writes `record` into it, with the start time of its pid. Returns the slot
+ * path, or undefined when every slot is held by a live run. A slot whose run has died is taken over.
  */
 export function acquireSlot(grant, record) {
   const dir = runsDir(grant);
   mkdirSync(dir, { recursive: true });
+  const text = JSON.stringify({ ...record, pidStart: processStart(record.pid) });
   for (let index = 0; index < REMOTE_SLOT_LIMIT; index += 1) {
     const path = join(dir, `slot-${index}.json`);
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        writeFileSync(path, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
-        return path;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        if (slotHeld(readSlot(path))) break;
-        removeQuietly(path);
-      }
+      if (createSlot(path, text)) return path;
+      const currentText = readSlotText(path);
+      if (slotHeld(slotRecord(path, currentText))) break;
+      removeIfUnchanged(path, currentText);
     }
   }
   return undefined;
 }
 
-export function releaseSlot(path) {
-  if (path !== undefined) removeQuietly(path);
+/** Releases a slot this run took: the file is removed only while it still holds the record of run `id`. */
+export function releaseSlot(path, id) {
+  if (path === undefined) return;
+  const record = readSlot(path);
+  if (record !== null && record.id === id) removeQuietly(path);
 }
 
 /** The live runs of one grant, or of every grant when `grant` is undefined. Runs that are still starting are left out. */
@@ -181,7 +262,7 @@ export function listLiveRuns(grant) {
     for (const file of safeReaddir(dir)) {
       if (!/^slot-\d+\.json$/.test(file)) continue;
       const record = readSlot(join(dir, file));
-      if (record !== null && record.pending !== true && pidAlive(record.pid)) runs.push({ grant: name, ...record });
+      if (record !== null && record.pending !== true && runnerAlive(record)) runs.push({ grant: name, ...record });
     }
   }
   return runs;
