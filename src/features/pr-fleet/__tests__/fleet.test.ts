@@ -439,7 +439,7 @@ describe('PR fleet sweep', () => {
 
   function run(listed: Map<number, string[]>, live: Map<number, Set<string>>) {
     const log: string[][] = [];
-    const ctx: FleetContext = { stateDir, gh: sweepRunner(listed, live, log), settings: SETTINGS, now: NOW };
+    const ctx: FleetContext = { stateDir, gh: sweepRunner(listed, live, log), settings: SETTINGS, now: NOW, enabled: true };
     const outcomes = sweepFleetPrs(ctx, 'o/r');
     return { outcomes, log };
   }
@@ -489,6 +489,46 @@ describe('PR fleet sweep', () => {
       expect.objectContaining({ pr: 32, action: 'released' }),
     ]);
     expect(log.some((c) => c[0] === 'pr' && c[1] === 'edit' && c[2] === '31')).toBe(false);
+  });
+
+  it('keeps omc:takeover when the comment cannot be posted, so the next sweep retries', () => {
+    writeStopped({ 51: 4 });
+    const live = new Map([[51, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[51, BOTH]]), live, []);
+    const runner: GhRunner = (args) => (args[0] === 'pr' && args[1] === 'comment'
+      ? { status: 1, stdout: '', stderr: 'API rate limit exceeded' }
+      : base(args));
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 51, action: 'skipped' })]);
+    expect(live.get(51)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#51'].takeover).toBe(true);
+  });
+
+  it('skips a PR whose gh call fails and still releases the PR after it', () => {
+    writeStopped({ 61: 5, 62: 4 });
+    const listed = new Map([[61, BOTH], [62, BOTH]]);
+    const live = new Map([[61, new Set(BOTH)], [62, new Set(BOTH)]]);
+    const base = sweepRunner(listed, live, []);
+    const runner: GhRunner = (args) => (args[0] === 'pr' && args[1] === 'view' && args[2] === '61'
+      ? { status: 1, stdout: '', stderr: 'Could not resolve to a PullRequest' }
+      : base(args));
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+
+    expect(outcomes).toEqual([
+      expect.objectContaining({ pr: 61, action: 'skipped' }),
+      expect.objectContaining({ pr: 62, action: 'released' }),
+    ]);
+  });
+
+  it('does nothing and calls no gh while the switch is off', () => {
+    writeStopped({ 71: 4 });
+    const live = new Map([[71, new Set(BOTH)]]);
+    const log: string[][] = [];
+    const ctx: FleetContext = { stateDir, gh: sweepRunner(new Map([[71, BOTH]]), live, log), settings: SETTINGS, now: NOW, enabled: false };
+
+    expect(() => sweepFleetPrs(ctx, 'o/r')).toThrow(/OMC_FLEET=1/);
+    expect(log).toEqual([]);
   });
 
   it('never releases a PR without an escalation record', () => {
@@ -558,7 +598,7 @@ describe('PR fleet registry under concurrent writers', () => {
       }
       return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
     };
-    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW }, 'o/r');
+    const outcomes = sweepFleetPrs({ stateDir, gh: runner, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
 
     expect(outcomes).toEqual([expect.objectContaining({ pr: 7, action: 'released' })]);
     expect(Object.keys(readFleetState(stateDir).prs).sort()).toEqual(['o/r#7', 'o/r#9']);
