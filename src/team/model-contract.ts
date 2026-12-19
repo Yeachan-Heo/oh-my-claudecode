@@ -528,12 +528,17 @@ const WORKER_MODEL_ENV_ALLOWLIST = [
   'HERDR_BIN_PATH',
 ] as const;
 
-// The account session of the lead (the seven keys that provider-accounts-launch adds to its settings file, ANTHROPIC_BASE_URL is
-// in the shared list): a Claude worker of the account pool joins the same gateway session. The client token is a gateway token, not an account key.
 const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'CLAUDE_CODE_EFFORT_LEVEL',
+] as const;
+
+// The account session of the lead (the keys that provider-accounts-launch adds to its settings file; ANTHROPIC_BASE_URL is in the shared list):
+// a Claude worker of the account pool joins the same gateway session. Only when the lead is that session (the pool marker): otherwise these
+// variables are the lead's own (a corporate proxy header, a state directory of its own) and stay with it. The client token is a gateway token,
+// not an account key.
+const ACCOUNT_SESSION_ENV_ALLOWLIST = [
   'ANTHROPIC_CUSTOM_HEADERS',
   'OMC_ACCOUNT_POOL',
   'OMC_ALLOW_LOOPBACK_PROXY_PORT',
@@ -567,7 +572,10 @@ export function getWorkerEnv(
   }
 
   if (agentType === 'claude') {
-    for (const key of CLAUDE_WORKER_ENV_ALLOWLIST) {
+    const keys = env.OMC_ACCOUNT_POOL === 'anthropic'
+      ? [...CLAUDE_WORKER_ENV_ALLOWLIST, ...ACCOUNT_SESSION_ENV_ALLOWLIST]
+      : CLAUDE_WORKER_ENV_ALLOWLIST;
+    for (const key of keys) {
       const value = env[key];
       if (typeof value === 'string' && value.length > 0) {
         workerEnv[key] = value;

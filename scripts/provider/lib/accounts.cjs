@@ -283,7 +283,9 @@ function rankFree(profile, state, { order, model, now, skip, avoid }) {
     .filter((id) => id !== skip && !avoid.includes(id) && blockOf(state, id, model, now) === null)
     .map((id, index) => {
       const entry = entries.get(id);
-      const usage = own(state.usage, id);
+      // A stored reading whose reset has passed says nothing about the account now (it is refreshed only by a request of the account): unknown.
+      const stored = own(state.usage, id);
+      const usage = stored && !(stored.resetAt !== null && stored.resetAt !== undefined && stored.resetAt <= now) ? stored : null;
       const percent = usage && usage.percent !== null ? usage.percent : null;
       const over = percent !== null && entry.maxUsedPercent !== undefined && percent >= entry.maxUsedPercent;
       return {
