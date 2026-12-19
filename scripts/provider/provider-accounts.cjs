@@ -27,6 +27,7 @@ const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
 hardenWindowsExeSearch();
 
 
+
 const NAME = 'provider-accounts';
 const USAGE = [
   'usage: provider-accounts.cjs <command> [options]',
@@ -306,7 +307,7 @@ function run(argv, env) {
       const file = settingsCopyOf(profile, env, flags.settings);
       if (command === 'disable') {
         removeAccountKeys(profile, env, file);
-        out('the settings copy no longer routes through the gateway; the running session keeps the gateway until it ends. A new session started with claude --settings <the copy> runs without the pool.\n');
+        out('the settings copy no longer routes through the gateway. Whether a running session re-reads its settings file is not verified, so it may keep the gateway until it ends. A new session started with claude --settings <the copy> runs without the pool.\n');
         return EXIT.OK;
       }
       const session = selector();

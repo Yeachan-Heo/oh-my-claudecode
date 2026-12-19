@@ -9,6 +9,7 @@ import { request as httpsRequest } from "https";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
 import { parseMentionAllowedMentions, validateSlackMention, validateSlackChannel, validateSlackUsername, } from "./config.js";
+import { FeishuApiError, getTenantToken, invalidateTenantToken, sendText as sendFeishuText, } from "./feishu.js";
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
 /** Overall dispatch timeout for all platforms combined. Must be >= SEND_TIMEOUT_MS */
@@ -525,6 +526,48 @@ export async function sendSlackBot(config, payload) {
     }
 }
 /**
+ * Send notification to a Feishu or Lark group chat (IM API, text message).
+ * Returns the new message ID for reply correlation. Failures are not retried.
+ */
+export async function sendFeishu(config, payload) {
+    if (!config.enabled) {
+        return { platform: "feishu", success: false, error: "Not enabled" };
+    }
+    const { appId, appSecret, chatId } = config;
+    if (!appId || !appSecret || !chatId) {
+        return {
+            platform: "feishu",
+            success: false,
+            error: "Missing appId, appSecret or chatId",
+        };
+    }
+    const domain = config.domain ?? "feishu";
+    try {
+        const token = await getTenantToken({
+            fetch,
+            appId,
+            appSecret,
+            domain,
+            now: Date.now(),
+        });
+        const text = config.mention
+            ? `${config.mention} ${payload.message}`
+            : payload.message;
+        const messageId = await sendFeishuText({ domain, chatId, text, token });
+        return { platform: "feishu", success: true, messageId };
+    }
+    catch (error) {
+        if (error instanceof FeishuApiError && error.invalidToken) {
+            invalidateTenantToken(appId, domain);
+        }
+        return {
+            platform: "feishu",
+            success: false,
+            error: error instanceof Error ? error.message : "Unknown error",
+        };
+    }
+}
+/**
  * Send notification via generic webhook (POST JSON).
  */
 export async function sendWebhook(config, payload) {
@@ -646,6 +689,11 @@ export async function dispatchNotifications(config, event, payload, platformMess
     const slackBotConfig = getEffectivePlatformConfig("slack-bot", config, event);
     if (slackBotConfig?.enabled) {
         promises.push(sendSlackBot(slackBotConfig, payloadFor("slack-bot")));
+    }
+    // Feishu / Lark
+    const feishuConfig = getEffectivePlatformConfig("feishu", config, event);
+    if (feishuConfig?.enabled) {
+        promises.push(sendFeishu(feishuConfig, payloadFor("feishu")));
     }
     if (promises.length === 0) {
         return { event, results: [], anySuccess: false };
