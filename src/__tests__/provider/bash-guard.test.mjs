@@ -339,10 +339,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(why('tmux kill-server')).toMatch(/instead end only what you started: kill its pid written as a number \(kill 4242\)/);
   });
   it('(26a) the exceptions are patterns on the whole command: kill [-SIGNAL] with literal numbers above 1, the omc team api channel, one plain read-only tmux call', () => {
-    const yes = ['kill 4242', 'kill 12345', 'kill 4242 4243', 'kill -9 4242', 'kill -TERM 4242', 'kill -0 4242', 'kill -s TERM 4242', 'kill -n 9 4242', '  kill 4242  ', KILL_CHANNEL, `omc team api claim-task --input '{"team_name":"kill-server-tmux","worker":"worker-1"}'`,
+    const yes = ['kill 4242', 'kill 12345', 'kill 4194304', 'kill -9 9999999', 'kill 4242 4243', 'kill -9 4242', 'kill -TERM 4242', 'kill -0 4242', 'kill -s TERM 4242', 'kill -n 9 4242', '  kill 4242  ', KILL_CHANNEL, `omc team api claim-task --input '{"team_name":"kill-server-tmux","worker":"worker-1"}'`,
       `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api read-task --input '{"a":"systemctl stop $x"}' --json`, 'tmux -V', 'tmux ls', 'tmux list-sessions -F "#{session_name}"', 'tmux display-message -p "#{session_name}"', 'tmux has-session -t psm_x', 'tmux list-panes -t other -F "#{pane_title}"', 'tmux show-options -t other', 'tmux show-options -g'];
     expect(passedOf(yes)).toEqual([]);
-    const no = ['kill -9 1', 'kill 1', 'kill 0', 'kill -9 -1', 'kill 4242 1', 'kill 4242 -1', 'kill 4242;', 'kill 4242 && ls', 'kill 4242 | cat', 'kill 4242 > out', 'kill $x', 'kill 4242 $x', 'ls; kill 4242', 'kill -s 4242', 'kill -9 4242 # note', `${KILL_CHANNEL}; kill 4242`, `omc team api send-message --input "$(kill 1)"`, `omc team api send-message --input '{}' --json && kill 4242`, 'tmux ls; kill 4242', 'tmux ls | head', 'tmux show-environment'];
+    const no = ['kill -9 1', 'kill 1', 'kill 0', 'kill -9 -1', 'kill 4294967295', 'kill -9 4294967297', 'kill 4294967296', 'kill 99999999999', 'kill 12345678', 'kill 4242 1', 'kill 4242 -1', 'kill 4242;', 'kill 4242 && ls', 'kill 4242 | cat', 'kill 4242 > out', 'kill $x', 'kill 4242 $x', 'ls; kill 4242', 'kill -s 4242', 'kill -9 4242 # note', `${KILL_CHANNEL}; kill 4242`, `omc team api send-message --input "$(kill 1)"`, `omc team api send-message --input '{}' --json && kill 4242`, 'tmux ls; kill 4242', 'tmux ls | head', 'tmux show-environment'];
     expect(refusedOf(no)).toEqual([]);
     expect(why(`omc team api send-message --input "$(kill 1)"`)).toMatch(/omc team api/);
   });
