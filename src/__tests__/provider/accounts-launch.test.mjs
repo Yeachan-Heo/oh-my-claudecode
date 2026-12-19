@@ -125,6 +125,23 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     expect(r.called).toBe(false);
     expect(r.stderr).toMatch(/user settings file/);
     expect(existsSync(join(f.accountsDir, 'settings'))).toBe(false);
+  it('(3d) an env block of the user settings that sets a credential variable: exit 2, claude not called (Claude Code applies that block over the process environment)', () => {
+    const f = fixture();
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), json({ env: { ANTHROPIC_AUTH_TOKEN: 'x-auth' } }));
+    const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/ANTHROPIC_AUTH_TOKEN/);
+  });
+
+  it('(3e) an env block of the --settings file that sets a credential variable: exit 2, claude not called', () => {
+    const f = fixture();
+    writeFileSync(f.original, json({ env: { SESSION_ROLE: 'lane', CLAUDE_CODE_OAUTH_TOKEN: 'x-oauth' } }));
+    const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+    expect(r.status).toBe(2);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toMatch(/CLAUDE_CODE_OAUTH_TOKEN/);
   });
 
   it('(4) no running gateway and none that starts (a key file is missing): exit 3, claude not called, no settings copy', () => {
@@ -208,6 +225,27 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       const later = f.run(['--bg', 'prompt']);
       expect(later.status, later.stderr).toBe(0);
       expect(existsSync(copy)).toBe(true);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(12b) a background copy older than seven days is swept by a later start; a fresh background copy stays', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const dir = join(f.accountsDir, 'settings');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const old = join(dir, 'background-111.json');
+      const fresh = join(dir, 'background-222.json');
+      writeFileSync(old, '{}\n', { mode: 0o600 });
+      writeFileSync(fresh, '{}\n', { mode: 0o600 });
+      const eightDays = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+      utimesSync(old, eightDays, eightDays);
+      const r = f.run(['--bg', 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(existsSync(old)).toBe(false);
+      expect(existsSync(fresh)).toBe(true);
     } finally {
       await stub.stop();
     }

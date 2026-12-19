@@ -13,7 +13,7 @@
 //
 // Exit codes: 2 bad configuration or usage, 3 no gateway or cannot prepare the copy, 127 `claude` cannot be started, otherwise the exit code of
 // `claude` (128 + signal number after a signal).
-const { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } = require('node:fs');
+const { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { homedir } = require('node:os');
@@ -28,6 +28,8 @@ const { withAccountsLock } = require('./lib/accounts.cjs');
 
 // Variables that take precedence over the subscription login (an API key, an auth token, an OAuth token): removed from the child environment.
 const CREDENTIAL_VARIABLES = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'];
+// A background copy (--bg, no --settings) has no launcher to remove it: it goes once it is older than this. A copy holds the gateway client token.
+const BACKGROUND_COPY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 const fail = (code, text) => { console.error(`provider-accounts-launch: ${mask(text)}`); process.exit(code); };
 const argv = process.argv.slice(2);
@@ -65,6 +67,10 @@ function readSettingsObject(file, label) {
 }
 const userSettings = readSettingsObject(join(configDirOf(process.env, homedir()), 'settings.json'), 'the user settings file');
 if (userSettings && userSettings.apiKeyHelper) fail(2, 'the user settings file has an apiKeyHelper, which turns the subscription login off; start aborted');
+// The env block of a settings file is applied by Claude Code over the process environment, which the scrub below does not reach: a credential variable there
+// turns the subscription login off as well. The name is printed, the value never.
+const credentialEnvName = (file) => (file && file.env && typeof file.env === 'object' ? CREDENTIAL_VARIABLES.find((name) => Object.prototype.hasOwnProperty.call(file.env, name)) : undefined);
+if (userSettings && credentialEnvName(userSettings)) fail(2, `the user settings file sets ${credentialEnvName(userSettings)} in its env block, which turns the subscription login off; start aborted`);
 
 // Only the separate form `--settings <file>` is read; `--settings=<file>` would skip the apiKeyHelper check, so it is refused.
 if (argv.some((a) => a.startsWith('--settings='))) fail(2, 'use --settings <file> with a separate argument, not --settings=<file>; start aborted');
@@ -76,6 +82,7 @@ if (source) {
   settings = readSettingsObject(source, 'the --settings file');
   if (settings === null) fail(2, 'the --settings file does not exist; start aborted');
   if (settings.apiKeyHelper) fail(2, 'the --settings file has an apiKeyHelper, which turns the subscription login off; start aborted');
+  if (credentialEnvName(settings)) fail(2, `the --settings file sets ${credentialEnvName(settings)} in its env block, which turns the subscription login off; start aborted`);
 }
 
 // The gateway: idempotent, a running one is reported and kept. Its output goes to this terminal.
@@ -92,16 +99,21 @@ const inSettingsDir = (path) => { try { return realpathSync(dirname(path)) === r
 // A session copy belongs to the start that wrote it and is removed when that start ends; a resume gets its own copy, so it is never given one.
 if (source && settingsLib.SESSION_COPY_NAME.test(basename(source)) && inSettingsDir(resolve(source))) fail(2, 'a session copy (session-<pid>.json) is not resumed through --settings; start the session with --resume <id> and no --settings; start aborted');
 // Copies of sessions started without --settings are removed when the child ends, except for a background start (--bg): the starter returns at once and the
-// session lives on, so its copy stays (background-<pid>.json, which the sweep below never touches). A copy left by a starter that was killed is removed by the
+// session lives on, so its copy stays (background-<pid>.json) until the sweep below removes it by age. A copy left by a starter that was killed is removed by the
 // next start, but only when its process (the number in the name) is gone: a session that runs for days keeps its copy.
 const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 function sweepSessionCopies() {
   let names = [];
   try { names = readdirSync(settingsDir); } catch { return; }
   for (const name of names) {
+    const file = join(settingsDir, name);
+    if (/^background-\d+\.json$/.test(name)) {
+      try { if (Date.now() - statSync(file).mtimeMs > BACKGROUND_COPY_MAX_AGE_MS) unlinkSync(file); } catch { /* raced with another start */ }
+      continue;
+    }
     const match = settingsLib.SESSION_COPY_NAME.exec(name);
     if (!match || processAlive(Number(match[1]))) continue;
-    try { unlinkSync(join(settingsDir, name)); } catch { /* raced with another start */ }
+    try { unlinkSync(file); } catch { /* raced with another start */ }
   }
 }
 
