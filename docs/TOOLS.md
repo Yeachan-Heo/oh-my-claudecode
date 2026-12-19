@@ -1163,6 +1163,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `image` | `generate_image` |
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `review` | `report_findings` |
 
 ### Binary analysis (`binary`)
 

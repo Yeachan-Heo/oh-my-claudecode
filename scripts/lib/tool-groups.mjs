@@ -22,6 +22,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'wiki': 'wiki',
   'task-list': 'task-list',
   'agent-result': 'agent-result',
+  'review': 'review',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -52,6 +53,7 @@ const OPT_IN_GROUPS = [
   'image',
   'binary',
   'artifact',
+  'review',
 ];
 
 function parseGroupList(value) {
