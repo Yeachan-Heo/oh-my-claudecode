@@ -96,7 +96,7 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
   const act: ToolDefinition<typeof actSchema> = {
     name: 'desktop_act',
     description:
-      'Acts on one element named by a token from desktop_observe. A token of an element that was removed, recreated or changed since is refused with error "element_stale" before anything is sent to the system. Returns a short confirmation, not an observation; call desktop_observe to see the result.',
+      'Acts on one element named by a token from desktop_observe. The token is checked against the last observation of its window: an element that was removed, recreated or changed in that observation is refused with error "element_stale" before anything is sent. The helper checks the role and name of the element again when the action runs. key sends keys to the focused window and is not tied to the token element. Returns a short confirmation, not an observation; call desktop_observe to see the result.',
     category: TOOL_CATEGORIES.DESKTOP,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     schema: actSchema,

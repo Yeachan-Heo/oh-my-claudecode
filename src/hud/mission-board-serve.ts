@@ -9,7 +9,7 @@ import {
   type MissionBoardMission,
   type MissionBoardState,
   mergeMissionBoardStates,
-  refreshMissionBoardState,
+  readMissionBoardView,
 } from './mission-board.js';
 
 /** Config of the snapshot that `omc mission-board` prints and the live board serves. */
@@ -34,16 +34,28 @@ export function listSnapshotSessionIds(directory: string): string[] {
 }
 
 /**
- * Snapshot of the given sessions, each refreshed with the team missions and merged.
- * With no session ids, the team missions alone (no session snapshot is written).
+ * Snapshot of the given sessions, each read with the team missions and merged. With no session ids, the team missions
+ * alone. Nothing is written. Every string of the snapshot passes through redactTokens, so the snapshot that
+ * `omc mission-board` prints and the one the live board serves carry no tokens.
  */
 export function collectMissionBoardSnapshot(directory: string, sessionIds: string[]): MissionBoardState {
-  return sessionIds.length === 0
+  const state = sessionIds.length === 0
     ? discoverTeamMissionBoardState(directory, MISSION_BOARD_SNAPSHOT_CONFIG)
     : mergeMissionBoardStates(
-      sessionIds.map((sessionId) => refreshMissionBoardState(directory, MISSION_BOARD_SNAPSHOT_CONFIG, sessionId)),
+      sessionIds.map((sessionId) => readMissionBoardView(directory, MISSION_BOARD_SNAPSHOT_CONFIG, sessionId)),
       MISSION_BOARD_SNAPSHOT_CONFIG,
     );
+  return redactStrings(state);
+}
+
+/** A copy of `value` with every string redacted. Keys, numbers, booleans and nulls are kept. */
+function redactStrings<T>(value: T): T {
+  if (typeof value === 'string') return redactTokens(value) as T;
+  if (Array.isArray(value)) return value.map((item) => redactStrings(item)) as T;
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactStrings(item)])) as T;
+  }
+  return value;
 }
 
 export interface MissionBoardServeOptions {
@@ -73,7 +85,7 @@ interface ChangeEvent {
 /**
  * Read-only HTTP view of the mission board: `/` (HTML), `/snapshot` (JSON) and `/events` (SSE).
  * One poller reads the workspace; it bumps the event id and pushes a `change` event when the
- * hash of any mission changes. Timeline texts pass through redactTokens.
+ * hash of any mission changes. The poller only reads; every served string passes through redactTokens.
  */
 export async function startMissionBoardServer(
   directory: string,
@@ -160,6 +172,11 @@ export async function startMissionBoardServer(
       send(res, 405, 'text/plain; charset=utf-8', 'method not allowed', { Allow: 'GET, HEAD' });
       return;
     }
+    // Without a token, a page on another site can reach a loopback port through DNS rebinding; its Host is not loopback.
+    if (token === undefined && !LOOPBACK_HOSTS.has(hostName(req.headers.host))) {
+      send(res, 403, 'text/plain; charset=utf-8', 'forbidden host');
+      return;
+    }
     const url = new URL(req.url ?? '/', 'http://localhost');
     if (!authorized(req, url)) {
       send(res, 401, 'text/plain; charset=utf-8', 'unauthorized', { 'WWW-Authenticate': 'Bearer' });
@@ -205,14 +222,7 @@ export async function startMissionBoardServer(
 }
 
 function readView(directory: string): MissionBoardState {
-  const state = collectMissionBoardSnapshot(directory, listSnapshotSessionIds(directory));
-  return {
-    updatedAt: state.updatedAt,
-    missions: state.missions.map((mission) => ({
-      ...mission,
-      timeline: mission.timeline.map((entry) => ({ ...entry, detail: redactTokens(entry.detail) })),
-    })),
-  };
+  return collectMissionBoardSnapshot(directory, listSnapshotSessionIds(directory));
 }
 
 function missionHashes(missions: MissionBoardMission[]): Map<string, string> {
@@ -228,6 +238,12 @@ function sameHashes(previous: Map<string, string>, next: Map<string, string>): b
     if (previous.get(id) !== hash) return false;
   }
   return true;
+}
+
+/** The host name of a Host header without its port: `127.0.0.1:8080` gives `127.0.0.1`, `[::1]:8080` gives `::1`. */
+function hostName(header: string | undefined): string {
+  const match = /^\[([^\]]*)\](?::\d+)?$/.exec(header ?? '') ?? /^([^:]*)(?::\d+)?$/.exec(header ?? '');
+  return match?.[1] ?? '';
 }
 
 function parseLastEventId(value: string | string[] | undefined): number | undefined {

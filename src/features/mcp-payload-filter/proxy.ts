@@ -6,10 +6,11 @@ import { decodeValue, encodeValue, type TermMatcher } from './codec.js';
 /**
  * stdio proxy between an MCP client and a real MCP server.
  *
- * Server to client: `result`, `error` and the `params` of server requests and
- * notifications are encoded. Client to server: `tools/call` `params.arguments`
- * is decoded. JSON-RPC ids and methods are never changed. Without a matcher the
- * proxy forwards every line unchanged.
+ * Server to client, every payload field is encoded: `result` and `error` of a
+ * response, and `params` of a request or notification. Client to server, the same
+ * fields are decoded, so a tool name, a schema key, a resource uri or an argument
+ * that the client sends back is restored. JSON-RPC ids and methods are never
+ * changed. Without a matcher the proxy forwards every line unchanged.
  */
 
 export interface McpPayloadFilterProxyOptions {
@@ -34,28 +35,34 @@ function parseMessage(line: string): Message | undefined {
   }
 }
 
-function encodeServerLine(line: string, matcher: TermMatcher | null): string {
-  if (matcher === null) return line;
+/**
+ * Applies `transform` to the payload fields of one JSON-RPC line: the params of a
+ * request or notification, and the result and error of a response.
+ */
+function transformLine(
+  line: string,
+  matcher: TermMatcher,
+  transform: (value: unknown, matcher: TermMatcher) => unknown,
+): string {
   const message = parseMessage(line);
   if (message === undefined) return line;
   if ('method' in message) {
-    if (message.params !== undefined) message.params = encodeValue(message.params, matcher);
+    if (message.params !== undefined) message.params = transform(message.params, matcher);
   } else {
-    if ('result' in message) message.result = encodeValue(message.result, matcher);
-    if ('error' in message) message.error = encodeValue(message.error, matcher);
+    if ('result' in message) message.result = transform(message.result, matcher);
+    if ('error' in message) message.error = transform(message.error, matcher);
   }
   return JSON.stringify(message);
 }
 
+function encodeServerLine(line: string, matcher: TermMatcher | null): string {
+  if (matcher === null) return line;
+  return transformLine(line, matcher, encodeValue);
+}
+
 function decodeClientLine(line: string, matcher: TermMatcher | null): string {
   if (matcher === null) return line;
-  const message = parseMessage(line);
-  if (message === undefined || message.method !== 'tools/call') return line;
-  const params = message.params;
-  if (params === null || typeof params !== 'object' || !('arguments' in params)) return line;
-  const record = params as Message;
-  record.arguments = decodeValue(record.arguments, matcher);
-  return JSON.stringify(message);
+  return transformLine(line, matcher, decodeValue);
 }
 
 /** Splits a byte stream into lines, keeping UTF-8 sequences that span chunks intact. */

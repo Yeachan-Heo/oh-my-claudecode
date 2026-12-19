@@ -122,6 +122,8 @@ function runHelper(command: string, input: unknown, timeoutMs: number): Promise<
     });
     child.on('error', () => reject(new DesktopError('backend_unavailable', 'python3 is not available.')));
     child.on('close', (exitCode) => resolve({ stdout, exitCode }));
+    // A process that never started closes its stdin with an error; 'error' on the child reports it, so this one is not left unhandled.
+    child.stdin.on('error', () => undefined);
     child.stdin.end(input === undefined ? '' : JSON.stringify(input));
   });
 }

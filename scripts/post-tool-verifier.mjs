@@ -29,7 +29,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
-import { needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
+import { forgetSubagentNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1206,26 +1206,37 @@ function listReplyOutput(text) {
   return { updatedToolOutput: [{ type: 'text', text }] };
 }
 
-// The reminder of a foreground agent result whose first line is `NEED: ...` (OMC_SUBAGENT_QUESTIONS=1). A background
+// The question of a foreground agent: the Agent result whose first text block starts with `NEED: ...`. A background
 // launch has no report yet; its question comes with the SubagentStop of the agent.
-function foregroundNeedMessage(toolName, toolInput, rawResponse) {
-  if (!isAgentDelegationTool(toolName) || isBackgroundToolInvocation(toolInput)) return '';
-  if (!isRecord(rawResponse) || rawResponse.status === 'async_launched') return '';
-  if (typeof rawResponse.agentId !== 'string' || rawResponse.agentId === '') return '';
+function foregroundNeed(toolName, toolInput, rawResponse) {
+  if (!isAgentDelegationTool(toolName) || isBackgroundToolInvocation(toolInput)) return null;
+  if (!isRecord(rawResponse) || rawResponse.status === 'async_launched') return null;
+  if (typeof rawResponse.agentId !== 'string' || rawResponse.agentId === '') return null;
   const block = Array.isArray(rawResponse.content)
     ? rawResponse.content.find((item) => isRecord(item) && item.type === 'text' && typeof item.text === 'string')
     : undefined;
   const need = parseNeed(block?.text);
-  return need ? needReminder({ agentId: rawResponse.agentId, ...need }) : '';
+  return need ? { agentId: rawResponse.agentId, ...need } : null;
 }
 
-// The questions of background agents that ended since the last PostToolUse of the main conversation. Each is handed
-// over once; a PostToolUse of an agent leaves them for the parent.
-async function pendingSubagentNeedMessage(data, directory) {
+// The reminders of the agent questions (OMC_SUBAGENT_QUESTIONS=1), each reported once. A foreground agent's question is
+// also recorded when the agent stops; this result reports it, so its record is dropped first. The questions of background
+// agents that ended since the last PostToolUse of the main conversation are handed over here; a PostToolUse inside an
+// agent leaves them for the parent.
+async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory) {
   const sessionId = data.session_id || data.sessionId;
-  if (typeof sessionId !== 'string' || sessionId === '' || data.agent_id || data.agentId) return '';
-  const pending = takeSubagentNeeds(await resolveOmcStateRoot(directory), sessionId);
-  return pending.map((need) => needReminder(need)).join(' | ');
+  const hasSession = typeof sessionId === 'string' && sessionId !== '';
+  const omcRoot = await resolveOmcStateRoot(directory);
+  const reminders = [];
+  const foreground = foregroundNeed(toolName, toolInput, rawResponse);
+  if (foreground) {
+    if (hasSession) forgetSubagentNeed(omcRoot, sessionId, foreground.agentId);
+    reminders.push(needReminder(foreground));
+  }
+  if (hasSession && !(data.agent_id || data.agentId)) {
+    for (const need of takeSubagentNeeds(omcRoot, sessionId)) reminders.push(needReminder(need));
+  }
+  return reminders.join(' | ');
 }
 
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
@@ -1427,8 +1438,7 @@ async function main() {
           toolInput,
         }),
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
-        process.env.OMC_SUBAGENT_QUESTIONS === '1' ? foregroundNeedMessage(toolName, toolInput, rawResponse) : '',
-        process.env.OMC_SUBAGENT_QUESTIONS === '1' ? await pendingSubagentNeedMessage(data, directory) : '',
+        process.env.OMC_SUBAGENT_QUESTIONS === '1' ? await subagentNeedMessage(toolName, toolInput, rawResponse, data, directory) : '',
       ),
     );
 

@@ -17,7 +17,7 @@ const SURFACE_BUDGET_BYTES = 34290;
 const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 
 /** The environment the surface is linted with: every opt-in group the server can enable. */
-const LINT_ENV = { OMC_ENABLE_TOOLS: ALL_GROUPS };
+const LINT_ENV = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_DESKTOP: '1' };
 
 /**
  * Existing texts the lint flags. Their wording is changed by a separate draft; no other exception is allowed.
@@ -27,7 +27,10 @@ const KNOWN_FLAGGED: Array<{ target: string; rule: PromptLintRule }> = [
 ];
 
 /** Hook texts (refusals and hints) are exported constants listed here; each one is linted as a hook text. */
-const HOOK_TEXTS: string[] = [];
+const HOOK_TEXTS: string[] = [
+  NEED_START_HINT,
+  needReminder({ agentId: 'a1', question: 'Which DB?', options: ['Postgres', 'SQLite'] }),
+];
 
 interface SurfaceViolation {
   target: string;

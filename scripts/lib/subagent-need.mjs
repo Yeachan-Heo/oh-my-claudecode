@@ -13,7 +13,7 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 
 export const NEED_REMINDER_MAX_BYTES = 450;
 
-export const NEED_START_HINT = 'You cannot ask the user. If you need a decision, end with a first line `NEED: question | option | option`.';
+export const NEED_START_HINT = 'You cannot ask the user. If you need a decision, start your final report with a first line `NEED: question | option | option`.';
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -84,6 +84,19 @@ export function recordSubagentNeed(omcRoot, sessionId, agentId, need) {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Drops the pending question of one agent without handing it over, for a caller that reports that question itself.
+ * Best-effort: a question that cannot be removed is handed over later.
+ */
+export function forgetSubagentNeed(omcRoot, sessionId, agentId) {
+  if (!isSafeId(sessionId) || !isSafeId(agentId)) return;
+  try {
+    rmSync(join(pendingDir(omcRoot, sessionId), `${agentId}.json`), { force: true });
+  } catch {
+    // The next hand-over reports it.
   }
 }
 

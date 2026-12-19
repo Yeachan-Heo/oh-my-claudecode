@@ -9,8 +9,9 @@
 # no_focused_text_input, target_ambiguous, backend_unavailable.
 #
 # Needs python3-gi and gir1.2-atspi-2.0 with AT-SPI enabled; xdotool for pointer and keys.
-# NOT VERIFIED against a live session: the GI calls and the identity source (_identity) are written from the AT-SPI
-# API documentation and must be checked by the owner's desktop probe before the tools are relied on.
+# NOT VERIFIED against a live session: the GI calls are written from the AT-SPI API documentation, and the identity
+# scheme (the application name and the index path from the desktop) has not been run against a desktop. The owner's
+# desktop probe must check both before the tools are relied on.
 
 import json
 import subprocess
@@ -36,15 +37,41 @@ def _load_atspi():
     return Atspi
 
 
-def _identity(acc):
-    # The unique D-Bus name of the application and the object path of the accessible. NOT VERIFIED (see header).
-    app = acc.get_application()
-    return {"owner": app.get_bus_name() if app is not None else "", "path": acc.get_path()}
+def _windows(Atspi):
+    # Every top-level window as (window, owner, path). The owner is the application name; the path is the index of the
+    # application on the desktop and the index of the window in it: "<application>/<window>". Children extend the path.
+    desktop = Atspi.get_desktop(0)
+    found = []
+    for app_index in range(desktop.get_child_count()):
+        app = desktop.get_child_at_index(app_index)
+        if app is None:
+            continue
+        for window_index in range(app.get_child_count()):
+            window = app.get_child_at_index(window_index)
+            if window is not None:
+                found.append((window, app.get_name() or "", "%d/%d" % (app_index, window_index)))
+    return found
 
 
-def _same(identity, acc):
-    current = _identity(acc)
-    return current["owner"] == identity["owner"] and current["path"] == identity["path"]
+def _resolve(Atspi, identity):
+    # The accessible at an identity, or None when the owner or the path no longer names one.
+    try:
+        indexes = [int(part) for part in identity["path"].split("/")]
+    except (KeyError, AttributeError, ValueError):
+        return None
+    if len(indexes) < 2:
+        return None
+    node = Atspi.get_desktop(0)
+    app = None
+    for depth, index in enumerate(indexes):
+        if node is None or index < 0 or index >= node.get_child_count():
+            return None
+        node = node.get_child_at_index(index)
+        if depth == 0:
+            app = node
+    if app is None or (app.get_name() or "") != identity.get("owner"):
+        return None
+    return node
 
 
 def _states(acc, Atspi):
@@ -73,38 +100,23 @@ def _text(acc):
     return text.get_text(0, text.get_character_count())
 
 
-def _find_windows(Atspi, title=None):
-    # Every top-level window of every application; with a title, only the windows that have that title.
-    desktop = Atspi.get_desktop(0)
-    found = []
-    for app_index in range(desktop.get_child_count()):
-        app = desktop.get_child_at_index(app_index)
-        if app is None:
-            continue
-        for window_index in range(app.get_child_count()):
-            window = app.get_child_at_index(window_index)
-            if window is not None and (title is None or window.get_name() == title):
-                found.append(window)
-    return found
-
-
 def dump(request, Atspi):
-    windows = _find_windows(Atspi, request["window"])
-    if len(windows) == 0:
+    matches = [entry for entry in _windows(Atspi) if entry[0].get_name() == request["window"]]
+    if len(matches) == 0:
         raise HelperError("backend_unavailable", "No window has that title.")
-    if len(windows) > 1:
+    if len(matches) > 1:
         raise HelperError("target_ambiguous", "More than one window has that title.")
-    root = windows[0]
+    root, owner, root_path = matches[0]
     nodes = []
     complete = True
     # Depth-first walk: a parent is listed before its children, as the revision engine expects.
-    stack = [(root, None)]
+    stack = [(root, root_path, None)]
     while stack:
-        acc, parent = stack.pop()
+        acc, path, parent = stack.pop()
         if len(nodes) >= MAX_NODES:
             complete = False
             break
-        identity = _identity(acc)
+        identity = {"owner": owner, "path": path}
         nodes.append({
             "identity": identity,
             "parent": parent,
@@ -120,23 +132,10 @@ def dump(request, Atspi):
             if child is None:
                 complete = False
                 continue
-            children.append(child)
-        for child in reversed(children):
-            stack.append((child, identity))
-    return {"root": _identity(root), "complete": complete, "nodes": nodes}
-
-
-def _find_by_identity(acc, identity):
-    stack = [acc]
-    while stack:
-        current = stack.pop()
-        if _same(identity, current):
-            return current
-        for index in range(current.get_child_count()):
-            child = current.get_child_at_index(index)
-            if child is not None:
-                stack.append(child)
-    return None
+            children.append((child, "%s/%d" % (path, index)))
+        for child, child_path in reversed(children):
+            stack.append((child, child_path, identity))
+    return {"root": {"owner": owner, "path": root_path}, "complete": complete, "nodes": nodes}
 
 
 def _xdotool(args):
@@ -149,12 +148,7 @@ def _xdotool(args):
 
 
 def act(request, Atspi):
-    identity = request["identity"]
-    acc = None
-    for window in _find_windows(Atspi):
-        acc = _find_by_identity(window, identity)
-        if acc is not None:
-            break
+    acc = _resolve(Atspi, request["identity"])
     if acc is None:
         raise HelperError("element_stale", "The element is gone.")
     if acc.get_role_name() != request["role"] or (acc.get_name() or "") != request["name"]:
