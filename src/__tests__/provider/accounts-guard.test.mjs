@@ -80,6 +80,32 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(denied(guard.guardResponse({ tool_name: 'Write', tool_input: { file_path: join(tmp.dir, 'anywhere.txt') } }, ENV))).toBe(false);
   });
 
+  it('lets through ordinary work whose text holds an environment word or the token prefix: exports that set a value, set -e, commit messages, grep and npm names', () => {
+    const ordinary = [
+      'export PATH=$PATH:./bin',
+      'export FOO=1',
+      'set -euo pipefail',
+      'set -e',
+      'git commit -m "set default timeout"',
+      'git commit -m "set up CI"',
+      'cat src/env.ts',
+      'cat .env',
+      'git add .env.example',
+      'grep -r anthropic src',
+      'npm i @anthropic-ai/sdk',
+      'kubectl set image deploy/web app=img:2',
+      'env NAME=value node -e 1',
+      'cat > run.sh <<\'EOF\'\n#!/usr/bin/env node\nset -e\nEOF',
+    ];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('the denial of the credential scope is addressed to the user, not to a lead', () => {
+    const r = bash('printenv');
+    expect(denied(r)).toBe(true);
+    expect(r.hookSpecificOutput.permissionDecisionReason).not.toMatch(/\blead\b/);
+  });
+
   it('the script does nothing outside a provider or an account session, and judges an account session by its credential rules', () => {
     const input = js({ tool_name: 'Bash', tool_input: { command: 'printenv' } });
     const plain = spawnSync(process.execPath, [GUARD], { input, encoding: 'utf8', env: { PATH: process.env.PATH, OMC_ACCOUNTS_GUARD: ENV.OMC_ACCOUNTS_GUARD } });
