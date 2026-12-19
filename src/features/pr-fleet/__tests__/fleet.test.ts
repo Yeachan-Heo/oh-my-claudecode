@@ -69,7 +69,7 @@ function fakeGh(clock: () => number = Date.now): { runner: GhRunner; calls: stri
   return { runner, calls, labels, comments };
 }
 
-const SETTINGS = { maxRounds: 8 };
+const SETTINGS = { maxRounds: 8, autoReleaseDays: 3 };
 
 describe('PR fleet record', () => {
   let root: string;
@@ -589,9 +589,9 @@ describe('PR fleet settings and switch', () => {
   });
 
   it('takes the defaults when unset and refuses malformed values', () => {
-    expect(readFleetSettings({})).toEqual({ maxRounds: 8 });
-    expect(readFleetSettings({ OMC_FLEET_MAX_ROUNDS: '5' })).toEqual({ maxRounds: 5 });
+    expect(readFleetSettings({})).toEqual({ maxRounds: 8, autoReleaseDays: 3 });
+    expect(readFleetSettings({ OMC_FLEET_MAX_ROUNDS: '5', OMC_FLEET_AUTO_RELEASE_DAYS: '0.5' })).toEqual({ maxRounds: 5, autoReleaseDays: 0.5 });
     expect(() => readFleetSettings({ OMC_FLEET_MAX_ROUNDS: '2.5' })).toThrow(/OMC_FLEET_MAX_ROUNDS/);
-    expect(() => readFleetSettings({ OMC_FLEET_MAX_ROUNDS: 'soon' })).toThrow(/OMC_FLEET_MAX_ROUNDS/);
+    expect(() => readFleetSettings({ OMC_FLEET_AUTO_RELEASE_DAYS: 'soon' })).toThrow(/OMC_FLEET_AUTO_RELEASE_DAYS/);
   });
 });

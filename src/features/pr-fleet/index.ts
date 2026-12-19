@@ -21,9 +21,14 @@ import { type GhRunner } from '../../factory/map-ingest.js';
 export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
 export const FLEET_NEEDS_HUMAN_LABEL = 'omc:needs-human';
 export const NEEDS_HUMAN_MARKER = '<!-- omc-fleet needs-human -->';
+export const AUTO_RELEASE_MARKER = '<!-- omc-fleet auto-release -->';
 
 const DEFAULT_MAX_ROUNDS = 8;
+const DEFAULT_AUTO_RELEASE_DAYS = 3;
 const CONSECUTIVE_FAILURE_LIMIT = 3;
+/** Takeovers released by one sweep at most. */
+export const AUTO_RELEASE_LIMIT = 3;
+const DAY_MS = 24 * 3600_000;
 const STATE_LOCK_TIMEOUT_MS = 10_000;
 
 export const FLEET_VERDICTS = ['progress', 'waiting', 'ready', 'blocked', 'failed'] as const;
@@ -39,6 +44,7 @@ export function fleetEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 
 export interface FleetSettings {
   maxRounds: number;
+  autoReleaseDays: number;
 }
 
 function readPositive(raw: string | undefined, name: string, fallback: number, integer: boolean): number {
@@ -54,6 +60,7 @@ function readPositive(raw: string | undefined, name: string, fallback: number, i
 export function readFleetSettings(env: NodeJS.ProcessEnv = process.env): FleetSettings {
   return {
     maxRounds: readPositive(env.OMC_FLEET_MAX_ROUNDS, 'OMC_FLEET_MAX_ROUNDS', DEFAULT_MAX_ROUNDS, true),
+    autoReleaseDays: readPositive(env.OMC_FLEET_AUTO_RELEASE_DAYS, 'OMC_FLEET_AUTO_RELEASE_DAYS', DEFAULT_AUTO_RELEASE_DAYS, false),
   };
 }
 
@@ -81,6 +88,7 @@ export interface FleetEntry {
   armedAt: string;
   /** When the PR was escalated to a human; null while babysit still works on it. */
   needsHumanAt: string | null;
+  releasedAt: string | null;
 }
 
 export interface FleetState {
@@ -225,6 +233,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       takeover: true,
       armedAt: iso(ctx.now),
       needsHumanAt: null,
+      releasedAt: null,
     };
     const next: FleetEntry = {
       ...previous,
@@ -399,6 +408,7 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
       takeover: true,
       armedAt: iso(ctx.now),
       needsHumanAt: null,
+      releasedAt: null,
     };
     state.prs[key] = rearmed;
     return rearmed;
