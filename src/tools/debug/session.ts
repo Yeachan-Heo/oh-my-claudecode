@@ -63,6 +63,10 @@ export class DebugSession {
   private outputChunks: string[] = [];
   private outputBytes = 0;
   private disposing: Promise<void> | null = null;
+  /** Ends the adapter when this process exits, so a server with no shutdown hook does not leave it running. */
+  private readonly onExit = (): void => {
+    this.client.dispose();
+  };
 
   private constructor(adapter: string, cwd: string, client: DapClient) {
     this.id = randomBytes(4).toString('hex');
@@ -76,6 +80,7 @@ export class DebugSession {
     let session: DebugSession | null = null;
     const client = await spawnDapClient(spec, { onEvent: (event) => session?.handleEvent(event) });
     session = new DebugSession(spec.name, spec.cwd, client);
+    process.once('exit', session.onExit);
     return session;
   }
 
@@ -130,6 +135,7 @@ export class DebugSession {
 
   private async disconnect(): Promise<void> {
     this.state = 'terminated';
+    process.off('exit', this.onExit);
     if (!this.client.isClosed) {
       const terminateDebuggee = this.mode === 'launched';
       await this.client
@@ -165,7 +171,7 @@ export function currentSession(): DebugSession | null {
 
 /** The live session, marked as used. Throws when there is none. */
 export function requireSession(): DebugSession {
-  if (!active) throw new Error('No active debug session. Launch or attach first.');
+  if (!active) throw new Error('No active debug session. Launch first.');
   active.touch();
   return active;
 }

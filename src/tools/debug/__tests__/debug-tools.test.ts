@@ -82,9 +82,7 @@ beforeAll(() => {
     JSON.stringify({
       adapters: {
         fake: { command: process.execPath, args: [fakePath] },
-        'fake-tcp': { command: process.execPath, args: [fakePath], connectMode: 'tcp' },
         'fake-lang': { command: process.execPath, args: [fakePath], fileTypes: ['.fakelang'] },
-        'fake-skip': { command: process.execPath, args: [fakePath], skipAttachRequest: true },
       },
     }),
   );
