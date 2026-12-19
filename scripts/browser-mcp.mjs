@@ -7,15 +7,15 @@
  *   enable | disable                 add or remove the user-scope MCP server "omc-browser" (claude CLI)
  *   doctor [--deep] [--profile <n>]  check Chrome, npx, the endpoint and the profile directory
  *
- * The profile is --profile, else OMC_BROWSER_PROFILE, else "omc". Profiles are declared under
- * browser.profiles in .claude/omc.jsonc (see scripts/lib/browser-profiles.mjs).
+ * The profile is --profile, else OMC_BROWSER_PROFILE, else "omc". Profiles are declared under browser.profiles in
+ * the user config (claude-omc/config.jsonc) or in .claude/omc.jsonc, which may add managed profiles only (see
+ * scripts/lib/browser-profiles.mjs).
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import {
   buildPlaywrightArgs,
   DEFAULT_PROFILE_NAME,
@@ -58,15 +58,14 @@ function parseArgs(argv) {
   return options;
 }
 
-function chooseProfile(options, env, cwd) {
+async function chooseProfile(options, env, cwd) {
   const name = options.profile ?? env.OMC_BROWSER_PROFILE ?? DEFAULT_PROFILE_NAME;
-  return selectProfile(readBrowserProfiles(cwd), name);
+  return selectProfile(await readBrowserProfiles(cwd, env), name);
 }
 
-async function runSession({ profile, cwd, env }) {
-  const omcRoot = await resolveOmcStateRoot(cwd);
+async function runSession({ profile, env }) {
   const ownerPid = process.ppid;
-  const { wsEndpoint } = await acquireBrowser({ profile, omcRoot, ownerPid, env });
+  const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
 
   const guard = await startDialogGuard({
     wsUrl: wsEndpoint,
@@ -90,7 +89,7 @@ async function runSession({ profile, cwd, env }) {
   });
 
   if (guard) await guard.close();
-  await releaseBrowser({ profile, omcRoot, ownerPid });
+  await releaseBrowser({ profile, ownerPid });
   return code;
 }
 
@@ -105,12 +104,11 @@ function unregisterServer(env) {
   return spawnSync('claude', ['mcp', 'remove', SERVER_NAME], { stdio: 'inherit', env });
 }
 
-async function deepCheck({ profile, cwd, env, out }) {
+async function deepCheck({ profile, env, out }) {
   const { Client } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/index.js');
   const { StdioClientTransport } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/stdio.js');
-  const omcRoot = await resolveOmcStateRoot(cwd);
   const ownerPid = process.pid;
-  const { wsEndpoint } = await acquireBrowser({ profile, omcRoot, ownerPid, env });
+  const { wsEndpoint } = await acquireBrowser({ profile, ownerPid, env });
   const client = new Client({ name: 'omc-browser-doctor', version: '1' });
   try {
     await client.connect(new StdioClientTransport({
@@ -129,11 +127,11 @@ async function deepCheck({ profile, cwd, env, out }) {
     out(`ok tools/list: ${tools.length} tools, ${total} bytes of input schemas`);
   } finally {
     await client.close().catch(() => {});
-    await releaseBrowser({ profile, omcRoot, ownerPid });
+    await releaseBrowser({ profile, ownerPid });
   }
 }
 
-async function doctor({ profile, deep, cwd, env, out }) {
+async function doctor({ profile, deep, env, out }) {
   let failed = false;
   const report = (level, name, detail) => {
     out(`${level} ${name}: ${redactUrl(detail)}`);
@@ -160,8 +158,7 @@ async function doctor({ profile, deep, cwd, env, out }) {
       report('fail', 'cdp', error.message);
     }
   } else {
-    const omcRoot = await resolveOmcStateRoot(cwd);
-    const state = managedState(omcRoot, profile.name);
+    const state = managedState(profile.name);
     if (state?.running) report('ok', 'cdp', `running on port ${state.port}`);
     else report('ok', 'cdp', 'started on demand in ports 18800-18899');
     const dataDir = browserDataDir(profile.name);
@@ -173,7 +170,7 @@ async function doctor({ profile, deep, cwd, env, out }) {
 
   if (deep && !failed) {
     try {
-      await deepCheck({ profile, cwd, env, out });
+      await deepCheck({ profile, env, out });
     } catch (error) {
       report('fail', 'tools/list', error.message);
     }
@@ -194,10 +191,10 @@ export async function main(argv, { env = process.env, cwd = process.cwd(), out =
     return result.status ?? 1;
   }
   if (options.command === 'run') {
-    return runSession({ profile: chooseProfile(options, env, cwd), cwd, env });
+    return runSession({ profile: await chooseProfile(options, env, cwd), env });
   }
   if (options.command === 'doctor') {
-    return doctor({ profile: chooseProfile(options, env, cwd), deep: options.deep, cwd, env, out });
+    return doctor({ profile: await chooseProfile(options, env, cwd), deep: options.deep, env, out });
   }
   throw new Error('usage: browser-mcp.mjs <run|enable|disable|doctor> [--profile <name>] [--deep]');
 }

@@ -2,15 +2,24 @@
 /**
  * Shared browser sessions for the controlled browser launcher.
  *
- * The first session of a managed profile starts Chrome and records it in
- * <omcRoot>/state/browser/<profile>.json. Later sessions attach to that Chrome. Each session holds a lease
- * named after its parent pid; when the last lease is gone (kill -0 fails), the launcher stops Chrome.
- * All state changes run under a lock directory, so two launchers cannot both start Chrome.
+ * The first session of a managed profile starts Chrome and records it in <browserStateDir()>/<profile>.json together
+ * with its pid and start time. Later sessions attach to that Chrome. Each launcher holds a lease, named after its parent
+ * pid and its own pid, and the lease is live while both processes are alive. When the last live lease is gone, the
+ * launcher stops Chrome. A recorded pid is signalled only when its start time still matches, so a reused pid is left
+ * alone. All state changes run under a lock directory, so two launchers cannot both start Chrome.
  */
-import { spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { browserDataDir, buildChromeArgs, findFreePort, parseCdpUrl, redactUrl, resolveExecutable } from './browser-profiles.mjs';
+import {
+  browserDataDir,
+  browserStateDir,
+  buildChromeArgs,
+  findFreePort,
+  parseCdpUrl,
+  redactUrl,
+  resolveExecutable,
+} from './browser-profiles.mjs';
 
 const START_TIMEOUT_MS = 20_000;
 const LOCK_TIMEOUT_MS = 30_000;
@@ -30,6 +39,36 @@ export function isAlive(pid) {
   } catch {
     return true;
   }
+}
+
+/**
+ * The start time of a process, which changes when its pid is reused. Linux reads /proc; other Unix systems ask ps.
+ * Returns null where neither works, such as Windows.
+ */
+export function startTimeOf(pid) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // Fields after the command name start at field 3 (state); starttime is field 22.
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
+  } catch {
+    // No /proc: ask ps below.
+  }
+  const ps = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8' });
+  const out = ps.status === 0 ? ps.stdout.trim() : '';
+  return out === '' ? null : out;
+}
+
+/**
+ * Whether `pid` is still the process recorded with start time `recorded`. A record without a start time (written by an
+ * older launcher) is not trusted. Where the start time cannot be read on this platform, the live pid is taken as the
+ * recorded process, which is what the launcher did before start times were recorded.
+ */
+export function ownsPid(pid, recorded) {
+  if (!isAlive(pid)) return false;
+  if (recorded === undefined) return false;
+  const current = startTimeOf(pid);
+  if (recorded === null || current === null) return true;
+  return current === recorded;
 }
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
@@ -94,25 +133,39 @@ function leaseDir(stateRoot, profileName) {
   return join(stateRoot, profileName, 'leases');
 }
 
+/** Each launcher has its own lease: two launchers under one parent never share or release each other's file. */
+function leaseName(ownerPid) {
+  return `${ownerPid}-${process.pid}.json`;
+}
+
 function writeLease(stateRoot, profileName, ownerPid) {
   const dir = leaseDir(stateRoot, profileName);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${ownerPid}.json`), JSON.stringify({ pid: ownerPid, runPid: process.pid, createdAt: new Date().toISOString() }));
+  writeFileSync(
+    join(dir, leaseName(ownerPid)),
+    JSON.stringify({ ownerPid, runPid: process.pid, createdAt: new Date().toISOString() }),
+  );
 }
 
 function removeLease(stateRoot, profileName, ownerPid) {
-  rmSync(join(leaseDir(stateRoot, profileName), `${ownerPid}.json`), { force: true });
+  rmSync(join(leaseDir(stateRoot, profileName), leaseName(ownerPid)), { force: true });
 }
 
-/** Drop leases whose owner is gone and return the live ones. */
+/** Drop leases whose launcher or parent is gone and return the live ones. */
 function liveLeases(stateRoot, profileName) {
   const dir = leaseDir(stateRoot, profileName);
   if (!existsSync(dir)) return [];
   const live = [];
   for (const name of readdirSync(dir)) {
-    const pid = Number(name.replace(/\.json$/, ''));
-    if (isAlive(pid)) live.push(pid);
-    else unlinkSync(join(dir, name));
+    const path = join(dir, name);
+    let lease = null;
+    try {
+      lease = JSON.parse(readFileSync(path, 'utf8'));
+    } catch {
+      lease = null;
+    }
+    if (lease && isAlive(lease.runPid) && isAlive(lease.ownerPid)) live.push(lease);
+    else rmSync(path, { force: true });
   }
   return live;
 }
@@ -181,13 +234,17 @@ async function startChrome(profile, env) {
   });
   child.on('error', (error) => startErrors.push(error));
   child.unref();
+  const chromeStart = startTimeOf(child.pid);
   const webSocketDebuggerUrl = await waitForVersion(`http://127.0.0.1:${port}`, child, startErrors);
-  return { chromePid: child.pid, port, webSocketDebuggerUrl, startedAt: new Date().toISOString() };
+  return { chromePid: child.pid, chromeStart, port, webSocketDebuggerUrl, startedAt: new Date().toISOString() };
 }
 
-/** A recorded managed Chrome is reusable when its process lives and its DevTools endpoint answers. */
+/**
+ * A recorded managed Chrome is reusable when it is still the recorded process and its DevTools endpoint answers. A
+ * recorded pid that now belongs to another process is not signalled.
+ */
 async function managedReusable(state) {
-  if (!state || !isAlive(state.chromePid)) return false;
+  if (!state || !ownsPid(state.chromePid, state.chromeStart)) return false;
   try {
     await discoverWebSocket(`http://127.0.0.1:${state.port}`);
     return true;
@@ -209,8 +266,8 @@ function stopPid(pid) {
  * Register a session with a profile and return the browser WebSocket endpoint to hand to Playwright MCP.
  * Managed profiles reuse a live Chrome or start one; attach profiles resolve cdpUrl.
  */
-export async function acquireBrowser({ profile, omcRoot, ownerPid, env }) {
-  const stateRoot = join(omcRoot, 'state', 'browser');
+export async function acquireBrowser({ profile, ownerPid, env }) {
+  const stateRoot = browserStateDir();
   mkdirSync(stateRoot, { recursive: true });
   return withLock(join(stateRoot, `${profile.name}.lock`), async () => {
     if (profile.mode === 'attach') {
@@ -229,15 +286,15 @@ export async function acquireBrowser({ profile, omcRoot, ownerPid, env }) {
 }
 
 /** Remove this session's lease. When no live lease remains, stop the managed Chrome and clear its state. */
-export async function releaseBrowser({ profile, omcRoot, ownerPid }) {
-  const stateRoot = join(omcRoot, 'state', 'browser');
+export async function releaseBrowser({ profile, ownerPid }) {
+  const stateRoot = browserStateDir();
   mkdirSync(stateRoot, { recursive: true });
   return withLock(join(stateRoot, `${profile.name}.lock`), async () => {
     removeLease(stateRoot, profile.name, ownerPid);
     if (liveLeases(stateRoot, profile.name).length > 0) return { stopped: false };
     if (profile.mode === 'managed') {
       const state = readState(stateRoot, profile.name);
-      if (state && isAlive(state.chromePid)) stopPid(state.chromePid);
+      if (ownsPid(state?.chromePid, state?.chromeStart)) stopPid(state.chromePid);
       rmSync(statePath(stateRoot, profile.name), { force: true });
     }
     rmSync(join(stateRoot, profile.name), { recursive: true, force: true });
@@ -246,8 +303,8 @@ export async function releaseBrowser({ profile, omcRoot, ownerPid }) {
 }
 
 /** Current managed state for diagnostics: { running, port } or null when no state is recorded. */
-export function managedState(omcRoot, profileName) {
-  const state = readState(join(omcRoot, 'state', 'browser'), profileName);
+export function managedState(profileName) {
+  const state = readState(browserStateDir(), profileName);
   if (!state) return null;
-  return { running: isAlive(state.chromePid), port: state.port };
+  return { running: ownsPid(state.chromePid, state.chromeStart), port: state.port };
 }

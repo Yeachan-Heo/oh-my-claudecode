@@ -2,16 +2,16 @@
 /**
  * Pure helpers for the controlled browser launcher (scripts/browser-mcp.mjs).
  *
- * Profiles come from `browser.profiles` in `.claude/omc.jsonc`. This module starts no
- * process; findFreePort only probes a listening socket and resolveExecutable only checks files.
+ * Profiles come from `browser.profiles` in two files: the user config (claude-omc/config.jsonc under the user config
+ * directory), which is trusted, and the project file `.claude/omc.jsonc`, which a cloned repository controls and which may
+ * only add managed profiles. This module starts no process; findFreePort only probes a listening socket and
+ * resolveExecutable only checks files.
  */
 import { accessSync, constants, readFileSync, existsSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { loadBrowserPackage } from './browser-packages.mjs';
-
-const { parse: parseJsonc } = await loadBrowserPackage('jsonc-parser');
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
@@ -25,7 +25,13 @@ const CHROME_NAMES = ['google-chrome', 'chromium', 'chromium-browser'];
 const SECRET_QUERY = /([?&](?:token|key|secret|password|auth)=)[^&#\s]*/gi;
 const USERINFO = /\/\/([^/@\s]+)@/;
 
-function normalizeProfile(name, raw) {
+const USER_CONFIG = 'claude-omc/config.jsonc';
+
+/**
+ * `source` is `user` or `project`. A project profile may not attach to a browser, pass a cdpUrl or auto-accept dialogs:
+ * those reach the user's own logged-in browser or skip the page's prompts, and a cloned repository must not decide that.
+ */
+function normalizeProfile(name, raw, source) {
   if (!PROFILE_NAME.test(name)) throw new Error(`Invalid browser profile name: ${name}`);
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error(`browser.profiles.${name} must be an object`);
@@ -33,6 +39,12 @@ function normalizeProfile(name, raw) {
   const mode = raw.mode ?? 'managed';
   if (mode !== 'managed' && mode !== 'attach') {
     throw new Error(`browser.profiles.${name}.mode must be "managed" or "attach"`);
+  }
+  if (source === 'project' && mode === 'attach') {
+    throw new Error(`browser.profiles.${name}.mode "attach" is allowed only in the user config (${USER_CONFIG}), not in the project file`);
+  }
+  if (source === 'project' && raw.cdpUrl !== undefined) {
+    throw new Error(`browser.profiles.${name}.cdpUrl is allowed only in the user config (${USER_CONFIG}), not in the project file`);
   }
   if (mode === 'attach' && typeof raw.cdpUrl !== 'string') {
     throw new Error(`browser.profiles.${name}.cdpUrl is required for mode "attach"`);
@@ -42,6 +54,9 @@ function normalizeProfile(name, raw) {
   const dialogPolicy = raw.dialogPolicy ?? 'must_respond';
   if (!DIALOG_POLICIES.includes(dialogPolicy)) {
     throw new Error(`browser.profiles.${name}.dialogPolicy must be one of ${DIALOG_POLICIES.join(', ')}`);
+  }
+  if (source === 'project' && dialogPolicy === 'auto_accept') {
+    throw new Error(`browser.profiles.${name}.dialogPolicy "auto_accept" is allowed only in the user config (${USER_CONFIG}), not in the project file`);
   }
   const allowedOrigins = raw.allowedOrigins ?? [];
   const originsValid = Array.isArray(allowedOrigins)
@@ -60,24 +75,43 @@ function normalizeProfile(name, raw) {
 }
 
 /**
- * Parse the text of an omc.jsonc file into a Map of profile name to normalized profile.
- * The default profile DEFAULT_PROFILE_NAME always exists (managed, headless) unless the file redefines it.
+ * Parse the text of a config file into a Map of the profiles it declares. `source` is `user` or `project`, see
+ * normalizeProfile. The jsonc-parser package is loaded only when there is text, so a launcher with no config needs none.
  */
-export function loadBrowserProfiles(text) {
-  const errors = [];
-  const config = text.trim() ? parseJsonc(text, errors, { allowTrailingComma: true }) : {};
-  if (errors.length > 0) throw new Error(`omc.jsonc is not valid JSONC (error code ${errors[0].error})`);
-  const declared = config?.browser?.profiles ?? {};
+export async function loadBrowserProfiles(text, source = 'user') {
   const profiles = new Map();
-  profiles.set(DEFAULT_PROFILE_NAME, normalizeProfile(DEFAULT_PROFILE_NAME, {}));
-  for (const [name, raw] of Object.entries(declared)) profiles.set(name, normalizeProfile(name, raw));
+  if (!text.trim()) return profiles;
+  const { parse: parseJsonc } = await loadBrowserPackage('jsonc-parser');
+  const errors = [];
+  const config = parseJsonc(text, errors, { allowTrailingComma: true });
+  if (errors.length > 0) throw new Error(`browser config is not valid JSONC (error code ${errors[0].error})`);
+  for (const [name, raw] of Object.entries(config?.browser?.profiles ?? {})) {
+    profiles.set(name, normalizeProfile(name, raw, source));
+  }
   return profiles;
 }
 
-/** Read the profiles of the project at `cwd` (`.claude/omc.jsonc`; a missing file means defaults only). */
-export function readBrowserProfiles(cwd) {
-  const path = join(cwd, '.claude', 'omc.jsonc');
-  return loadBrowserProfiles(existsSync(path) ? readFileSync(path, 'utf8') : '');
+/** The user config directory, the one src/utils/paths.ts getConfigDir returns. */
+export function userConfigDir(env = process.env, platform = process.platform) {
+  if (platform === 'win32') return env.APPDATA || join(homedir(), 'AppData', 'Roaming');
+  return env.XDG_CONFIG_HOME || join(homedir(), '.config');
+}
+
+function readConfigText(path) {
+  return existsSync(path) ? readFileSync(path, 'utf8') : '';
+}
+
+/**
+ * The profiles visible in the project at `cwd`. The default profile DEFAULT_PROFILE_NAME always exists (managed,
+ * headless) unless a config redefines it. A profile of the user config replaces one of the project with the same name.
+ */
+export async function readBrowserProfiles(cwd, env = process.env) {
+  const profiles = new Map([[DEFAULT_PROFILE_NAME, normalizeProfile(DEFAULT_PROFILE_NAME, {}, 'user')]]);
+  const project = await loadBrowserProfiles(readConfigText(join(cwd, '.claude', 'omc.jsonc')), 'project');
+  const user = await loadBrowserProfiles(readConfigText(join(userConfigDir(env), USER_CONFIG)), 'user');
+  for (const [name, profile] of project) profiles.set(name, profile);
+  for (const [name, profile] of user) profiles.set(name, profile);
+  return profiles;
 }
 
 export function selectProfile(profiles, name) {
@@ -110,6 +144,15 @@ export function buildChromeArgs({ port, userDataDir, headless, root = process.ge
 /** Chrome user-data directory of a profile. It sits under the user's home, not the repository, so every repository shares it. */
 export function browserDataDir(profileName) {
   return join(homedir(), '.omc', 'browser', profileName);
+}
+
+/**
+ * State of the managed Chrome of every profile: the state file, the lock and the leases. It sits beside the profile data,
+ * not under a repository, because every repository shares that Chrome and must see the same state. Profile names cannot
+ * start with a dot, so `.state` never collides with a data directory.
+ */
+export function browserStateDir() {
+  return join(homedir(), '.omc', 'browser', '.state');
 }
 
 function isExecutableFile(path) {

@@ -6,23 +6,32 @@ disable-model-invocation: true
 
 # Browser
 
-The `omc-browser` MCP server gives the agent a Chrome it can navigate, snapshot and click. It is not registered by default. Register it once with `scripts/browser-mcp.mjs enable`; remove it with `disable`.
+The `omc-browser` MCP server gives the agent a Chrome it can navigate, snapshot and click. It is not registered by default. Register it once with `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" enable`; remove it with `disable`.
 
 ## Setup
 
 1. Install Chrome or Chromium, Node 20+ and npm. Set `CHROME_PATH` if the binary is not named `google-chrome`, `chromium` or `chromium-browser` on PATH.
-2. `node scripts/browser-mcp.mjs doctor` checks Chrome, npx, the endpoint and the profile directory. Add `--deep` to start the server and list its tools with their schema sizes.
-3. `node scripts/browser-mcp.mjs enable` registers the server at user scope. Restart Claude Code to load it.
+2. `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" doctor` checks Chrome, npx, the endpoint and the profile directory. Add `--deep` to start the server and list its tools with their schema sizes.
+3. `node "${CLAUDE_PLUGIN_ROOT}/scripts/browser-mcp.mjs" enable` registers the server at user scope. Restart Claude Code to load it. Run `enable` again after a plugin update: the registration holds the script path of the installed version.
+
+`run` and `doctor` load the npm packages `ws` and `jsonc-parser` (and `@modelcontextprotocol/sdk` for `doctor --deep`) from `node_modules`. A plugin install ships no `node_modules`, so there `doctor` and the server report a missing npm package. `enable` and `disable` need no packages in any install.
 
 ## Profiles
 
-Profiles live under `browser.profiles` in `.claude/omc.jsonc`. The profile `omc` always exists: managed, headless, data in `~/.omc/browser/omc`.
+Profiles live under `browser.profiles`. There are two config files:
+
+- The user config `claude-omc/config.jsonc` under the user config directory (`$XDG_CONFIG_HOME`, else `~/.config`; `%APPDATA%` on Windows). Every option is allowed here.
+- The project file `.claude/omc.jsonc`. A cloned repository controls this file, so it may only add managed profiles and set `headless` and `allowedOrigins`. It cannot declare `mode: "attach"`, a `cdpUrl`, or `dialogPolicy: "auto_accept"`. A profile of the user config with the same name replaces the project one.
+
+The profile `omc` always exists: managed, headless, data in `~/.omc/browser/omc`.
 
 - `mode: "managed"` (default): the launcher starts Chrome with its own data directory and a DevTools port from 18800 to 18899. Chrome stops when the last Claude Code session using it ends.
-- `mode: "attach"` with `cdpUrl`: connect to a browser that is already running. `cdpUrl` may be an `http://host:port` base, a `ws://host:port/devtools/browser/...` WebSocket, or a bare `ws://host:port` root.
+- `mode: "attach"` with `cdpUrl` (user config only): connect to a browser that is already running. `cdpUrl` may be an `http://host:port` base, a `ws://host:port/devtools/browser/...` WebSocket, or a bare `ws://host:port` root.
 - `headless`, `allowedOrigins`, `dialogPolicy` (`must_respond` by default, `auto_dismiss`, `auto_accept`).
 
 Select a profile with `OMC_BROWSER_PROFILE=<name>` or `--profile <name>`.
+
+The managed Chrome of a profile is shared by every repository on the machine. Its state, lock and leases live in `~/.omc/browser/.state`, so a second session in another repository attaches to the same Chrome instead of starting a second one on the same data directory.
 
 ## Your own Chrome
 
@@ -32,7 +41,7 @@ To attach to a browser you started yourself, start it with its own data director
 chrome --remote-debugging-port=9222 --user-data-dir=/path/to/separate/dir
 ```
 
-Then declare `{"mode": "attach", "cdpUrl": "http://127.0.0.1:9222"}` for a profile. Chrome refuses remote debugging on its default data directory in recent versions, so a separate directory is required.
+Then declare `{"mode": "attach", "cdpUrl": "http://127.0.0.1:9222"}` for a profile in the user config. Chrome refuses remote debugging on its default data directory in recent versions, so a separate directory is required.
 
 ## Dialogs
 
@@ -44,4 +53,4 @@ A page `alert`, `confirm` or `prompt` blocks the page until it is answered. Answ
 - `allowedOrigins` limits which origins Playwright MCP will navigate to. It is not a sandbox: scripts can still reach other hosts through redirects and subrequests.
 - Attaching to a browser that holds real logged-in sessions gives the agent those sessions. Prefer a managed profile, or a separate data directory.
 - A `cdpUrl` may carry a token. Diagnostics and logs mask it as `token=***`; keep the value out of committed config and use an environment variable or a local file instead.
-- Only one browser session should drive a profile at a time for tasks that need exclusive tabs; concurrent sessions share the same Chrome.
+- Sessions in any repository that use one profile share one Chrome and its tabs. For tasks that need exclusive tabs, use a separate profile.

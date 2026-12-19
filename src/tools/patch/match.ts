@@ -82,32 +82,44 @@ function locateContext(
 }
 
 /**
- * The lines that take the place of the matched block. A context line keeps the file's own text, which may differ from
- * the patch's in punctuation or trailing spaces. A removed line is dropped. An added line is the patch's text, with a
- * carriage return when the file uses CRLF.
+ * Where a line of the file came from. `last` is the file's last line; it has no line break when the file does not end
+ * with one, and it gains one as soon as a line follows it.
  */
-function replacement(hunk: PatchHunk, matched: string[], added: string): string[] {
-  const out: string[] = [];
+type Origin = 'file' | 'last' | 'patch';
+
+/**
+ * The lines that take the place of the matched block, and where each one came from. A context line keeps the file's
+ * own text, which may differ from the patch's in punctuation or trailing spaces. A removed line is dropped. An added line
+ * is the patch's text.
+ */
+function replacement(hunk: PatchHunk, matched: string[], origins: Origin[]): { lines: string[]; origins: Origin[] } {
+  const lines: string[] = [];
+  const next: Origin[] = [];
   let k = 0;
   for (const line of hunk.lines) {
     if (line.kind === 'add') {
-      out.push(line.text + added);
+      lines.push(line.text);
+      next.push('patch');
     } else {
-      if (line.kind === 'context') out.push(matched[k]);
+      if (line.kind === 'context') {
+        lines.push(matched[k]);
+        next.push(origins[k]);
+      }
       k++;
     }
   }
-  return out;
+  return { lines, origins: next };
 }
 
 /**
  * Applies the hunks to the lines of one file and returns the new lines. Hunks apply in order: each one is searched
- * after the place where the previous one ended. `crlf` says the file uses CRLF line ends. Nothing is written here; a
- * PatchError means the file cannot be changed.
+ * after the place where the previous one ended. `crlf` says the file uses CRLF line ends and `keepEnd` says the file ends
+ * with a line break; with CRLF every line but the last ends in a carriage return, and the last one only when `keepEnd`.
+ * Nothing is written here; a PatchError means the file cannot be changed.
  */
-export function applyHunks(lines: string[], hunks: PatchHunk[], label: string, crlf = false): string[] {
+export function applyHunks(lines: string[], hunks: PatchHunk[], label: string, crlf = false, keepEnd = true): string[] {
   const out = lines.slice();
-  const added = crlf ? '\r' : '';
+  const origins: Origin[] = lines.map((_, i) => (i === lines.length - 1 ? 'last' : 'file'));
   let cursor = 0;
   hunks.forEach((hunk, index) => {
     const number = index + 1;
@@ -129,9 +141,17 @@ export function applyHunks(lines: string[], hunks: PatchHunk[], label: string, c
     } else {
       at = anchor !== undefined ? anchor + 1 : out.length;
     }
-    const next = replacement(hunk, out.slice(at, at + old.length), added);
-    out.splice(at, old.length, ...next);
-    cursor = at + next.length;
+    const next = replacement(hunk, out.slice(at, at + old.length), origins.slice(at, at + old.length));
+    out.splice(at, old.length, ...next.lines);
+    origins.splice(at, old.length, ...next.origins);
+    cursor = at + next.lines.length;
   });
-  return out;
+  if (!crlf) return out;
+  return out.map((line, i) => {
+    const last = i === out.length - 1;
+    const lineEnd = !last || keepEnd ? '\r' : '';
+    if (origins[i] === 'patch') return line + lineEnd;
+    if (origins[i] === 'last' && !last && !line.endsWith('\r')) return line + '\r';
+    return line;
+  });
 }

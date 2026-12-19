@@ -6,7 +6,7 @@
  */
 
 import { lstatSync, realpathSync } from 'fs';
-import { dirname, isAbsolute, relative, resolve, sep } from 'path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { resolveToolFile } from '../tool-output.js';
 import { PatchError } from './parser.js';
@@ -14,7 +14,8 @@ import type { PatchTarget } from './plan.js';
 
 /**
  * Resolves a path of a patch to the file it names. `mustExist` is set for Delete File and Update File. For a file that
- * does not exist yet, the nearest existing directory above it must lie inside the project.
+ * does not exist yet, the nearest existing directory above it is resolved through its symlinks, and the file is the path
+ * below that real directory, so the checks and the write see the same place.
  * @throws PatchError when the path is outside the project, inside `.git`, or (with mustExist) missing.
  */
 export function resolvePatchTarget(file: string, mustExist: boolean): PatchTarget {
@@ -29,8 +30,10 @@ export function resolvePatchTarget(file: string, mustExist: boolean): PatchTarge
   if (mustExist) throw new PatchError(`No such file: ${file}`);
   let ancestor = dirname(lexical);
   while (lstatOrNull(ancestor) === null) ancestor = dirname(ancestor);
-  resolveToolFile(ancestor, { insideProject: true });
-  return { path: lexical, exists: false };
+  const realAncestor = resolveToolFile(ancestor, { insideProject: true });
+  const real = join(realAncestor, relative(ancestor, lexical));
+  checkInside(file, root, real);
+  return { path: real, exists: false };
 }
 
 /** Refuses an absolute path outside the root, the root itself, and any path inside a `.git` directory. */

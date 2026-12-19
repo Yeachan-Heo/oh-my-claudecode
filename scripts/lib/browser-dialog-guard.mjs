@@ -9,8 +9,6 @@
  */
 import { loadBrowserPackage } from './browser-packages.mjs';
 
-const WebSocket = (await loadBrowserPackage('ws')).default;
-
 export const DIALOG_TIMEOUT_MS = 300_000;
 
 function defaultSchedule(fn, ms) {
@@ -20,18 +18,20 @@ function defaultSchedule(fn, ms) {
 
 /**
  * Connect to the browser WebSocket and attach to its pages. Resolves with `{ close }` once attached.
- * `schedule(fn, ms)` returns a cancel function; tests inject a fake clock through it.
+ * `schedule(fn, ms)` returns a cancel function; tests inject a fake clock through it. The ws package is loaded here,
+ * not at import, so a launcher that never starts a guard (enable, disable) needs no npm packages.
  */
-export function startDialogGuard({
+export async function startDialogGuard({
   wsUrl,
   policy = 'must_respond',
   timeoutMs = DIALOG_TIMEOUT_MS,
   schedule = defaultSchedule,
-  WebSocketImpl = WebSocket,
+  WebSocketImpl,
   onFailure = () => {},
 }) {
+  const Socket = WebSocketImpl ?? (await loadBrowserPackage('ws')).default;
   return new Promise((resolveStart, rejectStart) => {
-    const socket = new WebSocketImpl(wsUrl);
+    const socket = new Socket(wsUrl);
     const timers = new Map();
     let nextId = 1;
     let attachId = null;
@@ -49,7 +49,7 @@ export function startDialogGuard({
       closing = true;
       for (const cancel of timers.values()) cancel();
       timers.clear();
-      if (socket.readyState === WebSocketImpl.CLOSED) {
+      if (socket.readyState === Socket.CLOSED) {
         resolveClose();
         return;
       }

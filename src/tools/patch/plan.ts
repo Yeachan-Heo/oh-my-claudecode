@@ -64,7 +64,7 @@ export function planPatch(ops: PatchOperation[], resolve: PatchTargetResolver): 
       if (state.current === null) throw new PatchError(`Update File: ${op.path} does not exist`);
       const { lines, keepEnd } = splitText(state.current);
       const crlf = dominantNewline(state.current) === '\r\n';
-      const updated = joinText(applyHunks(lines, op.hunks, op.path, crlf), keepEnd);
+      const updated = joinText(applyHunks(lines, op.hunks, op.path, crlf, keepEnd), keepEnd);
       if (op.moveTo === undefined) {
         state.current = updated;
       } else {
