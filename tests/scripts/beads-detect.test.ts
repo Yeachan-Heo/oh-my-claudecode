@@ -1,0 +1,126 @@
+// Tests of scripts/lib/beads-detect.mjs and of its SessionStart wiring in scripts/session-start.mjs. The hint is off unless
+// OMC_BEADS_DETECT=1, and it is shown only when the working directory or the git root has a .beads directory. The
+// integration cases run the hook in a child process with HOME and the config directory in a temporary directory.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, describe, expect, it } from 'vitest';
+import { beadsDetectMessage } from '../../scripts/lib/beads-detect.mjs';
+import { compactPluginSkillPayload } from '../../src/installer/index.js';
+
+const REPO_ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
+const SESSION_START = join(REPO_ROOT, 'scripts', 'session-start.mjs');
+const BEADS_HINT_LIMIT_BYTES = 800;
+const created: string[] = [];
+
+afterAll(() => {
+  for (const dir of created) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), `omc-beads-detect-${prefix}-`));
+  created.push(dir);
+  return dir;
+}
+
+function repoWithBeads(prefix: string): string {
+  const dir = tempDir(prefix);
+  mkdirSync(join(dir, '.beads'));
+  return dir;
+}
+
+const cleanEnv = (): Record<string, string> =>
+  Object.fromEntries(
+    Object.entries(process.env).filter(
+      (entry): entry is [string, string] => typeof entry[1] === 'string' && !/^(OMC_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(entry[0]),
+    ),
+  );
+
+function runSessionStart(cwd: string, source: string, extraEnv: Record<string, string>) {
+  const home = tempDir('home');
+  const config = join(home, 'config');
+  const plugin = join(home, 'plugin');
+  mkdirSync(config, { recursive: true });
+  mkdirSync(plugin, { recursive: true });
+  const result = spawnSync(process.execPath, [SESSION_START], {
+    cwd,
+    input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: `beads-${source}`, cwd, source }),
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: {
+      ...cleanEnv(),
+      HOME: home,
+      USERPROFILE: home,
+      CLAUDE_CONFIG_DIR: config,
+      CLAUDE_PLUGIN_ROOT: plugin,
+      OMC_STATE_DIR: '',
+      OMC_NOTIFY: '0',
+      ...extraEnv,
+    },
+  });
+  expect(result.status, result.stderr).toBe(0);
+  return result.stdout.trim();
+}
+
+describe('beadsDetectMessage', () => {
+  it('returns the hint with the start, claim and conflict pointers under 800 bytes when the switch is 1 and .beads/ exists', async () => {
+    const dir = repoWithBeads('on');
+    const message = await beadsDetectMessage({ cwd: dir, env: { OMC_BEADS_DETECT: '1' } });
+    expect(message).not.toBeNull();
+    expect(message).toContain('bd prime');
+    expect(message).toContain('bd ready');
+    expect(message).toContain('--claim');
+    expect(message).toContain('resources/dolt-conflicts.md');
+    expect(Buffer.byteLength(message as string, 'utf8')).toBeLessThan(BEADS_HINT_LIMIT_BYTES);
+  });
+
+  it('returns null without the switch even when .beads/ exists', async () => {
+    const dir = repoWithBeads('off');
+    expect(await beadsDetectMessage({ cwd: dir, env: {} })).toBeNull();
+    expect(await beadsDetectMessage({ cwd: dir, env: { OMC_BEADS_DETECT: '0' } })).toBeNull();
+  });
+
+  it('returns null with the switch on when neither the directory nor its git root has .beads/', async () => {
+    const dir = tempDir('none');
+    expect(await beadsDetectMessage({ cwd: dir, env: { OMC_BEADS_DETECT: '1' } })).toBeNull();
+  });
+
+  it('finds .beads/ at the git root when the working directory is a subdirectory of the repository', async () => {
+    const repo = repoWithBeads('root');
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const sub = join(repo, 'src', 'deep');
+    mkdirSync(sub, { recursive: true });
+    expect(await beadsDetectMessage({ cwd: sub, env: { OMC_BEADS_DETECT: '1' } })).not.toBeNull();
+  });
+});
+
+describe('session-start with the beads hint', () => {
+  it('adds the hint to additionalContext on startup when the switch is 1', () => {
+    const dir = repoWithBeads('start-on');
+    const out = JSON.parse(runSessionStart(dir, 'startup', { OMC_BEADS_DETECT: '1' }));
+    expect(out.hookSpecificOutput.additionalContext).toContain('bd prime');
+  }, 120_000);
+
+  it('adds the hint to additionalContext after compaction when the switch is 1', () => {
+    const dir = repoWithBeads('compact-on');
+    const out = JSON.parse(runSessionStart(dir, 'compact', { OMC_BEADS_DETECT: '1' }));
+    expect(out.hookSpecificOutput.additionalContext).toContain('bd prime');
+  }, 120_000);
+
+  it('adds no hint when the switch is unset', () => {
+    const dir = repoWithBeads('start-off');
+    expect(runSessionStart(dir, 'startup', {})).not.toContain('bd prime');
+  }, 120_000);
+});
+
+describe('skills/beads payload', () => {
+  it('keeps resources/dolt-conflicts.md in the skill directory and in skill-bodies after compaction', () => {
+    const root = tempDir('payload');
+    cpSync(join(REPO_ROOT, 'skills', 'beads'), join(root, 'skills', 'beads'), { recursive: true });
+    expect(compactPluginSkillPayload(root)).toMatchObject({ compacted: 1, errors: [] });
+    expect(existsSync(join(root, 'skills', 'beads', 'resources', 'dolt-conflicts.md'))).toBe(true);
+    expect(existsSync(join(root, 'skill-bodies', 'beads', 'resources', 'dolt-conflicts.md'))).toBe(true);
+  });
+});
