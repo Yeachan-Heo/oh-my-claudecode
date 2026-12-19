@@ -1082,6 +1082,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAMS_REQUIRE_MENTION",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEAMS_TENANT_ID",
       "class": "internal"
     },
