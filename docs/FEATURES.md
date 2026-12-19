@@ -422,18 +422,21 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
+Internal library: the speech engine runner. Nothing calls `speak()` yet, so no reply is spoken and `OMC_VOICE_TTS_CMD` has no effect in this release; the speech hook that calls it is added later in the same change set.
+
 ### Commands
 
 - `omc voice status`: switch, engine, chosen voice.
 - `omc voice list [limit]`: up to 50 voices, 12 by default.
 - `omc voice listen [--pane <id>]`: records one utterance and types its text into the pane (`TMUX_PANE` by default) with Enter. The pane must run Claude Code: the text is typed into it, and a shell pane would run it as a command. The stop phrase (`voice.stopPhrase`, default `stop`) only interrupts speech.
-- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`.
+- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status`; the speech engine does not receive it until the speech hook lands.
 
 ### Variables
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
-| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
+| `OMC_VOICE` | unset | Set to `1` to switch the voice conversation on. In this release only `omc voice status` reads it (it prints `on` or `off`); the Stop hook that speaks replies is added later. |
+| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}`; the caller passes the voice, and the saved `voice.voiceId` is not passed to it yet; run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
 | `OMC_VOICE_REC_CMD` | SoX `rec`, else ffmpeg | Argv template with `{audio_path}`; runs until it exits. |
 | `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |

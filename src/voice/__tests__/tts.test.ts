@@ -1,23 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn, spawnSync } from "child_process";
+import { EventEmitter } from "events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
-import { dirname, join } from "path";
-import { fileURLToPath } from "url";
+import { join } from "path";
 import { getProcessStartIdentitySync } from "../../platform/process-utils.js";
-import { speak, stopSpeaking } from "../tts.js";
+import { describeEngine, engineEnv, speak, splitArgv, stopSpeaking } from "../tts.js";
 
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>();
-  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+  return { ...actual, spawn: vi.fn(actual.spawn), spawnSync: vi.fn(actual.spawnSync) };
 });
 
 vi.mock("../../platform/process-utils.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../platform/process-utils.js")>();
   return { ...actual, getProcessStartIdentitySync: vi.fn(actual.getProcessStartIdentitySync) };
 });
-
-const TTS_SOURCE = join(dirname(fileURLToPath(import.meta.url)), "..", "tts.ts");
 
 function fakeEngine(dir: string, name: string, body: string): void {
   const path = join(dir, name);
@@ -148,7 +146,11 @@ describe("speak", () => {
     const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
     try {
       expect(stopSpeaking()).toBe(true);
-      expect(spawnSync).toHaveBeenCalledWith("taskkill", ["/PID", "4242", "/T", "/F"], expect.objectContaining({ windowsHide: true }));
+      expect(spawnSync).toHaveBeenCalledWith(
+        "taskkill",
+        ["/PID", "4242", "/T", "/F"],
+        expect.objectContaining({ windowsHide: true, timeout: expect.any(Number) }),
+      );
       expect(kill).not.toHaveBeenCalled();
       expect(existsSync(text)).toBe(false);
     } finally {
@@ -157,10 +159,14 @@ describe("speak", () => {
     }
   });
 
-  it("starts the engine runner and the engine without a console window on Windows", () => {
-    const source = readFileSync(TTS_SOURCE, "utf8");
-    expect(source).toMatch(/detached: true,\s*stdio: "ignore",\s*windowsHide: true/);
-    expect(source).toMatch(/spawn\(cmd, args, \{ stdio: "ignore", windowsHide: true \}\)/);
+  it("starts the engine runner detached, with stdio ignored and no console window", () => {
+    vi.mocked(spawn).mockClear();
+    speak("hi", { env: { ...process.env, OMC_VOICE_TTS_CMD: "fake-tts {text_path}" } });
+    expect(spawn).toHaveBeenCalledWith(
+      process.execPath,
+      expect.any(Array),
+      expect.objectContaining({ detached: true, stdio: "ignore", windowsHide: true }),
+    );
   });
 
   it("does not signal a process that does not hold the start identity in the speaker record", async () => {
@@ -170,7 +176,10 @@ describe("speak", () => {
     const pid = other.pid as number;
     try {
       // The record names the pid but carries an identity the process does not have: a reused pid.
-      writeFileSync(join(dir, "omc-home", "state", "voice-speaker.pid"), `${pid}\n0\n${join(dir, "omc-home", "state", "voice-speech-old.txt")}\n`);
+      writeFileSync(
+        join(dir, "omc-home", "state", "voice-speaker.pid"),
+        `${pid}\n0\n${join(dir, "omc-home", "state", "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt")}\n`,
+      );
 
       expect(stopSpeaking()).toBe(false);
       await new Promise((resolve) => setTimeout(resolve, 300));
@@ -182,5 +191,75 @@ describe("speak", () => {
         /* already gone */
       }
     }
+  });
+
+  it("does not crash the host when the engine cannot be started", () => {
+    const failed = new EventEmitter() as EventEmitter & { pid?: number; unref: () => void };
+    failed.unref = () => {};
+    vi.mocked(spawn).mockReturnValueOnce(failed as unknown as ReturnType<typeof spawn>);
+
+    expect(() => speak("x", { env: { ...process.env, OMC_VOICE_TTS_CMD: "fake-tts {text_path}" } })).toThrow(
+      "could not start the speech process",
+    );
+    expect(failed.listenerCount("error")).toBeGreaterThan(0);
+  });
+
+  it("keeps a voice name with spaces as one argument", async () => {
+    const out = join(dir, "args.txt");
+    fakeEngine(dir, "argv-tts", `printf '%s\\n' "$@" > "${out}"`);
+
+    speak("hi", { env: { ...process.env, OMC_VOICE_TTS_CMD: "argv-tts -v {voice} -f {text_path}" }, voice: "Zosia Premium" });
+
+    await waitFor(() => written(out));
+    const lines = readFileSync(out, "utf8").trimEnd().split("\n");
+    expect(lines.slice(0, 3)).toEqual(["-v", "Zosia Premium", "-f"]);
+  });
+
+  it("does not delete a file that the speaker record names outside the state directory", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const outside = join(dir, "voice-speech-0f3c2a1e-1111-4222-8333-444455556666.txt");
+    writeFileSync(outside, "keep me");
+    writeFileSync(join(stateDir, "voice-speaker.pid"), `4242\nwin-identity\n${outside}\n`);
+
+    expect(stopSpeaking()).toBe(false);
+    expect(readFileSync(outside, "utf8")).toBe("keep me");
+  });
+
+  it("treats a malformed speaker record as none and removes it", () => {
+    const stateDir = join(dir, "omc-home", "state");
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, "voice-speaker.pid"), "not-a-pid\nid\n/x\n");
+
+    expect(stopSpeaking()).toBe(false);
+    expect(existsSync(join(stateDir, "voice-speaker.pid"))).toBe(false);
+  });
+});
+
+describe("splitArgv, engineEnv and describeEngine", () => {
+  it("groups quoted tokens and refuses an unclosed quote", () => {
+    expect(splitArgv(`say -v "Zosia Premium" -f '{text_path}'`)).toEqual(["say", "-v", "Zosia Premium", "-f", "{text_path}"]);
+    expect(() => splitArgv('say "unclosed')).toThrow("unclosed quote");
+  });
+
+  it("drops OMC_* variables and credential-looking names, and keeps ordinary ones", () => {
+    expect(
+      engineEnv({
+        PATH: "/bin",
+        HOME: "/home/u",
+        FOO_API_KEY: "x",
+        DB_SECRET: "y",
+        DB_PASSWORD: "z",
+        GITHUB_TOKEN: "t",
+        OMC_TELEGRAM_BOT_TOKEN: "o",
+      }),
+    ).toEqual({ PATH: "/bin", HOME: "/home/u" });
+  });
+
+  it("names the default engine per platform, and says none without one", () => {
+    expect(describeEngine({}, "darwin")).toBe("say -f {text_path}");
+    expect(describeEngine({}, "linux")).toBe("espeak-ng -f {text_path}");
+    expect(describeEngine({}, "win32")).toBe("none (set OMC_VOICE_TTS_CMD)");
+    expect(describeEngine({ OMC_VOICE_TTS_CMD: "fake {text_path}" }, "win32")).toBe("fake {text_path}");
   });
 });

@@ -1,11 +1,12 @@
 /**
  * The `voice` section of .omc-config.json in the Claude config directory.
- * Writes go through atomicWriteFileSync; other keys are kept as they are.
+ * An existing file is replaced with atomicReplaceUserFileSync, so a symbolic link to the file (a dotfiles repo, for
+ * example) and its mode survive the write. Other keys are kept as they are.
  */
 
-import { existsSync, mkdirSync, readFileSync } from "fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync } from "fs";
 import { dirname, join } from "path";
-import { atomicWriteFileSync } from "../lib/atomic-write.js";
+import { atomicReplaceUserFileSync, atomicWriteFileSync, type UserFileSnapshot } from "../lib/atomic-write.js";
 import { getClaudeConfigDir } from "../utils/config-dir.js";
 
 export function voiceConfigPath(): string {
@@ -16,26 +17,43 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readConfigFile(): Record<string, unknown> {
+/** The file's content and its identity, taken from the same open descriptor. Null when the file does not exist. */
+function readConfigFile(): { config: Record<string, unknown>; snapshot: UserFileSnapshot | null } {
   const path = voiceConfigPath();
-  if (!existsSync(path)) return {};
-  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (!existsSync(path)) return { config: {}, snapshot: null };
+  const fd = openSync(path, "r");
+  let text: string;
+  let snapshot: UserFileSnapshot;
+  try {
+    const stats = fstatSync(fd, { bigint: true });
+    snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+    text = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+  const parsed: unknown = JSON.parse(text);
   if (!isPlainObject(parsed)) throw new Error(`${path} must contain a JSON object`);
-  return parsed;
+  return { config: parsed, snapshot };
 }
 
 /** The `voice` section; an absent or malformed section reads as empty. */
 export function readVoiceConfig(): Record<string, unknown> {
-  const voice = readConfigFile().voice;
+  const voice = readConfigFile().config.voice;
   return isPlainObject(voice) ? voice : {};
 }
 
-/** Applies `update` to the `voice` section and writes the file atomically. */
+/**
+ * Applies `update` to the `voice` section and writes the file. An existing file is replaced only if it still has the
+ * identity it had when it was read; a file that was changed or replaced meanwhile makes the write refuse, so nothing is
+ * overwritten silently.
+ */
 export function updateVoiceConfig(update: (voice: Record<string, unknown>) => Record<string, unknown>): void {
   const path = voiceConfigPath();
-  const config = readConfigFile();
+  const { config, snapshot } = readConfigFile();
   const current = isPlainObject(config.voice) ? config.voice : {};
   config.voice = update({ ...current });
+  const text = `${JSON.stringify(config, null, 2)}\n`;
   mkdirSync(dirname(path), { recursive: true });
-  atomicWriteFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
+  if (snapshot === null) atomicWriteFileSync(path, text);
+  else atomicReplaceUserFileSync(path, text, snapshot);
 }
