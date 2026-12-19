@@ -1,6 +1,7 @@
 // Test double for a stdio MCP server: one tool, `say`, which returns its `text` argument.
 // argv[2], when given, is a file that receives this process's pid, so a test can check that the process ended.
 import { writeFileSync } from 'fs';
+import process from 'node:process';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
