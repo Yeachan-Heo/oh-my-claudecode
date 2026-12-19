@@ -109,7 +109,6 @@ describe('alias-retirement registry', () => {
     // Raised 92 -> 94 canonical when design-lineage and issues shipped as real
     // skill directories; additions, not alias retirements.
     const all = createBuiltinSkills();
-    const all = createBuiltinSkills();
     expect(all).toHaveLength(96);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
