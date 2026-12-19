@@ -62,7 +62,7 @@ export async function transcribe(audioPath: string, options: TranscribeOptions =
 
 function runCommand(cmd: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env, stdio: ["ignore", "pipe", "ignore"] });
+    const child = spawn(cmd, args, { env, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
     let output = "";
     let settled = false;
     const finish = (error: Error | null, value?: string) => {
