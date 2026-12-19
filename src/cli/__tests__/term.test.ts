@@ -284,15 +284,21 @@ describe('omc term init', () => {
       mkdirSync(bin, { recursive: true });
       writeFileSync(join(bin, 'omc'), '#!/bin/sh\necho "omc $*"\n');
       chmodSync(join(bin, 'omc'), 0o755);
+      // A timeout: the unfixed handler recurses through command_not_found_handle when omc is missing, and never returns.
       const answered = spawnSync(shellPath, ['-c', script], {
         encoding: 'utf8',
+        timeout: 15_000,
         env: { ...process.env, PATH: `${bin}:/usr/bin:/bin` },
       });
       expect(answered.stdout).toContain('omc term run -- missing-cmd-x arg');
 
       const absent = join(root, 'nobin');
       mkdirSync(absent);
-      const missing = spawnSync(shellPath, ['-c', script], { encoding: 'utf8', env: { ...process.env, PATH: absent } });
+      const missing = spawnSync(shellPath, ['-c', script], {
+        encoding: 'utf8',
+        timeout: 15_000,
+        env: { ...process.env, PATH: absent },
+      });
       expect(missing.status).toBe(127);
       expect(missing.stderr).toContain('missing-cmd-x: command not found');
       expect(missing.stderr).not.toContain('sending to model');
