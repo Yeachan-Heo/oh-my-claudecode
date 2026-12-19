@@ -65,6 +65,15 @@ function shippedSkills(): Set<string> {
 }
 
 /**
+ * A manual-only stub (`disable-model-invocation: true`) is the one shipped skill
+ * allowed to keep a retired name: the model never invokes it.
+ */
+function isManualStub(name: string): boolean {
+  const path = join(REPO_ROOT, "skills", name, "SKILL.md");
+  return existsSync(path) && /^disable-model-invocation:\s*true\s*$/m.test(readFileSync(path, "utf-8"));
+}
+
+/**
  * Names retired in 5.0.0, parsed from the canonical retired sentence in
  * docs/CLAUDE.md (kept identical to the shipped CLAUDE.md by the fable
  * routing doc contract test, so this cannot drift from shipped docs).
@@ -89,11 +98,11 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     expect(retired.size).toBeGreaterThanOrEqual(15);
     expect(retired.has("mcp-setup")).toBe(true);
     expect(retired.has("ultrawork")).toBe(true);
-    expect(skills.has("mcp-setup")).toBe(false);
-    expect(skills.has("ultrawork")).toBe(false);
+    expect(skills.has("mcp-setup") && !isManualStub("mcp-setup")).toBe(false);
+    expect(skills.has("ultrawork") && !isManualStub("ultrawork")).toBe(false);
     expect(skills.has("omc-setup")).toBe(true);
     for (const name of retired) {
-      expect(skills.has(name), `retired ${name} must not be shipped`).toBe(false);
+      expect(skills.has(name) && !isManualStub(name), `retired ${name} must not be shipped`).toBe(false);
     }
   });
 

@@ -83,11 +83,11 @@ describe('workflow registry — risk classes and gate policy', () => {
 });
 
 describe('workflow registry — aliases and classification', () => {
-  it('classifies all 88 installed skills and 22 installed commands exactly once', () => {
+  it('classifies all 99 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
     // execute/review/research and graph ship as real skill directories.
-    expect(skills).toHaveLength(88);
+    expect(skills).toHaveLength(99);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
       expect(getEntry(name, 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
@@ -110,7 +110,7 @@ describe('workflow registry — aliases and classification', () => {
   it('drops legacy execution modes retired in 5.0.0', () => {
     // Retired outright under the major-version carve-out — no registry entry,
     // so they no longer resolve to a canonical target at all.
-    for (const name of ['pipeline', 'ultrawork', 'swarm', 'ultrapilot']) {
+    for (const name of ['pipeline', 'swarm', 'ultrapilot']) {
       expect(getEntry(name, 'skill')).toBeUndefined();
       expect(resolveCanonical(name, 'skill')).toBeUndefined();
     }
@@ -129,9 +129,10 @@ describe('workflow registry — aliases and classification', () => {
     expect(getEntry('ralplan', 'skill')?.tier).toBe(0);
     expect(resolveCanonical('deep-interview', 'skill')?.name).toBe('deep-interview');
     expect(resolveCanonical('ralplan', 'skill')?.name).toBe('ralplan');
-    // ultraqa and merge-readiness were retired in 5.0.0; verify/review are canonical.
-    expect(getEntry('ultraqa', 'skill')).toBeUndefined();
-    expect(getEntry('merge-readiness', 'skill')).toBeUndefined();
+    // ultraqa and merge-readiness were retired in 5.0.0 and ship as manual stubs
+    // that only point to their successor; verify/review are canonical.
+    expect(getEntry('ultraqa', 'skill')?.notes).toContain('stub');
+    expect(getEntry('merge-readiness', 'skill')?.notes).toContain('stub');
     expect(resolveCanonical('verify', 'skill')?.name).toBe('verify');
     expect(resolveCanonical('review', 'skill')?.name).toBe('review');
   });

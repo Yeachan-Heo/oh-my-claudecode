@@ -64,8 +64,9 @@ const LEGACY_STAGE_KEYS: Record<string, QualityGateStage> = {
 };
 
 // Retired skill names documented in docs/MIGRATION.md and src/alias-retirement.
-const RETIRED_SKILL_REPLACEMENTS: Record<string, string | null> = {
+export const RETIRED_SKILL_REPLACEMENTS: Record<string, string | null> = {
   pipeline: "execute",
+  ultrawork: "execute",
   ultraqa: "verify",
   "merge-readiness": "omc-review",
   "deep-dive": "research",

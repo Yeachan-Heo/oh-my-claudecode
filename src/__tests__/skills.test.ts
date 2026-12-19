@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (88 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (99 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 90 entries: 88 canonical skills + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(90);
+      // 101 entries: 99 canonical skills + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(101);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -140,11 +140,13 @@ describe('Builtin Skills', () => {
         'bro',
         'cancel',
         'cancel-ralph',
+        'ccg',
         'configure-notifications',
         'correct',
         'create-formal-verification-skill',
         'create-verification-skill',
         'debug',
+        'deep-dive',
         'deep-interview',
         'deepinit',
         'diagram',
@@ -167,17 +169,22 @@ describe('Builtin Skills', () => {
         'ketchup',
         'ketchup-video',
         'launch',
+        'learner',
         'loft',
         'maintain-formal-verification-skill',
         'maintain-verification-skill',
         'map',
+        'mcp-setup',
+        'merge-readiness',
         'minimal-code-discipline',
         'minimal-prose-discipline',
         'models',
         'omc-doctor',
         'omc-plan',
+        'omc-reference',
         'omc-review',
         'omc-setup',
+        'omc-teams',
         'pr',
         'personal-mode',
         'principles',
@@ -192,6 +199,7 @@ describe('Builtin Skills', () => {
         'release',
         'remember',
         'research',
+        'sciomc',
         'sdd',
         'self-improve',
         'session-flow',
@@ -209,11 +217,14 @@ describe('Builtin Skills', () => {
         'trace',
         'typescript-best-practices',
         'ultragoal',
+        'ultraqa',
+        'ultrawork',
         'verify',
         'visual-verdict',
         'what-did-i-get-done',
         'why',
         'wiki',
+        'writer-memory',
     
       ];
 
@@ -959,7 +970,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(88);
+      expect(names).toHaveLength(99);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1001,7 +1012,7 @@ describe('Builtin Skills', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
       // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(90);
+      expect(names).toHaveLength(101);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
