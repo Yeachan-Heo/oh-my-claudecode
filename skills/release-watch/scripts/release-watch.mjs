@@ -409,13 +409,13 @@ async function sweep(tag) {
   const startedMs = Date.parse(state.started_at);
   const windowEndMs = startedMs + state.window_hours * HOUR_S * 1000;
   const missedNow = countMissed(state, nowMs);
+  const missedChecks = state.missed_checks + missedNow;
   const surfaces = await probeSurfaces(state);
   const unsettled = surfaces.some((item) => item.status === 'fail' || item.status === 'pending');
   const clean = surfaces.every((item) => item.status === 'ok');
-  const done = nowMs >= windowEndMs && clean && missedNow === 0;
+  const done = nowMs >= windowEndMs && clean && missedChecks === 0;
   const delaySeconds = done ? 0 : nextDelay((nowMs - startedMs) / 1000, { unsettled });
   const nextCheckAt = done ? null : iso(nowMs + delaySeconds * 1000);
-  const missedChecks = state.missed_checks + missedNow;
   const statuses = Object.fromEntries(surfaces.map((item) => [item.name, item.status]));
   await writeState(tag, {
     ...state,
