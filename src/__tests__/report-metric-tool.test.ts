@@ -59,6 +59,11 @@ describe('report_metric shape checks', () => {
     expect((await call(chart({ rows: [{ label: 'x'.repeat(33), value: 1 }] }))).isError).toBe(true);
   });
 
+  it('refuses a title or label that the cleaning leaves empty, because the hook would drop that chart', async () => {
+    expect((await call(chart({ title: '\u001b[31m' }))).isError).toBe(true);
+    expect((await call(chart({ rows: [{ label: '\u0001', value: 1 }] }))).isError).toBe(true);
+  });
+
   it('refuses an empty title and an empty list of rows', async () => {
     expect((await call(chart({ title: '   ' }))).isError).toBe(true);
     expect((await call(chart({ rows: [] }))).isError).toBe(true);
@@ -88,6 +93,25 @@ describe('report_metric registration', () => {
     expect(props.title.type).toBe('string');
     expect(props.rows.type).toBe('array');
   });
+
+  it('is in the exported aggregate allCustomTools only with the switch', async () => {
+    await loadRegistry(undefined);
+    const off = await import('../tools/index.js');
+    expect(off.allCustomTools.map((t) => t.name)).not.toContain('report_metric');
+    process.env.OMC_REPORT_METRIC = '1';
+    vi.resetModules();
+    const on = await import('../tools/index.js');
+    expect(on.allCustomTools.map((t) => t.name)).toContain('report_metric');
+  }, 30_000);
+
+  it('is in the in-process server names with the switch, and includeReportMetric:false leaves it out', async () => {
+    process.env.OMC_REPORT_METRIC = '1';
+    vi.resetModules();
+    const server = await import('../mcp/omc-tools-server.js');
+    expect(server.omcToolNames).toContain('mcp__t__report_metric');
+    expect(server.getOmcToolNames({ includeReportMetric: false })).not.toContain('mcp__t__report_metric');
+    expect(server.getOmcToolNames()).toContain('mcp__t__report_metric');
+  }, 30_000);
 
   it('OMC_DISABLE_TOOLS=report-metric hides it again', async () => {
     const registry = await loadRegistry('1');

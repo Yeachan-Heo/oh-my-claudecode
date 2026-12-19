@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -52,26 +52,27 @@ describe('omc crash list and show', () => {
   });
 
   it('a row written by run.cjs with CLAUDE_PLUGIN_DATA set is listed by a list without it', async () => {
+    // No OMC_CRASH_LOG_DIR: both sides use the default directory under HOME. CLAUDE_PLUGIN_DATA (set for hooks) must not move it.
+    const home = join(directory, 'home');
     const hook = join(directory, 'exit3.cjs');
     writeFileSync(hook, 'process.exit(3);');
-    const pluginData = join(directory, 'plugin-data');
-    const saved = process.env.CLAUDE_PLUGIN_DATA;
-    const savedDir = process.env.OMC_CRASH_LOG_DIR;
-    const savedSwitch = process.env.OMC_CRASH_LOG;
-    process.env.CLAUDE_PLUGIN_DATA = pluginData;
+    const keys = ['HOME', 'USERPROFILE', 'CLAUDE_PLUGIN_DATA', 'OMC_CRASH_LOG', 'OMC_CRASH_LOG_DIR'] as const;
+    const saved = keys.map((key) => [key, process.env[key]] as const);
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.CLAUDE_PLUGIN_DATA = join(directory, 'plugin-data');
     process.env.OMC_CRASH_LOG = '1';
-    process.env.OMC_CRASH_LOG_DIR = join(directory, 'crash');
+    delete process.env.OMC_CRASH_LOG_DIR;
     try {
       await runCjs.runGenericChild(hook, [], 5000, null);
     } finally {
-      if (saved === undefined) delete process.env.CLAUDE_PLUGIN_DATA;
-      else process.env.CLAUDE_PLUGIN_DATA = saved;
-      if (savedDir === undefined) delete process.env.OMC_CRASH_LOG_DIR;
-      else process.env.OMC_CRASH_LOG_DIR = savedDir;
-      if (savedSwitch === undefined) delete process.env.OMC_CRASH_LOG;
-      else process.env.OMC_CRASH_LOG = savedSwitch;
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
-    const groups = listCrashGroups({ OMC_CRASH_LOG_DIR: join(directory, 'crash') });
+    expect(existsSync(join(home, '.omc', 'state', 'crash', 'crashes.jsonl'))).toBe(true);
+    const groups = listCrashGroups({});
     expect(groups).toHaveLength(1);
     expect(groups[0].count).toBe(1);
   });

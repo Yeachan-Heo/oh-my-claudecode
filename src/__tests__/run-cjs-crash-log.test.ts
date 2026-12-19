@@ -55,6 +55,15 @@ describe('run.cjs crash log (OMC_CRASH_LOG=1)', () => {
     expect(rows[0]).toMatchObject({ kind: 'exit-nonzero', hook: 'exit3.cjs', exit_code: 3 });
   });
 
+  it('a hook killed by a signal writes one row that names the signal, and run.cjs still exits 0', async () => {
+    // A signal ends the child with no exit code; the row must not read as a clean exit.
+    const hook = writeHook('kill.cjs', "process.kill(process.pid, 'SIGKILL');");
+    expect(await runCjs.runGenericChild(hook, [], 5000, null)).toBe(0);
+    const rows = rowsIn(logDir) as Array<CrashRow & { exit_code: number | null; message: string }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: 'exit-nonzero', hook: 'kill.cjs', exit_code: null, message: 'killed by SIGKILL' });
+  });
+
   it('a hook that exits 2 (legal block in the hook protocol) writes no row', async () => {
     const hook = writeHook('exit2.cjs', 'process.exit(2);');
     expect(await runCjs.runGenericChild(hook, [], 5000, null)).toBe(2);

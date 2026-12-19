@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { recordCrash } from '../../scripts/lib/crash-log.cjs';
-import { relayCrashes } from '../../scripts/lib/crash-relay.mjs';
+import { readCrashIndex, readCrashRows, recordCrash, writeCrashIndex } from '../../scripts/lib/crash-log.cjs';
+import { parseDsn, relayCrashes, startCrashRelayInBackground } from '../../scripts/lib/crash-relay.mjs';
 
 const SCRIPT_PATH = join(__dirname, '..', '..', 'scripts', 'session-start.mjs');
 const PUBLIC_KEY = 'abc123publickey';
@@ -127,5 +127,79 @@ describe('crash relay to Sentry', () => {
     const deadline = Date.now() + 8000;
     while (received.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
     expect(received.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('with the switch off it sends nothing and starts nothing, even when a DSN is set', async () => {
+    const off = { ...env(), OMC_CRASH_LOG: '0' };
+    expect(await relayCrashes({ env: off })).toMatchObject({ sent: 0, reason: 'off' });
+    expect(startCrashRelayInBackground(off)).toBeUndefined();
+    expect(existsSync(join(logDir, 'crash-index.json'))).toBe(false);
+    expect(received).toHaveLength(0);
+  });
+
+  it('a session start without the switch writes no crash index and sends nothing', async () => {
+    const home = join(directory, 'home');
+    const project = join(directory, 'project');
+    mkdirSync(join(project, '.git'), { recursive: true });
+    mkdirSync(join(project, '.omc', 'state'), { recursive: true });
+    mkdirSync(join(directory, 'plugin'), { recursive: true });
+    execFileSync(process.execPath, [SCRIPT_PATH], {
+      input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'relay-off-session', cwd: project }),
+      encoding: 'utf-8',
+      env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), CLAUDE_PLUGIN_ROOT: join(directory, 'plugin'), ...env({ OMC_CRASH_LOG: '' }) },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    expect(existsSync(join(logDir, 'crash-index.json'))).toBe(false);
+    expect(received).toHaveLength(0);
+  });
+
+  it('a DSN with a malformed percent escape in the key is no DSN: nothing throws and nothing is sent', async () => {
+    const bad = `http://%zz@127.0.0.1:${port}/42`;
+    expect(parseDsn(bad)).toBeUndefined();
+    expect(startCrashRelayInBackground({ ...env(), OMC_CRASH_SENTRY_DSN: bad })).toBeUndefined();
+    expect(await relayCrashes({ env: { ...env(), OMC_CRASH_SENTRY_DSN: bad } })).toMatchObject({ sent: 0, reason: 'no-dsn' });
+    expect(received).toHaveLength(0);
+  });
+
+  it('a failed post leaves the signatures unsent, and the next run sends them', async () => {
+    const failed = await relayCrashes({
+      env: env(),
+      post: async () => {
+        throw new Error('network down');
+      },
+    });
+    expect(failed).toMatchObject({ sent: 0, reason: 'post-failed' });
+    expect(existsSync(join(logDir, 'crash-index.json'))).toBe(false);
+    expect(await relayCrashes({ env: env() })).toMatchObject({ sent: 2 });
+  });
+
+  it('a report that writes its issue address during the relay keeps that address', async () => {
+    const signature = (readCrashRows(logDir) as Array<{ signature: string }>)[0].signature;
+    const issueUrl = 'https://github.example/owner/repo/issues/1';
+    const result = await relayCrashes({
+      env: env(),
+      post: async () => {
+        // The report of `omc crash report` lands between two posts of the relay.
+        const index = readCrashIndex(logDir);
+        index[signature] = { ...index[signature], issue_url: issueUrl };
+        writeCrashIndex(logDir, index);
+      },
+    });
+    expect(result).toMatchObject({ sent: 2 });
+    const index = JSON.parse(readFileSync(join(logDir, 'crash-index.json'), 'utf8')) as Record<string, { relayed_at?: string; issue_url?: string }>;
+    expect(index[signature]).toMatchObject({ issue_url: issueUrl });
+    expect(Object.values(index).filter((entry) => entry.relayed_at)).toHaveLength(2);
+  });
+
+  it('a signature claimed by another relay is not posted, and a stale claim is taken over and then removed', async () => {
+    const signatures = [...new Set((readCrashRows(logDir) as Array<{ signature: string }>).map((row) => row.signature))];
+    for (const signature of signatures) writeFileSync(join(logDir, `${signature}.relay-claim`), '999');
+    expect(await relayCrashes({ env: env() })).toMatchObject({ sent: 0 });
+    expect(received).toHaveLength(0);
+
+    const old = new Date(Date.now() - 11 * 60 * 1000);
+    for (const signature of signatures) utimesSync(join(logDir, `${signature}.relay-claim`), old, old);
+    expect(await relayCrashes({ env: env() })).toMatchObject({ sent: 2 });
+    expect(readdirSync(logDir).filter((name) => name.endsWith('.relay-claim'))).toEqual([]);
   });
 });

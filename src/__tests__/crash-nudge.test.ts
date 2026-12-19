@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -14,7 +14,7 @@ let home: string;
 let project: string;
 let logDir: string;
 
-function startSession(): string {
+function startSession(crashLog = '1', extra: Record<string, string> = {}): string {
   const stdout = execFileSync(process.execPath, [SCRIPT_PATH], {
     input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'nudge-session', cwd: project }),
     encoding: 'utf-8',
@@ -25,8 +25,9 @@ function startSession(): string {
       CLAUDE_CONFIG_DIR: join(home, '.claude'),
       CLAUDE_PLUGIN_ROOT: join(directory, 'plugin'),
       OMC_CRASH_LOG_DIR: logDir,
-      OMC_CRASH_LOG: '1',
+      OMC_CRASH_LOG: crashLog,
       OMC_CRASH_REPO: '',
+      ...extra,
     },
   });
   const parsed = stdout.trim() ? JSON.parse(stdout.trim()) as { systemMessage?: string } : {};
@@ -67,6 +68,16 @@ describe('session-start crash nudge', () => {
     startSession();
     writeIndexNudge(new Date(Date.now() - HOUR_MS).toISOString());
     expect(nudgeLines(startSession())).toHaveLength(0);
+  });
+
+  it('a malformed DSN does not drop the session start output: the nudge line still shows', () => {
+    const stdout = startSession('1', { OMC_CRASH_SENTRY_DSN: 'https://%zz@sentry.example/1' });
+    expect(nudgeLines(stdout)).toHaveLength(1);
+  });
+
+  it('without the switch there is no nudge line and no index is written', () => {
+    expect(nudgeLines(startSession(''))).toHaveLength(0);
+    expect(existsSync(join(logDir, 'crash-index.json'))).toBe(false);
   });
 
   it('a start 25 hours after the last nudge gives the line again', () => {

@@ -2,10 +2,26 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildValidationPlan, selectValidationLanes } from '../validation-policy.js';
 
 const ALL_LANES = ['unit', 'types-lint', 'qa', 'code-review', 'architect-review'];
+
+// An inherited GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE would point git at another repository, so the git tests drop every
+// GIT_ variable. buildValidationPlan reads the same environment, so the stub covers it too.
+function scrubGitEnv(): void {
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith('GIT_')) vi.stubEnv(key, undefined);
+  }
+}
+
+function gitIn(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' },
+  });
+}
 
 describe('selectValidationLanes', () => {
   it('a docs-only change is the low level with the qa lane', () => {
@@ -53,26 +69,20 @@ describe('selectValidationLanes', () => {
 describe('buildValidationPlan (git)', () => {
   let root: string;
 
-  function git(cwd: string, args: string[]): string {
-    return execFileSync('git', args, {
-      cwd,
-      encoding: 'utf8',
-      env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' },
-    });
-  }
-
   beforeAll(async () => {
+    scrubGitEnv();
     root = await mkdtemp(join(tmpdir(), 'omc-validation-plan-'));
-    git(root, ['init', '-q']);
-    git(root, ['checkout', '-q', '-b', 'feature']);
+    gitIn(root, ['init', '-q']);
+    gitIn(root, ['checkout', '-q', '-b', 'feature']);
     await mkdir(join(root, 'src'), { recursive: true });
     await writeFile(join(root, 'src', 'committed.ts'), 'export const a = 1;\n');
-    git(root, ['add', 'src/committed.ts']);
-    git(root, ['commit', '-q', '-m', 'initial']);
+    gitIn(root, ['add', 'src/committed.ts']);
+    gitIn(root, ['commit', '-q', '-m', 'initial']);
   });
 
   afterAll(async () => {
     await rm(root, { recursive: true, force: true });
+    vi.unstubAllEnvs();
   });
 
   it('lists the committed file and an unstaged new file when the repository has one commit', async () => {
@@ -95,15 +105,64 @@ describe('buildValidationPlan (git)', () => {
   });
 });
 
+describe('buildValidationPlan path names and change kinds (git)', () => {
+  let root: string;
+  let baseSha: string;
+
+  function resetTree(): void {
+    gitIn(root, ['reset', '-q', '--hard']);
+    gitIn(root, ['clean', '-fdq']);
+  }
+
+  beforeAll(async () => {
+    scrubGitEnv();
+    root = await mkdtemp(join(tmpdir(), 'omc-validation-plan-kinds-'));
+    gitIn(root, ['init', '-q']);
+    gitIn(root, ['checkout', '-q', '-b', 'feature']);
+    await mkdir(join(root, 'src'), { recursive: true });
+    for (const name of ['a.ts', 'b.ts', 'gone.ts']) await writeFile(join(root, 'src', name), `export const ${name.split('.')[0]} = 1;\n`);
+    gitIn(root, ['add', 'src']);
+    gitIn(root, ['commit', '-q', '-m', 'base']);
+    baseSha = gitIn(root, ['rev-parse', 'HEAD']).trim();
+  });
+
+  afterAll(async () => {
+    await rm(root, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  });
+
+  it('a committed non-ASCII file name is listed as the plain name, so the path rules match it', async () => {
+    await mkdir(join(root, 'hooks'), { recursive: true });
+    await writeFile(join(root, 'hooks', 'zażółć.json'), '{}\n');
+    gitIn(root, ['add', 'hooks']);
+    gitIn(root, ['commit', '-q', '-m', 'hook with a non-ASCII name']);
+    const plan = buildValidationPlan(root, { base: baseSha });
+    expect(plan.paths).toEqual(['hooks/zażółć.json']);
+    expect(plan.level).toBe('high');
+    resetTree();
+  });
+
+  it('a staged rename lists only the new path, with no fragment of the old one', async () => {
+    gitIn(root, ['mv', 'src/a.ts', 'src/renamed.ts']);
+    const plan = buildValidationPlan(root, { base: baseSha });
+    expect(plan.paths).toEqual(['hooks/zażółć.json', 'src/renamed.ts']);
+    resetTree();
+  });
+
+  it('a modified tracked file and a staged delete are listed by their plain names', async () => {
+    await writeFile(join(root, 'src', 'b.ts'), 'export const b = 2;\n');
+    gitIn(root, ['rm', '-q', 'src/gone.ts']);
+    const plan = buildValidationPlan(root, { base: baseSha });
+    expect(plan.paths).toEqual(['hooks/zażółć.json', 'src/b.ts', 'src/gone.ts']);
+    resetTree();
+  });
+});
+
 describe('buildValidationPlan against the default branch (git)', () => {
   let root: string;
 
   function git(args: string[]): string {
-    return execFileSync('git', args, {
-      cwd: root,
-      encoding: 'utf8',
-      env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' },
-    });
+    return gitIn(root, args);
   }
 
   async function commitFile(path: string): Promise<void> {
@@ -114,6 +173,7 @@ describe('buildValidationPlan against the default branch (git)', () => {
   }
 
   beforeAll(async () => {
+    scrubGitEnv();
     root = await mkdtemp(join(tmpdir(), 'omc-validation-plan-main-'));
     git(['init', '-q']);
     git(['symbolic-ref', 'HEAD', 'refs/heads/main']);
@@ -127,6 +187,7 @@ describe('buildValidationPlan against the default branch (git)', () => {
 
   afterAll(async () => {
     await rm(root, { recursive: true, force: true });
+    vi.unstubAllEnvs();
   });
 
   it('on a feature branch lists the commits since the merge-base, not the commits only the default branch has', () => {

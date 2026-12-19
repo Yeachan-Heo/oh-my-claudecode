@@ -93,6 +93,8 @@ describe('omc crash report', () => {
     const result = crashReportCommand(signature, { confirm: preview.sha256.slice(0, 12) });
     expect(result).toMatchObject({ status: 'existing', url: 'https://github.com/example/repo/issues/3' });
     expect(createCalls()).toEqual([]);
+    // The address of the existing issue is stored, so the group reads as reported and the nudge stops.
+    expect(listCrashGroups(process.env)[0]).toMatchObject({ reported: true, issue_url: 'https://github.com/example/repo/issues/3' });
   });
 
   it('a sanitizer refusal calls no gh command', () => {

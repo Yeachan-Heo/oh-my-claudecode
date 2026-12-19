@@ -86,6 +86,18 @@ describe('crash-log recordCrash', () => {
     expect(home).toBe(srv);
   });
 
+  it('replaces control characters in the message, an escape sequence among them, with spaces', () => {
+    recordCrash({ component: 'hook', hook: 'a.mjs', kind: 'exit-nonzero', exitCode: 3, message: 'bad \u001b[31mred\u0007 end' });
+    expect(rowsIn(logDir)[0].message).toBe('bad [31mred end');
+  });
+
+  it('creates the journal owner-only: a 0700 directory and a 0600 file', () => {
+    recordCrash({ component: 'hook', hook: 'a.mjs', kind: 'exit-nonzero', exitCode: 3 });
+    if (process.platform === 'win32') return;
+    expect(statSync(logDir).mode & 0o777).toBe(0o700);
+    expect(statSync(join(logDir, 'crashes.jsonl')).mode & 0o777).toBe(0o600);
+  });
+
   it('rotates crashes.jsonl at 2 MiB and keeps two old files', () => {
     mkdirSync(logDir);
     writeFileSync(join(logDir, 'crashes.jsonl'), 'x'.repeat(2 * MIB + 1));

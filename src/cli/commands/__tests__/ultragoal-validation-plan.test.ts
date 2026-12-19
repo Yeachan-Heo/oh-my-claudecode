@@ -58,4 +58,30 @@ describe('ultragoal validation-plan', () => {
     expect(err.join('\n')).toMatch(/Unknown --risk "severe"/);
     expect(process.exitCode).toBe(1);
   });
+
+  it('a --base followed by another flag is an error, and the flag is not taken as the base', async () => {
+    await ultragoalCommand(['validation-plan', '--base', '--json']);
+    expect(err.join('\n')).toMatch(/Missing value for --base/);
+    expect(out).toEqual([]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('a base that is not a commit prints a message and exits 1, without a stack trace', async () => {
+    await expect(ultragoalCommand(['validation-plan', '--base', 'mian'])).resolves.toBeUndefined();
+    expect(err.join('\n')).toMatch(/\[ultragoal\] Base "mian" is not a commit/);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('outside a git repository it prints a message and exits 1', async () => {
+    const plain = await mkdtemp(join(tmpdir(), 'omc-validation-plan-plain-'));
+    process.chdir(plain);
+    try {
+      await expect(ultragoalCommand(['validation-plan'])).resolves.toBeUndefined();
+      expect(err.join('\n')).toMatch(/^\[ultragoal\] /);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.chdir(cwd);
+      await rm(plain, { recursive: true, force: true });
+    }
+  });
 });

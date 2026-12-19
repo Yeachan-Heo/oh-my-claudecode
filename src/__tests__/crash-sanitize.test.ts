@@ -1,3 +1,4 @@
+import { hostname } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 
 import { CRASH_RULES, sanitizeCrashText } from '../../scripts/lib/crash-sanitize.mjs';
@@ -6,6 +7,8 @@ const KEY = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF';
 const EMAIL = 'jan@example.com';
 const HEX40 = '0123456789abcdef0123456789abcdef01234567';
 const WITHOUT_PATH_RULE = CRASH_RULES.filter((rule) => rule !== 'absolute-path');
+// A UNC share as the text holds it: two backslashes, a server, one backslash, a share.
+const UNC = '\\\\fileserver\\share';
 
 describe('sanitizeCrashText', () => {
   it('removes a home path, an API key and an e-mail address, and returns text, not a refusal', () => {
@@ -69,11 +72,76 @@ describe('sanitizeCrashText', () => {
     }
   });
 
-  it('keeps a path under the plugin root as a path relative to it', () => {
-    const result = sanitizeCrashText('at /opt/omc/scripts/run.cjs:10', { env: {}, pluginRoot: '/opt/omc' });
+  it('replaces an absolute path with [path] wherever it starts a token, not only after a space', () => {
+    for (const [input, leaked] of [
+      ['cwd:/srv/x/a.txt', '/srv/x/a.txt'],
+      ['listening on [/srv/app.sock]', '/srv/app.sock'],
+      ['{/srv/b/c.json}', '/srv/b/c.json'],
+      ['paths,/srv/d/e.txt', '/srv/d/e.txt'],
+      ['user@/srv/f/g.txt', '/srv/f/g.txt'],
+    ]) {
+      const result = sanitizeCrashText(input, { env: {} });
+      expect(result.refused || !result.text.includes(leaked), input).toBe(true);
+    }
+  });
+
+  it('replaces a UNC share with [path]', () => {
+    const result = sanitizeCrashText(`open ${UNC}\\jan\\x.txt now`, { env: {} });
     expect(result.refused).toBe(false);
     if (result.refused) return;
-    expect(result.text).toContain('scripts/run.cjs:10');
-    expect(result.text).not.toContain('/opt/omc');
+    expect(result.text).toBe('open [path] now');
+  });
+
+  it('refuses a UNC share when the path rule is off', () => {
+    const result = sanitizeCrashText(`open ${UNC} now`, { env: {}, rules: WITHOUT_PATH_RULE });
+    expect(result.refused).toBe(true);
+  });
+
+  it('replaces an IPv4 address and keeps a timestamp', () => {
+    const result = sanitizeCrashText('connect ECONNREFUSED 10.1.2.3:5432 at 2026-12-19T10:20:30Z', { env: {} });
+    expect(result.refused).toBe(false);
+    if (result.refused) return;
+    expect(result.text).toContain('[ip]:5432');
+    expect(result.text).not.toContain('10.1.2.3');
+    expect(result.text).toContain('10:20:30');
+  });
+
+  it('replaces IPv6 addresses in compressed and full form', () => {
+    for (const address of ['2a01:4f8:1c1::1', '::1', '2001:db8:0:0:0:0:2:1']) {
+      const result = sanitizeCrashText(`connect ${address} failed`, { env: {} });
+      expect(result.refused, address).toBe(false);
+      if (result.refused) return;
+      expect(result.text, address).toBe('connect [ip] failed');
+    }
+  });
+
+  it('replaces a URL with its host and path', () => {
+    const result = sanitizeCrashText('request to https://git.corp.example/api/v4/projects failed', { env: {} });
+    expect(result.refused).toBe(false);
+    if (result.refused) return;
+    expect(result.text).toBe('request to [url] failed');
+  });
+
+  it('replaces a host name with the .internal, .lan and .local suffix', () => {
+    const result = sanitizeCrashText('ENOTFOUND build-7.corp.internal and nas.home.lan and box.local', { env: {} });
+    expect(result.refused).toBe(false);
+    if (result.refused) return;
+    expect(result.text).not.toMatch(/corp\.internal|home\.lan|box\.local/);
+  });
+
+  it('replaces the own host name', () => {
+    const own = hostname();
+    if (own.length < 3) return;
+    const result = sanitizeCrashText(`reached ${own} on port 80`, { env: {} });
+    expect(result.refused).toBe(false);
+    if (result.refused) return;
+    expect(result.text).not.toContain(own);
+  });
+
+  it('keeps a time and a C++ scope operator as they are', () => {
+    const result = sanitizeCrashText('line 12:30 in std::string::size', { env: {} });
+    expect(result.refused).toBe(false);
+    if (result.refused) return;
+    expect(result.text).toBe('line 12:30 in std::string::size');
   });
 });

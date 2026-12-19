@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,8 +7,6 @@ import { writeModeState } from '../../lib/mode-state-io.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { processPreCompact, type PreCompactInput } from '../pre-compact/index.js';
 import { findLatestCheckpointForRestore, restorePreCompactCheckpoint } from '../pre-compact/restore.js';
-// @ts-expect-error Classic-hook helper is a JS module loaded directly by the tests.
-import { registryPath } from '../../../scripts/lib/jev-compaction-state.mjs';
 // @ts-expect-error SessionStart helper is a JS module loaded directly by the tests.
 import { preparePreCompactCheckpointRestore } from '../../../scripts/lib/precompact-restore.mjs';
 import * as contextTextWriters from '../../../scripts/lib/context-text-sanitize.mjs';
@@ -47,6 +45,7 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
 
   beforeEach(() => {
     vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_PRECOMPACT_MODES', '1');
     project = mkdtempSync(join(homedir(), 'precompact-workflow-modes-'));
     execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
   });
@@ -135,21 +134,18 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
     });
   });
 
-  it('writes no Jev registry event for the modes, although OMC_JEV names the compaction point', async () => {
-    const sessionId = 'ultragoal-registry-session';
-    const logDir = mkdtempSync(join(homedir(), 'precompact-registry-'));
-    try {
-      vi.stubEnv('OMC_JEV', 'compaction');
-      vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
-      vi.stubEnv('TYPESAFE_API_KEY', 'test-key');
-      writeUltragoalPlan(project);
-      expect(writeModeState('ultragoal', { active: true, session_id: sessionId }, project, sessionId)).toBe(true);
+  it('checkpoints neither the ralplan phase nor the ultragoal story unless OMC_PRECOMPACT_MODES=1', async () => {
+    vi.stubEnv('OMC_PRECOMPACT_MODES', undefined);
+    const sessionId = 'modes-off-session';
+    writeUltragoalPlan(project);
+    expect(writeModeState('ultragoal', { active: true, session_id: sessionId }, project, sessionId)).toBe(true);
+    expect(writeModeState('ralplan', { active: true, current_phase: 'intent', session_id: sessionId }, project, sessionId)).toBe(true);
 
-      await processPreCompact(makePreCompactInput(project, sessionId));
+    await processPreCompact(makePreCompactInput(project, sessionId));
 
-      expect(existsSync(registryPath(sessionId, undefined, process.env))).toBe(false);
-    } finally {
-      rmSync(logDir, { recursive: true, force: true });
-    }
+    const found = findLatestCheckpointForRestore(project, sessionId);
+    if (!found.ok) throw new Error(`no checkpoint: ${found.reason}`);
+    expect(found.checkpoint.active_modes).toEqual({});
+    expect(restorePreCompactCheckpoint(project, sessionId)?.text ?? '').not.toContain('ultragoal');
   });
 });
