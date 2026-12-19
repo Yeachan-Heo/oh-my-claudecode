@@ -11,6 +11,11 @@ export const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
 export const MAX_ENTRY_BYTES = 16 * 1024 * 1024;
 /** The tar container, after gunzip. A plain tar file is bounded by MAX_ARCHIVE_BYTES only. */
 export const MAX_TAR_CONTAINER_BYTES = 64 * 1024 * 1024;
+/**
+ * A tar.gz file: its container plus the gzip framing. Deflate adds at most 5 bytes per 64 KB stored block, so 1 MB of
+ * slack is ample. A larger file cannot hold a container within MAX_TAR_CONTAINER_BYTES: it is refused before it is read.
+ */
+const MAX_TAR_GZ_FILE_BYTES = MAX_TAR_CONTAINER_BYTES + 1024 * 1024;
 export const MAX_ENTRY_COUNT = 8192;
 export const MAX_PATH_DEPTH = 48;
 export const INFLATE_TIMEOUT_MS = 20_000;
@@ -125,16 +130,18 @@ function archiveFormat(path: string): ArchiveFormat {
 
 /**
  * Opens an archive by its file name. A zip is read from its central directory only. A tar is read from its headers,
- * and an entry's bytes are read from the file when the entry is read. A tar.gz is inflated in the tool worker on each
- * call, up to MAX_TAR_CONTAINER_BYTES, and its entries are read from the inflated buffer.
+ * and an entry's bytes are read from the file when the entry is read. A tar.gz file over MAX_TAR_GZ_FILE_BYTES is
+ * refused before it is read. A tar.gz is inflated in the tool worker on each call, up to MAX_TAR_CONTAINER_BYTES, and
+ * its entries are read from the inflated buffer.
  */
 export async function openArchive(path: string): Promise<OpenArchive> {
   const format = archiveFormat(path);
   const info = await stat(path);
   if (!info.isFile()) throw new Error(`Not a regular file: ${path}`);
-  if (info.size > MAX_ARCHIVE_BYTES) {
+  const limit = format === 'tar.gz' ? MAX_TAR_GZ_FILE_BYTES : MAX_ARCHIVE_BYTES;
+  if (info.size > limit) {
     throw new Error(
-      `Archive too large to open: ${info.size} bytes (limit ${MAX_ARCHIVE_BYTES}). Extract a subset with a dedicated tool.`,
+      `Archive too large to open: ${info.size} bytes (limit ${limit}). Extract a subset with a dedicated tool.`,
     );
   }
   if (format === 'tar.gz') {
@@ -504,7 +511,8 @@ function tarOctal(header: Buffer, start: number, length: number): number {
 
 function tarEntryName(header: Buffer): string {
   const name = tarText(header, 0, 100);
-  const isUstar = tarText(header, 257, 5) === 'ustar';
+  // POSIX ustar is 'ustar\0' then version '00'. A GNU header ('ustar  \0') has no prefix: 345-376 hold atime and ctime.
+  const isUstar = header.toString('latin1', 257, 263) === 'ustar\0' && header.toString('latin1', 263, 265) === '00';
   const prefix = isUstar ? tarText(header, 345, 155) : '';
   return prefix === '' ? name : `${prefix}/${name}`;
 }
