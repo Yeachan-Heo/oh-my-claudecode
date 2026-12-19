@@ -13,7 +13,9 @@ import { join } from 'node:path';
 export const DESIGNS_DIR = 'designs';
 export const NO_BRANCH = 'no-branch';
 
-const REVISION_NAME = /-design-\d{8}-\d{6}(?:-(\d+))?\.md$/;
+// The writer makes `<user>-<branch>-design-<stamp>[-N].md` with user and branch slugs of [A-Za-z0-9._-], so only such a name is a
+// revision. Any other name is not written into the context, whatever the text cleaning switch says.
+const REVISION_NAME = /^[A-Za-z0-9._-]+-design-\d{8}-\d{6}(?:-(\d+))?\.md$/;
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---/;
 const FIELD = /^([a-z_]+):\s*(.*)$/;
 

@@ -19,7 +19,14 @@ Frontmatter: `branch`, `user`, `created` (local time, ISO, no offset) and `super
 
 ## Commands
 
-Helper: `node "${CLAUDE_PLUGIN_ROOT}/skills/design-lineage/revisions.mjs" <command>`. Run it from the project directory, or pass `--project-root <dir>`.
+Helper: the first of `CLAUDE_PLUGIN_ROOT` and `OMC_PLUGIN_ROOT` that holds it (a compacted install may set only the second):
+
+```bash
+for root in "${CLAUDE_PLUGIN_ROOT}" "${OMC_PLUGIN_ROOT:-}"; do [ -f "$root/skills/design-lineage/revisions.mjs" ] && break; done
+node "$root/skills/design-lineage/revisions.mjs" <command>
+```
+
+Run it from the project directory, or pass `--project-root <dir>`.
 
 - `new --title <text> [--body-file <file>]`: writes a revision and prints its path. To write a full document, write the body to a temporary file first and pass it with `--body-file`; the helper adds the frontmatter in front of it.
 - `list [--branch <name>]`: newest first, for the current branch by default. It prints each revision's time and its full path, shows at most 50 revisions, and says how many older ones were left out.

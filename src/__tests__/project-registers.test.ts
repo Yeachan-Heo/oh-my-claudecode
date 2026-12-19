@@ -386,6 +386,8 @@ describe('SessionStart indicator (OMC_PROJECT_REGISTERS)', () => {
       XDG_CONFIG_HOME: join(home, 'config'),
       CLAUDE_CONFIG_DIR: join(home, 'claude'),
       OMC_NOTIFY: '0',
+      // Not a detached cleanup that races the temp-dir removal (see handoff-inject.test.ts).
+      OMC_HOOK_BACKGROUND_CHILD: '1',
       NODE_NO_WARNINGS: '1',
     };
     if (enabled) env.OMC_PROJECT_REGISTERS = '1';
@@ -469,6 +471,7 @@ describe('SessionStart indicator (OMC_PROJECT_REGISTERS)', () => {
         XDG_CONFIG_HOME: join(home, 'config'),
         CLAUDE_CONFIG_DIR: join(home, 'claude'),
         OMC_NOTIFY: '0',
+        OMC_HOOK_BACKGROUND_CHILD: '1',
         NODE_NO_WARNINGS: '1',
         OMC_PROJECT_REGISTERS: '1',
       },
@@ -547,7 +550,8 @@ describe('projectRegistersStartBlock', () => {
   it('writes a file name longer than 200 characters as the notice when the text cleaning is on', async () => {
     initBranchRepo();
     const writers = await import('../../scripts/lib/context-text-sanitize.mjs');
-    const name = `${'a'.repeat(250)}-design-20260102-100000.md`;
+    // 227 characters: over the 200 the writer's identifier limit allows, and under the 255 bytes a file name may hold.
+    const name = `${'a'.repeat(200)}-design-20260102-100000.md`;
     writeDesign(name, { branch: 'feature/auth', created: '2026-01-02T10:00:00' });
 
     const block = projectRegistersStartBlock(omcRoot(), 'feature/auth', writers);

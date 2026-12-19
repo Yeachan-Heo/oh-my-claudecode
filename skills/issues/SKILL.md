@@ -7,11 +7,18 @@ disable-model-invocation: true
 
 # Issues
 
-A register of problems that outlive the session. It is `<omcRoot>/ISSUES.md`, not the task list: the task list belongs to one session, this register is kept between sessions.
+A register of problems that outlive the session. It is `<omcRoot>/ISSUES.md`, not the task list: the task list belongs to one session, this register is kept between sessions. The file belongs to the state root, not to a branch: every repository that shares that state root sees the same issues.
 
 ## Commands
 
-Helper: `node "${CLAUDE_PLUGIN_ROOT}/skills/issues/issues.mjs" <command>`. Run it from the project directory, or pass `--project-root <dir>`.
+Helper: the first of `CLAUDE_PLUGIN_ROOT` and `OMC_PLUGIN_ROOT` that holds it (a compacted install may set only the second):
+
+```bash
+for root in "${CLAUDE_PLUGIN_ROOT}" "${OMC_PLUGIN_ROOT:-}"; do [ -f "$root/skills/issues/issues.mjs" ] && break; done
+node "$root/skills/issues/issues.mjs" <command>
+```
+
+Run it from the project directory, or pass `--project-root <dir>`.
 
 - `add --severity <critical|high|medium|low> --category <name> --desc <text>`: adds an open issue and prints its ID, `ISS-YYYYMMDD-NNN`. The category is lowercase letters, digits, `-` or `_`. The phase is taken from `<omcRoot>/STATE.md` when that file has a `phase:` line; otherwise it is `-`.
 - `list`: prints the open issues. When three or more open issues share a category, the last line is `Pattern detected: N open issues in category "<name>"`.

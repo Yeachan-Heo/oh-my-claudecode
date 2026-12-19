@@ -19,6 +19,7 @@ import {
   deletePage,
   appendLog,
   resolvePageFilename,
+  resolvePageReference,
   resolveStoredLinks,
 } from '../hooks/wiki/index.js';
 import { ingestKnowledge } from '../hooks/wiki/ingest.js';
@@ -448,6 +449,11 @@ export const wikiListTool: ToolDefinition<{
   },
 };
 
+/** The name a page reference is reported by in a not-found answer: the reference, with `.md` added when it has none. */
+function reportedPageName(page: string): string {
+  return page.endsWith('.md') ? page : `${page}.md`;
+}
+
 // ============================================================================
 // wiki_read
 // ============================================================================
@@ -475,14 +481,14 @@ export const wikiReadTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const filename = args.page.endsWith('.md') ? args.page : `${args.page}.md`;
+      const filename = resolvePageReference(root, args.page);
       const page = readPage(root, filename);
 
       if (!page) {
         return {
           content: [{
             type: 'text' as const,
-            text: `Wiki page not found: ${filename}`,
+            text: `Wiki page not found: ${reportedPageName(args.page)}`,
           }],
           isError: true,
         };
@@ -544,14 +550,13 @@ export const wikiDeleteTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const filename = args.page.endsWith('.md') ? args.page : `${args.page}.md`;
-      const deleted = deletePage(root, filename);
+      const deleted = deletePage(root, resolvePageReference(root, args.page));
 
       if (!deleted) {
         return {
           content: [{
             type: 'text' as const,
-            text: `Wiki page not found: ${filename}`,
+            text: `Wiki page not found: ${reportedPageName(args.page)}`,
           }],
           isError: true,
         };
