@@ -63,7 +63,7 @@ import zlib from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
-const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, isKeyless, isPrivateNetworkHost, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
@@ -165,7 +165,7 @@ function connectionTokens(value) {
 }
 
 // Headers for the upstream request: client headers minus the dropped ones, the upstream Host,
-// the real key as Authorization (and as x-api-key only when the client used that header).
+// the real key as Authorization (and as x-api-key only when the client used that header). Without a key (apiKey none) no credential is sent.
 export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLength, method) {
   const named = new Set(connectionTokens(clientHeaders.connection));
   const out = {};
@@ -175,8 +175,10 @@ export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLengt
     out[lower] = value;
   }
   out.host = upstreamHost;
-  out.authorization = `Bearer ${key}`;
-  if (Object.keys(clientHeaders).some((name) => name.toLowerCase() === 'x-api-key')) out['x-api-key'] = key;
+  if (key) {
+    out.authorization = `Bearer ${key}`;
+    if (Object.keys(clientHeaders).some((name) => name.toLowerCase() === 'x-api-key')) out['x-api-key'] = key;
+  }
   if (bodyLength > 0 || ['POST', 'PUT', 'PATCH'].includes(method)) out['content-length'] = String(bodyLength);
   return out;
 }
@@ -190,6 +192,25 @@ function keptHeaders(rawHeaders) {
     if (!['content-encoding', 'content-length'].includes(flat[i].toLowerCase())) out.push(flat[i], flat[i + 1]);
   }
   return out;
+}
+
+// Value of the session affinity header: the first 16 hex characters of sha256 of the Claude Code session id, so the provider's router
+// keeps one session on one backend without seeing the id. The idea comes from crush (BSL); this code is our own.
+function sessionAffinityValue(sessionId) {
+  return createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
+}
+
+// The profile's extraBody merged into a /v1/messages request body. Other requests, and bodies that are not a JSON object, pass unchanged.
+function withExtraBody(method, pathOnly, payload, extra) {
+  if (method !== 'POST' || pathOnly !== '/v1/messages' || Object.keys(extra).length === 0) return payload;
+  let parsed;
+  try {
+    parsed = JSON.parse(payload.toString('utf8'));
+  } catch {
+    return payload;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return payload;
+  return Buffer.from(JSON.stringify({ ...parsed, ...extra }));
 }
 
 // Flat [name, value, ...] list of provider response headers without hop-by-hop headers.
@@ -289,9 +310,9 @@ export function redactText(text, secrets = []) {
 
 const isLoopbackHostname = (hostname) => LOOPBACK_HOSTS.includes(hostname) || hostname === '::1';
 
-// Parsed upstream URL. https is required, except http on a loopback host. A URL from the
-// environment must be loopback so a stray exported variable cannot redirect the real key.
-export function parseUpstream(value, { fromEnv = false } = {}) {
+// Parsed upstream URL. https is required, except http on a loopback host, or on a private network host when no key is sent (noKey).
+// A URL from the environment must be loopback so a stray exported variable cannot redirect the real key.
+export function parseUpstream(value, { fromEnv = false, noKey = false } = {}) {
   let url;
   try {
     url = new URL(String(value).trim());
@@ -301,8 +322,9 @@ export function parseUpstream(value, { fromEnv = false } = {}) {
   if (url.username || url.password) throw new OptionError('upstream must not contain credentials');
   if (url.search || url.hash) throw new OptionError('upstream must not contain a query or a fragment');
   const loopback = isLoopbackHostname(url.hostname);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
-    throw new OptionError('upstream must use https (http is allowed only for a loopback host)');
+  const plainOk = loopback || (noKey && isPrivateNetworkHost(url.hostname));
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && plainOk)) {
+    throw new OptionError('upstream must use https (http is allowed only for a loopback host, or for a private network host without a key)');
   }
   if (fromEnv && !loopback) throw new OptionError('an upstream given through the environment must be a loopback address');
   const basePath = url.pathname.replace(/\/+$/, '');
@@ -390,14 +412,18 @@ function resolveOptions(parsed, env) {
   }
   if (opts.retryMaxDelayMs < opts.retryBaseDelayMs) opts.retryMaxDelayMs = opts.retryBaseDelayMs;
 
+  // No key is sent when the profile is keyless (apiKey none) and no key source is given on the command line or in the environment.
+  const keyOverride = [parsed.flags.apiKeyCommand, parsed.flags.apiKeyFile, parsed.flags.apiKeyEnv, env[`${ENV_PREFIX}API_KEY_COMMAND`], env[`${ENV_PREFIX}API_KEY_FILE`], env[`${ENV_PREFIX}API_KEY_ENV`]].some(nonEmpty);
+  const noKey = Boolean(profile) && isKeyless(profile) && !keyOverride;
+
   // Upstream: command line, then the environment (loopback only), then the profile.
   const testUpstream = nonEmpty(env[`${ENV_PREFIX}TEST_UPSTREAM`]);
   const envUpstream = nonEmpty(env[`${ENV_PREFIX}UPSTREAM`]);
   let upstream;
-  if (nonEmpty(parsed.flags.upstream)) upstream = parseUpstream(parsed.flags.upstream);
+  if (nonEmpty(parsed.flags.upstream)) upstream = parseUpstream(parsed.flags.upstream, { noKey });
   else if (testUpstream) upstream = parseUpstream(testUpstream, { fromEnv: true });
   else if (envUpstream) upstream = parseUpstream(envUpstream, { fromEnv: true });
-  else if (profile) upstream = parseUpstream(profile.baseUrl);
+  else if (profile) upstream = parseUpstream(profile.baseUrl, { noKey });
   else throw new OptionError('no upstream: use --upstream, OMC_PROVIDER_PROXY_UPSTREAM or --profile');
   opts.upstream = upstream;
 
@@ -408,6 +434,7 @@ function resolveOptions(parsed, env) {
     command: nonEmpty(parsed.flags.apiKeyCommand) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_COMMAND`]) ?? fromProfile.command ?? null,
     file: nonEmpty(parsed.flags.apiKeyFile) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_FILE`]) ?? fromProfile.file ?? null,
     env: nonEmpty(parsed.flags.apiKeyEnv) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_ENV`]) ?? fromProfile.env ?? null,
+    none: noKey,
   };
 
   let patterns = parsed.patterns;
@@ -452,6 +479,7 @@ function cleanKey(text) {
 
 // First source that yields a non-empty key wins. Failure messages name the source, never the key or its path.
 function obtainKey(sources, env) {
+  if (sources.none) return { key: null };
   const failures = [];
   if (sources.command) {
     const run = spawnSync(expandHome(sources.command), [], {
@@ -919,6 +947,8 @@ function attemptOnce(ctx, headers, body, signal) {
     signal.addEventListener('abort', onAbort, { once: true });
     const tls = upstream.url.protocol === 'https:';
     const transport = tls ? https : http;
+    // The affinity header is set per attempt; its value is derived from the session id only.
+    const sent = ctx.sessionAffinityHeader && ctx.sessionId ? { ...headers, [ctx.sessionAffinityHeader]: sessionAffinityValue(ctx.sessionId) } : headers;
     try {
       req = transport.request({
         protocol: upstream.url.protocol,
@@ -926,7 +956,7 @@ function attemptOnce(ctx, headers, body, signal) {
         port: upstream.url.port || (tls ? 443 : 80),
         path: ctx.path,
         method: ctx.method,
-        headers,
+        headers: sent,
         agent: false,
       }, (res) => {
         clear();
@@ -1037,6 +1067,9 @@ function startServer(opts, auth, clientToken, onReady) {
     env: fallback.env,
     name: fallback.profile.name,
     models: fallback.profile.models,
+    extraHeaders: fallback.profile.extraHeaders,
+    extraBody: fallback.profile.extraBody,
+    sessionAffinityHeader: fallback.profile.sessionAffinityHeader,
   } : null;
   // Sessions whose requests currently go to the fallback profile: the journal gets one row when a session starts going there.
   const onFallback = new Set();
@@ -1109,6 +1142,8 @@ function startServer(opts, auth, clientToken, onReady) {
     return ids;
   };
   const models = opts.profile ? opts.profile.models : null;
+  const extraBody = opts.profile ? opts.profile.extraBody : {};
+  const extraHeaders = opts.profile ? opts.profile.extraHeaders : {};
 
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
 
@@ -1190,8 +1225,12 @@ function startServer(opts, auth, clientToken, onReady) {
         sendJson(res, error.status, wireErrorBody(error.status, error.message));
         return;
       }
-      const payload = route ? route.body : body.body;
-      const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method, target };
+      const payload = withExtraBody(req.method, pathOnly, route ? route.body : body.body, extraBody);
+      const sessionId = String(req.headers['x-claude-code-session-id'] ?? '');
+      const ctx = {
+        upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method, target,
+        sessionAffinityHeader: opts.profile ? opts.profile.sessionAffinityHeader : null, sessionId, extraHeaders,
+      };
       if (pool) {
         const outcome = await poolRequest({
           req, res, body: payload, xlate: route, route: mainRoute, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
@@ -1201,7 +1240,7 @@ function startServer(opts, auth, clientToken, onReady) {
         attempts = outcome.attempts;
         return;
       }
-      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method);
+      const headers = { ...buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method), ...extraHeaders };
       if (route) headers['accept-encoding'] = 'identity';
 
       let retries = 0;
@@ -1302,7 +1341,7 @@ function startServer(opts, auth, clientToken, onReady) {
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
   async function oneAttempt({ req, res, body, xlate, ctx, abort, key, account, session, pool, env }) {
     const { opts: options } = ctx;
-    const headers = buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method);
+    const headers = { ...buildUpstreamHeaders(req.headers, ctx.upstream.url.host, key, body.length, req.method), ...ctx.extraHeaders };
     if (xlate) headers['accept-encoding'] = 'identity';
     const result = await attemptOnce(ctx, headers, body, abort.signal);
     if (result.aborted) return { kind: 'aborted' };
@@ -1433,8 +1472,11 @@ function startServer(opts, auth, clientToken, onReady) {
     return {
       route: fallbackRoute,
       xlate: translated,
-      ctx: { ...ctx, upstream: fallbackRoute.upstream, path: fallbackRoute.upstream.basePath + (translated ? translated.path : ctx.target) },
-      body: translated ? translated.body : rewritten,
+      ctx: {
+        ...ctx, upstream: fallbackRoute.upstream, path: fallbackRoute.upstream.basePath + (translated ? translated.path : ctx.target),
+        sessionAffinityHeader: fallbackRoute.sessionAffinityHeader, extraHeaders: fallbackRoute.extraHeaders,
+      },
+      body: withExtraBody(req.method, ctx.target.split('?')[0], translated ? translated.body : rewritten, fallbackRoute.extraBody),
     };
   }
 
