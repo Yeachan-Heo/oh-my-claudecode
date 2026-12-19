@@ -1637,7 +1637,7 @@ export async function launchCommand(args: string[]): Promise<void> {
   // Nothing is written to settings.json; the variables reach tmux panes via TMUX_ENV_FORWARD.
   const { headroomEnabled, remainingArgs: argsAfterHeadroom } = extractHeadroomFlag(argsAfterWebhook);
   if (headroomEnabled) {
-    const headroom = resolveHeadroomLaunch(process.env);
+    const headroom = await resolveHeadroomLaunch(process.env);
     if (!headroom.ok) {
       console.error(`[omc] ${headroom.message}`);
       process.exit(1);

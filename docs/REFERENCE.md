@@ -1480,6 +1480,37 @@ Enable a supported preset for agent and context visibility in your status line:
 
 ---
 
+## Headroom proxy and event ledger
+
+### Headroom proxy (`omc --headroom`)
+
+`omc --headroom` routes a launched Claude Code session through a local Headroom proxy on loopback. It is off unless `OMC_HEADROOM=1` is set. The launch refuses unless all of these hold: `ANTHROPIC_API_KEY` is set (a subscription login is refused), `ANTHROPIC_BASE_URL` is unset, and the proxy is running and answers its health check. Remote Control is unavailable in such a session.
+
+```bash
+omc headroom start [--port 8787]   # run `headroom proxy` on 127.0.0.1 and wait for GET /health
+omc headroom status                 # running 127.0.0.1:<port>, or stopped (exit 1)
+omc headroom stop                  # stop the proxy; a pid that is not the proxy is never signalled
+omc headroom setup-mcp [--write]   # print, or with --write register, the Headroom MCP server
+omc doctor headroom                # warn about settings that collide with the proxy
+```
+
+Variables:
+
+- `OMC_HEADROOM` (`1` enables `--headroom`; default off).
+- `OMC_HEADROOM_MODE` (`cache` by default, or `token`): the proxy mode. `token` and `OMC_JEV_COMPACT_BLOCKS=active` both rewrite the context; `omc doctor headroom` warns when both are set.
+- `OMC_HEADROOM_BEACON` (`on` keeps the proxy's own beacon; by default the proxy runs with `HEADROOM_BEACON=off`).
+- `OMC_PROXY_TRANSPARENT` is set by `omc --headroom` together with `ANTHROPIC_BASE_URL` and `OMC_ALLOW_LOOPBACK_PROXY_PORT`. It marks the loopback proxy as transparent: the model gates and the SessionStart override treat the session as Anthropic's. Do not set it by hand.
+
+### Notification event ledger (`omc ledger`)
+
+With `OMC_EVENT_LEDGER=1` each notification that the dispatcher accepts is appended to a ledger of public metadata: event, time, session, project and short keywords, never message text or a raw payload. An event that was delivered is not sent again when it is retried with the same record. Records older than seven days are compacted into per-session summaries, and summaries older than ninety days are deleted.
+
+```bash
+omc ledger status                  # segment and record counts, no record content
+omc ledger query [--event <name>] [--session-id <id>] [--project <name>]
+omc ledger verify                  # check the raw segments; exit 1 on any failure
+```
+
 ## Troubleshooting
 
 ### Diagnose Installation Issues

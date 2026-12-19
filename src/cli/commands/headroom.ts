@@ -6,8 +6,10 @@
  *   omc headroom stop                 stop the proxy and remove its pidfile
  *   omc headroom status               print `running 127.0.0.1:<P>` or `stopped`
  *
- * The pid and the port live in `getGlobalOmcStatePath('headroom', 'proxy.json')`. The child gets
- * HEADROOM_BEACON=off unless OMC_HEADROOM_BEACON=on. No credential is read or written here.
+ * The pid and the port live in `getGlobalOmcStatePath('headroom', 'proxy.json')`. A pidfile counts
+ * only while its pid is a headroom `proxy` on the recorded port (command line), and `status` and the
+ * launch also require GET /health. The child gets HEADROOM_BEACON=off unless OMC_HEADROOM_BEACON=on.
+ * No credential is read or written here.
  */
 
 import { execFileSync, spawn } from 'child_process';
@@ -69,6 +71,22 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
+/** Command-line tokens of a process: /proc on Linux, `ps` elsewhere; null when neither can tell. */
+function processArgs(pid: number): string[] | null {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter((token) => token !== '');
+  } catch {
+    // No procfs (macOS, BSD): ps prints the command line.
+  }
+  try {
+    return execFileSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .split(/\s+/)
+      .filter((token) => token !== '');
+  } catch {
+    return null;
+  }
+}
+
 /** OMC_HEADROOM_MODE: `cache` (default) or `token`; null when the value is neither. */
 export function headroomMode(env: NodeJS.ProcessEnv): HeadroomMode | null {
   const raw = env.OMC_HEADROOM_MODE;
@@ -96,6 +114,35 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
 
+/** True when the pid of the state is a headroom `proxy` process started on the recorded port. */
+function isRecordedProxyProcess(state: HeadroomProxyState): boolean {
+  const args = processArgs(state.pid);
+  if (args === null) return false;
+  const portAt = args.indexOf('--port');
+  return args.includes('proxy')
+    && args.some((arg) => /headroom/i.test(arg))
+    && portAt >= 0
+    && args[portAt + 1] === String(state.port);
+}
+
+/** The state names a running proxy: its pid is the recorded proxy and it answers GET /health. */
+async function isRunningProxy(state: HeadroomProxyState): Promise<boolean> {
+  return isRecordedProxyProcess(state) && await fetchHealth(state.port);
+}
+
+/** Signals the recorded pid only when it is verified as the proxy, then removes the pidfile. */
+function stopRecordedProxy(): void {
+  const state = readHeadroomState();
+  if (state && isRecordedProxyProcess(state)) {
+    try {
+      process.kill(state.pid, 'SIGTERM');
+    } catch {
+      // Exited between the check and the signal: nothing left to stop.
+    }
+  }
+  removeHeadroomState();
+}
+
 export async function headroomStartCommand(
   options: { port?: string },
   env: NodeJS.ProcessEnv = process.env,
@@ -113,11 +160,11 @@ export async function headroomStartCommand(
   }
 
   const running = readHeadroomState();
-  if (running && isProcessAlive(running.pid)) {
+  if (running && await isRunningProxy(running)) {
     console.log(`running ${HEADROOM_HOST}:${running.port}`);
     return 0;
   }
-  removeHeadroomState();
+  stopRecordedProxy();
 
   const childEnv: NodeJS.ProcessEnv = env.OMC_HEADROOM_BEACON === 'on'
     ? { ...env }
@@ -204,26 +251,20 @@ export function doctorHeadroomCommand(env: NodeJS.ProcessEnv = process.env): num
 }
 
 export function headroomStopCommand(): number {
-  const state = readHeadroomState();
-  if (state && isProcessAlive(state.pid)) {
-    try {
-      process.kill(state.pid, 'SIGTERM');
-    } catch {
-      // Exited between the liveness check and the signal: nothing left to stop.
-    }
-  }
-  removeHeadroomState();
+  stopRecordedProxy();
   console.log('stopped');
   return 0;
 }
 
-export function headroomStatusCommand(): number {
+export async function headroomStatusCommand(): Promise<number> {
   const state = readHeadroomState();
-  if (state && isProcessAlive(state.pid)) {
+  if (state && await isRunningProxy(state)) {
     console.log(`running ${HEADROOM_HOST}:${state.port}`);
     return 0;
   }
-  if (state) removeHeadroomState();
+  // A pidfile whose pid is not the proxy is stale. A verified proxy that does not answer keeps its
+  // pidfile, so `omc headroom stop` can still end it.
+  if (state && !isRecordedProxyProcess(state)) removeHeadroomState();
   console.log('stopped');
   return 1;
 }
@@ -234,9 +275,10 @@ export type HeadroomLaunchResolution =
 
 /**
  * Decide whether `omc --headroom` may start, and which variables route the session through the
- * proxy. Refusals are one sentence each. The proxy port comes from the running proxy's pidfile.
+ * proxy. Refusals are one sentence each. The proxy port comes from the running proxy's pidfile, and
+ * the proxy must be verified and answer GET /health.
  */
-export function resolveHeadroomLaunch(env: NodeJS.ProcessEnv): HeadroomLaunchResolution {
+export async function resolveHeadroomLaunch(env: NodeJS.ProcessEnv): Promise<HeadroomLaunchResolution> {
   if (env.OMC_HEADROOM !== '1') {
     return { ok: false, message: '--headroom needs OMC_HEADROOM=1 in the environment.' };
   }
@@ -250,7 +292,7 @@ export function resolveHeadroomLaunch(env: NodeJS.ProcessEnv): HeadroomLaunchRes
     };
   }
   const state = readHeadroomState();
-  if (!state || !isProcessAlive(state.pid)) {
+  if (!state || !(await isRunningProxy(state))) {
     return { ok: false, message: 'the Headroom proxy is not running; start it with omc headroom start.' };
   }
   return {
@@ -312,8 +354,8 @@ export function headroomCommand(): Command {
   headroom
     .command('status')
     .description('Show whether the Headroom proxy started by omc headroom start is running')
-    .action(() => {
-      process.exit(headroomStatusCommand());
+    .action(async () => {
+      process.exit(await headroomStatusCommand());
     });
 
   headroom

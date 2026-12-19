@@ -1,13 +1,16 @@
 /**
  * Notification event ledger (opt-in: OMC_EVENT_LEDGER=1).
  *
- * Append-only log of public notification metadata, written before the
- * notification is dispatched. The record field set is closed: no message
- * text and no raw payload is ever stored. A record whose key is already in
- * the day segment is not appended. Appends are serialised by a file lock
- * because several hook processes call notify at the same time. Raw segments
- * older than seven days are compacted into per-session summaries, and
- * summaries older than ninety days are deleted.
+ * Append-only log of public notification metadata, written after the
+ * dispatcher accepts the notification, so a failed delivery leaves no record and
+ * its retry is sent again. The record field set is closed: no message text and no
+ * raw payload is ever stored. `keywords` are the lowercase words of `reason`,
+ * `activeMode` and `agentType`; callers pass short codes there. A record whose key
+ * is already in the day segment is not appended and suppresses the notification.
+ * Appends and compaction are serialised by file locks because several hook
+ * processes call notify at the same time. Raw segments older than seven days are
+ * compacted into per-session summaries, and summaries older than ninety days are
+ * deleted.
  *
  * Source: clawhip docs/event-ledger.md (MIT). Idea and bounds only.
  */
@@ -25,7 +28,7 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import { getGlobalOmcStatePath } from "../utils/paths.js";
-import { withFileLock } from "../lib/file-lock.js";
+import { withFileLock, withFileLockSync } from "../lib/file-lock.js";
 import { atomicWriteFileSync } from "../lib/atomic-write.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -180,15 +183,38 @@ function dayFromName(name: string): string {
   return (SEGMENT_NAME.exec(name) as RegExpExecArray)[1];
 }
 
+function readText(file: string): string {
+  return existsSync(file) ? readFileSync(file, "utf8") : "";
+}
+
 function readLines(file: string): string[] {
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
+  return readText(file)
     .split("\n")
     .filter((line) => line !== "");
 }
 
+/**
+ * Records of a segment text. A line that is not a JSON object (a torn write from a
+ * crash) is skipped, so it neither blocks appends nor suppresses a notification;
+ * `verifyLedger` still reports it.
+ */
+function parseRecords(text: string): LedgerRecord[] {
+  const records: LedgerRecord[] = [];
+  for (const line of text.split("\n")) {
+    if (line === "") continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof parsed === "object" && parsed !== null) records.push(parsed as LedgerRecord);
+  }
+  return records;
+}
+
 function readRecords(file: string): LedgerRecord[] {
-  return readLines(file).map((line) => JSON.parse(line) as LedgerRecord);
+  return parseRecords(readText(file));
 }
 
 /**
@@ -198,21 +224,52 @@ function readRecords(file: string): LedgerRecord[] {
  * I/O error.
  */
 export async function appendEvent(event: string, data: LedgerInput): Promise<AppendOutcome> {
+  return appendRecord(prepareLedgerRecord(event, data));
+}
+
+/**
+ * Validate an event and build its record. Writes nothing; throws on a forbidden
+ * field, a missing session or an oversized record.
+ */
+export function prepareLedgerRecord(event: string, data: LedgerInput): LedgerRecord {
   assertClosedInput(data);
   const record = buildRecord(event, data);
-  const line = `${JSON.stringify(record)}\n`;
-  if (Buffer.byteLength(line) > MAX_RECORD_BYTES) {
+  if (Buffer.byteLength(`${JSON.stringify(record)}\n`) > MAX_RECORD_BYTES) {
     throw new Error(`event ledger record exceeds ${MAX_RECORD_BYTES} bytes`);
   }
+  return record;
+}
+
+/**
+ * True when the day segment of the record already holds its key. A read error counts
+ * as not recorded, so the notification is sent.
+ */
+export function isLedgerRecorded(record: LedgerRecord): boolean {
+  try {
+    return readRecords(join(rawDir(), `events-${dayOf(record.ts)}.jsonl`))
+      .some((existing) => existing.key === record.key);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Append a prepared record. Resolves "appended" after the line is fsynced and
+ * "duplicate" when the key is already in the day segment; rejects on any I/O error.
+ */
+export async function appendRecord(record: LedgerRecord): Promise<AppendOutcome> {
   const file = join(rawDir(), `events-${dayOf(record.ts)}.jsonl`);
   mkdirSync(rawDir(), { recursive: true });
   return withFileLock(
     join(ledgerRoot(), ".append.lock"),
     (): AppendOutcome => {
-      if (readRecords(file).some((existing) => existing.key === record.key)) return "duplicate";
+      const text = readText(file);
+      if (parseRecords(text).some((existing) => existing.key === record.key)) return "duplicate";
+      // A torn line left by a crash has no newline: this record starts on a line of its own.
+      const data = `${text !== "" && !text.endsWith("\n") ? "\n" : ""}${JSON.stringify(record)}\n`;
       const fd = openSync(file, "a", 0o600);
       try {
-        if (writeSync(fd, line) !== Buffer.byteLength(line)) {
+        if (writeSync(fd, data) !== Buffer.byteLength(data)) {
           throw new Error("event ledger short write");
         }
         fsyncSync(fd);
@@ -314,6 +371,12 @@ function readLastCompaction(statePath: string): number | null {
 export function compactLedger(nowMs: number = Date.now()): CompactionResult {
   const root = ledgerRoot();
   if (!existsSync(root)) return { ran: false, compacted: 0, expired: 0 };
+  // Serialised: several hook processes may call notify in the same hour.
+  return withFileLockSync(join(root, ".compact.lock"), () => compactUnderLock(nowMs), LOCK_OPTIONS);
+}
+
+function compactUnderLock(nowMs: number): CompactionResult {
+  const root = ledgerRoot();
   const statePath = join(root, "compaction.json");
   const last = readLastCompaction(statePath);
   if (last !== null && nowMs - last < COMPACTION_INTERVAL_MS) {

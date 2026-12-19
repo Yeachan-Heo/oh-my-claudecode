@@ -114,7 +114,7 @@ import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
-import { appendEvent, compactLedger } from "./ledger.js";
+import { appendRecord, compactLedger, isLedgerRecorded, prepareLedgerRecord } from "./ledger.js";
 
 /**
  * High-level notification function.
@@ -136,16 +136,17 @@ export async function notify(
   }
 
   try {
-    // Event ledger (OMC_EVENT_LEDGER=1): the event is recorded before routing.
-    // A duplicate or a failed append stops the notification; the hook is not blocked.
-    if (process.env.OMC_EVENT_LEDGER === '1') {
-      const outcome = await appendEvent(event, data).catch(() => null);
+    // Event ledger (OMC_EVENT_LEDGER=1). Invalid input throws before anything is sent. An event whose
+    // record is already in the day segment was delivered earlier and is not sent again. The record is
+    // written after the dispatcher accepts the notification, so a failed attempt is retried.
+    const ledgerRecord = process.env.OMC_EVENT_LEDGER === '1' ? prepareLedgerRecord(event, data) : null;
+    if (ledgerRecord !== null) {
       try {
         compactLedger(); // at most once an hour; best-effort
       } catch {
         // compaction failure must not block the notification
       }
-      if (outcome !== 'appended') {
+      if (isLedgerRecorded(ledgerRecord)) {
         return null;
       }
     }
@@ -281,6 +282,11 @@ export async function notify(
     const result = await dispatchNotifications(
       config, event, payload, platformMessages,
     );
+
+    if (ledgerRecord !== null && result.anySuccess) {
+      // The notification is delivered; a record that cannot be written does not undo that.
+      await appendRecord(ledgerRecord).catch(() => undefined);
+    }
 
     // NEW: Register message IDs for reply correlation
     if (
