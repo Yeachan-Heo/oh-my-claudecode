@@ -714,6 +714,19 @@ omc session friction report --project all --json
 - Highlights context-bloat and operator-friction indicators such as high estimated context usage, large JSONL entries, tool error rates, long idle gaps, failed agents, and hook noise
 - Supports `--limit`, `--session`, `--since`, `--project`, and `--json`
 
+### `omc capture-terminal`
+
+```bash
+omc capture-terminal --pane %3 --out evidence/run-1
+omc capture-terminal --from-file run.ans --cols 100 --rows 30 --out evidence/run-2
+```
+
+- Saves a terminal pane as review evidence: `terminal.txt` (plain text), `terminal-ansi.txt` (ANSI SGR kept), `terminal.html` (styles rendered for a browser), and `metadata.json` (`cols`, `rows`, `capturedAt`, `command`, `source`, `ansi`)
+- `--pane` takes a tmux pane (`%N`), a cmux surface, or a herdr pane (`wN:pM`); tmux gives true ANSI, cmux and herdr give plain text and `ansi: false`
+- `--from-file` reads ANSI text saved earlier; `--cols` and `--rows` record its size (default 80x24) and apply only to `--from-file`
+- Secrets in the captured text are masked by the same rules as the compaction masking (`maskSecrets`) in every file; `--no-mask` writes the text as captured
+- Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane` or `--from-file`)
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
@@ -1093,6 +1106,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `tdd`                     | Test-first discipline at pre-agreed seams                                     | `/oh-my-claudecode:tdd`                     |
 | `trace`                   | Evidence-driven tracing lane with parallel tracer hypotheses                   | `/oh-my-claudecode:trace`                  |
 | `typescript-best-practices` | TS syntax grounding for type-system discipline                               | `/oh-my-claudecode:typescript-best-practices` |
+| `ui-design-qa`            | Design contract for UI work: design branch, DESIGN.md, and visual QA evidence  | `/oh-my-claudecode:ui-design-qa`           |
 | `ultragoal`               | Durable multi-goal workflow with checkpointed artifacts                        | `/oh-my-claudecode:ultragoal`              |
 | `verify`                  | Verify that a change really works before claiming completion                    | `/oh-my-claudecode:verify`                 |
 | `visual-verdict`          | Structured visual QA verdict for screenshot/reference comparisons              | `/oh-my-claudecode:visual-verdict`        |

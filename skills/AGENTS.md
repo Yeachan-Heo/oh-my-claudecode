@@ -53,6 +53,7 @@ Skills are reusable workflow templates that can be invoked via `/oh-my-claudecod
 |-----------|-------|---------|
 | `diagram/SKILL.md` | diagram | Model-invoked visual explanations — smallest view (pseudocode, tree, Mermaid, diff) that carries the point |
 | `visual-verdict/SKILL.md` | visual-verdict | Structured visual QA verdict for screenshot/reference comparisons |
+| `ui-design-qa/SKILL.md` | ui-design-qa | Design contract for UI work: design branch, DESIGN.md before code, fresh full-surface visual evidence |
 
 ### Utility Skills
 
