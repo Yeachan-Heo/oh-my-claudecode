@@ -159,6 +159,48 @@ describe("speechText with OMC_VOICE_REWRITE=model", () => {
     expect(alive).toBe(false);
   });
 
+  it("falls back to the deterministic text when claude exits 0 with no output", async () => {
+    installFakeClaude("exit 0");
+    const out = await speechText("Changed `src/a/b/c.ts`.", "en", { env: modelEnv() });
+    expect(out).toBe("Changed c.ts.");
+  });
+
+  it("falls back to the deterministic text when claude is not on PATH", async () => {
+    const emptyBin = join(dir, "empty");
+    mkdirSync(emptyBin);
+    const out = await speechText("Changed `src/a/b/c.ts`.", "en", {
+      env: { ...process.env, PATH: emptyBin, OMC_VOICE_REWRITE: "model" },
+    });
+    expect(out).toBe("Changed c.ts.");
+  });
+
+  it("does not call claude for a reply with no prose", async () => {
+    installFakeClaude("printf 'Spoken reply.\\n'");
+    const out = await speechText("```ts\nx\n```", "en", { env: modelEnv() });
+    expect(out).toBe("");
+    expect(existsSync(join(dir, "argv"))).toBe(false);
+  });
+
+  it("falls back to the deterministic text when claude exits before reading its input", async () => {
+    writeFileSync(join(fakeBin, "claude"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(fakeBin, "claude"), 0o755);
+    // Larger than the pipe buffer, so the write to stdin fails with EPIPE.
+    const out = await speechText("Changed `src/a/b/c.ts`.\n```\n" + "x\n".repeat(100_000) + "```", "en", {
+      env: modelEnv(),
+    });
+    expect(out).toBe("Changed c.ts. Code block, 100000 lines.");
+  });
+
+  it("returns the reply when the temporary directory cannot be removed", async () => {
+    // The directory keeps a file and loses write permission, so removing it fails.
+    installFakeClaude(`touch keep\npwd > '${join(dir, "cwd")}'\nchmod 500 .\nprintf 'Spoken reply.\\n'`);
+    const out = await speechText("Changed `src/a/b/c.ts`.", "en", { env: modelEnv() });
+    const speechDir = readFileSync(join(dir, "cwd"), "utf8").trim();
+    chmodSync(speechDir, 0o700);
+    rmSync(speechDir, { recursive: true, force: true });
+    expect(out).toBe("Spoken reply.");
+  });
+
   it("does not call claude by default", async () => {
     installFakeClaude("printf 'Spoken reply.\\n'");
     const out = await speechText("Changed `src/a/b/c.ts`.", "en", {
