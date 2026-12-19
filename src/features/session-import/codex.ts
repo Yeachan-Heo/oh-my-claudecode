@@ -35,26 +35,61 @@ function summarizeArguments(args: unknown): string {
   return trimmed;
 }
 
-/** Parse a Codex rollout JSONL transcript. */
+/** Codex framing that a user-role response item carries ahead of the first turn: context the provider adds, not conversation. */
+const CODEX_PREAMBLE_PREFIXES = ['# AGENTS.md instructions', '<environment_context>'];
+
+function isCodexPreamble(text: string): boolean {
+  const trimmed = text.trimStart();
+  return CODEX_PREAMBLE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
+}
+
+interface RolloutLine {
+  number: number;
+  line: string;
+  /** Undefined when the line is not a JSON object with a string `type`. */
+  record: Record<string, unknown> | undefined;
+}
+
+/** Split the text into its non-empty lines and parse each once. */
+function readRolloutLines(text: string): RolloutLine[] {
+  const rows: RolloutLine[] = [];
+  const lines = text.split('\n');
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!.trim();
+    if (line.length === 0) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      parsed = undefined;
+    }
+    rows.push({ number: index + 1, line, record: isRecord(parsed) && typeof parsed.type === 'string' ? parsed : undefined });
+  }
+  return rows;
+}
+
+/** An event_msg that carries a user or assistant message: the mirror of a response item message. */
+const isEventMessage = (record: Record<string, unknown>): boolean =>
+  record.type === 'event_msg' &&
+  isRecord(record.payload) &&
+  (record.payload.type === 'user_message' || record.payload.type === 'agent_message');
+
+/**
+ * Parse a Codex rollout JSONL transcript. Some Codex versions write each message twice, as a response item and as an
+ * event_msg mirror. The messages of a file come from one record family only: the event messages when the file has any,
+ * otherwise the response item messages.
+ */
 export function parseCodexRollout(text: string): ParsedImport {
   const builder = new ConversationBuilder();
   let sourceSessionId: string | undefined;
   let title: string | undefined;
   let cwd: string | undefined;
 
-  const lines = text.split('\n');
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index]!.trim();
-    if (line.length === 0) continue;
-    const recordNumber = index + 1;
-    let record: unknown;
-    try {
-      record = JSON.parse(line);
-    } catch {
-      builder.quarantineRecord(recordNumber, line, 'invalid_json');
-      continue;
-    }
-    if (!isRecord(record) || typeof record.type !== 'string') {
+  const rows = readRolloutLines(text);
+  const useEventMessages = rows.some(({ record }) => record !== undefined && isEventMessage(record));
+
+  for (const { number: recordNumber, line, record } of rows) {
+    if (!record) {
       builder.quarantineRecord(recordNumber, line, 'invalid_json');
       continue;
     }
@@ -80,10 +115,17 @@ export function parseCodexRollout(text: string): ParsedImport {
         }
         builder.mapped++;
         switch (payload.type) {
-          case 'message':
-            // Developer and system prompts are provider framing, not conversation.
-            if (payload.role === 'user' || payload.role === 'assistant') builder.pushMessage(payload.role, textFromContent(payload.content));
+          case 'message': {
+            // Developer and system prompts are provider framing, not conversation. With event messages in the file, the
+            // response item messages are their mirror and are not read again.
+            const role = payload.role;
+            if (!useEventMessages && (role === 'user' || role === 'assistant')) {
+              const messageText = textFromContent(payload.content);
+              const preamble = role === 'user' && isCodexPreamble(messageText);
+              if (!preamble) builder.pushMessage(role, messageText);
+            }
             break;
+          }
           case 'reasoning':
             // Model-internal reasoning is never imported.
             break;

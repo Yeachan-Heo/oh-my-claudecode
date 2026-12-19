@@ -1,6 +1,7 @@
 ---
 name: aside
 description: Run the external Aside CLI via `omc aside` for a prompt, account status or the MCP registration line, with no raw CLI assembly; OMC does not install Aside
+disable-model-invocation: true
 ---
 
 # Aside

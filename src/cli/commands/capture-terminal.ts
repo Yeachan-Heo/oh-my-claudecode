@@ -41,7 +41,96 @@ interface TerminalCapture {
 /** xterm palette for SGR 30-37 and 90-97. */
 const ANSI_COLORS = ['#000000', '#cd0000', '#00cd00', '#cdcd00', '#0000ee', '#cd00cd', '#00cdcd', '#e5e5e5'];
 const ANSI_BRIGHT_COLORS = ['#7f7f7f', '#ff0000', '#00ff00', '#ffff00', '#5c5cff', '#ff00ff', '#00ffff', '#ffffff'];
+/** Colours a reversed span takes when no colour is set: the page background and the page text. */
+const PAGE_BACKGROUND = '#ffffff';
+const PAGE_TEXT = '#000000';
+const CUBE_LEVELS = [0, 95, 135, 175, 215, 255];
 const SGR = /\x1b\[([0-9;]*)m/g;
+
+interface SgrState {
+  color: string | null;
+  background: string | null;
+  bold: boolean;
+  reverse: boolean;
+}
+
+const isChannel = (value: number | undefined): value is number => value !== undefined && Number.isInteger(value) && value >= 0 && value <= 255;
+
+const rgb = (red: number, green: number, blue: number): string => `rgb(${red},${green},${blue})`;
+
+/** Colour of an index of the xterm 256-colour palette (`38;5;N` and `48;5;N`). */
+function paletteColor(index: number | undefined): string | null {
+  if (!isChannel(index)) return null;
+  if (index < 8) return ANSI_COLORS[index] ?? null;
+  if (index < 16) return ANSI_BRIGHT_COLORS[index - 8] ?? null;
+  if (index < 232) {
+    const cube = index - 16;
+    return rgb(CUBE_LEVELS[Math.floor(cube / 36)]!, CUBE_LEVELS[Math.floor(cube / 6) % 6]!, CUBE_LEVELS[cube % 6]!);
+  }
+  const grey = 8 + (index - 232) * 10;
+  return rgb(grey, grey, grey);
+}
+
+/**
+ * The colour of an extended SGR group that follows `38`, `48` or `58`: `5;N` (palette) or `2;R;G;B` (truecolour).
+ * `used` counts the parameters the group takes, so the caller skips them.
+ */
+function extendedColor(params: number[], start: number): { color: string | null; used: number } {
+  if (params[start] === 5) return { color: paletteColor(params[start + 1]), used: 2 };
+  if (params[start] === 2) {
+    const red = params[start + 1];
+    const green = params[start + 2];
+    const blue = params[start + 3];
+    if (isChannel(red) && isChannel(green) && isChannel(blue)) return { color: rgb(red, green, blue), used: 4 };
+    return { color: null, used: 4 };
+  }
+  return { color: null, used: 0 };
+}
+
+/** Apply the parameters of one SGR sequence to the state, in order. */
+function applySgr(state: SgrState, params: number[]): void {
+  for (let i = 0; i < params.length; i++) {
+    const code = params[i]!;
+    if (code === 0) {
+      state.color = null;
+      state.background = null;
+      state.bold = false;
+      state.reverse = false;
+    } else if (code === 1) state.bold = true;
+    else if (code === 22) state.bold = false;
+    else if (code === 7) state.reverse = true;
+    else if (code === 27) state.reverse = false;
+    else if (code >= 30 && code <= 37) state.color = ANSI_COLORS[code - 30] ?? null;
+    else if (code === 39) state.color = null;
+    else if (code >= 40 && code <= 47) state.background = ANSI_COLORS[code - 40] ?? null;
+    else if (code === 49) state.background = null;
+    else if (code >= 90 && code <= 97) state.color = ANSI_BRIGHT_COLORS[code - 90] ?? null;
+    else if (code >= 100 && code <= 107) state.background = ANSI_BRIGHT_COLORS[code - 100] ?? null;
+    else if (code === 38 || code === 48 || code === 58) {
+      const extended = extendedColor(params, i + 1);
+      i += extended.used;
+      // 58 sets the underline colour, which is not rendered.
+      if (code === 38 && extended.color !== null) state.color = extended.color;
+      if (code === 48 && extended.color !== null) state.background = extended.color;
+    }
+  }
+}
+
+/** The inline style of the state; a reversed state swaps its colours. Empty when nothing is set. */
+function sgrStyle(state: SgrState): string {
+  let color = state.color;
+  let background = state.background;
+  if (state.reverse) {
+    [color, background] = [background ?? PAGE_BACKGROUND, color ?? PAGE_TEXT];
+  }
+  return [
+    color !== null ? `color:${color}` : '',
+    background !== null ? `background-color:${background}` : '',
+    state.bold ? 'font-weight:bold' : '',
+  ]
+    .filter(Boolean)
+    .join(';');
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -53,13 +142,13 @@ function escapeHtml(text: string): string {
 }
 
 /**
- * Render SGR colour and bold sequences as `span` elements. A reset closes the open span; every other escape
- * sequence is dropped. Text is HTML-escaped.
+ * Render SGR sequences as `span` elements: foreground and background colours (16 colours, the 256-colour palette and
+ * truecolour), bold and reverse video. A sequence closes the open span and opens one with the new state, if it sets
+ * anything. Every other escape sequence is dropped. Text is HTML-escaped.
  */
 export function sgrToHtml(text: string): string {
   let html = '';
-  let color: string | null = null;
-  let bold = false;
+  const state: SgrState = { color: null, background: null, bold: false, reverse: false };
   let spanOpen = false;
   let last = 0;
   for (const match of text.matchAll(SGR)) {
@@ -69,19 +158,9 @@ export function sgrToHtml(text: string): string {
       html += '</span>';
       spanOpen = false;
     }
-    for (const param of match[1] === '' ? ['0'] : match[1].split(';')) {
-      const code = Number(param);
-      if (code === 0) {
-        color = null;
-        bold = false;
-      } else if (code === 1) bold = true;
-      else if (code === 22) bold = false;
-      else if (code === 39) color = null;
-      else if (code >= 30 && code <= 37) color = ANSI_COLORS[code - 30] ?? null;
-      else if (code >= 90 && code <= 97) color = ANSI_BRIGHT_COLORS[code - 90] ?? null;
-    }
-    if (color !== null || bold) {
-      const style = [color !== null ? `color:${color}` : '', bold ? 'font-weight:bold' : ''].filter(Boolean).join(';');
+    applySgr(state, match[1] === '' ? [0] : match[1].split(';').map(Number));
+    const style = sgrStyle(state);
+    if (style !== '') {
       html += `<span style="${style}">`;
       spanOpen = true;
     }
