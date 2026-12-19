@@ -82,6 +82,7 @@
     "./skills/refit/",
     "./skills/reflect/",
     "./skills/release/",
+    "./skills/release-watch/",
     "./skills/remember/",
     "./skills/research/",
     "./skills/review/",

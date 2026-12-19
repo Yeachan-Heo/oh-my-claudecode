@@ -191,6 +191,8 @@ Report success or flag any failures.
 
 If the user asks to sync documentation after a release, run `/oh-my-claudecode:doc-sync`.
 
+For observation of the release for 24 hours after publication: /oh-my-claudecode:release-watch.
+
 ---
 
 ## Notes
