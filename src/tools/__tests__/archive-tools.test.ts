@@ -153,10 +153,14 @@ function writeArchive(name: string, bytes: Buffer): string {
 interface TarSpec {
   name: string;
   data?: string;
-  /** '0' regular file (default), '5' directory, '2' symbolic link. */
-  type?: '0' | '2' | '5';
+  /** '0' regular file (default), '5' directory, '2' symbolic link, 'g' global pax header (data is its record). */
+  type?: '0' | '2' | '5' | 'g';
   /** Bytes written for the data; defaults to the data length. */
   size?: number;
+  /** Names the entry with a GNU long-name ('L') header instead of a pax record. */
+  gnuLongName?: boolean;
+  /** Writes a pax header that sets the entry's size; the header's own size field keeps the value it was given. */
+  paxSize?: number;
 }
 
 function tarHeader(name: string, size: number, type: string): Buffer {
@@ -176,9 +180,9 @@ function tarHeader(name: string, size: number, type: string): Buffer {
   return header;
 }
 
-/** A pax record `<len> path=<value>\n`, where <len> counts the whole record, its own digits included. */
-function paxPathRecord(path: string): Buffer {
-  const body = ` path=${path}\n`;
+/** A pax record `<len> key=value\n`, where <len> counts the whole record, its own digits included. */
+function paxRecord(key: string, value: string): Buffer {
+  const body = ` ${key}=${value}\n`;
   for (let digits = 1; ; digits++) {
     const total = digits + body.length;
     if (String(total).length === digits) return Buffer.from(`${total}${body}`, 'utf8');
@@ -190,19 +194,29 @@ function padToBlock(data: Buffer): Buffer {
   return Buffer.concat([data, Buffer.alloc(padding)]);
 }
 
-/** Writes a ustar archive. A name longer than 100 bytes goes into a pax `path` record, as tar writes it. */
+/**
+ * Writes a ustar archive. A name longer than 100 bytes goes into a pax `path` record, as tar writes it, unless the spec
+ * asks for a GNU long-name header.
+ */
 function buildTar(specs: TarSpec[]): Buffer {
   const parts: Buffer[] = [];
   for (const spec of specs) {
     const type = spec.type ?? '0';
     const data = Buffer.from(spec.data ?? '', 'utf8');
     const size = spec.size ?? data.length;
-    if (Buffer.byteLength(spec.name) > 100) {
-      const pax = paxPathRecord(spec.name);
+    if (spec.gnuLongName) {
+      const name = Buffer.from(`${spec.name}\0`, 'utf8');
+      parts.push(tarHeader('././@LongLink', name.length, 'L'), padToBlock(name));
+    } else if (Buffer.byteLength(spec.name) > 100) {
+      const pax = paxRecord('path', spec.name);
+      parts.push(tarHeader('././@PaxHeader', pax.length, 'x'), padToBlock(pax));
+    }
+    if (spec.paxSize !== undefined) {
+      const pax = paxRecord('size', String(spec.paxSize));
       parts.push(tarHeader('././@PaxHeader', pax.length, 'x'), padToBlock(pax));
     }
     parts.push(tarHeader(spec.name, size, type));
-    if (type === '0') parts.push(padToBlock(data));
+    if (type === '0' || type === 'g') parts.push(padToBlock(data));
   }
   parts.push(Buffer.alloc(1024));
   return Buffer.concat(parts);
@@ -406,6 +420,97 @@ describe('archive_read on tar and tar.gz archives', () => {
     expect(result.isError).toBe(true);
     expect(result.text).toMatch(/climbs out/);
   });
+
+  it('lists a tar with an entry over the per-entry limit, reads its small siblings, and refuses only the big entry', async () => {
+    // The same as zip: the limit applies when the entry is read, so one large file does not hide the rest of the archive.
+    const big = writeArchive(
+      'header-over-limit.tar',
+      buildTar([
+        { name: 'big.bin', data: '\0'.repeat(17 * 1024 * 1024) },
+        { name: 'small.txt', data: 'small\n' },
+      ]),
+    );
+    const listing = await readTool({ path: big });
+    expect(listing.isError).not.toBe(true);
+    expect(listing.text).toContain('small.txt');
+    const small = await readTool({ path: big, entry: 'small.txt' });
+    expect(small.isError).not.toBe(true);
+    expect(small.text).toContain('small');
+    const bigRead = await readTool({ path: big, entry: 'big.bin' });
+    expect(bigRead.isError).toBe(true);
+    expect(bigRead.text).toMatch(/per-entry limit/);
+  }, 60_000);
+
+  it('treats a regular tar entry whose name ends in a slash as a directory, as zip does', async () => {
+    const tar = writeArchive(
+      'slash-dir.tar',
+      buildTar([
+        { name: 'src/', data: '' },
+        { name: 'src/index.ts', data: 'x\n' },
+      ]),
+    );
+    // A directory is listed: its contents show, and it is not read as an empty file.
+    const result = await readTool({ path: tar, entry: 'src' });
+    expect(result.isError).not.toBe(true);
+    expect(result.text).toContain('index.ts');
+  });
+
+  it('returns the full name of an entry that has a GNU long-name header', async () => {
+    const tar = writeArchive(
+      'gnu-long.tar',
+      buildTar([{ name: longName, gnuLongName: true, data: 'gnu long name content\n' }]),
+    );
+    const result = await readTool({ path: tar, entry: longName });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('gnu long name content');
+  });
+
+  it('reads an entry whose size comes from a pax header, and the entry after it', async () => {
+    const tar = writeArchive(
+      'pax-size.tar',
+      buildTar([
+        { name: 'sized.txt', data: 'pax sized\n', size: 0, paxSize: 10 },
+        { name: 'after.txt', data: 'after\n' },
+      ]),
+    );
+    const sized = await readTool({ path: tar, entry: 'sized.txt' });
+    expect(sized.isError).toBe(false);
+    expect(sized.text).toContain('pax sized');
+    const after = await readTool({ path: tar, entry: 'after.txt' });
+    expect(after.isError).toBe(false);
+    expect(after.text).toContain('after');
+  });
+
+  it('skips a symbolic link entry and keeps the entries around it readable', async () => {
+    const tar = writeArchive(
+      'links.tar',
+      buildTar([
+        { name: 'skipped-entry-target', type: '2' },
+        { name: 'real.txt', data: 'real\n' },
+      ]),
+    );
+    const listing = await readTool({ path: tar });
+    expect(listing.isError).toBe(false);
+    expect(listing.text).toContain('real.txt');
+    expect(listing.text).not.toContain('skipped-entry-target');
+    const sibling = await readTool({ path: tar, entry: 'real.txt' });
+    expect(sibling.isError).toBe(false);
+    expect(sibling.text).toContain('real');
+  });
+
+  it('does not list a global pax header, only the entries after it', async () => {
+    const tar = writeArchive(
+      'global-pax.tar',
+      buildTar([
+        { name: 'pax_global_header', type: 'g', data: paxRecord('comment', 'shared').toString('utf8') },
+        { name: 'kept.txt', data: 'kept\n' },
+      ]),
+    );
+    const listing = await readTool({ path: tar });
+    expect(listing.isError).toBe(false);
+    expect(listing.text).toContain('kept.txt');
+    expect(listing.text).not.toContain('pax_global_header');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -475,40 +580,6 @@ describe('archive_read on zip archives: ZIP64 records and local headers', () => 
     expect(result.isError).toBe(true);
     expect(result.text).toMatch(/per-entry limit/);
   }, 60_000);
-
-  it('lists a tar with an entry over the per-entry limit, reads its small siblings, and refuses only the big entry', async () => {
-    // The same as zip: the limit applies when the entry is read, so one large file does not hide the rest of the archive.
-    const big = writeArchive(
-      'header-over-limit.tar',
-      buildTar([
-        { name: 'big.bin', data: '\0'.repeat(17 * 1024 * 1024) },
-        { name: 'small.txt', data: 'small\n' },
-      ]),
-    );
-    const listing = await readTool({ path: big });
-    expect(listing.isError).not.toBe(true);
-    expect(listing.text).toContain('small.txt');
-    const small = await readTool({ path: big, entry: 'small.txt' });
-    expect(small.isError).not.toBe(true);
-    expect(small.text).toContain('small');
-    const bigRead = await readTool({ path: big, entry: 'big.bin' });
-    expect(bigRead.isError).toBe(true);
-    expect(bigRead.text).toMatch(/per-entry limit/);
-  });
-
-  it('treats a regular tar entry whose name ends in a slash as a directory, as zip does', async () => {
-    const tar = writeArchive(
-      'slash-dir.tar',
-      buildTar([
-        { name: 'src/', data: '' },
-        { name: 'src/index.ts', data: 'x\n' },
-      ]),
-    );
-    // A directory is listed: its contents show, and it is not read as an empty file.
-    const result = await readTool({ path: tar, entry: 'src' });
-    expect(result.isError).not.toBe(true);
-    expect(result.text).toContain('index.ts');
-  });
 
   it('refuses an entry whose local CRC differs from the central directory', async () => {
     const crcBad = writeArchive('crc-mismatch.zip', buildZip([{ name: 'x.txt', data: 'z\n', localCrc: 0x12345678 }]));
