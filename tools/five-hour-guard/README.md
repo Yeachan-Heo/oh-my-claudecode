@@ -168,7 +168,7 @@ has no execute bit. Each test that is skipped there is skipped whole, except whe
 reason is in the test's skip line or in the comment above it.
 
 The counts below are lines of the source at this commit; they change with the tests. To count them again, run
-`git grep -c "skipIf(IS_WINDOWS)"`, `git grep -c "skipIf(!IS_WINDOWS)"`, `git grep -c "if (!IS_WINDOWS)"` and `git grep -c "process.platform === 'win32'"` in `tests/tools`.
+`git grep -c "skipIf(IS_WINDOWS)"`, `git grep -c "skipIf(!IS_WINDOWS)"`, `git grep -c "if (!IS_WINDOWS)"` and `git grep -c "process.platform === 'win32'" -- tests/tools/five-hour-guard.test.ts`, which counts the lines of that file (other test files of `tests/tools` use the same expression for other purposes).
 
 - `five-hour-guard.test.ts`: 60 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each of its 2 rows),
   9 `it.skipIf(process.platform === 'win32')` tests (listed below), 15 `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and 3 `if (!IS_WINDOWS)` blocks inside tests that run on Windows.
@@ -206,11 +206,11 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need (the g
 
 The groups above are the 60 lines. The following are not in them.
 
-- The 9 `it.skipIf(process.platform === 'win32')` tests of the guard file, at the lines 6308, 6333, 6355, 6384, 6402, 6458, 6511, 6534 and 6616
+- The 9 `it.skipIf(process.platform === 'win32')` tests of the guard file, at the lines 6309, 6334, 6356, 6385, 6403, 6459, 6512, 6535 and 6617
   (the line numbers change with the tests; `git grep -n "process.platform === 'win32'" tests/tools` lists them). Eight of them look a program up on
   the default search path of the system: `command -p`, or an `env` that clears PATH (`-i`, `-iu PATH`, `-u PATH`, `--ignore-e...`, `-u` with a name
   that a parameter gives). The tests replace that path in the process of the guard through `os.confstr('CS_PATH')`, a POSIX call, so the
-  lookup on the default path is not tested on Windows by these tests. The ninth (the pattern through a link, the line 6616) names a symbolic link made with `symlinkSync`, as the
+  lookup on the default path is not tested on Windows by these tests. The ninth (the pattern through a link, the line 6617) names a symbolic link made with `symlinkSync`, as the
   "Symbolic links" group does. None of the nine states a reason in its skip line; this list is the reason.
 - The 15 `it.skipIf(!IS_WINDOWS)` tests run only on Windows: the drive letter, the Git Bash form (in a PATH, in a word of a command and after a `cd`), the `;` separator of a PATH, the name `Path` of the PATH in settings.json, the Git Bash `/tmp` path and the colon of an NTFS stream.
 - Inside tests that run on every system, some words of a loop are left out on Windows: `|audit` and `>audit` (NTFS forbids `|` and `>` in a file name; the test "a quoted word that starts with an operator character"), and in the test "a Bash quote $'...' (and $"...")" the `\u` escape (1 word), which Bash makes in its own locale (not UTF-8 on the Windows runner, so the byte escape of the same word runs), and a newline and a backslash (2 words), which NTFS does not take in a file name and where a backslash is a separator.
