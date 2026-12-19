@@ -1237,6 +1237,13 @@ describe('/dev guard: a text the tokenizer cannot read to its end is refused', (
     expect(high.reason).toContain('ambiguous here-document delimiter to inspect');
   });
 
+  it('reads the /dev write in a substitution that follows a newline after a here-document opened on the line before', () => {
+    // The apostrophe of the outer body hides the write from the splitter. The newline inside $( ) reads no body, so rm is a command of the substitution.
+    const result = check("cat <<A\nit's\nA\ncat <<EOF $(echo a\nrm -f /dev/sda)\nx\nEOF\n");
+    expect(result).toMatchObject({ decision: 'deny', checks: ['dev-path'] });
+    expect(result.reason).toMatch(/\/dev\/sda/);
+  });
+
   it('refuses a redirection operator that a backslash-newline splits, and a join before a here-document delimiter', () => {
     // '>' and '|' are the clobber '>|' for bash, which writes /dev/sda: the lexer reads two operators, so the text is refused whole.
     const clobber = check('echo x >\\\n|/dev/sda\n');
