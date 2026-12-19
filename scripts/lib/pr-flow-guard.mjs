@@ -11,16 +11,23 @@ import { ansiValue, RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, wordVa
 const UNREADABLE = 'command that cannot be read';
 const MERGE = 'gh pr merge';
 const PUSH = 'git push outside the worker branch';
+const PUSH_AFTER_CHANGE = 'git push in the same command as a directory or repository change (split the push into its own command)';
+const PUSH_AFTER_BRANCH = 'git push in the same command as a branch change (split the push into its own command)';
 const MAX_DEPTH = 8;
 const PUSH_REMOTE = 'origin';
 // Git global options that take a value in the next word (the `=` forms carry it inline).
 const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
 // Git global options that change the repository or its configuration: a push with one of them is refused.
 const GIT_REDIRECT_OPTIONS = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'];
-// A command text with one of these changes the directory or the repository the push runs in, beyond what the hook call sees.
-const REDIRECTING_TEXT = /\b(?:cd|pushd|popd)\b|\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG\w*)\b/;
+// A simple command that changes the directory or the repository a push runs in, beyond what the hook call sees: a cd, and a GIT_ repository
+// variable set as an assignment or exported. Checked on the words of each command, so quoted text does not count.
+const DIRECTORY_COMMANDS = new Set(['cd', 'pushd', 'popd']);
+const REDIRECT_VARIABLE = /^GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG\w*)=/;
+const EXPORTERS = new Set(['export', 'declare', 'typeset', 'local', 'readonly']);
 // Git subcommands that can move HEAD or a branch. A push in the same command runs after them, so the branch read at the hook is not the one pushed.
-const BRANCH_MOVING = new Set(['checkout', 'switch', 'reset', 'rebase', 'merge', 'pull', 'am', 'cherry-pick', 'revert', 'branch', 'update-ref', 'symbolic-ref', 'worktree']);
+const BRANCH_MOVING = new Set(['checkout', 'switch', 'reset', 'rebase', 'merge', 'pull', 'am', 'cherry-pick', 'revert', 'update-ref', 'symbolic-ref', 'worktree']);
+// `git branch` moves or renames a branch only with one of these options. A listing, the creation of a branch and --show-current leave HEAD alone.
+const BRANCH_CHANGE_OPTIONS = new Set(['-m', '-M', '--move', '-c', '-C', '--copy', '-d', '-D', '--delete', '-f', '--force', '-u', '--set-upstream-to', '--unset-upstream']);
 // Push options that take a value in the next word.
 const PUSH_VALUE_OPTIONS = new Set(['--push-option', '-o', '--receive-pack', '--exec']);
 // Push options that can rewrite or delete a remote branch, send more than the worker branch, or name another remote.
@@ -126,8 +133,12 @@ function redirectsRepository(flag) {
   return GIT_REDIRECT_OPTIONS.some((option) => flag === option || (option.startsWith('--') && flag.startsWith(`${option}=`)));
 }
 
+function branchMoves(args) {
+  return args.some((arg) => BRANCH_CHANGE_OPTIONS.has(arg) || arg.startsWith('--set-upstream-to=') || /^-[A-Za-z]*[mMcCdDfu]/.test(arg));
+}
+
 function checkGit(words, ctx, out) {
-  let repoRedirect = ctx.redirected === true;
+  let repoRedirect = false;
   let j = 0;
   while (j < words.length && words[j].text.startsWith('-')) {
     const flag = words[j].text;
@@ -139,9 +150,10 @@ function checkGit(words, ctx, out) {
     out.push(UNREADABLE);
     return;
   }
-  if (BRANCH_MOVING.has(words[j].text)) ctx.scan.branchMoved = true;
-  if (words[j].text === 'push') {
-    const args = words.slice(j + 1).map((w) => w.text);
+  const subcommand = words[j].text;
+  const args = words.slice(j + 1).map((w) => w.text);
+  if (BRANCH_MOVING.has(subcommand) || (subcommand === 'branch' && branchMoves(args))) ctx.scan.branchMoved = true;
+  if (subcommand === 'push') {
     if (repoRedirect || !pushAllowed(args, ctx)) out.push(PUSH);
     else ctx.scan.allowedPushes += 1;
   }
@@ -209,6 +221,10 @@ function checkWords(tokens, src, ctx, out, depth) {
     return;
   }
   const name = basename(command.text);
+  if (DIRECTORY_COMMANDS.has(name) || words.slice(0, i).some((w) => REDIRECT_VARIABLE.test(w.text))
+    || (EXPORTERS.has(name) && rest.some((w) => REDIRECT_VARIABLE.test(w.text)))) {
+    ctx.scan.redirected = true;
+  }
   if (name === 'git') checkGit(rest, ctx, out);
   else if (name === 'gh') checkGh(rest, ctx, out);
   else if (name === 'eval') scanText(rest.map((w) => w.text).join(' '), ctx, out, depth + 1);
@@ -260,11 +276,16 @@ function scanText(text, ctx, out, depth) {
 
 // The reason a command is refused under the PR flow, or null when every part of it is allowed.
 export function prFlowViolation(command, ctx) {
+  // A first pass finds whether the command changes the directory or the repository anywhere in it: a push after such a change does not
+  // run in the hook's directory. The second pass checks the pushes with that known.
+  const found = { branchMoved: false, allowedPushes: 0, redirected: false };
+  scanText(command, { ...ctx, scan: found }, [], 0);
   const out = [];
-  const scan = { branchMoved: false, allowedPushes: 0 };
-  scanText(command, { ...ctx, redirected: REDIRECTING_TEXT.test(command), scan }, out, 0);
+  const scan = { branchMoved: false, allowedPushes: 0, redirected: false };
+  scanText(command, { ...ctx, scan }, out, 0);
   // The branch is read once from the hook cwd: a push that runs after a command which moved HEAD or a branch would send another branch.
-  if (scan.branchMoved && scan.allowedPushes > 0) out.push(PUSH);
+  if (scan.branchMoved && scan.allowedPushes > 0) out.push(PUSH_AFTER_BRANCH);
+  if (found.redirected && scan.allowedPushes > 0) out.push(PUSH_AFTER_CHANGE);
   return out[0] ?? null;
 }
 
