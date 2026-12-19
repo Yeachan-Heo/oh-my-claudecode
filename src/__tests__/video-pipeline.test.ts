@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { splitTaskString } from '../cli/commands/team.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SKILL_DIR = join(REPO_ROOT, 'skills', 'video-pipeline');
@@ -147,10 +148,26 @@ describe('video-pipeline requirement check', () => {
     }
   });
 
-  it('routes the team through omc team api create-task with blocked_by dependencies', () => {
+  it('starts each phase with one numbered scope per worker, which the start splits into those scopes', () => {
     const text = readSkillFile('SKILL.md');
+    const start = text.slice(text.indexOf('### 5. Start'), text.indexOf('### 6.'));
+    const command = /omc team (\d+):claude:executor --json "([^"]*)"/.exec(start);
 
-    expect(text).toContain('create-task');
-    expect(text).toContain('blocked_by');
+    expect(command).not.toBeNull();
+    const launch = command![2];
+    expect(splitTaskString(launch).strategy).toBe('numbered');
+    expect(splitTaskString(launch).subtasks).toHaveLength(Number(command![1]));
+  });
+
+  it('creates no task after start and names no blocked_by: a worker that exits cannot pick one up', () => {
+    for (const file of ['SKILL.md', 'references/monitoring.md', 'references/role-archetypes.md', 'assets/brief.md.tmpl']) {
+      const text = readSkillFile(file);
+      expect(text, file).not.toContain('create-task');
+      expect(text, file).not.toContain('blocked_by');
+    }
+  });
+
+  it('does not tell a worker that its role file is named by a task it may never receive', () => {
+    expect(readSkillFile('SKILL.md')).not.toContain('Your task names your role file');
   });
 });

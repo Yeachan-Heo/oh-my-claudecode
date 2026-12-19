@@ -177,7 +177,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
   const proxyPort = (c) => Number(readFileSync(join(c.stateDir, 'proxy.port'), 'utf8'));
   const counters = (c) => JSON.parse(readFileSync(join(c.stateDir, 'counters.json'), 'utf8'));
 
-  function request(c, { method = 'POST', path = '/v1/messages', body } = {}) {
+  function request(c, { method = 'POST', path = '/v1/messages', body, headers = {} } = {}) {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     return new Promise((done, reject) => {
       const req = http.request({
@@ -188,6 +188,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
         headers: {
           authorization: `Bearer ${CLIENT_CREDENTIAL}`,
           'content-type': 'application/json',
+          ...headers,
           ...(payload === undefined ? {} : { 'content-length': Buffer.byteLength(payload) }),
         },
       }, (res) => {
@@ -518,5 +519,46 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(other.requests).toHaveLength(1);
     expect(other.requests[0].json.model).toBe('ref-b');
     expect(other.requests[0].headers.authorization).toBe('Bearer FAKE-KEY-OTHER-9876543210');
+  });
+
+  it('(15) two sessions with the same opening text keep their own advice: a tool_result request gets the advice of its own session only', async () => {
+    const c = await startMoa('m15');
+    c.fake.override = (req, json) => {
+      if (!['ref-a', 'ref-b'].includes(json.model)) return null;
+      const text = `answer from ${json.model} for ${req.headers['x-claude-code-session-id']}`;
+      return { status: 200, body: { ...message(json.model), content: [{ type: 'text', text }] } };
+    };
+    const sessionA = { 'x-claude-code-session-id': 'session-a' };
+    const sessionB = { 'x-claude-code-session-id': 'session-b' };
+    await request(c, { headers: sessionA, body: moaBody('claude-moa-duo', [user('continue')]) });
+    await request(c, { headers: sessionB, body: moaBody('claude-moa-duo', [user('continue')]) });
+
+    const before = c.fake.requests.length;
+    const messages = [user('continue'), toolUse('t1'), toolResult('t1')];
+    const res = await request(c, { headers: sessionA, body: moaBody('claude-moa-duo', messages) });
+    expect(res.status).toBe(200);
+    expect(c.fake.requests.length - before).toBe(1);
+    const agg = c.fake.requests.at(-1).json;
+    expect(agg.model).toBe('agg');
+    const advice = agg.messages.at(-1).content.at(-1).text;
+    expect(advice).toContain('answer from ref-a for session-a');
+    expect(advice).not.toContain('session-b');
+  });
+
+  it('(16) without a session header nothing is shared: two requests with the same opening text each run their references', async () => {
+    const c = await startMoa('m16');
+    await request(c, { body: moaBody('claude-moa-duo', [user('continue')]) });
+    await request(c, { body: moaBody('claude-moa-duo', [user('continue')]) });
+    expect(c.fake.requests.filter(isRef)).toHaveLength(4);
+  });
+
+  it('(17) the docs name the switch, the claude-moa- ids, the preset fields and omc moa list', () => {
+    const providerDoc = readFileSync(fileURLToPath(new URL('../../../docs/PROVIDER-WORKERS.md', import.meta.url)), 'utf8');
+    expect(providerDoc).toContain('## Mixture of agents');
+    for (const term of ['OMC_MOA=1', 'claude-moa-', 'reference_models', 'aggregator', 'fanout', 'omc moa list']) {
+      expect(providerDoc, term).toContain(term);
+    }
+    const reference = readFileSync(fileURLToPath(new URL('../../../docs/REFERENCE.md', import.meta.url)), 'utf8');
+    expect(reference).toContain('omc moa list');
   });
 });

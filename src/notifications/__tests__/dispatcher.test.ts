@@ -1354,6 +1354,19 @@ describe("dispatchNotifications", () => {
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   });
 
+  it("platforms keeps Feishu out unless it is listed", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      feishu: { enabled: true },
+      webhook: { enabled: true, url: "https://hooks.example.test/x" },
+    };
+    const webhookOnly = await dispatchNotifications(config, "session-end", basePayload, undefined, ["webhook"]);
+    expect(webhookOnly.results.map((r) => r.platform)).toEqual(["webhook"]);
+
+    const none = await dispatchNotifications(config, "session-end", basePayload, undefined, []);
+    expect(none.results).toEqual([]);
+  });
+
   it("completes within timeout when sends resolve quickly", async () => {
     const config: NotificationConfig = {
       enabled: true,
