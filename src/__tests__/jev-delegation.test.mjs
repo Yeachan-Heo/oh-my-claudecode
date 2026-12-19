@@ -170,7 +170,10 @@ describe('delegation point: Agent hook', { timeout: 180_000 }, () => {
       socket.on('close', () => sockets.delete(socket));
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    SERVER_CLOSERS.push(() => new Promise((resolve) => server.close(resolve)));
+    SERVER_CLOSERS.push(() => new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    }));
     port = server.address().port;
     const root = tempDir();
     world = { home: join(root, 'home'), project: join(root, 'proj'), logs: join(root, 'logs') };
