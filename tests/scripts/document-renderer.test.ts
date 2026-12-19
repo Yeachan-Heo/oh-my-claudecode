@@ -179,10 +179,11 @@ describe('document-renderer.mjs: templates and the omc docs export fallback', ()
 });
 
 // The shell block of SKILL.md that locates the script and runs it: the only fenced block that names the script.
+// The steps of SKILL.md are list items, so their fences and block lines are indented by three spaces: the indentation is removed.
 function locatorBlock(): string {
-  const block = [...SKILL_MD.matchAll(/```bash\n([\s\S]*?)\n```/g)].map((m) => m[1]).find((b) => b.includes('document-renderer.mjs'));
+  const block = [...SKILL_MD.matchAll(/```bash\n([\s\S]*?)\n\s*```/g)].map((m) => m[1]).find((b) => b.includes('document-renderer.mjs'));
   if (block === undefined) throw new Error('SKILL.md has no shell block for the script');
-  return block;
+  return block.replace(/^ {3}/gm, '');
 }
 
 // Runs the locator block the way the host gives it: `${CLAUDE_SKILL_DIR}` substituted with the skill directory (host), or left
@@ -264,6 +265,8 @@ describe('document-renderer.mjs: a template the builtin export cannot apply', ()
 });
 
 describe('document-renderer.mjs: the saved choice is read from the nearest .git only', () => {
+  // house:slides is advertised, so a read of the saved choice would select it (selection config). Without the saved choice no
+  // pptx candidate is advertised (discovery matches names ending in :pptx) and the builtin export is selected.
   it('a .omc-workspace marker above a sub-repo does not supply its saved choice', () => {
     const ws = tempDir();
     write(join(ws, '.omc-workspace'), '{}');
@@ -272,7 +275,7 @@ describe('document-renderer.mjs: the saved choice is read from the nearest .git 
     mkdirSync(join(repo, '.git'), { recursive: true });
     const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], repo);
     expect(r.status).toBe(0);
-    expect(json(r)).toMatchObject({ skill: 'house:slides', selection: 'discovered' });
+    expect(json(r)).toMatchObject({ renderer: 'omc-docs-export', selection: 'builtin' });
   });
 
   it('a linked worktree (a .git file) does not read the saved choice of its main checkout', () => {
@@ -283,7 +286,7 @@ describe('document-renderer.mjs: the saved choice is read from the nearest .git 
     write(join(worktree, '.git'), `gitdir: ${join(main, '.git')}\n`);
     const r = run(['--format', 'pptx', '--available-skill', 'house:slides', 'notes.md'], worktree);
     expect(r.status).toBe(0);
-    expect(json(r)).toMatchObject({ skill: 'house:slides', selection: 'discovered' });
+    expect(json(r)).toMatchObject({ renderer: 'omc-docs-export', selection: 'builtin' });
   });
 });
 
