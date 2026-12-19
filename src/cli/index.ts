@@ -1982,6 +1982,33 @@ program
     }
   });
 
+const attention = program
+  .command('attention')
+  .description('List the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1)')
+  .option('--json', 'Print the queue as JSON')
+  .option('--all', 'Keep the items of every directory, not only this one')
+  .addOption(new Option('--refresh-cache', 'Write the HUD cache and print nothing').hideHelp())
+  .action(async (options) => {
+    const { attentionCommand } = await import('./commands/attention.js');
+    const result = await attentionCommand({
+      json: options.json ?? false,
+      all: options.all ?? false,
+      refreshCache: options.refreshCache ?? false,
+    });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
+attention
+  .command('reply <sessionId> <text...>')
+  .description('Send a reply into the panel of a session that waits for you')
+  .action(async (sessionId: string, words: string[]) => {
+    const { attentionReply } = await import('./commands/attention.js');
+    const result = await attentionReply(sessionId, words.join(' '));
+    console.log(result.stdout);
+    process.exitCode = result.code;
+  });
+
 program
   .command('mission-board')
   .description('Render the opt-in mission board snapshot for the current workspace')
