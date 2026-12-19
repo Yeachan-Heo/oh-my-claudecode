@@ -26,7 +26,7 @@ function ruleProblem(rule) {
     return 'require must be strict or explicit_no_blind_retry';
   }
   const needsAuthorization = rule.require === 'explicit_no_blind_retry';
-  if (needsAuthorization && typeof rule.owner_authorization_ref !== 'string') {
+  if (needsAuthorization && (typeof rule.owner_authorization_ref !== 'string' || rule.owner_authorization_ref === '')) {
     return 'explicit_no_blind_retry needs owner_authorization_ref';
   }
   if (!needsAuthorization && rule.owner_authorization_ref !== undefined) {
@@ -90,7 +90,7 @@ function inputText(value) {
  */
 export function findProtectedRule(rules, toolName, toolInput) {
   const text = inputText(toolInput);
-  return rules.find((rule) => rule.tool === toolName && (rule.match === '*' || text.toLowerCase().includes(rule.match.toLowerCase())));
+  return rules.find((rule) => rule.tool === toolName && (rule.match === '*' || text.includes(rule.match)));
 }
 
 /**
@@ -114,5 +114,5 @@ export function isEffectRulesWrite(toolName, toolInput) {
 
 /** Tools whose effect cannot be checked from the call itself: shell commands and MCP calls. */
 export function isGuardedToolName(toolName) {
-  return SHELL_TOOLS.has(toolName);
+  return SHELL_TOOLS.has(toolName) || toolName.startsWith('mcp__');
 }
