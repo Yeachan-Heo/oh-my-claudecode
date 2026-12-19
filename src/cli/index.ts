@@ -56,6 +56,7 @@ import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
+import { publicCheckCommand } from './commands/public-check.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
@@ -1472,6 +1473,24 @@ capabilitiesCmd
   .action(async (options) => {
     const exitCode = await capabilitiesCheckCommand(options);
     process.exit(exitCode);
+  });
+
+program
+  .command('public-check')
+  .description('Report private text (credentials, local paths, organization markers) in tracked, staged or ranged content')
+  .addHelpText('after', `
+Exit codes: 0 clean, 1 findings, 2 error.
+
+Examples:
+  $ omc public-check
+  $ omc public-check --staged --json
+  $ omc public-check --range origin/main`)
+  .option('--tracked', 'Scan tracked files (default)')
+  .option('--staged', 'Scan the added lines of the staged diff')
+  .option('--range <rev>', 'Scan the added lines of the diff against a revision')
+  .option('--json', 'Output as JSON')
+  .action((options) => {
+    process.exit(publicCheckCommand(options));
   });
 
 /**
