@@ -1,12 +1,13 @@
 /**
- * Sandbox registry: `.omc/state/sandbox/registry.json`.
+ * Sandbox registry: `.omc/state/sandbox/registry-<key>.json`, one file per repository (see registryPathFor).
  *
  * Snapshots are held by holder tokens: the parent holds the snapshot once it is taken, and each branch holds it
  * while it lives. A snapshot goes when its last holder is dropped, so one branch leaving never removes a snapshot
- * another holder still uses. The file is rewritten whole, through a temporary file and a rename.
+ * another holder still uses. The file is rewritten whole, through a temporary file and a rename. The caller holds the
+ * registry lock around each read-modify-write.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
 import {
   SandboxError,
@@ -44,17 +45,60 @@ export interface SandboxRegistry {
   branches: Record<string, BranchRecord>;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Checks the fields the provider reads, so a damaged file fails with a clear error instead of a crash later. */
+function isRegistryShape(value: unknown): value is SandboxRegistry {
+  if (!isRecord(value) || !isRecord(value.snapshots) || !isRecord(value.branches)) return false;
+  const snapshotsValid = Object.values(value.snapshots).every(
+    (record) =>
+      isRecord(record) &&
+      isRecord(record.descriptor) &&
+      Array.isArray(record.holders) &&
+      record.holders.every((holder) => typeof holder === 'string'),
+  );
+  const branchesValid = Object.values(value.branches).every(
+    (branch) =>
+      isRecord(branch) &&
+      typeof branch.branch_isolation_id === 'string' &&
+      typeof branch.provider_id === 'string' &&
+      typeof branch.snapshot_id === 'string' &&
+      typeof branch.snapshot_ref === 'string' &&
+      typeof branch.location === 'string',
+  );
+  return snapshotsValid && branchesValid;
+}
+
 export function readRegistry(path: string): SandboxRegistry {
   if (!existsSync(path)) return { snapshots: {}, branches: {} };
-  const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<SandboxRegistry>;
-  return { snapshots: parsed.snapshots ?? {}, branches: parsed.branches ?? {} };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    throw new SandboxError('registry_invalid', `sandbox registry ${path} is not valid JSON (${(error as Error).message}); fix or remove it`);
+  }
+  if (!isRegistryShape(parsed)) {
+    throw new SandboxError('registry_invalid', `sandbox registry ${path} has an unexpected shape; fix or remove it`);
+  }
+  return parsed;
 }
 
 export function writeRegistry(path: string, registry: SandboxRegistry): void {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(registry, null, 2)}\n`);
-  renameSync(temporary, path);
+  try {
+    writeFileSync(temporary, `${JSON.stringify(registry, null, 2)}\n`);
+    renameSync(temporary, path);
+  } catch (error) {
+    try {
+      unlinkSync(temporary);
+    } catch {
+      // Never written, or already gone: the error to report is the write's.
+    }
+    throw error;
+  }
 }
 
 /**
