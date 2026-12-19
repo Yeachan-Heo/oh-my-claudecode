@@ -3,7 +3,6 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OMC_HUD_UNBUILT_VERSION_ENV } from '../../lib/env-vars.js';
-import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import type { TodoItem } from '../../hud/types.js';
 
 function makeStdin(
@@ -203,9 +202,10 @@ describe('HUD watch mode initialization', () => {
       resolveTranscriptPath: vi.fn((transcriptPath?: string) => transcriptPath),
       getOmcRoot: vi.fn(() => '/tmp/worktree/.omc'),
       resolveSessionStatePaths: vi.fn(
-        (_name: string, sessionId: string | undefined, root: string, options: { fileName: string }) => ({
-          effectiveWrite: `${root}/.omc/state/${sessionId ? `sessions/${sessionId}/` : ''}${options.fileName}`,
-        }),
+        (_name: string, sessionId: string | undefined, root: string, options: { fileName: string }) => {
+          const path = `${root}/.omc/state/${sessionId ? `sessions/${sessionId}/` : ''}${options.fileName}`;
+          return { sessionScoped: path, effectiveWrite: path };
+        },
       ),
       withWorktreePathRenderScope: vi.fn((callback: () => unknown) => callback()),
     }));
@@ -279,8 +279,7 @@ describe('HUD watch mode initialization', () => {
         session_id: sessionId,
         cost: { total_cost_usd: 1.5 },
       }) as ReturnType<typeof makeStdin>;
-    const statePath = () =>
-      resolveSessionStatePaths('hud-cost', sessionId, cwdDir, { fileName: 'hud-cost.json' }).sessionScoped;
+    const statePath = () => join(cwdDir, '.omc', 'state', 'sessions', sessionId, 'hud-cost.json');
 
     beforeEach(() => {
       cwdDir = mkdtempSync(join(tmpdir(), 'omc-hud-cost-'));

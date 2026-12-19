@@ -185,16 +185,17 @@ describe('updateCostForecast across HUD reads', () => {
   });
 
   it('flags a forecast over the ceiling and not one under it', () => {
+    // Forecast 1.75: 1.00 spent, 0.25 per step over the 3 steps left.
     read(0.4, 1);
     read(0.9, 2);
-    expect(read(1.0, 2, settings({ ceilingCents: 200 }))).toMatchObject({ overCeiling: true });
+    expect(read(1.0, 2, settings({ ceilingCents: 150 }))).toMatchObject({ forecastCents: 175, overCeiling: true });
     expect(read(1.0, 2, settings({ ceilingCents: 300 }))).toMatchObject({ overCeiling: false });
   });
 
   it('suggests a cheaper model only when the forecast passes the threshold', () => {
     read(0.4, 1);
     read(0.9, 2);
-    expect(read(1.0, 2, settings({ thresholdCents: 200 }))).toMatchObject({ suggestCheaperModel: true });
+    expect(read(1.0, 2, settings({ thresholdCents: 150 }))).toMatchObject({ suggestCheaperModel: true });
     expect(read(1.0, 2)).toMatchObject({ suggestCheaperModel: false });
   });
 
