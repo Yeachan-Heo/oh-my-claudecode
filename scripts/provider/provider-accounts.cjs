@@ -8,10 +8,11 @@
 // a separate terminal. There, add prints one command that reads the token without echo into a 0600 file and then adds the
 // account, so the token never passes through an argument or the output.
 // Selector: the session of CLAUDE_CODE_SESSION_ID inside a session, --session <id> in a terminal. A session takes no --session.
-// enable and disable change the settings copy of a session that the launcher started: they add the account keys to it or remove
-// them. The copy holds the client token, so only a copy under the accounts settings directory is accepted.
+// enable and disable change the settings copy of a session that the launcher started: they add the account keys and the guard hook to it or remove
+// them. The copy holds the client token, so only a copy under the accounts settings directory is accepted; its path is printed (the resume command
+// names it), its content never is.
 'use strict';
-const { existsSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs');
+const { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } = require('node:fs');
 const { dirname, join, resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 const { EXIT } = require('./lib/vocab.cjs');
@@ -29,10 +30,10 @@ hardenWindowsExeSearch();
 // The result of the live probe of a running session that is started with a settings file and is given the file again. The
 // closing result is in effect: enable writes nothing and prints the command that resumes the session through the launcher.
 // Set this to true only when a live session shows that a rewritten settings file is applied again; then enable writes the
-// account keys and disable removes them.
+// account keys and disable removes them. Either way disable changes the copy only, so a session that runs keeps its settings.
 const ENABLE_IN_RUNNING_SESSION = false;
-// The env keys that the launcher writes into a session settings copy (settingsLib.addAccountsSession).
-const ACCOUNT_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_GUARD'];
+// The guard hook that the launcher writes into a session settings copy is the one of this package.
+const GUARD_PATH = join(__dirname, 'provider-bash-guard.cjs');
 
 const NAME = 'provider-accounts';
 const USAGE = [
@@ -42,9 +43,10 @@ const USAGE = [
   '  auto [--session <id>]                 remove the pin of a session',
   '  reset <id>                            clear the benches of an account',
   '  next [--session <id>]                 print the account a session would get; change nothing',
-  'add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]   terminal only',
+  '  add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]   terminal only',
   '  remove <id>                           terminal only',
-  '  enable | disable --settings <file> [--session <id>]   the settings copy of a running session',
+  '  enable --settings <file> [--session <id>]   the settings copy of a running session (session: the terminal)',
+  '  disable --settings <file>             remove the account keys from the settings copy',
   'options: --profile <name> (or OMC_PROVIDER_PROFILE); --labels is for a terminal only',
 ].join('\n');
 
@@ -143,7 +145,9 @@ function storeCommand(profile, id, flags, tokenFile) {
 // The settings copy named by --settings: it must sit in the settings directory of the accounts state, never anywhere else.
 function settingsCopyOf(profile, env, file) {
   const copy = resolve(file);
-  if (dirname(copy) !== join(statePath(profile, env, 'accounts'), 'settings')) throw new UsageError('--settings must name a settings copy under the accounts state directory');
+  // Both sides are compared by their real paths (a symlinked state directory names the same place); a missing directory compares as written.
+  const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+  if (real(dirname(copy)) !== real(join(statePath(profile, env, 'accounts'), 'settings'))) throw new UsageError('--settings must name a settings copy under the accounts state directory');
   return copy;
 }
 
@@ -184,35 +188,17 @@ function addAccountKeys(profile, env, file) {
   const client = readClient(proxyDir(profile, env));
   if (!client) throw new Error('the account gateway is not running; start it first');
   const accountsDir = statePath(profile, env, 'accounts');
-  const keys = settingsLib.addAccountsSession({}, {
-    profile,
-    baseUrl: client.baseUrl,
-    port: client.port,
-    token: client.token,
-    accountsDir,
-    guardPath: join(__dirname, 'provider-bash-guard.cjs'),
-  }).env;
   return withAccountsLock(accountsDir, () => {
-    const current = readCopy(file);
-    const block = current.env && typeof current.env === 'object' && !Array.isArray(current.env) ? current.env : {};
-    for (const key of ACCOUNT_ENV_KEYS) block[key] = keys[key];
-    current.env = block;
-    writeCopy(file, current);
+    const full = settingsLib.addAccountsSession(readCopy(file), { profile, baseUrl: client.baseUrl, port: client.port, token: client.token, accountsDir, guardPath: GUARD_PATH });
+    writeCopy(file, full);
     return true;
   });
 }
 
-// Removes the account keys from the env block of the copy, under the accounts state lock. Other keys stay.
+// Removes the account keys and the guard hook from the copy, under the accounts state lock. Other keys and hooks stay.
 function removeAccountKeys(profile, env, file) {
   return withAccountsLock(statePath(profile, env, 'accounts'), () => {
-    const current = readCopy(file);
-    const block = current.env && typeof current.env === 'object' && !Array.isArray(current.env) ? current.env : {};
-    const present = ACCOUNT_ENV_KEYS.filter((key) => key in block);
-    if (present.length > 0) {
-      for (const key of present) delete block[key];
-      current.env = block;
-      writeCopy(file, current);
-    }
+    writeCopy(file, settingsLib.removeAccountsSession(readCopy(file), GUARD_PATH));
     return true;
   });
 }
@@ -325,6 +311,10 @@ function run(argv, env, options) {
       const file = settingsCopyOf(profile, env, flags.settings);
       if (command === 'disable') {
         removeAccountKeys(profile, env, file);
+        if (!(options.enableInRunningSession ?? ENABLE_IN_RUNNING_SESSION)) {
+          out('the settings copy no longer routes through the gateway; the running session keeps the gateway until it ends. A new session started with claude --settings <the copy> runs without the pool.\n');
+          return EXIT.OK;
+        }
         out('disabled\n');
         return EXIT.OK;
       }
@@ -332,7 +322,8 @@ function run(argv, env, options) {
         const session = selector();
         if (session === null) throw new UsageError('enable needs --session <id> in a terminal');
         const launcher = join(__dirname, 'provider-accounts-launch.cjs');
-        const resume = [`OMC_PROVIDER_PROFILE=${quote(profile.name)}`, quote(process.execPath), quote(launcher), '--resume', quote(session)].join(' ');
+        // The copy is named: the launcher rewrites it in place, so the resumed session keeps the user's settings (and no second copy or guard hook appears).
+        const resume = [`OMC_PROVIDER_PROFILE=${quote(profile.name)}`, quote(process.execPath), quote(launcher), '--resume', quote(session), '--settings', quote(file)].join(' ');
         out(`the running session keeps its settings; resume it through the launcher:\n${resume}\n`);
         return EXIT.OK;
       }

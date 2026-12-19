@@ -17,13 +17,14 @@ const { chmodSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSy
 const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { homedir } = require('node:os');
-const { basename, join, resolve } = require('node:path');
+const { basename, dirname, join, resolve } = require('node:path');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { ProfileError, loadProfile, statePath } = require('./lib/profile.cjs');
 const { configDirOf, isAnthropicUrl } = require('./lib/env.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const { proxyDir, readClient } = require('./lib/proxy-state.cjs');
+const { withAccountsLock } = require('./lib/accounts.cjs');
 
 // Variables that take precedence over the subscription login (an API key, an auth token, an OAuth token): removed from the child environment.
 const CREDENTIAL_VARIABLES = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'];
@@ -104,11 +105,15 @@ if (!claude) fail(127, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or 
 
 mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
 sweepSessionCopies();
-// The copy: a name for --settings built from the file name and a hash of its full path (two files with one name in different directories get two copies),
-// a per-process name without --settings.
-const copy = source
-  ? join(settingsDir, `${basename(source).replace(/\.json$/, '')}-${createHash('sha256').update(resolve(source)).digest('hex').slice(0, 12)}-accounts.json`)
-  : join(settingsDir, `session-${process.pid}.json`);
+// The copy: a copy that already sits in the settings directory (the resume command names it) is rewritten in place; a --settings file elsewhere gets a
+// name from its file name and a hash of its full path (two files with one name in different directories get two copies); without --settings the copy is
+// per process.
+const sourcePath = source ? resolve(source) : null;
+const copy = sourcePath !== null && dirname(sourcePath) === resolve(settingsDir)
+  ? sourcePath
+  : source
+    ? join(settingsDir, `${basename(source).replace(/\.json$/, '')}-${createHash('sha256').update(sourcePath).digest('hex').slice(0, 12)}-accounts.json`)
+    : join(settingsDir, `session-${process.pid}.json`);
 try {
   const full = settingsLib.addAccountsSession(settings, {
     profile,
@@ -118,8 +123,10 @@ try {
     accountsDir,
     guardPath: join(__dirname, 'provider-bash-guard.cjs'),
   });
-  writeFileSync(copy, `${JSON.stringify(full, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  chmodSync(copy, 0o600);
+  withAccountsLock(accountsDir, () => {
+    writeFileSync(copy, `${JSON.stringify(full, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    chmodSync(copy, 0o600);
+  });
 } catch (e) {
   fail(3, `cannot prepare the account settings (${e.message}); start aborted`);
 }
