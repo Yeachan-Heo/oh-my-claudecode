@@ -1,7 +1,7 @@
 /**
  * The debug session of the debug tool. One live session at a time. The session keeps what the tool reads back from
  * DAP events (the last stop, the program output, the breakpoints it has sent) and closes the adapter when it is
- * terminated, after 10 minutes without a tool call, or when the MCP server stops.
+ * terminated, after 10 minutes without a tool call, or in shutdownDebugSessions.
  */
 import { randomBytes } from 'crypto';
 import { DapClient, spawnDapClient, type DapEvent, type DapSpawnSpec } from './dap-client.js';
@@ -9,6 +9,8 @@ import { DapClient, spawnDapClient, type DapEvent, type DapSpawnSpec } from './d
 /** An idle session is closed after this long without a tool call. */
 export const IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 30 * 1000;
+/** How long a session waits for the adapter to answer disconnect before it stops the adapter anyway. */
+const DISCONNECT_TIMEOUT_MS = 2_000;
 /** The program output kept for the output action; older bytes are dropped first. */
 const MAX_OUTPUT_BYTES = 128 * 1024;
 
@@ -60,6 +62,7 @@ export class DebugSession {
   dataBreakpoints: DataBreakpoint[] = [];
   private outputChunks: string[] = [];
   private outputBytes = 0;
+  private disposing: Promise<void> | null = null;
 
   private constructor(adapter: string, cwd: string, client: DapClient) {
     this.id = randomBytes(4).toString('hex');
@@ -116,8 +119,23 @@ export class DebugSession {
     return this.outputChunks.join('');
   }
 
-  dispose(): void {
+  /**
+   * End the session: ask the adapter to disconnect, which ends a launched program and leaves an attached one running,
+   * then stop the adapter. Safe to call more than once.
+   */
+  dispose(): Promise<void> {
+    this.disposing ??= this.disconnect();
+    return this.disposing;
+  }
+
+  private async disconnect(): Promise<void> {
     this.state = 'terminated';
+    if (!this.client.isClosed) {
+      const terminateDebuggee = this.mode === 'launched';
+      await this.client
+        .request('disconnect', { terminateDebuggee }, DISCONNECT_TIMEOUT_MS)
+        .catch(() => undefined);
+    }
     this.client.dispose();
   }
 
@@ -161,23 +179,33 @@ export function assertNoLiveSession(): void {
   if (active.isLive) {
     throw new Error(`Debug session ${active.id} is still active. Terminate it before launching another.`);
   }
-  active.dispose();
+  void active.dispose();
   active = null;
 }
 
-/** Make `session` the current one and start the idle check. */
+/**
+ * Make `session` the current one and start the idle check.
+ * @throws Error when another session is live. `session` is closed then, so a racing launch cannot leak its adapter.
+ */
 export function setActiveSession(session: DebugSession): void {
+  if (active && active !== session) {
+    if (active.isLive) {
+      void session.dispose();
+      throw new Error(`Debug session ${active.id} is still active. Terminate it before launching another.`);
+    }
+    void active.dispose();
+  }
   active = session;
   if (!cleanupTimer) {
     cleanupTimer = setInterval(() => {
-      if (active && Date.now() - active.lastUsed > IDLE_TIMEOUT_MS) endSession(active);
+      if (active && Date.now() - active.lastUsed > IDLE_TIMEOUT_MS) void endSession(active);
     }, CLEANUP_INTERVAL_MS);
     cleanupTimer.unref();
   }
 }
 
 /** Close `session` and forget it if it is the current one. Safe to call more than once. */
-export function endSession(session: DebugSession): void {
+export async function endSession(session: DebugSession): Promise<void> {
   if (active === session) {
     active = null;
     if (cleanupTimer) {
@@ -185,10 +213,12 @@ export function endSession(session: DebugSession): void {
       cleanupTimer = null;
     }
   }
-  session.dispose();
+  await session.dispose();
 }
 
-/** Close the session and its adapter. The MCP server calls this when it stops. */
-export function shutdownDebugSessions(): void {
-  if (active) endSession(active);
+/**
+ * Close the current session and its adapter. Nothing on this branch calls it yet: PR 12 wires it to the MCP server's stop.
+ */
+export async function shutdownDebugSessions(): Promise<void> {
+  if (active) await endSession(active);
 }
