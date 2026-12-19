@@ -17,7 +17,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { recordTddFields, tddFieldsOfBash, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
+import { recordTddFields, tddFieldsOfBash, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -1399,7 +1399,7 @@ async function main() {
       try {
         const fields = toolName === 'Bash'
           ? tddFieldsOfBash(toolInput.command, { failed: isNonZeroExitWithOutput(clippedToolOutput) || detectBashFailure(clippedToolOutput) })
-          : (toolName === 'Write' || toolName === 'Edit') && !structuredWriteFailure ? tddFieldsOfWrite(data, directory) : [];
+          : TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse) ? tddFieldsOfWrite(data, directory) : [];
         if (fields.length > 0) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           recordTddFields(writePath, fields);

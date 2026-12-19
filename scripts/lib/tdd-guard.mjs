@@ -27,6 +27,9 @@ const MODES = new Map([
   ['always-strict', { strict: true, needsSkill: false }],
 ]);
 
+// The tools that write a file. The PreToolUse guard refuses them and the PostToolUse recorder sets the state for them, so both read this set.
+export const TDD_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+
 const WRITE_PATH_FIELDS = ['file_path', 'filePath', 'notebook_path', 'path', 'file'];
 const TEST_DIRS = new Set(['test', 'tests', '__tests__', 'spec', 'e2e', '__mocks__', 'fixtures']);
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java', '.kt', '.rb', '.php', '.cs', '.c', '.cc', '.cpp', '.h', '.hpp', '.swift', '.scala']);
@@ -106,7 +109,7 @@ export function tddWriteRefusal(mode, state) {
   return editIsCurrent ? null : ORDER_REFUSAL;
 }
 
-/** The state fields that a successful Write or Edit sets: `lastTestEditAt` when the path is a test file. */
+/** The state fields that a successful write (TDD_WRITE_TOOLS) sets: `lastTestEditAt` when the path is a test file. */
 export function tddFieldsOfWrite(data, cwd) {
   const rel = relativeWritePath(data, cwd);
   return rel !== null && isTestPath(rel) ? ['lastTestEditAt'] : [];

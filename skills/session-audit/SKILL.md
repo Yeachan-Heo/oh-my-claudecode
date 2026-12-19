@@ -5,7 +5,7 @@ argument-hint: "[focus text]"
 disable-model-invocation: true
 context: fork
 agent: oh-my-claudecode:critic
-allowed-tools: Bash(node */scripts/session-audit-bundle.mjs *)
+allowed-tools: Bash(node */scripts/session-audit-bundle.mjs --session *)
 disallowed-tools: Write, Edit, WebFetch, WebSearch, Agent
 ---
 

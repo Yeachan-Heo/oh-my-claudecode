@@ -4,7 +4,9 @@
 // The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
 // Each record gives one entry per content block:
 //   { ts, role, kind, tool, toolUseId, target, text, chars, usage, messageId, isSidechain, agent }
-// kind: 'user' (user text), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
+// kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
+// such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
+// written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
 // `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript, otherwise null.
 import { createReadStream } from 'node:fs';
@@ -43,6 +45,7 @@ export function entriesOf(record, agent = null) {
   const role = typeof message.role === 'string' ? message.role : (typeof record.type === 'string' ? record.type : null);
   const messageId = typeof message.id === 'string' ? message.id : null;
   const usage = isObject(message.usage) ? message.usage : null;
+  const meta = record.isMeta === true || record.isCompactSummary === true;
   const blocks = typeof message.content === 'string'
     ? [{ type: 'text', text: message.content }]
     : (Array.isArray(message.content) ? message.content : []);
@@ -51,7 +54,7 @@ export function entriesOf(record, agent = null) {
     if (!isObject(block)) continue;
     const base = { ts, role, tool: null, toolUseId: null, target: null, text: null, chars: 0, messageId, isSidechain, agent };
     if (block.type === 'text' && typeof block.text === 'string') {
-      entries.push({ ...base, kind: role === 'user' ? 'user' : 'text', text: block.text, chars: block.text.length });
+      entries.push({ ...base, kind: role === 'user' ? (meta ? 'meta' : 'user') : 'text', text: block.text, chars: block.text.length });
     } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
       entries.push({ ...base, kind: 'thinking' });
     } else if (block.type === 'tool_use') {

@@ -15,7 +15,7 @@ describe('session-audit skill', () => {
     expect(frontmatter).toMatch(/^disable-model-invocation: true$/m);
     expect(frontmatter).toMatch(/^context: fork$/m);
     expect(frontmatter).toMatch(/^agent: oh-my-claudecode:critic$/m);
-    expect(frontmatter).toMatch(/^allowed-tools: Bash\(node \*\/scripts\/session-audit-bundle\.mjs \*\)$/m);
+    expect(frontmatter).toMatch(/^allowed-tools: Bash\(node \*\/scripts\/session-audit-bundle\.mjs --session \*\)$/m);
     expect(frontmatter).not.toMatch(/Bash\(node \*\)/);
     expect(frontmatter).toMatch(/^disallowed-tools: Write, Edit, WebFetch, WebSearch, Agent$/m);
   });

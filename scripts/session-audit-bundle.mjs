@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Session audit bundle: the evidence an independent critic reads to check the premises of a session.
 //
-//   node scripts/session-audit-bundle.mjs --session <id> [--cwd <dir>] [--focus <text>] [--out <file>]
+//   node scripts/session-audit-bundle.mjs --session <id> [--cwd <dir>] [--focus <text>] [--child]
 //   node scripts/session-audit-bundle.mjs --transcript <file.jsonl> [...same options]
 //
 // The bundle holds the user requests, the tool calls with the start of their results, the subagent transcripts of the
@@ -108,7 +108,8 @@ export function workspaceOf(cwd) {
   };
 }
 
-// The user requests of the main session (subagent entries are not requests of the user).
+// The user requests of the main session: text the user typed. Subagent entries, and meta text (isMeta, the compact summary
+// written by the assistant), are not requests of the user.
 function requestsOf(entries) {
   const requests = [];
   let used = 0;
@@ -210,7 +211,7 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
 }
 
 function parseArgs(argv) {
-  const opts = { session: null, transcript: null, cwd: process.cwd(), focus: '', out: null, child: false };
+  const opts = { session: null, transcript: null, cwd: process.cwd(), focus: '', child: false };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = () => {
@@ -224,7 +225,6 @@ function parseArgs(argv) {
       case '--transcript': opts.transcript = value(); break;
       case '--cwd': opts.cwd = value(); break;
       case '--focus': opts.focus = value(); break;
-      case '--out': opts.out = value(); break;
       case '--child': opts.child = true; break;
       default: throw new UsageError(`unknown argument: ${flag}`);
     }
@@ -274,13 +274,12 @@ export async function writeAuditBundle(opts, env = process.env) {
 
   const cwd = resolve(opts.cwd);
   const auditDir = join(await resolveOmcStateRoot(cwd), 'audits', sessionId);
-  const bundlePath = opts.out ? resolve(opts.out) : join(auditDir, 'bundle.json');
+  const bundlePath = join(auditDir, 'bundle.json');
   const bundle = buildBundle({ entries, skippedLines, sessionId, cwd, focus: opts.focus });
   // Angle brackets as JSON escapes: a bundle line cannot close a tag of the prompt that wraps it.
   const text = `${JSON.stringify(bundle, null, 2).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')}\n`;
-  mkdirSync(dirname(bundlePath), { recursive: true, mode: 0o700 });
-  writeFileSync(bundlePath, text, { mode: 0o600 });
   mkdirSync(auditDir, { recursive: true, mode: 0o700 });
+  writeFileSync(bundlePath, text, { mode: 0o600 });
   writeFileSync(join(auditDir, 'pending.json'), `${JSON.stringify({ sessionId, controlToken: bundle.controlToken, bundlePath, ts: new Date().toISOString() })}\n`, { mode: 0o600 });
 
   return {
