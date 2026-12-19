@@ -313,6 +313,8 @@ console.log(`Cleaned ${cleaned} stale agents`);
 
 [MarginLab.ai](https://marginlab.ai) provides external performance tracking for Claude models:
 
+Today's Claude Code verdict and pass rate: [Claude Code tracker on MarginLab](https://marginlab.ai/trackers/claude-code/).
+
 - **SWE-Bench-Pro daily tracking**: Monitor Claude's performance on software engineering benchmarks
 - **Statistical significance testing**: Detect performance degradation with confidence intervals
 - **Historical trends**: Track Claude's capabilities over time
