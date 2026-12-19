@@ -8,10 +8,12 @@
 // stdout: JSON result. Exit: 0 ok, 1 no_quorum, 2 input error,
 // 3 invalid_panel, 4 unverified_panel.
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import process from 'node:process';
-import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 export const VERDICTS = ['APPROVE', 'REJECT', 'ABSTAIN', 'REVISE'];
 
@@ -97,6 +99,15 @@ function main(argv) {
   return STATUS_EXIT[result.status];
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Both sides are realpath'd: Node gives the main module its real path, while argv[1] keeps a symlink the user started it by.
+function isMain() {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   process.exitCode = main(process.argv.slice(2));
 }

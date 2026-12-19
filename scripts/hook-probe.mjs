@@ -8,14 +8,23 @@
  *
  * The event is {session_id, cwd, hook_event_name} plus, with --tool, {tool_name, tool_input}; --input is the tool input and
  * defaults to {}. The command is run with its arguments and no shell, so give it as argv: `-- node ./guard.mjs`.
- * Classes follow the host's exit codes: 0 allow, 2 block, any other code (or a signal) non_blocking_error. A hook that runs
- * past --timeout (default 30 s, a limit of the probe, not of the host) is killed and reported with timedOut true.
+ * Classes follow the host's exit codes: 0 allow, 2 block (on events that can block), any other code (or a signal)
+ * non_blocking_error. A hook that runs past --timeout (default 30 s, a limit of the probe, not of the host) is killed with
+ * the children it spawned and reported with timedOut true.
  * Exit status: 0 after a run, whatever the hook answered; 2 for a usage error, with the message on stderr.
  */
 import { spawn } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const DEFAULT_TIMEOUT_SECONDS = 30;
+const IS_POSIX = process.platform !== 'win32';
+// How long a hook's output may still arrive after the hook exits or is killed. A child the hook left behind can hold the
+// output pipes open, so the run cannot wait for them to close.
+const OUTPUT_GRACE_MS = 200;
 const USAGE =
   'usage: node scripts/hook-probe.mjs --event <name> [--tool <name> [--input <json object>]] [--timeout <seconds>] -- <command> [args...]\n';
 const RECOGNIZED_TOP_LEVEL = ['continue', 'suppressOutput', 'decision', 'reason', 'systemMessage', 'stopReason', 'hookSpecificOutput'];
@@ -26,6 +35,7 @@ const RECOGNIZED_SPECIFIC = [
   'updatedInput',
   'additionalContext',
   'updatedToolOutput',
+  'decision',
 ];
 
 class UsageError extends Error {}
@@ -72,7 +82,24 @@ function sampleEvent({ event, tool, toolInput }) {
   return data;
 }
 
-/** Runs the command with `stdinText` on stdin; settles once the process has exited (and its output has closed, unless killed). */
+/** Kills the hook and the children it spawned: on POSIX the hook leads its own process group (see runHook). */
+function killHook(child) {
+  if (IS_POSIX && child.pid) {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+      return;
+    } catch {
+      // the group is already gone; the direct child is checked below
+    }
+  }
+  child.kill('SIGKILL');
+}
+
+/**
+ * Runs the command with `stdinText` on stdin. Settles OUTPUT_GRACE_MS after the hook exits or is killed, or when its output
+ * closes, whichever comes first. A run that settles with output still open stops reading it and kills what the hook left
+ * running in its process group.
+ */
 function runHook(command, stdinText, timeoutMs) {
   return new Promise((resolve) => {
     const started = Date.now();
@@ -81,18 +108,31 @@ function runHook(command, stdinText, timeoutMs) {
     let timedOut = false;
     let exit = null;
     let spawnError = null;
+    let closed = false;
     let settled = false;
     let timer;
+    let grace;
     const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(grace);
+      if (!closed) {
+        killHook(child);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }
       resolve({ exit, timedOut, spawnError, stdout, stderr, durationMs: Date.now() - started });
     };
-    const child = spawn(command[0], command.slice(1), { stdio: ['pipe', 'pipe', 'pipe'] });
+    const settleSoon = () => {
+      clearTimeout(grace);
+      grace = setTimeout(finish, OUTPUT_GRACE_MS);
+    };
+    const child = spawn(command[0], command.slice(1), { stdio: ['pipe', 'pipe', 'pipe'], detached: IS_POSIX });
     timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      killHook(child);
+      settleSoon();
     }, timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -109,12 +149,12 @@ function runHook(command, stdinText, timeoutMs) {
       spawnError = error.message;
       finish();
     });
-    // 'exit' comes first; a killed hook can keep its output pipes open through its children, so it settles on 'exit'.
     child.on('exit', (code, signal) => {
       exit = { code, signal };
-      if (timedOut) finish();
+      settleSoon();
     });
     child.on('close', (code, signal) => {
+      closed = true;
       exit = { code, signal };
       finish();
     });
@@ -146,15 +186,16 @@ function report(run, options) {
   if (stdoutJson) {
     for (const key of Object.keys(parsed)) {
       if (RECOGNIZED_TOP_LEVEL.includes(key)) recognizedFields.push(key);
-      else warnings.push(`unrecognized field ${key}; the host ignores it`);
+      else warnings.push(`unrecognized field ${key}: not in the probe's known list; check the hooks reference`);
     }
     if (isPlainObject(parsed.hookSpecificOutput)) {
       for (const key of Object.keys(parsed.hookSpecificOutput)) {
         if (RECOGNIZED_SPECIFIC.includes(key)) recognizedFields.push(key);
-        else warnings.push(`unrecognized hookSpecificOutput field ${key}; the host ignores it`);
+        else warnings.push(`unrecognized hookSpecificOutput field ${key}: not in the probe's known list; check the hooks reference`);
       }
     }
   }
+  if (exitCode === 2) warnings.push(`exit 2 blocks only on events that can block; check the hooks reference for ${options.event}`);
   if (exitCode === 2 && stdoutJson) warnings.push('exit 2: the JSON on stdout is ignored; the reason must be on stderr');
   if (exitCode === 0 && trimmed !== '' && !stdoutJson) warnings.push('exit 0: stdout is not JSON; only some events read plain text from stdout');
   if (run.timedOut) warnings.push(`timed out after ${options.timeoutMs / 1000} s; the hook was killed`);
@@ -189,6 +230,15 @@ async function main(argv) {
   return 0;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Both sides are realpath'd: Node gives the main module its real path, while argv[1] keeps a symlink the user started it by.
+function isMain() {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   process.exitCode = await main(process.argv.slice(2));
 }
