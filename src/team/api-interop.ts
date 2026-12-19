@@ -1087,8 +1087,10 @@ export async function executeTeamApiOperation(
         if (transitionError !== undefined && typeof transitionError !== 'string') {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'error must be a string when provided' } };
         }
-        // Under the team PR flow a completed task reports its pull request on its own line.
-        if (to === 'completed' && process.env.OMC_TEAM_PR_FLOW === '1'
+        // Under the team PR flow a completed task reports its pull request on its own line. The flow is the team's stored
+        // decision, not this process's environment: the caller may run without the switch.
+        const prFlowTeam = (await teamReadConfig(teamName, cwd))?.pr_flow_base_branch !== undefined;
+        if (to === 'completed' && prFlowTeam
           && !(typeof transitionResult === 'string' && PR_RESULT_LINE.test(transitionResult))) {
           return { ok: false, operation, error: { code: 'invalid_input', message: 'result must contain PR: <url> in PR flow' } };
         }

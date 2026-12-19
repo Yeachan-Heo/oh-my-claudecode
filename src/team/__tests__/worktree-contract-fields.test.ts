@@ -86,7 +86,7 @@ describe('native worktree contract fields', () => {
     }
   });
 
-  it('preserves worktree_mode when normalizing a manifest-only team', async () => {
+  it('preserves worktree_mode and the PR flow base branch when normalizing a manifest-only team', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'omc-worktree-manifest-'));
     const restoreEnv = isolateFixtureRoot(cwd);
     const worker: WorkerInfo = {
@@ -130,6 +130,7 @@ describe('native worktree contract fields', () => {
       team_state_root: join(cwd, '.omc', 'state', 'team', 'demo-team'),
       workspace_mode: 'worktree',
       worktree_mode: 'detached',
+      pr_flow_base_branch: 'main',
       leader_pane_id: '%0',
       hud_pane_id: null,
       resize_hook_name: null,
@@ -144,6 +145,7 @@ describe('native worktree contract fields', () => {
       const readBack = await readTeamConfig('demo-team', cwd);
       expect(readBack?.workspace_mode).toBe('worktree');
       expect(readBack?.worktree_mode).toBe('detached');
+      expect(readBack?.pr_flow_base_branch).toBe('main');
       expect(readBack?.workers[0]).toMatchObject({
         worktree_repo_root: resolve(cwd),
         worktree_created: false,

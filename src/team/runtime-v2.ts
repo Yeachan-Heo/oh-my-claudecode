@@ -6637,6 +6637,12 @@ export async function startTeamV2(
       "PR flow excludes auto-merge: unset OMC_TEAM_PR_FLOW or drop autoMerge",
     );
   }
+  if (prFlow && process.env.OMC_TEAM_RESUME_BRANCH) {
+    // The PR flow guard allows pushes only to omc-team/<team>/<worker>, so a resumed branch could never publish.
+    throw new Error(
+      "OMC_TEAM_RESUME_BRANCH cannot be combined with OMC_TEAM_PR_FLOW=1: the worker could not push its branch",
+    );
+  }
   const prFlowBaseBranch = prFlow ? resolveLeaderBranch(leaderCwd) : undefined;
   if (prFlow && worktreeMode !== "named") {
     worktreeMode = "named";
