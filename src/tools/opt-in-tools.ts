@@ -33,7 +33,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip files.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list and conflict_resolve handle merge conflicts.',
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
-  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view reads merge requests, issues, files, pipelines and search.',
+  [TOOL_CATEGORIES.GITLAB]: 'gitlab: gitlab_view reads MRs, issues, files, pipelines, search.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph answers questions about the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
@@ -41,8 +41,8 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
-  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
-  [TOOL_CATEGORIES.X]: 'x: x_read reads an X post, profile or search through the xAI API.',
+  [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete publish files to public URLs.',
+  [TOOL_CATEGORIES.X]: 'x: x_read reads X posts, profiles or search via xAI.',
 };
 
 /**
