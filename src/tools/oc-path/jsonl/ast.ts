@@ -14,6 +14,8 @@ export type JsonlLine =
       readonly line: number;
       readonly value: JsoncValue;
       readonly raw: string;
+      /** The line holds a JSON value followed by more content; validate refuses it, resolve and find still read the value. */
+      readonly trailingInput?: true;
     }
   | { readonly kind: "blank"; readonly line: number; readonly raw: string }
   | { readonly kind: "malformed"; readonly line: number; readonly raw: string };

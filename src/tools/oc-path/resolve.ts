@@ -1,5 +1,5 @@
 /** Ported from openclaw extensions/oc-path/src/oc-path/resolve.ts (MIT License). */
-import type { AstItem, MdAst } from "./ast.js";
+import type { AstBlock, AstItem, MdAst } from "./ast.js";
 import type { OcPath } from "./oc-path.js";
 import {
   isOrdinalSeg,
@@ -29,7 +29,7 @@ export function resolveMdOcPath(ast: MdAst, path: OcPath) {
     return { kind: "root", node: ast } as const;
   }
 
-  const block = ast.blocks.find((b) => b.slug === unquoteSeg(path.section!).toLowerCase());
+  const block = findMdBlock(ast, path.section);
   if (block === undefined) {
     return null;
   }
@@ -70,4 +70,14 @@ export function resolveMdOcPath(ast: MdAst, path: OcPath) {
     return null;
   }
   return { kind: "item-field", node: item, value: item.kv.value } as const;
+}
+
+/** A section is addressed by its slug, or by `#N` (its position) when several sections share a slug. */
+function findMdBlock(ast: MdAst, section: string): AstBlock | undefined {
+  if (isOrdinalSeg(section)) {
+    const n = parseOrdinalSeg(section);
+    return n === null ? undefined : ast.blocks.at(n);
+  }
+  const slug = unquoteSeg(section).toLowerCase();
+  return ast.blocks.find((b) => b.slug === slug);
 }

@@ -35,6 +35,9 @@ function fail(message: string): ToolResult {
   return { content: [{ type: "text", text: message }], isError: true };
 }
 
+/** Strict decoder: a byte sequence that is not UTF-8 is refused, never replaced, so a write cannot alter it. The BOM is kept in the text. */
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 interface LoadedFile {
   readonly filePath: string;
   readonly raw: string;
@@ -52,7 +55,7 @@ function loadFile(file: string, kind: "jsonc" | "jsonl" | "yaml" | "md"): Loaded
   try {
     const stats = fstatSync(fd, { bigint: true });
     snapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
-    raw = readFileSync(fd, "utf-8");
+    raw = decodeUtf8(readFileSync(fd), file);
   } finally {
     closeSync(fd);
   }
@@ -75,7 +78,15 @@ function loadFile(file: string, kind: "jsonc" | "jsonl" | "yaml" | "md"): Loaded
   return { filePath, raw, snapshot, ast };
 }
 
-/** validate: a JSON or JSONC file must parse; a JSONL file must have no line that is not a JSON value; a YAML file must have no parse error. */
+function decodeUtf8(bytes: Buffer, file: string): string {
+  try {
+    return UTF8_STRICT.decode(bytes);
+  } catch {
+    throw new Error(`${file} is not valid UTF-8; it is left unchanged.`);
+  }
+}
+
+/** validate: a JSON or JSONC file must parse with nothing after its root value; a JSONL file must have no line that is not exactly one JSON value; a YAML file must have no parse error. */
 function validateFile(ast: OcAst, file: string): ToolResult {
   if (ast.kind === "md") {
     return text(`${file} is valid Markdown.`);
@@ -86,9 +97,16 @@ function validateFile(ast: OcAst, file: string): ToolResult {
   }
   if (ast.kind === "jsonl") {
     const bad = ast.lines.find((line) => line.kind === "malformed");
-    return bad === undefined
+    if (bad !== undefined) {
+      return fail(`${file}: line ${bad.line} is not valid JSON.`);
+    }
+    const tail = ast.lines.find((line) => line.kind === "value" && line.trailingInput === true);
+    return tail === undefined
       ? text(`${file} is valid JSONL.`)
-      : fail(`${file}: line ${bad.line} is not valid JSON.`);
+      : fail(`${file}: line ${tail.line} has content after its JSON value.`);
+  }
+  if (ast.trailingInput === true) {
+    return fail(`${file}: content follows the root JSON value.`);
   }
   return text(`${file} is valid JSON or JSONC.`);
 }

@@ -4,6 +4,8 @@ export interface JsoncAst {
   readonly kind: "jsonc";
   readonly raw: string;
   readonly root: JsoncValue | null;
+  /** Set when the root value is followed by content the parser skipped (for example `{}}` or `1 2`). Resolve, find and set still read the root; validate refuses it. */
+  readonly trailingInput?: true;
 }
 
 export type JsoncValue =

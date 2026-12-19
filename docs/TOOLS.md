@@ -894,20 +894,20 @@ Registered only when `OMC_ENABLE_TOOLS` names the `path` group (see [Enabling To
 
 #### `oc_path`
 
-Reads or edits one value in a `.json`, `.jsonc`, `.jsonl`, `.yaml`, `.yml` or `.md` file by its `oc://` address. The file kind comes from the extension. The tool works only inside the project root when tool paths are restricted.
+Reads or edits one value in a `.json`, `.jsonc`, `.jsonl`, `.yaml`, `.yml` or `.md` file by its `oc://` address. The file kind comes from the extension. A file that is not valid UTF-8 is refused and left unchanged. The tool works only inside the project root when tool paths are restricted.
 
 Addresses are `oc://FILE/section/item/field`:
 
 - JSON, JSONC and YAML: `section` and `item` are keys or array indexes; `$first` and `$last` select the first and last entry.
 - JSONL: `section` is the line, `L3` for line 3. A predicate such as `[event=tool_call]` selects lines. `oc://FILE/+` appends a line.
-- Markdown: `oc://FILE/[frontmatter]/key` is a frontmatter key. `oc://FILE/section/item/field` is a list item `key: value` field under a `##` heading, where `section` and `item` are heading and item slugs.
+- Markdown: `oc://FILE/[frontmatter]/key` is a frontmatter key. `oc://FILE/section/item/field` is a list item `key: value` field under a `##` heading, where `section` and `item` are heading and item slugs. When two sections (or two items in one section) share a slug, or a slug is empty, the address uses `#N`, the zero-based position, and `find` reports that form.
 
 Actions:
 
 - `resolve`: the value at the address.
 - `find`: every match of a pattern. Patterns accept `*`, `**`, `{a,b}`, `[key=value]` predicates and `$first`/`$last`. The output is capped at 4000 bytes; the rest is counted.
 - `set`: replaces the value. The new value is coerced to the type of the existing value. A value that carries the masking marker `***` is refused, and so is a key that carries it. With `dryRun: true` the tool returns the unified diff and leaves the file unchanged. Comments, trailing commas, the BOM and line endings outside the edited value are kept. In YAML, a scalar value is replaced in its own source text and the rest of the file is kept; a collection value, multi-line text, or a scalar edit that does not re-parse to the same document rewrites the whole file with the `yaml` library's default formatting. A `+` insertion into YAML also rewrites the whole file that way. In JSON and JSONC, an inserted member or element is formatted on its own; the bytes around it are kept.
-- `validate`: the file parses (JSON, JSONC, YAML), or every JSONL line is a JSON value, or the Markdown file is read.
+- `validate`: the file parses (JSON, JSONC, YAML) with nothing after a JSON or JSONC root value, every JSONL line is exactly one JSON value, or the Markdown file is read.
 
 ```
 oc_path(action="set", address="oc://config.jsonc/plugins/github/enabled", value="true", dryRun=true)

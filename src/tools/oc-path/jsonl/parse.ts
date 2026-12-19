@@ -31,6 +31,7 @@ export function parseJsonl(raw: string): JsonlAst {
       line: lineNo,
       value: r.root,
       raw: lineText,
+      ...(r.trailingInput === true ? { trailingInput: true as const } : {}),
     });
   });
 

@@ -67,7 +67,13 @@ export function parseJsonc(raw: string): JsoncAst & { oversizedInputBytes?: numb
     }
   }
 
-  return { kind: "jsonc", raw, root };
+  if (root === null) {
+    return { kind: "jsonc", raw, root };
+  }
+  // Every error that was accepted above is trailing input, so any error means content after the root value.
+  return errors.length > 0
+    ? { kind: "jsonc", raw, root, trailingInput: true }
+    : { kind: "jsonc", raw, root };
 }
 
 function nodeToJsoncValue(

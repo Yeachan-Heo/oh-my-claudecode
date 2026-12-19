@@ -601,10 +601,10 @@ function walkMdItemField(
   }
 }
 
-function blockSlugCounts(items: readonly AstItem[]): Map<string, number> {
+function slugCounts(entries: readonly { readonly slug: string }[]): Map<string, number> {
   const counts = new Map<string, number>();
-  for (const item of items) {
-    counts.set(item.slug, (counts.get(item.slug) ?? 0) + 1);
+  for (const entry of entries) {
+    counts.set(entry.slug, (counts.get(entry.slug) ?? 0) + 1);
   }
   return counts;
 }
@@ -612,16 +612,18 @@ function blockSlugCounts(items: readonly AstItem[]): Map<string, number> {
 const mdOps: WalkOps<MdLevel> = {
   *enumerate(level, matches) {
     if (level.kind === "root") {
-      for (const block of level.ast.blocks) {
+      const counts = slugCounts(level.ast.blocks);
+      for (const [idx, block] of level.ast.blocks.entries()) {
         const child = { kind: "block" as const, block };
         if (!matches || matches(child)) {
-          yield { keySub: quoteSeg(block.slug), child };
+          const seg = (counts.get(block.slug) ?? 0) > 1 ? `#${idx}` : quoteSeg(block.slug);
+          yield { keySub: seg, child };
         }
       }
       return;
     }
     if (level.kind === "block") {
-      const counts = blockSlugCounts(level.block.items);
+      const counts = slugCounts(level.block.items);
       for (const [idx, item] of level.block.items.entries()) {
         const child = { kind: "item" as const, item };
         if (!matches || matches(child)) {
@@ -633,6 +635,19 @@ const mdOps: WalkOps<MdLevel> = {
   },
   lookup(level, key) {
     if (level.kind === "root") {
+      if (isOrdinalSeg(key)) {
+        const n = parseOrdinalSeg(key);
+        if (n === null || n < 0 || n >= level.ast.blocks.length) {
+          return null;
+        }
+        return {
+          keySub: key,
+          child: {
+            kind: "block",
+            block: expectDefined(level.ast.blocks[n], "validated Markdown ordinal is in bounds"),
+          },
+        };
+      }
       const target = unquoteSeg(key).toLowerCase();
       const block = level.ast.blocks.find((b) => b.slug === target);
       return block === undefined
