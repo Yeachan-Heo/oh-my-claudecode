@@ -7,7 +7,10 @@ import { randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { getProjectOmcDir } from '../../../scripts/lib/state-root.mjs';
+
+hardenWindowsExeSearch();
 
 const MIN_SAVED_PERCENT = 10;
 const NONCE_ATTEMPTS = 100;
