@@ -21,6 +21,8 @@ import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { crashNudgeMessage } from './lib/crash-log.cjs';
+import { startCrashRelayInBackground } from './lib/crash-relay.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1905,6 +1907,12 @@ async function main() {
     // Check npm registry for available updates (with 24h cache)
     const updateNotice = await runUpdateChecks();
     if (updateNotice) userMessages.push(cleanBlock(updateNotice));
+
+    // Crash journal nudge (OMC_CRASH_LOG=1): one line for the user when a signature has no issue, at most once a day.
+    const crashNudge = crashNudgeMessage();
+    if (crashNudge) userMessages.push(crashNudge);
+    // Sends the unsent crash signatures to the configured Sentry project, in a detached process (no DSN: nothing starts).
+    startCrashRelayInBackground();
 
     // Warn if silentAutoUpdate is enabled but running in plugin mode (#1773)
     if (process.env.CLAUDE_PLUGIN_ROOT) {
