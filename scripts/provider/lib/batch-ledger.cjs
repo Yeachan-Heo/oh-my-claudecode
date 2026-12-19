@@ -4,7 +4,8 @@
 // records the pid and host of its holder. A lock from this host whose pid no longer exists is taken over; a lock from
 // another host is never taken over, because its holder cannot be checked from here.
 
-const { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs');
+const { randomBytes } = require('node:crypto');
+const { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { hostname } = require('node:os');
 const { join } = require('node:path');
 const { statePath } = require('./profile.cjs');
@@ -56,18 +57,36 @@ function alive(pid) {
   }
 }
 
-function readLock(file) {
+// A lock written in full names its holder. An empty or unreadable lock is a holder that died between create and write;
+// it counts as an orphan once it is older than EMPTY_LOCK_STALE_MS (a live holder writes it within microseconds).
+const EMPTY_LOCK_STALE_MS = 5000;
+
+function parseHolder(raw) {
   try {
-    return JSON.parse(readFileSync(file, 'utf8'));
+    const holder = JSON.parse(raw);
+    return holder !== null && typeof holder === 'object' ? holder : null;
   } catch {
     return null;
   }
 }
 
-const BUSY = 'task is busy: another command holds its lock';
+// The lock's content as read now, and whether it is an orphan. A vanished lock reads as { gone: true }.
+function lockState(file) {
+  let raw;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return { gone: true };
+    throw error;
+  }
+  const holder = parseHolder(raw);
+  if (holder === null) return { raw, orphan: Date.now() - statSync(file).mtimeMs > EMPTY_LOCK_STALE_MS };
+  return { raw, orphan: holder.host === hostname() && Number.isInteger(holder.pid) && !alive(holder.pid) };
+}
 
 function takeLock(dir) {
   const file = join(dir, LOCK);
+  const busy = new BatchError(EXIT.FAILURE, `task is busy: another command holds its lock (${file})`);
   const body = `${JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() })}\n`;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -77,13 +96,25 @@ function takeLock(dir) {
       return;
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      const holder = readLock(file);
-      const orphan = holder !== null && holder.host === hostname() && Number.isInteger(holder.pid) && !alive(holder.pid);
-      if (!orphan) throw new BatchError(EXIT.FAILURE, BUSY);
-      rmSync(file, { force: true });
+      const state = lockState(file);
+      if (state.gone) continue;
+      if (!state.orphan) throw busy;
+      // Takeover by rename: one process can move this lock file. The loser sees ENOENT and tries the create again.
+      const stale = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.stale`;
+      try {
+        renameSync(file, stale);
+      } catch (renameError) {
+        if (renameError.code === 'ENOENT') continue;
+        throw renameError;
+      }
+      if (readFileSync(stale, 'utf8') !== state.raw) {
+        // The lock changed between the check and the rename: it was live, so nothing is taken over.
+        throw new BatchError(EXIT.FAILURE, `${busy.message}; the lock changed during takeover, remove ${stale} if no command runs`);
+      }
+      rmSync(stale, { force: true });
     }
   }
-  throw new BatchError(EXIT.FAILURE, BUSY);
+  throw busy;
 }
 
 // Runs fn while holding the task lock. The lock is released on every path.

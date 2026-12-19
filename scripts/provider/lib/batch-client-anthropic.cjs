@@ -16,6 +16,7 @@ const DEFAULT_KEY_ENV = 'ANTHROPIC_API_KEY';
 const API_VERSION = '2023-06-01';
 const CUSTOM_ID_MAX = 64;
 const TIMEOUT_MS = 60000;
+const RESULTS_IDLE_MS = 60000;
 const PAGE_LIMIT = 100;
 const MAX_PAGES = 20;
 const BATCHES = '/v1/messages/batches';
@@ -42,18 +43,23 @@ function engineIdOf(wireId) {
   return `${wireId.slice(0, at)}#${wireId.slice(at + 2)}`;
 }
 
-async function request(method, url, apiKey, body) {
+// The limit covers the request until the answer's headers arrive. The timer is then cleared, so a body read (results) is
+// bounded by its own idle limit, not by this one.
+async function request(method, url, apiKey, body, { timeoutMs = TIMEOUT_MS, controller = new AbortController() } = {}) {
   let response;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     response = await fetch(url, {
       method,
       headers: { 'x-api-key': apiKey, 'anthropic-version': API_VERSION, 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: 'error',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: controller.signal,
     });
   } catch (error) {
     throw new WireError(`network error (${error.cause?.code ?? error.name}); the request may or may not have been accepted`, false);
+  } finally {
+    clearTimeout(timer);
   }
   if (!response.ok) {
     let detail = '';
@@ -144,26 +150,43 @@ async function status({ baseUrl, apiKey, remoteId }) {
 }
 
 // Streams the results file line by line. The results URL must be on the endpoint's origin, so the key never travels elsewhere.
-async function results({ baseUrl, apiKey, resultsUrl }) {
+// The body is bounded by an idle limit: the timer is re-armed on every chunk, so a large file that keeps flowing is not cut,
+// while a stalled connection is. Any failure while reading the body is a WireError, like the other wire failures.
+async function results({ baseUrl, apiKey, resultsUrl, idleMs = RESULTS_IDLE_MS }) {
   if (!sameOrigin(baseUrl, resultsUrl)) throw new WireError('results_url is not on the endpoint origin', false);
-  const response = await request('GET', resultsUrl, apiKey);
+  const controller = new AbortController();
+  const response = await request('GET', resultsUrl, apiKey, undefined, { controller });
   const out = [];
   const decoder = new TextDecoder();
   let pending = '';
-  if (response.body) {
-    for await (const chunk of response.body) {
-      pending += decoder.decode(chunk, { stream: true });
-      let at = pending.indexOf('\n');
-      while (at >= 0) {
-        const line = pending.slice(0, at);
-        pending = pending.slice(at + 1);
-        if (line.trim() !== '') out.push(normalize(line));
-        at = pending.indexOf('\n');
+  let idle = null;
+  const arm = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => controller.abort(), idleMs);
+  };
+  try {
+    if (response.body) {
+      arm();
+      for await (const chunk of response.body) {
+        arm();
+        pending += decoder.decode(chunk, { stream: true });
+        let at = pending.indexOf('\n');
+        while (at >= 0) {
+          const line = pending.slice(0, at);
+          pending = pending.slice(at + 1);
+          if (line.trim() !== '') out.push(normalize(line));
+          at = pending.indexOf('\n');
+        }
       }
     }
+    pending += decoder.decode();
+    if (pending.trim() !== '') out.push(normalize(pending));
+  } catch (error) {
+    if (error instanceof WireError) throw error;
+    throw new WireError(`results download stopped (${error.name}); collect again`, false);
+  } finally {
+    clearTimeout(idle);
   }
-  pending += decoder.decode();
-  if (pending.trim() !== '') out.push(normalize(pending));
   return out;
 }
 

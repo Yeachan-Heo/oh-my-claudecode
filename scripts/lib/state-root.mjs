@@ -225,9 +225,9 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
 /**
  * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
  *
- * Mirrors getProjectOmcDir() in src/lib/worktree-paths.ts for standalone scripts that cannot import the TypeScript source.
- * For data that belongs to the project directory itself: it never follows OMC_STATE_DIR, never climbs to a git toplevel
- * or workspace marker, and never falls back to the home directory.
+ * A deliberate project-local exception to the resolver in src/lib/worktree-paths.ts (there is no TypeScript counterpart).
+ * It is for data that belongs to the project directory itself: it never follows OMC_STATE_DIR, never climbs to a git
+ * toplevel or workspace marker, and never falls back to the home directory. Use resolveOmcStateRoot for state.
  *
  * @param {string} dir - Project directory
  * @returns {string} Absolute or relative `<dir>/.omc`, as given

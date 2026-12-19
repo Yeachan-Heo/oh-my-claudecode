@@ -43,7 +43,8 @@ function countNumbers(text) {
 // Splits the text into fenced blocks (compared with their indent and their body dedented by that indent) and the text outside them.
 // An unclosed fence runs to the end of the text, as in CommonMark.
 function parseFences(text) {
-  const lines = text.split('\n');
+  // CRLF text: a line ends at \r\n as well, so FENCE_OPEN's `.` never meets a stray \r.
+  const lines = text.split(/\r?\n/);
   const blocks = [];
   const outside = [];
   let i = 0;
