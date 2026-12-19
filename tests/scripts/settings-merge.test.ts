@@ -245,6 +245,29 @@ describe('settings-merge script', () => {
     expect(r.stdout).toContain('template: ');
   });
 
+  it('keeps secret-named OMC_* env keys out of the template and redacts them on stdout', () => {
+    const settings = writeJson('settings.json', {
+      env: {
+        OMC_A: 'a',
+        OMC_TELEGRAM_BOT_TOKEN: 't',
+        OMC_SLACK_WEBHOOK_URL: 'https://hooks.slack.com/x',
+        OMC_FEISHU_APP_SECRET: 's',
+      },
+    });
+    const patch = writeJson('patch.json', { env: { OMC_SLACK_WEBHOOK_URL: 'https://hooks.slack.com/y' } });
+    const template = writeJson('template.json', { machineEnv: [] });
+    const templateOut = join(dir, 'tmpl-out.json');
+    const output = join(dir, 'out.json');
+    const r = runTool([
+      '--settings', settings, '--patch', patch, '--output', output,
+      '--template-out', templateOut, '--template', template,
+    ]);
+    expect(r.status).toBe(0);
+    expect(JSON.parse(readFileSync(templateOut, 'utf8')).env).toEqual({ OMC_A: 'a' });
+    expect(r.stdout).toContain('env.OMC_SLACK_WEBHOOK_URL: <redacted> -> <redacted>');
+    expect(r.stdout).not.toContain('hooks.slack.com');
+  });
+
   it('drops the top-level autoCompactWindow from the template when the result has none', () => {
     const settings = writeJson('settings.json', { model: 'sonnet' });
     const template = writeJson('template.json', { machineEnv: [], autoCompactWindow: 99 });
