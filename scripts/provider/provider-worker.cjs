@@ -16,21 +16,28 @@
 //     is aborted with exit 3. Claude roles: provider variables are removed from the env. Without OMC_TEAM_ROLE the role comes from
 //     the persistent team state (config.json, then manifest.json); exit 5 when no source names the role.
 //     The model of a task team comes from the task itself (see the task model section below), the model and effort of
-//     other teams from the profile (worker.model, worker.effort).
+//     other teams from the profile (worker.model, worker.effort). A Claude role of a profile with accountPool.enabled takes a lease of an
+//     account of the pool for the run of the child: gateway transport (the lead's account session passes its keys on) or process transport
+//     (the leased account's token in the child environment only; refused with exit 2 when ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY or an apiKeyHelper is set in the
+//     environment or in the user or project settings, and when the lead is an account session on the gateway).
+//     A limit or a rejected login that the StopFailure hook reports for such a child (rows of accounts/failures.jsonl with this start's
+//     worker id) ends the child and starts the session again with --resume on another account (process transport, two resumes per task).
 //  3. otherwise: the real `claude` with the arguments unchanged; with a foreign ANTHROPIC_BASE_URL in the env and no provider
 //     settings the call is refused (exit 3), because without provider credentials a subscription token would go to that address.
 //
 // Real binary: OMC_PROVIDER_CLAUDE_BIN, then profile.claudeBinary, then the first `claude` on PATH outside the shim directories.
 // Exit codes: 1 integrity failure, 2 bad configuration, 3 no key, no slot or refused, 4 quota gate refusal, 5 role unknown,
 // 127 no binary or not startable, otherwise the exit code of `claude` (128 + signal number after a signal).
-const { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } = require('node:fs');
+const { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } = require('node:fs');
 const { spawn, spawnSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { homedir } = require('node:os');
 const SIGNAL_NUMBERS = require('node:os').constants.signals;
 const { dirname, join } = require('node:path');
 const { ProfileError, accountsOf, loadProfile, stateDirOf, statePath, subscriptionNeedsGateway } = require('./lib/profile.cjs');
-const { advisorControls, configDirOf, executorEnv, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
+const { advisorControls, configDirOf, executorEnv, isAccountPoolGateway, isForeignProvider, stripProviderEnv } = require('./lib/env.cjs');
+const accountsLib = require('./lib/accounts.cjs');
+const { keySourcesOf, obtainKey } = require('./lib/key-source.cjs');
 const { mask } = require('./lib/redact.cjs');
 const settingsLib = require('./lib/settings.cjs');
 const instructionsLib = require('./lib/instructions.cjs');
@@ -41,9 +48,16 @@ const { failureClass } = require('./lib/failure-class.cjs');
 const { baselineFile, compareDigest, gitDigest, markBaselineChecked, sweepBaselines, writeBaseline } = require('./lib/git-integrity.cjs');
 const { addNeed } = require('./lib/hook-need.cjs');
 const { addRescue } = require('./lib/hook-rescue.cjs');
-const { FAILURE_CLASSES, TASK_TEAM_RE, WORKER_EVENT_RESULTS: RESULT } = require('./lib/vocab.cjs');
+const { ACCOUNT_REASONS, FAILURE_CLASSES, TASK_TEAM_RE, WORKER_EVENT_RESULTS: RESULT } = require('./lib/vocab.cjs');
 
 const POINT = 'team-worker';
+// Resume of a Claude pool worker: the failure rows of the hook are read every FAILURE_POLL_MS while the child runs. A limit benches the
+// account for the next rung of LIMIT_BENCH_MS (the hook carries no reset time), a rejected login for AUTH_REJECTED_BENCH_MS (as the gateway).
+const FAILURE_POLL_MS = 2000;
+const MAX_RESUMES = 2;
+const LIMIT_BENCH_MS = [5, 15, 60].map((minutes) => minutes * 60_000);
+const AUTH_REJECTED_BENCH_MS = 60 * 60_000;
+const RESUME_TEXT = 'Continue the interrupted task.';
 const fail = (code, text) => { console.error(`provider-worker: ${mask(text)}`); process.exit(code); };
 const argv = process.argv.slice(2);
 const self = realpathSync(process.argv[1]);
@@ -86,6 +100,18 @@ const startDirect = () => {
 // --settings goes at the end (before `--` when present): the last value of a repeated option wins, so our settings win over the caller's.
 const withSettings = (args, file) => { const k = args.indexOf('--'); return k < 0 ? [...args, '--settings', file] : [...args.slice(0, k), '--settings', file, ...args.slice(k)]; };
 const withFlag = (args, name, value) => { const k = args.indexOf('--'); return k < 0 ? [...args, name, value] : [...args.slice(0, k), name, value, ...args.slice(k)]; };
+// The credential of a settings file that takes precedence over the account token: an apiKeyHelper, or a credential variable in its env block (the
+// names the launcher refuses in its settings too). A missing file names none; an unreadable or unparsable one throws. Returns a short text or null.
+const settingsCredential = (file) => {
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  const data = JSON.parse(text);
+  if (!data || typeof data !== 'object') return null;
+  if (data.apiKeyHelper) return 'an apiKeyHelper';
+  const block = data.env && typeof data.env === 'object' ? data.env : {};
+  const name = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'].find((variable) => Object.prototype.hasOwnProperty.call(block, variable));
+  return name ? `${name} in its env block` : null;
+};
 
 // Mode 1: a nested claude inside a provider process (env of the session inherited, including ANTHROPIC_AUTH_TOKEN with the provider key).
 if (env.OMC_PROVIDER_SETTINGS_FILE) {
@@ -164,6 +190,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     }
   }
   const onProvider = profile.roles.includes(role);
+  // A Claude role of a profile with the account pool takes part in the pool; a provider role never does.
+  const poolWorker = !onProvider && profile.accountPool.enabled;
   const maxToolCalls = profile.worker.maxToolCalls;
   const provider = onProvider ? profile.name : 'claude';
   // The variable of an `env` key source of any account reaches every pane, because provider-team forwards it so that a provider role can read the key;
@@ -203,7 +231,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // suffix behind `--` is the positional task text and its words are never flags.
   const callerEnd = argv.indexOf('--');
   const resume = (callerEnd < 0 ? argv : argv.slice(0, callerEnd)).some((a) => ['--resume', '-r', '--continue', '-c', '--session-id'].includes(a));
-  const sessionId = resume ? null : randomUUID();
+  let sessionId = resume ? null : randomUUID();
   // One basis for every event row of this start (the refusals before the spawn and the start row):
   // the identity fields are fixed here, before the first refusal can happen.
   const baseRow = { role: `worker-${role}`, name: env.OMC_TEAM_WORKER, team, provider, session_id: sessionId, role_source: roleSource };
@@ -455,6 +483,94 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     strip(finalArgs, '--model'); finalArgs = withFlag(finalArgs, '--model', (taskModel && taskModel.value) || profile.worker.model);
     strip(finalArgs, '--effort'); finalArgs = withFlag(finalArgs, '--effort', profile.worker.effort);
   }
+  // Claude role of a profile with the account pool (see poolWorker). Gateway transport: the lead runs as an account session, so the seven gateway
+  // keys reach this worker through the environment (the worker allow-list), and the account lease only records which account the worker takes.
+  // Process transport: the token of the leased account goes into the child environment only (CLAUDE_CODE_OAUTH_TOKEN), with the scrub switch.
+  // Both: the scrub switch and OMC_CLAUDE_CONFIG_DIR (the scrub drops CLAUDE_CONFIG_DIR, so hooks of the child read the lead's directory).
+  // The lease is held while the child runs and released after it ends; a lease whose process is gone counts for nothing at the next choice.
+  // The pool facts of this start: the transport, the state directory of the accounts (where the hook writes failures.jsonl) and the worker id
+  // that the hook copies into its rows (OMC_ACCOUNTS_WORKER_ID of the child).
+  const poolTransport = poolWorker ? profile.accountPool.transport : null;
+  const accountsStateDir = poolWorker ? statePath(profile, env, 'accounts') : null;
+  const accountsWorkerId = randomUUID();
+  let accountLease = null; // { owner, account } from the lease until its release
+  const poolEnv = {};
+  const releaseOwner = (owner) => {
+    try { accountsLib.releaseLease(profile, env, { owner }); } catch { /* a lease of a process that has ended is dropped by the next choice */ }
+  };
+  const releaseAccount = () => {
+    if (!accountLease) return;
+    releaseOwner(accountLease.owner);
+    accountLease = null;
+  };
+  // Leases an account for a run of the child: the account with the fewest leases (accounts.cjs lease), and for the process transport the key of that
+  // account is read here too. Nothing is changed for a run yet: the caller decides when the lease starts to be used (useLease). Returns
+  // { ok: true, lease: { owner, account, token } } or { ok: false, message, result }; the caller refuses the start or leaves a limited child alone.
+  const leaseNext = () => {
+    const owner = randomUUID();
+    let leased;
+    try { leased = accountsLib.lease(profile, env, { owner, pid: process.pid }); } catch (e) {
+      if (!(e instanceof accountsLib.AccountsError)) throw e;
+      return { ok: false, message: `the account pool state cannot be used: ${e.message}`, result: RESULT.ABORTED_NO_ACCOUNT };
+    }
+    if (!leased.ok) {
+      const reset = leased.resetAt ? `; the first reset is at ${new Date(leased.resetAt).toISOString()}` : '';
+      return { ok: false, message: `the account pool has no free account for this worker${reset}`, result: RESULT.ABORTED_NO_ACCOUNT };
+    }
+    const lease = { owner, account: leased.account, token: null };
+    if (poolTransport === 'process') {
+      const entry = accountsOf(profile).find((item) => item.id === leased.account);
+      const read = obtainKey(keySourcesOf(entry.key), env);
+      if (!read.key) {
+        releaseOwner(owner);
+        return { ok: false, message: mask(read.error), result: RESULT.ABORTED_NO_KEY };
+      }
+      lease.token = read.key;
+    }
+    return { ok: true, lease };
+  };
+  // The lease that the next run of the child uses: its token goes into poolEnv (process transport). The previous lease is released by the caller.
+  const useLease = (lease) => {
+    accountLease = lease;
+    if (poolTransport === 'process') poolEnv.CLAUDE_CODE_OAUTH_TOKEN = lease.token;
+  };
+  // The account of the first run of the start: leaseNext, then useLease. Returns { ok: true, account } or the refusal of leaseNext.
+  const takeAccount = () => {
+    const taken = leaseNext();
+    if (!taken.ok) return taken;
+    useLease(taken.lease);
+    return { ok: true, account: taken.lease.account };
+  };
+  if (poolWorker) {
+    const refuse = (message, result, code) => {
+      record({ ...baseRow, session_id: null, result, reason: message });
+      fail(code, `${message}; worker start aborted`);
+    };
+    if (poolTransport === 'gateway' && !isAccountPoolGateway(env)) {
+      refuse('the account pool is on for this profile, so a Claude worker starts only through the account gateway: the lead must run as an account session (provider-accounts-launch)', RESULT.ABORTED_BAD_CONFIG, 3);
+    }
+    if (poolTransport === 'process') {
+      // A gateway lead passes the gateway address in the environment: the child would send its requests to the gateway with the client token, not with
+      // the leased account, so a rate limit could not be cured by a resume on another account. The start is refused.
+      if (isAccountPoolGateway(env)) refuse('the lead is an account session on the gateway, and the process transport of the account pool does not go through the gateway; start the worker from a lead without the gateway', RESULT.ABORTED_BAD_CONFIG, 2);
+      const filled = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
+      const credential = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].find(filled);
+      if (credential) refuse(`${credential} is set in the environment and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
+      // The settings sources the child loads: the user settings of its config directory and the project settings of the worker directory (the child
+      // runs with the default setting sources). A credential there takes precedence over the account token too.
+      for (const [label, file] of [['the user settings', join(configDir, 'settings.json')], ['the project settings', join(gitCwd, '.claude', 'settings.json')], ['the project local settings', join(gitCwd, '.claude', 'settings.local.json')]]) {
+        let found;
+        try { found = settingsCredential(file); } catch { refuse(`${label} cannot be read to check for a credential`, RESULT.ABORTED_BAD_CONFIG, 2); }
+        if (found) refuse(`${found} is set in ${label} and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
+      }
+    }
+    const taken = takeAccount();
+    if (!taken.ok) refuse(taken.message, taken.result, 3);
+    poolEnv.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
+    poolEnv.OMC_CLAUDE_CONFIG_DIR = configDir;
+    poolEnv.OMC_ACCOUNTS_STATE_DIR = accountsStateDir;
+    poolEnv.OMC_ACCOUNTS_WORKER_ID = accountsWorkerId;
+  }
   const childEnv = childEnvFor(token);
   // What the wrapper did not carry from the project files, and how many instruction sections it
   // read: in the start row of a provider role, next to the per-file stderr lines above.
@@ -491,22 +607,145 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // A signal during an `await` before the spawn (the quota gate above) is not lost: checked here (before the spawn, after taking the slot), the slot is released and the exit code is 128 + signal.
   if (interrupted) {
     if (slot) releaseSlot(slot.file);
+    releaseAccount();
     fail(signalCode(interrupted), `interrupted by ${interrupted} before claude started`);
   }
   // The child claude is run with spawn and awaited (result in the shape of spawnSync: { status, signal, error }); signals of the wrapper go to it.
+  // Failure rows of this start: the hook of the child appends one row per failed API call to accounts/failures.jsonl, with worker_id set to
+  // this start's id. Reads continue from the last position; rows of other workers and rows with a session id that is not valid are skipped.
+  const failuresFile = accountsStateDir ? join(accountsStateDir, 'failures.jsonl') : null;
+  let failureOffset = 0;
+  const readFailureRows = () => {
+    if (!failuresFile) return [];
+    let size;
+    try { size = statSync(failuresFile).size; } catch { return []; }
+    if (size < failureOffset) failureOffset = 0; // the file was replaced
+    if (size <= failureOffset) return [];
+    const data = Buffer.alloc(size - failureOffset);
+    const fd = openSync(failuresFile, 'r');
+    try { readSync(fd, data, 0, data.length, failureOffset); } finally { closeSync(fd); }
+    const end = data.lastIndexOf(0x0a) + 1; // complete lines only
+    if (end === 0) return [];
+    failureOffset += end;
+    const lines = data.subarray(0, end).toString('utf8').split('\n');
+    const rows = [];
+    for (const line of lines) {
+      let row = null;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (row && row.worker_id === accountsWorkerId && accountsLib.sessionName(row.session_id)) rows.push(row);
+    }
+    return rows;
+  };
+  readFailureRows(); // the rows written before this start belong to other starts
+  // Resume state of this start: the decision of the run that is going on ({ row, resume }; a decided run reads no more rows), the resumes
+  // so far, and the limit rows so far (the bench ladder climbs with them).
+  let pendingFailure = null;
+  let resumes = 0;
+  let limitRows = 0;
+  // Decides on one failure row of the child. A gateway transport only records the exhausted pool: the gateway rotates the accounts itself.
+  // A process transport benches the account of the lease. A limit ends the child (SIGTERM, or the exit it already had) and the run is resumed
+  // under another account, up to MAX_RESUMES; a rejected login benches the account and is never resumed.
+  const decide = (row, child) => {
+    if (pendingFailure || interrupted) return;
+    const { error } = row;
+    const limit = error === 'rate_limit' || error === 'billing_error';
+    if (poolTransport === 'gateway') {
+      if (!limit) return;
+      record({ ...baseRow, session_id: row.session_id, result: RESULT.POOL_EXHAUSTED, error });
+      console.error(`provider-worker: the account pool is exhausted (${error}); the session is not resumed`);
+      pendingFailure = { row, resume: false };
+      return;
+    }
+    if (!limit && error !== 'authentication_failed') return;
+    const account = accountLease ? accountLease.account : null;
+    if (!account) return;
+    pendingFailure = { row, resume: false };
+    const bench = (reason, ms) => {
+      try { accountsLib.markFailure(profile, env, { session: row.session_id, account, reason, resetAt: Date.now() + ms }); return true; } catch (e) {
+        if (!(e instanceof accountsLib.AccountsError)) throw e;
+        console.error(`provider-worker: the account ${account} could not be benched (${e.message}); the session is not resumed`);
+        return false;
+      }
+    };
+    if (error === 'authentication_failed') {
+      bench(ACCOUNT_REASONS.AUTH_REJECTED, AUTH_REJECTED_BENCH_MS);
+      console.error(`provider-worker: account ${account} was refused its login (authentication_failed); it is benched and the session is not resumed`);
+      return;
+    }
+    const reason = error === 'rate_limit' ? ACCOUNT_REASONS.RATE_LIMIT : ACCOUNT_REASONS.BILLING;
+    const rung = LIMIT_BENCH_MS[Math.min(limitRows, LIMIT_BENCH_MS.length - 1)];
+    limitRows += 1;
+    if (!bench(reason, rung)) return;
+    if (resumes >= MAX_RESUMES) {
+      record({ ...baseRow, session_id: row.session_id, result: RESULT.RESUME_LIMIT, error, account });
+      console.error(`provider-worker: ${error} on account ${account}; the session was already resumed ${MAX_RESUMES} times and is not resumed again`);
+      return;
+    }
+    // The account of the resumed run is leased before the child is stopped: with no free account the child is left as it is (no SIGTERM) and the
+    // session is not resumed, so a pool that is out of accounts does not end the task.
+    const next = leaseNext();
+    if (!next.ok) {
+      record({ ...baseRow, session_id: row.session_id, result: next.result, reason: next.message, error, account });
+      console.error(`provider-worker: ${error} on account ${account}; the session is not resumed: ${next.message}`);
+      return;
+    }
+    pendingFailure = { row, resume: true, next: next.lease };
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+  };
+  // The arguments of a resumed run: the options of the first run without its session flags, then --resume <session id> and the resume text
+  // as the task (the task of the first run is not repeated).
+  const resumeArgs = (args, id) => {
+    const end = args.indexOf('--');
+    const options = end < 0 ? args : args.slice(0, end);
+    const kept = [];
+    for (let k = 0; k < options.length; k += 1) {
+      const a = options[k];
+      if (a === '--session-id' || a === '--resume' || a === '-r') { k += 1; continue; }
+      if (a.startsWith('--session-id=') || a.startsWith('--resume=') || a === '--continue' || a === '-c') continue;
+      kept.push(a);
+    }
+    return [...kept, '--resume', id, '--', RESUME_TEXT];
+  };
+  // The child runs with spawn and is awaited (result in the shape of spawnSync: { status, signal, error }); signals of the wrapper go to it.
+  // A pool worker reads its failure rows every FAILURE_POLL_MS and once more when the child ends.
   const runChild = (args, childEnvironment) => new Promise((done) => {
     const child = spawn(binary, args, { stdio: 'inherit', env: childEnvironment });
     currentChild = child;
-    child.on('error', (e) => done({ error: e }));
-    child.on('exit', (code, signal) => done({ status: code, signal }));
+    const poll = () => {
+      if (!poolWorker) return;
+      for (const row of readFailureRows()) {
+        decide(row, child);
+        if (pendingFailure) return;
+      }
+    };
+    const timer = poolWorker ? setInterval(poll, FAILURE_POLL_MS) : null;
+    child.on('error', (e) => { clearInterval(timer); done({ error: e }); });
+    child.on('exit', (code, signal) => { clearInterval(timer); poll(); done({ status: code, signal }); });
   });
   let result;
+  let args = finalArgs;
   try {
-    result = await runChild(finalArgs, childEnv);
-    // No retry: a child ended by a signal (status === null, result.signal) or a signal to the wrapper (`interrupted`) starts no new claude, exit 128 + signal number (below),
-    // and the model and effort of a provider role are fixed, so an error must be visible.
+    for (;;) {
+      result = await runChild(args, { ...childEnv, ...poolEnv });
+      // No retry for a provider role: a child ended by a signal (status === null, result.signal) or a signal to the wrapper (`interrupted`) starts no new claude,
+      // exit 128 + signal number (below), and the model and effort of a provider role are fixed, so an error must be visible.
+      // A Claude pool worker is resumed only after a failure row that asked for it (see decide); its session goes on under another account.
+      if (!pendingFailure || !pendingFailure.resume || interrupted) break;
+      const { row, next } = pendingFailure;
+      pendingFailure = null;
+      resumes += 1;
+      releaseAccount();
+      useLease(next);
+      record({ ...baseRow, session_id: row.session_id, result: RESULT.RESUMED_ON, error: row.error, account: next.account, resume: resumes });
+      console.error(`provider-worker: ${row.error} on the previous account; the session is resumed on account ${next.account} (resume ${resumes} of ${MAX_RESUMES})`);
+      sessionId = row.session_id;
+      args = resumeArgs(finalArgs, row.session_id);
+    }
   } finally {
     if (slot) releaseSlot(slot.file);
+    // A lease taken for a resume that did not happen (the wrapper was interrupted) goes back too.
+    if (pendingFailure && pendingFailure.next) releaseOwner(pendingFailure.next.owner);
+    releaseAccount();
   }
   // After the child ends the signal handlers are removed (default action): classifying a failure (the quota read up to 15 s, the transcript, the .git digest) no longer swallows SIGTERM/SIGINT/SIGHUP.
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(signal);
