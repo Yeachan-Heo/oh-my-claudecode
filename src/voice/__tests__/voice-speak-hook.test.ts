@@ -186,7 +186,9 @@ describe("Stop hook speech (scripts/lib/voice-speak.mjs)", () => {
   });
 
   it("removes the reply file when the speech process cannot be started", async () => {
-    const { speakStopReply } = await import("../../../scripts/lib/voice-speak.mjs");
+    // A non-literal specifier: the module has no type declarations, and this keeps it typed as any.
+    const modulePath = join(REPO_ROOT, "scripts", "lib", "voice-speak.mjs");
+    const { speakStopReply } = await import(pathToFileURL(modulePath).href);
     // A NUL byte in the environment makes spawn throw synchronously, after the reply file is written.
     const started = await speakStopReply({ last_assistant_message: "Spoken reply." }, { OMC_VOICE: "1", BROKEN: "a\0b" });
     expect(started).toBe(false);
