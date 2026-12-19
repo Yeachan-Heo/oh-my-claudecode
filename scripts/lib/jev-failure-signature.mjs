@@ -2,14 +2,17 @@
 //
 // failureSignature: the first non-empty line of the error with volatile details masked (temp
 // paths, UUIDs, datetimes, times of day, epoch milliseconds, long hex such as hashes or message
-// ids, and any remaining numbers), cut to SIGNATURE_MAX characters. Two errors of one retry loop
-// share a signature; line numbers, timestamps and temp paths do not change it.
+// ids, and any remaining numbers), cut to SIGNATURE_MAX characters. A Claude Code `Exit code N`
+// first line keeps its exit code and takes the next line (the output) as well. Two errors of one
+// retry loop share a signature; line numbers, timestamps and temp paths do not change it.
 //
 // errorSeriesKey: the series key of the repeated-failure counter. A plain error keys
-// (tool, signature hash); a mutating shell command (rm, mv, sed -i, tee, git apply) with a
-// recognized target path keys (tool, path hash) instead, so the same file caught in a retry loop
-// by different methods is one series. Hashes are 16 hex characters of sha256; neither the error
-// text nor the path ever reaches the state file (privacy: only hashes are persisted).
+// (tool, signature hash); a bare `Exit code N` of a shell command keys (tool, signature hash,
+// command head hash), because the exit code alone does not tell which command failed; a mutating
+// shell command (rm, mv, sed -i, tee, git apply) with a recognized target path keys (tool, path
+// hash) instead, so the same file caught in a retry loop by different methods is one series.
+// Hashes are 16 hex characters of sha256; neither the error text nor the path ever reaches the
+// state file (privacy: only hashes are persisted).
 import { createHash } from 'node:crypto';
 
 export const SIGNATURE_MAX = 200; // cut length of the masked signature
@@ -17,6 +20,21 @@ export const DEFAULT_NUDGE_THRESHOLD = 3; // series repetition that fires the nu
 export const DEFAULT_FINAL_THRESHOLD = 4; // series repetition that fires the final state
 
 const hash16 = (text) => createHash('sha256').update(String(text ?? '')).digest('hex').slice(0, 16);
+
+const EXIT_CODE_LINE = /^(?:Error: )?Exit code (\d+)$/i; // a failed shell call: `Exit code N`
+
+const nonEmptyLines = (error) => String(error ?? '').split(/\r?\n/).map((l) => l.trim()).filter((l) => l);
+
+const isBareExitCode = (error) => {
+  const lines = nonEmptyLines(error);
+  return lines.length === 1 && EXIT_CODE_LINE.test(lines[0]);
+};
+
+// The text of a shell tool input: a string, or the {command} of a Bash/PowerShell input.
+const commandText = (toolInput) => {
+  if (typeof toolInput === 'string') return toolInput;
+  return toolInput && typeof toolInput === 'object' && typeof toolInput.command === 'string' ? toolInput.command : '';
+};
 
 // Positive-integer threshold override from the environment, or the default.
 function thresholdFromEnv(value, fallback) {
@@ -32,22 +50,28 @@ export function finalThreshold(env = process.env) {
   return thresholdFromEnv(env.OMC_JEV_FAILURE_SERIES_FINAL, DEFAULT_FINAL_THRESHOLD);
 }
 
+// One line with its volatile details masked (see failureSignature).
+const maskVolatile = (text) => text
+  .replace(/(\/(?:var|tmp|temp)\/[^\s"'`]{0,120})/gi, '‹tmp›') // temp paths
+  .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '‹u›') // UUIDs
+  .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?/g, '‹t›') // datetimes
+  .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '‹t›') // times of day
+  .replace(/\b1\d{12}\b/g, '‹t›') // epoch milliseconds
+  .replace(/(?<![0-9a-zA-Z_])[0-9a-f]{12,}(?![0-9a-zA-Z])/gi, '‹h›') // long hex (hashes, message ids)
+  .replace(/\d+/g, '#'); // remaining numbers
+
 /**
  * The error signature: the first non-empty line of the error, masked (temp paths, UUIDs,
  * datetimes, times of day, epoch milliseconds, long hex, remaining numbers), cut to
- * SIGNATURE_MAX characters. Two errors of one retry loop share the signature.
+ * SIGNATURE_MAX characters. A `Exit code N` first line keeps the exit code unmasked and adds
+ * the masked output line after it, because Claude Code's Bash failure is `Exit code N` alone in
+ * the first line. Two errors of one retry loop share the signature.
  */
 export function failureSignature(error) {
-  const first = String(error ?? '').split(/\r?\n/).map((l) => l.trim()).find((l) => l) || '';
-  return first
-    .replace(/(\/(?:var|tmp|temp)\/[^\s"'`]{0,120})/gi, '‹tmp›') // temp paths
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '‹u›') // UUIDs
-    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?/g, '‹t›') // datetimes
-    .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '‹t›') // times of day
-    .replace(/\b1\d{12}\b/g, '‹t›') // epoch milliseconds
-    .replace(/(?<![0-9a-zA-Z_])[0-9a-f]{12,}(?![0-9a-zA-Z])/gi, '‹h›') // long hex (hashes, message ids)
-    .replace(/\d+/g, '#') // remaining numbers
-    .slice(0, SIGNATURE_MAX);
+  const [first = '', second = ''] = nonEmptyLines(error);
+  const exit = EXIT_CODE_LINE.exec(first);
+  if (exit) return `Exit code ${exit[1]}${second ? ` ${maskVolatile(second)}` : ''}`.slice(0, SIGNATURE_MAX);
+  return maskVolatile(first).slice(0, SIGNATURE_MAX);
 }
 
 /**
@@ -64,9 +88,7 @@ export function hashSignature(signature) {
  * last one). Works for Bash and PowerShell input ({command}) and for a string tool input.
  */
 export function mutatedFilePath(toolName, toolInput) {
-  const commandText = typeof toolInput === 'string' ? toolInput
-    : (toolInput && typeof toolInput === 'object' && typeof toolInput.command === 'string' ? toolInput.command : '');
-  const segment = String(commandText || '').split(/[|;&<>]/)[0].trim(); // first segment, redirections cut
+  const segment = commandText(toolInput).split(/[|;&<>]/)[0].trim(); // first segment, redirections cut
   if (!segment || (toolName !== 'Bash' && toolName !== 'PowerShell')) return null;
   const tokens = segment.split(/\s+/).filter(Boolean);
   const binary = (tokens[0] || '').split('/').pop(); // /bin/rm works too
@@ -89,8 +111,12 @@ export function errorSeriesKey(toolName, toolInput, error) {
   const hash = hashSignature(signature);
   const path = mutatedFilePath(toolName, toolInput);
   const pathHash = path ? hash16(path) : null;
+  // A bare exit code of a shell command names no command: its first two tokens tell them apart.
+  const bare = (toolName === 'Bash' || toolName === 'PowerShell') && isBareExitCode(error);
   const key = pathHash
     ? `mut|${toolName}|${pathHash}` // the path replaces the signature for a mutating command
-    : `${toolName}|${hash}`;
+    : bare
+      ? `${toolName}|${hash}|${hash16(commandText(toolInput).trim().split(/\s+/).slice(0, 2).join(' '))}`
+      : `${toolName}|${hash}`;
   return { signature, hash, path, pathHash, key };
 }
