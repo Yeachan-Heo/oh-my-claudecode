@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scoreOf } from '../../scripts/lib/jev-answers.mjs';
 import { createClassifier, installRuntime, JevOnnxRuntimeError, JevOnnxUnsupportedModelError } from '../../scripts/lib/jev-onnx/classify.mjs';
-import { answerFor, classifiedText, instructionsText, questionLabels, JevOnnxInputError } from '../../scripts/lib/jev-onnx/answers.mjs';
+import { answerFor, classifiedInput, instructionsText, questionLabels, JevOnnxInputError } from '../../scripts/lib/jev-onnx/answers.mjs';
 import {
   DEFAULT_MODEL_ID,
   MODELS,
@@ -22,7 +22,10 @@ import {
   onnxRootOf,
   verifyModel,
 } from '../../scripts/lib/jev-onnx/models.mjs';
-import { JEV_PATH, JevOnnxConfigError, startJevOnnxServer } from '../../scripts/jev-onnx-server.mjs';
+import { answerJevRequest, DEFAULT_MAX_CHARS, JEV_PATH, JevOnnxConfigError, startJevOnnxServer } from '../../scripts/jev-onnx-server.mjs';
+import { JEV_POINTS, JEV_POINT_NAMES } from '../../scripts/lib/jev-points.mjs';
+import { serializeQuestions } from '../../scripts/jev-resolve.mjs';
+import { blockQuestion, scoreQuestion } from '../../hooks/jev-compaction.mjs';
 import { jevOnnxDownloadCommand, jevOnnxProbeCommand, jevOnnxServeCommand, jevOnnxVerifyCommand } from '../../src/cli/commands/jev-onnx.js';
 import { formatProbe, parseExamples, runProbe } from '../../scripts/lib/jev-onnx/probe.mjs';
 import { JevClientError, queryJev, validateJevResponse } from '../../src/hooks/jev/client.js';
@@ -30,7 +33,7 @@ import { JevClientError, queryJev, validateJevResponse } from '../../src/hooks/j
 describe('answers of the local decision server', () => {
   it('answers a choice with the most probable criterion name, its probabilities and its confidence', () => {
     const question = { type: 'choice', criteria: { small: 'tiny change', large: 'big change' } };
-    expect(questionLabels(question).labels).toEqual(['small', 'large']);
+    expect(questionLabels(question)).toEqual({ type: 'choice', keys: ['small', 'large'], labels: ['tiny change', 'big change'] });
     expect(answerFor(question, [0.8, 0.2])).toEqual({
       type: 'choice',
       choice: 'small',
@@ -42,6 +45,17 @@ describe('answers of the local decision server', () => {
   it('answers a noul with the probability of true', () => {
     const question = { type: 'noul', criteria: { true: 'The user asks for a change.', false: 'The user asks nothing.' } };
     expect(answerFor(question, [0.7, 0.3])).toEqual({ type: 'noul', noul: 0.7 });
+  });
+
+  it('scores a noul with no criteria on yes and no, the question being its rubric', () => {
+    expect(questionLabels({ type: 'noul', criteria: {} }).labels).toEqual(['yes', 'no']);
+    expect(answerFor({ type: 'noul', criteria: {} }, [0.9, 0.1])).toEqual({ type: 'noul', noul: 0.9 });
+  });
+
+  it('reads the {what} criteria of a score and the criterion descriptions of a choice as labels', () => {
+    expect(questionLabels({ type: 'score', criteria: [{ what: 'low' }, { what: 'high' }] }).labels).toEqual(['low', 'high']);
+    expect(questionLabels({ type: 'choice', criteria: { a: 'the first rubric', b: 'the second rubric' } }).labels)
+      .toEqual(['the first rubric', 'the second rubric']);
   });
 
   it('answers a score with the expected zero-based index of the ordered criteria, on the scale scoreOf reads', () => {
@@ -91,16 +105,66 @@ describe('answers of the local decision server', () => {
     expect(() => instructionsText({ question: 3 })).toThrow(JevOnnxInputError);
   });
 
-  it('cuts the state to the limit and puts the instructions before it', () => {
-    expect(classifiedText('Rubric.', { task: 'fix typo' }, 1000)).toBe('Rubric.\n{"task":"fix typo"}');
-    expect(classifiedText('', 'abcdefgh', 3)).toBe('abc');
-    expect(classifiedText(undefined, null, 100)).toBe('null');
+  it('keeps the instructions whole and cuts the state to the character limit', () => {
+    expect(classifiedInput('Rubric.', { task: 'fix typo' }, 1000)).toEqual({ instructions: 'Rubric.', state: '{"task":"fix typo"}' });
+    expect(classifiedInput('', 'abcdefgh', 3)).toEqual({ instructions: '', state: 'abc' });
+    expect(classifiedInput(undefined, null, 100)).toEqual({ instructions: '', state: 'null' });
+  });
+});
+
+describe('the question shapes the senders really send', () => {
+  /** Every question set the registry defines, with the path it belongs to, and the compaction hook's own questions. */
+  function sentSets(): { path: string; set: Record<string, unknown> }[] {
+    const sets: { path: string; set: Record<string, unknown> }[] = [];
+    for (const point of JEV_POINT_NAMES) {
+      const variants = JEV_POINTS[point].variants as Record<string, { questionSets?: Record<string, unknown>[] }>;
+      for (const [path, variant] of Object.entries(variants)) {
+        for (const set of variant.questionSets ?? []) sets.push({ path: `${point}/${path}`, set });
+      }
+    }
+    const hook = JEV_POINTS.compaction.variants.hook as { pastes: Record<string, unknown>; blocks: { levels: string[] } };
+    sets.push(
+      { path: 'compaction/hook main', set: { r1: scoreQuestion('r1', false) } },
+      { path: 'compaction/hook main, named', set: { r1: scoreQuestion('r1', true) } },
+      { path: 'compaction/hook block, full', set: { b1: blockQuestion('b1', 'full') } },
+      { path: 'compaction/hook block, shared', set: { b1: blockQuestion('b1', 'shared') } },
+      { path: 'compaction/hook pastes', set: hook.pastes },
+      // The item question of F2, built inline in the hook: the block levels as its {what} criteria.
+      { path: 'compaction/F2 item', set: { i1: { type: 'score', instructions: 'Rate the item.', criteria: hook.blocks.levels.map((what) => ({ what })) } } },
+    );
+    return sets;
+  }
+
+  it('answers every question set the registry and the compaction hook send, as they go out on the wire', async () => {
+    const sets = sentSets();
+    expect(sets.length).toBeGreaterThanOrEqual(15);
+    const classify = async (_input: unknown, labels: string[]) => labels.map(() => 1 / labels.length);
+    const state = { task: 'fix typo', results: { r1: 'output' }, blocks: { b1: 'text' }, items: { i1: 'x' }, fragment: { text: 'pasted' } };
+    for (const { path, set } of sets) {
+      const names = Object.keys(serializeQuestions(set)).sort();
+      const answered = await answerJevRequest({ state, questions: serializeQuestions(set) }, { classify, models: ['gliclass-edge-v3.0'], maxChars: DEFAULT_MAX_CHARS })
+        .then((result) => Object.keys(result.answers).sort(), (error: Error) => `${path}: ${error.message}`);
+      expect(answered, path).toEqual(names);
+    }
+  });
+
+  it('classifies a choice against its descriptions, which carry its rubric, and keys the answer by the name', async () => {
+    const set = JEV_POINTS['task-size'].variants.ts.questionSets[0] as { 'task-size': { criteria: Record<string, string> } };
+    const seen: string[][] = [];
+    const classify = async (_input: unknown, labels: string[]) => {
+      seen.push(labels);
+      return labels.map(() => 1 / labels.length);
+    };
+    const result = await answerJevRequest({ state: { task: 'x' }, questions: set }, { classify, models: ['gliclass-edge-v3.0'], maxChars: DEFAULT_MAX_CHARS });
+    expect(seen).toEqual([Object.values(set['task-size'].criteria)]);
+    expect(seen[0][0]).toMatch(/^Single-file or few-line change/);
+    expect(Object.keys((result.answers['task-size'] as { probabilities: object }).probabilities)).toEqual(['small', 'medium', 'large']);
   });
 });
 
 // The fake classifier: it gives the probabilities the test asks for, by the labels it is called with.
-const fakeClassify = async (_text: string, labels: string[]): Promise<number[]> => {
-  if (labels[0] === 'small') return labels.map((label) => (label === 'small' ? 0.8 : 0.2));
+const fakeClassify = async (_input: unknown, labels: string[]): Promise<number[]> => {
+  if (labels[0] === 'tiny change') return labels.map((label) => (label === 'tiny change' ? 0.8 : 0.2));
   if (labels[0] === 'The user asks for a change.') return [0.7, 0.3];
   return [0, 0, 0.5, 0.5, 0];
 };
@@ -133,7 +197,7 @@ async function stop(): Promise<void> {
 afterEach(stop);
 
 /** Start the server on a free loopback port and return the Jev endpoint URL. */
-async function serve(classify: (text: string, labels: string[]) => Promise<number[]>): Promise<string> {
+async function serve(classify: (input: unknown, labels: string[]) => Promise<number[]>): Promise<string> {
   server = await startJevOnnxServer({ port: 0, classify, models: ['gliclass-edge-v3.0'] });
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}${JEV_PATH}`;
 }
@@ -159,6 +223,23 @@ describe('the local decision server over HTTP', () => {
     expect(scoreOf(json.answers.s, 0, 4)).toBe(2.5);
     expect(json.model).toBe('gliclass-edge-v3.0');
     expect(() => validateJevResponse(json)).not.toThrow();
+  });
+
+  it('answers 422 when the classifier refuses an input it cannot fit, and keeps the detail of a failing classifier out of the body', async () => {
+    const url = await serve(async () => {
+      throw new JevOnnxInputError('the instructions and the criteria alone exceed the GLiClass 512-token limit');
+    });
+    const refused = await post(url, JSON.stringify(TASK_BODY));
+    expect(refused.status).toBe(422);
+    expect(await refused.json()).toEqual({ error: 'the instructions and the criteria alone exceed the GLiClass 512-token limit' });
+    await stop();
+
+    const failing = await serve(async () => {
+      throw new Error('native crash at /secret/path');
+    });
+    const failed = await post(failing, JSON.stringify(TASK_BODY));
+    expect(failed.status).toBe(500);
+    expect(await failed.text()).not.toContain('/secret/path');
   });
 
   it('refuses another host, an oversized body, a failing classifier and an unsupported question', async () => {
@@ -370,20 +451,36 @@ describe('the classifier and the serve command', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  it('installs the pinned runtime packages into the runtime directory, and reports a failed install', () => {
-    const calls: string[][] = [];
-    const ok = (command: string, args: string[]) => {
-      calls.push([command, ...args]);
+  it('installs the pinned runtime packages from inside the runtime directory, and reports a failed install', () => {
+    const calls: { args: string[]; cwd: string }[] = [];
+    const ok = (_command: string, args: string[], options: { cwd: string }) => {
+      calls.push({ args, cwd: options.cwd });
       return { status: 0 };
     };
-    expect(installRuntime(onnxRootOf(root), { spawnFn: ok })).toBe(join(onnxRootOf(root), 'runtime'));
-    expect(calls[0]).toEqual(expect.arrayContaining([
+    const runtime = join(onnxRootOf(root), 'runtime');
+    expect(installRuntime(onnxRootOf(root), { spawnFn: ok })).toBe(runtime);
+    expect(calls[0].cwd).toBe(runtime);
+    expect(calls[0].args).toEqual(expect.arrayContaining([
       '--prefix',
-      join(onnxRootOf(root), 'runtime'),
+      '.',
       'onnxruntime-node@1.31.1',
       '@huggingface/tokenizers@0.2.0',
     ]));
     expect(() => installRuntime(onnxRootOf(root), { spawnFn: () => ({ status: 1 }) })).toThrow(JevOnnxRuntimeError);
+  });
+
+  it('keeps the runtime path out of the npm arguments when it has a space and an ampersand, so a shell cannot split it', () => {
+    const spaced = join(root, 'Jane & Doe', 'omc');
+    const calls: { args: string[]; cwd: string }[] = [];
+    const runtime = installRuntime(onnxRootOf(spaced), {
+      spawnFn: (_command: string, args: string[], options: { cwd: string }) => {
+        calls.push({ args, cwd: options.cwd });
+        return { status: 0 };
+      },
+    });
+    expect(runtime).toBe(join(onnxRootOf(spaced), 'runtime'));
+    expect(calls[0].cwd).toBe(runtime);
+    expect(calls[0].args.join(' ')).not.toContain('Jane');
   });
 
   it('refuses an entity extractor, an unknown model and out-of-range threads or loaded models', () => {

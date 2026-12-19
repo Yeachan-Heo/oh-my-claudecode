@@ -5843,7 +5843,7 @@ const jsonBytes = (text) => (text ? utf8Bytes(JSON.stringify(text)) : 0);
 // `shared` the wording and the levels stand once in the state of a request (`block_assessment`) and the question of a block names the block and the short names of the levels.
 const BLOCK_LEVEL_NAMES = COMPACTION_HOOK.blocks.levels.map((what) => what.split(':')[0]);
 const sharedWording = (text) => text.replace(/\bthe block\b/, 'the block named in the question');
-function blockQuestion(name, mode = 'full') {
+export function blockQuestion(name, mode = 'full') {
   if (mode === 'shared') return { type: 'score', instructions: COMPACTION_HOOK.blocks.sharedInstructionsTemplate.replaceAll('<NAME>', () => name), criteria: BLOCK_LEVEL_NAMES };
   return {
     type: 'score',
