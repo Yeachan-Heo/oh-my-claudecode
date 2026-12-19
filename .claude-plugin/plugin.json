@@ -16,6 +16,7 @@
     "automation"
   ],
   "skills": [
+    "./skills/accounts/",
     "./skills/agent-doc-discipline/",
     "./skills/ai-slop-cleaner/",
     "./skills/architect/",
