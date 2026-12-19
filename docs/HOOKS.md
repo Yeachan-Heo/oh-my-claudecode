@@ -1142,7 +1142,7 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_GRAPH_WAITS` | (unset) | `1` enables `human-ask` nodes: a node that waits for a person's answer without blocking its sibling branches. Descriptors with such a node are refused without it. With `omc graph run --suspend-when-blocked`, a run whose only remaining work is an open question exits 22; rerun it with the same run id to resume. A run interrupted before its first committed step is refused on rerun (exit 20). |
+| `OMC_GRAPH_WAITS` | (unset) | `1` enables `human-ask` nodes (a node that waits for a person's answer without blocking its sibling branches) and `gate` nodes (a node that waits for a condition such as a timer, a GitHub run or a pull request). Descriptors with either kind of node are refused without it. With `omc graph run --suspend-when-blocked`, a run whose only remaining work is an open question exits 22; rerun it with the same run id to resume. A run interrupted before its first committed step is refused on rerun (exit 20). |
 
 ## Scripted Cron and Plan Switches
 
