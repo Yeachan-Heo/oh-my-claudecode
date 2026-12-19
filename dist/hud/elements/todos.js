@@ -11,16 +11,17 @@ const CYAN = "\x1b[36m";
 const DIM = "\x1b[2m";
 /**
  * Render todo progress.
- * Returns null if no todos.
+ * Returns null if no todos. Abandoned todos are left out of the count.
  *
  * Format: todos:2/5
  */
 export function renderTodos(todos) {
-    if (todos.length === 0) {
+    const open = todos.filter((t) => t.status !== "abandoned");
+    if (open.length === 0) {
         return null;
     }
-    const completed = todos.filter((t) => t.status === "completed").length;
-    const total = todos.length;
+    const completed = open.filter((t) => t.status === "completed").length;
+    const total = open.length;
     // Color based on progress
     let color;
     const percent = (completed / total) * 100;
@@ -41,12 +42,13 @@ export function renderTodos(todos) {
  * Format: todos:2/5 (working: Implementing feature)
  */
 export function renderTodosWithCurrent(todos) {
-    if (todos.length === 0) {
+    const open = todos.filter((t) => t.status !== "abandoned");
+    if (open.length === 0) {
         return null;
     }
-    const completed = todos.filter((t) => t.status === "completed").length;
-    const total = todos.length;
-    const inProgress = todos.find((t) => t.status === "in_progress");
+    const completed = open.filter((t) => t.status === "completed").length;
+    const total = open.length;
+    const inProgress = open.find((t) => t.status === "in_progress");
     // Color based on progress
     const percent = (completed / total) * 100;
     let color;

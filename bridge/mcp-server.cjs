@@ -33424,6 +33424,7 @@ var TOOL_CATEGORIES = {
   DEEPINIT: "deepinit",
   WIKI: "wiki",
   TASK_LIST: "task-list",
+  AGENT_RESULT: "agent-result",
   SQLITE: "sqlite",
   MERMAID: "mermaid",
   ARCHIVE: "archive",
@@ -33871,8 +33872,8 @@ function parseYamlArray(value) {
   }
   return trimmed ? [trimmed] : [];
 }
-function serializePage(page) {
-  const fm = page.frontmatter;
+function serializePage(page2) {
+  const fm = page2.frontmatter;
   const yaml = [
     `title: "${escapeYamlString(fm.title)}"`,
     `tags: [${fm.tags.map((t) => `"${escapeYamlString(t)}"`).join(", ")}]`,
@@ -33887,7 +33888,7 @@ function serializePage(page) {
   return `---
 ${yaml}
 ---
-${page.content}`;
+${page2.content}`;
 }
 function safeWikiPath(wikiDir, filename) {
   if (filename.includes("/") || filename.includes("\\") || filename.includes("..")) {
@@ -33931,14 +33932,14 @@ function readIndex(root) {
   if (!(0, import_fs39.existsSync)(indexPath)) return null;
   return (0, import_fs39.readFileSync)(indexPath, "utf-8");
 }
-function writePageUnsafe(root, page) {
-  if (RESERVED_FILES.has(page.filename)) {
-    throw new Error(`Cannot write to reserved wiki file: ${page.filename}`);
+function writePageUnsafe(root, page2) {
+  if (RESERVED_FILES.has(page2.filename)) {
+    throw new Error(`Cannot write to reserved wiki file: ${page2.filename}`);
   }
   const wikiDir = ensureWikiDir(root);
-  const filePath = safeWikiPath(wikiDir, page.filename);
-  if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
-  atomicWriteFileSync(filePath, serializePage(page));
+  const filePath = safeWikiPath(wikiDir, page2.filename);
+  if (!filePath) throw new Error(`Invalid wiki page filename: ${page2.filename}`);
+  atomicWriteFileSync(filePath, serializePage(page2));
 }
 function deletePageUnsafe(root, filename) {
   const wikiDir = getWikiDir(root);
@@ -33951,10 +33952,10 @@ function deletePageUnsafe(root, filename) {
 function updateIndexUnsafe(root) {
   const pages = readAllPages(root);
   const byCategory = /* @__PURE__ */ new Map();
-  for (const page of pages) {
-    const cat = page.frontmatter.category;
+  for (const page2 of pages) {
+    const cat = page2.frontmatter.category;
     if (!byCategory.has(cat)) byCategory.set(cat, []);
-    byCategory.get(cat).push(page);
+    byCategory.get(cat).push(page2);
   }
   const lines = [
     "# Wiki Index",
@@ -33966,10 +33967,10 @@ function updateIndexUnsafe(root) {
   for (const cat of sortedCategories) {
     lines.push(`## ${cat}`);
     lines.push("");
-    for (const page of byCategory.get(cat)) {
-      const summary = page.content.split("\n").find((l) => l.trim().length > 0)?.trim() || "";
+    for (const page2 of byCategory.get(cat)) {
+      const summary = page2.content.split("\n").find((l) => l.trim().length > 0)?.trim() || "";
       const truncated = summary.length > 80 ? summary.slice(0, 77) + "..." : summary;
-      lines.push(`- [${page.frontmatter.title}](${page.filename}) \u2014 ${truncated}`);
+      lines.push(`- [${page2.frontmatter.title}](${page2.filename}) \u2014 ${truncated}`);
     }
     lines.push("");
   }
@@ -34041,8 +34042,8 @@ function findPageFilename(title, getPage) {
   const slug = titleToSlug(title);
   const [legacy] = legacyFilenames(title);
   if (legacy === slug || RESERVED_FILES.has(legacy)) return slug;
-  const page = getPage(legacy);
-  return page && titleToSlug(page.frontmatter.title) === slug ? legacy : slug;
+  const page2 = getPage(legacy);
+  return page2 && titleToSlug(page2.frontmatter.title) === slug ? legacy : slug;
 }
 function resolvePageFilename(root, title) {
   return findPageFilename(title, (filename) => readPage(root, filename));
@@ -34051,16 +34052,16 @@ function extractWikiLinkNames(content) {
   const matches = content.match(/\[\[([^\]]+)\]\]/g) ?? [];
   return [...new Set(matches.map((m) => m.slice(2, -2).trim()))];
 }
-function resolveStoredLinks(page, getPage) {
+function resolveStoredLinks(page2, getPage) {
   const namesByLegacy = /* @__PURE__ */ new Map();
-  for (const name of extractWikiLinkNames(page.content)) {
+  for (const name of extractWikiLinkNames(page2.content)) {
     for (const legacy of legacyFilenames(name)) {
       const names = namesByLegacy.get(legacy);
       if (names) names.push(name);
       else namesByLegacy.set(legacy, [name]);
     }
   }
-  return [...new Set(page.frontmatter.links.flatMap((link) => {
+  return [...new Set(page2.frontmatter.links.flatMap((link) => {
     const names = namesByLegacy.get(link) ?? [];
     const moved = names.map((name) => findPageFilename(name, getPage)).filter((filename) => filename !== link && getPage(filename));
     const isReplaced = names.length > 0 && moved.length === names.length && !getPage(link);
@@ -34081,8 +34082,8 @@ function ingestKnowledge(root, input) {
       writePageUnsafe(root, merged);
       result.updated.push(slug);
     } else {
-      const page = createPage(slug, input, links, now);
-      writePageUnsafe(root, page);
+      const page2 = createPage(slug, input, links, now);
+      writePageUnsafe(root, page2);
       result.created.push(slug);
     }
     updateIndexUnsafe(root);
@@ -34179,23 +34180,23 @@ function queryWiki(root, queryText, options = {}) {
   const queryLower = queryText.toLowerCase();
   const queryTerms = tokenize(queryText);
   const matches = [];
-  for (const page of pages) {
-    if (category && page.frontmatter.category !== category) continue;
+  for (const page2 of pages) {
+    if (category && page2.frontmatter.category !== category) continue;
     let score = 0;
     let snippet = "";
     if (filterTags && filterTags.length > 0) {
       const tagOverlap = filterTags.filter(
-        (t) => page.frontmatter.tags.some((pt) => pt.toLowerCase() === t.toLowerCase())
+        (t) => page2.frontmatter.tags.some((pt) => pt.toLowerCase() === t.toLowerCase())
       );
       if (tagOverlap.length === 0) continue;
       score += tagOverlap.length * 3;
     }
     for (const term of queryTerms) {
-      if (page.frontmatter.tags.some((t) => t.toLowerCase().includes(term))) {
+      if (page2.frontmatter.tags.some((t) => t.toLowerCase().includes(term))) {
         score += 2;
       }
     }
-    const titleLower = page.frontmatter.title.toLowerCase();
+    const titleLower = page2.frontmatter.title.toLowerCase();
     if (titleLower.includes(queryLower)) {
       score += 5;
     } else {
@@ -34203,7 +34204,7 @@ function queryWiki(root, queryText, options = {}) {
         if (titleLower.includes(term)) score += 2;
       }
     }
-    const contentLower = page.content.toLowerCase();
+    const contentLower = page2.content.toLowerCase();
     for (const term of queryTerms) {
       const idx = contentLower.indexOf(term);
       if (idx !== -1) {
@@ -34211,17 +34212,17 @@ function queryWiki(root, queryText, options = {}) {
         if (!snippet) {
           const start = Math.max(0, idx - 40);
           const end = Math.min(contentLower.length, idx + term.length + 80);
-          const raw = page.content.slice(start, end).replace(/\n+/g, " ").trim();
+          const raw = page2.content.slice(start, end).replace(/\n+/g, " ").trim();
           snippet = (start > 0 ? "..." : "") + raw + (end < contentLower.length ? "..." : "");
         }
       }
     }
     if (score > 0) {
       if (!snippet) {
-        snippet = page.content.split("\n").find((l) => l.trim().length > 0)?.trim() || "";
+        snippet = page2.content.split("\n").find((l) => l.trim().length > 0)?.trim() || "";
         if (snippet.length > 120) snippet = snippet.slice(0, 117) + "...";
       }
-      matches.push({ page, snippet, score });
+      matches.push({ page: page2, snippet, score });
     }
   }
   matches.sort((a, b) => b.score - a.score);
@@ -34242,59 +34243,59 @@ function lintWiki(root, config2 = DEFAULT_WIKI_CONFIG) {
   const pagesByFilename = new Map(pages.map((p) => [p.filename, p]));
   const linksByFilename = new Map(pages.map((p) => [p.filename, resolveStoredLinks(p, (filename) => pagesByFilename.get(filename))]));
   const incomingLinks = /* @__PURE__ */ new Map();
-  for (const page of pages) {
-    for (const link of linksByFilename.get(page.filename)) {
+  for (const page2 of pages) {
+    for (const link of linksByFilename.get(page2.filename)) {
       if (!incomingLinks.has(link)) incomingLinks.set(link, /* @__PURE__ */ new Set());
-      incomingLinks.get(link).add(page.filename);
+      incomingLinks.get(link).add(page2.filename);
     }
   }
   const now = Date.now();
   const staleThresholdMs = config2.staleDays * 24 * 60 * 60 * 1e3;
-  for (const page of pages) {
-    if (!incomingLinks.has(page.filename) || incomingLinks.get(page.filename).size === 0) {
+  for (const page2 of pages) {
+    if (!incomingLinks.has(page2.filename) || incomingLinks.get(page2.filename).size === 0) {
       issues.push({
-        page: page.filename,
+        page: page2.filename,
         severity: "info",
         type: "orphan",
-        message: `No other pages link to "${page.frontmatter.title}"`
+        message: `No other pages link to "${page2.frontmatter.title}"`
       });
     }
-    const updatedAt = new Date(page.frontmatter.updated).getTime();
+    const updatedAt = new Date(page2.frontmatter.updated).getTime();
     if (now - updatedAt > staleThresholdMs) {
       const daysSince = Math.floor((now - updatedAt) / (24 * 60 * 60 * 1e3));
       issues.push({
-        page: page.filename,
+        page: page2.filename,
         severity: "warning",
         type: "stale",
-        message: `"${page.frontmatter.title}" not updated in ${daysSince} days`
+        message: `"${page2.frontmatter.title}" not updated in ${daysSince} days`
       });
     }
-    for (const link of linksByFilename.get(page.filename)) {
+    for (const link of linksByFilename.get(page2.filename)) {
       if (!pagesByFilename.has(link)) {
         issues.push({
-          page: page.filename,
+          page: page2.filename,
           severity: "error",
           type: "broken-ref",
-          message: `Broken link to "${link}" from "${page.frontmatter.title}"`
+          message: `Broken link to "${link}" from "${page2.frontmatter.title}"`
         });
       }
     }
-    if (page.frontmatter.confidence === "low") {
+    if (page2.frontmatter.confidence === "low") {
       issues.push({
-        page: page.filename,
+        page: page2.filename,
         severity: "info",
         type: "low-confidence",
-        message: `"${page.frontmatter.title}" has low confidence \u2014 consider verifying or removing`
+        message: `"${page2.frontmatter.title}" has low confidence \u2014 consider verifying or removing`
       });
     }
-    const contentSize = Buffer.byteLength(page.content, "utf-8");
+    const contentSize = Buffer.byteLength(page2.content, "utf-8");
     if (contentSize > config2.maxPageSize) {
       const sizeKB = (contentSize / 1024).toFixed(1);
       issues.push({
-        page: page.filename,
+        page: page2.filename,
         severity: "warning",
         type: "oversized",
-        message: `"${page.frontmatter.title}" is ${sizeKB}KB \u2014 consider splitting into smaller pages`
+        message: `"${page2.frontmatter.title}" is ${sizeKB}KB \u2014 consider splitting into smaller pages`
       });
     }
   }
@@ -34318,10 +34319,10 @@ function lintWiki(root, config2 = DEFAULT_WIKI_CONFIG) {
 }
 function detectStructuralContradictions(pages, issues) {
   const slugGroups = /* @__PURE__ */ new Map();
-  for (const page of pages) {
-    const prefix = page.filename.split("-").slice(0, 2).join("-");
+  for (const page2 of pages) {
+    const prefix = page2.filename.split("-").slice(0, 2).join("-");
     if (!slugGroups.has(prefix)) slugGroups.set(prefix, []);
-    slugGroups.get(prefix).push(page);
+    slugGroups.get(prefix).push(page2);
   }
   for (const [_prefix, group] of slugGroups) {
     if (group.length < 2) continue;
@@ -34336,10 +34337,10 @@ function detectStructuralContradictions(pages, issues) {
       });
     }
     const tagCategoryPairs = /* @__PURE__ */ new Map();
-    for (const page of group) {
-      for (const tag of page.frontmatter.tags) {
+    for (const page2 of group) {
+      for (const tag of page2.frontmatter.tags) {
         if (!tagCategoryPairs.has(tag)) tagCategoryPairs.set(tag, /* @__PURE__ */ new Set());
-        tagCategoryPairs.get(tag).add(page.frontmatter.category);
+        tagCategoryPairs.get(tag).add(page2.frontmatter.category);
       }
     }
     for (const [tag, categories] of tagCategoryPairs) {
@@ -34689,8 +34690,8 @@ var wikiReadTool = {
       }
       const root = resolved.root;
       const filename = args.page.endsWith(".md") ? args.page : `${args.page}.md`;
-      const page = readPage(root, filename);
-      if (!page) {
+      const page2 = readPage(root, filename);
+      if (!page2) {
         return {
           content: [{
             type: "text",
@@ -34699,8 +34700,8 @@ var wikiReadTool = {
           isError: true
         };
       }
-      const fm = page.frontmatter;
-      const links = resolveStoredLinks(page, (linked) => readPage(root, linked));
+      const fm = page2.frontmatter;
+      const links = resolveStoredLinks(page2, (linked) => readPage(root, linked));
       const header = [
         `## ${fm.title}`,
         `**Category:** ${fm.category} | **Confidence:** ${fm.confidence} | **Updated:** ${fm.updated}`,
@@ -34713,7 +34714,7 @@ var wikiReadTool = {
         content: [{
           type: "text",
           text: `${header}
-${page.content}`
+${page2.content}`
         }]
       };
     } catch (error2) {
@@ -35231,7 +35232,7 @@ Searched:
 var skillsTools = [loadLocalTool, loadGlobalTool, listSkillsTool];
 
 // src/tools/task-list-tools.ts
-var TASK_LIST_STATUSES = ["pending", "in_progress", "completed"];
+var TASK_LIST_STATUSES = ["pending", "in_progress", "completed", "abandoned"];
 var taskListArray = (value) => {
   if (Array.isArray(value)) return value;
   if (typeof value === "string" && value.length <= TASK_LIST_JSON_MAX && value.trim().startsWith("[")) {
@@ -35246,43 +35247,259 @@ var taskListArray = (value) => {
 };
 var TASK_LIST_MAX = 50;
 var TASK_LIST_TEXT_MAX = 2e3;
+var TASK_LIST_PHASE_MAX = 80;
 var TASK_LIST_JSON_MAX = 2 * TASK_LIST_MAX * TASK_LIST_TEXT_MAX + 1e4;
 var TASK_LIST_NUMBER_TEXT_MAX = 16;
 var taskListPositive = (value) => {
   const n = typeof value === "string" && value.length <= TASK_LIST_NUMBER_TEXT_MAX && /^\d+$/.test(value.trim()) ? Number(value) : value;
   return Number.isInteger(n) && n >= 1 && n <= TASK_LIST_MAX;
 };
+var taskListAddress = (value) => {
+  if (typeof value !== "string" || value.length > TASK_LIST_TEXT_MAX) return false;
+  const text = value.trim();
+  return text !== "" && !/^\d+$/.test(text);
+};
+var taskListRef = (value) => taskListPositive(value) || taskListAddress(value);
+var taskListRefSchema = external_exports.union([external_exports.number().int().min(1).max(TASK_LIST_MAX), external_exports.string().max(TASK_LIST_TEXT_MAX)]);
 var taskListSchema = {
   items: external_exports.array(external_exports.object({
     content: external_exports.string().max(TASK_LIST_TEXT_MAX).describe("One checkable result"),
     status: external_exports.enum(TASK_LIST_STATUSES),
-    note: external_exports.string().max(TASK_LIST_TEXT_MAX).optional().describe("Task in progress: 1-2 sentences, what you are doing now and why")
+    note: external_exports.string().max(TASK_LIST_TEXT_MAX).optional().describe("Task in progress: 1-2 sentences, what you are doing now and why"),
+    phase: external_exports.string().max(TASK_LIST_PHASE_MAX).optional().describe("Group the task belongs to (e.g. Auth, Verify); the list answer heads with the phase of the task in progress")
   })).optional().describe("The whole list in order; replaces the previous one"),
   advance: external_exports.boolean().optional().describe("Complete the task in progress and start the next pending one"),
-  done: external_exports.array(external_exports.number().int().min(1).max(TASK_LIST_MAX)).max(TASK_LIST_MAX).optional().describe("1-based numbers of tasks to mark completed"),
-  start: external_exports.number().int().min(1).max(TASK_LIST_MAX).optional().describe("1-based number of the task to mark in_progress")
+  done: external_exports.array(taskListRefSchema).max(TASK_LIST_MAX).optional().describe("Tasks to mark completed: 1-based numbers, or the text of the task"),
+  drop: external_exports.array(taskListRefSchema).max(TASK_LIST_MAX).optional().describe("Tasks to mark abandoned: 1-based numbers, or the text of the task"),
+  start: taskListRefSchema.optional().describe("Task to mark in_progress: a 1-based number, or the text of the task")
 };
-var taskListItemOk = (x) => !!x && typeof x.content === "string" && x.content.length <= TASK_LIST_TEXT_MAX && x.content.trim() !== "" && TASK_LIST_STATUSES.includes(x.status) && (x.note === void 0 || typeof x.note === "string" && x.note.length <= TASK_LIST_TEXT_MAX);
+var taskListItemOk = (x) => !!x && typeof x.content === "string" && x.content.length <= TASK_LIST_TEXT_MAX && x.content.trim() !== "" && TASK_LIST_STATUSES.includes(x.status) && (x.note === void 0 || typeof x.note === "string" && x.note.length <= TASK_LIST_TEXT_MAX) && (x.phase === void 0 || typeof x.phase === "string" && x.phase.trim() !== "" && x.phase.length <= TASK_LIST_PHASE_MAX);
 var taskListTool = {
   name: "task_list",
-  description: "Task list of this agent. Send the whole list as items, or advance/done/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; when none is in progress, the first pending task starts by itself; the task in progress gets a note: what you are doing and why.",
+  description: "Task list of this agent. Send the whole list as items, or advance/done/drop/start as in update_plan. One task = one checkable result; in_progress before the work, completed after it; drop marks tasks abandoned (a task you will not do); when none is in progress, the first pending task starts by itself; the task in progress gets a note: what you are doing and why.",
   schema: taskListSchema,
   handler: async (args) => {
     const input = args ?? {};
-    const fail = (text2) => ({ content: [{ type: "text", text: text2 }], isError: true });
+    const fail2 = (text2) => ({ content: [{ type: "text", text: text2 }], isError: true });
     const items = input.items === void 0 ? void 0 : taskListArray(input.items);
     if (input.items !== void 0 && (!items || items.length === 0 || items.length > 50 || !items.every(taskListItemOk))) {
-      return fail("items: 1-50 tasks, each with a non-empty content, a status pending, in_progress or completed, and a note that, when present, is a string of at most 2000 characters (content too).");
+      return fail2("items: 1-50 tasks, each with a non-empty content, a status pending, in_progress, completed or abandoned, a note that, when present, is a string of at most 2000 characters (content too), and a phase that, when present, is a non-empty string of at most 80 characters.");
     }
     const done = input.done === void 0 ? void 0 : taskListArray(input.done);
-    if (input.done !== void 0 && (!done || done.length > TASK_LIST_MAX || !done.every(taskListPositive))) return fail("done: a list of at most 50 task numbers, each from 1 to 50.");
-    if (input.start !== void 0 && !taskListPositive(input.start)) return fail("start: a task number from 1 to 50.");
-    if (input.advance !== void 0 && typeof input.advance !== "boolean") return fail("advance: true or false.");
-    if (!items && !done && input.start === void 0 && input.advance !== true) return fail("Send items, or advance, done or start.");
+    if (input.done !== void 0 && (!done || done.length > TASK_LIST_MAX || !done.every(taskListRef))) return fail2("done: a list of at most 50 entries, each a task number from 1 to 50 or the text of a task (at most 2000 characters).");
+    const drop = input.drop === void 0 ? void 0 : taskListArray(input.drop);
+    if (input.drop !== void 0 && (!drop || drop.length > TASK_LIST_MAX || !drop.every(taskListRef))) return fail2("drop: a list of at most 50 entries, each a task number from 1 to 50 or the text of a task (at most 2000 characters).");
+    if (input.start !== void 0 && !taskListRef(input.start)) return fail2("start: a task number from 1 to 50, or the text of a task (at most 2000 characters).");
+    if (input.advance !== void 0 && typeof input.advance !== "boolean") return fail2("advance: true or false.");
+    if (!items && !done && !drop && input.start === void 0 && input.advance !== true) return fail2("Send items, or advance, done, drop or start.");
     const active = items ? items.find((x) => x.status === "in_progress") ?? items.find((x) => x.status === "pending") : void 0;
     const text = items ? `List accepted: ${items.length} task(s), in progress: ${active ? String(active.content).trim() : "none"}.` : "Change accepted.";
     return { content: [{ type: "text", text: text.length > 400 ? `${text.slice(0, 399)}\u2026` : text }] };
   }
+};
+
+// src/tools/agent-result-tools.ts
+var import_node_crypto2 = require("node:crypto");
+var import_node_fs5 = require("node:fs");
+var import_node_path6 = require("node:path");
+var AGENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+var SESSION_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
+var DEFAULT_LIMIT2 = 4e3;
+var MAX_LIMIT = 2e4;
+var LIST_MAX = 50;
+var DAMAGED = "result file is damaged; its text is not shown.";
+var agentResultSchema = {
+  id: external_exports.string().optional().describe("agent_id of the subagent; omit to list the saved results"),
+  session: external_exports.string().optional().describe("Session that holds the result; needed when the id is saved in more than one session other than your own"),
+  query: external_exports.string().min(1).optional().describe("Dotted path into the first JSON of the report, e.g. items.0.n; the JSON is the whole text or a ```json block"),
+  offset: external_exports.number().int().min(0).optional().describe("Character to start from (default 0)"),
+  limit: external_exports.number().int().min(1).max(MAX_LIMIT).optional().describe("Characters to return (default 4000, at most 20000)")
+};
+var ok = (text) => ({ content: [{ type: "text", text }] });
+var fail = (text) => ({ content: [{ type: "text", text }], isError: true });
+var isRecord2 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+var isSessionId = (name) => SESSION_ID_PATTERN.test(name);
+var sha256 = (text) => (0, import_node_crypto2.createHash)("sha256").update(text, "utf8").digest("hex");
+function sessionsRoot() {
+  return (0, import_node_path6.join)(getOmcRoot(process.cwd()), "state", "sessions");
+}
+function resultsDir(root, session) {
+  return (0, import_node_path6.join)(root, session, "agent-results");
+}
+function sessionNames(root) {
+  try {
+    return (0, import_node_fs5.readdirSync)(root).filter(isSessionId).sort();
+  } catch {
+    return [];
+  }
+}
+function resultFile(root, session, agentId) {
+  const file = (0, import_node_path6.join)(resultsDir(root, session), `${agentId}.json`);
+  try {
+    return (0, import_node_fs5.lstatSync)(file).isFile() ? file : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function locate(root, agentId, session, ownSession) {
+  if (session !== void 0) {
+    if (!isSessionId(session)) return { error: "session: not a session id." };
+    const file = resultFile(root, session, agentId);
+    return file ? { session, file } : { error: `No saved result for ${agentId} in session ${session}.` };
+  }
+  if (ownSession !== void 0 && isSessionId(ownSession)) {
+    const file = resultFile(root, ownSession, agentId);
+    if (file) return { session: ownSession, file };
+  }
+  const hits = [];
+  for (const name of sessionNames(root)) {
+    if (name === ownSession) continue;
+    const file = resultFile(root, name, agentId);
+    if (file) hits.push({ session: name, file });
+  }
+  if (hits.length === 0) return { error: `No saved result for ${agentId}.` };
+  if (hits.length > 1) {
+    return {
+      error: `${agentId} is saved in ${hits.length} sessions (${hits.map((h) => h.session).join(", ")}). Pass session to choose one.`
+    };
+  }
+  return hits[0];
+}
+function readResult(file) {
+  let raw;
+  try {
+    raw = (0, import_node_fs5.readFileSync)(file, "utf8");
+  } catch {
+    return { error: "result file cannot be read." };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { error: DAMAGED };
+  }
+  if (!isRecord2(parsed) || typeof parsed.text !== "string" || typeof parsed.bytes !== "number" || typeof parsed.sha256 !== "string") {
+    return { error: DAMAGED };
+  }
+  if (Buffer.byteLength(parsed.text, "utf8") !== parsed.bytes || sha256(parsed.text) !== parsed.sha256) return { error: DAMAGED };
+  return { record: parsed };
+}
+function firstJson(text) {
+  try {
+    return { value: JSON.parse(text.trim()) };
+  } catch {
+  }
+  const fence = /```json[ \t]*\r?\n([\s\S]*?)```/g;
+  for (let match = fence.exec(text); match !== null; match = fence.exec(text)) {
+    try {
+      return { value: JSON.parse(match[1]) };
+    } catch {
+    }
+  }
+  return void 0;
+}
+var topLevel = (value) => {
+  if (isRecord2(value)) return Object.keys(value).join(", ");
+  if (Array.isArray(value)) return `a list of ${value.length} items`;
+  return typeof value;
+};
+function pick2(root, path13) {
+  let current = root;
+  for (const part of path13.split(".")) {
+    if (Array.isArray(current)) {
+      const index = Number(part);
+      if (!/^\d+$/.test(part) || index >= current.length) {
+        return { error: `${path13}: no item ${part} in a list of ${current.length}.` };
+      }
+      current = current[index];
+    } else if (isRecord2(current) && Object.prototype.hasOwnProperty.call(current, part)) {
+      current = current[part];
+    } else {
+      return { error: `${path13}: no such field. Top-level keys: ${topLevel(root)}.` };
+    }
+  }
+  return { value: current };
+}
+function page(text, offset, limit) {
+  const start = Math.min(offset, text.length);
+  const end = Math.min(text.length, start + limit);
+  const footer = end < text.length ? `[${end} of ${text.length} chars, next offset ${end}]` : `[${end} of ${text.length} chars]`;
+  return `${text.slice(start, end)}
+
+${footer}`;
+}
+function listResults(root, session) {
+  const sessions = session !== void 0 ? [session] : sessionNames(root);
+  const candidates = [];
+  for (const name of sessions) {
+    const dir = resultsDir(root, name);
+    let entries;
+    try {
+      entries = (0, import_node_fs5.readdirSync)(dir);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith(".json")) continue;
+      const agentId = entry.slice(0, -".json".length);
+      if (!AGENT_ID_PATTERN.test(agentId)) continue;
+      const file = (0, import_node_path6.join)(dir, entry);
+      try {
+        const stat = (0, import_node_fs5.lstatSync)(file);
+        if (stat.isFile()) candidates.push({ session: name, file, agentId, mtimeMs: stat.mtimeMs });
+      } catch {
+      }
+    }
+  }
+  if (candidates.length === 0) return "No saved results.";
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const lines = candidates.slice(0, LIST_MAX).map((c) => {
+    let meta;
+    try {
+      const parsed = JSON.parse((0, import_node_fs5.readFileSync)(c.file, "utf8"));
+      if (isRecord2(parsed)) meta = parsed;
+    } catch {
+    }
+    if (!meta) return `${c.agentId}  session ${c.session}  (unreadable)`;
+    return `${c.agentId}  ${String(meta.agent_type ?? "unknown type")}  ${String(meta.completed_at ?? "no time")}  ${String(meta.bytes ?? "?")} bytes  session ${c.session}`;
+  });
+  if (candidates.length > LIST_MAX) lines.push(`\u2026 ${candidates.length - LIST_MAX} older results not listed.`);
+  return lines.join("\n");
+}
+async function agentResultHandler(args) {
+  const parsed = external_exports.object(agentResultSchema).safeParse(args ?? {});
+  if (!parsed.success) {
+    return fail(parsed.error.issues.map((issue2) => `${issue2.path.join(".") || "arguments"}: ${issue2.message}`).join("; "));
+  }
+  const { id, session, query, offset = 0, limit = DEFAULT_LIMIT2 } = parsed.data;
+  const root = sessionsRoot();
+  if (id === void 0) {
+    if (query !== void 0) return fail("query needs id.");
+    return ok(listResults(root, session));
+  }
+  if (!AGENT_ID_PATTERN.test(id)) return fail('id: 1 to 128 letters, digits, "_" or "-".');
+  const located = locate(root, id, session, process.env.CLAUDE_CODE_SESSION_ID);
+  if ("error" in located) return fail(located.error);
+  const read = readResult(located.file);
+  if ("error" in read) return fail(read.error);
+  let text = read.record.text;
+  if (query !== void 0) {
+    const json = firstJson(text);
+    if (!json) return fail("No JSON in the report: the text is not JSON and has no ```json block.");
+    const picked = pick2(json.value, query);
+    if ("error" in picked) return fail(picked.error);
+    text = typeof picked.value === "string" ? picked.value : JSON.stringify(picked.value, null, 2);
+  }
+  const transcript = typeof read.record.transcript_path === "string" ? read.record.transcript_path : void 0;
+  const note = read.record.truncated === true ? `
+[The saved text was cut when it was saved${transcript ? `; the transcript is ${transcript}` : ""}.]` : "";
+  return ok(`${page(text, offset, limit)}${note}`);
+}
+var agentResultTool = {
+  name: "agent_result",
+  description: "Saved final report of a subagent, by its agent_id (saved only with OMC_AGENT_RESULT=1). Returns 4000 characters from offset; the footer gives the next offset. Without id, lists the saved results. query reads one field of the JSON in the report. A report that came back through SubagentHandback holds only its closing text.",
+  schema: agentResultSchema,
+  handler: async (args) => agentResultHandler(args)
 };
 
 // scripts/lib/tool-groups.mjs
@@ -35303,6 +35520,7 @@ var DISABLE_TOOLS_GROUP_MAP = {
   "deepinit-manifest": "deepinit",
   "wiki": "wiki",
   "task-list": "task-list",
+  "agent-result": "agent-result",
   "sqlite": "sqlite",
   "mermaid": "mermaid",
   "archive": "archive",
@@ -35434,6 +35652,8 @@ function zodTypeToJsonSchema(zodType) {
   } else if (zodType instanceof external_exports.ZodEnum) {
     result.type = "string";
     result.enum = zodType._def?.values;
+  } else if (zodType instanceof external_exports.ZodUnion) {
+    result.type = zodType._def.options.map((option) => zodTypeToJsonSchema(option).type);
   } else if (zodType instanceof external_exports.ZodObject) {
     return zodToJsonSchema2(zodType.shape);
   } else if (zodType instanceof external_exports.ZodRecord) {
@@ -35478,6 +35698,8 @@ function buildAllTools(env = process.env) {
     ...tagCategory(skillsTools, TOOL_CATEGORIES.SKILLS),
     // Opt-in: the task-list tool is registered only when OMC_TASK_LIST=1 is set when the server starts.
     ...env.OMC_TASK_LIST === "1" ? [{ ...taskListTool, category: TOOL_CATEGORIES.TASK_LIST }] : [],
+    // Opt-in: the agent-result tool is registered only when OMC_AGENT_RESULT=1 is set when the server starts.
+    ...env.OMC_AGENT_RESULT === "1" ? [{ ...agentResultTool, category: TOOL_CATEGORIES.AGENT_RESULT }] : [],
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env)
   ];
