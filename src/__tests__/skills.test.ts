@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (94 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (95 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 96 entries: 94 canonical skills (learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit added) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(96);
+      // 97 entries: 95 canonical skills (learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit, pathfinder added) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(97);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -182,6 +182,7 @@ describe('Builtin Skills', () => {
         'omc-plan',
         'omc-review',
         'omc-setup',
+        'pathfinder',
         'pr',
         'personal-mode',
         'plan-clusters',
@@ -965,7 +966,7 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(94);
+      expect(names).toHaveLength(95);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1006,8 +1007,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; learn-codebase, beads, doc-sync, release-watch, plan-clusters and design-audit added
-      expect(names).toHaveLength(96);
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; learn-codebase, beads, doc-sync, release-watch, plan-clusters, design-audit and pathfinder added
+      expect(names).toHaveLength(97);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

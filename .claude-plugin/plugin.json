@@ -71,6 +71,7 @@
     "./skills/models/",
     "./skills/omc-doctor/",
     "./skills/omc-setup/",
+    "./skills/pathfinder/",
     "./skills/personal-mode/",
     "./skills/plan/",
     "./skills/plan-clusters/",

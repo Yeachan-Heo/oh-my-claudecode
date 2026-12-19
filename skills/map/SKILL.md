@@ -59,6 +59,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | An unfamiliar repo must be read in full before work starts | `learn-codebase` — run `/oh-my-claudecode:learn-codebase` manually |
 | Docs went stale after a change shipped | `doc-sync` |
 | Open issues or PRs pile up on one defect and need plan masters | `plan-clusters` |
+| Features need a function-level map and duplicated concerns found before a refactor | `pathfinder` |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
