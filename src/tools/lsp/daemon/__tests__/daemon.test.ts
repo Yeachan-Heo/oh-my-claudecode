@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
+import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
@@ -175,14 +176,19 @@ describe('LSP daemon server and client', () => {
   it('the daemon keeps running past 30 minutes while one lease is open', async () => {
     const paths = pathsIn('held');
     const onExit = vi.fn();
+    // The clock is faked before the daemon starts, so its first idle timer is a fake one too. An attach that did not clear
+    // that timer would fire during the advance below and stop the daemon.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const server = await serve(paths, [hoverTool()], onExit);
     await connect(paths);
     await until(() => server.leaseCount() === 1);
 
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     vi.advanceTimersByTime(LSP_DAEMON_IDLE_MS + 60_000);
+    // A stop would run after the timer callback, through socket close events: let those events run before the check.
+    for (let tick = 0; tick < 50; tick++) await new Promise<void>((resolve) => setImmediate(resolve));
 
     expect(onExit).not.toHaveBeenCalled();
+    expect(server.leaseCount()).toBe(1);
   });
 
   it('status reports the running daemon pid and that it is reachable', async () => {
@@ -194,6 +200,71 @@ describe('LSP daemon server and client', () => {
     expect(status.reachable).toBe(true);
     expect(status.pid).toBe(process.pid);
     expect(status.pidAlive).toBe(true);
+  });
+});
+
+describe('LSP daemon start and attach failures', () => {
+  it('a second daemon on the same paths refuses to start, and the first stays reachable', async () => {
+    const paths = pathsIn('second-daemon');
+    await serve(paths, [hoverTool()]);
+    await expect(
+      startLspDaemonServer({ socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
+    ).rejects.toThrow();
+    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
+    const connection = await connect(paths);
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover a.ts' }],
+    });
+  });
+
+  it('a start on a socket that still answers refuses, and does not remove the socket', async () => {
+    const paths = pathsIn('live-socket');
+    await serve(paths, [hoverTool()]);
+    fs.rmSync(paths.pidPath);
+    await expect(
+      startLspDaemonServer({ socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
+    ).rejects.toThrow('already answers');
+    const connection = await connect(paths);
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover a.ts' }],
+    });
+  });
+
+  it('an attach to a daemon that accepts the connection and never answers is refused as unavailable', async () => {
+    const paths = pathsIn('silent');
+    const silent = net.createServer((socket) => socket.on('error', () => undefined));
+    await new Promise<void>((resolve) => silent.listen(paths.socketPath, resolve));
+    try {
+      await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    } finally {
+      await new Promise<void>((resolve) => silent.close(() => resolve()));
+    }
+  }, 15_000);
+
+  it('an attach to a daemon that closes the connection at once is refused as unavailable', async () => {
+    const paths = pathsIn('closing');
+    const closing = net.createServer((socket) => socket.end());
+    await new Promise<void>((resolve) => closing.listen(paths.socketPath, resolve));
+    try {
+      await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+    } finally {
+      await new Promise<void>((resolve) => closing.close(() => resolve()));
+    }
+  });
+
+  it('a directory this user cannot use is reported as unavailable, so the caller falls back', async () => {
+    const paths = pathsIn('blocked');
+    const notADirectory = path.join(paths.dir, 'file');
+    fs.writeFileSync(notADirectory, '');
+    const blocked = { dir: notADirectory, socketPath: path.join(notADirectory, 'd.sock'), pidPath: path.join(notADirectory, 'd.pid') };
+    await expect(
+      ensureLspDaemonConnection({ paths: blocked, entryPath: fileURLToPath(import.meta.url), spawnDaemon: () => undefined }),
+    ).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+  });
+
+  it.runIf(process.platform !== 'win32')('the daemon directory carries the uid, so users on one host do not share it', () => {
+    const dir = resolveLspDaemonPaths().dir;
+    expect(path.basename(path.dirname(dir))).toBe(`lsp-daemon-${process.getuid?.()}`);
   });
 });
 

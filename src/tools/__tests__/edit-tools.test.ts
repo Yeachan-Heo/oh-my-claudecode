@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -199,6 +199,91 @@ describe('edit_file', () => {
     });
     const applied = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 3.=3:\n+x`);
     expect(applied.isError).toBe(false);
+  });
+
+  it('renames a file that a section names with MV alone, and keeps its content', async () => {
+    const text = 'kept\n';
+    writeFileSync(file('a.txt'), text);
+    const result = await edit(`[a.txt#${snapshotTag(text)}]\nMV b.txt`);
+    expect(result.isError).toBe(false);
+    expect(existsSync(file('a.txt'))).toBe(false);
+    expect(readFileSync(file('b.txt'), 'utf8')).toBe(text);
+    expect(result.text).toContain('moved a.txt to ');
+    expect(result.text).toContain('b.txt');
+  });
+
+  it('renames a file after an edit in the same section, and the new file has the edit', async () => {
+    const text = '1\n2\n';
+    writeFileSync(file('a.txt'), text);
+    const result = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 2.=2:\n+dwa\nMV b.txt`);
+    expect(result.isError).toBe(false);
+    expect(existsSync(file('a.txt'))).toBe(false);
+    expect(readFileSync(file('b.txt'), 'utf8')).toBe('1\ndwa\n');
+  });
+
+  it('takes one pair of quotes off a quoted MV destination, so a name with a space is written without them', async () => {
+    const text = 'x\n';
+    writeFileSync(file('a.txt'), text);
+    const result = await edit(`[a.txt#${snapshotTag(text)}]\nMV "new name.txt"`);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('new name.txt'), 'utf8')).toBe(text);
+    expect(existsSync(file('"new name.txt"'))).toBe(false);
+  });
+
+  it('refuses a rename onto an existing file and changes neither file', async () => {
+    writeFileSync(file('a.txt'), 'a\n');
+    writeFileSync(file('b.txt'), 'b\n');
+    const result = await edit(`[a.txt#${snapshotTag('a\n')}]\nMV b.txt`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('path: MV target already exists');
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('a\n');
+    expect(readFileSync(file('b.txt'), 'utf8')).toBe('b\n');
+  });
+
+  it('refuses a rename onto a file that another section of the same call edits, and writes neither', async () => {
+    writeFileSync(file('a.txt'), 'a\n');
+    writeFileSync(file('b.txt'), 'b\n');
+    const result = await edit(
+      `[a.txt#${snapshotTag('a\n')}]\nMV b.txt\n[b.txt#${snapshotTag('b\n')}]\nPUT 1.=1:\n+changed`,
+    );
+    expect(result.isError).toBe(true);
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('a\n');
+    expect(readFileSync(file('b.txt'), 'utf8')).toBe('b\n');
+  });
+
+  it('refuses two sections that rename onto the same target', async () => {
+    writeFileSync(file('a.txt'), 'a\n');
+    writeFileSync(file('b.txt'), 'b\n');
+    const result = await edit(`[a.txt#${snapshotTag('a\n')}]\nMV c.txt\n[b.txt#${snapshotTag('b\n')}]\nMV c.txt`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('also named by another section');
+    expect(existsSync(file('a.txt'))).toBe(true);
+    expect(existsSync(file('c.txt'))).toBe(false);
+  });
+
+  it('refuses a rename to a path outside the project root with path, and moves nothing', async () => {
+    writeFileSync(file('a.txt'), 'a\n');
+    const result = await edit(`[a.txt#${snapshotTag('a\n')}]\nMV ../escaped.txt`);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('path: MV target is outside the project root');
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('a\n');
+  });
+
+  it('deletes the file of a section that is REM alone', async () => {
+    const text = 'x\n';
+    writeFileSync(file('a.txt'), text);
+    const result = await edit(`[a.txt#${snapshotTag(text)}]\nREM`);
+    expect(result.isError).toBe(false);
+    expect(existsSync(file('a.txt'))).toBe(false);
+    expect(result.text).toContain('deleted a.txt');
+  });
+
+  it('keeps CRLF line endings when it writes a file', async () => {
+    const text = '1\r\n2\r\n';
+    writeFileSync(file('a.txt'), text);
+    const result = await edit(`[a.txt#${snapshotTag(text)}]\nPUT 2.=2:\n+dwa`);
+    expect(result.isError).toBe(false);
+    expect(readFileSync(file('a.txt'), 'utf8')).toBe('1\r\ndwa\r\n');
   });
 
 });

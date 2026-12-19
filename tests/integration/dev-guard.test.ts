@@ -1020,6 +1020,13 @@ describe('/dev guard: working directory and symbolic links', () => {
     expect(edit('[null#ABCD]\nPUT 1.=1:\n+x\n', '/dev').decision).toBe('deny');
     expect(edit('[/tmp/x.txt#ABCD]\nPUT 1.=1:\n+x\n').decision).toBe('allow');
   });
+
+  it('refuses an edit_file MV whose quoted destination is under /dev', () => {
+    const EDIT_FILE = 'mcp__plugin_oh-my-claudecode_t__edit_file';
+    const edit = (input: string) =>
+      shell.runShellChecks(EDIT_FILE, { session_id: 's', tool_name: EDIT_FILE, tool_input: { input } }, { platform: 'linux', env: {}, logDir: undefined });
+    expect(edit('[notes.txt#ABCD]\nMV "/dev/null"').decision).toBe('deny');
+  });
 });
 
 // Round 6: wrapper directories, cd in pipelines and conditionals, abbreviated options, bsdtar members and options that do not follow a link. Text only, nothing is run.

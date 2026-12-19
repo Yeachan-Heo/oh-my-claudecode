@@ -5,7 +5,7 @@
 
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
@@ -115,6 +115,13 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('Glob', { pattern: '/**/*.ts' }))).toBe('deny');
     expect(verdictOf(callTool('Glob', { pattern: '~/**/*.ts' }))).toBe('deny');
     expect(verdictOf(callTool('Glob', { pattern: 'src/**/*.ts' }))).toBe('allow');
+  });
+
+  it('judges an absolute Glob pattern by the directory it starts from, not by its path field', () => {
+    expect(verdictOf(callTool('Glob', { pattern: `${homeDir}/**/*.ts` }))).toBe('deny');
+    expect(verdictOf(callTool('Glob', { pattern: `${dirname(homeDir)}/*/**` }))).toBe('deny');
+    expect(verdictOf(callTool('Glob', { pattern: `${homeDir}/*/**/*.ts` }, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(callTool('Glob', { pattern: `${projectDir}/**/*.ts`, path: projectDir }, { cwd: homeDir }))).toBe('allow');
   });
 
   it('denies a Grep without path when the working directory is the home directory', () => {
