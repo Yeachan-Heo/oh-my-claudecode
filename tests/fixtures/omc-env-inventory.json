@@ -1010,6 +1010,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_VOICE_PANE",
+      "class": "public"
+    },
+    {
       "name": "OMC_VOICE_REC_CMD",
       "class": "public"
     },

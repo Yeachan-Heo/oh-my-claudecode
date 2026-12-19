@@ -433,6 +433,8 @@ Read assistant replies aloud. Speak requests into a tmux pane and start a turn w
 - `omc voice wake run [--pane <id>]`: runs `OMC_VOICE_WAKE_CMD`; a detector line that contains a trigger (lower case, after normalization) runs one `listen` turn. Other lines start nothing, and a line that arrives during a turn is dropped. A failed turn is printed at once and the detector keeps running. SIGINT, SIGTERM or SIGHUP to omc ends the detector. A detector ended by a signal is reported by that signal's name.
 - Hands-free needs SoX (`rec`) or `OMC_VOICE_REC_CMD`. Without them the ffmpeg fallback waits for ENTER on the terminal, so a wake turn does not start by itself.
 - `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status` and passed to the speech engine as `{voice}` when a Stop reply is read aloud.
+- `omc voice inject [--text <text>] [--pane <id>] [--json] [text]`: types text from a speech-to-text hook into the pane with Enter. Text comes from `SWABBLE_TEXT`, then `--text`, then the last argument without `SWABBLE_PREFIX`. Text without `SWABBLE_TEXT` must contain a wake trigger. Exit codes: 0 sent, 2 `OMC_VOICE` is not 1, 3 rejected by a wake trigger, 4 no pane, 1 other errors.
+- `omc voice setup --swabble`: prints the `hook` fragment for `~/.config/swabble/config.json` (`{"command":"omc","args":["voice","inject"]}`).
 
 ### Variables
 
@@ -443,6 +445,7 @@ Read assistant replies aloud. Speak requests into a tmux pane and start a turn w
 | `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
 | `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
+| `OMC_VOICE_PANE` | none | tmux pane for `omc voice inject` when `--pane` is not given. |
 | `OMC_VOICE_REC_CMD` | SoX `rec`, else ffmpeg | Argv template with `{audio_path}`; runs until it exits. |
 | `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
 | `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
@@ -455,7 +458,7 @@ Speech stops when a spoken request arrives, or on the stop phrase.
 
 ### Implementation
 
-- Modules: `src/voice/` (`speech-text.ts`, `tts.ts`, `config.ts`, `voices.ts`, `stt.ts`, `record.ts`, `listen.ts`, `pending.ts`, `wake.ts`); CLI: `src/cli/commands/voice.ts`.
+- Modules: `src/voice/` (`speech-text.ts`, `tts.ts`, `config.ts`, `voices.ts`, `stt.ts`, `record.ts`, `listen.ts`, `pending.ts`, `wake.ts`, `inject.ts`); CLI: `src/cli/commands/voice.ts`.
 - Hooks: the Stop path of `scripts/persistent-mode.mjs` calls `scripts/lib/voice-speak.mjs`. It adds no hook entry and loads the compiled `dist/voice` modules only while `OMC_VOICE=1`.
 - Hooks: the prompt hook of `scripts/keyword-detector.mjs` calls `scripts/lib/voice-pending.mjs`. It adds no hook entry and runs only while `OMC_VOICE=1`.
 - Speech and wake need a built `dist/` (`npx tsc -p tsconfig.build.json`).
