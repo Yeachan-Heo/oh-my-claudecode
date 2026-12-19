@@ -3,20 +3,21 @@
 // installed and logged in. The file is written only after every gh call succeeds.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
-// Default FILE: .omc/repo-health/metrics-timeseries.csv, relative to the working
-// directory. Merge windows are UTC days: the 7 days that end on --date.
+// Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
+// resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
+// Merge windows are UTC days: the 7 days that end on --date.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
 // Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
 const HEADER = 'date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues';
-const DEFAULT_OUT = '.omc/repo-health/metrics-timeseries.csv';
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const WINDOW_DAYS = 7;
@@ -29,7 +30,7 @@ function localToday() {
 }
 
 function parseArgs(argv) {
-  const options = { out: DEFAULT_OUT, date: localToday() };
+  const options = { out: null, date: localToday() };
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -105,11 +106,12 @@ function appendRow(out, row) {
   appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
 }
 
-function main(argv) {
+async function main(argv) {
   try {
     const options = parseArgs(argv);
     const row = buildRow(options.date);
-    appendRow(options.out, row);
+    const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', 'metrics-timeseries.csv');
+    appendRow(out, row);
     return 0;
   } catch (error) {
     process.stderr.write(`collect-metrics: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -117,4 +119,4 @@ function main(argv) {
   }
 }
 
-process.exitCode = main(process.argv.slice(2));
+process.exitCode = await main(process.argv.slice(2));
