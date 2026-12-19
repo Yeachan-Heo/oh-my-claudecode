@@ -1184,12 +1184,12 @@ function enqueueInjection(payload: IngressPayload): void {
 /** Confirmation reaction and channel notice after a Discord reply was injected (non-critical). */
 async function acknowledgeDiscordInjection(
   config: ReplyListenerDaemonConfig,
-  messageId: string,
+  msg: { id: string },
 ): Promise<void> {
   // Send confirmation reaction (non-critical)
   try {
     await fetch(
-      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${messageId}/reactions/%E2%9C%85/@me`,
+      `https://discord.com/api/v10/channels/${config.discordChannelId}/messages/${msg.id}/reactions/%E2%9C%85/@me`,
       {
         method: "PUT",
         headers: { Authorization: `Bot ${config.discordBotToken}` },
@@ -1216,7 +1216,7 @@ async function acknowledgeDiscordInjection(
         },
         body: JSON.stringify({
           content: `${mentionPrefix}Injected into Claude Code session.`,
-          message_reference: { message_id: messageId },
+          message_reference: { message_id: msg.id },
           allowed_mentions: feedbackAllowedMentions,
         }),
         signal: AbortSignal.timeout(5000),
@@ -1291,7 +1291,7 @@ async function acknowledgeIngress(
   payload: IngressPayload,
 ): Promise<void> {
   if (payload.platform === "discord") {
-    await acknowledgeDiscordInjection(config, payload.messageRef);
+    await acknowledgeDiscordInjection(config, { id: payload.messageRef });
   } else if (payload.platform === "telegram") {
     await acknowledgeTelegramInjection(config, Number(payload.messageRef));
   } else if (config.slackBotToken && config.slackChannelId) {
@@ -1581,7 +1581,7 @@ async function pollDiscord(
       );
       if (success) {
         state.messagesInjected++;
-        await acknowledgeDiscordInjection(config, msg.id);
+        await acknowledgeDiscordInjection(config, msg);
         followPhaseReactions(config, "discord-bot", msg.id, mapping, injectedAt);
       } else {
         state.errors++;
