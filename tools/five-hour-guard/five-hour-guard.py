@@ -1628,7 +1628,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled, path_assignment):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
-                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece), cwd=named)
+                    # an operand of a program with a known path (`/usr/bin/python audit.py`) is a file in the directory that a cd of the command names: the literal recovery looks it up there
+                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece), cwd=named if prog is not None and index > prog and os.path.isabs(words[prog]) else ())
                 if cwd_hits and any(c in piece for c in '*?['):   # a glob that `source` or `.` runs is expanded in the working directory of the shell before the PATH is searched: a file of the guard that it matches there is refused as a bare glob is
                     raise UnknownProgram('command sources a glob that the shell expands in its working directory, and a file of the guard that it matches may be there', search_dirs, cwd_hits, name=bare_name(piece))
                 for path in word_files(piece, directories, named):
@@ -1849,13 +1850,7 @@ def registered_runtime_files():
                     # The whole command is scanned again with its gettext quotes read as plain quotes, so that a nested `bash -c`
                     # holding one does not hide the words of the command around it (e.decoded is the inner command only, when the quote is nested).
                     scan_text = GETTEXT_QUOTE.sub('"', command)
-                    try:
-                        found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env)]
-                    except UnknownProgram as e:
-                        # the directories that the cd of the command names are where its bare operands are looked up as files (`python audit.py` after `cd DIR`)
-                        found += unknown_entries(f'{e}: {command[:60]}', e)
-                        if os.name == 'nt':
-                            found.extend(windows_literal_entries(scan_text, env, recovered, e.search, e.cwd))
+                    found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env)]
             except ShadowedGuardFile as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
             except UnknownProgram as e:
@@ -1863,7 +1858,7 @@ def registered_runtime_files():
                 if os.name == 'nt':
                     # An ambiguous stream (e.g. Python -W ignore::Category)
                     # does not make literal script paths elsewhere unknown.
-                    found.extend(windows_literal_entries(scan_text, env, recovered, e.search))
+                    found.extend(windows_literal_entries(scan_text, env, recovered, e.search, e.cwd))
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
                 if os.name == 'nt':
