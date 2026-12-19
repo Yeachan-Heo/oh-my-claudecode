@@ -3,6 +3,9 @@
  * before a cut and the user's own messages stay word for word. Off by default; `shadow` only records what it would install.
  */
 
+import { readFileSync } from 'node:fs';
+import { URL } from 'node:url';
+
 import { describe, expect, it } from 'vitest';
 
 import { pairingOk, readConfig } from '../../hooks/jev-compaction.mjs';
@@ -60,6 +63,13 @@ describe('the switch and the gates of the checkpoint stage', () => {
     expect(compactRecord(run).reason).toBe('floor_above_threshold');
     expect(model).toHaveLength(0);
     expect(run.seen).toHaveLength(1);
+  });
+
+  it('the module only calls $.model.complete: Claude Code refuses to load a module that reads $.model as a value', () => {
+    // `typeof $.model?.complete` made `claude plugin validate` and the 2.1.353 loader reject the whole module (#5668).
+    const source = readFileSync(new URL('../../hooks/jev-compaction.mjs', import.meta.url), 'utf8');
+    const reads = source.split('\n').filter((line) => /\$\.model\b/.test(line) && /\$\.model(?!\.complete\()/.test(line));
+    expect(reads).toEqual([]);
   });
 
   it('without a model API the stage reports model_rejected and the summary runs', async () => {
