@@ -177,6 +177,7 @@ describe('Builtin Skills', () => {
         'map',
         'minimal-code-discipline',
         'minimal-prose-discipline',
+        'mobile-qa',
         'models',
         'omc-doctor',
         'omc-plan',
