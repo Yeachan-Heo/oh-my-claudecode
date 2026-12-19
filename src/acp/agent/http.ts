@@ -1,6 +1,6 @@
 /**
- * `omc serve`: the agent engine behind a local HTTP API. It listens on 127.0.0.1 only, and every
- * /v1 route needs OMC_SERVE_TOKEN as a bearer token. A run keeps its events in memory, so an SSE
+ * `omc serve`: the agent engine behind a local HTTP API. It listens on 127.0.0.1 only, and every route
+ * except GET /health needs OMC_SERVE_TOKEN as a bearer token. A run keeps its events in memory, so an SSE
  * client that connects late still receives all of them.
  */
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -440,7 +440,6 @@ class ServeApp {
       onPermission: (request) => Promise.resolve(READ_ONLY_TOOLS.has(request.toolName)),
     });
   }
-}
 }
 
 /**
