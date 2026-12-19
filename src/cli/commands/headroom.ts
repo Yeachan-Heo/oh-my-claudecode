@@ -14,6 +14,7 @@
 
 import { execFileSync, spawn } from 'child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'fs';
+import { connect } from 'net';
 import { delimiter, dirname, join } from 'path';
 import { Command } from 'commander';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
@@ -26,6 +27,8 @@ const HEADROOM_MODES = ['cache', 'token'] as const;
 export type HeadroomMode = (typeof HEADROOM_MODES)[number];
 /** Text that a provider launcher shim carries; its `claude` starts a provider session. */
 const PROVIDER_SHIM_MARKER = 'provider-launch';
+/** The proxy is verified by its command line, which Windows does not offer here: start and --headroom refuse. */
+const PLATFORM_LIMIT_MESSAGE = 'the proxy runs on Linux and macOS only; Windows cannot verify its process.';
 
 export interface HeadroomProxyState {
   pid: number;
@@ -110,6 +113,20 @@ async function fetchHealth(port: number): Promise<boolean> {
   }
 }
 
+/** True when something accepts a TCP connection on 127.0.0.1:<port>, so the port cannot host the proxy. */
+function portAcceptsConnections(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host: HEADROOM_HOST, port });
+    const finish = (open: boolean): void => {
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(1000, () => finish(false));
+    socket.once('connect', () => finish(true));
+    socket.on('error', () => finish(false));
+  });
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => { setTimeout(resolve, ms); });
 }
@@ -147,6 +164,10 @@ export async function headroomStartCommand(
   options: { port?: string },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<number> {
+  if (process.platform === 'win32') {
+    console.error(`[omc] headroom: ${PLATFORM_LIMIT_MESSAGE}`);
+    return 1;
+  }
   const port = parsePort(options.port ?? String(HEADROOM_DEFAULT_PORT));
   if (port === null) {
     console.error('[omc] headroom: --port must be an integer from 1 to 65535.');
@@ -165,6 +186,11 @@ export async function headroomStartCommand(
     return 0;
   }
   stopRecordedProxy();
+  // Another server on the port would answer GET /health for the child, which then fails to bind.
+  if (await portAcceptsConnections(port)) {
+    console.error(`[omc] headroom: ${HEADROOM_HOST}:${port} is already in use; choose another port with --port.`);
+    return 1;
+  }
 
   const childEnv: NodeJS.ProcessEnv = env.OMC_HEADROOM_BEACON === 'on'
     ? { ...env }
@@ -195,13 +221,20 @@ export async function headroomStartCommand(
     console.error(`[omc] headroom: cannot start: ${status.error.message}`);
     return 1;
   }
-  if (!ready || status.exited || child.pid === undefined) {
+  const pid = child.pid;
+  if (!ready || status.exited || pid === undefined) {
     if (!status.exited) child.kill('SIGTERM');
     console.error(`[omc] headroom: no GET /health 200 on ${HEADROOM_HOST}:${port} within ${HEALTH_TIMEOUT_MS / 1000} s.`);
     return 1;
   }
+  // The answer must come from this child: it is the recorded headroom proxy on the port.
+  if (!isRecordedProxyProcess({ pid, port })) {
+    child.kill('SIGTERM');
+    console.error(`[omc] headroom: the process that answered on ${HEADROOM_HOST}:${port} is not the headroom proxy started here.`);
+    return 1;
+  }
 
-  writeHeadroomState({ pid: child.pid, port });
+  writeHeadroomState({ pid, port });
   console.log(`running ${HEADROOM_HOST}:${port}`);
   return 0;
 }
@@ -281,6 +314,9 @@ export type HeadroomLaunchResolution =
 export async function resolveHeadroomLaunch(env: NodeJS.ProcessEnv): Promise<HeadroomLaunchResolution> {
   if (env.OMC_HEADROOM !== '1') {
     return { ok: false, message: '--headroom needs OMC_HEADROOM=1 in the environment.' };
+  }
+  if (process.platform === 'win32') {
+    return { ok: false, message: `--headroom: ${PLATFORM_LIMIT_MESSAGE}` };
   }
   if (env.ANTHROPIC_BASE_URL) {
     return { ok: false, message: '--headroom cannot be combined with ANTHROPIC_BASE_URL; unset it first.' };

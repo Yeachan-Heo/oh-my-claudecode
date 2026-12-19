@@ -195,7 +195,7 @@ export interface NotificationPayload {
   event: NotificationEvent;
   /** Session identifier */
   sessionId: string;
-  /** Caller-supplied event identifier; the event ledger dedupes on it when set */
+  /** Caller-supplied event identifier; the event ledger dedupes on it when set. No production caller sets it yet. */
   eventId?: string;
   /** Pre-formatted message text */
   message: string;

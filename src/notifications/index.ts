@@ -138,7 +138,10 @@ export async function notify(
   try {
     // Event ledger (OMC_EVENT_LEDGER=1). Invalid input throws before anything is sent. An event whose
     // record is already in the day segment was delivered earlier and is not sent again. The record is
-    // written after the dispatcher accepts the notification, so a failed attempt is retried.
+    // written after the dispatcher accepts the notification, so a failed attempt is retried. The check
+    // and the append are not one atomic step: suppression covers sequential retries only, and two
+    // concurrent calls with the same key can both send. Dedupe keys come from the caller's eventId or
+    // timestamp; an event without either gets a fresh key per call and is never suppressed.
     const ledgerRecord = process.env.OMC_EVENT_LEDGER === '1' ? prepareLedgerRecord(event, data) : null;
     if (ledgerRecord !== null) {
       try {
@@ -147,7 +150,8 @@ export async function notify(
         // compaction failure must not block the notification
       }
       if (isLedgerRecorded(ledgerRecord)) {
-        return null;
+        // Delivered earlier: report success without sending again, so a retry is not taken for a failure.
+        return { event, results: [], anySuccess: true };
       }
     }
 

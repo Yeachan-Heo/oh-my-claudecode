@@ -1500,7 +1500,7 @@ Enable a supported preset for agent and context visibility in your status line:
 
 ### Headroom proxy (`omc --headroom`)
 
-`omc --headroom` routes a launched Claude Code session through a local Headroom proxy on loopback. It is off unless `OMC_HEADROOM=1` is set. The launch refuses unless all of these hold: `ANTHROPIC_API_KEY` is set (a subscription login is refused), `ANTHROPIC_BASE_URL` is unset, and the proxy is running and answers its health check. Remote Control is unavailable in such a session.
+`omc --headroom` routes a launched Claude Code session through a local Headroom proxy on loopback. It is off unless `OMC_HEADROOM=1` is set. The launch refuses unless all of these hold: `ANTHROPIC_API_KEY` is set (a subscription login is refused), `ANTHROPIC_BASE_URL` is unset, and the proxy is running and answers its health check. Remote Control is unavailable in such a session. The proxy runs on Linux and macOS only: on Windows `omc headroom start` and `--headroom` refuse, because the proxy's process cannot be verified there.
 
 ```bash
 omc headroom start [--port 8787]   # run `headroom proxy` on 127.0.0.1 and wait for GET /health
@@ -1519,7 +1519,7 @@ Variables:
 
 ### Notification event ledger (`omc ledger`)
 
-With `OMC_EVENT_LEDGER=1` each notification that the dispatcher accepts is appended to a ledger of public metadata: event, time, session, project and short keywords, never message text or a raw payload. An event that was delivered is not sent again when it is retried with the same record. Records older than seven days are compacted into per-session summaries, and summaries older than ninety days are deleted.
+With `OMC_EVENT_LEDGER=1` each notification that the dispatcher accepts is appended to a ledger of public metadata: event, time, session, project and short keywords, never message text or a raw payload. An event that was delivered is not sent again when it is retried with the same record. Only sequential retries are suppressed: two concurrent sends of the same event can both go out. The record key comes from the `eventId` or the `timestamp` the caller passes; today only the session-end notification passes one, so other events are recorded but not deduplicated. Records older than seven days are compacted into per-session summaries, and summaries older than ninety days are deleted.
 
 ```bash
 omc ledger status                  # segment and record counts, no record content

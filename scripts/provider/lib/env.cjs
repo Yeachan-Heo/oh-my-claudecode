@@ -10,6 +10,8 @@ const { ADVISOR_EVENTS } = require('./vocab.cjs');
 const CREDENTIAL_ENV = Object.freeze(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN']);
 const MARKER_ENV = Object.freeze(['OMC_PROVIDER', 'OMC_PROVIDER_SETTINGS_FILE']);
 const FABLE_ENV = 'ANTHROPIC_DEFAULT_FABLE_MODEL';
+// Set by `omc --headroom`; a provider process must not inherit it, or its loopback proxy would count as the Anthropic endpoint.
+const PROXY_ENV = Object.freeze(['OMC_PROXY_TRANSPARENT']);
 const PROVIDER_MARKER_RE = /^OMC_PROVIDER(_|$)/;
 
 const TIER_LABEL = { opus: 'Opus', sonnet: 'Sonnet', haiku: 'Haiku' };
@@ -78,7 +80,7 @@ const SAMPLE_PROFILE = Object.freeze({
 const PROVIDER_ENV_KEYS = Object.freeze(Object.keys(providerEnv(SAMPLE_PROFILE)));
 
 // Everything a non-provider child process must not inherit.
-const DENY_ENV = Object.freeze([...new Set([...PROVIDER_ENV_KEYS, ...CREDENTIAL_ENV, ...MARKER_ENV, FABLE_ENV])]);
+const DENY_ENV = Object.freeze([...new Set([...PROVIDER_ENV_KEYS, ...CREDENTIAL_ENV, ...MARKER_ENV, FABLE_ENV, ...PROXY_ENV])]);
 
 // Variables that the executor and its hooks receive only from the settings env block. The only other OMC_PROVIDER_* values that reach the executor
 // are the validated advisor controls of the lead (ADVISOR_CONTROLS below), which the worker wrapper copies into the same block.

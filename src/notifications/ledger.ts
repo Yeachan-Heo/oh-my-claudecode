@@ -242,7 +242,8 @@ export function prepareLedgerRecord(event: string, data: LedgerInput): LedgerRec
 
 /**
  * True when the day segment of the record already holds its key. A read error counts
- * as not recorded, so the notification is sent.
+ * as not recorded, so the notification is sent. The check is not held across the send:
+ * it suppresses sequential retries only, not two concurrent calls with the same key.
  */
 export function isLedgerRecorded(record: LedgerRecord): boolean {
   try {
