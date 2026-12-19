@@ -797,6 +797,37 @@ A test run is one test command with no shell operator: a pipe, `||`, `;`, `&` or
 
 The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through, and a failure prints one `[tdd-guard] model check skipped` line on stderr. The child gets no provider credentials (`ANTHROPIC_*`, API keys and OAuth tokens are removed), so the check needs a claude login in its home directory; with an API key or token alone every call fails and the check never refuses a write.
 
+##### Call conditions (`when`, `OMC_CONTENT_RULES_WHEN=1`)
+
+With `OMC_CONTENT_RULES_WHEN=1` a rule file may hold a `when` block, an inline flow map of keys that must all hold for the call the rule is matched on, after its `condition` (if it has one) matched the text. A rule with only a `when` block matches every call its `on`, `tools` and `globs` allow. Without the switch the key is ignored and the rule behaves as before.
+
+```yaml
+on: tool-output
+tools: Bash
+when: { exit_code: "!=0", lines: ">3" }
+```
+
+| Key | Holds when |
+|-----|------------|
+| `tool` | the tool name is this one (case-insensitive) |
+| `path` | the file the call names matches this glob (path-rule globs) |
+| `command` | the command of a Bash-like call matches this regular expression (case-insensitive) |
+| `bytes` | the byte length of the text the rule reads (tool input or tool response) is in range |
+| `lines` | the line count of that text is in range (a final line break starts no line) |
+| `exit_code` | the `Exit code N` of a tool response is in range; a response without one does not hold |
+| `intent` | the start of the last user message of the transcript (200 characters) matches this regular expression |
+| `goal` | the objective of the active ultragoal goal matches this regular expression |
+| `recent_calls` | `{ count: "<range>", match: "<regular expression>" }`: the number of the last five tool calls of the transcript whose command, path or pattern matches is in range; `match` may be left out to count all of them |
+| `noul.<name>` | the yes-probability (0 to 1) that the judge of the classifier block `<name>` gives is in range (the block must be `type: noul`) |
+| `score.<name>` | the score (0 to 4) that the judge of the block `<name>` gives is in range (the block must be `type: score`) |
+| `class.<name>` | the choice that the judge of the block `<name>` gives is this one (case-insensitive; the block must be `type: choice` with `choices: [...]`) |
+
+A range is a number with an optional operator: `>`, `>=`, `<`, `<=`, `!=`, `=` (a bare number is equal). A block with an unknown key, or with a value of the wrong kind, skips its rule and writes one `invalid-when` row per session. `intent`, `goal` and `recent_calls` read the transcript or the ultragoal plan only when a loaded rule uses them. A rule file that holds a `condition` and a `when` block is never a path rule. The rule's `action: deny` rules with a `classifier` are skipped (`deny-with-judge`).
+
+##### Judges (`classifier`)
+
+A `classifier.<name>` block, an inline flow map, asks a judge about the call: `type: noul` (yes or no), `type: score` (0 to 4) or `type: choice` with `choices: [...]`, and the `question`. Example: `classifier.risky: { type: noul, question: "Does this call touch production data?" }`. The judge is the judgment point `content-rule-judge` (see the table in [JEV.md](JEV.md)): it is opted in with `OMC_JEV=content-rule-judge` (shadow: sent and recorded, no rule gets a fact) or `OMC_JEV=content-rule-judge:active` (the answer counts), and it needs `TYPESAFE_API_KEY` or a loopback `OMC_JEV_ENDPOINT`, as every point does. The judge sees the tool, the masked input and output (2000 characters each) and the intent; an off-record session sends nothing. An answer that does not come within 3 seconds, has a confidence below 0.5, or is missing gives no fact and writes a `judge-error` row (no text in it).
+
 #### Team Runtime Variables
 
 One opt-in variable of the team runtime (`src/team/`). It leaves behavior unchanged when unset.

@@ -1438,6 +1438,7 @@ async function main() {
           sessionId,
           agentId: data.agent_id || data.agentId || '',
           stateDir: join(await resolveOmcStateRoot(directory), 'state'),
+          transcriptPath: data.transcript_path || data.transcriptPath || '',
         });
         if (contentSession) contentRules = postToolContentDecision(contentSession, { toolName, toolInput, toolResponseTexts: toolResponseTexts(rawResponse) });
       } catch { /* the content rules are skipped for this call */ }
