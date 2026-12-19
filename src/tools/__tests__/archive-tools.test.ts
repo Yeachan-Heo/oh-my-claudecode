@@ -195,6 +195,11 @@ function padToBlock(data: Buffer): Buffer {
   return Buffer.concat([data, Buffer.alloc(padding)]);
 }
 
+/** A header of type `type` with its data padded to a block, for records buildTar cannot write (a NUL run, a size past the spec). */
+function tarRecord(type: string, data: Buffer): Buffer {
+  return Buffer.concat([tarHeader('././@PaxHeader', data.length, type), padToBlock(data)]);
+}
+
 /**
  * Writes a ustar archive. A name longer than 100 bytes goes into a pax `path` record, as tar writes it, unless the spec
  * asks for a GNU long-name header.
@@ -469,6 +474,38 @@ describe('archive_read on tar and tar.gz archives', () => {
     const result = await readTool({ path: tar, entry: 'src' });
     expect(result.isError).not.toBe(true);
     expect(result.text).toContain('index.ts');
+  });
+
+  it('reads a GNU long name that is a 200 KB run of NULs in well under a second', async () => {
+    // A regex over the NUL run backtracks quadratically, which stalls the single main thread for minutes.
+    const hostile = writeArchive(
+      'nul-run-long-name.tar',
+      Buffer.concat([
+        tarRecord('L', Buffer.concat([Buffer.alloc(200 * 1024), Buffer.from('a\0')])),
+        Buffer.alloc(1024),
+      ]),
+    );
+    const started = performance.now();
+    await readTool({ path: hostile });
+    expect(performance.now() - started).toBeLessThan(1000);
+  }, 120_000);
+
+  it.each(['x', 'L'] as const)('refuses a tar %s header over 1 MB before reading its data', async (type) => {
+    const size = 2 * 1024 * 1024;
+    const record = type === 'x' ? paxRecord('comment', 'c'.repeat(size)) : Buffer.from(`${'n'.repeat(size)}\0`);
+    const tar = writeArchive(
+      `meta-over-limit-${type}.tar`,
+      Buffer.concat([
+        tarRecord(type, record),
+        tarHeader('after.txt', 6, '0'),
+        padToBlock(Buffer.from('after\n')),
+        Buffer.alloc(1024),
+      ]),
+    );
+    const { result, reads } = await recordFileReads(tar, () => readTool({ path: tar }));
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/too large/);
+    expect(reads.every((bytes) => bytes < size)).toBe(true);
   });
 
   it('returns the full name of an entry that has a GNU long-name header', async () => {
