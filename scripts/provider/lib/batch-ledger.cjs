@@ -84,7 +84,8 @@ function lockState(file) {
   return { raw, orphan: holder.host === hostname() && Number.isInteger(holder.pid) && !alive(holder.pid) };
 }
 
-function takeLock(dir) {
+// options.beforeTakeover: a test seam, called after an orphan lock is read and before it is moved aside.
+function takeLock(dir, options = {}) {
   const file = join(dir, LOCK);
   const busy = new BatchError(EXIT.FAILURE, `task is busy: another command holds its lock (${file})`);
   const body = `${JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() })}\n`;
@@ -99,6 +100,7 @@ function takeLock(dir) {
       const state = lockState(file);
       if (state.gone) continue;
       if (!state.orphan) throw busy;
+      options.beforeTakeover?.();
       // Takeover by rename: one process can move this lock file. The loser sees ENOENT and tries the create again.
       const stale = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.stale`;
       try {
@@ -118,9 +120,9 @@ function takeLock(dir) {
 }
 
 // Runs fn while holding the task lock. The lock is released on every path.
-async function withLock(dir, fn) {
+async function withLock(dir, fn, options = {}) {
   if (!existsSync(join(dir, RECORD))) readRecord(dir);
-  takeLock(dir);
+  takeLock(dir, options);
   try {
     return await fn();
   } finally {

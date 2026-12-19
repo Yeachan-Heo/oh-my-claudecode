@@ -168,7 +168,6 @@ async function results({ baseUrl, apiKey, resultsUrl, idleMs = RESULTS_IDLE_MS }
     if (response.body) {
       arm();
       for await (const chunk of response.body) {
-        arm();
         pending += decoder.decode(chunk, { stream: true });
         let at = pending.indexOf('\n');
         while (at >= 0) {

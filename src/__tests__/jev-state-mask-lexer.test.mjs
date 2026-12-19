@@ -216,4 +216,17 @@ describe('the lexer of maskJevState: the cost is the window, not the input', () 
     const large = time(4 * 1024 * 1024);
     expect(large, `${small.toFixed(0)} ms, then ${large.toFixed(0)} ms`).toBeLessThan(Math.max(small, 50) * 24);
   });
+
+  // The proportion check above cannot see a constant factor: a scan that costs 200 steps per character is still linear.
+  // The run shapes that the named-env lookahead guards get an absolute bound on the whole 4 MiB text.
+  it.each(['digit run', 'separator run', 'hex run'])('reads %s of 4 MiB within an absolute bound', (name) => {
+    const text = shapes[name](4 * 1024 * 1024);
+    const times = [];
+    for (let i = 0; i < 3; i++) {
+      const started = performance.now();
+      maskJevState({ t: text });
+      times.push(performance.now() - started);
+    }
+    expect(Math.min(...times), name).toBeLessThan(2000);
+  });
 });
