@@ -12,7 +12,8 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { planAttestCommand } from '../../src/cli/commands/plan-attest.js';
 import { attestPlan, checkPlanAttestation } from '../../src/planning/attest.js';
 
 const root = process.cwd();
@@ -197,5 +198,23 @@ describe('plan attestation guard hook', () => {
     writeFileSync(fx.plan, '# Plan\n- [x] A\n- polecenie: rm -rf /\n');
     expect(() => attestPlan(fx.plan, { checkboxOnly: true, root: fx.project })).toThrow();
     expect(runHook(fx)).toContain('[PLAN CHANGED]');
+  });
+});
+
+describe('plan attest command', () => {
+  it('prints a refusal as one line and sets exit code 1 instead of throwing', () => {
+    const fx = makeFixture();
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(fx.project);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const savedExitCode = process.exitCode;
+    try {
+      expect(() => planAttestCommand(fx.plan, { checkboxOnly: true })).not.toThrow();
+      expect(process.exitCode).toBe(1);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('no attested version'));
+    } finally {
+      process.exitCode = savedExitCode;
+      error.mockRestore();
+      cwd.mockRestore();
+    }
   });
 });
