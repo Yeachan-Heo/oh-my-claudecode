@@ -29,8 +29,8 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
-  [TOOL_CATEGORIES.PATH]: 'path: oc_path resolves, finds, sets and validates a value in a JSON, JSONC, JSONL, YAML or Markdown file by oc:// address.',
-  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup finds the city and country of IP addresses in a local database.',
+  [TOOL_CATEGORIES.PATH]: 'path: oc_path reads and edits one value in JSON, JSONC, JSONL, YAML or Markdown.',
+  [TOOL_CATEGORIES.GEOIP]: 'geoip: ip_lookup looks up IP addresses in a local database.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
