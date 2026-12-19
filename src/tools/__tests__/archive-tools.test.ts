@@ -436,12 +436,37 @@ describe('archive_read on zip archives: ZIP64 records and local headers', () => 
     expect(result.text).toMatch(/per-entry limit/);
   }, 60_000);
 
-  it('refuses a tar regular entry whose size header is over the per-entry limit', async () => {
-    // The data is really present: the reader checks truncation before the per-entry limit.
-    const big = writeArchive('header-over-limit.tar', buildTar([{ name: 'big.bin', data: '\0'.repeat(17 * 1024 * 1024) }]));
-    const result = await readTool({ path: big });
+  it('lists a tar with an entry over the per-entry limit, reads its small siblings, and refuses only the big entry', async () => {
+    // The same as zip: the limit applies when the entry is read, so one large file does not hide the rest of the archive.
+    const big = writeArchive(
+      'header-over-limit.tar',
+      buildTar([
+        { name: 'big.bin', data: '\0'.repeat(17 * 1024 * 1024) },
+        { name: 'small.txt', data: 'small\n' },
+      ]),
+    );
+    const listing = await readTool({ path: big });
+    expect(listing.isError).not.toBe(true);
+    expect(listing.text).toContain('small.txt');
+    const small = await readTool({ path: big, entry: 'small.txt' });
+    expect(small.isError).not.toBe(true);
+    expect(small.text).toContain('small');
+    const bigRead = await readTool({ path: big, entry: 'big.bin' });
+    expect(bigRead.isError).toBe(true);
+    expect(bigRead.text).toMatch(/per-entry limit/);
+  });
+
+  it('treats a regular tar entry whose name ends in a slash as a directory, as zip does', async () => {
+    const tar = writeArchive(
+      'slash-dir.tar',
+      buildTar([
+        { name: 'src/', data: '' },
+        { name: 'src/index.ts', data: 'x\n' },
+      ]),
+    );
+    const result = await readTool({ path: tar, entry: 'src' });
     expect(result.isError).toBe(true);
-    expect(result.text).toMatch(/per-entry limit/);
+    expect(result.text).toMatch(/is a directory/);
   });
 
   it('refuses an entry whose local CRC differs from the central directory', async () => {
