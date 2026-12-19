@@ -66,6 +66,10 @@ At session end, significant discoveries are automatically captured as session-lo
 - NO vector embeddings — query uses keyword + tag matching only
 - Wiki pages are git-ignored by default (`.omc/wiki/` is project-local)
 
+## Graph Mode
+
+Read `graph.md` only when the user asks for graph work (typed relations, multi-hop questions, merging duplicates, timelines). Ordinary ingest, query and lint do not need it.
+
 ## Model Routing
 
 - `haiku` — quick lookups, lightweight inspection, narrow docs work

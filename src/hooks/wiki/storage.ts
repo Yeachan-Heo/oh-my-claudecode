@@ -14,7 +14,7 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, readdirSync, unlinkSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, mkdirSync } from 'fs';
 import { join, resolve, sep } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
@@ -24,6 +24,7 @@ import {
   type WikiPage,
   type WikiPageFrontmatter,
   type WikiLogEntry,
+  type WikiRelation,
   WIKI_SCHEMA_VERSION,
 } from './types.js';
 
@@ -35,7 +36,35 @@ const WIKI_DIR = 'wiki';
 const INDEX_FILE = 'index.md';
 const LOG_FILE = 'log.md';
 const ENVIRONMENT_FILE = 'environment.md';
-const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE]);
+/** Graph schema. */
+export const SCHEMA_FILE = 'SCHEMA.md';
+const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE, SCHEMA_FILE]);
+
+/**
+ * Whether filename is the graph schema file. SCHEMA.md is. A name that differs only in case is the same file on Windows
+ * and default macOS file systems, so it is refused too there. On a case-sensitive file system it is a page of its own,
+ * and stays one: the check compares the files, not the names.
+ */
+function isSchemaFile(wikiDir: string, filename: string): boolean {
+  if (filename === SCHEMA_FILE) return true;
+  if (filename.toLowerCase() !== SCHEMA_FILE.toLowerCase()) return false;
+  return isSameFile(join(wikiDir, SCHEMA_FILE), join(wikiDir, filename));
+}
+
+function isSameFile(first: string, second: string): boolean {
+  try {
+    const a = statSync(first);
+    const b = statSync(second);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+/** True for a file name that holds a wiki page: a `.md` file that is not reserved. */
+export function isPageFilename(filename: string): boolean {
+  return filename.endsWith('.md') && !RESERVED_FILES.has(filename);
+}
 
 // ============================================================================
 // Path helpers
@@ -115,7 +144,12 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
   const content = match[2];
 
   try {
-    const fm = parseSimpleYaml(yamlBlock);
+    const fm = parseSimpleYaml(knownFrontmatterLines(yamlBlock));
+    const relations = parseRelations(fm.relations);
+    const aliases = parseYamlArray(fm.aliases);
+    const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
+    if (relations === null) claimed.delete('relations');
+    const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
       tags: parseYamlArray(fm.tags),
@@ -126,11 +160,84 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
       confidence: (fm.confidence || 'medium') as WikiPageFrontmatter['confidence'],
       schemaVersion: Number(fm.schemaVersion) || WIKI_SCHEMA_VERSION,
+      ...(aliases.length > 0 ? { aliases } : {}),
+      ...(relations && relations.length > 0 ? { relations } : {}),
+      ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
   } catch {
     return null;
   }
+}
+
+/** Frontmatter keys this version reads and writes; any other key is kept as a raw line in `extra`. */
+const KNOWN_FRONTMATTER_KEYS = new Set([
+  'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
+  'aliases', 'relations',
+]);
+
+/**
+ * Parse the relations line: one JSON array, which is also valid YAML flow style.
+ * Returns null when the value is not a list of relations, so the line is kept as raw text.
+ */
+function parseRelations(value: string | undefined): WikiRelation[] | null {
+  if (value === undefined) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) && parsed.every(isWikiRelation) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isWikiRelation(value: unknown): value is WikiRelation {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return ['rel', 'to', 'source', 'evidence'].every(key => typeof record[key] === 'string');
+}
+
+/**
+ * The lines parseSimpleYaml reads as known keys. Nested lines under an unknown key are kept as raw text in `extra`,
+ * and nested lines under `relations` are never read as keys either, so a nested `title:` cannot override the real one.
+ */
+function knownFrontmatterLines(yamlBlock: string): string {
+  const lines: string[] = [];
+  let owner: string | undefined;
+  for (const line of yamlBlock.split('\n')) {
+    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
+    if (key !== undefined) {
+      owner = key;
+      if (KNOWN_FRONTMATTER_KEYS.has(key)) lines.push(line);
+    } else if (owner === undefined || (KNOWN_FRONTMATTER_KEYS.has(owner) && owner !== 'relations')) {
+      lines.push(line);
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Raw lines of the frontmatter keys that are not in `claimed`, in file order. A blank line inside such a key's block is
+ * content (a block scalar keeps it), so it is kept; the blank lines after the block's last line are not part of it.
+ */
+function unknownFrontmatterLines(yamlBlock: string, claimed: Set<string>): string[] {
+  const lines: string[] = [];
+  let inUnknownKey = false;
+  let blanks: string[] = [];
+  for (const line of yamlBlock.split('\n')) {
+    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
+    if (key !== undefined) {
+      inUnknownKey = !claimed.has(key);
+      blanks = [];
+    }
+    if (!inUnknownKey) continue;
+    if (line.trim() === '') {
+      blanks.push(line);
+    } else {
+      lines.push(...blanks, line);
+      blanks = [];
+    }
+  }
+  return lines;
 }
 
 /** Simple YAML parser for frontmatter (key: value pairs, no nesting). */
@@ -185,6 +292,9 @@ export function serializePage(page: WikiPage): string {
     `category: ${fm.category}`,
     `confidence: ${fm.confidence}`,
     `schemaVersion: ${fm.schemaVersion}`,
+    ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
+    ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
+    ...(fm.extra ?? []),
   ].join('\n');
 
   return `---\n${yaml}\n---\n${page.content}`;
@@ -218,6 +328,7 @@ function safeWikiPath(wikiDir: string, filename: string): string | null {
 /** Read a single wiki page by filename. Returns null if not found or unparseable. */
 export function readPage(root: string, filename: string): WikiPage | null {
   const wikiDir = getWikiDir(root);
+  if (isSchemaFile(wikiDir, filename)) return null;
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return null;
 
@@ -244,7 +355,7 @@ export function listPages(root: string): string[] {
   if (!existsSync(wikiDir)) return [];
 
   return readdirSync(wikiDir)
-    .filter(f => f.endsWith('.md') && !RESERVED_FILES.has(f))
+    .filter(f => isPageFilename(f) && !isSchemaFile(wikiDir, f))
     .sort();
 }
 
@@ -275,10 +386,11 @@ export function readLog(root: string): string | null {
 
 /** Write a wiki page to disk. MUST be called inside withWikiLock. */
 export function writePageUnsafe(root: string, page: WikiPage): void {
-  if (RESERVED_FILES.has(page.filename)) {
+  const wikiDir = getWikiDir(root);
+  if (RESERVED_FILES.has(page.filename) || isSchemaFile(wikiDir, page.filename)) {
     throw new Error(`Cannot write to reserved wiki file: ${page.filename}`);
   }
-  const wikiDir = ensureWikiDir(root);
+  ensureWikiDir(root);
   const filePath = safeWikiPath(wikiDir, page.filename);
   if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
   atomicWriteFileSync(filePath, serializePage(page));
@@ -287,6 +399,7 @@ export function writePageUnsafe(root: string, page: WikiPage): void {
 /** Delete a wiki page. MUST be called inside withWikiLock. */
 export function deletePageUnsafe(root: string, filename: string): boolean {
   const wikiDir = getWikiDir(root);
+  if (isSchemaFile(wikiDir, filename)) return false;
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return false;
   if (!existsSync(filePath)) return false;
@@ -451,7 +564,10 @@ export function titleToSlug(title: string): string {
     .toLowerCase()
     .normalize('NFC');
   const mixed = /(?![a-z0-9])[\p{L}\p{N}]/u.test(words);
-  if (!mixed && base.length <= MAX_SLUG_LENGTH) return `${base}.md`;
+  if (!mixed && base.length <= MAX_SLUG_LENGTH) {
+    // "schema.md" is the graph schema's name on a case-insensitive file system, so the title "Schema" gets a hashed name.
+    return base === 'schema' ? `schema-${hashTitle(base)}.md` : `${base}.md`;
+  }
 
   // Include the words lost to ASCII conversion or truncation in the hash.
   const key = mixed ? words : base;
@@ -489,6 +605,15 @@ function findPageFilename(title: string, getPage: PageLookup): string {
  */
 export function resolvePageFilename(root: string, title: string): string {
   return findPageFilename(title, filename => readPage(root, filename));
+}
+
+/**
+ * Get the filename of a page named either by its title or by its filename ("billing.md"). A name ending in .md is a
+ * filename when that page exists; otherwise it is a title.
+ */
+export function resolvePageReference(root: string, name: string): string {
+  if (name.endsWith('.md') && readPage(root, name)) return name;
+  return resolvePageFilename(root, name);
 }
 
 /** Get the names in the [[wiki-link]] references of a text. */
