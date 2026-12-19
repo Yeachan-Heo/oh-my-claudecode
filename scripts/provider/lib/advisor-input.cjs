@@ -54,6 +54,9 @@ const caseless = (re) => (re.flags.includes('i') ? re : new RegExp(re.source, `$
 // certificates and PEM keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name). Both compare without case on every platform.
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/i;
+// Windows drops trailing dots and spaces from a name (`.git.` and `.env ` are `.git` and `.env`), so they are dropped before
+// the comparison. The 8.3 short names (GIT~1) are not covered.
+const trimTrailing = (name) => name.replace(/[. ]+$/, '');
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
 
@@ -74,8 +77,8 @@ function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env, p
   const rel = pathApi.relative(baseReal, real);
   const parts = rel.split(/[\\/]/);
   if (pathApi.isAbsolute(rel) || parts[0] === '..') return { refusal: `outside the worktree (${base})` };
-  if (parts.some((x) => FORBIDDEN_COMPONENTS.has(x.toLowerCase()))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(parts[parts.length - 1])) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
+  if (parts.some((x) => FORBIDDEN_COMPONENTS.has(trimTrailing(x).toLowerCase()))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
+  if (KEY_NAME_PATTERN.test(trimTrailing(parts[parts.length - 1]))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
   return { real };
 }
 
