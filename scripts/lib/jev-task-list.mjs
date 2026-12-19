@@ -23,6 +23,7 @@ export const LIST_RECORD_VERSION = 1;
 export const ITEMS_MAX = 50;
 export const CONTENT_MAX = 500;
 export const NOTE_MAX = 600;
+export const PHASE_MAX = 80;
 export const LISTS_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
 export const RECORD_MAX_BYTES = 1024 * 1024; // the largest list or event file the reader accepts; the writers stay below it
 export const LOG_MAX_BYTES = 50 * 1024 * 1024; // size at which task-list.jsonl and batches.jsonl are rotated
@@ -343,7 +344,7 @@ const refOf = (value, byText) => {
   return text === '' || /^\d+$/.test(text) ? null : value;
 };
 
-// One item: { content, status, note?, id? } or null when the content is missing.
+// One item: { content, status, note?, phase?, id? } or null when the content is missing.
 function itemOf(raw, noteField) {
   if (!raw || typeof raw !== 'object') return null;
   const content = cut(raw.content ?? raw.subject ?? '', CONTENT_MAX);
@@ -352,6 +353,8 @@ function itemOf(raw, noteField) {
   const item = { content, status };
   const note = noteField ? raw[noteField] : undefined;
   if (typeof note === 'string' && note.trim()) item.note = cut(note, NOTE_MAX);
+  // the phase of a task is kept with the note: only by the task list tool (noteField), never by TodoWrite or the Task* tools
+  if (noteField && typeof raw.phase === 'string' && raw.phase.trim()) item.phase = cut(raw.phase, PHASE_MAX);
   return item;
 }
 
@@ -360,7 +363,7 @@ function itemOf(raw, noteField) {
 // hook never saves a call as something other than it was sent (a note of another type dropped, a number turned into text).
 export function updateShape(input, noteField = null) {
   const items = input?.items === undefined ? undefined : arrayOf(input.items);
-  const typed = (x) => !noteField || (typeof x.content === 'string' && (x[noteField] === undefined || typeof x[noteField] === 'string'));
+  const typed = (x) => !noteField || (typeof x.content === 'string' && (x[noteField] === undefined || typeof x[noteField] === 'string') && (x.phase === undefined || typeof x.phase === 'string'));
   if (input?.items !== undefined && (!items || items.length === 0 || items.length > ITEMS_MAX || items.some((x) => !itemOf(x, null) || !STATUSES.has(x.status) || !typed(x)))) return { ok: false, why: 'items' };
   const byText = Boolean(noteField);
   const done = input?.done === undefined ? undefined : arrayOf(input.done);
@@ -370,8 +373,11 @@ export function updateShape(input, noteField = null) {
   if (input?.drop !== undefined && (!drop || drop.length > ITEMS_MAX || drop.some((x) => refOf(x, byText) === null))) return { ok: false, why: 'drop' };
   if (input?.start !== undefined && refOf(input.start, byText) === null) return { ok: false, why: 'start' };
   if (input?.advance !== undefined && typeof input.advance !== 'boolean') return { ok: false, why: 'advance' };
-  if (!items && !done && !drop && input?.start === undefined && input?.advance !== true) return { ok: false, why: 'empty' };
-  return { ok: true, items, done: done?.map((x) => refOf(x, byText)), drop: drop?.map((x) => refOf(x, byText)), start: input?.start === undefined ? undefined : refOf(input.start, byText), advance: input?.advance === true };
+  // append is the user's edit (see nextList): 1 to ITEMS_MAX non-empty texts, each at most RAW_TEXT_MAX characters
+  const append = input?.append === undefined ? undefined : arrayOf(input.append);
+  if (input?.append !== undefined && (!append || append.length === 0 || append.length > ITEMS_MAX || append.some((x) => typeof x !== 'string' || !x.trim() || x.length > RAW_TEXT_MAX))) return { ok: false, why: 'append' };
+  if (!items && !done && !drop && !append && input?.start === undefined && input?.advance !== true) return { ok: false, why: 'empty' };
+  return { ok: true, items, done: done?.map((x) => refOf(x, byText)), drop: drop?.map((x) => refOf(x, byText)), start: input?.start === undefined ? undefined : refOf(input.start, byText), advance: input?.advance === true, append };
 }
 
 // update_plan / task_list semantics (update_plan's own description): items replace the list; done marks 1-based numbers completed; drop marks
@@ -424,6 +430,14 @@ export function applyUpdate(items, input, noteField, opts = {}) {
     let next = list.findIndex((x, i) => i > current && x.status === 'pending');
     if (next < 0) next = list.findIndex((x) => x.status === 'pending');
     if (next >= 0) list[next].status = 'in_progress';
+  }
+  // append adds pending tasks at the end, after everything above. A list holds at most ITEMS_MAX tasks: strict refuses a call that would make it longer.
+  if (shape.append) {
+    if (opts.strict && list.length + shape.append.length > ITEMS_MAX) return { rejected: `the list would have ${list.length + shape.append.length} tasks (at most ${ITEMS_MAX})` };
+    for (const content of shape.append) {
+      const item = itemOf({ content, status: 'pending' }, null);
+      if (item) list.push(item);
+    }
   }
   return list;
 }
@@ -501,7 +515,8 @@ export function nextList(record, data, env = process.env, broken = false) {
   const items = Array.isArray(record?.items) ? record.items : [];
   if (broken && !replacesList(tool, input)) return null;
   if (LIST_TOOL_RE.test(tool)) {
-    const list = applyUpdate(items, input, 'note', { strict: true });
+    // append is the user's edit (edited_by, see omc tasks): an agent's append changes nothing
+    const list = applyUpdate(items, data?.edited_by === 'user' ? input : { ...input, append: undefined }, 'note', { strict: true });
     return Array.isArray(list) ? normalizeInProgress(list) : null; // applyUpdate returns fresh copies, so the normalized list is new as well; a refused call changes nothing
   }
   if (tool === 'mcp__ccd_turn__update_plan') return applyUpdate(items, input, null);
@@ -794,11 +809,11 @@ export const eventsDir = (path) => (path ? path.replace(/\.json$/, '.events') : 
 // What of a tool input goes to disk in an event: only the fields nextList reads (and of a task only content, subject, status and note),
 // strings masked (arrays sent as JSON text parsed first, so masking cannot break them) and then cut to the longest text a list keeps
 // (NOTE_MAX; the cut comes after the masking, so a secret is never cut in half). An event stays small and holds nothing unmasked.
-const LIST_INPUT_KEYS = ['items', 'todos', 'done', 'drop', 'start', 'advance', 'subject', 'description', 'taskId', 'status'];
+const LIST_INPUT_KEYS = ['items', 'todos', 'done', 'drop', 'start', 'advance', 'append', 'subject', 'description', 'taskId', 'status'];
 // The arguments that are arrays (a model may send any of them as JSON text, and nextList reads them as arrays): parsed before they are kept,
 // since text cut to KEEP_CHARS is no array any more and the call would change nothing when the journal is replayed.
-const ARRAY_KEYS = new Set(['items', 'todos', 'done', 'drop']);
-const TASK_KEYS = ['content', 'subject', 'status', 'note'];
+const ARRAY_KEYS = new Set(['items', 'todos', 'done', 'drop', 'append']);
+const TASK_KEYS = ['content', 'subject', 'status', 'note', 'phase'];
 const KEEP_CHARS = Math.max(CONTENT_MAX, NOTE_MAX);
 // The most of a text the masking walks: the text of a call is cut to this before the masking rules run, so a call with an enormous text cannot
 // hold the hook up. task_list refuses a text longer than this (src/tools/task-list-tools.ts), so a call it accepts is read whole.
@@ -826,7 +841,7 @@ function persistedInput(tool, input) {
   for (const k of LIST_INPUT_KEYS) {
     if (source[k] === undefined) continue;
     const list = ARRAY_KEYS.has(k) ? arrayOf(source[k]) : null;
-    kept[k] = list ? list.map(k === 'done' || k === 'drop' ? boundedValue : boundedTask) : boundedValue(source[k]);
+    kept[k] = list ? list.map(k === 'items' || k === 'todos' ? boundedTask : boundedValue) : boundedValue(source[k]);
   }
   if (Array.isArray(kept.items)) kept.items = kept.items.slice(0, ITEMS_MAX + 1);
   if (tool === 'TodoWrite' && Array.isArray(kept.todos)) {
@@ -852,6 +867,7 @@ function writeEvent(dir, data, key, env, now) {
     tool_use_id: idText(data.tool_use_id),
     prompt_id: idText(data.prompt_id),
     ...(taskId ? { task_id: taskId } : {}),
+    ...(data.edited_by === 'user' ? { edited_by: 'user' } : {}),
   };
   const name = `${String(now).padStart(13, '0')}-${tick}-${process.pid}-${id}.json`;
   try {
@@ -914,6 +930,8 @@ function applyEvent(record, event, key, env, broken) {
     prompt_id: event.prompt_id ?? null,
     updated: event.ts,
     updates: (Number.isInteger(record?.updates) ? record.updates : 0) + 1,
+    // the time of the last edit of the user; a call of an agent keeps it until the next edit of the user
+    ...(event.edited_by === 'user' ? { user_edit: { ts: event.ts } } : record?.user_edit ? { user_edit: record.user_edit } : {}),
     items,
     ...(sent > items.length ? { dropped: sent - items.length } : {}),
     // some call settled into this record replaced the whole list: a moved list cannot be put under it by task id (see rebaseOnMoved)
@@ -922,8 +940,8 @@ function applyEvent(record, event, key, env, broken) {
 }
 
 // The part of a list record that describes the list; the rest of the file is what a fold keeps to replay the events.
-const listFields = ({ v, session_id, agent, agent_type, tool, tool_use_id, prompt_id, updated, updates, items, dropped, replaced }) => ({
-  v, session_id, agent, agent_type, tool, tool_use_id, prompt_id, updated, updates, items, ...(dropped !== undefined ? { dropped } : {}), ...(replaced === true ? { replaced } : {}),
+const listFields = ({ v, session_id, agent, agent_type, tool, tool_use_id, prompt_id, updated, updates, items, dropped, replaced, user_edit }) => ({
+  v, session_id, agent, agent_type, tool, tool_use_id, prompt_id, updated, updates, items, ...(dropped !== undefined ? { dropped } : {}), ...(replaced === true ? { replaced } : {}), ...(user_edit !== undefined ? { user_edit } : {}),
 });
 
 // The generation of the list file as a fold read it: the number of times it was written (`rev`; the `updates` of a file of an earlier version),
@@ -1089,10 +1107,22 @@ export function readList(sessionId, key, env = process.env) {
 
 // The list as the answer of the task list tool shows it: the open tasks by their number (the number done and start take), the completed
 // ones and the abandoned ones only counted. In-progress tasks come first so the one being worked on is never the one left out; at most LIST_TEXT_ITEMS open tasks,
-// each cut to LIST_TEXT_ITEM_MAX characters, and the rest counted as "+N more". The text stays within LIST_TEXT_MAX. null without tasks.
+// each cut to LIST_TEXT_ITEM_MAX characters, and the rest counted as "+N more". With phases, the first line is the phase line (phaseLine).
+// The text stays within LIST_TEXT_MAX. null without tasks.
 export const LIST_TEXT_MAX = 1200;
 const LIST_TEXT_ITEMS = 10;
 const LIST_TEXT_ITEM_MAX = 120;
+// The phase line: the phases in the order of their first task, the phase of the task in progress (else the first phase with an open task) and
+// the done count of that phase. null when no open task has a phase.
+function phaseLine(items, open) {
+  if (!open.some(({ x }) => x.phase)) return null;
+  const live = items.filter((x) => x.status !== 'abandoned');
+  const phases = [...new Set(live.map((x) => x.phase).filter(Boolean))];
+  const current = open.find(({ x }) => x.status === 'in_progress' && x.phase)?.x.phase ?? phases.find((p) => open.some(({ x }) => x.phase === p));
+  const members = live.filter((x) => x.phase === current);
+  const doneCount = members.filter((x) => x.status === 'completed').length;
+  return `Phase ${phases.indexOf(current) + 1}/${phases.length} "${current}": ${doneCount}/${members.length} done.`;
+}
 export function renderList(record) {
   const items = Array.isArray(record?.items) ? record.items : [];
   if (items.length === 0) return null;
@@ -1102,6 +1132,7 @@ export function renderList(record) {
   const header = `Tasks ${done}/${items.length - abandoned} done${abandoned ? `, ${abandoned} abandoned` : ''}`;
   const open = items.map((x, i) => ({ x, n: i + 1 })).filter(({ x }) => x.status !== 'completed' && x.status !== 'abandoned');
   if (open.length === 0) return `${header}. ${abandoned ? 'No open tasks.' : 'All tasks completed.'}`;
+  const head = phaseLine(items, open);
   const ordered = [...open.filter(({ x }) => x.status === 'in_progress'), ...open.filter(({ x }) => x.status !== 'in_progress')];
   const line = ({ x, n }) => {
     const s = `${n}. ${x.content}`;
@@ -1115,7 +1146,7 @@ export function renderList(record) {
     const lines = [`${header}. In progress: ${inProgress.map(line).join('; ') || 'none'}`];
     if (pending.length) lines.push(`Pending: ${pending.map(line).join('; ')}`);
     if (rest > 0) lines[lines.length - 1] += `; +${rest} more`;
-    return lines.join('\n');
+    return [head, ...lines].filter(Boolean).join('\n');
   };
   let shown = Math.min(open.length, LIST_TEXT_ITEMS);
   while (shown > 0 && textOf(shown).length > LIST_TEXT_MAX) shown -= 1;
