@@ -83,6 +83,7 @@ const BUDGET_BYTES: Record<string, number> = {
   ssh: 1900,
   image: 2600,
   'memory-directives': 700,
+  artifact: 1800,
 };
 
 let savedHome: string | undefined;

@@ -34,6 +34,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'ssh': 'ssh',
   'image': 'image',
   'memory-directives': 'memory-directives',
+  'artifact': 'artifact',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -50,6 +51,7 @@ const OPT_IN_GROUPS = [
   'ssh',
   'image',
   'memory-directives',
+  'artifact',
 ];
 
 function parseGroupList(value) {

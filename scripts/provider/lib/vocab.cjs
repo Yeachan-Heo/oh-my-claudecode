@@ -71,6 +71,7 @@ const ACCOUNT_REASONS = Object.freeze({
   FORBIDDEN: 'forbidden',
   THROTTLE_LIMIT: 'throttle_limit',
   AUTH_REJECTED: 'auth_rejected',
+  FALLBACK_PROFILE: 'fallback_profile',
 });
 
 // Quota levels: PAUSE stops new starts, STOP also aborts running workers, WORK means below both thresholds.
