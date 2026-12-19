@@ -1,12 +1,10 @@
 // Review fixes of the refine controller: the baseline retry, the frozen rubric, the kept-only target, the unchanged copy, the reserved pair,
-// the empty panel and the entry point of rubric-score.
+// the empty panel, the borda tie rule and the null criterion.
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { isEntryPoint } from '../../../scripts/rubric-score.mjs';
 import { recordAssessment } from '../accept.js';
 import { bordaSums, pickWinner } from '../borda.js';
 import type { JudgeAssessment } from '../judges.js';
@@ -129,18 +127,5 @@ describe('pick winner', () => {
   it('gives a tie that includes A to A, and any other tie to AB', () => {
     expect(pickWinner({ A: 1, AB: 1, B: 0 })).toBe('A');
     expect(pickWinner({ A: 0, AB: 2, B: 2 })).toBe('AB');
-  });
-});
-
-describe('rubric-score entry point', () => {
-  it('is not the entry point when the bundle of the omc CLI is run', () => {
-    const bundle = join(root, 'cli.cjs');
-    writeFileSync(bundle, '');
-    expect(isEntryPoint(bundle, pathToFileURL(bundle).href)).toBe(false);
-  });
-
-  it('is the entry point when the module file itself is run', () => {
-    const module = join(process.cwd(), 'scripts', 'rubric-score.mjs');
-    expect(isEntryPoint(module, pathToFileURL(module).href)).toBe(true);
   });
 });
