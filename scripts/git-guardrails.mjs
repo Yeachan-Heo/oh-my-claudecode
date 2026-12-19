@@ -587,6 +587,8 @@ function commandStart(tokens) {
     }
     if (skipped.replace !== undefined) replace = skipped.replace;
     index = skipped.index;
+    // time is a reserved word of bash: the `!` and the assignments after its options start its pipeline, as after `{` (`time ! git push`).
+    if (executable === 'time') index = skipPrefix(tokens, index);
   }
 
   // Under xargs a wrapper with no command after its options runs the input as its command: `xargs env`, `xargs timeout 5`.

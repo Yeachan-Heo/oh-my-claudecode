@@ -801,6 +801,7 @@ describe('git-guardrails hook', () => {
     'function f { echo ok; }; f',
     'git status',
     '{ A=1 git status; }',
+    'time ! git status',
     '{ if A=1 git status; then :; fi; }',
     'git add -A && git commit -m "fix: safe work"',
     'echo git push',
