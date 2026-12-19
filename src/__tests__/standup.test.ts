@@ -154,6 +154,23 @@ describe('standup skill: worktrees and prs', () => {
     }
   });
 
+  posixIt('reads each worktree status with --no-optional-locks, so listing never takes a worktree index.lock', () => {
+    const { repo } = makeWorktreeRepo();
+    const bin = join(tempRoot(), 'bin');
+    mkdirSync(bin);
+    const log = join(tempRoot(), 'git-calls.log');
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$*" >> '${log}'\nexec '${realGit}' "$@"\n`);
+    chmodSync(join(bin, 'git'), 0o755);
+
+    const result = standup(repo, ['worktrees', '--json'], {}, `${bin}:${process.env.PATH ?? ''}`);
+
+    expect(result.status, result.stderr).toBe(0);
+    const statusCalls = readFileSync(log, 'utf8').split('\n').filter((line) => line.includes('status --porcelain'));
+    expect(statusCalls.length).toBeGreaterThan(0);
+    for (const call of statusCalls) expect(call.startsWith('--no-optional-locks ')).toBe(true);
+  });
+
   posixIt('returns open PRs from gh in PATH, and an empty list with a warning without gh', () => {
     const { repo } = makeWorktreeRepo();
     const bin = join(tempRoot(), 'bin');
@@ -223,6 +240,25 @@ describe('standup skill: room protocol', () => {
     expect(readFileSync(roomPath(repo), 'utf8')).toContain('written after takeover');
     expect(existsSync(lock)).toBe(false);
   });
+
+  it('keeps all eight turns when eight posts race over one aged lock, and leaves the lock free', async () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+    const lock = `${roomPath(repo)}.lock`;
+    mkdirSync(lock);
+    const sixtySecondsAgo = new Date(Date.now() - 60_000);
+    utimesSync(lock, sixtySecondsAgo, sixtySecondsAgo);
+
+    const codes = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => standupAsync(repo, ['post', '--agent', `racer-${i}`, '--message', `racer message ${i}`])),
+    );
+
+    expect(codes).toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+    const doc = readFileSync(roomPath(repo), 'utf8');
+    expect(doc.match(/^### /gm)).toHaveLength(8);
+    for (let i = 0; i < 8; i++) expect(doc).toContain(`racer message ${i}`);
+    expect(existsSync(lock)).toBe(false);
+  }, 30_000);
 
   it('exits 3 and leaves the room untouched when a fresh lock outlasts the wait time', () => {
     const { repo } = makeWorktreeRepo();
@@ -304,7 +340,7 @@ describe('standup skill: room protocol', () => {
     expect(readFileSync(file, 'utf8')).toContain('SECOND-GOAL');
   });
 
-  it('writes the room in one step: no temp file is left beside it and the new turn is in place', () => {
+  it('leaves no temp file beside the room after a post, and the new turn is in place', () => {
     const { repo } = makeWorktreeRepo();
     openRoom(repo, 'G', 'P');
     expect(standup(repo, ['post', '--agent', 'feat-a', '--message', 'hello from a']).status).toBe(0);
@@ -322,6 +358,19 @@ describe('standup skill: bundled files', () => {
     expect(skill).not.toContain('/do');
     expect(existsSync(AGENT_BRIEF)).toBe(true);
     expect(readFileSync(AGENT_BRIEF, 'utf8')).not.toContain('/do');
+  });
+
+  it('SKILL.md takes the integration branch from the repository, never a hard-coded origin/main', () => {
+    const skill = readFileSync(SKILL_MD, 'utf8');
+    expect(skill).not.toContain('origin/main');
+    expect(skill).toContain('symbolic-ref refs/remotes/origin/HEAD');
+    expect(skill).toContain('<base>..HEAD');
+  });
+
+  it('the SKILL lookup echoes the absolute path of agent-brief.md, which the briefs must name', () => {
+    const skill = readFileSync(SKILL_MD, 'utf8');
+    expect(skill).toContain('echo "$H/agent-brief.md"');
+    expect(skill).not.toContain('Read `<skill-dir>/agent-brief.md`');
   });
 });
 

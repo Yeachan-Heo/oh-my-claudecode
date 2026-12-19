@@ -14,7 +14,7 @@ import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
-const { describePresets } = require('../../../scripts/provider/lib/moa.cjs');
+const { describePresets, normalizeMoa, referenceBody } = require('../../../scripts/provider/lib/moa.cjs');
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
 const CLIENT_CREDENTIAL = 'client-placeholder-credential';
@@ -626,5 +626,89 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     }
     const reference = readFileSync(fileURLToPath(new URL('../../../docs/REFERENCE.md', import.meta.url)), 'utf8');
     expect(reference).toContain('omc moa list');
+  });
+
+  it('(18) a preset with a disabled reference whose profile has no key does not stop the proxy from starting', async () => {
+    counter++;
+    const dir = join(tmp.dir, `disabled-key-${counter}`);
+    const main = await makeFake();
+    const model = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: main.url,
+          apiKey: { file: fakeKeyFile(dir) },
+          models: model,
+          stateDir: join(dir, 'state'),
+          proxy: { clientToken: 'none' },
+          moa: {
+            presets: {
+              duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } },
+              parked: { reference_models: [{ model: 'ref-p', profile: 'other' }], aggregator: { model: 'agg' }, enabled: false },
+            },
+          },
+        },
+        other: { baseUrl: main.url, apiKey: { file: join(dir, 'no-such-key') }, models: model, stateDir: join(dir, 'state-other') },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_MOA: '1' };
+    const started = await run(['start', '--profile', 'acme', '--profiles-file', file, '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake: main, stateDir: join(dir, 'state', 'proxy') };
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    expect(main.requests.filter(isRef)).toHaveLength(1);
+  }, 30_000);
+});
+
+// Rules of the mixture-of-agents module that need no running proxy.
+describe('mixture of agents: reference calls and the listing', () => {
+  const reference = { model: 'ref-a' };
+  const fail = (path, expected) => {
+    throw new Error(`${path} must be ${expected}`);
+  };
+  // Tool calls and results of earlier iterations of the turn, as Claude Code sends them.
+  const history = [
+    user('plan X'),
+    { role: 'assistant', content: [{ type: 'text', text: 'Let me read it.' }, { type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'a.txt' } }] },
+    toolResult('t1'),
+    toolUse('t2'),
+  ];
+
+  it('(19) the reference messages carry the tool calls and results as text, cap them, and end on a user message', () => {
+    const big = { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't9', content: 'x'.repeat(100_000) }] };
+    const out = referenceBody({ model: 'agg', max_tokens: 256, system: 'S', tools: [{ name: 'Read' }], messages: [...history, big] }, reference, { reference_temperature: null, reference_max_tokens: null });
+    const text = JSON.stringify(out.messages);
+    expect(text).toContain('file body');
+    expect(text).toContain('Read');
+    expect(text).toContain('Let me read it.');
+    expect(out.messages.at(-1).role).toBe('user');
+    expect(out.messages.every((message, i) => i === 0 || message.role !== out.messages[i - 1].role)).toBe(true);
+    expect(text.length).toBeLessThan(10_000);
+    expect(out.tools).toBeUndefined();
+    expect(out.system).toBeUndefined();
+  });
+
+  it('(20) reference_max_tokens bounds the reference calls; without it the client max_tokens is kept', () => {
+    const bounded = normalizeMoa({ presets: { duo: { reference_models: [reference], aggregator: { model: 'agg' }, reference_max_tokens: 512 } } }, 'moa', fail);
+    expect(bounded.presets.duo.reference_max_tokens).toBe(512);
+    expect(referenceBody({ model: 'agg', max_tokens: 32_000, messages: [user('q')] }, reference, bounded.presets.duo).max_tokens).toBe(512);
+
+    const plain = normalizeMoa({ presets: { duo: { reference_models: [reference], aggregator: { model: 'agg' } } } }, 'moa', fail);
+    expect(plain.presets.duo.reference_max_tokens).toBeNull();
+    expect(referenceBody({ model: 'agg', max_tokens: 32_000, messages: [user('q')] }, reference, plain.presets.duo).max_tokens).toBe(32_000);
+
+    for (const bad of [0, -1, 1.5, 'big']) {
+      expect(() => normalizeMoa({ presets: { duo: { reference_models: [reference], aggregator: { model: 'agg' }, reference_max_tokens: bad } } }, 'moa', fail)).toThrow(/reference_max_tokens/);
+    }
+  });
+
+  it('(21) the listing warning says each reference is billed by its own provider and receives the conversation text', () => {
+    const { warning } = describePresets({ moa: { presets: {} } }, {});
+    expect(warning).toContain('billed by the provider of each model it calls');
+    expect(warning).toContain('receives the user and assistant text of the conversation');
   });
 });

@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { acquireFileLockSync, releaseFileLockSync } from "../../lib/file-lock.js";
 
 type EscalationModule = typeof import("../escalation.js");
 type CommandModule = typeof import("../../cli/commands/escalate.js");
@@ -318,6 +319,140 @@ describe("escalate: stale re-escalation", () => {
     logged = [];
     expect(await run(cli, ["-s", "medium", "inbox only"])).toBe(0);
     expect(logged.join("\n")).toContain("the route has no platform");
+  });
+
+  it("omc escalate --json carries the delivery line, so a script sees whether the notification was sent", async () => {
+    writeConfig({ routes: { critical: ["inbox", "webhook"] } });
+    const { cli } = await load();
+
+    expect(await run(cli, ["-s", "critical", "build red", "--json"])).toBe(0);
+
+    const record = JSON.parse(logged.join("\n")) as { id: string; delivery?: string };
+    expect(record.id).toMatch(/^esc-/);
+    expect(record.delivery).toBe("Sent to webhook.");
+  });
+
+  it("an acknowledgement waits for the store lock and fails while another live holder has it", async () => {
+    writeConfig({});
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    writeStore(file, [
+      {
+        id: "esc-held",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "held",
+        created_at: new Date().toISOString(),
+        last_escalated_at: new Date().toISOString(),
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+    const hold = acquireFileLockSync(`${file}.lock`);
+    expect(hold).not.toBeNull();
+    try {
+      expect(() => esc.ackEscalation(file, "esc-held", undefined)).toThrow(/Failed to acquire file lock/);
+    } finally {
+      releaseFileLockSync(hold!);
+    }
+    expect(readStore(file)[0]).toMatchObject({ acked_at: null });
+  }, 20_000);
+
+  it("a stale run waits for the store lock too: it fails and leaves the entry alone while another holder has it", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    writeStore(file, [
+      {
+        id: "esc-busy",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "busy",
+        created_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
+        last_escalated_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+    const hold = acquireFileLockSync(`${file}.lock`);
+    expect(hold).not.toBeNull();
+    try {
+      await expect(esc.reescalateStale(file)).rejects.toThrow(/Failed to acquire file lock/);
+    } finally {
+      releaseFileLockSync(hold!);
+    }
+    expect(readStore(file)[0]).toMatchObject({ severity: "MEDIUM", reescalation_count: 0 });
+    expect(fetchMock).not.toHaveBeenCalled();
+  }, 20_000);
+
+  it("an acknowledgement made while a stale raise is being sent is kept when that raise is undone", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const raisedAt = new Date(Date.now() - 5 * HOUR_MS).toISOString();
+    writeStore(file, [
+      {
+        id: "esc-race",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "race",
+        created_at: raisedAt,
+        last_escalated_at: raisedAt,
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+    fetchMock.mockImplementationOnce(async () => {
+      esc.ackEscalation(file, "esc-race", "seen");
+      return { ok: false, status: 500 };
+    });
+
+    const changes = await esc.reescalateStale(file);
+
+    expect(changes).toMatchObject([{ from: "MEDIUM", to: "HIGH", delivered: false }]);
+    expect(readStore(file)[0]).toMatchObject({
+      severity: "MEDIUM",
+      reescalation_count: 0,
+      last_escalated_at: raisedAt,
+      ack_note: "seen",
+    });
+    expect(readStore(file)[0].acked_at).toEqual(expect.any(String));
+  });
+
+  it("an undo does not put back a severity over a newer raise made by another run meanwhile", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const raisedAt = new Date(Date.now() - 5 * HOUR_MS).toISOString();
+    writeStore(file, [
+      {
+        id: "esc-newer",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "newer",
+        created_at: raisedAt,
+        last_escalated_at: raisedAt,
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+    const newer = new Date().toISOString();
+    fetchMock.mockImplementationOnce(async () => {
+      writeStore(file, [{ ...readStore(file)[0], severity: "CRITICAL", reescalation_count: 2, last_escalated_at: newer }]);
+      return { ok: false, status: 500 };
+    });
+
+    await esc.reescalateStale(file);
+
+    expect(readStore(file)[0]).toMatchObject({ severity: "CRITICAL", reescalation_count: 2, last_escalated_at: newer });
   });
 
   it("an acknowledged old entry is left alone and sends nothing", async () => {

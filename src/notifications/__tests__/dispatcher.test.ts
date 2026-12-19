@@ -738,6 +738,74 @@ describe("sendTelegram", () => {
   });
 });
 
+describe("sendTelegram parse failures", () => {
+  it("retries once without parse_mode when Telegram cannot parse the Markdown text, so an unpaired underscore still reaches the user", async () => {
+    const { request } = await import("https");
+    const EventEmitter = require("events");
+    const sent: Array<Record<string, unknown>> = [];
+    const answer = (status: number, body: unknown) => {
+      vi.mocked(request).mockImplementationOnce((...args: any[]) => {
+        const callback = args[args.length - 1] as (res: unknown) => void;
+        const req = new EventEmitter();
+        (req as any).write = vi.fn((chunk: string | Buffer) => {
+          sent.push(JSON.parse(String(chunk)));
+        });
+        (req as any).end = vi.fn(() => {
+          const res = new EventEmitter();
+          (res as any).statusCode = status;
+          callback(res);
+          setImmediate(() => {
+            res.emit("data", Buffer.from(JSON.stringify(body)));
+            res.emit("end");
+          });
+        });
+        (req as any).destroy = vi.fn();
+        return req as any;
+      });
+    };
+    answer(400, { ok: false, description: "Bad Request: can't parse entities: Can't find end of the entity" });
+    answer(200, { ok: true, result: { message_id: 7 } });
+
+    const result = await sendTelegram(
+      { enabled: true, botToken: "123456:ABCdef", chatId: "999" },
+      { ...basePayload, message: "CI red on feature_x_" },
+    );
+
+    expect(result).toMatchObject({ platform: "telegram", success: true, messageId: "7" });
+    expect(sent).toHaveLength(2);
+    expect(sent[0].parse_mode).toBe("Markdown");
+    expect(sent[1]).not.toHaveProperty("parse_mode");
+    expect(sent[1].text).toBe("CI red on feature_x_");
+  });
+
+  it("does not retry a Telegram 400 that is not a parse failure", async () => {
+    const { request } = await import("https");
+    const EventEmitter = require("events");
+    let calls = 0;
+    vi.mocked(request).mockImplementationOnce((...args: any[]) => {
+      const callback = args[args.length - 1] as (res: unknown) => void;
+      const req = new EventEmitter();
+      (req as any).write = vi.fn(() => { calls++; });
+      (req as any).end = vi.fn(() => {
+        const res = new EventEmitter();
+        (res as any).statusCode = 400;
+        callback(res);
+        setImmediate(() => {
+          res.emit("data", Buffer.from(JSON.stringify({ ok: false, description: "Bad Request: chat not found" })));
+          res.emit("end");
+        });
+      });
+      (req as any).destroy = vi.fn();
+      return req as any;
+    });
+
+    const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
+
+    expect(result).toEqual({ platform: "telegram", success: false, error: "HTTP 400" });
+    expect(calls).toBe(1);
+  });
+});
+
 describe("sendSlack", () => {
   beforeEach(() => {
     vi.stubGlobal(

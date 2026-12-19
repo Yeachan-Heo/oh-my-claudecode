@@ -218,4 +218,33 @@ describe('video-pipeline requirement check', () => {
   it('does not tell a worker that its role file is named by a task it may never receive', () => {
     expect(readSkillFile('SKILL.md')).not.toContain('Your task names your role file');
   });
+
+  it('never starts the writer in the same phase as the renderers that need its script', () => {
+    const text = readSkillFile('SKILL.md');
+    const start = text.slice(text.indexOf('### 5. Start'), text.indexOf('### 6.'));
+    const launch = /omc team \d+:claude:executor --json "([^"]*)"/.exec(start);
+
+    expect(launch).not.toBeNull();
+    expect(launch![1]).not.toContain('Writer role');
+    expect(launch![1]).not.toContain('Renderer role');
+  });
+
+  it('states the phase order in step 6 and says a renderer line lists every scene it owns', () => {
+    const text = readSkillFile('SKILL.md');
+    const next = text.slice(text.indexOf('### 6.'), text.indexOf('### 7.'));
+
+    expect(next).toContain('pre-production (writer, storyboarder, visual-designer, music-supervisor)');
+    expect(next).toContain('then render and audio');
+    expect(next).toMatch(/renderer line lists every scene it owns/);
+  });
+
+  it('credits the hermes-agent source of the skill in docs/CREDITS.md with its MIT notice', () => {
+    const credits = readFileSync(join(SKILL_DIR, '..', '..', 'docs', 'CREDITS.md'), 'utf8');
+    const row = credits.split('\n').find((line) => line.includes('video-pipeline'));
+
+    expect(row).toBeDefined();
+    expect(row).toContain('optional-skills/creative/kanban-video-orchestrator');
+    expect(row).toContain('MIT');
+    expect(row).toContain('Copyright (c) 2025 Nous Research');
+  });
 });

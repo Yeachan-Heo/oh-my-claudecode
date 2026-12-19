@@ -50,7 +50,7 @@ describe('omc moa list', () => {
     const text = written.join('');
     expect(text).toContain('OMC_MOA: disabled');
     expect(text).toContain('claude-moa-duo  references: ref-a  aggregator: agg  fanout: user_turn');
-    expect(text).toContain('warning: Each request to a moa preset is billed by the aggregator provider');
+    expect(text).toContain('warning: Each request to a moa preset is billed by the provider of each model it calls');
   });
 
   it('--json prints the same listing as JSON', () => {
