@@ -4,7 +4,8 @@
  * tool layer runs it in a child process (src/tools/run-in-worker.ts in the next PR of the stack), because a worker thread
  * cannot be stopped while native code runs.
  *
- * Engines: node:sqlite first (built into Node 22.13 and later), then better-sqlite3. Each loads at the first open, so a
+ * Engines: node:sqlite first (built into Node 22.16 and later, where StatementSync.columns() exists), then better-sqlite3.
+ * Each loads at the first open, so a
  * server that never reads a database never loads either. Every connection is read-only and runs with
  * `PRAGMA query_only = ON`, checked before the first query.
  */
@@ -39,7 +40,7 @@ interface SqliteStatement {
   all(...params: Binding[]): Row[];
   get(...params: Binding[]): Row | undefined;
   iterate(...params: Binding[]): Iterable<Row>;
-  columns?(): Array<{ name: string }>;
+  columns(): Array<{ name: string }>;
   /** node:sqlite: integers come back as BigInt above 2^53 when enabled. */
   setReadBigInts?(enabled: boolean): void;
   /** better-sqlite3: integers come back as BigInt when enabled. */
@@ -58,9 +59,18 @@ const requireEngine = createRequire(import.meta.url);
 
 const ENGINE_OPENERS: Record<SqliteEngine, () => OpenDatabase> = {
   'node:sqlite': () => {
+    if (process.env.NODE_ENV === 'test' && process.env.OMC_TEST_NODE_SQLITE_LOAD_FAILURE === '1') {
+      throw new Error('simulated node:sqlite load failure');
+    }
     const { DatabaseSync } = requireEngine('node:sqlite') as {
       DatabaseSync: new (path: string, options: { readOnly: boolean }) => SqliteConnection;
     };
+    // StatementSync.columns() arrived in Node 22.16. Without it a duplicate result column cannot be seen, so an older
+    // Node is left to better-sqlite3.
+    const probe = new DatabaseSync(':memory:', { readOnly: false });
+    const hasColumns = typeof (probe.prepare('SELECT 1') as { columns?: unknown }).columns === 'function';
+    probe.close();
+    if (!hasColumns) throw new Error('node:sqlite has no StatementSync.columns() before Node 22.16');
     return (path) => new DatabaseSync(path, { readOnly: true });
   },
   'better-sqlite3': () => {
@@ -246,7 +256,7 @@ function readTable(db: SqliteConnection, operation: Extract<SqliteOperation, { o
 }
 
 function readRow(db: SqliteConnection, table: string, key: string): SqliteOperationResult {
-  const master = tableMaster(db, table);
+  tableMaster(db, table); // throws when the table does not exist
   const columns = tableColumns(db, table);
   const primary = columns.filter((column) => column.pk > 0).sort((left, right) => left.pk - right.pk);
   let clause: string;
@@ -258,9 +268,6 @@ function readRow(db: SqliteConnection, table: string, key: string): SqliteOperat
     clause = `${quoteSqliteIdentifier(primary[0].name)} = ?`;
     bindings = lookupCandidates(key, primary[0].type);
   } else {
-    if (/\bWITHOUT\s+ROWID\b/i.test(master.sql ?? '')) {
-      throw new Error(`SQLite table '${table}' does not expose ROWID; use 'where' instead`);
-    }
     clause = 'rowid = ?';
     bindings = [coerceIntegerKey(key, 'SQLite ROWID')];
   }
@@ -293,7 +300,8 @@ function assertUniqueColumns(names: readonly string[]): void {
 
 function runQuery(db: SqliteConnection, sql: string, maxRows: number): SqliteOperationResult {
   const statement = prepareExact(db, validateSqliteReadQuery(sql));
-  if (typeof statement.columns === 'function') assertUniqueColumns(statement.columns().map((column) => column.name));
+  const columns = statement.columns().map((column) => column.name);
+  assertUniqueColumns(columns);
   const rows: Row[] = [];
   let truncated = false;
   // Streams the rows and stops one past the cap, so a huge result is never built in full.
@@ -304,12 +312,6 @@ function runQuery(db: SqliteConnection, sql: string, maxRows: number): SqliteOpe
     }
     rows.push(row);
   }
-  const columns =
-    typeof statement.columns === 'function'
-      ? statement.columns().map((column) => column.name)
-      : rows.length > 0
-        ? Object.keys(rows[0])
-        : [];
   return {
     kind: 'query',
     columns,
