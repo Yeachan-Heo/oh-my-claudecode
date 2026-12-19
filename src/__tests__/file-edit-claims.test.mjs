@@ -1,0 +1,338 @@
+// Edit claims: one owner per file while OMC_FILE_LOCKS=1 (scripts/lib/file-edit-claims.mjs).
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+import { processSubagentStop } from '../hooks/subagent-tracker/index.ts';
+import { runForegroundSessionEndCleanup } from '../hooks/session-end/index.ts';
+import { listLocks, releaseLock } from '../cli/commands/file-claims.ts';
+import {
+  claimFile,
+  fileClaimPath,
+  fileLocksOn,
+  listFileClaims,
+  releaseFileClaim,
+  releaseOwnerClaims,
+} from '../../scripts/lib/file-edit-claims.mjs';
+
+const LEASE_MS = 600_000;
+let root;
+let stateDir;
+let project;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'edit-claims-'));
+  project = join(root, 'project');
+  stateDir = join(project, '.omc', 'state');
+  mkdirSync(join(project, 'src'), { recursive: true });
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** Tracker state of a session with the given agents: { agent_id: status }. */
+function trackerState(sessionId, agents) {
+  const dir = join(stateDir, 'sessions', sessionId);
+  mkdirSync(dir, { recursive: true });
+  const list = Object.entries(agents).map(([agent_id, status]) => ({ agent_id, agent_type: 'executor', status }));
+  writeFileSync(join(dir, 'subagent-tracking-state.json'), JSON.stringify({ agents: list }));
+}
+
+const file = (name) => join(project, name);
+const claimsDir = () => join(stateDir, 'file-claims');
+const claimCount = () => (existsSync(claimsDir()) ? readdirSync(claimsDir()).filter((n) => n.endsWith('.json')).length : 0);
+const readRecord = (path) => JSON.parse(readFileSync(fileClaimPath(stateDir, path), 'utf8'));
+
+describe('fileLocksOn', () => {
+  it('is on only for OMC_FILE_LOCKS=1', () => {
+    expect(fileLocksOn({ OMC_FILE_LOCKS: '1' })).toBe(true);
+    expect(fileLocksOn({ OMC_FILE_LOCKS: 'true' })).toBe(false);
+    expect(fileLocksOn({})).toBe(false);
+  });
+});
+
+describe('claimFile', () => {
+  it('claims a free file and writes one record under file-claims', () => {
+    trackerState('s1', { a1: 'running' });
+    const result = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    expect(result.status).toBe('claimed');
+    expect(claimCount()).toBe(1);
+    const record = readRecord(file('src/x.ts'));
+    expect(record).toMatchObject({
+      schema: 'omc.file_claim.v0',
+      path: file('src/x.ts'),
+      owner: { agent_id: 'a1', session_id: 's1' },
+      tool: 'Edit',
+      claimed_at: 1_000,
+      renewed_at: 1_000,
+      lease_ms: LEASE_MS,
+    });
+  });
+
+  it('holds a file out from another agent while the owner runs and its lease is fresh', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    const result = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 });
+    expect(result.status).toBe('held_by_other');
+    expect(result.record.owner.agent_id).toBe('a1');
+    expect(readRecord(file('src/x.ts')).owner.agent_id).toBe('a1');
+  });
+
+  it('renews the lease of the owner who claims again', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    const result = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Write', now: 5_000 });
+    expect(result.status).toBe('renewed');
+    expect(readRecord(file('src/x.ts'))).toMatchObject({ claimed_at: 1_000, renewed_at: 5_000, tool: 'Write' });
+  });
+
+  it('takes over a record whose lease is older than the lease and writes one incident row', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    const eleven = 1_000 + 11 * 60_000;
+    const result = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: eleven });
+    expect(result.status).toBe('taken_over');
+    expect(readRecord(file('src/x.ts')).owner.agent_id).toBe('a2');
+    const rows = readFileSync(join(claimsDir(), 'incidents.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ type: 'file_lock_incident_v0', previous_owner: 'a1', new_owner: 'a2' });
+  });
+
+  it('takes over from an owner that no longer runs, even with a fresh lease', () => {
+    trackerState('s1', { a2: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    const result = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 });
+    expect(result.status).toBe('taken_over');
+    expect(readFileSync(join(claimsDir(), 'incidents.jsonl'), 'utf8')).toContain('"type":"file_lock_incident_v0"');
+  });
+
+  it('keeps the main thread live on its lease alone and holds a file against agents', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'main', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    const result = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 2_000 });
+    expect(result.status).toBe('held_by_other');
+    expect(result.record.owner.agent_id).toBe('main');
+  });
+
+  it('reads the lease length from OMC_FILE_LOCK_LEASE_SEC', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    const env = { OMC_FILE_LOCK_LEASE_SEC: '1' };
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', env, now: 1_000 });
+    const result = claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', env, now: 3_000 });
+    expect(result.status).toBe('taken_over');
+  });
+
+  it('keys the record by the real path, so a symlink names the same file', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    const link = join(project, 'alias.ts');
+    writeFileSync(file('src/x.ts'), '');
+    symlinkSync(file('src/x.ts'), link);
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    const result = claimFile({ stateDir, filePath: link, agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 2_000 });
+    expect(result.status).toBe('held_by_other');
+    expect(claimCount()).toBe(1);
+  });
+});
+
+describe('releaseOwnerClaims', () => {
+  it('removes only the records of the given agent in the given session', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    claimFile({ stateDir, filePath: file('src/y.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    expect(releaseOwnerClaims({ stateDir, agentId: 'a1', sessionId: 's1' })).toBe(1);
+    expect(existsSync(fileClaimPath(stateDir, file('src/x.ts')))).toBe(false);
+    expect(existsSync(fileClaimPath(stateDir, file('src/y.ts')))).toBe(true);
+  });
+
+  it('removes the main-thread records of a session on session end', () => {
+    trackerState('s1', {});
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'main', sessionId: 's1', tool: 'Edit', now: 1_000 });
+    expect(releaseOwnerClaims({ stateDir, agentId: 'main', sessionId: 's1' })).toBe(1);
+    expect(claimCount()).toBe(0);
+  });
+});
+
+describe('releaseFileClaim (operator release)', () => {
+  it('refuses to remove a live owner unless forced', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    expect(releaseFileClaim({ stateDir, filePath: file('src/x.ts') }).status).toBe('refused');
+    expect(claimCount()).toBe(1);
+    expect(releaseFileClaim({ stateDir, filePath: file('src/x.ts'), force: true }).status).toBe('released');
+    expect(claimCount()).toBe(0);
+  });
+
+  it('lists each record with its live flag', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    const [entry] = listFileClaims({ stateDir });
+    expect(entry).toMatchObject({ path: file('src/x.ts'), live: true });
+  });
+});
+
+describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
+  const ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..');
+  const HOOK = join(ROOT, 'scripts', 'pre-tool-enforcer.mjs');
+  let home;
+
+  beforeEach(() => {
+    // A project outside git keeps its state under HOME/.omc (state-root.mjs), so the hook's state dir is HOME's.
+    home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    stateDir = join(home, '.omc', 'state');
+  });
+
+  /** Run the PreToolUse hook the way Claude Code runs it: stdin JSON, cwd = the project, HOME isolated. */
+  const hook = (data, env = {}) => spawnSync(process.execPath, [HOOK], {
+    input: JSON.stringify({ session_id: 's1', cwd: project, hook_event_name: 'PreToolUse', ...data }),
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home, OMC_FILE_LOCKS: '1', ...env },
+  });
+
+  const decisionOf = (r) => {
+    if (!r.stdout.trim()) return null;
+    return JSON.parse(r.stdout).hookSpecificOutput?.permissionDecision ?? null;
+  };
+  const reasonOf = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+  const editOf = (agent, name) => ({
+    tool_name: 'Edit',
+    agent_id: agent,
+    tool_input: { file_path: join(project, name), old_string: 'a', new_string: 'b' },
+  });
+
+  it('lets the first agent edit and denies a second agent that edits the same file', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook(editOf('a1', 'src/x.ts')))).toBeNull();
+    expect(claimCount()).toBe(1);
+    const denied = hook(editOf('a2', 'src/x.ts'));
+    expect(decisionOf(denied)).toBe('deny');
+    expect(reasonOf(denied)).toContain('a1');
+    expect(reasonOf(denied)).toContain('src/x.ts');
+  });
+
+  it('claims a notebook through notebook_path with the agent as owner', () => {
+    trackerState('s1', { a2: 'running' });
+    const r = hook({
+      tool_name: 'NotebookEdit',
+      agent_id: 'a2',
+      tool_input: { notebook_path: join(project, 'n.ipynb'), new_source: 'x' },
+    });
+    expect(decisionOf(r)).toBeNull();
+    expect(readRecord(join(project, 'n.ipynb')).owner).toMatchObject({ agent_id: 'a2', session_id: 's1' });
+  });
+
+  it('denies a Bash write to a file that another live owner claimed', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    const denied = hook({
+      tool_name: 'Bash',
+      agent_id: 'a2',
+      tool_input: { command: `echo hi > ${join(project, 'src/x.ts')}` },
+    });
+    expect(decisionOf(denied)).toBe('deny');
+    expect(reasonOf(denied)).toContain('src/x.ts');
+  });
+
+  it('lets an agent edit a file that no other agent claimed', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    expect(decisionOf(hook(editOf('a2', 'src/y.ts')))).toBeNull();
+  });
+
+  it('lets a second agent edit after the first agent stopped and its claims were released', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    hook(editOf('a1', 'src/x.ts'));
+    expect(releaseOwnerClaims({ stateDir, agentId: 'a1', sessionId: 's1' })).toBe(1);
+    expect(decisionOf(hook(editOf('a2', 'src/x.ts')))).toBeNull();
+  });
+
+  it('does nothing without OMC_FILE_LOCKS=1: no denial and no claims directory', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    const env = { OMC_FILE_LOCKS: '' };
+    expect(decisionOf(hook(editOf('a1', 'src/x.ts'), env))).toBeNull();
+    expect(decisionOf(hook(editOf('a2', 'src/x.ts'), env))).toBeNull();
+    expect(existsSync(join(stateDir, 'file-claims'))).toBe(false);
+  });
+
+  it('records the file ownership of the agent through the tracker when the plugin root is set', () => {
+    trackerState('s1', { a1: 'running' });
+    const pluginRoot = join(root, 'plugin');
+    const seen = join(root, 'ownership.json');
+    mkdirSync(join(pluginRoot, 'dist', 'hooks', 'subagent-tracker'), { recursive: true });
+    writeFileSync(
+      join(pluginRoot, 'dist', 'hooks', 'subagent-tracker', 'index.js'),
+      `import { writeFileSync } from 'node:fs';\nexport function recordFileOwnership(...args) { writeFileSync(${JSON.stringify(seen)}, JSON.stringify(args)); }\n`,
+    );
+    hook(editOf('a1', 'src/x.ts'), { CLAUDE_PLUGIN_ROOT: pluginRoot });
+    expect(JSON.parse(readFileSync(seen, 'utf8'))).toEqual([project, 'a1', join(project, 'src/x.ts'), 's1']);
+  });
+});
+
+describe('claim release at the end of an agent and of a session', () => {
+  let home;
+  let savedHome;
+
+  beforeEach(() => {
+    // The TypeScript side resolves the state root from HOME, the way the hook does for a project outside git.
+    savedHome = process.env.HOME;
+    home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    process.env.HOME = home;
+    stateDir = join(home, '.omc', 'state');
+  });
+
+  afterEach(() => {
+    process.env.HOME = savedHome;
+  });
+
+  it('removes the claims of a stopped subagent when its SubagentStop is processed', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    claimFile({ stateDir, filePath: file('src/y.ts'), agentId: 'a2', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    processSubagentStop({ session_id: 's1', cwd: project, agent_id: 'a1', agent_type: 'executor' });
+    expect(existsSync(fileClaimPath(stateDir, file('src/x.ts')))).toBe(false);
+    expect(existsSync(fileClaimPath(stateDir, file('src/y.ts')))).toBe(true);
+  });
+
+  it('removes the main-thread claims of a session when its foreground cleanup runs', async () => {
+    trackerState('s1', {});
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'main', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    await runForegroundSessionEndCleanup(project, 's1', false);
+    expect(claimCount()).toBe(0);
+  });
+});
+
+describe('omc locks', () => {
+  let savedHome;
+
+  beforeEach(() => {
+    savedHome = process.env.HOME;
+    process.env.HOME = join(root, 'home');
+    mkdirSync(process.env.HOME, { recursive: true });
+    stateDir = join(process.env.HOME, '.omc', 'state');
+  });
+
+  afterEach(() => {
+    process.env.HOME = savedHome;
+  });
+
+  it('refuses to release a claim of a live owner (exit 1, record kept) and removes it with --force', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    expect(releaseLock(file('src/x.ts'), { directory: project })).toBe(1);
+    expect(claimCount()).toBe(1);
+    expect(releaseLock(file('src/x.ts'), { directory: project, force: true })).toBe(0);
+    expect(claimCount()).toBe(0);
+  });
+
+  it('lists the claims and exits 0', () => {
+    trackerState('s1', { a1: 'running' });
+    claimFile({ stateDir, filePath: file('src/x.ts'), agentId: 'a1', sessionId: 's1', tool: 'Edit', now: Date.now() });
+    expect(listLocks({ directory: project })).toBe(0);
+  });
+});
