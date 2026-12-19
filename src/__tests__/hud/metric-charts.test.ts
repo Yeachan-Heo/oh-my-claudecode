@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readVisibleMetricCharts } from '../../hud/metric-charts.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 const SESSION = 'hud-metric-session';
 const NOW = Date.parse('2026-12-19T12:00:00Z');
@@ -35,8 +36,9 @@ function writeTracker(agents: Array<{ agent_id: string; completed_at?: string }>
 
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'hud-metric-charts-'));
-  stateRoot = join(directory, 'omc-state');
-  vi.stubEnv('OMC_STATE_DIR', stateRoot);
+  // With OMC_STATE_DIR set, the state root is a project directory under it: the same root the HUD reads.
+  vi.stubEnv('OMC_STATE_DIR', join(directory, 'omc-state'));
+  stateRoot = getOmcRoot(directory);
 });
 
 afterEach(() => {
