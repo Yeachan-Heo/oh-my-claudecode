@@ -766,6 +766,17 @@ Use OMC's terminal and library surfaces in non-interactive environments:
 
 ---
 
+## CLI Commands: plan attest
+
+### `omc plan attest <file> [--checkbox-only]`
+
+Records the file's current text as its attested version in the project's plan attestation registry (`state/plan-attest.json` under the OMC state root). The record is a local hash, not a human approval.
+
+- Without `--checkbox-only`, the current text becomes the attested version.
+- With `--checkbox-only`, the file must already have an attested version and differ from it only in checkbox state (`- [ ]` and `- [x]`). Otherwise the command refuses, prints one line and exits with code 1.
+
+The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)).
+
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 
 The Team MCP runtime server is **not enabled by default**. If manually enabled, its runtime tools still run, but they are deprecated.

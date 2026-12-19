@@ -235,10 +235,11 @@ function differences<T>(corpus: string[], actual: T[], expected: (input: string)
 // functions and patterns on the corpora in a separate process.
 function probeHook(detectorPath: string) {
   const source = readFileSync(detectorPath, 'utf-8');
-  expect(source).toMatch(/\nmain\(\);\n$/);
+  const mainTail = /\nmain\(\)(?:\.then\([^\n]*\))?;\n$/;
+  expect(source).toMatch(mainTail);
   const modulePath = detectorPath.replace(/\.mjs$/, '.probe.mjs');
   writeFileSync(modulePath, source.replace(
-    /\nmain\(\);\n$/,
+    mainTail,
     '\nexport { sanitizeForKeywordDetection, ROLE_BOUNDARY_PATTERN, REFERENCE_EXPLANATION_PATTERNS, AUTOPILOT_REFERENCE_HEADING };\n',
   ));
   // Pass the corpora by file: reading a non-blocking stdin pipe in the child can raise
