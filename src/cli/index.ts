@@ -53,6 +53,7 @@ import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
+import { secretCommand } from './commands/secret.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1780,6 +1781,7 @@ program.addCommand(toolsCommand());
 program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
+program.addCommand(secretCommand());
 
 /**
  * Returns the fully-configured commander program.

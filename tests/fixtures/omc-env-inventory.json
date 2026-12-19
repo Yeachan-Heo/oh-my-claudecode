@@ -706,6 +706,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SECRETS_PROBE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_SECURITY",
       "class": "internal"
     },
