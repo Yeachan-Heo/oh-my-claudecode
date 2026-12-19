@@ -18,6 +18,7 @@ import type {
 } from "../types.js";
 import type { RunDirHandle } from "./run-dir.js";
 import {
+  isTemporaryFileName,
   readOperationBytesNoFollow,
   withContainedSubdirectoryOperations,
   writeOperationFileAtomically,
@@ -28,6 +29,15 @@ export const PUBLISH_LIMIT_BYTES = 10 * 1024 * 1024;
 
 const ARTIFACTS_DIR = "artifacts";
 const UNSAFE_NAME_CHARS = /[^A-Za-z0-9._-]/g;
+
+/**
+ * Name of a published copy. It never has the temp-file form, so a user file
+ * named like `x.tmp.<hex>` is still listed and counted against the cap.
+ */
+function publishedFileName(activationId: string, attempt: string, field: string, sourceName: string): string {
+  const name = `${activationId}-${attempt}-${field}-${sourceName}`.replace(UNSAFE_NAME_CHARS, "_");
+  return isTemporaryFileName(name) ? `${name}.bin` : name;
+}
 
 /** One published artifact of a run. */
 export interface RunArtifact {
@@ -104,7 +114,7 @@ export function publishAnswerFiles(
     (operations) => {
       let used = operations
         .readDir()
-        .filter((name) => !name.includes(".tmp."))
+        .filter((name) => !isTemporaryFileName(name))
         .reduce((sum, name) => sum + operations.lstat(name).size, 0);
       for (const { field, file } of sources) {
         const bytes = readFileSync(file.path);
@@ -119,10 +129,7 @@ export function publishAnswerFiles(
             `published files exceed the ${PUBLISH_LIMIT_BYTES} byte limit of this run`,
           );
         }
-        const name = `${activationId}-${attempt}-${field}-${basename(file.path)}`.replace(
-          UNSAFE_NAME_CHARS,
-          "_",
-        );
+        const name = publishedFileName(activationId, attempt, field, basename(file.path));
         writeOperationFileAtomically(operations, name, bytes);
         published[field] = {
           path: join(artifactsPath, name),
@@ -171,7 +178,7 @@ export function listRunArtifacts(runDir: RunDirHandle): RunArtifact[] {
     (operations) =>
       operations
         .readDir()
-        .filter((name) => !name.includes(".tmp."))
+        .filter((name) => !isTemporaryFileName(name))
         .map((name) => {
           const bytes = readOperationBytesNoFollow(operations, name);
           return { name, size: bytes.length, sha256: sha256Hex(bytes), bytes };

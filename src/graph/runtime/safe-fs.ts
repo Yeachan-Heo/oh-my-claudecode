@@ -236,6 +236,11 @@ export function readOperationBytesNoFollow(operations: DirectoryOperations, name
   finally { closeSync(fd); }
 }
 
+/** True for the temp name `writeOperationFileAtomically` gives a file while it is being written. */
+export function isTemporaryFileName(name: string): boolean {
+  return /\.tmp\.[0-9a-f]{12}$/.test(name);
+}
+
 /**
  * Publish one contained artifact atomically through directory-relative
  * operations only: the temp file is created, written, and fsynced through the

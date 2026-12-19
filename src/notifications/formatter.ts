@@ -459,11 +459,12 @@ export function formatAskUserQuestion(payload: NotificationPayload): string {
 }
 
 /**
- * Wraps arbitrary text in a code block. Script output is plain text, and a single
- * `_` or `*` makes Telegram's Markdown mode reject the whole message; a run of
- * three backticks inside the text would close the block, so it is neutralised.
+ * Wraps arbitrary text in a code block. Plain text such as script output or a
+ * human question is not Markdown: a single `_` or `*` makes Telegram's Markdown
+ * mode reject the whole message; a run of three backticks inside the text would
+ * close the block, so it is neutralised.
  */
-function fenceCronText(text: string): string {
+export function fenceText(text: string): string {
   return ["```", text.replace(/`{3,}/g, (run) => "'".repeat(run.length)), "```"].join("\n");
 }
 
@@ -474,7 +475,7 @@ function fenceCronText(text: string): string {
  */
 export function formatCronOutput(payload: NotificationPayload): string {
   const job = payload.sessionId.replace(/^cron:/, "");
-  const lines = [`**cron ${job}**`, "", fenceCronText(payload.cronOutput ?? ""), "", buildFooter(payload, true)];
+  const lines = [`**cron ${job}**`, "", fenceText(payload.cronOutput ?? ""), "", buildFooter(payload, true)];
   return lines.join("\n");
 }
 

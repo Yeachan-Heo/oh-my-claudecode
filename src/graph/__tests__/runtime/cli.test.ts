@@ -60,6 +60,17 @@ function askRequest(
   return { run_id: runId, node_id: 'ask', activation_id: 'ask-act0', prompt_text: 'Deploy now?', fields, publish, timeout_ms: 60_000 };
 }
 
+/** Runs `action` with console.log silenced and returns what it printed. */
+async function printedBy(action: () => Promise<void>): Promise<string> {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    await action();
+    return log.mock.calls.map((args) => args.join(' ')).join('\n');
+  } finally {
+    log.mockRestore();
+  }
+}
+
 describe('graphCommand run subcommand', () => {
   const createConsoleErrorSpy = () =>
     vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -298,14 +309,11 @@ describe('graphCommand run subcommand', () => {
     prompter.open(askRequest('run-cli-answer'), Date.now());
     const answerPath = join(workDir, 'answer.json');
     writeFileSync(answerPath, JSON.stringify({ env: 'staging' }));
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    try {
-      await parseCli(['approvals', 'answer', 'run-cli-answer', 'ask-act0', '--input', answerPath, '--runs-root', runsRoot]);
-    } finally {
-      log.mockRestore();
-    }
+    const printed = await printedBy(() =>
+      parseCli(['approvals', 'answer', 'run-cli-answer', 'ask-act0', '--input', answerPath, '--runs-root', runsRoot]),
+    );
     expect(process.exitCode).toBeUndefined();
-    expect(log.mock.calls.map((args) => args.join(' ')).join('\n')).toMatch(/Recorded answer for .*ask-act0.* \(run run-cli-answer\)/);
+    expect(printed).toMatch(/Recorded answer for .*ask-act0.* \(run run-cli-answer\)/);
     expect(prompter.poll(askRequest('run-cli-answer'))).toEqual({ env: 'staging' });
 
     const badPath = join(workDir, 'bad.json');
@@ -319,13 +327,8 @@ describe('graphCommand run subcommand', () => {
     const runsRoot = join(workDir, '.omc', 'graph-runs');
     mkdirSync(join(runsRoot, 'run-cli-list'), { recursive: true });
     createHumanAskPrompter({ runsRoot, runId: 'run-cli-list', projectRoot: workDir }).open(askRequest('run-cli-list'), Date.now());
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    try {
-      await parseCli(['approvals', 'list', '--runs-root', runsRoot]);
-    } finally {
-      log.mockRestore();
-    }
-    expect(log.mock.calls.map((args) => args.join(' ')).join('\n')).toContain(
+    const printed = await printedBy(() => parseCli(['approvals', 'list', '--runs-root', runsRoot]));
+    expect(printed).toContain(
       '  answer: omc graph approvals answer run-cli-list ask-act0 --input answer.json',
     );
   });
@@ -346,14 +349,9 @@ describe('graphCommand run subcommand', () => {
       projectRoot: workDir,
     });
     const dest = join(workDir, 'copies');
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    try {
-      await parseCli(['artifacts', 'run-cli-artifacts', '--runs-root', runsRoot, '--to', dest]);
-    } finally {
-      log.mockRestore();
-    }
+    const printed = await printedBy(() => parseCli(['artifacts', 'run-cli-artifacts', '--runs-root', runsRoot, '--to', dest]));
     expect(process.exitCode).toBeUndefined();
-    expect(log.mock.calls.map((args) => args.join(' ')).join('\n')).toContain(
+    expect(printed).toContain(
       sha256Hex(Buffer.from('published body')),
     );
     const [copied] = readdirSync(dest);

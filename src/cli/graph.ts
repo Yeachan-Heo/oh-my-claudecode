@@ -31,6 +31,7 @@ import {
 } from '../graph/runtime/remote-approval.js';
 import type { PendingApprovalRecord } from '../graph/runtime/remote-approval.js';
 import { listRunArtifacts } from '../graph/runtime/human-ask-files.js';
+import { fenceText } from '../notifications/formatter.js';
 import { createAsciiProgressReporter } from '../graph/runtime/progress.js';
 import { resolveRunDirHandle } from '../graph/runtime/run-dir.js';
 import { runGraphGc } from '../graph/runtime/run-gc.js';
@@ -58,8 +59,12 @@ function fail(message: string, code: number): void {
   process.exitCode = code;
 }
 
-/** Notification bodies are capped at 1500 bytes; a cut never splits a character. */
-const QUESTION_MESSAGE_MAX_BYTES = 1500;
+/**
+ * The prompt and the field list are free text, and the message is sent as Markdown. Each is fenced and clipped on its
+ * own, so a clip never cuts a fence. The bounds keep the whole message under Discord's 2000-character limit.
+ */
+const QUESTION_PROMPT_MAX_BYTES = 800;
+const QUESTION_FIELDS_MAX_BYTES = 400;
 
 function clipUtf8(text: string, maxBytes: number): string {
   const bytes = Buffer.from(text, 'utf8');
@@ -73,20 +78,17 @@ function questionMessage(request: HumanAskRequest, record: PendingApprovalRecord
     const values = field.values === undefined ? '' : `: ${field.values.join(' | ')}`;
     return `- ${field.name} (${field.type}${field.required ? ', required' : ''}${values})`;
   });
-  return clipUtf8(
-    [
-      `Question from graph run \`${record.run_id}\` (node \`${record.node_id}\`).`,
-      '',
-      request.prompt_text,
-      '',
-      'Fields:',
-      ...fieldLines,
-      '',
-      `Deadline: ${record.deadline_at ?? 'unknown'}`,
-      `Answer: omc graph approvals answer ${record.run_id} ${record.activation_id} --input answer.json`,
-    ].join('\n'),
-    QUESTION_MESSAGE_MAX_BYTES,
-  );
+  return [
+    `Question from graph run \`${record.run_id}\` (node \`${record.node_id}\`).`,
+    '',
+    fenceText(clipUtf8(request.prompt_text, QUESTION_PROMPT_MAX_BYTES)),
+    '',
+    'Fields:',
+    fenceText(clipUtf8(fieldLines.join('\n'), QUESTION_FIELDS_MAX_BYTES)),
+    '',
+    `Deadline: ${record.deadline_at ?? 'unknown'}`,
+    `Answer: \`omc graph approvals answer ${record.run_id} ${record.activation_id} --input answer.json\``,
+  ].join('\n');
 }
 
 async function loadSealedDescriptor(
@@ -250,6 +252,9 @@ async function runAction(
         message: questionMessage(request, record),
         projectPath: process.cwd(),
         reason: `graph question: ${record.node_id}`,
+        // An empty pane and session opt out of the current-pane default: a chat reply must not be typed into a shell.
+        tmuxPaneId: '',
+        tmuxSession: '',
       });
     },
   });

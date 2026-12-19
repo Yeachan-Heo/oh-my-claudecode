@@ -273,8 +273,8 @@ describe('cron registration (crontab)', () => {
     mkdirSync(join(otherCwd, '.omc', 'cron-scripts'), { recursive: true });
     writeFileSync(join(otherCwd, '.omc', 'cron-scripts', 'disk.sh'), 'true\n');
 
-    expect(cron.addCronJob({ cwd, name: 'disk', cron: '0 6 * * *', script: '.omc/cron-scripts/disk.sh' }, env).exitCode).toBe(0);
-    expect(cron.addCronJob({ cwd: otherCwd, name: 'disk', cron: '0 6 * * *', script: '.omc/cron-scripts/disk.sh' }, env).exitCode).toBe(0);
+    expect(cron.addCronJob({ cwd, name: 'disk', cron: '0 6 * * *', script: '.omc/cron-scripts/disk.sh', platforms: ['telegram'] }, env).exitCode).toBe(0);
+    expect(cron.addCronJob({ cwd: otherCwd, name: 'disk', cron: '0 6 * * *', script: '.omc/cron-scripts/disk.sh', platforms: ['telegram'] }, env).exitCode).toBe(0);
     const taskNames = host.state.schtasks
       .filter((args) => args[0] === '/Create')
       .map((args) => args[args.indexOf('/TN') + 1]);
