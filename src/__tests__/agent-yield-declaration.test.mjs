@@ -5,9 +5,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   adoptPendingDeclaration,
   DECLARATION_MAX_BYTES,
@@ -50,6 +51,23 @@ describe('agent_yield declaration blocks', () => {
     expect(parseAgentDeclaration('x\n```omc-workpool\n["a"]\n```\n```omc-workpool\n["b"]\n```').refusal).toContain('Only one');
     const long = `"${'a'.repeat(DECLARATION_MAX_BYTES)}"`;
     expect(parseAgentDeclaration(`x\n\`\`\`omc-workpool\n[${long}]\n\`\`\``).refusal).toContain('longer than');
+  });
+
+  it('refuses a declared schema that uses a keyword the check does not support, and names it', () => {
+    expect(parseAgentDeclaration('x\n```omc-yield\n{"type": "string", "format": "email"}\n```').refusal).toContain('format');
+    expect(parseAgentDeclaration('x\n```omc-yield\n{"$ref": "#/definitions/a"}\n```').refusal).toContain('$ref');
+  });
+
+  it('loads and parses from a copy of scripts/lib with no node_modules, as a plugin cache install runs it', async () => {
+    const copy = mkdtempSync(join(tmpdir(), 'agent-yield-cache-'));
+    try {
+      cpSync(join(resolve(process.cwd()), 'scripts', 'lib'), join(copy, 'lib'), { recursive: true });
+      const lib = await import(pathToFileURL(join(copy, 'lib', 'agent-yield.mjs')).href);
+      const parsed = lib.parseAgentDeclaration('Check.\n```omc-yield\n{"type": "object", "required": ["files"]}\n```');
+      expect(parsed.declaration.schema).toEqual({ type: 'object', required: ['files'] });
+    } finally {
+      rmSync(copy, { recursive: true, force: true });
+    }
   });
 
   it('reads a schema and a workpool, and the prompt the subagent gets lists the items and the schema', () => {

@@ -129,6 +129,30 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
     expect(interventions.some((e) => e.agent === "a1" && (e.reason ?? "").includes("t1"))).toBe(true);
   });
 
+  it("holds a host agent that still owns a running job, as it holds an OMC role", () => {
+    processSubagentStart({
+      session_id: SESSION,
+      transcript_path: join(testDir, "transcript.jsonl"),
+      cwd: testDir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStart",
+      agent_id: "a1",
+      agent_type: "Explore",
+      prompt: "explore the code",
+    });
+    flushPendingWrites();
+    addBackgroundTask("t1", "npm test", "bash", testDir, SESSION, "a1");
+
+    const output = stopAgent("a1", {
+      agent_type: "Explore",
+      background_tasks: [{ id: "t1", type: "shell", status: "running", command: "npm test" }],
+    });
+
+    expect(output.decision).toBe("block");
+    expect(output.reason).toContain("t1");
+    expect(agentStatus("a1")).toBe("running");
+  });
+
   it("does not block an agent for a job another agent owns", () => {
     startAgent("a1");
     addBackgroundTask("t1", "npm test", "bash", testDir, SESSION, "a2");

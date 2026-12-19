@@ -101,4 +101,19 @@ describe('omc acp run (end to end through the stub agent)', () => {
       delete process.env.OMC_ACP_MAX_MESSAGE_BYTES;
     }
   }, 60_000);
+
+  it('rejects with ACP_ADAPTER_FAILED, and the process keeps running, when the adapter command does not exist', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-acp-missing-'));
+    const root = getOmcRoot(cwd);
+    mkdirSync(root, { recursive: true });
+    const config = { acp: { agents: { stub: { command: 'omc-acp-no-such-command' } } } };
+    writeFileSync(join(root, 'config.json'), JSON.stringify(config));
+
+    const failure = await runAlias(cwd).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(failure).toMatchObject({ code: 'ACP_ADAPTER_FAILED' });
+    expect(String((failure as Error).message)).toContain('omc-acp-no-such-command');
+  }, 30_000);
 });
