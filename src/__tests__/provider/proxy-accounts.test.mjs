@@ -348,6 +348,48 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     expect(existsSync(state) ? Object.keys(JSON.parse(readFileSync(state, 'utf8')).sessions) : []).toEqual([]);
   });
 
+  it('(FB) the pool request carries the profile extraBody, extraHeaders and affinity header; a request that moves to the fallback profile carries only the fallback profile values', async () => {
+    const fake = await makeFake();
+    const c = newCase(fake, 'fallback-values');
+    fake.answer = (r) => (r.account === 'alpha' ? RATE_LIMIT('7200') : OK);
+    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: c.stateDir, models: models('acme-large', 'acme-small'),
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: c.keyFile('alpha') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' },
+          extraHeaders: { 'x-team': 'main' }, extraBody: { top_k: 20 }, sessionAffinityHeader: 'x-main-affinity',
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(c.dir, 'state-backup'), models: models('beta-large', 'beta-small'),
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: c.keyFile('gamma') } }],
+          accountPool: { enabled: true },
+          extraHeaders: { 'x-team': 'backup' }, extraBody: { min_p: 0.1 }, sessionAffinityHeader: 'x-backup-affinity',
+        },
+      },
+    };
+    writeFileSync(join(c.dir, 'providers.jsonc'), `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    expect((await start(c)).code).toBe(0);
+    expect((await call(c)).status).toBe(200);
+
+    const pool = fake.seen.find((r) => r.account === 'alpha');
+    expect(pool.headers['x-team']).toBe('main');
+    expect(pool.headers['x-main-affinity']).toBeDefined();
+    expect(JSON.parse(pool.body).top_k).toBe(20);
+
+    const fallback = fake.seen.find((r) => r.account === 'gamma');
+    expect(fallback, 'the fallback account got the request').toBeDefined();
+    expect(fallback.headers['x-team']).toBe('backup');
+    expect(fallback.headers['x-backup-affinity']).toBeDefined();
+    expect(fallback.headers['x-main-affinity']).toBeUndefined();
+    const sent = JSON.parse(fallback.body);
+    expect(sent.model).toBe('beta-large');
+    expect(sent.min_p).toBe(0.1);
+    expect(sent).not.toHaveProperty('top_k');
+  });
+
   it('(10) 5xx: the same account is retried twice, then one attempt on the next account without a bench, then its answer reaches the client', async () => {
     const fake = await makeFake();
     const c = newCase(fake, 'infra');
