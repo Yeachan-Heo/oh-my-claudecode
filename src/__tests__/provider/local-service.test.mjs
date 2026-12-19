@@ -291,6 +291,8 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(pidFile).not.toBeNull();
     const record = JSON.parse(readFileSync(pidFile, 'utf8'));
     writeFileSync(pidFile, JSON.stringify({ ...record, stopping: true }));
+    // The first launch wrote the fake claude's argv file: remove it, so `called` tells about the second launch only.
+    rmSync(join(f.home, 'fake.argv'), { force: true });
     const r = await launch(f);
     expect(r.status).toBe(6);
     expect(r.called).toBe(false);
