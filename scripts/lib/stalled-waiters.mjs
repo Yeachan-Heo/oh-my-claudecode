@@ -19,23 +19,27 @@ function readJson(path) {
   }
 }
 
-/** The messages of a mailbox file: the JSON shape, or one JSON message per line for the legacy .jsonl shape. */
-function readMailboxMessages(path) {
-  if (existsSync(path)) {
-    const parsed = readJson(path);
-    if (Array.isArray(parsed)) return parsed;
-    return Array.isArray(parsed?.messages) ? parsed.messages : [];
-  }
-  const legacy = `${path.slice(0, -".json".length)}.jsonl`;
-  if (!existsSync(legacy)) return [];
+/**
+ * The messages of a worker's mailbox: its `<worker>.json` (the JSON shape, or a bare array) and its legacy `<worker>.jsonl` (one JSON
+ * message per line). Both files are read, as mailbox-outstanding.ts counts them.
+ */
+function readMailboxMessages(jsonPath) {
   const messages = [];
-  for (const line of readFileSync(legacy, "utf8").split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      messages.push(JSON.parse(trimmed));
-    } catch {
-      // a malformed legacy row is skipped, as in mailbox-outstanding.ts
+  if (existsSync(jsonPath)) {
+    const parsed = readJson(jsonPath);
+    if (Array.isArray(parsed)) messages.push(...parsed);
+    else if (Array.isArray(parsed?.messages)) messages.push(...parsed.messages);
+  }
+  const legacy = `${jsonPath.slice(0, -".json".length)}.jsonl`;
+  if (existsSync(legacy)) {
+    for (const line of readFileSync(legacy, "utf8").split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        messages.push(JSON.parse(trimmed));
+      } catch {
+        // a malformed legacy row is skipped, as in mailbox-outstanding.ts
+      }
     }
   }
   return messages;
