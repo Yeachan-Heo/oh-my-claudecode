@@ -90,6 +90,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
 | Multi-session work in a repo with `.beads/` needs persistent tasks | `beads` — run `/oh-my-claudecode:beads` manually |
 | A published release needs watching for 24 hours | `release-watch` — run `/oh-my-claudecode:release-watch` manually |
+| The user asks what was on screen or heard earlier | `screenpipe`; a note to keep: `remember` |
 
 ## Rules
 
