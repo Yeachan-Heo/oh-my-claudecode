@@ -86,6 +86,24 @@ describe('omc crash report', () => {
     expect(readFileSync(join(logDir, 'crash-index.json'), 'utf8')).toContain(ISSUE_URL);
   });
 
+  it('the --body of the issue is the sanitized text: no e-mail, home path or internal address reaches GitHub', () => {
+    recordCrash({ component: 'hook', hook: 'c.mjs', kind: 'exit-nonzero', exitCode: 3, message: 'failed at /home/jan/clients/acme/x.js for jan@example.com via 10.1.2.3' }, { OMC_CRASH_LOG: '1', OMC_CRASH_LOG_DIR: logDir });
+    const target = listCrashGroups(process.env).find((group) => group.hook === 'c.mjs');
+    if (!target) throw new Error('no group');
+    const preview = crashReportCommand(target.signature, {});
+    if (preview.status !== 'preview') throw new Error('no preview');
+    expect(crashReportCommand(target.signature, { confirm: preview.sha256.slice(0, 12) })).toMatchObject({ status: 'reported' });
+    const [create] = createCalls();
+    expect(create).toBeDefined();
+    const body = create[create.indexOf('--body') + 1];
+    expect(body).toContain('[email]');
+    expect(body).toContain('[ip]');
+    expect(body).toContain('[path]');
+    expect(body).not.toMatch(/jan|acme|clients|10\.1\.2\.3/);
+    expect(create).toEqual(expect.arrayContaining(['--repo', 'example/repo']));
+    expect(create[create.indexOf('--title') + 1]).toBe(`Hook crash: c.mjs exit-nonzero (${target.signature.slice(0, 12)})`);
+  });
+
   it('an existing issue with the signature ends the command with its link and creates nothing', () => {
     process.env.GH_STUB_LIST = JSON.stringify([{ url: 'https://github.com/example/repo/issues/3' }]);
     const preview = crashReportCommand(signature, {});

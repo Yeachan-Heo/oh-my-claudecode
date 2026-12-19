@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render } from '../../hud/render.js';
-import { DEFAULT_HUD_CONFIG } from '../../hud/types.js';
+import { DEFAULT_HUD_CONFIG, PRESET_CONFIGS } from '../../hud/types.js';
 import { renderMetrics } from '../../hud/elements/metrics.js';
 import type { HudRenderContext, HudConfig } from '../../hud/types.js';
 
@@ -90,8 +90,11 @@ describe('HUD report_metric element', () => {
     expect(output).not.toContain('Tokens by model');
   });
 
-  it('is off in the default configuration', () => {
+  it('is off in the default configuration and in every preset', () => {
     expect(DEFAULT_HUD_CONFIG.elements.metrics).toBe(false);
+    for (const [preset, elements] of Object.entries(PRESET_CONFIGS)) {
+      expect(elements.metrics, preset).toBe(false);
+    }
   });
 });
 
@@ -103,6 +106,14 @@ describe('HUD report_metric bars and line limit', () => {
     const lines = renderMetrics([THREE_ROWS], undefined, 10, true);
     expect(lines).toHaveLength(4);
     expect(lines.slice(1).map(bars)).toEqual([8, 4, 0]);
+  });
+
+  it('a value near Number.MAX_VALUE draws its bar in both forms instead of overflowing and throwing', () => {
+    const huge = { title: 'Huge', rows: [{ label: 'x', value: Number.MAX_VALUE }, { label: 'y', value: 1 }] };
+    expect(() => renderMetrics([huge], undefined, 10, true)).not.toThrow();
+    expect(() => renderMetrics([huge], undefined, 10, false)).not.toThrow();
+    expect(renderMetrics([huge], undefined, 10, true).slice(1).map(bars)).toEqual([8, 0]);
+    expect(bars(renderMetrics([huge], undefined, 10, false)[0])).toBe(4);
   });
 
   it('compact form: one line per chart, bars of at most four characters', () => {

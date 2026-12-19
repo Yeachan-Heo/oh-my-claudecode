@@ -26,17 +26,23 @@ const chart = { title: 't', rows: [{ label: 'a', value: 1 }] };
 const agent = (name, updatedAt) => ({ agent: name, updated_at: updatedAt, charts: [chart] });
 
 describe('report_metric HUD visibility', () => {
-  const completed = { done11: NOW - 11 * MIN, done9: NOW - 9 * MIN };
-  const completedAt = (id) => completed[id];
+  // The tracker's answer per agent: a completion time, null for an agent it lists as running, undefined for one it no longer lists.
+  const tracked = { done11: NOW - 11 * MIN, done9: NOW - 9 * MIN, running: null, 'running-stale': null };
+  const completedAt = (id) => tracked[id];
 
   it('an agent completed more than 10 minutes ago gives no chart; one completed 9 minutes ago still does', () => {
     const agents = [agent('done11', NOW - MIN), agent('done9', NOW - MIN)];
     expect(selectVisibleCharts(agents, NOW, completedAt).map((a) => a.agent)).toEqual(['done9']);
   });
 
-  it('a running agent (no completion time) and an agent unknown to the tracker stay visible', () => {
-    const agents = [agent('running', NOW - MIN), agent('unknown', NOW - MIN)];
-    expect(selectVisibleCharts(agents, NOW, completedAt).map((a) => a.agent)).toEqual(['running', 'unknown']);
+  it('an agent the tracker no longer lists is judged by its own update: shown at 9 minutes of silence, hidden at 11', () => {
+    const agents = [agent('pruned-recent', NOW - 9 * MIN), agent('pruned-old', NOW - 11 * MIN)];
+    expect(selectVisibleCharts(agents, NOW, completedAt).map((a) => a.agent)).toEqual(['pruned-recent']);
+  });
+
+  it('a running agent keeps its chart through 11 minutes of silence and loses it after 30', () => {
+    expect(selectVisibleCharts([agent('running', NOW - 11 * MIN)], NOW, completedAt)).toHaveLength(1);
+    expect(selectVisibleCharts([agent('running-stale', NOW - 31 * MIN)], NOW, completedAt)).toEqual([]);
   });
 
   it('the main thread expires 30 minutes after its last update: 31 minutes gives no chart, 29 minutes does', () => {

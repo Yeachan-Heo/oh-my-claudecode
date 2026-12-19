@@ -66,6 +66,13 @@ describe('readVisibleMetricCharts (HUD)', () => {
     expect(readVisibleMetricCharts(directory, SESSION, NOW).map((entry) => entry.agent)).toEqual(['running']);
   });
 
+  it('keeps a running agent through 11 minutes without a chart update, and hides it after 30', () => {
+    writeChart('running-quiet', NOW - 11 * MINUTE);
+    writeChart('running-gone', NOW - 31 * MINUTE);
+    writeTracker([{ agent_id: 'running-quiet' }, { agent_id: 'running-gone' }]);
+    expect(readVisibleMetricCharts(directory, SESSION, NOW).map((entry) => entry.agent)).toEqual(['running-quiet']);
+  });
+
   it('hides a pruned agent whose chart was last updated more than 10 minutes ago', () => {
     // The tracker keeps only its last 100 completed agents; an agent it no longer knows is judged by its own update time.
     writeChart('pruned', NOW - 11 * MINUTE);

@@ -59,16 +59,50 @@ describe('sanitizeCrashText', () => {
     expect(result.refused || !/Users|jan/.test(result.text)).toBe(true);
   });
 
-  it('replaces the home directory written with forward slashes', () => {
+  it('replaces the home directory written with forward slashes, and the path under it', () => {
     vi.stubEnv('HOME', 'C:\\Users\\jan');
     try {
       const result = sanitizeCrashText('at C:/Users/jan/projekt/x.js', { env: {} });
       expect(result.refused).toBe(false);
       if (result.refused) return;
-      expect(result.text).toContain('~/projekt/x.js');
+      expect(result.text).toBe('at [path]');
       expect(result.text).not.toContain('jan');
+      expect(result.text).not.toContain('projekt');
     } finally {
       vi.unstubAllEnvs();
+    }
+  });
+
+  it('leaves no project directory name of a path under the home directory', () => {
+    vi.stubEnv('HOME', '/home/jan');
+    try {
+      const result = sanitizeCrashText("ENOENT: open '/home/jan/clients/acme-secret/app/hook.json'", { env: {} });
+      expect(result.refused || !/acme-secret|clients/.test(result.text)).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('removes the path of a tilde form that a user or a shell wrote', () => {
+    const result = sanitizeCrashText('open ~/clients/acme-secret/app/hook.json now', { env: {} });
+    expect(result.refused || !/acme-secret/.test(result.text)).toBe(true);
+  });
+
+  it('replaces a bare host name after a resolver or connection error', () => {
+    for (const input of ['getaddrinfo ENOTFOUND git.acme-corp.com', 'connect ECONNREFUSED db.acme.com:5432']) {
+      const result = sanitizeCrashText(input, { env: {} });
+      expect(result.refused || !/acme/.test(result.text), input).toBe(true);
+    }
+  });
+
+  it('replaces an absolute path after a JSON escape letter, a redirect or a -I flag', () => {
+    for (const input of [
+      '{"error":"boom\\n/srv/customer-x/run.sh failed"}',
+      'cat log >/srv/customer-x/out.log',
+      'cc -I/srv/customer-x/include main.c',
+    ]) {
+      const result = sanitizeCrashText(input, { env: {} });
+      expect(result.refused || !result.text.includes('customer-x'), input).toBe(true);
     }
   });
 

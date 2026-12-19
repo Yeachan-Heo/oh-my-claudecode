@@ -6,6 +6,10 @@ const SKILL = readFileSync(
   join(import.meta.dirname, "../..", "skills/deep-interview/SKILL.md"),
   "utf-8"
 );
+const SPEC_TEMPLATE = readFileSync(
+  join(import.meta.dirname, "../..", "skills/deep-interview/spec-template.md"),
+  "utf-8"
+);
 
 // The section from its heading up to the first Phase 1 heading.
 function crystallizeSection(): string {
@@ -69,6 +73,18 @@ describe("deep-interview --crystallize", () => {
     const section = crystallizeSection();
     expect(section).toContain("only `Skill()` calls");
     expect(section).toContain("keyword trigger");
+  });
+
+  it("sends a blocking quality gate back to revising the spec with the approval step, not to the Phase 2 interview", () => {
+    const section = crystallizeSection();
+    expect(section).toContain("blocking quality gate");
+    expect(section).toContain("Phase 2 is not re-entered");
+    expect(SPEC_TEMPLATE).toContain("in Crystallize Mode, revise the spec from the conversation");
+  });
+
+  it("exempts the threshold-state, interview-completion and state-cleanup checklist items, since no interview state is written", () => {
+    const section = crystallizeSection();
+    expect(section).toContain("threshold-state, interview-completion and state-cleanup checklist items");
   });
 
   it("records the approval in its own spec-approval state, not in the deep-interview state the release write replaces", () => {

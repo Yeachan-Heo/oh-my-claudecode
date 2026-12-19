@@ -106,6 +106,18 @@ describe('crash relay to Sentry', () => {
     expect(received).toHaveLength(0);
   });
 
+  it('the envelope message is the sanitized text: no e-mail, home path or internal address is sent', async () => {
+    recordCrash({ component: 'hook', hook: 'd.mjs', kind: 'exit-nonzero', exitCode: 3, message: 'failed at /home/jan/clients/acme/x.js for jan@example.com via 10.1.2.3' }, { OMC_CRASH_LOG: '1', OMC_CRASH_LOG_DIR: logDir });
+    expect(await relayCrashes({ env: env() })).toMatchObject({ sent: 3 });
+    const request = received.find((entry) => entry.body.includes('"hook":"d.mjs"'));
+    if (!request) throw new Error('no envelope for d.mjs');
+    const event = JSON.parse(request.body.split('\n')[2]) as { message: string };
+    expect(event.message).toContain('[email]');
+    expect(event.message).toContain('[ip]');
+    expect(event.message).toContain('[path]');
+    expect(event.message).not.toMatch(/jan|acme|clients|10\.1\.2\.3/);
+  });
+
   it('a sanitizer refusal skips the signature and sends no envelope for it', async () => {
     recordCrash({ component: 'hook', hook: 'c.mjs', kind: 'exit-nonzero', exitCode: 3, message: 'failed at /srv/work/y.js' }, { OMC_CRASH_LOG: '1', OMC_CRASH_LOG_DIR: logDir });
     const result = await relayCrashes({ env: env(), rules: OFF_RULES });

@@ -3,9 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
-import { spawnSync } from 'child_process';
+import { execFileSync, spawn, spawnSync } from 'child_process';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { stateWriteTool } from '../tools/state-tools.js';
+import { stateClearTool, stateWriteTool } from '../tools/state-tools.js';
 // @ts-expect-error Local hook library is a JS module loaded directly by the tests.
 import { checkApprovedSpec, SPEC_CHANGED_REASON } from '../../scripts/lib/spec-approval.mjs';
 // @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
@@ -189,6 +189,62 @@ describe('state_write spec-approval computes the hash itself', () => {
         state: { approved_spec_path: join(repo, '.omc', 'specs', 'missing.md') },
       });
       expect(result.isError).toBe(true);
+    });
+  });
+
+  it('refuses a directory, a file outside .omc/specs and a spec over 1 MB, and writes no approval', async () => {
+    await withRepo(async (repo, _repoSpec, stateRoot) => {
+      const outside = join(repo, 'outside.md');
+      writeFileSync(outside, SPEC_TEXT);
+      const big = join(repo, '.omc', 'specs', 'big.md');
+      writeFileSync(big, Buffer.alloc(1024 * 1024 + 1, 'a'));
+      for (const approvedSpecPath of [join(repo, '.omc', 'specs'), outside, big]) {
+        const result = await stateWriteTool.handler({
+          mode: 'spec-approval',
+          session_id: HASH_SESSION,
+          workingDirectory: repo,
+          state: { approved_spec_path: approvedSpecPath },
+        });
+        expect(result.isError, approvedSpecPath).toBe(true);
+      }
+      expect(existsSync(join(stateRoot, 'state', 'sessions', HASH_SESSION, 'spec-approval-state.json'))).toBe(false);
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a FIFO without reading it, so a writer that never closes cannot block the server', async () => {
+    await withRepo(async (repo, _repoSpec, stateRoot) => {
+      const fifo = join(repo, '.omc', 'specs', 'pipe.md');
+      execFileSync('mkfifo', [fifo]);
+      // A writer in another process. A read of the FIFO returns once it writes and closes; a refusal never opens the FIFO,
+      // so the writer stays blocked and is killed below.
+      const writer = spawn(process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(fifo)}, 'x')`], { stdio: 'ignore' });
+      try {
+        const result = await stateWriteTool.handler({
+          mode: 'spec-approval',
+          session_id: HASH_SESSION,
+          workingDirectory: repo,
+          state: { approved_spec_path: fifo },
+        });
+        expect(result.isError).toBe(true);
+        expect(existsSync(join(stateRoot, 'state', 'sessions', HASH_SESSION, 'spec-approval-state.json'))).toBe(false);
+      } finally {
+        writer.kill();
+      }
+    });
+  });
+
+  it('state_clear of spec-approval writes no cancel signal, so no running mode is held back for 30 seconds', async () => {
+    await withRepo(async (repo, repoSpec, stateRoot) => {
+      const approval = await stateWriteTool.handler({
+        mode: 'spec-approval',
+        session_id: HASH_SESSION,
+        workingDirectory: repo,
+        state: { approved_spec_path: repoSpec },
+      });
+      expect(approval.isError).not.toBe(true);
+      const cleared = await stateClearTool.handler({ mode: 'spec-approval', session_id: HASH_SESSION, workingDirectory: repo });
+      expect(cleared.isError).not.toBe(true);
+      expect(existsSync(join(stateRoot, 'state', 'sessions', HASH_SESSION, 'cancel-signal-state.json'))).toBe(false);
     });
   });
 

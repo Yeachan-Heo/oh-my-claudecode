@@ -98,6 +98,15 @@ describe('ultragoal validation-plan', () => {
     expect(text).not.toMatch(/^note:/m);
   });
 
+  it('text mode prints the note when HEAD is at the merge-base with the default branch', async () => {
+    git(cwd, ['branch', 'main']);
+    await ultragoalCommand(['validation-plan']);
+    const text = out.join('\n');
+    expect(text).toMatch(/^note: no commit is counted: HEAD is at the merge-base/m);
+    expect(text).toMatch(/^path: docs\/notes\.md$/m);
+    expect(text).not.toMatch(/^path: docs\/guide\.md$/m);
+  });
+
   it('rejects an unknown --risk value', async () => {
     await ultragoalCommand(['validation-plan', '--risk', 'severe']);
     expect(err.join('\n')).toMatch(/Unknown --risk "severe"/);
