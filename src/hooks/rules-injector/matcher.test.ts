@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { matchContentRules, shouldApplyRule } from './matcher.js';
 import type { ContentRule, RuleMetadata } from './types.js';
@@ -127,9 +127,22 @@ function contentRule(metadata: RuleMetadata, relativePath = 'rules/x.md'): Conte
 }
 
 describe('content conditions in path matching', () => {
-  it('a rule with a condition never applies to a path, even with globs or alwaysApply', () => {
+  const savedSwitch = process.env.OMC_CONTENT_RULES;
+  afterEach(() => {
+    if (savedSwitch === undefined) delete process.env.OMC_CONTENT_RULES;
+    else process.env.OMC_CONTENT_RULES = savedSwitch;
+  });
+
+  it('with OMC_CONTENT_RULES=1 a rule with a condition never applies to a path, even with globs or alwaysApply', () => {
+    process.env.OMC_CONTENT_RULES = '1';
     expect(shouldApplyRule({ condition: 'rm', globs: '*.ts' }, `${ROOT}/a.ts`, ROOT).applies).toBe(false);
     expect(shouldApplyRule({ condition: 'rm', alwaysApply: true }, `${ROOT}/a.ts`, ROOT).applies).toBe(false);
+  });
+
+  it('with the switch unset a rule with a condition is a path rule, as before the content rules', () => {
+    delete process.env.OMC_CONTENT_RULES;
+    expect(shouldApplyRule({ condition: 'rm', globs: '*.ts' }, `${ROOT}/a.ts`, ROOT).applies).toBe(true);
+    expect(shouldApplyRule({ condition: 'rm', alwaysApply: true }, `${ROOT}/a.ts`, ROOT)).toEqual({ applies: true, reason: 'alwaysApply' });
   });
 });
 

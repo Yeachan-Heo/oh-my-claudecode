@@ -46,6 +46,12 @@ describe('collectContentRuleFiles', () => {
       .toEqual([join('pkg', '.omc', 'rules', 'nested.md'), join('.omc', 'rules', 'top.md')].sort());
   });
 
+  it('finds the root rules from a sub-package that has its own package.json', () => {
+    write(join(cwd, '.omc', 'rules', 'no-force-push.md'), '---\ncondition: x\naction: deny\n---\nbody');
+    write(join(cwd, 'packages', 'web', 'package.json'), '{}');
+    expect(collectContentRuleFiles(join(cwd, 'packages', 'web')).map((file) => file.relativePath)).toEqual([join('.omc', 'rules', 'no-force-push.md')]);
+  });
+
   it('marks a .claude/rules file as host-loaded', () => {
     write(join(cwd, '.claude', 'rules', 'host.md'), '---\ncondition: a\n---\n');
     const host = collectContentRuleFiles(cwd).find((file) => file.relativePath === join('.claude', 'rules', 'host.md'));

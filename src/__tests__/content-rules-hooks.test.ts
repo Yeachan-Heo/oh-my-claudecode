@@ -191,6 +191,18 @@ describe('content rules, PreToolUse (pre-tool-enforcer.mjs)', () => {
     expect(contentRows()).toEqual([expect.objectContaining({ rule: '.omc/rules/slow.md', reason: 'unsafe-condition' })]);
   });
 
+  it('a condition that passes safe-regex but backtracks badly times out on the first call and is disabled for the session', () => {
+    // ^(a|aa)+$ has star height 1, so safe-regex accepts it; on a long run of a's followed by '!' it backtracks exponentially.
+    writeRule('.omc/rules/timeout.md', "condition: '^(a|aa)+$'\naction: deny", 'Timeout rule.');
+    const text = `${'a'.repeat(50)}!`;
+    const first = bash(text);
+    expect(denyReason(first)).toBeUndefined();
+    expect(contentRows()).toEqual([expect.objectContaining({ rule: '.omc/rules/timeout.md', reason: 'timeout' })]);
+    // The rule is listed as disabled in the agent's state, so the second call does not run it and writes no second row.
+    expect(denyReason(bash(text))).toBeUndefined();
+    expect(contentRows()).toHaveLength(1);
+  });
+
   it('a remind rule adds its text once per session and agent', () => {
     writeRule('.omc/rules/npm.md', "condition: 'npm test'", 'Run the tests with the lint step too.');
     expect(additionalContext(bash('npm test'))).toContain('[RULE .omc/rules/npm.md] Run the tests with the lint step too.');
