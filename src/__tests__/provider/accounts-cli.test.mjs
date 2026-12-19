@@ -313,6 +313,30 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       expect(run.text).toContain("--resume 'sess-7'");
     });
 
+    it('closing result: the resume command names the settings copy, so the resumed session keeps its own settings', () => {
+      const c = setup();
+      const file = settingsCopy(c);
+      const run = inProcess(['enable', '--settings', file], c.session('sess-7'));
+      expect(run.status).toBe(0);
+      expect(run.text).toContain(`--settings '${file}'`);
+    });
+
+    it('closing result (default): disable removes the keys and the guard hook, and does not claim that the running session changed', async () => {
+      const c = setup();
+      const file = settingsCopy(c);
+      const gw = await gateway(c);
+      try {
+        expect(inProcess(['enable', '--settings', file], c.session('sess-7'), { enableInRunningSession: true }).status).toBe(0);
+        const run = inProcess(['disable', '--settings', file], c.session('sess-7'));
+        expect(run.status).toBe(0);
+        expect(run.text).not.toMatch(/^disabled$/m);
+        expect(run.text).toMatch(/keeps/);
+        expect(settingsOf(file)).toEqual({ model: 'sonnet', env: { KEEP: '1' } });
+      } finally {
+        await gw.stop();
+      }
+    });
+
     it('closing result: a terminal names the session with --session; a missing session or settings file is a usage error', () => {
       const c = setup();
       const file = settingsCopy(c);
@@ -346,6 +370,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
             OMC_ACCOUNTS_PROFILE: 'acme',
             OMC_ACCOUNTS_GUARD: expect.any(String),
           },
+          hooks: { PreToolUse: [expect.objectContaining({ hooks: [expect.objectContaining({ type: 'command' })] })] },
         });
         expect(statSync(file).mode & 0o777).toBe(0o600);
       } finally {
