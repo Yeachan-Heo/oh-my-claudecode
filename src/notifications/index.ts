@@ -204,6 +204,7 @@ export async function notify(
       replyTarget: data.replyTarget ?? process.env.OPENCLAW_REPLY_TARGET ?? undefined,
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
       approval: data.approval,
+      cronOutput: data.cronOutput,
     };
 
     // Capture tmux tail for events that benefit from it
@@ -285,9 +286,11 @@ export async function notify(
       config, event, payload, platformMessages,
     );
 
-    // NEW: Register message IDs for reply correlation
+    // NEW: Register message IDs for reply correlation. A cron output takes no reply, so it never registers
+    // a pane: a chat reply to it would otherwise be typed into that shell.
     if (
       result.anySuccess &&
+      payload.event !== "cron-output" &&
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {
