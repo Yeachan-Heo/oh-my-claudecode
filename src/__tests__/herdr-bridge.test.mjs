@@ -436,7 +436,7 @@ describe('herdr lifecycle bridge: hook budget', () => {
 describe('herdr lifecycle bridge: authority and team rollup', () => {
   it('replaces an authority record whose owner pid is dead on SessionStart', async () => {
     writeAuthorityRecord({ pane_id: 'w9:p9', source: 'omc:runtime', owner_pid: 4194303, acquired_at: 'x', updated_at: 'x' });
-    await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    await reportHerdrLifecycle('SessionStart', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
     expect(authorityRecords().map((record) => record.pane_id)).toEqual(['w1:p1']);
     expect(authorityRecords()[0].owner_pid).not.toBe(4194303);
     expect(authorityRecords()[0].acquired_at).not.toBe('x');
@@ -568,12 +568,12 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
   });
 
   it('records the Claude Code process as the owner, from OMC_SESSION_OWNER_PID', async () => {
-    await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: '424242' }, { stateRoot });
+    await reportHerdrLifecycle('SessionStart', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: '424242' }, { stateRoot });
     expect(authorityRecords().map((record) => record.owner_pid)).toEqual([424242]);
   });
 
   it('falls back to the parent process as owner when OMC_SESSION_OWNER_PID is not a pid', async () => {
-    await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: '1' }, { stateRoot });
+    await reportHerdrLifecycle('SessionStart', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: '1' }, { stateRoot });
     expect(authorityRecords().map((record) => record.owner_pid)).toEqual([process.ppid]);
   });
 });
