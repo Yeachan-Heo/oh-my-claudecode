@@ -25,6 +25,8 @@ const WAIT_FIRST_MS = 10 * 1000;
 const WAIT_MAX_MS = 60 * 1000;
 const HELD_AMBIGUOUS = 'submission-ambiguous';
 const HELD_SOURCE = 'source-changed';
+const DELIVERABLE_STOPS = Object.freeze(['end_turn', 'stop_sequence']);
+const TRUNCATING_STOPS = Object.freeze(['max_tokens', 'model_context_window_exceeded']);
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const lstatOrNull = (path) => {
@@ -121,10 +123,23 @@ async function submitAttempt(ctx, task, dir, apiKey, assembled, attemptNo, maxOu
   return [`task ${task.id}: submitted ${requests.length} requests as ${created.remoteId}`];
 }
 
+// Targets that already exist, in any form. Checked before the paid submission, so an existing answer is refused here
+// instead of being held after the batch was billed.
+function occupiedTargets(realRoot, assembled) {
+  return assembled.filter((item) => lstatOrNull(join(realRoot, item.target)) !== null).map((item) => item.target);
+}
+
+function refuseOccupied(occupied) {
+  if (occupied.length > 0) {
+    throw new BatchError(EXIT.CONFIG, `targets already exist and would not be written: ${occupied.join(', ')}; remove them or change the plan`);
+  }
+}
+
 async function run(ctx, { planFile, expect, dryRun }) {
   const realRoot = realpathSync(ctx.root);
   const planDef = plan.validatePlan(readPlanFile(ctx.root, planFile));
   const assembled = plan.assemble(planDef, realRoot, 1);
+  refuseOccupied(occupiedTargets(realRoot, assembled));
   const prices = plan.readPrices(ctx.env);
   const worst = plan.enforceCostGate(assembled, planDef, prices);
   requestsFor(ctx, assembled, 1, planDef.maxOutputTokens, planDef.system, planDef.model);
@@ -247,8 +262,12 @@ function applyResults(task, attempt, rows, lines) {
       Object.assign(item, { status: 'failed', reason: row.error ? `${row.status}: ${row.error}` : row.status });
       continue;
     }
-    if (row.truncated) {
-      Object.assign(item, { status: 'failed', reason: 'truncated: stop_reason max_tokens' });
+    if (!DELIVERABLE_STOPS.includes(row.stopReason)) {
+      // The text of any other stop is partial or a refusal notice: never the deliverable. Cut-off answers keep the
+      // "truncated" prefix, which retry reads to ask for a larger output limit.
+      const label = row.stopReason ?? 'missing';
+      const reason = TRUNCATING_STOPS.includes(row.stopReason) ? `truncated: stop_reason ${label}` : `stop_reason ${label}`;
+      Object.assign(item, { status: 'failed', reason });
       continue;
     }
     if (row.toolUse) {
@@ -357,6 +376,7 @@ async function retry(ctx, taskId, { maxOutputTokens }) {
     const limit = maxOutputTokens ?? last.maxOutputTokens;
     const realRoot = task.root;
     const assembled = plan.assemble({ items: eligible.map((item) => ({ id: item.id, source: item.source, target: item.target })) }, realRoot, last.n + 1);
+    refuseOccupied(occupiedTargets(realRoot, assembled));
     plan.enforceCostGate(assembled, { system: task.system, maxOutputTokens: limit, maxCostUsd: task.maxCostUsd }, plan.readPrices(ctx.env));
     return submitAttempt(ctx, task, dir, apiKey, assembled, last.n + 1, limit);
   });

@@ -15,9 +15,13 @@ hardenWindowsExeSearch();
 const MIN_SAVED_PERCENT = 10;
 const NONCE_ATTEMPTS = 100;
 const PLACEHOLDER = /\{\{[^}\n]*\}\}|\{%[^%\n]*%\}|\{#[^#\n]*#\}|\$\{[^}\n]*\}|\$ARGUMENTS|%s/g;
-const FENCED_BLOCK = /^```[^\n]*\n[\s\S]*?^```[ \t]*$/gm;
+// CommonMark fences. An opener is a run of 3 or more backticks or tildes after any indent (list items indent their fences).
+// A backtick opener's info string has no backtick. A closer is the same character, at least as long, and nothing else on its line.
+const FENCE_OPEN = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE = /^[ \t]*(`{3,}|~{3,})[ \t\r]*$/;
 const TAG = /<\/?([A-Za-z][\w-]*)[^<>\n]*>/g;
-const NUMBER = /\b\d+(?:\.\d+)?\b/g;
+// No word boundary: a number glued to a unit or a letter (30s, 5MB, 5xx) is still a number the compressed text must keep.
+const NUMBER = /\d+(?:\.\d+)?/g;
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/;
 const UPPERCASE_MODALS = ['MUST', 'NEVER', 'SHOULD', 'MAY'];
 const LOWERCASE_NEGATIONS = ['not', 'no'];
@@ -36,12 +40,40 @@ function countNumbers(text) {
   return counts;
 }
 
+// Splits the text into fenced blocks (compared with their indent and their body dedented by that indent) and the text outside them.
+// An unclosed fence runs to the end of the text, as in CommonMark.
+function parseFences(text) {
+  const lines = text.split('\n');
+  const blocks = [];
+  const outside = [];
+  let i = 0;
+  while (i < lines.length) {
+    const open = FENCE_OPEN.exec(lines[i]);
+    if (open === null || (open[2].startsWith('`') && open[3].includes('`'))) {
+      outside.push(lines[i]);
+      i += 1;
+      continue;
+    }
+    const [, indent, marker] = open;
+    let end = i + 1;
+    while (end < lines.length) {
+      const close = FENCE_CLOSE.exec(lines[end]);
+      if (close !== null && close[1][0] === marker[0] && close[1].length >= marker.length) break;
+      end += 1;
+    }
+    const body = lines.slice(i + 1, end).map((line) => (line.startsWith(indent) ? line.slice(indent.length) : line.replace(/^[ \t]+/, '')));
+    blocks.push(JSON.stringify([indent, marker, body.join('\n'), lines[end] ?? null]));
+    i = end + 1;
+  }
+  return { blocks, outside: outside.join('\n') };
+}
+
 function fencedBlocks(text) {
-  return text.match(FENCED_BLOCK) ?? [];
+  return parseFences(text).blocks;
 }
 
 function tagSequence(text) {
-  const withoutCode = text.replace(FENCED_BLOCK, '');
+  const withoutCode = parseFences(text).outside;
   return [...withoutCode.matchAll(TAG)].map((match) => (match[0].startsWith('</') ? `/${match[1]}` : match[1]));
 }
 

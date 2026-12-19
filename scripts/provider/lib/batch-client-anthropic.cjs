@@ -104,7 +104,7 @@ function normalize(line) {
       customId,
       status: 'succeeded',
       text: content.filter((block) => block?.type === 'text' && typeof block.text === 'string').map((block) => block.text).join(''),
-      truncated: message.stop_reason === 'max_tokens',
+      stopReason: typeof message.stop_reason === 'string' ? message.stop_reason : null,
       toolUse: content.some((block) => block?.type === 'tool_use'),
       error: null,
     };
@@ -115,7 +115,7 @@ function normalize(line) {
   const apiError = result.error?.error ?? result.error ?? {};
   const detail = [apiError.type, apiError.message].filter((part) => typeof part === 'string' && part !== '').join(': ');
   const error = detail || result.type || 'unknown outcome';
-  return { customId, status, text: '', truncated: false, toolUse: false, error: mask(String(error)).slice(0, 200) };
+  return { customId, status, text: '', stopReason: null, toolUse: false, error: mask(String(error)).slice(0, 200) };
 }
 
 function sameOrigin(a, b) {
