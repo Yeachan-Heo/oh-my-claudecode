@@ -40,6 +40,10 @@ describe('docs/REFERENCE.md count headings', () => {
     const rowsInBlock = section.slice(header, blockEnd).filter((line) => line.startsWith('| `')).length;
     const rowsInSection = section.filter((line) => line.startsWith('| `')).length;
     expect(rowsInBlock).toBe(rowsInSection);
+    // Every line of the table is a three-cell row (or its separator), so a two-cell command row cannot sit in it.
+    for (const line of section.slice(header, blockEnd)) {
+      expect(line.split('|').length - 2, line).toBe(3);
+    }
   });
 
   it('Agents (N Total) equals the agent files', () => {

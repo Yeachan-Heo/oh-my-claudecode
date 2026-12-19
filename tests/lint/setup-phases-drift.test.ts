@@ -73,6 +73,24 @@ function isManualStub(name: string): boolean {
   return existsSync(path) && /^disable-model-invocation:\s*true\s*$/m.test(readFileSync(path, "utf-8"));
 }
 
+/** The eleven retired names that keep a manual-only stub (see docs/MIGRATION.md). Only these may ship. */
+const STUB_NAMES = new Set([
+  "ccg",
+  "deep-dive",
+  "learner",
+  "mcp-setup",
+  "merge-readiness",
+  "omc-reference",
+  "omc-teams",
+  "sciomc",
+  "ultraqa",
+  "ultrawork",
+  "writer-memory",
+]);
+
+/** Retired names with no stub at all: they must not be shipped in any form. */
+const NO_STUB_NAMES = ["ultrapilot", "swarm", "pipeline", "setup", "local-build-reminder"];
+
 /**
  * Names retired in 5.0.0, parsed from the canonical retired sentence in
  * docs/CLAUDE.md (kept identical to the shipped CLAUDE.md by the fable
@@ -102,7 +120,10 @@ describe("setup phases drift enforcement (issue #3871)", () => {
     expect(skills.has("ultrawork") && !isManualStub("ultrawork")).toBe(false);
     expect(skills.has("omc-setup")).toBe(true);
     for (const name of retired) {
-      expect(skills.has(name) && !isManualStub(name), `retired ${name} must not be shipped`).toBe(false);
+      expect(skills.has(name) && !(STUB_NAMES.has(name) && isManualStub(name)), `retired ${name} must not be shipped`).toBe(false);
+    }
+    for (const name of NO_STUB_NAMES) {
+      expect(skills.has(name), `${name} has no stub and must not be shipped`).toBe(false);
     }
   });
 

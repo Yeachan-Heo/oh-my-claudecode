@@ -419,7 +419,8 @@ describe('find-simplifications base branch', () => {
 
   it('resolves the ledger against the main checkout, not the survey worktree it deletes', () => {
     const survey = read('skills/find-simplifications/references/survey.md');
-    expect(survey).toContain('git rev-parse --show-toplevel');
+    expect(survey).toContain('git rev-parse --path-format=absolute --git-common-dir');
+    expect(survey).not.toContain('--show-toplevel');
     expect(survey).toContain('$root/.omc/audit/ledger.md');
   });
 

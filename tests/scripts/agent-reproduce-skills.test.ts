@@ -258,12 +258,12 @@ describe("normalize_trace.py tool-call messages", () => {
     return path;
   }
 
-  function anthropicTrace(file: string, id: string): string {
+  function anthropicTrace(file: string, id: string, input: Record<string, unknown> = { path: "a" }): string {
     const path = join(work, file);
     const body = {
       model: "m",
       messages: [
-        { role: "assistant", content: [{ type: "tool_use", id, name: "read_file", input: { path: "a" } }] },
+        { role: "assistant", content: [{ type: "tool_use", id, name: "read_file", input }] },
         { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] },
       ],
     };
@@ -283,10 +283,22 @@ describe("normalize_trace.py tool-call messages", () => {
     expect(reads[0]).not.toEqual(writes[0]);
   });
 
-  it("ignores the tool_use and tool_call ids inside content blocks, which change on every run", () => {
+  it("ignores the tool_use id inside content blocks, which changes on every run", () => {
     const first = messageHashes(anthropicTrace("anth-1.jsonl", "toolu_AAAA"));
     const second = messageHashes(anthropicTrace("anth-2.jsonl", "toolu_BBBB"));
     expect(second).toEqual(first);
+  });
+
+  it("ignores the tool_call id of a Chat Completions tool call, which changes on every run", () => {
+    const first = messageHashes(chatTrace("chat-id-1.jsonl", "read_file", "call_AAA"));
+    const second = messageHashes(chatTrace("chat-id-2.jsonl", "read_file", "call_BBB"));
+    expect(second).toEqual(first);
+  });
+
+  it("keeps an id that is a tool argument, so a call that lacks it is a content_hash difference", () => {
+    const withId = messageHashes(anthropicTrace("anth-arg-1.jsonl", "toolu_AAAA", { id: "42", repo: "x" }));
+    const withoutId = messageHashes(anthropicTrace("anth-arg-2.jsonl", "toolu_AAAA", { repo: "x" }));
+    expect(withoutId[0]).not.toEqual(withId[0]);
   });
 });
 
@@ -700,7 +712,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import llm_dump
 
-url = llm_dump._redact_url("https://generativelanguage.googleapis.com/v1beta/models/x:generateContent?key=AIzaSyA1234567890abcdefghijk&alt=sse&api_key=abc123")
+url = llm_dump._redact_url("https://generativelanguage.googleapis.com/v1beta/AIzaSyPATHKEY0123456789abcdef/models/x:generateContent?key=AIzaSyA1234567890abcdefghijk&alt=sse&api_key=abc123&sig=opaque-sig&signature=opaque-signature&foo=Bearer%20abcdefghijklmnopqrstuvwxyz0123")
 body = {
     "apiKey": "opaque-api-key-1",
     "accessToken": "opaque-access-2",
@@ -716,6 +728,9 @@ body = {
     "token_count": 12,
     "max_tokens": 1024,
     "session_id": "keep-session-id",
+    "token_limits": [1, 2],
+    "tokens": {"a": 1},
+    "max_tokens_per_minute_label": "5000",
 }
 decoded = llm_dump._decode(json.dumps(body).encode("utf-8"))["json"]
 print(json.dumps({"url": url, "body": decoded}))
@@ -731,6 +746,15 @@ import capture_state
 print(capture_state.redact_text("max_tokens_per_minute = 5000\\nmaxTokensPerRequest: 4096\\napi_key = opaque-cs-key\\n--api-key opaque-flag-key"))
 `;
 
+const CAPTURE_STATE_SINGULAR_PROBE = `import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import capture_state
+
+print(capture_state.redact_text("model_auto_compact_token_limit = 100000\nmaxTokenCount = 512\napi_key = opaque-singular-key"))
+`;
+
 describe("llm_dump.py and capture_state.py credential names", () => {
   it("redacts credential query values and credential-named body keys, and keeps count settings", () => {
     const probe = join(work, "llm-names-probe.py");
@@ -740,6 +764,9 @@ describe("llm_dump.py and capture_state.py credential names", () => {
     const { url, body } = JSON.parse(result.stdout);
     expect(url).not.toContain("AIzaSy");
     expect(url).not.toContain("abc123");
+    expect(url).not.toContain("PATHKEY0123456789abcdef");
+    expect(url).not.toContain("opaque-sig");
+    expect(url).not.toContain("abcdefghijklmnopqrstuvwxyz0123");
     expect(url).toContain("alt=sse");
     expect(body).toEqual({
       apiKey: "[REDACTED]",
@@ -756,6 +783,9 @@ describe("llm_dump.py and capture_state.py credential names", () => {
       token_count: 12,
       max_tokens: 1024,
       session_id: "keep-session-id",
+      token_limits: [1, 2],
+      tokens: { a: 1 },
+      max_tokens_per_minute_label: "5000",
     });
   });
 
@@ -768,6 +798,16 @@ describe("llm_dump.py and capture_state.py credential names", () => {
     expect(result.stdout).toContain("maxTokensPerRequest: 4096");
     expect(result.stdout).not.toContain("opaque-cs-key");
     expect(result.stdout).not.toContain("opaque-flag-key");
+  });
+
+  it("keeps the value of a singular token count or limit setting in capture_state text redaction", () => {
+    const probe = join(work, "cs-singular-probe.py");
+    writeFileSync(probe, CAPTURE_STATE_SINGULAR_PROBE, "utf-8");
+    const result = run("python3", [probe, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub() } });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("model_auto_compact_token_limit = 100000");
+    expect(result.stdout).toContain("maxTokenCount = 512");
+    expect(result.stdout).not.toContain("opaque-singular-key");
   });
 
   it("does not leave __pycache__ in the tracked skill scripts when the probes import the modules", () => {
@@ -846,6 +886,36 @@ describe("compare_traces.py request pairing", () => {
     expect(result.stdout).toContain("request[0].model");
     expect(result.stdout).not.toContain("missing_in_right");
     expect(result.stdout).not.toContain("extra_in_right");
+  });
+
+  it("does not pair a no-tools auxiliary call with the main call that shares its method, path and model", () => {
+    const ref = join(work, "pair-aux-ref.json");
+    const cand = join(work, "pair-aux-cand.json");
+    const aux = { ...haiku, model: "main" };
+    writeFileSync(ref, JSON.stringify({ request_count: 2, requests: [aux, main] }), "utf-8");
+    writeFileSync(cand, JSON.stringify({ request_count: 1, requests: [main] }), "utf-8");
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("request[0].missing_in_right");
+    expect(result.stdout).not.toContain("tools_missing_in_right");
+    expect(result.stdout).not.toContain("tools_count");
+  });
+
+  it("pairs a target request whose model, path and tool set all differ by shared tool names, and reports the missing tool", () => {
+    const ref = join(work, "pair-overlap-ref.json");
+    const cand = join(work, "pair-overlap-cand.json");
+    const readTool = { name: "read_file", type: "custom", description_hash: "d1", required: ["path"], properties: {}, schema: {} };
+    const applyTool = { name: "apply_patch", type: "custom", description_hash: "d2", required: [], properties: {}, schema: {} };
+    const reference = { ...main, tools: [readTool, applyTool] };
+    const target = { ...main, model: "qwen3-coder", url_path: "/v1/chat/completions", tools: [{ ...readTool, required: [] }] };
+    writeFileSync(ref, JSON.stringify({ request_count: 1, requests: [reference] }), "utf-8");
+    writeFileSync(cand, JSON.stringify({ request_count: 1, requests: [target] }), "utf-8");
+    const result = run("python3", [COMPARE, ref, cand]);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain("tools_missing_in_right: ['apply_patch']");
+    expect(result.stdout).toContain("tool[read_file].required");
+    expect(result.stdout).not.toContain("request[0].missing_in_right");
+    expect(result.stdout).not.toContain("request[0].extra_in_right");
   });
 });
 
@@ -929,6 +999,30 @@ describe("run_with_mitm.sh redaction of env.txt", () => {
     expect(envText).not.toContain("opaque7f3a");
     expect(envText).not.toContain("opaque7f3b");
     expect(envText).not.toContain("b-secret");
+  }, 90_000);
+
+  it("redacts a password given as --password=value or as NAME=value", async () => {
+    const port = await freePort();
+    const binDir = join(work, "mitm-password-bin");
+    mkdirSync(binDir, { recursive: true });
+    const fake = join(binDir, "mitmdump");
+    writeFileSync(fake, FAKE_MITMDUMP, "utf-8");
+    chmodSync(fake, 0o755);
+    const home = join(work, "mitm-password-home");
+    mkdirSync(home, { recursive: true });
+    const outDir = join(work, "mitm-password-run");
+    const result = run("bash", [join(FEATURE_SCRIPTS, "run_with_mitm.sh"), outDir, "--", "echo", "--password=opaque16a", "DB_PASSWORD=opaque16b"], {
+      env: {
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        HOME: home,
+        REPRO_PROXY_PORT: String(port),
+        REPRO_MITM_DRAIN_SECONDS: "0",
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const envText = readFileSync(join(outDir, "env.txt"), "utf-8");
+    expect(envText).not.toContain("opaque16a");
+    expect(envText).not.toContain("opaque16b");
   }, 90_000);
 });
 
@@ -1073,6 +1167,19 @@ decoded = llm_dump._decode(json.dumps(body).encode("utf-8"))["json"]
 print(json.dumps(decoded["tools"][0]["input_schema"]["properties"], sort_keys=True))
 `;
 
+const DEFS_PROBE = `import json
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import llm_dump
+
+body = {"tools": [{"name": "login", "input_schema": {"type": "object", "$defs": {"Token": {"type": "string", "minLength": 8}},
+    "properties": {"credentials": {"$ref": "#/$defs/Token"}}}}]}
+decoded = llm_dump._decode(json.dumps(body).encode("utf-8"))["json"]
+print(json.dumps(decoded["tools"][0]["input_schema"]["$defs"], sort_keys=True))
+`;
+
 describe("llm_dump.py schema property names", () => {
   it("keeps the definition of a tool parameter named token, apiKey or password, so the schema diff can see it", () => {
     const probe = join(work, "property-probe.py");
@@ -1085,6 +1192,14 @@ describe("llm_dump.py schema property names", () => {
       token: { type: "string", minLength: 1 },
     });
   });
+
+  it("keeps a $defs definition named like a credential, so a schema diff can see it", () => {
+    const probe = join(work, "defs-probe.py");
+    writeFileSync(probe, DEFS_PROBE, "utf-8");
+    const result = run("python3", [probe, FEATURE_SCRIPTS], { env: { PYTHONPATH: mitmproxyStub() } });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ Token: { type: "string", minLength: 8 } });
+  });
 });
 
 describe("run_tmux_capture.sh umask and pane environment", () => {
@@ -1093,7 +1208,7 @@ describe("run_tmux_capture.sh umask and pane environment", () => {
     const binDir = join(work, `${name}-bin`);
     mkdirSync(binDir, { recursive: true });
     const fake = join(binDir, "tmux");
-    writeFileSync(fake, '#!/usr/bin/env bash\necho "$(umask) $*" >> "$TMUX_LOG"\nif [ "$1" = "capture-pane" ]; then echo pane; fi\n', "utf-8");
+    writeFileSync(fake, '#!/usr/bin/env bash\necho "$(umask) $*" >> "$TMUX_LOG"\nfor arg in "$@"; do if [ -f "$arg" ]; then cat "$arg" >> "$TMUX_LOG.env"; fi; done\nif [ "$1" = "capture-pane" ]; then echo pane; fi\n', "utf-8");
     chmodSync(fake, 0o755);
     const log = join(work, `${name}.log`);
     const result = spawnSync("bash", ["-c", 'umask 022; exec bash "$0" "$@"', TMUX_CAPTURE, join(work, name), "echo", "hi"], {
@@ -1109,7 +1224,7 @@ describe("run_tmux_capture.sh umask and pane environment", () => {
       },
       timeout: 60_000,
     });
-    return { result, calls: readFileSync(log, "utf-8") };
+    return { result, calls: readFileSync(log, "utf-8"), env: existsSync(`${log}.env`) ? readFileSync(`${log}.env`, "utf-8") : "" };
   }
 
   it("starts the tmux server under the caller's umask, not the owner-only one the script uses for its own files", () => {
@@ -1119,18 +1234,18 @@ describe("run_tmux_capture.sh umask and pane environment", () => {
     expect(newSession.split(" ")[0]).toBe("0022");
   });
 
-  it("passes the Codex and Claude config roots and the provider credentials into the pane", () => {
-    const { result, calls } = tmuxUmaskRun("tmux-state", {
+  it("passes the Codex and Claude config roots and the provider credentials into the pane, not on its command line", () => {
+    const { result, calls, env } = tmuxUmaskRun("tmux-state", {
       CODEX_HOME: "/work/codex-home",
       CLAUDE_CONFIG_DIR: "/work/claude-config",
       OPENAI_API_KEY: "sk-pane-test-key",
     });
     expect(result.status, result.stderr).toBe(0);
-    const respawn = calls.split("\n").find((line) => line.includes("respawn-pane")) ?? "";
-    expect(respawn).toContain("CODEX_HOME=/work/codex-home");
-    expect(respawn).toContain("CLAUDE_CONFIG_DIR=/work/claude-config");
-    expect(respawn).toContain("OPENAI_API_KEY=sk-pane-test-key");
-    expect(respawn).toContain("PATH=");
+    expect(calls).not.toContain("sk-pane-test-key");
+    expect(env).toContain("export CODEX_HOME=/work/codex-home");
+    expect(env).toContain("export CLAUDE_CONFIG_DIR=/work/claude-config");
+    expect(env).toContain("export OPENAI_API_KEY=sk-pane-test-key");
+    expect(env).toContain("export PATH=");
   });
 });
 

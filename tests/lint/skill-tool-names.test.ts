@@ -24,7 +24,7 @@ describe('tool names named by skills', () => {
     expect(skills).toContain('adversarial-qa');
   });
 
-  it('names only tools that exist in allTools, in every skill', () => {
+  it('names only lsp_*, ast_grep_* and python_repl tools, and each one exists in allTools', () => {
     const seen = new Set<string>();
     const unknown: string[] = [];
     for (const skill of skills) {
