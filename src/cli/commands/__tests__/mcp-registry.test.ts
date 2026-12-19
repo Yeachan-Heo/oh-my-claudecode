@@ -70,7 +70,7 @@ describe('omc mcp search', () => {
     const code = await runMcpSearch('demo', {});
 
     expect(code).toBe(0);
-    const printed = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    const printed = logSpy.mock.calls.map((call: unknown[]) => String(call[0])).join('\n');
     expect(printed).toContain('acme/demo');
     expect(printed).toContain('uses=7');
     expect(printed).toContain('verified');
