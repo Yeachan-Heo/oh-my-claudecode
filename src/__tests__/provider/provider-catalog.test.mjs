@@ -348,7 +348,9 @@ describe.skipIf(process.platform === 'win32')('provider catalog', () => {
       const { env } = extendingProfile('extends-fill', { models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large', name: 'Mine' }, default: 'sonnet' } });
       const { profile: p } = profile.loadProfile(env);
       expect(p.baseUrl).toBe(ENTRY.baseUrl);
-      expect(p.models.opus).toMatchObject({ wireApi: 'anthropic', name: 'Acme Large', contextWindow: 200000, maxOutput: 64000, pricing: { input: 3, output: 15 } });
+      expect(p.models.opus).toMatchObject({ wireApi: 'anthropic', name: 'Acme Large', contextWindow: 200000 });
+      expect(p.models.opus).not.toHaveProperty('maxOutput');
+      expect(p.models.opus).not.toHaveProperty('pricing');
       expect(p.models.sonnet.name).toBe('Mine');
     });
 
