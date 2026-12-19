@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ultragoalCommand } from '../ultragoal.js';
+import { readModeState, writeModeState } from '../../../lib/mode-state-io.js';
 
 async function withTempCwd<T>(run: (cwd: string) => Promise<T>): Promise<T> {
   const cwd = await mkdtemp(join(tmpdir(), 'omc-ultragoal-cli-'));
@@ -93,6 +94,23 @@ describe('omc ultragoal CLI', () => {
 
       const ledger = await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8');
       expect(ledger).toMatch(/"event":"plan_created"/);
+    });
+  });
+
+  it('create-goals with --plan-id records the plan as plan_id in the active ultragoal state of the session', async () => {
+    await withTempCwd(async (cwd) => {
+      const sessionId = 'ultragoal-plan-record';
+      writeModeState('ultragoal', { active: true, session_id: sessionId, current_phase: 'executing' }, cwd, sessionId);
+      const previous = process.env.OMC_SESSION_ID;
+      process.env.OMC_SESSION_ID = sessionId;
+      try {
+        await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--plan-id', 'alpha']);
+        expect(process.exitCode).toBe(0);
+        expect(readModeState('ultragoal', cwd, sessionId)).toMatchObject({ active: true, plan_id: 'alpha' });
+      } finally {
+        if (previous === undefined) delete process.env.OMC_SESSION_ID;
+        else process.env.OMC_SESSION_ID = previous;
+      }
     });
   });
 

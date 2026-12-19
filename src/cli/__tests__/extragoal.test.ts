@@ -315,6 +315,21 @@ describe('omc extragoal review', () => {
     });
   }, REVIEW_TIMEOUT_MS);
 
+  it('approves a branch that renames a file to a name with non-ASCII letters without changing a line', () => {
+    withRepo((root, binDir) => {
+      // The rename sits on top of main, so the diff against main holds the rename alone: no hunk and no +++ row names the file.
+      git(root, 'checkout', '-q', 'main');
+      writeRepoFile(root, 'src/plain.txt', 'alpha\nbeta\ngamma\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'plain file');
+      git(root, 'checkout', '-q', 'feature');
+      git(root, 'merge', '-q', '--no-edit', 'main');
+      git(root, 'mv', 'src/plain.txt', 'src/zażółć.txt');
+      git(root, 'commit', '-q', '-m', 'rename to non-ASCII');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go' }).status).toBe(0);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
   it('shows a committed project skill under .omc/skills to the reviewer', () => {
     withRepo((root, binDir, scratch) => {
       writeRepoFile(root, '.omc/skills/deploy/SKILL.md', '# Deploy\nrun the release\n');
