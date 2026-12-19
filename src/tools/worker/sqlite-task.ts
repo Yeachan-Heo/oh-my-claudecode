@@ -1,13 +1,12 @@
 /**
  * The database work of the sqlite_read tool. Both SQLite engines are synchronous, so a query can run for a long time and
  * block its thread. This module does not own a thread or a process: a caller must run it where it can be stopped. The
- * tool layer runs it in a child process (src/tools/run-in-worker.ts in the next PR of the stack), because a worker thread
- * cannot be stopped while native code runs.
+ * worker-thread entry (src/tools/worker/entry.ts) does not register this task, because a worker thread cannot be stopped
+ * while native code runs. The child-process entry of the next PR of the stack registers it.
  *
  * Engines: node:sqlite first (built into Node 22.16 and later, where StatementSync.columns() exists), then better-sqlite3.
- * Each loads at the first open, so a
- * server that never reads a database never loads either. Every connection is read-only and runs with
- * `PRAGMA query_only = ON`, checked before the first query.
+ * Each loads at the first open, so a server that never reads a database never loads either. Every connection is read-only
+ * and runs with `PRAGMA query_only = ON`, checked before the first query.
  */
 
 import { createRequire } from 'module';
@@ -16,7 +15,7 @@ import { quoteSqliteIdentifier, resolveOrderClause, validateSqliteReadQuery, val
 export const SQLITE_ENGINES = ['node:sqlite', 'better-sqlite3'] as const;
 export type SqliteEngine = (typeof SQLITE_ENGINES)[number];
 
-const INSTALL_ADVICE = 'Run `npm rebuild better-sqlite3` or use Node 22.13 or later.';
+const INSTALL_ADVICE = 'Run `npm rebuild better-sqlite3` or use Node 22.16 or later.';
 /** Longest text of one value in a result; the caller cuts the table cells further. */
 const VALUE_CHARS = 200;
 const USER_TABLE_FILTER = "type = 'table' AND name NOT LIKE 'sqlite!_%' ESCAPE '!'";

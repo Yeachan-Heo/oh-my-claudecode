@@ -267,11 +267,13 @@ describe.each(SQLITE_ENGINES)('sqlite task on %s', (engine) => {
 });
 
 describe('sqlite engine choice', () => {
-  const itWithoutNodeSqlite = isEngineAvailable('node:sqlite') ? it.skip : it;
-
-  itWithoutNodeSqlite('reports both engines unavailable with the install advice when better-sqlite3 is forced to fail', () => {
-    withEnv('OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', '1', () => {
-      expect(() => runSqliteOperation({ op: 'list', path: usersDb })).toThrow(/npm rebuild better-sqlite3/);
+  it('reports both engines unavailable with the install advice on every Node, with both engines forced to fail', () => {
+    withEnv('OMC_TEST_NODE_SQLITE_LOAD_FAILURE', '1', () => {
+      withEnv('OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', '1', () => {
+        expect(() => runSqliteOperation({ op: 'list', path: usersDb })).toThrow(
+          /No SQLite engine.*Run `npm rebuild better-sqlite3` or use Node 22\.16 or later\./,
+        );
+      });
     });
   });
 
