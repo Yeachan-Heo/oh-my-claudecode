@@ -87,7 +87,7 @@ describe('maskJevState: the options of a command line that carry a credential, b
       '--user', '--proxy-user', '-u', '-U', '-b', '-p', '-a',
     ]);
     expect(Object.keys(PROGRAMS)).toEqual(['password', 'curl', 'redis-cli']);
-    expect(PROGRAMS.password).toEqual(['mysql', 'mysqldump', 'mysqladmin', 'mariadb', 'sshpass', 'login']);
+    expect(PROGRAMS.password).toEqual(['mysql', 'mysqldump', 'mysqladmin', 'mariadb', 'sshpass']);
   });
 
   describe.each(rows.map((row) => [row.opt, row]))('%s', (_opt, row) => {
@@ -273,6 +273,8 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(`docker login -u me -p ${SECRET}`)).toBe('docker login -u me -p ***');
     expect(asText(`podman login -p${SECRET} registry`)).toBe('podman login -p*** registry');
     expect(asText(`helm registry login -p ${SECRET}`)).toBe('helm registry login -p ***');
+    expect(asText(`oc login -p ${SECRET}`)).toBe('oc login -p ***');
+    expect(asText(`/usr/bin/docker login -p ${SECRET}`)).toBe('/usr/bin/docker login -p ***');
     expect(asArgv(['docker', 'login', '--password-stdin', '-u', 'me'])).toEqual(['docker', 'login', '--password-stdin', '-u', 'me']);
     expect(asArgv(['docker', 'run', '-p', '8080:80'])).toEqual(['docker', 'run', '-p', '8080:80']);
   });

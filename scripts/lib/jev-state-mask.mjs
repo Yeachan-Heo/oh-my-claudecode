@@ -221,14 +221,22 @@ const PAIR_VALUE = new Set(['value', 'parameter_value']);
 // (the value is the credential) or 'user' (`name:password`: the password, the part after the first colon, is). `program`: the option
 // is a credential only after a program of this kind in the same command (in an array: before it in the list; in text: before it in
 // the same command, which a new line, `|`, `;` or `&` outside quotes ends), as -p is for the programs that take the password after it: the
-// mysql family, sshpass and the `login` subcommand (docker login, podman login, helm registry login, oc login, skopeo login; ssh -p is
-// not). `flags` are the short flags of the program that take no value and may stand before the letter in a cluster.
+// mysql family, sshpass and the `login` subcommand of LOGIN_TOOLS (ssh -p is not). `flags` are the short flags of the program that take no
+// value and may stand before the letter in a cluster.
 // To know another option, add a row here: both paths and the grid test (src/__tests__/jev-state-mask-options.test.mjs) take it from it.
 export const PROGRAMS = Object.freeze({
-  password: Object.freeze(['mysql', 'mysqldump', 'mysqladmin', 'mariadb', 'sshpass', 'login']),
+  password: Object.freeze(['mysql', 'mysqldump', 'mysqladmin', 'mariadb', 'sshpass']),
   curl: Object.freeze(['curl']),
   'redis-cli': Object.freeze(['redis-cli']),
 });
+// The tools whose `login` subcommand takes the password after -p: docker login -p, podman, buildah, nerdctl, skopeo and oc login -p, and
+// helm registry login -p. A `login` word is a program only right after one of them, so `git log -S login -p f` and
+// `docker run --name login -p 80:80` keep their -p. In text the tool and `login` are one program (LOGIN_PHRASES); in an array they are
+// two elements (loginAt). A tool with an option before `login` (`docker --context x login -p`) is not read: the two stand next to each other.
+const LOGIN_TOOLS = ['docker', 'podman', 'buildah', 'nerdctl', 'skopeo', 'oc'];
+const LOGIN_PHRASES = [...LOGIN_TOOLS.map((tool) => `${tool}(?:\\.exe)?[ \\t]+login`), 'helm(?:\\.exe)?[ \\t]+registry[ \\t]+login'];
+const LOGIN_TOOL_NAME = new RegExp(`^(?:${LOGIN_TOOLS.join('|')})(?![a-z0-9_])`, 'i');
+const HELM_NAME = /^helm(?![a-z0-9_])/i;
 const CURL_FLAGS = '0123469aBfgGhiIjJklLMnNOpqRsSvVZ#';
 const MYSQL_FLAGS = '?ABbCcEfGHiILnNoqrstTUvVwWX';
 export const CREDENTIAL_OPTIONS = Object.freeze([
@@ -244,8 +252,8 @@ export const CREDENTIAL_OPTIONS = Object.freeze([
 const PROGRAM_KINDS = Object.keys(PROGRAMS);
 // What the program of a command looks like: in an array the base name of an argument (see programsOf), in text a word of its own.
 const PROGRAM_NAME = Object.fromEntries(PROGRAM_KINDS.map((kind) => [kind, new RegExp(`^(?:${PROGRAMS[kind].join('|')})(?![a-z0-9_])`, 'i')]));
-// In text: a program of the kind, as a word of its own (what the lexer reports, see lexShell).
-const PROGRAM_EVENTS = Object.fromEntries(PROGRAM_KINDS.map((kind) => [kind, new RegExp(`(?<![A-Za-z0-9_])(?:${PROGRAMS[kind].join('|')})(?![A-Za-z0-9_])`, 'gi')]));
+// In text: a program of the kind, as a word of its own (what the lexer reports, see lexShell); the password kind also has the login phrases.
+const PROGRAM_EVENTS = Object.fromEntries(PROGRAM_KINDS.map((kind) => [kind, new RegExp(`(?<![A-Za-z0-9_])(?:${[...PROGRAMS[kind], ...(kind === 'password' ? LOGIN_PHRASES : [])].join('|')})(?![A-Za-z0-9_])`, 'gi')]));
 const OPTION_RULES = CREDENTIAL_OPTIONS.map((option) => {
   const long = option.names !== undefined;
   const name = long ? `--(?:${option.names.join('|')})` : `-${option.flags ? `[${option.flags}]*` : ''}${option.letter}`;
@@ -636,24 +644,41 @@ function maskUserinfo(text, cut) {
 }
 
 /**
- * Whether a string can be the program of a command, and of which kinds (PROGRAMS): the base name (what follows the last / or \) starts
- * with the name of one. The base name is at the end of the string, so it is looked for from the end, in the last `limit` characters,
- * and the cost does not grow with the length of the string. With no separator in them and more string before, the base name starts
- * further back than they reach: it can be any, and the answer is every kind (fail closed).
+ * The base name of a string: what follows its last / or \. The base name is at the end of the string, so it is looked for from the end, in
+ * the last `limit` characters, and the cost does not grow with the length of the string. With no separator in them and more string before,
+ * the base name starts further back than they reach: it is unknown (null), and a name test takes null as a match (fail closed).
  */
-function programsOf(text, limit) {
+function baseNameOf(text, limit) {
   const tail = text.length > limit ? text.slice(-limit) : text;
   const cut = Math.max(tail.lastIndexOf('/'), tail.lastIndexOf('\\'));
-  if (cut === -1 && tail.length < text.length) return PROGRAM_KINDS;
-  const base = tail.slice(cut + 1);
-  return PROGRAM_KINDS.filter((kind) => PROGRAM_NAME[kind].test(base));
+  if (cut === -1 && tail.length < text.length) return null;
+  return tail.slice(cut + 1);
+}
+
+/** The kinds of program (PROGRAMS) that a base name (see baseNameOf) can be the name of. */
+function programsOf(base) {
+  return base === null ? PROGRAM_KINDS : PROGRAM_KINDS.filter((kind) => PROGRAM_NAME[kind].test(base));
 }
 
 // What an array of arguments says about its elements, by the table: the elements whose whole value is the credential (`whole`), and
 // the elements that hold it in part, as they are with it replaced (`partial`). The elements are the strings as the rules read them
-// (the window of each one, see maskJevState) and what is no string; programsAt(i) tells the kinds of programs that element i can be
-// (it reads the end of the whole element, which a window does not hold). The name of a pair is not looked at here (see treatment).
-function secretArguments(array, programsAt) {
+// (the window of each one, see maskJevState) and what is no string; baseAt(i) is the base name of the whole element i (see baseNameOf),
+// which a window does not hold. The name of a pair is not looked at here (see treatment).
+function secretArguments(array, baseAt) {
+  // the `login` element is the subcommand of a login tool: the element before it is one (`docker login`, `/usr/bin/docker login`), or
+  // it is `registry` after helm (`helm registry login`)
+  const loginAt = (i) => {
+    if (!(typeof array[i] === 'string' && /^login$/i.test(array[i]))) return false;
+    if (i >= 1 && typeof array[i - 1] === 'string') {
+      const base = baseAt(i - 1);
+      if (base === null || LOGIN_TOOL_NAME.test(base)) return true;
+    }
+    if (i >= 2 && typeof array[i - 1] === 'string' && /^registry$/i.test(array[i - 1]) && typeof array[i - 2] === 'string') {
+      const base = baseAt(i - 2);
+      return base === null || HELM_NAME.test(base);
+    }
+    return false;
+  };
   const whole = new Set();
   const partial = new Map();
   const first = new Map();
@@ -674,7 +699,8 @@ function secretArguments(array, programsAt) {
     const element = array[i];
     if (typeof element !== 'string') continue;
     if (first.size < needed.size) {
-      for (const kind of programsAt(i)) if (needed.has(kind) && !first.has(kind)) first.set(kind, i);
+      for (const kind of programsOf(baseAt(i))) if (needed.has(kind) && !first.has(kind)) first.set(kind, i);
+      if (needed.has('password') && !first.has('password') && loginAt(i)) first.set('password', i);
     }
     for (const rule of OPTION_RULES) {
       if (rule.program !== undefined && !(first.get(rule.program) < i)) continue;
@@ -898,12 +924,12 @@ export function maskJevState(state, { maxChars, hidePaths, prose } = {}) {
     return name.length > cap ? null : normalizeKey(name);
   };
   const pairNameKind = (name) => (typeof name === 'string' ? secretKindOf(nameOf(name)) : false);
-  // The kinds of program that a string can be the name of: its base name is at the end of it, which the window does not hold, so it
-  // is read from the end, up to PATH_TAIL characters (see programsOf); what the window already paid for is not paid again.
+  // The base name of a string (see baseNameOf): it is at the end of the string, which the window does not hold, so it is read from the
+  // end, up to PATH_TAIL characters; what the window already paid for is not paid again.
   const pathTail = maxChars === undefined ? Infinity : PATH_TAIL;
-  const programsAt = (text) => {
+  const baseAt = (text) => {
     if (text.length > cap) pay(Math.min(text.length, pathTail));
-    return programsOf(text, pathTail);
+    return baseNameOf(text, pathTail);
   };
   const tooMany = () => new JevStateMaskError(`state has more than ${MAX_STATE_NODES} nodes`);
 
@@ -937,7 +963,7 @@ export function maskJevState(state, { maxChars, hidePaths, prose } = {}) {
         // more elements than nodes are allowed: no rule reads them before the node limit would have refused the state
         if (value.length > MAX_STATE_NODES) throw tooMany();
         const heads = value.map((item) => (typeof item === 'string' ? head(item) : item));
-        const { whole: wholeIndexes, partial } = secretArguments(heads, (i) => programsAt(value[i]));
+        const { whole: wholeIndexes, partial } = secretArguments(heads, (i) => baseAt(value[i]));
         // the first of two elements is the name of the second
         const label = value.length === 2 ? pairNameKind(value[0]) : false;
         return value.map((item, i) => {
