@@ -3,8 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { resolveOmcPath } from '../../../lib/worktree-paths.js';
-import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../local-worktree.js';
+import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
 
 function git(cwd: string, args: string[]): string {
@@ -123,7 +122,7 @@ describe('local_worktree sandbox provider', () => {
     const branch = provider.fork(snapshot.snapshot_id);
     const outside = join(mkdtempSync(join(tmpdir(), 'omc-sandbox-outside-')), 'checkout');
     git(repo, ['worktree', 'add', '--detach', outside, 'HEAD']);
-    const registryPath = resolveOmcPath('state/sandbox/registry.json', repo);
+    const registryPath = registryPathFor(repo);
     const registry = JSON.parse(readFileSync(registryPath, 'utf8')) as { branches: Record<string, { location: string }> };
     registry.branches[branch.branch_isolation_id]!.location = outside;
     writeFileSync(registryPath, JSON.stringify(registry));
@@ -190,7 +189,7 @@ describe('local_worktree sandbox provider', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
     // A directory where the temporary registry file goes makes the save fail after git has added the worktree.
-    const blocker = `${resolveOmcPath('state/sandbox/registry.json', repo)}.${process.pid}.tmp`;
+    const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
     mkdirSync(blocker);
     try {
       expect(() => provider.fork(snapshot.snapshot_id)).toThrow();
@@ -205,7 +204,7 @@ describe('local_worktree sandbox provider', () => {
   it('refuses a registry file that is not valid JSON or has the wrong shape', () => {
     const provider = createLocalWorktreeProvider(repo);
     provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
-    const registryPath = resolveOmcPath('state/sandbox/registry.json', repo);
+    const registryPath = registryPathFor(repo);
 
     writeFileSync(registryPath, '{"snapshots":');
     expect(codeOf(() => provider.list())).toBe('registry_invalid');
