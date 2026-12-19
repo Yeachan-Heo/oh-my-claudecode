@@ -32,6 +32,7 @@ import {
   approvalDescriptor,
   executableNode,
   forkJoinDescriptor,
+  humanAskDescriptor,
   loopDescriptor,
 } from "./fixtures.js";
 
@@ -1079,5 +1080,126 @@ describe("D25 - prototype-named stable IDs are safe", () => {
         nodes: [...input.nodes, executableNode("constructor", "command")],
       }),
     ).toThrow(/duplicate node ID\(s\): constructor/);
+  });
+});
+
+describe("human-ask node (E12-05 sub-step 2)", () => {
+  const withWaits = (run: () => void): void => {
+    const previous = process.env.OMC_GRAPH_WAITS;
+    process.env.OMC_GRAPH_WAITS = "1";
+    try {
+      run();
+    } finally {
+      if (previous === undefined) delete process.env.OMC_GRAPH_WAITS;
+      else process.env.OMC_GRAPH_WAITS = previous;
+    }
+  };
+
+  it("rejects a human-ask descriptor unless OMC_GRAPH_WAITS=1", () => {
+    const previous = process.env.OMC_GRAPH_WAITS;
+    delete process.env.OMC_GRAPH_WAITS;
+    try {
+      expect(() => sealGraphDescriptor(humanAskDescriptor())).toThrow(
+        /human-ask nodes require OMC_GRAPH_WAITS=1/,
+      );
+    } finally {
+      if (previous !== undefined) process.env.OMC_GRAPH_WAITS = previous;
+    }
+  });
+
+  it("seals with the switch on and defaults timeout_ms to seven days", () => {
+    withWaits(() => {
+      const input = humanAskDescriptor();
+      const ask = input.nodes.find((node) => node.id === "ask") as unknown as Record<string, unknown>;
+      delete ask.timeout_ms;
+      const sealed = sealGraphDescriptor(input);
+      const sealedAsk = sealed.nodes.find((node) => node.id === "ask");
+      expect(sealedAsk).toMatchObject({ kind: "human-ask", timeout_ms: 604_800_000 });
+    });
+  });
+
+  it("caps timeout_ms at thirty days", () => {
+    withWaits(() => {
+      const input = humanAskDescriptor();
+      const ask = input.nodes.find((node) => node.id === "ask") as unknown as Record<string, unknown>;
+      ask.timeout_ms = 2_592_000_001;
+      expect(() => sealGraphDescriptor(input)).toThrow();
+    });
+  });
+
+  it("rejects a conditional edge whose route is not timeout", () => {
+    withWaits(() => {
+      const input = humanAskDescriptor();
+      const edges = input.edges.map((edge) =>
+        edge.id === "e-ask-notify" ? { ...edge, route: "later" } : edge,
+      );
+      expect(() => sealGraphDescriptor({ ...input, edges })).toThrow(
+        /human-ask node ask must have exactly one fixed outgoing edge and at most one conditional edge with route timeout/,
+      );
+    });
+  });
+
+  it("rejects two fixed outgoing edges", () => {
+    withWaits(() => {
+      const input = humanAskDescriptor();
+      const edges = [
+        ...input.edges,
+        { id: "e-ask-term", kind: "fixed" as const, from: "ask", to: "term" },
+      ];
+      expect(() => sealGraphDescriptor({ ...input, edges })).toThrow(
+        /human-ask node ask must have exactly one fixed outgoing edge/,
+      );
+    });
+  });
+
+  it("refuses a human-ask whose answer edge enters the join of its own fork", () => {
+    withWaits(() => {
+      const input: GraphDescriptorInput = {
+        descriptor_version: 1,
+        run_id: "run-fork-ask",
+        revision_id: "rev-fork-ask",
+        goal: "A human-ask in a fork branch must not feed the join directly",
+        nodes: [
+          { ...executableNode("fan", "agent"), title: "Fan out" },
+          {
+            id: "ask",
+            kind: "human-ask",
+            title: "Ask",
+            prompt: "Which environment?",
+            fields: [{ name: "env", type: "enum", required: true, values: ["staging", "prod"] }],
+            timeout_ms: 60_000,
+          },
+          executableNode("b2", "command"),
+          { id: "join", kind: "join", title: "Join", fan_out_node_id: "fan", input_branch_ids: ["br1", "br2"] },
+          executableNode("term", "command"),
+        ],
+        edges: [
+          { id: "e-fan-ask", kind: "fan_out", from: "fan", to: "ask", branch_id: "br1", owner_join_id: "join" },
+          { id: "e-fan-b2", kind: "fan_out", from: "fan", to: "b2", branch_id: "br2", owner_join_id: "join" },
+          { id: "e-ask-join", kind: "fixed", from: "ask", to: "join" },
+          { id: "e-b2-join", kind: "fixed", from: "b2", to: "join" },
+          { id: "e-join-term", kind: "fixed", from: "join", to: "term" },
+        ],
+        entry_node_ids: ["fan"],
+        concurrency_limit: 2,
+        terminal_verification_node_id: "term",
+      };
+      expect(() => sealGraphDescriptor(input)).toThrow(/human-ask node ask must not point at join join/);
+    });
+  });
+
+  it("requires enum fields to list values and publish only filepath fields", () => {
+    withWaits(() => {
+      const enumWithoutValues = humanAskDescriptor();
+      const askField = (enumWithoutValues.nodes.find((node) => node.id === "ask") as unknown as {
+        fields: { values?: string[] }[];
+      }).fields[0];
+      delete askField.values;
+      expect(() => sealGraphDescriptor(enumWithoutValues)).toThrow(/needs values/);
+
+      expect(() =>
+        sealGraphDescriptor(humanAskDescriptor({ publish: ["env"] })),
+      ).toThrow(/publishes env, which is not a filepath field/);
+    });
   });
 });

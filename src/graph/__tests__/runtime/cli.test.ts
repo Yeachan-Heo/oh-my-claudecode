@@ -7,20 +7,24 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, realpathSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sealGraphDescriptor } from '../../descriptor.js';
 import type { SealedGraphDescriptor } from '../../types.js';
 import { EXIT_CODES } from '../../runtime/types.js';
-import type { RunResult, RunOptions } from '../../runtime/types.js';
+import type { HumanAskRequest, RunResult, RunOptions } from '../../runtime/types.js';
+import { sha256Hex } from '../../runtime/human-ask-files.js';
+import { createHumanAskPrompter, writeHumanAnswer } from '../../runtime/remote-approval.js';
 import { graphCommand } from '../../../cli/graph.js';
 
 const mocks = vi.hoisted(() => ({
   runGraph: vi.fn(),
+  notify: vi.fn(async () => null),
 }));
 
 vi.mock('../../runtime/runner.js', () => ({ runGraph: mocks.runGraph }));
+vi.mock('../../../notifications/index.js', () => ({ notify: mocks.notify }));
 
 function commandNode(id: string) {
   return {
@@ -46,6 +50,25 @@ function descriptorInput(runId: string, goal: string) {
     concurrency_limit: 1,
     terminal_verification_node_id: 'term',
   };
+}
+
+function askRequest(
+  runId: string,
+  fields: HumanAskRequest['fields'] = [{ name: 'env', type: 'enum', required: true, values: ['staging', 'prod'] }],
+  publish: string[] = [],
+): HumanAskRequest {
+  return { run_id: runId, node_id: 'ask', activation_id: 'ask-act0', prompt_text: 'Deploy now?', fields, publish, timeout_ms: 60_000 };
+}
+
+/** Runs `action` with console.log silenced and returns what it printed. */
+async function printedBy(action: () => Promise<void>): Promise<string> {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    await action();
+    return log.mock.calls.map((args) => args.join(' ')).join('\n');
+  } finally {
+    log.mockRestore();
+  }
 }
 
 describe('graphCommand run subcommand', () => {
@@ -165,6 +188,40 @@ describe('graphCommand run subcommand', () => {
     expect(stderr).toContain('scheduler contract violated');
   });
 
+  it('sends a human-ask question as its own human-ask event, with no approval correlation', async () => {
+    // Arrange
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    const fixturePath = join(workDir, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(descriptorInput('run-cli-ask', 'human-ask notify')));
+    const fields = [{ name: 'env', type: 'enum' as const, required: true, values: ['staging', 'prod'] }];
+    mocks.runGraph.mockImplementationOnce(async (sealed: SealedGraphDescriptor, options: RunOptions): Promise<RunResult> => {
+      mkdirSync(join(runsRoot, sealed.run_id), { recursive: true });
+      options.askPrompter?.open(
+        {
+          run_id: sealed.run_id,
+          node_id: 'ask',
+          activation_id: 'ask-act0',
+          prompt_text: 'Deploy now?',
+          fields,
+          publish: [],
+          timeout_ms: 60_000,
+        },
+        Date.now(),
+      );
+      await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalled());
+      return { terminal: 'succeeded', run_id: sealed.run_id, descriptor_hash: sealed.descriptor_hash, epoch: 1, exit_code: EXIT_CODES.OK };
+    });
+
+    // Act
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot]);
+
+    // Assert: a reply to an approval-request is recorded as an approval decision, so a question must not use that event.
+    const [event, payload] = mocks.notify.mock.calls[0] as unknown as [string, Record<string, unknown>];
+    expect(event).toBe('human-ask');
+    expect(payload).toMatchObject({ question: 'Deploy now?' });
+    expect(payload).not.toHaveProperty('approval');
+  });
+
   it('reports a clean nonzero failure for a missing descriptor file', async () => {
     // Arrange
     const missingPath = join(workDir, 'nope.json');
@@ -178,6 +235,132 @@ describe('graphCommand run subcommand', () => {
       missingPath,
     );
     expect(mocks.runGraph).not.toHaveBeenCalled();
+  });
+
+  it('passes --suspend-when-blocked to the runner and exits 22 when the run suspends', async () => {
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    const fixturePath = join(workDir, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(descriptorInput('run-cli-suspend', 'suspend flag')));
+    mocks.runGraph.mockImplementationOnce(async (sealed: SealedGraphDescriptor): Promise<RunResult> => ({
+      terminal: 'suspended',
+      run_id: sealed.run_id,
+      descriptor_hash: sealed.descriptor_hash,
+      epoch: 1,
+      exit_code: 22,
+    }));
+
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot, '--suspend-when-blocked']);
+
+    expect(process.exitCode).toBe(22);
+    const [, optionsArg] = mocks.runGraph.mock.calls[0] as [SealedGraphDescriptor, RunOptions];
+    expect(optionsArg.suspendWhenBlocked).toBe(true);
+  });
+
+  it('sends a question with fenced prompt and fields, and no tmux pane, so a chat reply cannot reach a shell', async () => {
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    const fixturePath = join(workDir, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(descriptorInput('run-cli-fence', 'question markdown')));
+    const fields = [{ name: 'env_x', type: 'enum' as const, required: true, values: ['staging_a', 'prod*b'] }];
+    mocks.notify.mockClear();
+    mocks.runGraph.mockImplementationOnce(async (sealed: SealedGraphDescriptor, options: RunOptions): Promise<RunResult> => {
+      mkdirSync(join(runsRoot, sealed.run_id), { recursive: true });
+      options.askPrompter?.open(
+        { ...askRequest(sealed.run_id, fields), prompt_text: 'Deploy_now *soon* ```x``` [y]' },
+        Date.now(),
+      );
+      await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalled());
+      return { terminal: 'succeeded', run_id: sealed.run_id, descriptor_hash: sealed.descriptor_hash, epoch: 1, exit_code: EXIT_CODES.OK };
+    });
+
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot]);
+
+    const [, payload] = mocks.notify.mock.calls[0] as unknown as [string, Record<string, unknown>];
+    expect(payload).toMatchObject({ tmuxPaneId: '', tmuxSession: '' });
+    const message = payload.message as string;
+    expect(message).toContain("```\nDeploy_now *soon* '''x''' [y]\n```");
+    expect(message).toContain("```\n- env_x (enum, required: staging_a | prod*b)\n```");
+    expect(message).toContain('Answer: `omc graph approvals answer run-cli-fence ask-act0 --input answer.json`');
+  });
+
+  it('keeps both fences closed when the prompt is longer than the message budget', async () => {
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    const fixturePath = join(workDir, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(descriptorInput('run-cli-long', 'long question')));
+    mocks.notify.mockClear();
+    mocks.runGraph.mockImplementationOnce(async (sealed: SealedGraphDescriptor, options: RunOptions): Promise<RunResult> => {
+      mkdirSync(join(runsRoot, sealed.run_id), { recursive: true });
+      options.askPrompter?.open({ ...askRequest(sealed.run_id), prompt_text: 'é'.repeat(4000) }, Date.now());
+      await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalled());
+      return { terminal: 'succeeded', run_id: sealed.run_id, descriptor_hash: sealed.descriptor_hash, epoch: 1, exit_code: EXIT_CODES.OK };
+    });
+
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot]);
+
+    const [, payload] = mocks.notify.mock.calls[0] as unknown as [string, Record<string, unknown>];
+    const message = payload.message as string;
+    expect(message.match(/```/g)).toHaveLength(4);
+    expect(Buffer.byteLength(message, 'utf8')).toBeLessThan(2000);
+  });
+
+  it('records an answer from a JSON file with approvals answer, and refuses a file that is not JSON', async () => {
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    mkdirSync(join(runsRoot, 'run-cli-answer'), { recursive: true });
+    const prompter = createHumanAskPrompter({ runsRoot, runId: 'run-cli-answer', projectRoot: workDir });
+    prompter.open(askRequest('run-cli-answer'), Date.now());
+    const answerPath = join(workDir, 'answer.json');
+    writeFileSync(answerPath, JSON.stringify({ env: 'staging' }));
+    const printed = await printedBy(() =>
+      parseCli(['approvals', 'answer', 'run-cli-answer', 'ask-act0', '--input', answerPath, '--runs-root', runsRoot]),
+    );
+    expect(process.exitCode).toBeUndefined();
+    expect(printed).toMatch(/Recorded answer for .*ask-act0.* \(run run-cli-answer\)/);
+    expect(prompter.poll(askRequest('run-cli-answer'))).toEqual({ env: 'staging' });
+
+    const badPath = join(workDir, 'bad.json');
+    writeFileSync(badPath, '{not json');
+    await parseCli(['approvals', 'answer', 'run-cli-answer', 'ask-act0', '--input', badPath, '--runs-root', runsRoot]);
+    expect(process.exitCode).toBe(1);
+    expect(errorSpy.mock.calls.map((args) => args.join(' ')).join('\n')).toContain('cannot read answer file');
+  });
+
+  it('lists the answer command for a pending question in approvals list', async () => {
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    mkdirSync(join(runsRoot, 'run-cli-list'), { recursive: true });
+    createHumanAskPrompter({ runsRoot, runId: 'run-cli-list', projectRoot: workDir }).open(askRequest('run-cli-list'), Date.now());
+    const printed = await printedBy(() => parseCli(['approvals', 'list', '--runs-root', runsRoot]));
+    expect(printed).toContain(
+      '  answer: omc graph approvals answer run-cli-list ask-act0 --input answer.json',
+    );
+  });
+
+  it('copies published artifacts with artifacts --to and refuses to overwrite a file at the destination', async () => {
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    mkdirSync(join(runsRoot, 'run-cli-artifacts'), { recursive: true });
+    createHumanAskPrompter({ runsRoot, runId: 'run-cli-artifacts', projectRoot: workDir }).open(
+      askRequest('run-cli-artifacts', [{ name: 'report', type: 'filepath', required: true }], ['report']),
+      Date.now(),
+    );
+    writeFileSync(join(workDir, 'report.txt'), 'published body');
+    writeHumanAnswer({
+      runsRoot,
+      runId: 'run-cli-artifacts',
+      activationId: 'ask-act0',
+      input: { report: 'report.txt' },
+      projectRoot: workDir,
+    });
+    const dest = join(workDir, 'copies');
+    const printed = await printedBy(() => parseCli(['artifacts', 'run-cli-artifacts', '--runs-root', runsRoot, '--to', dest]));
+    expect(process.exitCode).toBeUndefined();
+    expect(printed).toContain(
+      sha256Hex(Buffer.from('published body')),
+    );
+    const [copied] = readdirSync(dest);
+    expect(readFileSync(join(dest, copied), 'utf8')).toBe('published body');
+
+    writeFileSync(join(dest, copied), 'edited by the user');
+    await parseCli(['artifacts', 'run-cli-artifacts', '--runs-root', runsRoot, '--to', dest]);
+    expect(process.exitCode).toBe(1);
+    expect(readFileSync(join(dest, copied), 'utf8')).toBe('edited by the user');
   });
 
   it.runIf(process.platform === 'darwin')('accepts the actual Darwin backend as a supported confined runtime platform', async () => {

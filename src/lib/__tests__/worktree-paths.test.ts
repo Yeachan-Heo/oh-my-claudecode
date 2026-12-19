@@ -12,6 +12,7 @@ import {
   getWorktreeNotepadPath,
   getWorktreeProjectMemoryPath,
   getOmcRoot,
+  getProjectOmcDir,
   clearWorktreeCache,
   getProcessSessionId,
   resetProcessSessionId,
@@ -568,6 +569,26 @@ describe('worktree-paths', () => {
         expect(id).not.toContain(basename(parentDir));
       } finally {
         rmSync(parentDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('getProjectOmcDir', () => {
+    it('returns <dir>/.omc for a non-git directory, not the home fallback', () => {
+      delete process.env.OMC_STATE_DIR;
+      const project = join(TEST_DIR, 'project');
+      mkdirSync(project, { recursive: true });
+      expect(getProjectOmcDir(project)).toBe(join(project, '.omc'));
+    });
+
+    it('ignores OMC_STATE_DIR', () => {
+      const stateDir = mkdtempSync(join(tmpdir(), 'omc-state-dir-'));
+      try {
+        process.env.OMC_STATE_DIR = stateDir;
+        const project = join(TEST_DIR, 'project');
+        expect(getProjectOmcDir(project)).toBe(join(project, '.omc'));
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true });
       }
     });
   });
