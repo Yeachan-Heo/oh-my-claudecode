@@ -84,6 +84,7 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   patch: 1700,
   encoding: 2000,
+  artifact: 1800,
 };
 
 let savedHome: string | undefined;
