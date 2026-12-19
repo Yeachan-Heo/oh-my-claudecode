@@ -219,5 +219,5 @@ async function prepareTurn(body, profile, { env = process.env, stateDir, fallbac
 
 module.exports = {
   PLACEHOLDER, VisionError, prepareTurn, turnStart, imagesFrom, rewriteImages, mainHasVision, parseTimeoutMs, readVisionSettings, visionTimeoutFor, SETTINGS_FILE,
-  visionRef, mainModelReadsImages, describeWithProfile,
+  mainModelReadsImages, describeWithProfile,
 };
