@@ -29,7 +29,7 @@ export function readReportMetricCharts(omcRoot: string, sessionId: string): Agen
 export function selectVisibleCharts(
   agents: AgentMetricRecord[],
   now: number,
-  completedAtOf: (agent: string) => number | undefined,
+  completedAtOf: (agent: string) => number | null | undefined,
 ): AgentMetricRecord[];
 export function removeSessionReportMetrics(sessionDir: string): void;
 export function pruneReportMetricFiles(sessionDir: string, now?: number, maxAgeMs?: number): number;
