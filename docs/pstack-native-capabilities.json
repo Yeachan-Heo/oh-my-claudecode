@@ -8894,10 +8894,13 @@
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/cli.ts",
-        "disposition": "deferred",
-        "nativePaths": [],
+        "disposition": "adapted",
+        "nativePaths": [
+          "src/features/watch-pr/cli.ts",
+          "skills/babysit/SKILL.md"
+        ],
         "owner": "babysit",
-        "reason": "The babysit workflow has no separately shipped native module for this resource. B5 requires implementation and verification before claiming adaptation."
+        "reason": "Native babysit watch-pr owns this source role through an explicitly reworked module. This records a structural adaptation only, not executable equivalence or live forge acceptance; B5 evidence is still deferred."
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/fakes.test-helper.ts",
@@ -8915,10 +8918,13 @@
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/github.ts",
-        "disposition": "deferred",
-        "nativePaths": [],
+        "disposition": "adapted",
+        "nativePaths": [
+          "src/features/watch-pr/snapshots.ts",
+          "skills/babysit/SKILL.md"
+        ],
         "owner": "babysit",
-        "reason": "The babysit workflow has no separately shipped native module for this resource. B5 requires implementation and verification before claiming adaptation."
+        "reason": "Native babysit watch-pr owns this source role through an explicitly reworked module. This records a structural adaptation only, not executable equivalence or live forge acceptance; B5 evidence is still deferred."
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/policy.test.ts",
@@ -8939,10 +8945,13 @@
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/render.ts",
-        "disposition": "deferred",
-        "nativePaths": [],
+        "disposition": "adapted",
+        "nativePaths": [
+          "src/features/watch-pr/runner.ts",
+          "skills/babysit/SKILL.md"
+        ],
         "owner": "babysit",
-        "reason": "The babysit workflow has no separately shipped native module for this resource. B5 requires implementation and verification before claiming adaptation."
+        "reason": "Native babysit watch-pr owns this source role through an explicitly reworked module. This records a structural adaptation only, not executable equivalence or live forge acceptance; B5 evidence is still deferred."
       },
       {
         "sourcePath": "skills/poteto-mode/scripts/watch-pr/tsconfig.json",
@@ -8994,17 +9003,23 @@
       },
       {
         "sourcePath": "skills/show-me-your-work/references/decision-log-template.tsv",
-        "disposition": "deferred",
-        "nativePaths": [],
+        "disposition": "adapted",
+        "nativePaths": [
+          "src/features/decision-trail/index.ts",
+          "skills/show-me-your-work/SKILL.md"
+        ],
         "owner": "show-me-your-work",
-        "reason": "The show-me-your-work workflow has no separately shipped native module for this resource. B5 requires implementation and verification before claiming adaptation."
+        "reason": "The distinct native decision-trail writer owns the helper role and five-column header instead of carrying the upstream shell helper or six-column template. This is a structural rewrite only; behavior, concurrency and live evidence remain unproven."
       },
       {
         "sourcePath": "skills/show-me-your-work/scripts/log.sh",
-        "disposition": "deferred",
-        "nativePaths": [],
+        "disposition": "adapted",
+        "nativePaths": [
+          "src/features/decision-trail/index.ts",
+          "skills/show-me-your-work/SKILL.md"
+        ],
         "owner": "show-me-your-work",
-        "reason": "The show-me-your-work workflow has no separately shipped native module for this resource. B5 requires implementation and verification before claiming adaptation."
+        "reason": "The distinct native decision-trail writer owns the helper role and five-column header instead of carrying the upstream shell helper or six-column template. This is a structural rewrite only; behavior, concurrency and live evidence remain unproven."
       },
       {
         "sourcePath": "skills/statechart/SKILL.md",

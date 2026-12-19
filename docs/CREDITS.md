@@ -33,7 +33,7 @@ are summarized once per upstream source here rather than file-by-file.
 | `create-verification-skill` skill | idea | pstack create-verification-skill | project verify-skill generation, commands discovered by execution, feature map |
 | `maintain-verification-skill` skill | idea | pstack maintain-verification-skill | verify-skill drift re-sync |
 | `why` skill | idea | pstack why | multi-source investigation epistemics; human-rulings-verbatim rule |
-| `how` skill | idea | pstack how | explorer/explainer two-pass subsystem walkthrough |
+| `how` skill | idea | pstack how | one read-only architectural exploration/explanation pass; present the delegate's explanation with only light edits |
 | `correct` skill | idea | pstack correct | repeated-mistake elimination ladder (lint > type > runtime > script > text) |
 | `blast-radius` skill | idea | pstack blast-radius | dependents mapping and classification with executed proof |
 | `architect` skill | idea | pstack architect | parallel design exploration with accepted-deviations register |
@@ -57,3 +57,36 @@ are summarized once per upstream source here rather than file-by-file.
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |
 | `scripts/check-omc-playbooks.mjs` | mechanism | pstack check-playbooks | extends/anchor validation for project playbook extensions |
+| Native capability contract and quality modes | idea / mechanism | [pstack](https://github.com/cursor/plugins/tree/c6a1d764ee9eb0308ee099e17c04e566c76128b9/pstack), Lauren Tan, MIT | Design re-expression of capability constraints, comment/prose audit boundaries and stable prose-rule IDs. `docs/pstack-native-capabilities.json` records the exact 0.15.51 source manifest and deferred work; deterministic validation does not establish semantic parity. |
+
+## pstack source notice
+
+The native capability contract pins pstack 0.15.51 from `cursor/plugins` at
+`c6a1d764ee9eb0308ee099e17c04e566c76128b9`. Its design is re-expressed through
+existing OMC workflows, not a second skill registry or scheduler. Source
+inventory metadata is not an implementation-completion claim. The source MIT
+notice is preserved below for any carried source portions and rule identifiers.
+
+```text
+MIT License
+
+Copyright (c) 2026 Lauren Tan
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
