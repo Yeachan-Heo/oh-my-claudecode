@@ -378,6 +378,20 @@ function listSessions(): string {
   return `Session ${session.id} adapter=${session.adapter} state=${session.state}`;
 }
 
+type BreakpointReplies = { breakpoints?: Array<{ verified?: boolean; message?: string }> } | undefined;
+
+/** One line per breakpoint the adapter did not verify, with its message. `labels` names the breakpoints in request order. */
+function unverifiedNotes(body: BreakpointReplies, labels: string[]): string[] {
+  const notes: string[] = [];
+  (body?.breakpoints ?? []).forEach((reply, index) => {
+    if (reply.verified === false && labels[index] !== undefined) {
+      const message = reply.message !== undefined ? ` (${reportText(reply.message)})` : '';
+      notes.push(`${labels[index]}: not verified${message}`);
+    }
+  });
+  return notes;
+}
+
 /** Sends the breakpoints of one file. Returns a line per breakpoint the adapter did not verify, with its message. */
 async function sendSourceBreakpoints(session: DebugSession, path: string, limit: number): Promise<string[]> {
   const list = session.sourceBreakpoints.get(path) ?? [];
@@ -388,29 +402,25 @@ async function sendSourceBreakpoints(session: DebugSession, path: string, limit:
       breakpoints: list.map((bp) => ({ line: bp.line, ...(bp.condition !== undefined ? { condition: bp.condition } : {}) })),
     },
     limit,
-  )) as { breakpoints?: Array<{ verified?: boolean; message?: string }> } | undefined;
+  )) as BreakpointReplies;
   if (list.length === 0) session.sourceBreakpoints.delete(path);
-  const notes: string[] = [];
-  (body?.breakpoints ?? []).forEach((reply, index) => {
-    if (reply.verified === false && list[index] !== undefined) {
-      const message = reply.message !== undefined ? ` (${reportText(reply.message)})` : '';
-      notes.push(`line ${list[index].line}: not verified${message}`);
-    }
-  });
-  return notes;
+  return unverifiedNotes(body, list.map((bp) => `line ${bp.line}`));
 }
 
-async function sendFunctionBreakpoints(session: DebugSession, limit: number): Promise<void> {
-  await session.client.request(
+/** Sends the function breakpoints. Returns a line per one the adapter did not verify, with its message. */
+async function sendFunctionBreakpoints(session: DebugSession, limit: number): Promise<string[]> {
+  const list = session.functionBreakpoints;
+  const body = (await session.client.request(
     'setFunctionBreakpoints',
     {
-      breakpoints: session.functionBreakpoints.map((bp) => ({
+      breakpoints: list.map((bp) => ({
         name: bp.name,
         ...(bp.condition !== undefined ? { condition: bp.condition } : {}),
       })),
     },
     limit,
-  );
+  )) as BreakpointReplies;
+  return unverifiedNotes(body, list.map((bp) => `function ${bp.name}`));
 }
 
 async function setBreakpoint(args: DebugArgs): Promise<string> {
@@ -435,8 +445,9 @@ async function setBreakpoint(args: DebugArgs): Promise<string> {
     session.functionBreakpoints = session.functionBreakpoints
       .filter((bp) => bp.name !== name)
       .concat([{ name, ...(args.condition !== undefined ? { condition: args.condition } : {}) }]);
-    await sendFunctionBreakpoints(session, limit);
-    return `Function breakpoints: ${session.functionBreakpoints.map((bp) => bp.name).join(', ')}`;
+    const notes = await sendFunctionBreakpoints(session, limit);
+    const summary = `Function breakpoints: ${session.functionBreakpoints.map((bp) => bp.name).join(', ')}`;
+    return notes.length > 0 ? `${summary}\n${notes.join('\n')}` : summary;
   }
   throw new Error('set_breakpoint requires file+line or function');
 }

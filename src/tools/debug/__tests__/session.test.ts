@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -33,6 +33,15 @@ afterEach(async () => {
 afterAll(() => {
   rmSync(work, { recursive: true, force: true });
 });
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 describe('debug session', () => {
   it('opens against the adapter, and talks to it through its client', async () => {
@@ -176,13 +185,25 @@ describe('debug session', () => {
     expect(session.client.isClosed).toBe(true);
   });
 
-  it('closes the adapter when the process exits, for a server with no shutdown hook', async () => {
+  it('closes the adapter process when the host process exits, for a server with no shutdown hook', async () => {
+    // --keep-alive: the adapter ignores the end of its stdin, so only the kill in dispose can end it.
+    const pidFile = join(work, 'exit-hook.pid');
+    const keepAlive: DapSpawnSpec = { ...spec, args: [...spec.args, '--keep-alive'] };
     const before = new Set(process.listeners('exit'));
-    const session = await DebugSession.open(spec);
+    process.env.FAKE_DAP_PID_FILE = pidFile;
+    const session = await DebugSession.open(keepAlive).finally(() => {
+      delete process.env.FAKE_DAP_PID_FILE;
+    });
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    expect(processAlive(pid)).toBe(true);
+
     const added = process.listeners('exit').filter((listener) => !before.has(listener));
     expect(added).toHaveLength(1);
     (added[0] as (code: number) => void)(0);
-    await vi.waitFor(() => expect(session.client.isClosed).toBe(true));
+
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false));
+    expect(session.client.isClosed).toBe(true);
   });
 
   it('shutdown closes the adapter of the live session', async () => {
