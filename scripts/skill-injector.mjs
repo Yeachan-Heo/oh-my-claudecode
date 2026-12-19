@@ -224,13 +224,25 @@ async function main() {
       } catch { /* silent - trace is best-effort */ }
     }
 
-    if (matchingSkills.length > 0) {
-      const sanitize = await loadContextText();
+    // The checkpoint reminder (OMC_CHECKPOINT=1) goes in the same output while a checkpoint is open; the module loads only with the switch on.
+    let reminder = '';
+    if (process.env.OMC_CHECKPOINT === '1') {
+      try {
+        const { checkpointFileIn, checkpointReminder } = await import('./lib/checkpoint-rewind.mjs');
+        reminder = checkpointReminder(await checkpointFileIn(directory, sessionId));
+      } catch {
+        // the reminder is optional: the skills still go out
+      }
+    }
+    if (matchingSkills.length > 0 || reminder) {
+      const parts = [];
+      if (matchingSkills.length > 0) parts.push(formatSkillsMessage(matchingSkills, await loadContextText()));
+      if (reminder) parts.push(reminder);
       console.log(JSON.stringify({
         continue: true,
         hookSpecificOutput: {
           hookEventName: 'UserPromptSubmit',
-          additionalContext: formatSkillsMessage(matchingSkills, sanitize)
+          additionalContext: parts.join('\n\n')
         }
       }));
     } else {
