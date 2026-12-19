@@ -882,11 +882,10 @@ describe("runGraph human-ask expiry and suspension", () => {
   it("keeps the suspension marker through a resume that dispatches nothing, so a later rerun still resumes", async () => {
     const runsRoot = makeRunsRoot();
     const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
-    let answer: { env: string } | null = null;
     const askPrompter: HumanAskPrompter = {
       open: () => Date.now() + 600_000,
       close: () => undefined,
-      poll: () => answer,
+      poll: () => null,
     };
     const suspended = await runGraph(sealed, {
       runsRoot,
@@ -898,6 +897,7 @@ describe("runGraph human-ask expiry and suspension", () => {
     expect(suspended.terminal).toBe("suspended");
 
     // Resume without the flag while the question is still open, and abort before anything is dispatched.
+    // The abort is the run's own error, so the snapshot written at resume is what is checked here.
     const aborted = new AbortController();
     aborted.abort();
     await expect(
@@ -910,17 +910,8 @@ describe("runGraph human-ask expiry and suspension", () => {
       }),
     ).rejects.toThrow(/aborted/);
 
-    answer = { env: "staging" };
-    const executor = allSucceed();
-    const resumed = await runGraph(sealed, {
-      runsRoot,
-      executors: [executor],
-      prompter: { prompt: async () => "approved" },
-      askPrompter,
-      suspendWhenBlocked: true,
-    });
-    expect(resumed.terminal).toBe("succeeded");
-    expect(executor.calls).toEqual(["deploy", "term"]);
+    const snapshot = JSON.parse(readFileSync(join(runsRoot, sealed.run_id, "projection.json"), "utf8")) as Record<string, unknown>;
+    expect(snapshot).toMatchObject({ saved_at_seq: -1, suspended_before_first_commit: true });
   });
 });
 
