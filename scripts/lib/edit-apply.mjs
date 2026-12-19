@@ -24,6 +24,15 @@ const ESCAPED_HEADER = /^\\+@@:/;
 const BARE_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const FIND_ACTIONS = new Set(['@@:rep', '@@:repn', '@@:before', '@@:after']);
 
+/**
+ * The destination of an MV row: the text after `MV `, trimmed, with one pair of surrounding double quotes taken away. The
+ * guards and the tool both read the destination through this function, so they judge the same path.
+ */
+export function moveDestination(rest) {
+  const dest = rest.trim();
+  return /^".*"$/.test(dest) ? dest.slice(1, -1) : dest;
+}
+
 /** A refused edit: `code` is one of the error kinds of the edit tool (edit.md:201). */
 export class EditError extends Error {
   constructor(code, message) {
@@ -147,8 +156,7 @@ export function parseHashline(body) {
       rem = true;
     } else if ((match = MV.exec(line))) {
       if (mv !== null) fail('parse', 'only one MV per section');
-      const dest = match[1].trim();
-      mv = /^".*"$/.test(dest) ? dest.slice(1, -1) : dest;
+      mv = moveDestination(match[1]);
     } else {
       fail('parse', `unknown line: ${line}`);
     }

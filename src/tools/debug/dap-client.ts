@@ -299,7 +299,11 @@ export async function spawnDapClient(spec: DapSpawnSpec, options: DapClientOptio
 }
 
 function startChild(command: string, args: string[], cwd: string): ChildProcess {
-  return spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  // A spawn that fails emits 'error' on the next tick. Until a DapClient takes the child over, nothing else listens, and an
+  // unlistened 'error' event is thrown out of the process. connectWithRetry reports the failure from the missing pid.
+  child.once('error', () => {});
+  return child;
 }
 
 async function spawnTcp(spec: DapSpawnSpec, options: DapClientOptions): Promise<DapClient> {
@@ -348,7 +352,7 @@ async function connectWithRetry(open: () => Socket, child: ChildProcess, name: s
   const deadline = Date.now() + CONNECT_TIMEOUT_MS;
   for (;;) {
     if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`DAP adapter ${name} is not running; it exited before it accepted a connection`);
+      throw new Error(`DAP adapter ${name} is not running: it did not start, or it exited before it accepted a connection`);
     }
     const socket = open();
     try {

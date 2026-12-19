@@ -35,6 +35,11 @@ const MAX_TIMEOUT_SECONDS = 300;
 const TERMINATE_TIMEOUT_MS = 5_000;
 const STOP_EVENTS = ['stopped', 'terminated'];
 
+/** The text of a thrown error. The adapter's messages carry program-controlled text, so they are framed like the rest of the output. */
+export function errorText(error: unknown): string {
+  return adapterText(error instanceof Error ? error.message : String(error), 'error');
+}
+
 export async function runDebugAction(args: DebugArgs): Promise<string> {
   switch (args.action) {
     case 'launch':
@@ -94,6 +99,11 @@ export async function runDebugAction(args: DebugArgs): Promise<string> {
     case 'output':
       return adapterText(requireSession().outputText(), 'output');
   }
+}
+
+// A short value from the program or the adapter that goes on one line of a report: no colour codes, secrets masked, capped.
+function reportText(text: string): string {
+  return capToolText(redactTokens(stripControl(text), { keyShapes: true }).replace(/[\r\n]+/g, ' '), 200);
 }
 
 /** Text from the program or the adapter: no colour codes, secrets masked, capped, and framed as untrusted. */
@@ -259,7 +269,8 @@ async function waitForStop(session: DebugSession, limit: number): Promise<'stopp
 
 function stopReport(session: DebugSession, outcome: 'stopped' | 'terminated' | 'timeout'): string {
   if (outcome === 'stopped') {
-    return `state: stopped\nreason: ${session.stopReason ?? 'unknown'}\nthread: ${session.stoppedThreadId ?? 'unknown'}\ntimedOut: false`;
+    const reason = session.stopReason === undefined ? 'unknown' : reportText(session.stopReason);
+    return `state: stopped\nreason: ${reason}\nthread: ${session.stoppedThreadId ?? 'unknown'}\ntimedOut: false`;
   }
   if (outcome === 'terminated') return 'state: terminated\ntimedOut: false';
   return `state: ${session.state}\ntimedOut: true`;
@@ -273,8 +284,20 @@ async function runUntilStop(
   const session = requireSession();
   const limit = timeoutMs(args);
   const threadId = await threadFor(session, limit);
+  // The program runs from here until the next stop event. DAP sends no 'continued' after a continue or a step request, so the
+  // stop of the last run is forgotten now; the previous state comes back if the request itself fails.
+  const previous = { state: session.state, frames: session.frames, stoppedThreadId: session.stoppedThreadId, stopReason: session.stopReason };
+  session.state = 'running';
+  session.frames = [];
+  session.stoppedThreadId = undefined;
+  session.stopReason = undefined;
   session.client.discardEvents(STOP_EVENTS);
-  await session.client.request(command, { threadId }, limit);
+  try {
+    await session.client.request(command, { threadId }, limit);
+  } catch (error) {
+    Object.assign(session, previous);
+    throw error;
+  }
   return stopReport(session, await waitForStop(session, limit));
 }
 
@@ -366,7 +389,10 @@ async function terminate(): Promise<string> {
   const session = requireSession();
   if (!session.client.isClosed) {
     // Errors from the adapter while it is being shut down do not matter; the session is closed either way.
-    await session.client.request('disconnect', { terminateDebuggee: true }, TERMINATE_TIMEOUT_MS).catch(() => undefined);
+    // A launched program ends with the session; an attached process was not started by the session and keeps running.
+    await session.client
+      .request('disconnect', { terminateDebuggee: session.mode === 'launched' }, TERMINATE_TIMEOUT_MS)
+      .catch(() => undefined);
   }
   endSession(session);
   return `Debug session ${session.id} terminated.`;
@@ -651,6 +677,7 @@ async function attach(args: DebugArgs): Promise<string> {
       : await selectAttachAdapter({ pid: args.pid, port: args.port, host: LOOPBACK }, cwd, config);
   const target = args.pid !== undefined ? { pid: args.pid } : { port: args.port, host: LOOPBACK };
   const session = await DebugSession.open(spawnSpec(adapter, cwd));
+  session.mode = 'attached';
   setActiveSession(session);
   try {
     await handshake(

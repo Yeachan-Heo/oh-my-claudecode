@@ -47,6 +47,8 @@ export class DebugSession {
   readonly cwd: string;
   readonly client: DapClient;
   state: SessionState = 'running';
+  /** launched: the adapter started the program, so terminate ends it. attached: terminate leaves the process running. */
+  mode: 'launched' | 'attached' = 'launched';
   capabilities: Record<string, unknown> = {};
   stoppedThreadId: number | undefined;
   stopReason: string | undefined;

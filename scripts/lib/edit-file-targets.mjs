@@ -5,6 +5,8 @@
  * `__edit_file`, as the hook receives it.
  */
 
+import { moveDestination } from './edit-apply.mjs';
+
 const EDIT_FILE_TOOL = /(?:^|__)edit_file$/;
 
 export function isEditFileTool(toolName) {
@@ -35,7 +37,7 @@ export function editFileTargets(text) {
       continue;
     }
     if (format === 'hashline' && /^MV\s/.test(line)) {
-      const dest = line.slice(2).trim();
+      const dest = moveDestination(line.slice(2));
       if (dest) paths.push(dest);
     }
   }

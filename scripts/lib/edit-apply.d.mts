@@ -39,6 +39,7 @@ export interface FindSection {
 export function snapshotTag(text: string): string;
 export function splitLines(text: string): { lines: string[]; trailingNewline: boolean };
 export function joinLines(lines: string[], trailingNewline: boolean): string;
+export function moveDestination(rest: string): string;
 export function parseInput(text: string): InputSection[];
 export function parseHashline(body: string[]): HashlineSection;
 export function parseFind(body: string[]): FindSection;

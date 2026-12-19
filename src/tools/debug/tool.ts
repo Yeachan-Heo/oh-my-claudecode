@@ -5,7 +5,7 @@
 
 import { z } from 'zod';
 import type { ToolDefinition } from '../types.js';
-import { runDebugAction } from './actions.js';
+import { errorText, runDebugAction } from './actions.js';
 
 export const DEBUG_ACTIONS = [
   'launch',
@@ -89,10 +89,7 @@ export const debugTool: ToolDefinition<typeof debugShape> = {
     try {
       return { content: [{ type: 'text' as const, text: await runDebugAction(input.data) }] };
     } catch (error) {
-      return {
-        isError: true,
-        content: [{ type: 'text' as const, text: error instanceof Error ? error.message : String(error) }],
-      };
+      return { isError: true, content: [{ type: 'text' as const, text: errorText(error) }] };
     }
   },
 };

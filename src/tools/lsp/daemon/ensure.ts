@@ -5,6 +5,7 @@
 import * as childProcess from 'child_process';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { getRuntimeDir } from '../../python-repl/paths.js';
@@ -48,21 +49,28 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** This user: the uid on POSIX, the account name where there is no uid (Windows). */
+function ownerOf(): string {
+  const uid = process.getuid?.();
+  return uid !== undefined ? String(uid) : os.userInfo().username;
+}
+
 /**
- * Socket and pid paths for this user. The file name carries the protocol version and a hash of the uid
- * and of the OMC_LSP_* and OMC_DEVCONTAINER* settings, so clients with different settings use different daemons.
+ * Socket and pid paths for this user. The daemon directory and the file name carry the user, the protocol version and a hash of
+ * the OMC_LSP_* and OMC_DEVCONTAINER* settings, so users on one host do not share a daemon directory, and clients with
+ * different settings use different daemons.
  */
 export function resolveLspDaemonPaths(): LspDaemonPaths {
   const settings = Object.keys(process.env)
     .filter((key) => key.startsWith('OMC_LSP_') || key.startsWith('OMC_DEVCONTAINER'))
     .sort()
     .map((key) => `${key}=${process.env[key] ?? ''}`);
-  const identity = JSON.stringify([process.getuid?.() ?? null, settings]);
-  const hash = createHash('sha256').update(identity).digest('hex').slice(0, 8);
-  const dir = path.join(getRuntimeDir(), 'lsp-daemon', `v${LSP_DAEMON_PROTOCOL_VERSION}`);
+  const owner = ownerOf();
+  const hash = createHash('sha256').update(JSON.stringify([owner, settings])).digest('hex').slice(0, 8);
+  const dir = path.join(getRuntimeDir(), `lsp-daemon-${owner.replace(/[^A-Za-z0-9_.-]/g, '_')}`, `v${LSP_DAEMON_PROTOCOL_VERSION}`);
   const pidPath = path.join(dir, `${hash}.pid`);
   if (process.platform === 'win32') {
-    return { dir, socketPath: `\\\\.\\pipe\\omc-lsp-daemon-${hash}`, pidPath };
+    return { dir, socketPath: `\\\\.\\pipe\\omc-lsp-daemon-${owner.replace(/[^A-Za-z0-9_.-]/g, '_')}-${hash}`, pidPath };
   }
   return { dir, socketPath: path.join(dir, `${hash}.sock`), pidPath };
 }
@@ -152,9 +160,20 @@ async function waitForDaemon(socketPath: string): Promise<LspDaemonConnection> {
 
 /**
  * Attaches to the running daemon, or starts one under a lock shared by all clients of this user.
- * Throws LspDaemonUnavailableError when the daemon cannot be reached or started.
+ * Throws LspDaemonUnavailableError when the daemon cannot be reached or started. Every other failure on the way (a foreign
+ * socket, a directory this user cannot use, a broken attach) is reported as LspDaemonUnavailableError too, so the caller falls
+ * back to the local tools.
  */
 export async function ensureLspDaemonConnection(options: EnsureOptions): Promise<LspDaemonConnection> {
+  try {
+    return await attachOrStart(options);
+  } catch (error) {
+    if (error instanceof LspDaemonUnavailableError) throw error;
+    throw new LspDaemonUnavailableError(messageOf(error));
+  }
+}
+
+async function attachOrStart(options: EnsureOptions): Promise<LspDaemonConnection> {
   const { paths } = options;
   if (!fs.existsSync(options.entryPath)) {
     throw new LspDaemonUnavailableError(`LSP daemon bundle not found at ${options.entryPath}; run npm run build`);

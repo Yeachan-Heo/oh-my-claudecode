@@ -43,6 +43,27 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Whether something accepts connections on socketPath. A socket that refuses or is missing is stale. */
+function socketAnswers(socketPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const probe = net.createConnection({ path: socketPath });
+    probe.once('connect', () => {
+      probe.destroy();
+      resolve(true);
+    });
+    probe.once('error', () => resolve(false));
+  });
+}
+
+/** Whether the pid file names this process, so this daemon may remove the files of its paths. */
+function ownsPidFile(pidPath: string): boolean {
+  try {
+    return (JSON.parse(fs.readFileSync(pidPath, 'utf8')) as { pid?: unknown }).pid === process.pid;
+  } catch {
+    return false;
+  }
+}
+
 export async function startLspDaemonServer(options: LspDaemonServerOptions): Promise<LspDaemonServer> {
   const tools = new Map(options.tools.map((tool): [string, LspDaemonTool] => [tool.name, tool]));
   const sockets = new Set<net.Socket>();
@@ -136,25 +157,36 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   };
 
   fs.mkdirSync(path.dirname(options.pidPath), { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') fs.rmSync(options.socketPath, { force: true });
-
-  const server = net.createServer(serveConnection);
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(options.socketPath, () => {
-      server.removeListener('error', reject);
-      resolve();
-    });
-  });
-  server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
-  if (process.platform !== 'win32') fs.chmodSync(options.socketPath, 0o600);
-
+  // The pid file is the start gate: it is created exclusively before anything listens. A second daemon for these paths fails here,
+  // and never touches the socket or the pid file of the first one. Clients see the pid as alive and do not start another daemon.
   const startTime = await getCurrentProcessStartTime();
   fs.writeFileSync(
     options.pidPath,
     JSON.stringify({ pid: process.pid, startTime, protocol: LSP_DAEMON_PROTOCOL_VERSION }),
-    { mode: 0o600 },
+    { mode: 0o600, flag: 'wx' },
   );
+
+  const server = net.createServer(serveConnection);
+  try {
+    if (process.platform !== 'win32') {
+      if (await socketAnswers(options.socketPath)) {
+        throw new Error(`an LSP daemon already answers at ${options.socketPath}`);
+      }
+      fs.rmSync(options.socketPath, { force: true });
+    }
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(options.socketPath, () => {
+        server.removeListener('error', reject);
+        resolve();
+      });
+    });
+  } catch (error) {
+    if (ownsPidFile(options.pidPath)) fs.rmSync(options.pidPath, { force: true });
+    throw error;
+  }
+  server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
+  if (process.platform !== 'win32') fs.chmodSync(options.socketPath, 0o600);
 
   const close = async (): Promise<void> => {
     if (stopped) return;
@@ -162,8 +194,11 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     clearIdle();
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (process.platform !== 'win32') fs.rmSync(options.socketPath, { force: true });
-    fs.rmSync(options.pidPath, { force: true });
+    // Only the files that this daemon wrote are removed: a daemon that replaced this one's pid file is left alone.
+    if (ownsPidFile(options.pidPath)) {
+      if (process.platform !== 'win32') fs.rmSync(options.socketPath, { force: true });
+      fs.rmSync(options.pidPath, { force: true });
+    }
     await options.onExit?.();
   };
 

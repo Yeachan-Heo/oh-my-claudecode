@@ -11,8 +11,8 @@ import { GIT_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 
 const ALLOW_PREFIX = 'OMC_ALLOW_ROOT_SEARCH=1';
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-// A Glob pattern that starts at the root or at the home directory, with a ** segment right after it.
-const GLOB_ROOT = /^(\/|~\/)\*\*(?=\/|$)/;
+// The characters that make a path segment a glob rather than a name.
+const GLOB_CHARACTER = /[*?[\]{}]/;
 // $HOME and ${HOME}, bare or in double quotes, with an optional slash: the home directory in a word the shell expands.
 const HOME_VARIABLE = /^"?\$\{?HOME\}?\/?"?$/;
 // A short option cluster (-r, -rn, -R) or a long one written with its dashes.
@@ -67,10 +67,26 @@ function searchPath(path, ctx) {
   return absolutePath(path, ctx, true);
 }
 
+// The literal directory an absolute or ~ Glob pattern starts from, when the pattern has a ** segment: the segments before the first
+// glob segment. /**/x gives /, /home/*\/** gives /home, ~/**\/x gives ~. Null for a relative pattern or one without **.
+function globRootOf(pattern) {
+  if (!(isAbsolute(pattern) || pattern === '~' || pattern.startsWith('~/'))) return null;
+  const segments = pattern.split('/');
+  if (!segments.includes('**')) return null;
+  const literal = [];
+  for (const segment of segments) {
+    if (GLOB_CHARACTER.test(segment)) break;
+    literal.push(segment);
+  }
+  return literal.join('/') || '/';
+}
+
+// The Glob path is judged as the directory the pattern starts from when that is broad, otherwise as the path field (or the working
+// directory when the field is missing).
 function globTarget(input, ctx) {
-  const glob = typeof input.pattern === 'string' ? GLOB_ROOT.exec(input.pattern) : null;
-  if (glob) return rootAt(absolutePath(glob[1], ctx, true), ctx);
-  return rootAt(searchPath(input.path, ctx), ctx);
+  const root = typeof input.pattern === 'string' ? globRootOf(input.pattern) : null;
+  const found = root === null ? null : rootAt(absolutePath(root, ctx, true), ctx);
+  return found ?? rootAt(searchPath(input.path, ctx), ctx);
 }
 
 // The path a Bash word names. A word the shell expands is known only as $HOME or ${HOME} (with the quotes and the slash it may have);

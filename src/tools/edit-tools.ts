@@ -1,11 +1,11 @@
 /**
  * The edit_file tool (OMC_ENABLE_TOOLS=edit): hashline and find edits of project files in one call.
  *
- * Every section is read, checked and applied in memory before any file is written; a call that fails in one section
- * writes nothing. The formats live in scripts/lib/edit-apply.mjs (ported from oh-my-pi, MIT).
+ * Every section is read, checked and applied in memory before any file is written; a call that fails validation writes
+ * nothing. An I/O error while the files are written can leave the sections written before it. The formats live in scripts/lib/edit-apply.mjs (ported from oh-my-pi, MIT).
  */
 
-import { closeSync, readFileSync, realpathSync, renameSync, unlinkSync } from 'fs';
+import { closeSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { z } from 'zod';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
@@ -198,7 +198,10 @@ async function planHashline(path: string, tag: string, body: string[]): Promise<
   if (unseen.length > 0) {
     throw new EditError('unseen_lines', `lines ${unseen.join(', ')} of ${path} are longer than 2000 characters, which a read cuts; edit them by another means`);
   }
-  if (!parsed.rem) plan.after = joinLines(applyOps(lines, await resolveBlocks(path, target.text, parsed.ops)), trailingNewline);
+  // A pure rename (MV alone) changes no content: the file keeps its text and only moves.
+  if (!parsed.rem && (parsed.ops.length > 0 || parsed.mv === null)) {
+    plan.after = joinLines(applyOps(lines, await resolveBlocks(path, target.text, parsed.ops)), trailingNewline);
+  }
   if (parsed.mv !== null) plan.moveTo = destinationOf(parsed.mv);
   return plan;
 }
@@ -211,7 +214,18 @@ function planFind(body: string[]): Plan {
   return { path: parsed.path, real: target.real, eol: eolOf(target.text), before: target.text, after, remove: false, moveTo: null };
 }
 
-// A rename target must stay inside the project; its directory must exist.
+// Whether a path exists as an entry (a symlink or a directory counts; a dangling symlink too).
+function occupied(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+// A rename target must stay inside the project, its directory must exist, and nothing may already occupy it.
 function destinationOf(path: string): string {
   const root = realpathSync(validateWorkingDirectory());
   const target = resolve(root, path);
@@ -220,17 +234,27 @@ function destinationOf(path: string): string {
   if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new EditError('path', `MV target is outside the project root: ${path}`);
   }
-  return join(parent, basename(target));
+  const dest = join(parent, basename(target));
+  if (occupied(dest)) throw new EditError('path', `MV target already exists: ${path}`);
+  return dest;
 }
 
 async function prepare(input: string): Promise<Plan[]> {
   const plans: Plan[] = [];
   const seen = new Set<string>();
+  const destinations = new Set<string>();
   for (const section of parseInput(input)) {
     const plan = section.format === 'find' ? planFind(section.body) : await planHashline(section.path, section.tag, section.body);
     if (seen.has(plan.real)) throw new EditError('parse', `${plan.path} appears in more than one section`);
     seen.add(plan.real);
     plans.push(plan);
+  }
+  for (const plan of plans) {
+    if (plan.moveTo === null) continue;
+    if (destinations.has(plan.moveTo) || seen.has(plan.moveTo)) {
+      throw new EditError('path', `MV target ${plan.moveTo} is also named by another section`);
+    }
+    destinations.add(plan.moveTo);
   }
   return plans;
 }

@@ -17,6 +17,9 @@ import {
 /** Client-side limit for one tool call; the call is cancelled on the daemon when it expires. */
 export const LSP_DAEMON_CALL_TIMEOUT_MS = 120_000;
 
+/** How long an attach may take before the daemon counts as unavailable. */
+export const ATTACH_TIMEOUT_MS = 5_000;
+
 /** Whether LSP tools are routed through the shared daemon (OMC_LSP_DAEMON=1). */
 export function isLspDaemonEnabled(): boolean {
   return process.env.OMC_LSP_DAEMON === '1';
@@ -87,21 +90,34 @@ export class LspDaemonConnection {
       const socket = net.createConnection({ path: socketPath });
       const reader = new LineReader();
       const id = randomUUID();
+      // Set once the attach has settled, so the listeners that stay on the socket after a successful attach do nothing.
+      let settled = false;
+      let deadline: ReturnType<typeof setTimeout> | undefined;
       const fail = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        if (deadline !== undefined) clearTimeout(deadline);
         socket.destroy();
         reject(error);
       };
-      socket.once('error', (error: Error) =>
-        fail(new LspDaemonUnavailableError(`cannot reach LSP daemon at ${socketPath}: ${error.message}`)),
+      const lost = (reason: string): void => fail(new LspDaemonUnavailableError(`${reason} at ${socketPath}`));
+      // A daemon that accepts the connection and never answers, or that closes it, must not hang the caller.
+      deadline = setTimeout(
+        () => lost(`LSP daemon did not answer the attach within ${ATTACH_TIMEOUT_MS} ms`),
+        ATTACH_TIMEOUT_MS,
       );
+      socket.once('error', (error: Error) => lost(`cannot reach LSP daemon: ${error.message}`));
+      socket.once('close', () => lost('LSP daemon closed the connection during the attach'));
+      socket.once('end', () => lost('LSP daemon ended the connection during the attach'));
       socket.once('connect', () => socket.write(encodeMessage({ id, method: 'attach' })));
 
       const onHandshake = (chunk: Buffer): void => {
+        if (settled) return;
         let lines: string[];
         try {
           lines = reader.push(chunk);
         } catch (error) {
-          fail(toError(error));
+          fail(new LspDaemonUnavailableError(`LSP daemon sent a malformed attach response: ${toError(error).message}`));
           return;
         }
         const line = lines.shift();
@@ -110,18 +126,20 @@ export class LspDaemonConnection {
 
         const response = parseResponse(line);
         if (!response || response.id !== id) {
-          fail(new Error('LSP daemon sent an invalid attach response'));
+          fail(new LspDaemonUnavailableError('LSP daemon sent an invalid attach response'));
           return;
         }
         if ('error' in response) {
-          fail(new Error(response.error));
+          fail(new LspDaemonUnavailableError(`LSP daemon refused the attach: ${response.error}`));
           return;
         }
         const pid = (response.result as { pid?: unknown } | null)?.pid;
         if (typeof pid !== 'number') {
-          fail(new Error('LSP daemon attach response has no pid'));
+          fail(new LspDaemonUnavailableError('LSP daemon attach response has no pid'));
           return;
         }
+        settled = true;
+        if (deadline !== undefined) clearTimeout(deadline);
         const connection = new LspDaemonConnection(socket, reader, pid);
         resolve(connection);
         connection.handleLines(lines);
