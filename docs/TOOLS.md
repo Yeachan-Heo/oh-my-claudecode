@@ -22,6 +22,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
+- [Path Tools](#path-tools-opt-in) — Resolve, find, set and validate one value in a JSON, JSONC, JSONL, YAML or Markdown file (opt-in with `OMC_ENABLE_TOOLS=path`)
 - [IP Lookup](#ip-lookup) — City, region and country of IP addresses from a local database (opt-in with `OMC_ENABLE_TOOLS=geoip`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
@@ -905,7 +906,7 @@ Actions:
 
 - `resolve`: the value at the address.
 - `find`: every match of a pattern. Patterns accept `*`, `**`, `{a,b}`, `[key=value]` predicates and `$first`/`$last`. The output is capped at 4000 bytes; the rest is counted.
-- `set`: replaces the value. The new value is coerced to the type of the existing value. A value that carries the masking marker `***` is refused, and so is a key that carries it. With `dryRun: true` the tool returns the unified diff and leaves the file unchanged. Comments, trailing commas, the BOM and line endings outside the edited value are kept.
+- `set`: replaces the value. The new value is coerced to the type of the existing value. A value that carries the masking marker `***` is refused, and so is a key that carries it. With `dryRun: true` the tool returns the unified diff and leaves the file unchanged. Comments, trailing commas, the BOM and line endings outside the edited value are kept. In YAML, a scalar value is replaced in its own source text and the rest of the file is kept; a collection value, multi-line text, or a scalar edit that does not re-parse to the same document rewrites the whole file with the `yaml` library's default formatting.
 - `validate`: the file parses (JSON, JSONC, YAML), or every JSONL line is a JSON value, or the Markdown file is read.
 
 ```

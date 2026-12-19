@@ -1,5 +1,5 @@
 /**
- * MCP tool `oc_path`: resolve, find, set and validate one value in a JSON, JSONC or JSONL file by its oc:// address.
+ * MCP tool `oc_path`: resolve, find, set and validate one value in a JSON, JSONC, JSONL, YAML or Markdown file by its oc:// address.
  * Registered in the opt-in `path` group (OMC_ENABLE_TOOLS=path). Reads and writes stay inside the project root when
  * tool paths are restricted (validateToolPath), and a write goes through the atomic user-file replace.
  */
@@ -155,7 +155,7 @@ export const ocPathTool = {
       const pattern = parseOcPath(input.address);
       const kind = inferKind(pattern.file);
       if (kind === null) {
-        return fail(`${pattern.file}: only .json, .jsonc, .jsonl, .yaml, .yml and .md files are supported.`);
+        return fail(`${pattern.file}: only .json, .jsonc, .jsonl, .ndjson, .yaml, .yml and .md files are supported.`);
       }
       const loaded = loadFile(pattern.file, kind);
 

@@ -366,11 +366,39 @@ function validateOutgoingContracts(
   }
 }
 
+function isWhenExecutable(
+  node: GraphNode,
+): node is GraphAgentNode | GraphCommandNode {
+  return node.kind === "agent" || node.kind === "command";
+}
+
 /**
- * `when`, `on_unavailable` and `skip_route` are product-presence conditions and
- * need OMC_GRAPH_WHEN=1. With the switch on, each executable node is checked:
- * the expression parses and names known nodes, the terminal node has none, and a
- * node with conditional edges names a declared route as its skip_route.
+ * `when`, `on_unavailable` and `skip_route` are product-presence conditions.
+ * Only new input needs OMC_GRAPH_WHEN=1: `sealGraphDescriptor` and
+ * `parseGraphDescriptor` call this before validating. Persisted descriptors are
+ * read without the switch, so status, gc and the runtime replay keep working after it is unset.
+ */
+function assertWhenSwitchForNewInput(descriptor: GraphDescriptor): void {
+  const withWhenFields = descriptor.nodes
+    .filter(isWhenExecutable)
+    .filter(
+      (node) =>
+        node.when !== undefined ||
+        node.on_unavailable !== undefined ||
+        node.skip_route !== undefined,
+    );
+  if (withWhenFields.length === 0) return;
+  if (process.env.OMC_GRAPH_WHEN !== "1") {
+    throw new GraphDescriptorValidationError([
+      `when, on_unavailable and skip_route need OMC_GRAPH_WHEN=1 (nodes: ${withWhenFields.map((node) => node.id).join(", ")})`,
+    ]);
+  }
+}
+
+/**
+ * Structural checks of `when` fields: the expression parses and names known
+ * nodes, the terminal node has none, and a node with conditional edges names a
+ * declared route as its skip_route.
  */
 function validateWhenConditions(
   descriptor: GraphDescriptor,
@@ -378,24 +406,7 @@ function validateWhenConditions(
   outgoing: ReadonlyMap<string, readonly GraphEdge[]>,
   issues: string[],
 ): void {
-  const executables = descriptor.nodes.filter(
-    (node): node is GraphAgentNode | GraphCommandNode =>
-      node.kind === "agent" || node.kind === "command",
-  );
-  const withWhenFields = executables.filter(
-    (node) =>
-      node.when !== undefined ||
-      node.on_unavailable !== undefined ||
-      node.skip_route !== undefined,
-  );
-  if (withWhenFields.length === 0) return;
-  if (process.env.OMC_GRAPH_WHEN !== "1") {
-    issues.push(
-      `when, on_unavailable and skip_route need OMC_GRAPH_WHEN=1 (nodes: ${withWhenFields.map((node) => node.id).join(", ")})`,
-    );
-    return;
-  }
-  for (const node of executables) {
+  for (const node of descriptor.nodes.filter(isWhenExecutable)) {
     if (node.when === undefined) {
       if (node.on_unavailable !== undefined || node.skip_route !== undefined) {
         issues.push(
@@ -807,7 +818,9 @@ export function parseGraphDescriptor(input: unknown): GraphDescriptor {
       "sealed input must use `parseSealedGraphDescriptor`",
     ]);
   }
-  const descriptor = validateGraphDescriptor(parseGraphDescriptorShape(input));
+  const shaped = parseGraphDescriptorShape(input);
+  assertWhenSwitchForNewInput(shaped);
+  const descriptor = validateGraphDescriptor(shaped);
   return deepFreeze(structuredClone(descriptor));
 }
 
@@ -822,7 +835,9 @@ export function sealGraphDescriptor(input: unknown): SealedGraphDescriptor {
       "use `parseSealedGraphDescriptor` for persisted sealed input",
     ]);
   }
-  const descriptor = validateGraphDescriptor(parseGraphDescriptorShape(input));
+  const shaped = parseGraphDescriptorShape(input);
+  assertWhenSwitchForNewInput(shaped);
+  const descriptor = validateGraphDescriptor(shaped);
   const sealed: SealedGraphDescriptor = {
     ...structuredClone(descriptor),
     descriptor_hash: computeDescriptorHash(descriptor),

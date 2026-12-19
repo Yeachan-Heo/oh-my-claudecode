@@ -6,6 +6,7 @@ import {
   isSeq,
   LineCounter,
   parseDocument,
+  stringify as stringifyYaml,
   visit,
   type Document,
   type Node,
@@ -47,7 +48,53 @@ export function setYamlOcPath(ast: YamlAst, path: OcPath, newValue: unknown): Ya
     numericSources.delete(previous);
   }
   cloned.setIn(segments, newValue);
+  const inPlace = replaceYamlScalarSource(ast, segments, newValue, cloned);
+  if (inPlace !== null) {
+    return inPlace;
+  }
   return { kind: "yaml", raw: stringifyDoc(cloned, ast.raw), doc: cloned, lineCounter };
+}
+
+/**
+ * A scalar leaf is edited in place: only the source text of the value changes,
+ * so comments, indentation, flow spacing and every byte outside the value are kept.
+ * The candidate must parse back to the document the re-serialising path produces;
+ * otherwise this returns null and the caller re-serialises the whole document.
+ * Block scalars, empty values, multi-line text and collection values re-serialise.
+ */
+function replaceYamlScalarSource(
+  ast: YamlAst,
+  segments: readonly unknown[],
+  newValue: unknown,
+  expected: Document.Parsed,
+): YamlAst | null {
+  const previous = ast.doc.getIn(segments, true);
+  if (!isScalar(previous) || previous.range == null) {
+    return null;
+  }
+  const inlineStyle = previous.type === "PLAIN" || previous.type === "QUOTE_DOUBLE" || previous.type === "QUOTE_SINGLE";
+  if (!inlineStyle) {
+    return null;
+  }
+  const [start, end] = previous.range;
+  if (start === end) {
+    return null;
+  }
+  // An unchanged value keeps its exact source (a numeric spelling such as 0x1F included).
+  const unchanged = Object.is(previous.value, newValue);
+  if (!unchanged && !isInlineScalarValue(newValue)) {
+    return null;
+  }
+  const text = unchanged ? ast.raw.slice(start, end) : stringifyYaml(newValue, { lineWidth: 0 }).replace(/\n$/, "");
+  if (text.includes("\n")) {
+    return null;
+  }
+  const raw = ast.raw.slice(0, start) + text + ast.raw.slice(end);
+  const verified = cloneDoc({ ...ast, raw });
+  if (verified.doc.errors.length > 0 || !isDeepStrictEqual(verified.doc.toJS(), expected.toJS())) {
+    return null;
+  }
+  return { kind: "yaml", raw, doc: verified.doc, lineCounter: verified.lineCounter };
 }
 
 export function insertYamlOcPath(
@@ -119,6 +166,10 @@ function hasSameDocumentValue(a: string, b: string): boolean {
   } catch {
     return false;
   }
+}
+
+function isInlineScalarValue(value: unknown): boolean {
+  return value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean";
 }
 
 function stringifyDoc(doc: Document.Parsed, raw: string): string {
