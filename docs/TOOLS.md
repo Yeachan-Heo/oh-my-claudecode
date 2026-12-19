@@ -19,6 +19,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Shared Memory](#shared-memory) — Cross-agent shared memory for team coordination
 - [Wiki](#wiki) — Persistent project knowledge pages
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
+- [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
@@ -794,11 +795,29 @@ Task list of this agent. Registered only when `OMC_TASK_LIST=1` is set when the 
 
 #### `task_list`
 
-Sends the whole list as `items`, or changes it with `advance`, `done`, and `start`, as in `update_plan`. One task is one checkable result. The task in progress carries a `note` that says what is being done and why.
+Sends the whole list as `items`, or changes it with `advance`, `done`, `drop`, and `start`, as in `update_plan`. One task is one checkable result. The task in progress carries a `note` that says what is being done and why. `drop` marks the tasks `abandoned`: a task that will not be done counts neither as open nor as done. A task may carry a `phase` (up to 80 characters, e.g. `Auth`); the answer then starts with the phase of the task in progress and how many of its tasks are done. `done`, `drop` and `start` name a task by its 1-based number or by the text of its content (up to 2000 characters); a number beyond the list, or a text that names no task or more than one, refuses the whole call, and the answer says why.
 
 ```
 task_list(items=[{"content": "Write tests", "status": "in_progress", "note": "Covering the parser edge cases"}])
 task_list(done=[1], advance=true)
+task_list(drop=[2])
+task_list(done=["Write tests"])
+```
+
+---
+
+## Agent Result
+
+Final report of a subagent, saved by the SubagentStop hook. Registered only when `OMC_AGENT_RESULT=1` is set when the MCP server starts.
+
+Tool: `agent_result`.
+
+Without `id`, lists the saved results. With `id`, returns `limit` characters (default 4000) of the report from `offset`; the footer gives the next offset. `query` reads one field of the first JSON in the report, e.g. `items.0.n`.
+
+```
+agent_result()
+agent_result(id="<agent_id>", offset=4000)
+agent_result(id="<agent_id>", query="items.0.n")
 ```
 
 ---
@@ -913,6 +932,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `deepinit` or `deepinit-manifest` | `deepinit_manifest` |
 | `wiki` | all `wiki_*` tools |
 | `task-list` | `task_list` |
+| `agent-result` | `agent_result` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 
 The opt-in groups of [Enabling Tool Groups](#enabling-tool-groups) accept the same names here, and this setting wins over `OMC_ENABLE_TOOLS`.
