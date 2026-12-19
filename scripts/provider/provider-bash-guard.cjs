@@ -35,7 +35,7 @@
 // A program word that a glob, a brace or an expansion spells as a stop word or an environment word (k?ll, print?nv, {printenv,}, $CMD in the program position) is refused (programDenial).
 // A literal stop word is refused in any position, so a command holding one is refused whole. Generic refusals of globs, braces, expansions, pipes, xargs, find -exec, wrappers with an expansion
 // and nested shells were removed: a command that uses them passes unless it names a stop word or an environment word, and the forms that need unusual syntax are named residuals in docs/HOOKS.md.
-const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
+const { basename, dirname, isAbsolute, join, resolve } = require('node:path');
 const { homedir } = require('node:os');
 const { realpathSync } = require('node:fs');
 const { GUARD_BLOCKED } = require('./lib/profile.cjs');
@@ -534,14 +534,28 @@ const blockedCommand = (command, config) => reason(command, config) !== null;
 // (<config dir>/plugins, includes the OMC plugin directory) and the OMC jev state. A process stopped by the guard could switch the supervision off
 // with a write; reading these files is not blocked (except the credential files above). Expands ~, $HOME and ${HOME}; `home` can be given (tests).
 const WRITE_COMMANDS = new Set(['tee', 'cp', 'mv', 'rm', 'rmdir', 'mkdir', 'touch', 'truncate', 'install', 'dd', 'rsync', 'ln', 'chmod', 'chown', 'chattr', 'patch', 'shred', 'unlink']);
+// The real location of a path: every existing component is resolved through its symlinks, a missing one stays as written, `..` is applied to the real location.
+// A new file under a link to a protected directory is thus judged where it lands (the lexical path of a file that does not exist yet passed before).
+function canonicalPath(path) {
+  const absolute = isAbsolute(path) ? path : resolve(path);
+  let current = '/';
+  for (const part of absolute.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') { current = dirname(current); continue; }
+    const next = join(current, part);
+    try { current = realpathSync(next); } catch { current = next; }
+  }
+  return current;
+}
 function writesSupervision(path, home = homedir()) {
   let p;
-  try { p = resolve(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
+  try { p = canonicalPath(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
   const configDirs = [join(home, '.claude')];
   if (process.env.CLAUDE_CONFIG_DIR) configDirs.push(resolve(process.env.CLAUDE_CONFIG_DIR));
+  const realConfigDirs = configDirs.map(canonicalPath);
   const name = basename(p);
-  if (configDirs.some((dir) => dirname(p) === dir) && name.startsWith('settings') && name.endsWith('.json')) return true;
-  const protectedDirs = [...configDirs.flatMap((dir) => [join(dir, 'hooks'), join(dir, 'plugins')]), join(homedir(), '.omc', 'state', 'jev')];
+  if (realConfigDirs.some((dir) => dirname(p) === dir) && name.startsWith('settings') && name.endsWith('.json')) return true;
+  const protectedDirs = [...realConfigDirs.flatMap((dir) => [join(dir, 'hooks'), join(dir, 'plugins')]), canonicalPath(join(homedir(), '.omc', 'state', 'jev'))];
   return protectedDirs.some((dir) => p === dir || p.startsWith(`${dir}/`));
 }
 // A write to a .git component through Bash (echo >> .git/hooks/pre-commit, cp into .git/config, echo > .git/info/exclude): the blocks of .git/.claude/.omc
@@ -549,15 +563,15 @@ function writesSupervision(path, home = homedir()) {
 // expanding ~ and $HOME) is a denial; the file names .gitignore and .gitattributes (allowed in work) pass.
 function writesGit(path, home = homedir()) {
   let p;
-  try { p = resolve(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
+  try { p = canonicalPath(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
   return p.split('/').includes('.git');
 }
 // Directories added by the guard configuration (extraProtectedPaths) are protected like the supervision configuration.
 function inExtraPaths(path, config, home = homedir()) {
   if (!config.extraPaths.length) return false;
   let p;
-  try { p = resolve(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
-  return config.extraPaths.some((dir) => { const d = resolve(String(dir).replace(/^~(?=\/|$)/, home)); return p === d || p.startsWith(`${d}/`); });
+  try { p = canonicalPath(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home)); } catch { return true; } // an unparsable path: denial (fail-closed)
+  return config.extraPaths.some((dir) => { const d = canonicalPath(String(dir).replace(/^~(?=\/|$)/, home)); return p === d || p.startsWith(`${d}/`); });
 }
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
@@ -626,11 +640,12 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   const root = taskDirectory(env);
   const absolute = isAbsolute(raw) ? raw : root ? join(root, raw) : null;
   if (!absolute) return null;
-  let path; try { path = realpathSync(absolute); } catch { path = normalize(absolute); }
+  const path = canonicalPath(absolute);
   if (config.fileCredentials.some((re) => re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
   if (!root) return null; // a session without executor variables: no path restriction (credentials checked above); writes to the supervision and .git are blocked by the write rule in guardResponse
-  if (!underDirectory(path, root)) return `path outside the task directory (${root})`;
-  const relative = path.slice(String(root).replace(/\/+$/, '').length).replace(/^\/+/, '');
+  const realRoot = canonicalPath(root);
+  if (!underDirectory(path, realRoot)) return `path outside the task directory (${root})`;
+  const relative = path.slice(realRoot.replace(/\/+$/, '').length).replace(/^\/+/, '');
   if (relative.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x))) return 'path in a .git, .claude or .omc directory (shared repository state and session configuration; the task directory only)';
   return null;
 }
