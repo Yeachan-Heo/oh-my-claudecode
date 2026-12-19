@@ -870,9 +870,9 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ## Vision
 
-`vision_describe {path, question?}` (group `vision`, see [Enabling Tool Groups](#enabling-tool-groups)) describes a PNG, JPEG, WebP or GIF image of 20 MB at most with the vision model of the provider profile. `OMC_VISION_MODEL` names the extra model with `vision: true` to use; without it the first such model is used. The answer is text from outside the session and comes back inside the untrusted frame. PDF files are refused: page rendering is not available.
+`vision_describe {path, question?, pages?}` (group `vision`, see [Enabling Tool Groups](#enabling-tool-groups)) describes a PNG, JPEG, WebP or GIF image of 20 MB at most, or the pages named in `pages` (for example `1-3,5`, 1-based, 20 pages at most) of a PDF of 20 MB at most, with the vision model of the provider profile. `pages` is required for a PDF and refused for an image. The selected pages are copied into a new PDF with pdf-lib, an optional dependency, and sent as one document; without pdf-lib a PDF is refused. `OMC_VISION_MODEL` names the extra model with `vision: true` to use; without it the first such model is used. The answer is text from outside the session and comes back inside the untrusted frame.
 
-`OMC_VISION_BRIDGE=1` turns on the `Read` hook (`scripts/vision-bridge.mjs`, see [Hooks](HOOKS.md)). When the default model of the profile has `vision: false`, the image of a `Read` result is replaced by the description of the vision model, as text. Any other result shape is left unchanged.
+`OMC_VISION_BRIDGE=1` turns on the `Read` hook (`scripts/vision-bridge.mjs`, see [Hooks](HOOKS.md)). When the default model of the profile has `vision: false`, the image or the PDF of a `Read` result is replaced by the description of the vision model, as text. A PDF sends the pages named in the `Read` input (`pages`, at most 20; every page when none is named and the PDF has at most 20). Any other result shape is left unchanged, and so is a PDF when pdf-lib is not installed.
 
 ## Enabling Tool Groups
 

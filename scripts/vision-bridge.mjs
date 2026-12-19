@@ -1,15 +1,16 @@
 /* global process, console */
 // PostToolUse hook for Read (switch OMC_VISION_BRIDGE=1). When the default model of the provider profile has no image input
-// (vision false), the image of a Read result is replaced by its description from the profile's vision model, as text. The
-// replacement keeps the text shape of a Read result and holds the description inside the untrusted frame. Only the image shape
-// below is changed: a result of any other shape, a model with vision, a missing profile or a failed call keeps the result.
-// The description is one call of the vision bridge (two attempts, the profile's vision timeout), so the hook has its own timeout
-// in hooks/hooks.json.
+// (vision false), the image or the PDF of a Read result is replaced by its description from the profile's vision model, as text.
+// A PDF sends the pages that Read was asked for (tool_input.pages), with pdf-lib; without pages it sends every page, at most 20.
+// The replacement keeps the text shape of a Read result and holds the description inside the untrusted frame. Only the image and
+// PDF shapes below are changed: a result of any other shape, a model with vision, a missing profile, a missing pdf-lib or a failed
+// call keeps the result. The description is one call of the vision bridge (two attempts, the profile's vision timeout), so the hook
+// has its own timeout in hooks/hooks.json.
 
 import { Buffer } from 'node:buffer';
 import { pathToFileURL } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
-import { describeWithProfile, mainModelReadsImages } from './provider/lib/vision.cjs';
+import { describePdfPages, describeWithProfile, mainModelReadsImages } from './provider/lib/vision.cjs';
 import { loadProfile } from './provider/lib/profile.cjs';
 
 const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -31,6 +32,18 @@ export function imageOfReadResult(toolResponse) {
   return { media_type: file.type, data: file.base64 };
 }
 
+/**
+ * The PDF of a Read result as base64, or null when the result has another shape. The known shape is { type: 'pdf', file: { base64 } }.
+ * It is assumed, like the image shape: the owner's shape probe (C1-04a) has not confirmed it yet.
+ */
+export function pdfOfReadResult(toolResponse) {
+  if (toolResponse === null || typeof toolResponse !== 'object') return null;
+  const { type, file } = toolResponse;
+  if (type !== 'pdf' || file === null || typeof file !== 'object') return null;
+  if (typeof file.base64 !== 'string' || Buffer.byteLength(file.base64, 'base64') > MAX_IMAGE_BYTES) return null;
+  return file.base64;
+}
+
 // The description inside the untrusted frame; a closing marker in the text is escaped first, so the frame has one end.
 function frameDescription(text) {
   return `\n--- UNTRUSTED CLI RESPONSE (Read:vision-model) ---\n${text.split(CLI_END).join(CLI_END_ESCAPED)}\n${CLI_END}\n`;
@@ -50,7 +63,8 @@ function textResult(filePath, description) {
 export async function visionReplacement(data, env = process.env) {
   if (env.OMC_VISION_BRIDGE !== '1' || data.tool_name !== 'Read') return null;
   const image = imageOfReadResult(data.tool_response);
-  if (image === null) return null;
+  const pdf = image === null ? pdfOfReadResult(data.tool_response) : null;
+  if (image === null && pdf === null) return null;
   let profile;
   try {
     ({ profile } = loadProfile(env));
@@ -58,7 +72,14 @@ export async function visionReplacement(data, env = process.env) {
     return null;
   }
   if (mainModelReadsImages(profile)) return null;
-  const description = await describeWithProfile({ type: 'image', source: { type: 'base64', ...image } }, { env, model: env.OMC_VISION_MODEL });
+  const model = env.OMC_VISION_MODEL;
+  let description;
+  if (image !== null) {
+    description = await describeWithProfile({ type: 'image', source: { type: 'base64', ...image } }, { env, model });
+  } else {
+    const pages = typeof data.tool_input?.pages === 'string' ? data.tool_input.pages : undefined;
+    description = await describePdfPages(Buffer.from(pdf, 'base64'), pages, { env, model });
+  }
   return textResult(data.tool_input?.file_path ?? '', description);
 }
 

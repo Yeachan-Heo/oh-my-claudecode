@@ -20,6 +20,9 @@ const DESCRIBE_PROMPT = 'Describe this image in plain text: visible text, number
 const QUESTION_PROMPT = 'Answer this question about the image in plain text, with the answer only:';
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const SETTINGS_FILE = join('route', 'vision-settings.json');
+// PDF pages: one request sends at most PDF_PAGE_LIMIT pages, the most the Read tool shows at once.
+const PDF_PAGE_LIMIT = 20;
+const PAGE_ITEM = /^(\d+)(?:-(\d+))?$/;
 
 // A request the gateway cannot serve as asked; status and message go to the client, the message holds no key or body text.
 class VisionError extends Error {
@@ -161,13 +164,14 @@ function mainModelReadsImages(profile) {
   return tier.vision === true;
 }
 
-// Text of one image from the profile's vision model, with no gateway: the vision tool and the Read hook call it. The timeout is the
-// one of the bridge (visionTimeoutFor), with the profile's vision.timeoutMs as the fallback. Throws VisionError or the profile error.
-async function describeWithProfile(image, { env = process.env, model, question } = {}) {
+// Text of one image or PDF document block from the profile's vision model, with no gateway: the vision tool and the Read hook call it.
+// The timeout is the one of the bridge (visionTimeoutFor), with the profile's vision.timeoutMs as the fallback. Throws VisionError or
+// the profile error.
+async function describeWithProfile(block, { env = process.env, model, question } = {}) {
   const { profile } = loadProfile(env);
   const ref = visionRef(profile, model);
   const timeoutMs = visionTimeoutFor(stateDirOf(profile, env), ref, profile.vision.timeoutMs);
-  return describe(profile, ref, image, { env, timeoutMs, question });
+  return describe(profile, ref, block, { env, timeoutMs, question });
 }
 
 // The body to send for an image request, or null when it goes as it came (no images, or a model that reads images).
@@ -217,7 +221,60 @@ async function prepareTurn(body, profile, { env = process.env, stateDir, fallbac
   return { body: Buffer.from(JSON.stringify(next)), virtualModel: null };
 }
 
+// The pdf-lib module, an optional dependency. Without it a PDF is refused, so no page of it is sent.
+function loadPdfLib() {
+  try {
+    require.resolve('pdf-lib');
+  } catch {
+    throw new VisionError(501, 'pdf-lib is not installed: PDF pages cannot be selected');
+  }
+  return require('pdf-lib');
+}
+
+// The page numbers of a pages text such as "1-3,5": 1-based, in the order written, at most PDF_PAGE_LIMIT in all.
+function pageNumbers(text) {
+  const malformed = new VisionError(400, `pages must be numbers like "1-3,5": ${text}`);
+  const numbers = [];
+  for (const item of String(text).split(',')) {
+    const match = PAGE_ITEM.exec(item.trim());
+    if (!match) throw malformed;
+    const first = Number(match[1]);
+    const last = match[2] === undefined ? first : Number(match[2]);
+    if (first < 1 || last < first) throw malformed;
+    for (let page = first; page <= last; page++) {
+      numbers.push(page);
+      if (numbers.length > PDF_PAGE_LIMIT) throw new VisionError(400, `pages: at most ${PDF_PAGE_LIMIT} pages in one request`);
+    }
+  }
+  return numbers;
+}
+
+// The pages of a PDF named by pagesText, copied into a new PDF with pdf-lib. Without pagesText every page is taken, up to the limit.
+// Throws VisionError for a bad pages text, a page past the last page, or more than PDF_PAGE_LIMIT pages; the source is never sent.
+async function selectPdfPages(bytes, pagesText) {
+  const pdfLib = loadPdfLib();
+  const source = await pdfLib.PDFDocument.load(bytes);
+  const count = source.getPageCount();
+  const numbers = pagesText === undefined ? Array.from({ length: count }, (_, index) => index + 1) : pageNumbers(pagesText);
+  if (numbers.length === 0) throw new VisionError(400, 'the PDF has no pages');
+  if (numbers.length > PDF_PAGE_LIMIT) throw new VisionError(400, `pages: at most ${PDF_PAGE_LIMIT} pages in one request`);
+  for (const page of numbers) {
+    if (page > count) throw new VisionError(400, `PDF has ${count} pages: page ${page} is out of range`);
+  }
+  const out = await pdfLib.PDFDocument.create();
+  const copied = await out.copyPages(source, numbers.map((page) => page - 1));
+  for (const page of copied) out.addPage(page);
+  return Buffer.from(await out.save());
+}
+
+// Text of the pages of a PDF from the profile's vision model: the selected pages go as one document block.
+async function describePdfPages(bytes, pagesText, options) {
+  const pages = await selectPdfPages(bytes, pagesText);
+  const block = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: pages.toString('base64') } };
+  return describeWithProfile(block, options);
+}
+
 module.exports = {
   PLACEHOLDER, VisionError, prepareTurn, turnStart, imagesFrom, rewriteImages, mainHasVision, parseTimeoutMs, readVisionSettings, visionTimeoutFor, SETTINGS_FILE,
-  mainModelReadsImages, describeWithProfile,
+  mainModelReadsImages, describeWithProfile, selectPdfPages, describePdfPages,
 };
