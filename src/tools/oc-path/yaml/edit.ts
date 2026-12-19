@@ -80,12 +80,11 @@ function replaceYamlScalarSource(
   if (start === end) {
     return null;
   }
-  // An unchanged value keeps its exact source (a numeric spelling such as 0x1F included).
-  const unchanged = Object.is(previous.value, newValue);
-  if (!unchanged && !isInlineScalarValue(newValue)) {
+  if (!isInlineScalarValue(newValue)) {
     return null;
   }
-  const text = unchanged ? ast.raw.slice(start, end) : stringifyYaml(newValue, { lineWidth: 0 }).replace(/\n$/, "");
+  // The new value is written in its canonical spelling, as the re-serialising path writes it.
+  const text = stringifyYaml(newValue, { lineWidth: 0 }).replace(/\n$/, "");
   if (text.includes("\n")) {
     return null;
   }
