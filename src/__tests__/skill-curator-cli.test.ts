@@ -10,7 +10,7 @@ import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { skillCuratorCommand } from '../cli/commands/skill-curator.js';
-import { skillCuratorPaths, type SkillUsageMap } from '../hooks/learner/curator.js';
+import { archiveSkill, skillCuratorPaths, type SkillUsageMap } from '../hooks/learner/curator.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
@@ -286,6 +286,40 @@ describe('omc skill-curator (sub-step c)', () => {
 
   it('an unknown subcommand exits with code 2', () => {
     expect(run(['bogus'])).toBe(2);
+  });
+
+  it('restore by path brings back the named nested skill, not another skill with the same file name', () => {
+    const a = join(userDir, 'a', 'SKILL.md');
+    const b = join(userDir, 'b', 'SKILL.md');
+    mkdirSync(join(userDir, 'a'), { recursive: true });
+    mkdirSync(join(userDir, 'b'), { recursive: true });
+    writeFileSync(a, skillText('a', 'extracted'));
+    writeFileSync(b, skillText('b', 'extracted'));
+    archiveSkill(a, NOW);
+    archiveSkill(b, NOW);
+
+    expect(run(['restore', b])).toBe(0);
+
+    expect(existsSync(b)).toBe(true);
+    expect(existsSync(a)).toBe(false);
+  });
+
+  it('restore by file name refuses when two archived skills share it, and names both paths', () => {
+    const a = join(userDir, 'a', 'SKILL.md');
+    const b = join(userDir, 'b', 'SKILL.md');
+    mkdirSync(join(userDir, 'a'), { recursive: true });
+    mkdirSync(join(userDir, 'b'), { recursive: true });
+    writeFileSync(a, skillText('a', 'extracted'));
+    writeFileSync(b, skillText('b', 'extracted'));
+    archiveSkill(a, NOW);
+    archiveSkill(b, NOW);
+
+    expect(run(['restore', 'SKILL'])).toBe(1);
+
+    expect(err.join('\n')).toContain(a);
+    expect(err.join('\n')).toContain(b);
+    expect(existsSync(a)).toBe(false);
+    expect(existsSync(b)).toBe(false);
   });
 
   it('describes lock as keeping a skill out of curation runs, not as blocking edits', () => {

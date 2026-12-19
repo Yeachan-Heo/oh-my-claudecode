@@ -4,7 +4,7 @@
  */
 
 import { cpSync, existsSync, mkdirSync } from 'fs';
-import { basename, join } from 'path';
+import { basename, isAbsolute, join } from 'path';
 
 import { USER_SKILLS_DIR } from '../../hooks/learner/bridge.js';
 import {
@@ -44,7 +44,7 @@ const USAGE = [
   '  lock <name> | unlock <name>    keep a skill out of curation runs, as pin does',
   '  adopt <name>             curate a manual skill',
   '  archive <name>           move a user skill to the archive now',
-  '  restore <name>           move the latest archived copy back to its original path',
+  '  restore <name|path>      move the latest archived copy back to its original path',
   '  list-archived            list archive files',
   '  backup                   copy every learned skill directory into the backups directory',
   '  purge <name> --yes       delete the latest archived copy for good',
@@ -66,6 +66,22 @@ function resolveSkill(skills: CuratorSkill[], name: string): { skill?: CuratorSk
 
 function describeEntry(entry: CurationEntry): string {
   return `${entry.decision}\t${entry.path}\t${entry.reason}`;
+}
+
+/**
+ * The latest archived copy of a skill, named by its absolute path or by its file name (`alpha` or `alpha.md`). A file
+ * name shared by several archived skills is refused, and the error lists their paths.
+ */
+function archivedCopyOf(name: string): { path: string; archive: string } | null {
+  if (isAbsolute(name)) return latestArchiveOf(name);
+  const fileName = name.endsWith('.md') ? name : `${name}.md`;
+  const paths = [...new Set(readLedger()
+    .filter((row) => row.action === 'archive' && basename(row.path) === fileName)
+    .map((row) => row.path))];
+  if (paths.length > 1) {
+    throw new Error(`several archived skills are named ${fileName}; pass the skill path:\n${paths.join('\n')}`);
+  }
+  return paths.length === 1 ? latestArchiveOf(paths[0]) : null;
 }
 
 export function skillCuratorCommand(args: string[], io: SkillCuratorIo = {}): number {
@@ -187,7 +203,13 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
         fail(`missing <name>\n${USAGE}`);
         return 2;
       }
-      const latest = latestArchiveOf(name.endsWith('.md') ? name : `${name}.md`);
+      let latest: ReturnType<typeof archivedCopyOf>;
+      try {
+        latest = archivedCopyOf(name);
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error));
+        return 1;
+      }
       if (!latest) {
         fail(`no archived skill named ${name}`);
         return 1;
@@ -229,7 +251,13 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
         fail('purge deletes the archived file for good; repeat with --yes');
         return 1;
       }
-      const latest = latestArchiveOf(name.endsWith('.md') ? name : `${name}.md`);
+      let latest: ReturnType<typeof archivedCopyOf>;
+      try {
+        latest = archivedCopyOf(name);
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error));
+        return 1;
+      }
       if (!latest || !existsSync(latest.archive)) {
         fail(`no archived copy of ${name}`);
         return 1;
