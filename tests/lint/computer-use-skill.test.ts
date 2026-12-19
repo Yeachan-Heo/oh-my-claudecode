@@ -35,7 +35,8 @@ describe('computer-use skill', () => {
       'credential',
       '12000',
       'focused',
-      'window_not_found',
+      'window_target_not_found',
+      'window_id_not_found',
       'permission_denied',
     ]) {
       expect(body, `SKILL.md names ${term}`).toContain(term);

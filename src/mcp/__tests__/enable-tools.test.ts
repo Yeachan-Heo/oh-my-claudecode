@@ -76,8 +76,9 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  // The telegram_send_file entry measures 626 bytes in the tree that merges the C2 steps.
-  telegram: 650,
+  // The telegram_send_file entry measures 626 bytes: its description, its two fields and its annotation. The tool file is
+  // unchanged since the layer-0 base, where this budget was 600 and did not match the entry.
+  telegram: 626,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -85,8 +86,9 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   binary: 2500,
   artifact: 1800,
-  // The group's built-in entries only (custom_tools_reload): the user's tools are read at start-up and are not part of the fixed budget.
-  custom: 400,
+  // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
+  // tools are read at start-up and are not part of the fixed budget.
+  custom: 450,
   document: 550,
 };
 

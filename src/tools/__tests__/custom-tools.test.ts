@@ -1,7 +1,7 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools, buildListToolsResponse, builtinToolNames } from '../../mcp/tool-registry.js';
 import { configureCustomTools, reloadCustomTools } from '../custom/state.js';
@@ -13,6 +13,8 @@ let savedOmcHome: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-custom-tools-'));
+  // The project's tools directory is the OMC state directory of the git worktree that holds the working directory.
+  execFileSync('git', ['init', '-q'], { cwd: root });
   toolsDir = join(root, 'tools');
   mkdirSync(toolsDir);
   logs = [];
@@ -148,10 +150,12 @@ describe('custom tools: command files', () => {
     writeFileSync(join(toolsDir, 'count.json'), JSON.stringify(COUNT));
     await load({ OMC_ENABLE_TOOLS: 'custom' });
 
+    // Nine bytes. Pasted into the command text, the substitution would run and the count would be 1.
     const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'count_chars');
-    const result = await tool!.handler({ WORD: 'x"; touch pwn; "' });
+    const result = await tool!.handler({ WORD: '$(echo X)' });
     expect(result.isError).toBeFalsy();
-    expect(existsSync(join(root, 'pwn'))).toBe(false);
+    expect(result.content[0].text).toContain('\n9\n');
+    expect(result.content[0].text).not.toContain('\n1\n');
   });
 
   it('stops a command that runs past timeoutMs with an error, and kills it', async () => {
@@ -224,7 +228,7 @@ describe('custom tools: reload', () => {
     writeModule(toolsDir, 'second_tool.mjs', ECHO_UPPER.replace('echo_upper', 'second_tool'));
     const env = { OMC_ENABLE_TOOLS: 'custom' };
     const reload = buildAllTools(env).find((tool) => tool.name === 'custom_tools_reload');
-    expect(reload?.annotations).toMatchObject({ destructiveHint: false });
+    expect(reload?.annotations).toMatchObject({ destructiveHint: true });
 
     const result = await reload!.handler({});
     expect(result.isError).toBeFalsy();
@@ -252,4 +256,61 @@ describe('custom tools: reload', () => {
     await load({ OMC_ENABLE_TOOLS: 'custom' });
     expect(logs.join('\n')).toContain('rejected: name collides with built-in');
   });
+
+  it('reserves the agent-result and shared-memory tools whatever their switches say', async () => {
+    writeModule(toolsDir, 'agent_clash.mjs', ECHO_UPPER.replace('echo_upper', 'agent_result'));
+    writeModule(toolsDir, 'memory_clash.mjs', ECHO_UPPER.replace('echo_upper', 'shared_memory_read'));
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+
+    const rejected = logs.filter((line) => line.includes('rejected: name collides with built-in'));
+    expect(rejected).toHaveLength(2);
+    const names = listedTools({ OMC_ENABLE_TOOLS: 'custom', OMC_AGENT_RESULT: '1' }).map((tool) => tool.name);
+    expect(names.filter((name) => name === 'agent_result')).toHaveLength(1);
+  });
+
+  it('loads the other directories when one of them is a file', async () => {
+    const notADirectory = join(root, 'not-a-directory.mjs');
+    writeFileSync(notADirectory, ECHO_UPPER);
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    configureCustomTools({
+      env: { OMC_CUSTOM_TOOLS_PATHS: `${notADirectory}${delimiter}${toolsDir}` },
+      cwd: root,
+      reserved: builtinToolNames(),
+      log: (line) => logs.push(line),
+    });
+    await reloadCustomTools();
+
+    expect(logs.join('\n')).toContain('cannot be read');
+    expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('echo_upper');
+  });
+
+  it('runs a reload that reads an edited module again', async () => {
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER);
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+    writeModule(toolsDir, 'echo_upper.mjs', ECHO_UPPER.replace('Upper-cases the text.', 'Edited description.'));
+    await reloadCustomTools();
+
+    const entry = listedTools({ OMC_ENABLE_TOOLS: 'custom' }).find((tool) => tool.name === 'echo_upper');
+    expect(entry?.description).toBe('Edited description.');
+  });
+});
+
+describe('custom tools: the surfaces that list the group', () => {
+  it('leaves the group out of the in-process server and the SDK aggregate, and keeps it in the standalone registry', async () => {
+    vi.resetModules();
+    vi.stubEnv('OMC_ENABLE_TOOLS', 'custom');
+    try {
+      const registry = await import('../../mcp/tool-registry.js');
+      expect(registry.allTools.map((tool) => tool.name)).toContain('custom_tools_reload');
+
+      const inProcess = await import('../../mcp/omc-tools-server.js');
+      expect(inProcess.getOmcToolNames()).not.toContain('mcp__t__custom_tools_reload');
+
+      const aggregate = await import('../index.js');
+      expect(aggregate.allCustomTools.map((tool) => tool.name)).not.toContain('custom_tools_reload');
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  }, 60_000);
 });

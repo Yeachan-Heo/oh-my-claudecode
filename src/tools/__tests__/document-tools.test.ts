@@ -255,6 +255,122 @@ describe('document_read on pptx files', () => {
   });
 });
 
+describe('document_read on docx files: styles, tabs, breaks and alternate content', () => {
+  it('reads a built-in heading under its localized style id, by the English style name', async () => {
+    // Word keeps the English name "heading 1" for the built-in styles in every language; the id is the localized one.
+    const styles = `${XML_HEAD}<w:styles ${W_NS}>`
+      + '<w:style w:type="paragraph" w:styleId="berschrift1"><w:name w:val="heading 1"/></w:style>'
+      + '<w:style w:type="paragraph" w:styleId="Nagwek2"><w:name w:val="heading 2"/></w:style>'
+      + '</w:styles>';
+    const path = writeFile(
+      'localized.docx',
+      buildZip([
+        {
+          name: 'word/document.xml',
+          data: docxDocument(docxPara('Titel', 'berschrift1') + docxPara('Podtytuł', 'Nagwek2') + docxPara('Tekst')),
+        },
+        { name: 'word/styles.xml', data: styles },
+      ]),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('\n# Titel\n');
+    expect(result.text).toContain('\n## Podtytuł\n');
+    expect(result.text).toContain('Tekst');
+  });
+
+  it('reads a style with an outline level as a heading of that level', async () => {
+    const styles = `${XML_HEAD}<w:styles ${W_NS}>`
+      + '<w:style w:type="paragraph" w:styleId="Kapitel"><w:name w:val="Kapitel"/><w:pPr><w:outlineLvl w:val="2"/></w:pPr></w:style>'
+      + '</w:styles>';
+    const path = writeFile(
+      'outline.docx',
+      buildZip([
+        { name: 'word/document.xml', data: docxDocument(docxPara('Rozdział', 'Kapitel')) },
+        { name: 'word/styles.xml', data: styles },
+      ]),
+    );
+    const result = await readTool(path);
+    expect(result.text).toContain('\n### Rozdział\n');
+  });
+
+  it('writes a tab and a line break inside a run as a space', async () => {
+    const row = '<w:p><w:r><w:t>Name</w:t><w:tab/><w:t>Value</w:t></w:r><w:r><w:br/><w:t>Next</w:t></w:r></w:p>';
+    const path = writeFile('tabs.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(row) }]));
+    const result = await readTool(path);
+    expect(result.text).toContain('Name Value Next');
+  });
+
+  it('reads the Choice of an AlternateContent block once, and not its Fallback', async () => {
+    const boxed = '<w:p><mc:AlternateContent><mc:Choice Requires="wps"><w:r><w:t>Boxed text</w:t></w:r></mc:Choice>'
+      + '<mc:Fallback><w:r><w:t>Boxed text</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>';
+    const path = writeFile('boxed.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(boxed) }]));
+    const result = await readTool(path);
+    expect(result.text.split('Boxed text').length - 1).toBe(1);
+  });
+});
+
+describe('document_read on pptx files: breaks and alternate content', () => {
+  it('writes a soft line break as a space, and reads an AlternateContent text box once', async () => {
+    const slide = `${XML_HEAD}<p:sld ${P_NS} ${A_NS}><p:cSld><p:spTree>`
+      + '<p:sp><p:txBody><a:p><a:r><a:t>Line one</a:t></a:r><a:br/><a:r><a:t>Line two</a:t></a:r></a:p></p:txBody></p:sp>'
+      + '<mc:AlternateContent><mc:Choice Requires="a14"><p:sp><p:txBody><a:p><a:r><a:t>Text box</a:t></a:r></a:p></p:txBody></p:sp></mc:Choice>'
+      + '<mc:Fallback><p:sp><p:txBody><a:p><a:r><a:t>Text box</a:t></a:r></a:p></p:txBody></p:sp></mc:Fallback></mc:AlternateContent>'
+      + '</p:spTree></p:cSld></p:sld>';
+    const presentation = `${XML_HEAD}<p:presentation ${P_NS} ${REL_NS}><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>`;
+    const path = writeFile(
+      'breaks.pptx',
+      buildZip([
+        { name: 'ppt/presentation.xml', data: presentation },
+        {
+          name: 'ppt/_rels/presentation.xml.rels',
+          data: rels([{ id: 'rId1', type: `${REL_TYPE}/slide`, target: 'slides/slide1.xml' }]),
+        },
+        { name: 'ppt/slides/slide1.xml', data: slide },
+      ]),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('Line one Line two');
+    expect(result.text.split('Text box').length - 1).toBe(1);
+  });
+});
+
+describe('document_read on xlsx files: sheets with sparse cells', () => {
+  const sheetWorkbook = (sheet: string, shared: string): ZipEntry[] => [
+    { name: 'xl/workbook.xml', data: `${XML_HEAD}<workbook ${SS_NS} ${REL_NS}><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>` },
+    {
+      name: 'xl/_rels/workbook.xml.rels',
+      data: rels([{ id: 'rId1', type: `${REL_TYPE}/worksheet`, target: 'worksheets/sheet1.xml' }]),
+    },
+    { name: 'xl/worksheets/sheet1.xml', data: `${XML_HEAD}<worksheet ${SS_NS}><sheetData>${sheet}</sheetData></worksheet>` },
+    { name: 'xl/sharedStrings.xml', data: `${XML_HEAD}<sst ${SS_NS}>${shared}</sst>` },
+  ];
+
+  it('leaves a styled empty cell far to the right out of the table', async () => {
+    const path = writeFile(
+      'styled.xlsx',
+      buildZip(sheetWorkbook(
+        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="XFD1" s="1"/></row><row r="2"><c r="A2"><v>2</v></c></row>',
+        '<si><t>x</t></si>',
+      )),
+    );
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('| x |\n| --- |\n| 2 |');
+  });
+
+  it('builds a table only up to the size the tool shows, when a value is far to the right', async () => {
+    const rows = ['<row r="1"><c r="XFD1"><v>1</v></c></row>'];
+    for (let n = 2; n <= 2000; n++) rows.push(`<row r="${n}"><c r="A${n}"><v>${n}</v></c></row>`);
+    const path = writeFile('wide.xlsx', buildZip(sheetWorkbook(rows.join(''), '')));
+    const result = await readTool(path);
+    expect(result.isError).toBe(false);
+    expect(Buffer.byteLength(result.text)).toBeLessThan(40 * 1024);
+    expect(result.text).toContain('bytes cut');
+  });
+});
+
 describe('document_read limits and formats', () => {
   it('refuses a part that declares 300 MB before it is read', async () => {
     const path = writeFile(

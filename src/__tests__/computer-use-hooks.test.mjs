@@ -1,16 +1,18 @@
 import { execFileSync } from 'node:child_process';
 import { Buffer } from 'node:buffer';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   TREE_BUDGET_BYTES,
   computerFailureNote,
   observeComputerResult,
   trimTree,
 } from '../../scripts/computer-observe.mjs';
+import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
+import { isComputerTool } from '../../scripts/lib/computer-use.mjs';
 
 const ROOT = process.cwd();
 const RUN_CJS = join(ROOT, 'scripts', 'run.cjs');
@@ -20,21 +22,36 @@ const FAILURE = join(ROOT, 'scripts', 'post-tool-use-failure.mjs');
 
 const CUA_TYPE = 'mcp__cua__type_text';
 const CUA_LAUNCH = 'mcp__cua__launch_app';
+const CUA_SET_VALUE = 'mcp__qwen-cua-driver__set_value';
+const CUA_PASTE = 'mcp__qwen-cua-driver__paste';
 const CUA_TREE = 'mcp__cua__get_window_state';
 const CUA_FAILURE = 'mcp__cua__get_window_state';
 // 'ghp_' followed by 36 characters: the shape of a GitHub token.
 const GITHUB_TOKEN = `ghp_${'0123456789abcdefghijklmnopqrstuvwxyz'}`;
 
 const FOCUS_ROW = 900;
-// A window snapshot of about 98 KB: a header line and one element line per row. The row FOCUS_ROW carries the focused field.
-const treeText = (rows = 1400) => {
+// A window snapshot of about 98 KB: a header line and one element line per row, in the driver's row shape (the role without
+// its AX prefix, the quoted label, then the bare fields such as `focused`). The row FOCUS_ROW carries the focused field.
+const treeText = (rows = 1400, row = (i) => `  - [${i}] Button "Button ${i} ${'x'.repeat(40)}"${i === FOCUS_ROW ? ' focused' : ''}`) => {
   const lines = [`window_id=7 pid=42 elements=${rows}`, ''];
-  for (let i = 0; i < rows; i++) {
-    lines.push(`  [${i}] <push button> "Button ${i} ${'x'.repeat(40)}"${i === FOCUS_ROW ? ' focused' : ''}`);
-  }
+  for (let i = 0; i < rows; i++) lines.push(row(i));
   return lines.join('\n');
 };
-const hasFocusedRow = (text) => text.split('\n').some(line => line.startsWith(`  [${FOCUS_ROW}] `) && line.endsWith(' focused'));
+const hasFocusedRow = (text) => text.split('\n').some(line => line.startsWith(`  - [${FOCUS_ROW}] `) && line.endsWith(' focused'));
+
+// Sets environment variables for one call and restores them after it.
+function withEnv(vars, run) {
+  const saved = Object.fromEntries(Object.keys(vars).map(key => [key, process.env[key]]));
+  Object.assign(process.env, vars);
+  try {
+    return run();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
 const bytes = (text) => Buffer.byteLength(text, 'utf8');
 
 // The variables the hooks read are reset, so a switch set by the developer's shell does not leak into a test.
@@ -118,6 +135,52 @@ describe('computer guard (PreToolUse, opt-in OMC_COMPUTER=1)', () => {
     const out = runThroughRunner(GUARD, preToolUse('mcp__github__type_text', { text: GITHUB_TOKEN }), on);
     expect(out.hookSpecificOutput).toBeUndefined();
   });
+
+  const denied = (tool, input) => runThroughRunner(GUARD, preToolUse(tool, input), on).hookSpecificOutput?.permissionDecision;
+
+  it('denies launch_app of a terminal named by display name, path or bundle id', () => {
+    expect(denied(CUA_LAUNCH, { name: 'Ghostty' })).toBe('deny');
+    expect(denied(CUA_LAUNCH, { name: 'Warp' })).toBe('deny');
+    expect(denied(CUA_LAUNCH, { name: '/usr/bin/bash' })).toBe('deny');
+    expect(denied(CUA_LAUNCH, { name: 'Safari', bundle_id: 'com.agilebits.onepassword7' })).toBe('deny');
+    expect(denied(CUA_LAUNCH, { name: 'Editor', launch_path: 'C:\\Program Files\\Windows Terminal\\wt.exe' })).toBe('deny');
+  });
+
+  it('denies launch_app of a password manager', () => {
+    expect(denied(CUA_LAUNCH, { name: 'Bitwarden' })).toBe('deny');
+    expect(denied(CUA_LAUNCH, { name: 'KeePassXC' })).toBe('deny');
+  });
+
+  it('does not deny an application whose name only contains a short terminal name', () => {
+    expect(denied(CUA_LAUNCH, { name: 'Footage' })).toBeUndefined();
+    expect(denied(CUA_LAUNCH, { name: 'Shell Script Editor' })).toBeUndefined();
+  });
+
+  it('denies a credential typed by set_value and by paste, not only by type_text', () => {
+    expect(denied(CUA_SET_VALUE, { app: 'Editor', element: 3, value: GITHUB_TOKEN })).toBe('deny');
+    expect(denied(CUA_PASTE, { app: 'Editor', text: GITHUB_TOKEN })).toBe('deny');
+    expect(denied(CUA_SET_VALUE, { app: 'Editor', element: 3, value: 'Quarterly report' })).toBeUndefined();
+  });
+});
+
+describe('computer-use tool names', () => {
+  it('counts a tool whose server segment contains cua, and not one that only has cua in its tool name', () => {
+    expect(isComputerTool('mcp__qwen-cua-driver__type_text')).toBe(true);
+    expect(isComputerTool('mcp__cua__get_window_state')).toBe(true);
+    expect(isComputerTool('mcp__my_cua__type_text')).toBe(true);
+    expect(isComputerTool('mcp__ops__evacuate_nodes')).toBe(false);
+    expect(isComputerTool('mcp__CUA__type_text')).toBe(false);
+    expect(isComputerTool('Bash')).toBe(false);
+  });
+
+  it('gives the PreToolUse hook the same matcher as the scripts use', () => {
+    const hooks = JSON.parse(readFileSync(join(ROOT, 'hooks', 'hooks.json'), 'utf-8')).hooks.PreToolUse;
+    const entry = hooks.find(item => item.hooks.some(hook => hook.args?.at(-1)?.endsWith('computer-guard.mjs')));
+    expect(entry.matcher).toBe('^mcp__(?:(?!__).)*cua');
+    for (const name of ['mcp__qwen-cua-driver__type_text', 'mcp__cua__x', 'mcp__ops__evacuate_nodes', 'Bash']) {
+      expect(new RegExp(entry.matcher).test(name), name).toBe(isComputerTool(name));
+    }
+  });
 });
 
 describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
@@ -164,18 +227,46 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
   });
 
   it('does not take a row for focused when the word is only in a label', () => {
-    const decoy = `  [1200] <push button> "focused report"`;
+    const decoy = '  - [1200] Button "focused report"';
     const lines = treeText().split('\n');
     lines[1200 + 2] = decoy;
     const cut = trimTree(lines.join('\n'), TREE_BUDGET_BYTES);
     expect(cut).not.toContain(decoy);
   });
+
+  it('keeps a focused row from the driver shape even when it falls after the cut, and says how to read the rest', () => {
+    const focusedLate = 1300;
+    const tree = treeText(1400, (i) => `  - [${i}] Button "Button ${i} ${'x'.repeat(40)}"${i === focusedLate ? ' focused' : ''}`);
+    const cut = trimTree(tree, TREE_BUDGET_BYTES);
+    expect(cut.split('\n').some(line => line.startsWith(`  - [${focusedLate}] `) && line.endsWith(' focused'))).toBe(true);
+    expect(cut).toContain('get_window_state again with query or max_elements');
+  });
 });
 
 describe('computer failure note (PostToolUseFailure, opt-in OMC_COMPUTER=1)', () => {
-  it('names a window that was not found and a missing permission', () => {
-    expect(computerFailureNote(CUA_FAILURE, '{"code":"window_not_found"}')).toContain('window was not found');
-    expect(computerFailureNote(CUA_FAILURE, '{"code":"accessibility_permission_denied"}')).toContain('permission was denied');
+  // The texts the qwen-cua-driver fork and the upstream driver return (packages/cua-driver window_target.rs, server.rs and
+  // trycua/cua get_window_state.rs).
+  it.each([
+    '{"code":"window_target_not_found","effect":"refused","pid":42,"candidates":[]}',
+    '{"code":"window_id_not_found","stale_pid_alive":true}',
+    '{"code":"px_window_not_found"}',
+    'Window target pid 42, window_id 7 is stale or no longer running; refresh list_windows.',
+  ])('names a window that was not found: %s', (error) => {
+    expect(computerFailureNote(CUA_FAILURE, error)).toContain('window was not found');
+  });
+
+  it.each([
+    '{"code":"permission_denied"}',
+    '{"code":"accessibility_permission_denied"}',
+    '{"code":"screen_recording_permission_denied"}',
+    '{"code":"tcc_permission_denied"}',
+    'Permission denied: Cua Driver refuses operations that target its own authorization process.',
+  ])('names a missing permission: %s', (error) => {
+    expect(computerFailureNote(CUA_FAILURE, error)).toContain('permission was denied');
+  });
+
+  it('does not name a window for a code that only starts with window', () => {
+    expect(computerFailureNote(CUA_FAILURE, '{"code":"window_id_required"}')).toBe('');
   });
 
   it('adds nothing for other errors and for tools that are not computer-use tools', () => {
@@ -196,5 +287,71 @@ describe('computer failure note (PostToolUseFailure, opt-in OMC_COMPUTER=1)', ()
     expect(on.hookSpecificOutput.additionalContext).toContain('window was not found');
     const off = runDirect(FAILURE, payload);
     expect(off.hookSpecificOutput.additionalContext).not.toContain('window was not found');
+  });
+
+  it('adds the note for the driver text of a stale window id', () => {
+    const payload = {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: CUA_FAILURE,
+      tool_input: { pid: 42, window_id: 7 },
+      tool_use_id: 'toolu_c3',
+      error: '{"code":"window_id_not_found","stale_pid_alive":true}',
+      is_interrupt: false,
+    };
+    const on = runDirect(FAILURE, payload, { OMC_COMPUTER: '1' });
+    expect(on.hookSpecificOutput.additionalContext).toContain('window was not found');
+  });
+});
+
+describe('composeToolOutput with the computer-use cut and the output masking', () => {
+  // A PostToolUse result of an MCP tool: the content array is the replacement (replacementValue in tool-output-redact.mjs).
+  const treeData = (text) => ({ tool_name: CUA_TREE, tool_response: { content: [{ type: 'text', text }] } });
+  const on = { OMC_COMPUTER: '1', OMC_REDACT_TOOL_OUTPUT: '1' };
+
+  it('cuts a tree over 12000 bytes and masks the token in the kept part', () => {
+    const tree = treeText(1400, (i) => (i === 0
+      ? `  - [0] Button "${GITHUB_TOKEN}"`
+      : `  - [${i}] Button "Button ${i} ${'x'.repeat(40)}"`));
+    const composed = withEnv(on, () => composeToolOutput(treeData(tree), 'message'));
+    const text = composed.updatedToolOutput[0].text;
+    expect(bytes(text)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(text).toContain('lines omitted');
+    expect(text).not.toContain(GITHUB_TOKEN);
+  });
+
+  it('masks a token in a short tree that needs no cut', () => {
+    const short = `window_id=7 pid=42 elements=1\n\n  - [0] Button "${GITHUB_TOKEN}"`;
+    const composed = withEnv(on, () => composeToolOutput(treeData(short), 'message'));
+    const text = composed.updatedToolOutput[0].text;
+    expect(text).not.toContain(GITHUB_TOKEN);
+    expect(text).not.toContain('lines omitted');
+  });
+
+  it('replaces the result with the cut tree when masking finds nothing to change', () => {
+    const composed = withEnv(on, () => composeToolOutput(treeData(treeText()), 'message'));
+    expect(bytes(composed.updatedToolOutput[0].text)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(composed.updatedToolOutput[0].text).toContain('lines omitted');
+  });
+
+  it('leaves a short tree without a token as it is', () => {
+    const composed = withEnv(on, () => composeToolOutput(treeData('window_id=7 pid=42 elements=1\n\n  - [0] Button "OK"'), 'message'));
+    expect(composed.updatedToolOutput).toBeUndefined();
+  });
+
+  it('adds the content rules text to the message and masks it', () => {
+    const commit = vi.fn();
+    const composed = withEnv({ OMC_REDACT_TOOL_OUTPUT: '1' }, () => composeToolOutput(
+      { tool_name: 'Bash', tool_response: 'ok' },
+      'message',
+      { contentRules: { text: `rule text ${GITHUB_TOKEN}`, commit } },
+    ));
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(composed.message).toContain('rule text');
+    expect(composed.message).not.toContain(GITHUB_TOKEN);
+  });
+
+  it('cuts the tree without OMC_REDACT_TOOL_OUTPUT too', () => {
+    const composed = withEnv({ OMC_COMPUTER: '1', OMC_REDACT_TOOL_OUTPUT: '' }, () => composeToolOutput(treeData(treeText()), 'message'));
+    expect(bytes(composed.updatedToolOutput[0].text)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
   });
 });
