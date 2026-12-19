@@ -136,6 +136,9 @@ describe("setOcPath", () => {
     [parseMd("---\nname: x\n---\n"), "oc://X.md/[frontmatter]/name/+added", "y", "not-writable"],
     [parseJsonc('{"plugins":{"github":"x"}}'), "oc://config/plugins/+github", '"y"', "unresolved"],
     [parseJsonc('{"items":[1,2]}'), "oc://config/items/+abc", "3", "type-mismatch"],
+    [parseJsonc('{"guild_id":123}'), "oc://ids.json/guild_id", "9007199254740993", "parse-error"],
+    [parseJsonc('{"ids":[1]}'), "oc://ids.json/ids/+", "9007199254740993", "parse-error"],
+    [parseJsonl('{"a":1}\n'), "oc://log/+", "9007199254740993", "parse-error"],
     [parseJsonl(""), "oc://log/+", "not json", "parse-error"],
     [parseJsonl('{"a":1}\n'), "oc://log/L1/+", "{}", "not-writable"],
     [parseJsonc("{}"), "oc://config/missing", "v", "unresolved"],
@@ -143,6 +146,7 @@ describe("setOcPath", () => {
 
   it.each([
     [parseJsonc('{ "limit": 1 }'), "oc://openclaw.json/limit", "1e999", "parse-error"],
+    [parseJsonc('{ "limit": 1 }'), "oc://openclaw.json/limit", "9007199254740993", "parse-error"],
     [parseYaml("name: x\n"), "oc://X.yaml/name", "{}", "not-writable"],
     [parseMd("---\nname: x\n---\n"), "oc://X.md/[frontmatter]/name", "{}", "not-writable"],
   ])("rejects invalid JSON-value replacement at %s %s", (ast, uri, value, reason) => {

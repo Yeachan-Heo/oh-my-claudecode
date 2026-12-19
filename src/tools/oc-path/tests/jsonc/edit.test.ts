@@ -195,6 +195,27 @@ describe("insertJsoncOcPath — bytes outside the inserted value are kept", () =
     expect(parse(r.raw, [], { allowTrailingComma: true })).toEqual({ x: { a: 1, b: 2 } });
   });
 
+  it("keeps a line comment on the member it follows when a member is appended", () => {
+    const raw = '{\n  "x": {\n    "a": 1, // about a\n    "b": 2  // about b\n  }\n}\n';
+    const r = insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/x"), "c", num(3));
+    expect(r.raw).toMatch(/"a": 1, \/\/ about a\s*\n/);
+    expect(r.raw).toMatch(/"b": 2,\s*\/\/ about b\s*\n\s*"c": 3\s*\n\s*\}/);
+    expect(parse(r.raw, [], { allowTrailingComma: true })).toEqual({ x: { a: 1, b: 2, c: 3 } });
+  });
+
+  it("keeps a line comment on the member before an insertion in the middle of an array", () => {
+    const raw = '{\n  "xs": [\n    1, // one\n    2 // two\n  ]\n}\n';
+    const r = insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/xs"), 1, num(3));
+    expect(r.raw).toMatch(/1, \/\/ one\s*\n\s*3,\s*\n\s*2 \/\/ two/);
+    expect(parse(r.raw, [], { allowTrailingComma: true })).toEqual({ xs: [1, 3, 2] });
+  });
+
+  it("puts an element inserted at index 0 on its own line when the first element has one", () => {
+    const raw = '{\n  "xs": [\n    1,\n    2\n  ]\n}';
+    const r = insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/xs"), 0, num(3));
+    expect(r.raw).toBe('{\n  "xs": [\n    3,\n    1,\n    2\n  ]\n}');
+  });
+
   it.each([
     [-1, [1, 2, 3]],
     [0, [3, 1, 2]],

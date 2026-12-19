@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { findOcPaths } from "../../find.js";
 import { parseJsonc } from "../../jsonc/parse.js";
 import { parseJsonl } from "../../jsonl/parse.js";
-import { parseMdItemKeyValue } from "../../parse.js";
+import { parseMd, parseMdItemKeyValue } from "../../parse.js";
 import { MAX_TRAVERSAL_DEPTH, OcPathError, formatOcPath, parseOcPath } from "../../oc-path.js";
 import { resolveOcPath, setOcPath } from "../../universal.js";
 
@@ -53,6 +53,15 @@ it.each([
 ] as const)("formatOcPath rejects invalid slots: %j", (path, error) => {
   expect(() => formatOcPath(path)).toThrow(error);
 });
+it("reads a Markdown frontmatter of 100,000 keys within 5 seconds when its YAML is invalid", () => {
+  const keys = Array.from({ length: 100_000 }, (_, i) => `k${i}:`);
+  const raw = ["---", ...keys, "x: [", "---", "", "## S", "- a: 1", ""].join("\n");
+  const start = performance.now();
+  const ast = parseMd(raw);
+  expect(performance.now() - start).toBeLessThan(5000);
+  expect(ast.frontmatter).toHaveLength(100_001);
+});
+
 it("rejects multibyte paths above MAX_PATH_LENGTH bytes", () => {
   const multibyteFile = "界".repeat(1400);
   const oversizedPath = `oc://${multibyteFile}`;

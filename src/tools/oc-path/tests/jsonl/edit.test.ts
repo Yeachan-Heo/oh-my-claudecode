@@ -108,6 +108,7 @@ describe("JSONL edits", () => {
     ["\n", "\n42\n"],
     ["\r\n", "\r\n42\r\n"],
     ['{ "id":9007199254740993 }', '{ "id":9007199254740993 }\n42'],
+    ['{"a":1}\r\n{"b":2}', '{"a":1}\r\n{"b":2}\r\n42'],
   ])("preserves prior bytes when appending after %j", (raw, expected) => {
     const next = appendJsonlOcPath(parseJsonl(raw), { kind: "number", value: 42 });
     expect(next.raw).toBe(expected);

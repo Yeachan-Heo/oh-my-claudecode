@@ -11,7 +11,8 @@ import * as maxmind from 'maxmind';
 import { buildAllTools } from '../../mcp/tool-registry.js';
 import { createIpLookupTool, type IpLookupToolOptions } from '../geoip-tools.js';
 import { isNonPublicAddress } from '../geoip/address.js';
-import type { FetchLike } from '../geoip/db.js';
+import { readGeoipConfig } from '../geoip/config.js';
+import type { FetchLike, MaxmindModule } from '../geoip/db.js';
 
 // 2026-12-18 12:00 UTC: the current release month is 2026-12, the previous one is 2026-11.
 const NOW = Date.UTC(2026, 11, 18, 12, 0, 0);
@@ -266,6 +267,8 @@ describe('ip_lookup address rules at the edges of each range', () => {
     'ff00::1',
     '::ffff:10.1.2.3',
     '::ffff:a01:203',
+    '0:0:0:0:0:ffff:10.0.0.1',
+    '0:0:0:0:0:ffff:127.0.0.1',
   ])('treats %s as non-public', (ip) => {
     expect(isNonPublicAddress(ip)).toBe(true);
   });
@@ -292,6 +295,8 @@ describe('ip_lookup address rules at the edges of each range', () => {
     'feff::1',
     '2001:db8::1',
     '::ffff:9.255.255.255',
+    '0:0:0:0:0:ffff:8.8.8.8',
+    '::1.2.3.4',
   ])('treats %s as public, so it reaches the database', (ip) => {
     expect(isNonPublicAddress(ip)).toBe(false);
   });
@@ -452,12 +457,102 @@ describe('ip_lookup download, cache and refresh', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it('refuses before any download when the maxmind package is missing, and writes nothing', async () => {
+    const fetchImpl = fetchStub(() => new Response(GZIPPED_FIXTURE));
+    const loadMaxmind = () => Promise.reject(new Error("Cannot find package 'maxmind'"));
+    const result = await tool({ fetchImpl, loadMaxmind }).handler({ ips: ['203.0.113.7'] });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('maxmind');
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(() => readdirSync(storeDir)).toThrow();
+  });
+
+  it('keeps one cache file per release template, so another source never reuses a copy', async () => {
+    const fetchImpl = fetchStub(() => new Response(GZIPPED_FIXTURE));
+    env = { OMC_GEOIP_DB_URL: 'https://mirror-a.test/a-{yyyy}-{mm}.mmdb.gz' };
+    await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] });
+    env = { OMC_GEOIP_DB_URL: 'https://mirror-b.test/b-{yyyy}-{mm}.mmdb.gz' };
+    await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(readdirSync(storeDir)).toHaveLength(2);
+  });
+
+  it.each([
+    ['exactly 30 days old', 30 * DAY_MS, 1],
+    ['one second short of 30 days', 30 * DAY_MS - 1000, 0],
+  ])('starts a refresh for a copy that is %s: %i call(s)', async (_label, age, calls) => {
+    await tool({ fetchImpl: fetchStub(() => new Response(GZIPPED_FIXTURE)) }).handler({ ips: ['203.0.113.7'] });
+    const cached = onlyCachedFile();
+    const modified = (NOW - age) / 1000;
+    utimesSync(cached, modified, modified);
+    const fetchImpl = fetchStub(() => new Response('', { status: 500 }));
+    const loadMaxmind = () => Promise.resolve(maxmind as unknown as MaxmindModule);
+    await tool({ fetchImpl, loadMaxmind }).handler({ ips: ['203.0.113.7'] });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(fetchImpl).toHaveBeenCalledTimes(calls);
+  });
+
+  it('retries a failed refresh of a stale copy once the hour has passed, and not before', async () => {
+    await tool({ fetchImpl: fetchStub(() => new Response(GZIPPED_FIXTURE)) }).handler({ ips: ['203.0.113.7'] });
+    const cached = onlyCachedFile();
+    const old = (NOW - 31 * DAY_MS) / 1000;
+    utimesSync(cached, old, old);
+    let clock = NOW;
+    const failing = fetchStub(() => new Response('', { status: 500 }));
+    const loadMaxmind = () => Promise.resolve(maxmind as unknown as MaxmindModule);
+    const lookup = tool({ fetchImpl: failing, loadMaxmind, now: () => clock });
+    await lookup.handler({ ips: ['203.0.113.7'] });
+    await vi.waitFor(() => expect(failing).toHaveBeenCalledTimes(1));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    clock = NOW + 59 * 60 * 1000;
+    await lookup.handler({ ips: ['203.0.113.7'] });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(failing).toHaveBeenCalledTimes(1);
+    clock = NOW + 61 * 60 * 1000;
+    await lookup.handler({ ips: ['203.0.113.7'] });
+    await vi.waitFor(() => expect(failing).toHaveBeenCalledTimes(2));
+  });
+
   it('says unavailable when no release is published and nothing is cached', async () => {
     const result = await tool({ fetchImpl: fetchStub(() => new Response('', { status: 404 })) }).handler({
       ips: ['203.0.113.7'],
     });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('unavailable');
+  });
+});
+
+describe('ip_lookup addresses that reach the database', () => {
+  it('looks up an IPv4-mapped address by its IPv4 part, and any other public address as it is', async () => {
+    const seen: string[] = [];
+    class RecordingReader {
+      get(ip: string) {
+        seen.push(ip);
+        return null;
+      }
+    }
+    const loadMaxmind = async () => ({ Reader: RecordingReader }) as unknown as MaxmindModule;
+    const ips = ['::ffff:203.0.113.7', '0:0:0:0:0:ffff:8.8.8.8', '2001:db8::1'];
+    const payload = payloadOf(await tool({ loadMaxmind }).handler({ ips }));
+    expect(seen).toEqual(['203.0.113.7', '8.8.8.8', '2001:db8::1']);
+    expect(payload.results.map((entry) => entry.status)).toEqual(['not-found', 'not-found', 'not-found']);
+  });
+});
+
+describe('ip_lookup settings', () => {
+  it.each([
+    [undefined, true],
+    [' ', true],
+    ['0', false],
+    [' 0 ', false],
+    ['no', true],
+  ])('reads OMC_GEOIP_DOWNLOAD %j as download %s', (value, download) => {
+    expect(readGeoipConfig({ OMC_GEOIP_DOWNLOAD: value }).download).toBe(download);
+  });
+
+  it('treats a blank OMC_GEOIP_DB as unset and trims a file path', () => {
+    expect(readGeoipConfig({ OMC_GEOIP_DB: '  ' }).dbPath).toBeUndefined();
+    expect(readGeoipConfig({ OMC_GEOIP_DB: ' /data/ip.mmdb ' }).dbPath).toBe('/data/ip.mmdb');
   });
 });
 

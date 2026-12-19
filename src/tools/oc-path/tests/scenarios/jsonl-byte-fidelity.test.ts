@@ -23,4 +23,12 @@ describe("jsonl byte-fidelity", () => {
     });
     expect(result.raw).toBe(expected);
   });
+
+  it("edits a field of the second CRLF line and keeps the line ending", () => {
+    const result = setJsonlOcPath(parseJsonl('{"a":1}\r\n{"b":2}\r\n'), parseOcPath("oc://events/L2/b"), {
+      kind: "number",
+      value: 3,
+    });
+    expect(result.raw).toBe('{"a":1}\r\n{"b":3}\r\n');
+  });
 });

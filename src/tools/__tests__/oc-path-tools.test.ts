@@ -315,6 +315,30 @@ describe('oc_path tool', () => {
     expect(textOf(result)).toContain('line 2');
   });
 
+  it('find lists a Markdown key that contains the masking marker instead of refusing the whole call', async () => {
+    writeFileSync(join(root, 'f.md'), '## Notes\n- ***Warning***: check disk\n- plain: x\n');
+    const result = await call({ action: 'find', address: 'oc://f.md/notes/*/*' });
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('***Warning***');
+    expect(textOf(result)).toMatch(/\/plain$/m);
+  });
+
+  it('set with valueJson fills a JSON null placeholder with a JSON value', async () => {
+    writeFileSync(join(root, 'cfg.json'), '{ "apiKey": null }\n');
+    const result = await call({ action: 'set', address: 'oc://cfg.json/apiKey', value: '"abc"', valueJson: true });
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(readFileSync(join(root, 'cfg.json'), 'utf8'))).toEqual({ apiKey: 'abc' });
+  });
+
+  it('find on a JSON object of 100,000 keys stays within 5 seconds and caps its output', async () => {
+    const entries = Array.from({ length: 100_000 }, (_, i) => `"k${i}": ${i}`);
+    writeFileSync(join(root, 'wide.json'), `{ ${entries.join(', ')} }\n`);
+    const start = performance.now();
+    const result = await call({ action: 'find', address: 'oc://wide.json/*' });
+    expect(performance.now() - start).toBeLessThan(5000);
+    expect(textOf(result)).toMatch(/\(100000 in wide\.json\)/);
+  });
+
   it('is absent from the registry unless the path group is enabled', () => {
     const names = (env: Record<string, string | undefined>) => buildAllTools(env).map((tool) => tool.name);
     expect(names({})).not.toContain('oc_path');
