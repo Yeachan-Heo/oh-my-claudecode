@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile } from './_helpers.mjs';
@@ -198,6 +198,30 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     expect(posts[0].body.requests[0].params.max_tokens).toBe(2048);
   });
 
+  it('retry refuses a failed item whose target was written by hand, sends nothing, and submits once the target is removed', async () => {
+    const task = await submitPlan('plan-retry-occupied.json', plan([
+      { id: 'x', source: 'a.md', target: 'out/rx.md' },
+      { id: 'y', source: 'b.md', target: 'out/ry.md' },
+    ]));
+    finish(lastBatch(), [
+      answer('x__1', 'X'),
+      { custom_id: 'y__1', result: { type: 'errored', error: { type: 'error', error: { type: 'api_error', message: 'boom' } } } },
+    ]);
+    await run(['collect', task, '--wait'], { cwd: project, env });
+    mkdirSync(join(project, 'out'), { recursive: true });
+    writeFileSync(join(project, 'out/ry.md'), 'HAND\n');
+    const before = postsOf(state).length;
+    const refused = await run(['retry', task], { cwd: project, env });
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain('out/ry.md');
+    expect(postsOf(state).length).toBe(before);
+
+    rmSync(join(project, 'out/ry.md'));
+    const out = await run(['retry', task], { cwd: project, env });
+    expect(out.status).toBe(0);
+    expect(postsOf(state).slice(before)).toHaveLength(1);
+  });
+
   it('an item id that is too long for the custom_id is refused before the network', async () => {
     const name = writePlan('plan-long.json', plan([{ id: 'x'.repeat(63), source: 'a.md', target: 'out/x.md' }]));
     const before = state.hits.length;
@@ -303,13 +327,27 @@ describe.skipIf(process.platform === 'win32')('batch engine, Anthropic Message B
     expect(readFileSync(join(project, 'conf/a.md'), 'utf8')).toBe('OTHER\n');
   });
 
-  it('a target created after the preview is held at collect and never overwritten', async () => {
+  it('a target created after the preview is held at collect and never overwritten; the stored answer is delivered once the target is free', async () => {
     const task = await submitPlan('plan-conflict.json', plan([{ id: 'a', source: 'a.md', target: 'conf/late.md' }]));
     writeFileSync(join(project, 'conf/late.md'), 'OTHER\n');
     finish(lastBatch(), [answer('a__1', 'NEW')]);
     const out = await run(['collect', task, '--wait'], { cwd: project, env });
     expect(out.stdout).toContain('target-conflict');
     expect(readFileSync(join(project, 'conf/late.md'), 'utf8')).toBe('OTHER\n');
+
+    // The target is still taken: retry writes nothing and keeps the answer held.
+    const before = postsOf(state).length;
+    const blocked = await run(['retry', task], { cwd: project, env });
+    expect(blocked.stdout).toContain('still held');
+    expect(readFileSync(join(project, 'conf/late.md'), 'utf8')).toBe('OTHER\n');
+
+    // Once the target is free, retry delivers the stored answer, without a new submission.
+    rmSync(join(project, 'conf/late.md'));
+    const freed = await run(['retry', task], { cwd: project, env });
+    expect(freed.status).toBe(0);
+    expect(freed.stdout).toContain('delivered from the stored answer');
+    expect(readFileSync(join(project, 'conf/late.md'), 'utf8')).toBe('NEW');
+    expect(postsOf(state).length).toBe(before);
   });
 
   it('a source changed after submission is held; retry resubmits it against the new source', async () => {
