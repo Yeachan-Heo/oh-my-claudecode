@@ -14,7 +14,7 @@
 // Signature: the command plus the error after normalization (uuid, hex, temporary paths, times, numbers replaced by markers, 160 characters),
 // stable between edits of the code.
 // Check run: a test, build, typecheck or lint command without a pipe, &&, || or ; (those mask the exit code).
-// State: <stateDir>/tasks/<key>/counter.json (key: OMC_PROVIDER_TASK_ID or session-<session_id>).
+// State: <stateDir>/tasks/<key>/counter.json (key: OMC_PROVIDER_TASK_ID or session-<session_id>); the question of a consultation is <stateDir>/rescue/<signature>.question.txt.
 // Events log: <stateDir>/rescue/rescue.jsonl (no command text and no secrets; the error line in a denial passes through mask).
 // Circuit breaker: three consecutive denials of this gate release it for the rest of the session (a breaker row, once). The park is final
 // and is not subject to the breaker.
@@ -147,17 +147,35 @@ function logEvent(env, input, name, sig, counter, exitCode) {
   } catch { /* a missing log does not stop the session */ }
 }
 
-// ---- rescue package (text of the hint and of the denial; the error line passes through mask, no secrets, no quotes and no shell markers: $, a backtick, a backslash, <, > and a pipe sign |) ----
+// ---- rescue package (text of the hint and of the denial; the error line passes through mask, no secrets) ----
 // The consultation command of the package, matching the advisor switches of the session (set by the lead, copied into the settings env block): with the
-// journal on the event parameter is required (--event test-failure --failure-no N), with the shaped input on the question needs the DECISION field.
-// The command the hook prescribes must pass the guard: the error line holds no marker of the two-expansion rule of provider-bash-guard.cjs and no pipe sign of its pipe rule,
-// and lineMasked (rescuePackage) removes every pipe sign from the error text, so the prescribed command holds no pipe sign whatever names the error text has.
+// journal on the event parameter is required (--event test-failure --failure-no N); with the shaped input the question has the DECISION field.
+// The question is not put in the command. The guard refuses a stop or environment word anywhere in the command text, quotes included, and the error line of a
+// check run often holds one ("Cannot set properties of undefined"). The question goes to a file in the state directory, and the command gives that file to the
+// advisor on stdin (the advisor reads its question from stdin when it gets no argument). The file name is the signature, which holds hex digits only.
+const QUESTION_FILE_UNSAFE = /["'$`\\<>|;&(){}\n\r]/; // characters that the redirect of the command or the guard's segment rule would read as syntax
+
+function consultationQuestion(sig, repeats, errorLine, env) {
+  return env.OMC_PROVIDER_ADVISOR_INPUT === '1'
+    ? `DECISION: how to get past a check run that keeps failing without progress (signature ${sig})\nTRIED: attempts without progress: ${repeats}\nTEST TAIL: ${errorLine}`
+    : `RESCUE: signature ${sig}, attempts without progress: ${repeats}, last error: ${errorLine}`;
+}
+
+function writeQuestion(sig, question, env) {
+  const dir = join(stateDir(env), 'rescue');
+  const file = join(dir, `${sig}.question.txt`);
+  if (QUESTION_FILE_UNSAFE.test(file)) return null;
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(file, `${question}\n`, { mode: 0o600 });
+  return file;
+}
+
 function consultationCommand(advisor, sig, repeats, lineMasked, env) {
   const flags = env.OMC_PROVIDER_ADVISOR_JOURNAL === '1' ? ` --event test-failure --failure-no ${Math.max(1, Number(repeats) || 1)}` : '';
-  const question = env.OMC_PROVIDER_ADVISOR_INPUT === '1'
-    ? `DECISION: how to get past a check run that keeps failing without progress (signature ${sig})\nTRIED: attempts without progress: ${repeats}\nTEST TAIL: ${lineMasked}`
-    : `RESCUE: signature ${sig}, attempts without progress: ${repeats}, last error: ${lineMasked}`;
-  return `${advisor}${flags} "${question}"`;
+  let file = null;
+  try { file = writeQuestion(sig, consultationQuestion(sig, repeats, lineMasked, env), env); } catch { file = null; }
+  if (file) return `${advisor}${flags} < "${file}"`;
+  return `${advisor}${flags} "${consultationQuestion(sig, repeats, 'no error text', env)}"`; // no question file: the question goes in the command without the error line
 }
 
 function rescuePackage(sig, repeats, line, state, p, advisor, env = process.env) {
