@@ -13,7 +13,7 @@
 // names it), its content never is.
 'use strict';
 const { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } = require('node:fs');
-const { dirname, join, resolve } = require('node:path');
+const { basename, dirname, join, resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 const { EXIT } = require('./lib/vocab.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -214,7 +214,7 @@ function addAccountKeys(profile, env, file) {
 // Removes the account keys and the guard hook from the copy, under the accounts state lock. Other keys and hooks stay.
 function removeAccountKeys(profile, env, file) {
   return withAccountsLock(statePath(profile, env, 'accounts'), () => {
-    writeCopy(file, settingsLib.removeAccountsSession(readCopy(file), GUARD_PATH));
+    writeCopy(file, settingsLib.removeAccountsSession(readCopy(file)));
     return true;
   });
 }
@@ -337,10 +337,13 @@ function run(argv, env, options) {
       if (!(options.enableInRunningSession ?? ENABLE_IN_RUNNING_SESSION)) {
         const session = selector();
         if (session === null) throw new UsageError('enable needs --session <id> in a terminal');
+        readCopy(file); // a missing copy is a usage error here, not a resume command that fails after the session ends
         const launcher = join(__dirname, 'provider-accounts-launch.cjs');
-        // The copy is named: the launcher rewrites it in place, so the resumed session keeps the user's settings (and no second copy or guard hook appears).
-        const resume = [`OMC_PROVIDER_PROFILE=${quote(profile.name)}`, quote(process.execPath), quote(launcher), '--resume', quote(session), '--settings', quote(file)].join(' ');
-        out(`the running session keeps its settings; resume it through the launcher:\n${resume}\n`);
+        // A named copy is given to the resume, so the resumed session keeps the user's settings. A session copy (session-<pid>.json) belongs to the start that wrote it
+        // and is removed when that start ends: the resumed session gets its own copy, so the command names none.
+        const resume = [`OMC_PROVIDER_PROFILE=${quote(profile.name)}`, quote(process.execPath), quote(launcher), '--resume', quote(session)];
+        if (!settingsLib.SESSION_COPY_NAME.test(basename(file))) resume.push('--settings', quote(file));
+        out(`the running session keeps its settings; resume it through the launcher:\n${resume.join(' ')}\n`);
         return EXIT.OK;
       }
       addAccountKeys(profile, env, file);

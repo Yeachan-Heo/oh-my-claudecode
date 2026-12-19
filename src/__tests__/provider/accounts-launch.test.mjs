@@ -3,7 +3,7 @@
 // The gateway is a stub process with the marker tokens and state files (the real server is covered by proxy-accounts.test.mjs).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { createRequire } from 'node:module';
@@ -272,6 +272,53 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       const settings = JSON.parse(readFileSync(copy, 'utf8'));
       expect(settings.env.SESSION_ROLE).toBe('lane');
       expect(settings.hooks.PreToolUse).toHaveLength(1);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(13) a session copy (session-<pid>.json) is not adopted through --settings: exit 2, claude not called, the copy is left alone', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const settingsDir = join(f.accountsDir, 'settings');
+      mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+      const copy = join(settingsDir, 'session-4242.json');
+      writeFileSync(copy, json({ env: { SESSION_ROLE: 'x' } }), { mode: 0o600 });
+      const r = f.run(['--bg', '--settings', copy, 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/session copy/);
+      expect(existsSync(copy)).toBe(true);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(14) a --settings copy named through a symlink of the settings directory is rewritten in place: no second copy', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const settingsDir = join(f.accountsDir, 'settings');
+      mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
+      const link = join(f.dir, 'settings-link');
+      symlinkSync(settingsDir, link);
+      writeFileSync(join(settingsDir, 'lane-copy.json'), json({ env: { SESSION_ROLE: 'lane' } }), { mode: 0o600 });
+      const r = f.run(['--bg', '--settings', join(link, 'lane-copy.json'), 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(readdirSync(settingsDir).sort()).toEqual(['lane-copy.json']);
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(15) a start without --settings names its settings copy on stderr, so enable can be given the copy', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toMatch(/settings copy .*session-\d+\.json/);
     } finally {
       await stub.stop();
     }
