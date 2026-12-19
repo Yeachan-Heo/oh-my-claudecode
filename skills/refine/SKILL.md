@@ -24,7 +24,7 @@ Run state lives in `.omc/artifacts/refine/<slug>-<timestamp>/`: `rubric.json`, `
 
 ## Steps
 
-**0. Profile and criteria.** Pick the profile and match its criterion names to the artifact's purpose. Criteria may change only here, before step 2 freezes them. Add a new criterion only when the profile misses a material requirement of the domain, and only with a source (URL and access date). Never add or move a criterion after seeing a score. Write one artifact-specific anchor per criterion for each score level.
+**0. Profile.** Pick the profile. Its criteria and weights are fixed in `references/rubrics.json`, and the script scores exactly those criteria under their shipped names. The script cannot take a new, renamed, removed or reordered criterion, and it refuses a score list that does not have one entry per criterion. Write one artifact-specific anchor per criterion for each score level. The critic uses the anchors; the script does not read them. Do not change the anchors after seeing a score.
 
 **1. Guards before the baseline.** Choose the checks that can really run: the repository's tests, link checks, rendering at desktop and narrow width, or a user-supplied acceptance command. Record in `guards.md` what was actually run and its result. A missing tool or unavailable source is `unverified`, never `pass`. Label human or model judgments as such.
 
@@ -34,7 +34,7 @@ Run state lives in `.omc/artifacts/refine/<slug>-<timestamp>/`: `rubric.json`, `
 node "${CLAUDE_PLUGIN_ROOT}/scripts/rubric-score.mjs" --run-dir <run-dir> --profile <profile> --scores '<json array, one entry per criterion>'
 ```
 
-Exit 4 (`rubric changed after baseline`) means the profile or its criteria differ from the frozen run. Stop and report it. Do not edit the rubric to make the run pass.
+Exit 0 means scored. Exit 1 is an unexpected failure, such as an unwritable run directory. Exit 2 is invalid input: unknown profile, `--scores` is not a JSON array, a score is not null or a number from 0 to 4, or the array does not have exactly one entry per criterion. Exit 2 writes no baseline; fix the `--scores` array and run the command again. Exit 4 (`rubric changed after baseline`) means the profile or its criteria differ from the frozen run. Stop and report it. Do not edit the rubric to make the run pass.
 
 **3. Fix the lowest criterion.** `oh-my-claudecode:executor` works on a copy in `round-N/`. It changes only what the lowest-scored criterion needs, starting with any criterion below 3. The copy is the only thing it edits.
 

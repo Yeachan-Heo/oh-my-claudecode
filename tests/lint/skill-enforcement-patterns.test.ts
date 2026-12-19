@@ -1,8 +1,8 @@
 /**
  * Lint for the shared enforcement-pattern reference (Iron Law, rationalization
  * table, terminal state). Skills that author or design skills must link the
- * reference, and every skill listed in SKILLS_WITH_PATTERNS may carry at most
- * one Iron Law block.
+ * reference, and every skill listed in SKILLS_WITH_PATTERNS must state its Iron
+ * Law and carry at most one Iron Law block.
  */
 
 import {
@@ -62,10 +62,15 @@ function countIronLawBlocks(text: string): number {
   return count;
 }
 
+// A listed skill must state its Iron Law and carry at most one Iron Law block.
 function ironLawErrors(root: string, skills: readonly string[]): string[] {
   return skills.flatMap((skill) => {
-    const count = countIronLawBlocks(readSkill(root, skill));
-    return count > 1 ? [`${skill}: ${count} Iron Law blocks, at most one`] : [];
+    const text = readSkill(root, skill);
+    const errors: string[] = [];
+    if (!/iron law/i.test(text)) errors.push(`${skill}: SKILL.md does not carry an Iron Law`);
+    const count = countIronLawBlocks(text);
+    if (count > 1) errors.push(`${skill}: ${count} Iron Law blocks, at most one`);
+    return errors;
   });
 }
 
