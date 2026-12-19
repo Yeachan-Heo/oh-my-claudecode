@@ -301,7 +301,7 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(settings.managedSettingsFile({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: '/fixture/managed.json' })).toBe('/fixture/managed.json');
     expect(settings.managedSettingsFile({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: '  ' })).toBe(documented); // a blank override is no override
   });
-  it('managedSettingsFiles: the base file, then every *.json file of the sibling managed-settings.d directory in name order; a missing directory holds none', () => {
+  it('managedSettingsFiles: the base file, then every *.json file of the sibling managed-settings.d directory in name order; hidden files and other names are not host files; a missing directory holds none', () => {
     const dir = join(tmp.dir, 'managed-drop-ins');
     const dropIns = join(dir, 'managed-settings.d');
     mkdirSync(dropIns, { recursive: true });
@@ -312,7 +312,6 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     const base = join(dir, 'managed-settings.json');
     expect(settings.managedSettingsFiles({ OMC_PROVIDER_MANAGED_SETTINGS_FILE: base })).toEqual([
       base,
-      join(dropIns, '.hidden.json'),
       join(dropIns, '00-security.json'),
       join(dropIns, '10-team.json'),
     ]);
