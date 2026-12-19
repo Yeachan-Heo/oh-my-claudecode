@@ -139,6 +139,8 @@ describe('every Node entry point hardens the Windows executable search', () => {
     }
     // Legacy installs copy templates/hooks/*.mjs to ~/.claude/hooks, and node runs each one directly.
     for (const name of readdirSync(join(ROOT, 'templates', 'hooks')).filter((n) => n.endsWith('.mjs'))) found.add(`templates/hooks/${name}`);
+    // The provider wrappers that spawn claude, git and powershell by bare name (slots.cjs, the git sweep of task).
+    for (const rel of ['scripts/provider/provider-launch.cjs', 'scripts/provider/provider-worker.cjs', 'scripts/provider/provider-task.cjs', 'scripts/provider/provider-slot-hold.cjs']) found.add(rel);
     found.add('scripts/run-provider-advisor.js'); // `omc ask` spawns it
     found.add('src/hud/index.ts'); // the HUD statusline wrapper imports dist/hud/index.js
     return [...found].sort();

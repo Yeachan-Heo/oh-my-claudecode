@@ -5,7 +5,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
@@ -927,6 +927,24 @@ describe('provider-task start and overlapping holders', () => {
     await waitFor(() => existsSync(report), 10000, 'the reader reports the set it returned');
     expect(JSON.parse(readFileSync(report, 'utf8')), 'the returned set names the holder of the fifo and the claim published during the read')
       .toEqual(expect.arrayContaining([holder.pid as number, claimer.pid as number]));
+  });
+  it('the Windows identity probe runs the system PowerShell by its absolute path, so a powershell planted in the cwd cannot run', () => {
+    // The probe is reached on win32 only when no procfs answers; a pid past pid_max has no /proc entry, so the probe runs.
+    const script = [
+      "Object.defineProperty(process, 'platform', { value: 'win32' });",
+      "const cp = require('node:child_process');",
+      'const calls = [];',
+      "cp.spawnSync = (cmd) => { calls.push(cmd); return { status: 0, stdout: '' }; };",
+      `const { startIdentities } = require(${JSON.stringify(SLOTS_LIB)});`,
+      'startIdentities([2000000000]);',
+      'process.stdout.write(JSON.stringify(calls));',
+    ].join('\n');
+    const res = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10000 });
+    expect(res.status, res.stderr).toBe(0);
+    const calls = JSON.parse(res.stdout) as string[];
+    expect(calls, 'one probe for the one pid').toHaveLength(1);
+    expect(win32.isAbsolute(calls[0]), `the probe is an absolute path, not the bare name: ${calls[0]}`).toBe(true);
+    expect(calls[0].toLowerCase(), 'the probe is the PowerShell executable').toMatch(/[\\/]powershell\.exe$/);
   });
   it('the read-only start check judges a slot identified by the platform probe by that identity', () => {
     // A slot file of a host without procfs carries a platform identity (ps on macOS); the start check must read it
