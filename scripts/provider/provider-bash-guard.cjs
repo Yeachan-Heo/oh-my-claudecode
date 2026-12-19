@@ -518,16 +518,29 @@ const commandStatements = (quoted) => {
       continue;
     }
     if (c === "'" || c === '"') { quote = c; continue; }
+    if (c === '&' && (quoted[i - 1] === '>' || quoted[i - 1] === '<' || quoted[i + 1] === '>')) { cur += c; continue; } // >& 2>&1 &>file: the & is part of a redirection
     if (/[()|&;\n`]/.test(c)) { out.push(cur); cur = ''; continue; }
     cur += c;
   }
   out.push(cur);
   return out.map((statement) => statement.replace(/["'\\]/g, ''));
 };
+// Words of a statement without its redirections: a word that starts with a redirection (2>f, >>f, &>f, 2>&1) is dropped, and a bare operator (>, 2>>,
+// >&) takes the next word with it as its target. A redirection does not change the command that runs, so `env > f` prints the environment like `env`.
+const REDIRECTION_WORD = /^(?:\d*|&)[<>]/;
+const REDIRECTION_OPERATOR = /^(?:\d*|&)[<>]+&?$/;
+const withoutRedirections = (words) => {
+  const out = [];
+  for (let i = 0; i < words.length; i += 1) {
+    if (REDIRECTION_OPERATOR.test(words[i])) { i += 1; continue; }
+    if (!REDIRECTION_WORD.test(words[i])) out.push(words[i]);
+  }
+  return out;
+};
 const credentialEnvHit = (plain, quoted) => {
   if (CREDENTIAL_ENV_TEXT.some((re) => re.test(plain))) return CREDENTIAL_ENV_MESSAGE;
   for (const statement of commandStatements(quoted)) {
-    const words = statement.trim().split(/\s+/).filter(Boolean);
+    const words = withoutRedirections(statement.trim().split(/\s+/).filter(Boolean));
     const at = words.findIndex((w) => !(isAssignment(w) || SHELL_WORDS.has(w) || SHELLS.has(base(w)) || (WRAPPERS.has(base(w)) && base(w) !== 'env') || w.startsWith('-') || /^\d+[smhd]?$/.test(w)));
     if (at < 0) continue;
     const name = base(words[at]).toLowerCase();
