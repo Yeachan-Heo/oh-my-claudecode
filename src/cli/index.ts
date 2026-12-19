@@ -54,6 +54,7 @@ import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { deliveryCheckCommand } from './commands/delivery.js';
+import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -65,6 +66,7 @@ import { plansCommand, plansCommandEnabled } from './commands/plans.js';
 import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
   teleportCommand,
   teleportListCommand,
@@ -1295,6 +1297,30 @@ capabilitiesCmd
   });
 
 /**
+ * Temp file command - tracked temp files under OMC_TEMP_CLEANUP
+ */
+const tmpCmd = program
+  .command('tmp')
+  .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
+
+const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
+for (const action of tmpActions) {
+  tmpCmd
+    .command(action)
+    .description(`${action} tracked temp files`)
+    .action(() => {
+      console.log(runTmpCommand(action, { cwd: process.cwd() }));
+    });
+}
+
+tmpCmd
+  .command('forget <path>')
+  .description('Stop tracking a file without deleting it')
+  .action((filePath: string) => {
+    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -1737,6 +1763,18 @@ program
   .addHelpText('after', `\n${ALIAS_RETIREMENT_HELP}`)
   .action(async (args: string[]) => {
     await aliasRetirementCommand(args ?? []);
+  });
+
+program
+  .command('toolprune')
+  .description('Propose and apply deny rules for tools this project never uses (OMC_TOOLPRUNE)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'toolprune subcommand arguments')
+  .addHelpText('after', `\n${TOOLPRUNE_HELP}`)
+  .action((args: string[]) => {
+    process.exitCode = toolpruneCommand(args ?? []);
   });
 
 /**
