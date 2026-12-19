@@ -7,6 +7,7 @@ import {
   addUnifiedMcpRegistryEntry,
   applyRegistryToClaudeSettings,
   getClaudeMcpConfigPath,
+  getUnifiedMcpRegistryEntry,
   getUnifiedMcpRegistryPath,
   getCodexConfigPath,
   inspectUnifiedMcpRegistrySync,
@@ -174,6 +175,17 @@ describe('unified MCP registry sync', () => {
       'acme-plain': { command: 'new' },
       other: { command: 'other' },
     });
+  });
+
+  it('reads one registry entry by name, and reports a missing name as undefined', () => {
+    const registryPath = join(testRoot, 'omc-config', 'mcp-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, JSON.stringify({ 'acme-plain': { command: 'acme-cmd' } }));
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+
+    expect(getUnifiedMcpRegistryEntry('acme-plain')).toEqual({ command: 'acme-cmd' });
+    expect(getUnifiedMcpRegistryEntry('missing')).toBeUndefined();
+    expect(getUnifiedMcpRegistryEntry('constructor')).toBeUndefined();
   });
 
   it.skipIf(process.platform === 'win32')('refuses a registry file that is not valid JSON and keeps its bytes', () => {
