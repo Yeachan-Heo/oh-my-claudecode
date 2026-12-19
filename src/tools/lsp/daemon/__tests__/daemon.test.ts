@@ -247,10 +247,14 @@ describe('LSP daemon server and client', () => {
     raw.send({ id: 'slow-1', method: 'call', tool: 'lsp_slow', args: {} });
     await until(() => held.release !== undefined);
     raw.send({ id: 'slow-1', method: 'cancel' });
+    // The daemon reads its input in order, so this reply proves the cancel was handled before the slow tool finishes.
+    raw.send({ id: 'hover-0', method: 'call', tool: 'lsp_hover', args: { file: '/work/a.ts' } });
+    expect((await raw.next()).id).toBe('hover-0');
+
     held.release?.({ content: [{ type: 'text', text: 'late' }] });
     raw.send({ id: 'hover-1', method: 'call', tool: 'lsp_hover', args: { file: '/work/a.ts' } });
 
-    // The first line after the cancel must be the hover reply: a delivered late result would arrive before it.
+    // A delivered late result would arrive before this reply.
     expect(await raw.next()).toEqual({
       id: 'hover-1',
       result: { content: [{ type: 'text', text: 'hover /work/a.ts' }] },
