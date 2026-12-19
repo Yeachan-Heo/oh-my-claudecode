@@ -139,7 +139,7 @@ describe('finalize verdict', () => {
   it('one evaluation runs git status at most once, however many commands it checks', async () => {
     const repo = makeRepo('git-calls');
     const omcRoot = join(repo, '.omc');
-    const commands = [0, 1, 2, 3].map((index) => ({ name: `check${index}`, run: 'true' }));
+    const commands = [0, 1, 2, 3].map((index) => ({ name: `check${index}`, run: 'true', lane: 'unit' }));
     await passAll(repo, omcRoot, commands);
     const shimDir = join(TMP, 'git-shim');
     mkdirSync(shimDir, { recursive: true });
