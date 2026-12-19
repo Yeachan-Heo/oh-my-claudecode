@@ -46,6 +46,10 @@ interface ZipSpec {
   flags?: number;
   /** Written in the central directory instead of the real uncompressed size. */
   centralSize?: number;
+  /** Written in the ZIP64 extra field instead of the real compressed size (needs zip64Sizes). */
+  centralCompressedSize?: number;
+  /** Written in the local header instead of the real compressed size. */
+  localCompressedSize?: number;
   /** Written in the central directory instead of the real method. */
   centralMethod?: number;
   /** Written in the local header instead of the name. */
@@ -56,10 +60,12 @@ interface ZipSpec {
   localSize?: number;
   /** Sizes go into a ZIP64 extra field of the central record; the 32-bit fields hold 0xFFFFFFFF. */
   zip64Sizes?: boolean;
+  /** The local header offset goes into the ZIP64 extra field of the central record; the 32-bit field holds 0xFFFFFFFF. */
+  zip64Offset?: boolean;
 }
 
 /** The ZIP64 end record, its locator, and an end record whose 16-bit and 32-bit fields are set to 0xFFFF / 0xFFFFFFFF. */
-function buildZip(specs: ZipSpec[], options: { zip64?: boolean } = {}): Buffer {
+function buildZip(specs: ZipSpec[], options: { zip64?: boolean; zip64EntriesOnDisk?: number } = {}): Buffer {
   const locals: Buffer[] = [];
   const centrals: Buffer[] = [];
   let offset = 0;
@@ -78,18 +84,21 @@ function buildZip(specs: ZipSpec[], options: { zip64?: boolean } = {}): Buffer {
     local.writeUInt16LE(flags, 6);
     local.writeUInt16LE(method, 8);
     local.writeUInt32LE(spec.localCrc ?? crc, 14);
-    local.writeUInt32LE(stored.length, 18);
+    local.writeUInt32LE(spec.localCompressedSize ?? stored.length, 18);
     local.writeUInt32LE(spec.localSize ?? raw.length, 22);
     local.writeUInt16LE(localName.length, 26);
     locals.push(local, localName, stored);
 
-    let extra = Buffer.alloc(0);
-    if (spec.zip64Sizes) {
-      extra = Buffer.alloc(20);
+    // The ZIP64 values in the order the reader takes them: size, compressed size, offset.
+    const zip64Values = [
+      ...(spec.zip64Sizes ? [raw.length, spec.centralCompressedSize ?? stored.length] : []),
+      ...(spec.zip64Offset ? [offset] : []),
+    ];
+    const extra = Buffer.alloc(zip64Values.length > 0 ? 4 + 8 * zip64Values.length : 0);
+    if (zip64Values.length > 0) {
       extra.writeUInt16LE(0x0001, 0);
-      extra.writeUInt16LE(16, 2);
-      extra.writeBigUInt64LE(BigInt(raw.length), 4);
-      extra.writeBigUInt64LE(BigInt(stored.length), 12);
+      extra.writeUInt16LE(8 * zip64Values.length, 2);
+      zip64Values.forEach((value, index) => extra.writeBigUInt64LE(BigInt(value), 4 + 8 * index));
     }
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014b50, 0);
@@ -102,7 +111,7 @@ function buildZip(specs: ZipSpec[], options: { zip64?: boolean } = {}): Buffer {
     central.writeUInt32LE(spec.zip64Sizes ? 0xffffffff : (spec.centralSize ?? raw.length), 24);
     central.writeUInt16LE(name.length, 28);
     central.writeUInt16LE(extra.length, 30);
-    central.writeUInt32LE(offset, 42);
+    central.writeUInt32LE(spec.zip64Offset ? 0xffffffff : offset, 42);
     centrals.push(central, name, extra);
 
     offset += 30 + localName.length + stored.length;
@@ -116,7 +125,7 @@ function buildZip(specs: ZipSpec[], options: { zip64?: boolean } = {}): Buffer {
     zip64End.writeBigUInt64LE(44n, 4);
     zip64End.writeUInt16LE(20, 12);
     zip64End.writeUInt16LE(20, 14);
-    zip64End.writeBigUInt64LE(BigInt(count), 24);
+    zip64End.writeBigUInt64LE(BigInt(options.zip64EntriesOnDisk ?? count), 24);
     zip64End.writeBigUInt64LE(BigInt(count), 32);
     zip64End.writeBigUInt64LE(BigInt(centralDirectory.length), 40);
     zip64End.writeBigUInt64LE(BigInt(offset), 48);
@@ -270,6 +279,37 @@ describe('archive_read on a zip archive', () => {
     const result = await readTool({ path: locked, entry: 'secret.txt' });
     expect(result.isError).toBe(true);
     expect(result.text).not.toContain('hidden');
+  });
+
+  it('refuses a ZIP64 compressed size the archive cannot hold, before it allocates a buffer for it', async () => {
+    // The data descriptor flag lets the local header leave the sizes at zero, so the central size is the only claim.
+    const oversized = writeArchive(
+      'oversized-compressed.zip',
+      buildZip([
+        {
+          name: 'data.bin',
+          data: 'x'.repeat(10),
+          flags: 8,
+          localCrc: 0,
+          localSize: 0,
+          localCompressedSize: 0,
+          zip64Sizes: true,
+          centralCompressedSize: 2 ** 50,
+        },
+      ]),
+    );
+    const result = await readTool({ path: oversized, entry: 'data.bin' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/Invalid ZIP archive/);
+  });
+
+  it('cuts an archive-controlled name to 120 characters in the error text', async () => {
+    const long = `../${'A'.repeat(5000)}`;
+    const climbing = writeArchive('long-climb.zip', buildZip([{ name: long, data: 'x' }]));
+    const result = await readTool({ path: climbing });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/climbs out of the archive/);
+    expect(result.text).not.toContain('A'.repeat(121));
   });
 
   it('returns only the size and the type of a binary entry', async () => {
@@ -492,6 +532,101 @@ describe('archive_read on zip archives: ZIP64 records and local headers', () => 
     const result = await readTool({ path: fake, entry: 'x.txt' });
     expect(result.isError).toBe(true);
     expect(result.text).toMatch(/does not match its size in the archive directory/);
+  });
+
+  it('refuses a deflated entry whose central and local sizes agree on a false size', async () => {
+    const fake = writeArchive(
+      'false-size-deflated.zip',
+      buildZip([{ name: 'x.txt', data: 'hello world', method: 8, centralSize: 5, localSize: 5 }]),
+    );
+    const result = await readTool({ path: fake, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match its size in the archive directory/);
+  });
+
+  it('reads an entry whose data descriptor flag leaves the CRC and sizes at zero in the local header', async () => {
+    const streamed = writeArchive(
+      'descriptor.zip',
+      buildZip([
+        {
+          name: 'streamed.txt',
+          data: 'written as it streams\n',
+          method: 8,
+          flags: 8,
+          localCrc: 0,
+          localSize: 0,
+          localCompressedSize: 0,
+        },
+      ]),
+    );
+    const result = await readTool({ path: streamed, entry: 'streamed.txt' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('written as it streams');
+  });
+
+  it('reads an entry whose local header holds 0xFFFFFFFF for its CRC and sizes', async () => {
+    const deferred = writeArchive(
+      'deferred.zip',
+      buildZip([
+        {
+          name: 'deferred.txt',
+          data: 'values follow in the directory\n',
+          localCrc: 0xffffffff,
+          localSize: 0xffffffff,
+          localCompressedSize: 0xffffffff,
+        },
+      ]),
+    );
+    const result = await readTool({ path: deferred, entry: 'deferred.txt' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('values follow in the directory');
+  });
+
+  it('reads an entry whose local header offset sits in its ZIP64 extra field', async () => {
+    const moved = writeArchive(
+      'zip64-offset.zip',
+      buildZip([
+        { name: 'first.txt', data: 'first\n' },
+        { name: 'second.txt', data: 'second entry\n', zip64Offset: true },
+      ]),
+    );
+    const result = await readTool({ path: moved, entry: 'second.txt' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('second entry');
+  });
+
+  it('refuses a ZIP64 end record whose entry count on disk differs from the total', async () => {
+    const conflicting = writeArchive(
+      'zip64-count.zip',
+      buildZip([{ name: 'a.txt', data: 'a\n' }], { zip64: true, zip64EntriesOnDisk: 2 }),
+    );
+    const result = await readTool({ path: conflicting });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/Invalid ZIP archive/);
+  });
+
+  it('refuses an archive with more than 8192 entries', async () => {
+    const many = writeArchive(
+      'too-many-entries.zip',
+      buildZip(Array.from({ length: 8193 }, (_, index) => ({ name: `f${index}.txt` }))),
+    );
+    const result = await readTool({ path: many });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/too many entries/);
+  });
+
+  it('reads an entry nested 48 levels deep', async () => {
+    const atLimit = writeArchive('depth-48.zip', buildZip([{ name: `${'d/'.repeat(47)}ok.txt`, data: 'at the limit\n' }]));
+    const result = await readTool({ path: atLimit, entry: `${'d/'.repeat(47)}ok.txt` });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('at the limit');
+  });
+
+  it('refuses an archive with an entry nested 49 levels deep', async () => {
+    const pastLimit = writeArchive('depth-49.zip', buildZip([{ name: `${'d/'.repeat(48)}too-deep.txt`, data: 'x\n' }]));
+    const result = await readTool({ path: pastLimit });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/nested too deeply/);
   });
 });
 
