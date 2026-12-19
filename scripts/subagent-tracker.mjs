@@ -128,7 +128,15 @@ async function main() {
       result = await processSubagentStart(data);
     } else if (action === 'stop') {
       try {
-        result = await handleSubagentStop(data);
+        // Content rules (OMC_CONTENT_RULES=1) decide first, the way the verdict gate does: a blocked stop is not recorded as completed
+        // by the tracker, and the completion gate does not count it. The module is loaded only with the switch on. A stop that the
+        // verdict gate blocks skips them: its block overwrites this output, so a content block decided here would be used up unseen.
+        let contentBlock = null;
+        if (process.env.OMC_CONTENT_RULES === '1' && verdictBlock?.decision !== 'block') {
+          const { stopContentBlock } = await import('./lib/content-rules.mjs');
+          contentBlock = await stopContentBlock(data);
+        }
+        result = contentBlock ?? await handleSubagentStop(data);
       } finally {
         // A blocked stop keeps the agent working, so its reservation stays; a failed stop still releases it.
         if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') await runAgentPool(data);
