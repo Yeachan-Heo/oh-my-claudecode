@@ -17,7 +17,10 @@ const OUTPUT_MAX_BYTES = 24 * 1024;
 const CLI_STDOUT_MAX_BYTES = 8 * 1024 * 1024;
 const SEARCH_LIMIT_DEFAULT = 10;
 const INSTALL_ADVICE =
-  'The codegraph CLI is not installed. Install it with: npm i -g @colbymchenry/codegraph, then run codegraph init in the project.';
+  'The codegraph CLI is not installed. Install it with: npm i -g @colbymchenry/codegraph, then run codegraph init in the project.' +
+  (process.platform === 'win32'
+    ? ' On Windows the CLI must be a native codegraph.exe: an npm .cmd shim cannot be started without a shell.'
+    : '');
 const INIT_ADVICE = 'CodeGraph is not initialized for this project. Run `codegraph init` in the project root.';
 
 const OPERATIONS = ['explore', 'search', 'callers', 'callees', 'impact', 'status'] as const;
@@ -31,7 +34,13 @@ const codegraphSchema = {
     .string()
     .optional()
     .describe('Query or question (explore, search), or symbol (callers, callees, impact). Unused by status.'),
-  limit: z.number().int().min(1).max(100).optional().describe('search: results, 1 to 100, default 10'),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(100)
+    .optional()
+    .describe('search: results, 1 to 100, default 10. callers, callees: results, 1 to 100, default 20 (the CLI default).'),
   maxFiles: z.number().int().min(1).max(100).optional().describe('explore: source files included, 1 to 100'),
 };
 
@@ -123,7 +132,9 @@ function buildArgs(op: Operation, target: string, input: CodegraphInput, cwd: st
     if (input.maxFiles !== undefined) args.push('--max-files', String(input.maxFiles));
     return args;
   }
-  return [op, target, '--json', '--path', cwd];
+  const args = [op, target, '--json'];
+  if ((op === 'callers' || op === 'callees') && input.limit !== undefined) args.push('--limit', String(input.limit));
+  return [...args, '--path', cwd];
 }
 
 function refLine(ref: CodeRef): string {
@@ -145,7 +156,10 @@ function render(op: Operation, target: string, stdout: string): string {
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    throw new Error(`codegraph ${op} returned output that is not JSON.`);
+    // The CLI prints plain text for some answers, for example a symbol it does not know. That text is the answer.
+    const text = stdout.trim();
+    if (text === '') throw new Error(`codegraph ${op} returned no output.`);
+    return text;
   }
   if (op === 'search') {
     if (!Array.isArray(parsed)) throw new Error('codegraph search returned no list of symbols.');
@@ -169,10 +183,16 @@ function render(op: Operation, target: string, stdout: string): string {
       return op === 'callers' ? `No callers found for "${symbol}".` : `"${symbol}" has no recorded callees.`;
     }
     const heading = op === 'callers' ? 'caller(s) of' : 'callee(s) of';
-    return [`${list.length} ${heading} "${symbol}":`, ...list.map(refLine)].join('\n');
+    // The CLI reports the full count and whether its limit cut the list; the count must not hide the cut.
+    const total = typeof data.total === 'number' ? data.total : list.length;
+    const partial = data.truncated === true || total > list.length;
+    const count = partial ? `${list.length} of ${total}` : String(list.length);
+    const note = partial ? ' The list is cut at the limit; pass a larger limit (max 100) to see more.' : '';
+    return [`${count} ${heading} "${symbol}":${note}`, ...list.map(refLine)].join('\n');
   }
   if (op === 'impact') {
-    const header = `Impact of changing "${String(data.symbol ?? target)}" (depth ${String(data.depth)}): ${String(data.nodeCount)} node(s), ${String(data.edgeCount)} edge(s) affected.`;
+    const cut = data.truncated === true ? ' The CLI stopped at its safety budget, so these counts are partial.' : '';
+    const header = `Impact of changing "${String(data.symbol ?? target)}" (depth ${String(data.depth)}): ${String(data.nodeCount)} node(s), ${String(data.edgeCount)} edge(s) affected.${cut}`;
     const affected = Array.isArray(data.affected) ? (data.affected as CodeRef[]) : [];
     return affected.length === 0 ? header : [header, 'Affected:', ...affected.map(refLine)].join('\n');
   }
