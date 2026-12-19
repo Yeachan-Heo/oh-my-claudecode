@@ -422,17 +422,24 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
+### Commands
+
+- `omc voice status`: switch, engine, chosen voice.
+- `omc voice list [limit]`: up to 50 voices, 12 by default.
+- `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`.
+
 ### Variables
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
 | `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
+| `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
 
 The speech engine runs without `OMC_*` variables and without credential variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`).
 
 ### Implementation
 
-- Modules: `src/voice/` (`tts.ts`).
+- Modules: `src/voice/` (`tts.ts`, `config.ts`, `voices.ts`); CLI: `src/cli/commands/voice.ts`.
 
 ## Jev Task-Size Configuration
 
