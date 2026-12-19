@@ -1106,11 +1106,11 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `what-did-i-get-done`     | Summarize authored commits over a period, grouped by theme                     | `/oh-my-claudecode:what-did-i-get-done`    |
 | `why`                     | Evidence-first investigation of why code is the way it is                      | `/oh-my-claudecode:why`                     |
 | `wiki`                    | Persistent markdown knowledge base that compounds across sessions              | `/oh-my-claudecode:wiki`                   |
+| `writer-memory`           | Retired in 5.0.0; stub points to `remember`                                    | `/oh-my-claudecode:writer-memory`           |
 
 
 ---
 
-| `writer-memory`           | Retired in 5.0.0; stub points to `remember`                                    | `/oh-my-claudecode:writer-memory`           |
 ## Slash Commands
 
 Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The plugin ships command files alongside the skill entrypoints listed above; the commands below list both surfaces. Compatibility keyword modes like `deep-analyze` and `tdd` are prompt-triggered behaviors, not standalone slash commands. OMC's manual compaction helper is plugin-scoped as `/oh-my-claudecode:compact`; bare `/compact` remains Claude Code's native command and is not shadowed by OMC. The helper preserves the user's note and instructs them to run bare `/compact`; OMC does not invoke native compaction itself because Claude Code's built-in `/compact` is not a prompt skill.
