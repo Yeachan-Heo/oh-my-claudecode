@@ -62,10 +62,10 @@ childProcess.spawnSync = function (command, args, options) {
   const result = spawnSync.call(this, command, args, options);
   if (command !== 'git' || args[0] !== '-C' || !args.includes('--git-path') || result.status !== 0) return result;
   const prefix = spawnSync('git', ['-C', args[1], 'rev-parse', '--show-prefix'], { encoding: 'utf8' }).stdout.trim();
-  const lines = result.stdout.split('\n');
+  const lines = result.stdout.split('\\n');
   const at = args.includes('--show-toplevel') ? 1 : 0;
   if (!path.isAbsolute(lines[at])) lines[at] = path.posix.normalize(path.posix.join(prefix, lines[at]));
-  result.stdout = lines.join('\n');
+  result.stdout = lines.join('\\n');
   return result;
 };
 `;
