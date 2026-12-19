@@ -1,10 +1,10 @@
 # Example for repositories that use oh-my-claudecode. It is not run by this repository.
 # Copy it to .github/workflows/ in your own repository and set ANTHROPIC_API_KEY as a repository secret.
 # The scan and fix jobs install the plugin before their model steps: `claude plugin marketplace add` with the release tag in
-# OMC_RELEASE_TAG, then `claude plugin install oh-my-claudecode@omc`. The tag must be a release that ships repo-hygiene;
-# v5.21.0 predates it, so bump OMC_RELEASE_TAG to the first release that includes it. Without the plugin, the
-# /oh-my-claudecode:repo-hygiene prompts run as plain text. The install syntax is the one README.md documents; the
-# marketplace name `omc` is from .claude-plugin/marketplace.json.
+# OMC_RELEASE_TAG, then `claude plugin install oh-my-claudecode@omc`. Each install step then stops the job (exit 1) when the
+# installed plugin has no skills/repo-hygiene/SKILL.md, so the prompts never run as plain text. No release tag ships
+# repo-hygiene yet: v5.21.0 and v5.22.0 do not contain it. Bump OMC_RELEASE_TAG to the first release that does.
+# The install syntax is the one README.md documents; the marketplace name `omc` is from .claude-plugin/marketplace.json.
 #
 # Three jobs keep the write token away from the model:
 #   scan    reads the repository, writes findings; no write scope.
@@ -35,11 +35,16 @@ jobs:
         run: npm install -g @anthropic-ai/claude-code
       - name: Install the oh-my-claudecode plugin at the release tag
         env:
-          OMC_RELEASE_TAG: v5.21.0
+          OMC_RELEASE_TAG: v5.22.0
         run: |
           set -euo pipefail
           claude plugin marketplace add https://github.com/Yeachan-Heo/oh-my-claudecode#${OMC_RELEASE_TAG}
           claude plugin install oh-my-claudecode@omc
+          # Fail closed: without this skill the prompts below would run as plain text.
+          if [ -z "$(find "$HOME/.claude" -path '*/skills/repo-hygiene/SKILL.md' -print -quit)" ]; then
+            echo "oh-my-claudecode ${OMC_RELEASE_TAG} has no repo-hygiene skill; set OMC_RELEASE_TAG to a release that ships it" >&2
+            exit 1
+          fi
       - name: Scan phase (read-only, no GitHub credentials)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -101,11 +106,16 @@ jobs:
         run: npm install -g @anthropic-ai/claude-code
       - name: Install the oh-my-claudecode plugin at the release tag
         env:
-          OMC_RELEASE_TAG: v5.21.0
+          OMC_RELEASE_TAG: v5.22.0
         run: |
           set -euo pipefail
           claude plugin marketplace add https://github.com/Yeachan-Heo/oh-my-claudecode#${OMC_RELEASE_TAG}
           claude plugin install oh-my-claudecode@omc
+          # Fail closed: without this skill the prompts below would run as plain text.
+          if [ -z "$(find "$HOME/.claude" -path '*/skills/repo-hygiene/SKILL.md' -print -quit)" ]; then
+            echo "oh-my-claudecode ${OMC_RELEASE_TAG} has no repo-hygiene skill; set OMC_RELEASE_TAG to a release that ships it" >&2
+            exit 1
+          fi
       - name: Create the fix branch
         id: branch
         run: |
@@ -152,6 +162,22 @@ jobs:
             ${{ runner.temp }}/hygiene/pr-title.txt
             ${{ runner.temp }}/hygiene/pr-body.md
           if-no-files-found: error
+      - name: Show the fix findings, including the ones not committed
+        if: always()
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          if [ -f "$WORKDIR/findings.json" ]; then
+            { echo "## Repo hygiene fix findings (fixes and reportOnly, with statuses)"; echo; echo '```json'; cat "$WORKDIR/findings.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the fix findings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hygiene-fix-findings
+          path: ${{ runner.temp }}/hygiene/findings.json
+          if-no-files-found: warn
 
   publish:
     needs: fix

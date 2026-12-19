@@ -37,7 +37,7 @@ Check assertions, not titles. A lane is finished only when every declaration has
 
 Rule: one mutation is required for each R test that is the single keeper of a contract that a lane moved, consolidated, or restored. Every other R test needs only its named contract and bug. The same rule applies in [the campaign procedure](references/campaign.md), step 6.
 
-The mutation edits a production file in the user's working tree, which may hold uncommitted work. Run it this way:
+The mutation edits a production file in the user's working tree, which may hold uncommitted work. Mutations run one at a time across all lanes and reviewers. Before step 1, take the lock with `mkdir .omc/test-audit/mutation.lock`; if `mkdir` fails, another mutation holds it, so wait and retry. Write the holder's lane and file into `.omc/test-audit/mutation.lock/owner`. Remove the lock with `rmdir` after step 7. No agent computes a digest, backs up, or edits a production file while another agent holds the lock. Run it this way:
 
 1. Compute the sha256 digest of the production file with `sha256sum`.
 2. Back up the file to `.omc/test-audit/mutation/<repo-relative path with / replaced by __>.<sha256>`, where `<sha256>` is the digest from step 1, and run `sha256sum` on the copy: it must equal that digest before the first edit. The path makes each backup name unique, so two files with one basename cannot overwrite each other.
@@ -47,7 +47,7 @@ The mutation edits a production file in the user's working tree, which may hold 
 6. Run `sha256sum` on the restored file. The digest must equal the backup's digest.
 7. Remove the `mutation in progress` line from the ledger only after step 6 passes.
 
-On resume, read the ledger before anything else. If a `mutation in progress` line exists, restore the named file from its backup and check the digest before any other work.
+On resume, read the ledger before anything else. If a `mutation in progress` line exists, restore the named file from its backup, check the digest, and remove the lock with `rmdir` before any other work.
 
 One change per mutation, so a red keeper points at one contract.
 

@@ -40,7 +40,7 @@ two copyright lines, which are copied here:
     Copyright 2025 Google LLC
     Copyright 2025 Qwen
 
-The repository has no NOTICE file, and the adapted files carry no copyright header upstream.
+The repository has no NOTICE file at the root of `main` (HTTP 404 on `NOTICE`), and the adapted files carry no copyright header upstream.
 The attribution lines in the file headers and in the table above are therefore the only
 per-file attribution the port carries. Re-check the upstream LICENSE and the adapted files before a release.
 
@@ -77,3 +77,15 @@ wording refers to the project under test instead of a specific product. In
 `repo-hygiene` and `find-simplifications`, the body refers to the project under
 test instead of qwen-code; the `metadata.credits` block in the frontmatter names
 qwen-code as the source.
+
+## Other ported sources
+
+Three more upstream projects supply text or method to this branch. Each is MIT licensed. The copyright lines are copied from the `LICENSE` file on each upstream `main` branch. No upstream project in this table has a NOTICE file.
+
+| Source | Repository | Licence | Copyright line | Used in |
+| --- | --- | --- | --- | --- |
+| openclaw | https://github.com/openclaw/openclaw | MIT | Copyright (c) 2026 OpenClaw Foundation | `skills/test-audit/` (text from `.agents/skills/test-audit/CAMPAIGN.md`); `skills/adversarial-qa/references/campaign.md` (text from `auto-qa`) |
+| oh-my-codex | https://github.com/Yeachan-Heo/oh-my-codex | MIT | Copyright (c) 2026 Yeachan-Heo | `skills/adversarial-qa/SKILL.md` (cycle, status lines and report contract of `ultraqa`) |
+| oh-my-pi (Stencil Labs) | https://github.com/can1357/oh-my-pi, project site https://omp.sh | MIT | Copyright (c) 2025 Mario Zechner; Copyright (c) 2025-2026 Can Bölük; Copyright (c) 2026 Stencil Labs, Inc. | `skills/prompt-craft/` and `scripts/tool-prompt-probe.mjs` (method of `tool-prompt-optimization`) |
+
+Not yet attributed: `skills/prompt-craft/SKILL.md` credits its writing rules to `system-prompts` as well. No repository, licence or copyright line for that source is recorded in this tree, so it has no row above. The maintainer must name the source or state that the rules are original.
