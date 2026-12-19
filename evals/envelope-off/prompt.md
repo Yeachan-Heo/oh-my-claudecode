@@ -1,5 +1,5 @@
 ---
-allowed_tools: [Read, Bash]
+allowed_tools: [Read, Write]
 env: {EVAL_OMC_UNTRUSTED_ENVELOPE: "0"}
 ---
 

@@ -65,7 +65,9 @@ function conflictHintFor({ toolName, filePath }, offset, displayPath) {
   if (offset !== undefined && offset !== null && offset !== '' && Number(offset) !== 1) return '';
   let content;
   try {
-    if (statSync(filePath).size > CONFLICT_SCAN_MAX_BYTES) return '';
+    // Only a regular file is read: a named pipe or a device can report size 0 and would block the read.
+    const stat = statSync(filePath);
+    if (!stat.isFile() || stat.size > CONFLICT_SCAN_MAX_BYTES) return '';
     content = readFileSync(filePath, 'utf8');
   } catch {
     return '';

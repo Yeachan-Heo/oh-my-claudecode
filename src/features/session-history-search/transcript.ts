@@ -69,8 +69,14 @@ export function listSessionTranscripts(scope: TranscriptScope): SessionTranscrip
       ? buildAllProjectTargets()
       : unknownScope(scope.project);
   return targets
-    .filter((target) => target.sourceType === 'project-transcript' && target.filePath.endsWith('.jsonl'))
+    .filter((target) => target.sourceType === 'project-transcript' && isSessionTranscript(target.filePath))
     .map((target) => ({ sessionId: basename(target.filePath, '.jsonl'), file: target.filePath }));
+}
+
+// A session is one <session id>.jsonl directly in the project directory. The subagent transcripts of a session
+// (<session id>/subagents/agent-*.jsonl, read by loadTranscript with their session) are not sessions of their own.
+function isSessionTranscript(file: string): boolean {
+  return file.endsWith('.jsonl') && basename(dirname(file)) !== 'subagents' && !basename(file).startsWith('agent-');
 }
 
 export function lookupSession(sessionId: string, scope: TranscriptScope): Lookup {
@@ -138,21 +144,19 @@ export function groupRecords(entries: TranscriptEntry[]): TranscriptRecord[] {
   return records;
 }
 
-// Content key of a record: a user row by its time and content, an assistant row by its tool call ids and its text.
-// A compaction boundary has no key.
+// Content key of a record: its time, its tool call ids and its text. A replayed row keeps its time, so a second answer with
+// the same text at another time is a new row. A compaction boundary has no key.
 function recordKey(record: TranscriptRecord): string | null {
   const first = record.entries[0];
   if (first.kind === 'compaction') return null;
   const ids = record.entries.map((entry) => entry.toolUseId ?? '').join('\u0001');
   const texts = record.entries.map((entry) => entry.text ?? '').join('\u0001');
-  const material = first.role === 'user'
-    ? ['user', record.ts ?? '', ids, texts]
-    : ['assistant', ids, texts];
+  const material = [first.role === 'user' ? 'user' : 'assistant', record.ts ?? '', ids, texts];
   return createHash('sha256').update(material.join('\u0002')).digest('hex');
 }
 
-// Rows after a compaction boundary (or after a resumed session) that repeat a row from before it are left out.
-// Only rows seen before the boundary count as repeats; a row repeated after it is kept.
+// Rows after a compaction boundary that repeat a row already kept before it are left out. Every kept row counts as seen,
+// so a row replayed after a second boundary is dropped too. A row first seen after a boundary is kept.
 export function dropRepeatedRows(records: TranscriptRecord[]): TranscriptRecord[] {
   const seen = new Set<string>();
   const kept: TranscriptRecord[] = [];
@@ -168,11 +172,8 @@ export function dropRepeatedRows(records: TranscriptRecord[]): TranscriptRecord[
       kept.push(record);
       continue;
     }
-    if (!afterBoundary) {
-      seen.add(key);
-    } else if (seen.has(key)) {
-      continue;
-    }
+    if (afterBoundary && seen.has(key)) continue;
+    seen.add(key);
     kept.push(record);
   }
   return kept;

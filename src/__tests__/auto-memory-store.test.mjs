@@ -113,6 +113,17 @@ describe('auto memory store: lease', () => {
   });
 });
 
+describe('auto memory store: registry', () => {
+  it('keeps the registry entries another rebuild wrote when this rebuild writes its own', async () => {
+    const { readJobs, writeJobs } = await import(STORE_URL);
+    const dir = join(root, 'jobs-merge');
+    mkdirSync(dir, { recursive: true });
+    writeJobs(dir, { a: { mtimeMs: 1, state: 'done', at: 1 } });
+    writeJobs(dir, { b: { mtimeMs: 2, state: 'failed', at: 2 } });
+    expect(Object.keys(readJobs(dir)).sort()).toEqual(['a', 'b']);
+  });
+});
+
 describe('auto memory store: one store per project', () => {
   it('gives two sibling repositories under one workspace marker their own stores', async () => {
     const { autoMemoryDir } = await import(STORE_URL);

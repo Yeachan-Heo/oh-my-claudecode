@@ -1,5 +1,5 @@
 import { usageOf, type SessionUsage, type UsageTotals } from './usage.js';
-import { timeOf, type TranscriptRecord } from './transcript.js';
+import type { TranscriptRecord } from './transcript.js';
 import { turnsOf } from './turns.js';
 
 export interface SessionSummary {
@@ -29,8 +29,9 @@ export function summarize(sessionId: string, records: TranscriptRecord[]): Sessi
   let first = Number.POSITIVE_INFINITY;
   let last = Number.NEGATIVE_INFINITY;
   for (const record of records) {
-    if (record.ts !== null) {
-      const time = timeOf(record.ts);
+    // A timestamp that does not parse is left out of the span; timeOf's 0 is only for sorting.
+    const time = record.ts === null ? Number.NaN : Date.parse(record.ts);
+    if (Number.isFinite(time)) {
       first = Math.min(first, time);
       last = Math.max(last, time);
     }

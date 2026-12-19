@@ -1,12 +1,12 @@
 // Store of the autonomous project memory (OMC_AUTO_MEMORY=1). One directory per project holds the extracts of earlier
 // sessions (raw/), the summary that the session start reads (memory_summary.md, MEMORY.md), skill drafts (skills/) and the
 // registry of the sessions read so far (jobs.json).
-// Directory rule: <omcRoot>/auto-memory/ for a directory inside a git repository (omcRoot is the repository's .omc);
-// <omcRoot>/auto-memory/<name>-<sha256(realpath) first 16 hex characters>/ for a directory without git.
+// Directory rule: <omcRoot>/auto-memory/<name>-<sha256(realpath) first 16 hex characters>/ for every project directory. The
+// hash keeps two projects that share one omcRoot apart, for example the sibling repositories of a workspace.
 // projectMemoryRootOf follows resolveProjectMemoryRoot (src/hooks/project-memory/root.ts): a git or workspace directory keeps
 // its own path, any other directory uses the nearest project marker, or itself when there is none.
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 
@@ -49,10 +49,8 @@ export function projectMemoryRootOf(cwd) {
 }
 
 export function autoMemoryDir(omcRoot, memoryRoot) {
-  const base = join(omcRoot, 'auto-memory');
-  if (hasAncestor(memoryRoot, '.git')) return base;
   const hash = createHash('sha256').update(realPathOf(memoryRoot)).digest('hex').slice(0, 16);
-  return join(base, `${basename(resolve(memoryRoot)).replace(/[^A-Za-z0-9_-]/g, '_')}-${hash}`);
+  return join(omcRoot, 'auto-memory', `${basename(resolve(memoryRoot)).replace(/[^A-Za-z0-9_-]/g, '_')}-${hash}`);
 }
 
 // The summary text of the store, or '' when there is none.
@@ -74,8 +72,10 @@ export function readJobs(dir) {
   }
 }
 
+// Writes the registry, merged by session id with the file as it is now: a session that another rebuild registered meanwhile
+// keeps its entry, and the sessions of this rebuild take their new entries.
 export function writeJobs(dir, jobs) {
-  atomicWriteFileSync(join(dir, 'jobs.json'), `${JSON.stringify(jobs, null, 2)}\n`);
+  atomicWriteFileSync(join(dir, 'jobs.json'), `${JSON.stringify({ ...readJobs(dir), ...jobs }, null, 2)}\n`);
 }
 
 // A new owner id for the lease of one process.
@@ -92,43 +92,76 @@ function readLease(file) {
   }
 }
 
-// Takes the lease of the store for LEASE_TTL_MS and returns true, or returns false while another owner holds a lease that is
-// not past its term. O_EXCL lets one of two simultaneous callers create the file; a lease past its term (or unreadable) is taken over.
+// A lock that is older than this was left by a process that died while it held the lock.
+const LOCK_STALE_MS = 10 * 1000;
+
+// Runs `decide` while holding the lock of the lease file. The lock is a directory: mkdir is atomic, so one caller at a time
+// reads and writes the lease. A caller that finds the lock held gets null and decides nothing.
+function withLeaseLock(dir, decide) {
+  const lock = join(dir, 'lease.lock');
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      mkdirSync(lock);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      try {
+        if (Date.now() - statSync(lock).mtimeMs < LOCK_STALE_MS) return null;
+        rmdirSync(lock);
+      } catch (staleError) {
+        if (staleError.code !== 'ENOENT') throw staleError;
+      }
+      continue;
+    }
+    try {
+      return decide();
+    } finally {
+      rmdirSync(lock);
+    }
+  }
+  return null;
+}
+
+// Writes the lease atomically: a reader sees the old lease or the new one, never a partly written file.
+function writeLease(file, owner, expiresAt) {
+  atomicWriteFileSync(file, `${JSON.stringify({ owner, expiresAt })}\n`);
+}
+
+// Takes the lease of the store for LEASE_TTL_MS and returns true. Returns false while another owner holds a lease that is not
+// past its term, and while another caller holds the lock of the lease file. A lease past its term, or one that cannot be read,
+// is taken over.
 export function acquireLease(dir, owner, now = Date.now()) {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, 'lease.json');
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = openSync(file, 'wx');
-      try {
-        writeSync(fd, `${JSON.stringify({ owner, expiresAt: now + LEASE_TTL_MS })}\n`);
-      } finally {
-        closeSync(fd);
-      }
-      return true;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
+  return withLeaseLock(dir, () => {
     const current = readLease(file);
-    if (current && current.expiresAt > now) return false;
-    try {
-      unlinkSync(file);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-  }
-  return false;
+    if (current && current.owner !== owner && current.expiresAt > now) return false;
+    writeLease(file, owner, now + LEASE_TTL_MS);
+    return true;
+  }) === true;
+}
+
+// Gives the term of the lease of `owner` a new LEASE_TTL_MS, so a long rebuild keeps the store. Returns false when the lease is
+// not this owner's (it expired and was taken over) or when the lock is held: the caller then goes on without renewing.
+export function renewLease(dir, owner, now = Date.now()) {
+  const file = join(dir, 'lease.json');
+  return withLeaseLock(dir, () => {
+    if (readLease(file)?.owner !== owner) return false;
+    writeLease(file, owner, now + LEASE_TTL_MS);
+    return true;
+  }) === true;
 }
 
 // Gives the lease up; a lease of another owner stays.
 export function releaseLease(dir, owner) {
   const file = join(dir, 'lease.json');
-  if (readLease(file)?.owner !== owner) return;
-  try {
-    unlinkSync(file);
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
+  withLeaseLock(dir, () => {
+    if (readLease(file)?.owner !== owner) return;
+    try {
+      unlinkSync(file);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  });
 }
 
 // Cuts text to max characters at a line boundary (the text after the last line break that fits).

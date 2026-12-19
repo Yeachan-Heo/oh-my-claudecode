@@ -5,7 +5,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, fchmodSync, fsyncSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, fchmodSync, fsyncSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { z } from 'zod';
 import { scanConflictLines, type ConflictBlock } from '../../scripts/lib/conflict-scan.mjs';
@@ -92,7 +92,9 @@ function contentLines(content: string, block: ConflictBlock): string[] {
 
 /**
  * Write `text` to `file` through a temporary file in the same directory, renamed over `file`. The temporary file gets the
- * mode of `file` (the open mode is reduced by the umask, so the mode is set again on the descriptor).
+ * mode of `file` (the open mode is reduced by the umask, so the mode is set again on the descriptor). The rename replaces the
+ * file's inode: hard links to the file keep the old content, and the owner and extended attributes of the file are not kept.
+ * A temporary file is removed when the write or the rename fails.
  */
 function writeKeepingMode(file: string, text: string): void {
   const mode = statSync(file).mode & 0o7777;
@@ -108,7 +110,12 @@ function writeKeepingMode(file: string, text: string): void {
     throw error;
   }
   closeSync(fd);
-  renameSync(temp, file);
+  try {
+    renameSync(temp, file);
+  } catch (error) {
+    unlinkSync(temp);
+    throw error;
+  }
 }
 
 const conflictListSchema = {
@@ -169,7 +176,16 @@ export const conflictResolveTool = {
       const stat = statSync(file);
       if (!stat.isFile()) return fail(`${args.path} is not a regular file.`);
       if (stat.size > SCAN_MAX_BYTES) return fail(`${args.path} is larger than 10 MB; conflict_resolve does not rewrite it.`);
-      const raw = readFileSync(file, 'utf8');
+      const bytes = readFileSync(file);
+      const raw = bytes.toString('utf8');
+      // Text that is not valid UTF-8 would come back with U+FFFD in place of each undecodable byte: refuse it instead.
+      if (!Buffer.from(raw, 'utf8').equals(bytes)) return fail(`${args.path} is not valid UTF-8; conflict_resolve refuses to rewrite it.`);
+      // The rewrite replaces the file, so a file the process cannot write is refused before anything is written.
+      try {
+        accessSync(file, constants.W_OK);
+      } catch {
+        return fail(`${args.path} is read-only; conflict_resolve does not change it.`);
+      }
       const lines = scanLines(raw);
       const block = scanConflictLines(lines, 1)[args.block - 1];
       if (!block) return fail(`No conflict block ${args.block} in ${args.path}. Run conflict_list.`);

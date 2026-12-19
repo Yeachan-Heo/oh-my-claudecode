@@ -700,9 +700,9 @@ function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
   }
 }
 
-// On by default; OMC_PROJECT_MEMORY_FRAME=0 or false turns it off.
+// Off by default; OMC_PROJECT_MEMORY_FRAME=1 or true turns it on.
 function projectMemoryFrameEnabled() {
-  return !['0', 'false'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
+  return ['1', 'true'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
 }
 
 function getRuntimeBaseDir() {
@@ -727,7 +727,7 @@ async function loadProjectMemoryModules() {
 
     return {
       loadProjectMemory: projectMemoryStorage.loadProjectMemory,
-      // On by default (OMC_PROJECT_MEMORY_FRAME=0 or false turns it off): framed summary. Falls back to the bare summary when the
+      // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary. Falls back to the bare summary when the
       // built formatter does not export the framed variant (dist is rebuilt by release, not by feature commits).
       formatContextSummary: (projectMemoryFrameEnabled()
         ? projectMemoryFormatter.formatContextSummaryWithFrame
@@ -1753,20 +1753,25 @@ function settledStep(step) {
 }
 
 // Summary of the autonomous memory (OMC_AUTO_MEMORY=1): the file that the background rebuild wrote for this project. It is a
-// heuristic, so the block says so and asks for a check against the repository. The project memory frame stays with the project
-// memory block, which comes first, so it is written once before both blocks.
+// heuristic, so the block says so and asks for a check against the repository. The summary is model text distilled from
+// transcripts, which carry tool output and web text, so it is framed as untrusted transcript text unless the project memory
+// frame is on: that frame, written before both memory blocks, already says the memory is reference material.
 async function autoMemoryMessage(directory) {
   if (process.env.OMC_AUTO_MEMORY !== '1') return null;
   try {
     const memoryRoot = projectMemoryRootOf(directory);
     const summary = readSummary(autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot));
     if (!summary) return null;
+    const cleaned = cleanBlock(summary);
+    const body = envelopeText && !projectMemoryFrameEnabled()
+      ? envelopeText.untrustedEnvelopeAround(cleaned, 'transcript-text')
+      : cleaned;
     return `<auto-memory-context>
 
 [AUTO MEMORY]
 Summary of earlier sessions (heuristic, verify against the repo before relying on it).
 
-${cleanBlock(summary)}
+${body}
 
 </auto-memory-context>
 
