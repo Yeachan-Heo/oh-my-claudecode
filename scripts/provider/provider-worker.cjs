@@ -223,19 +223,19 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // The Read deny and ask rules of every settings source: the carried project rules (as written, with
   // their file), the user settings file (the child runs with
   // --setting-sources user, so the host judges its rules at tool time) and the host managed settings
-  // file (the host applies it above every other level and --setting-sources user does not switch it
-  // off). With a rule in any source the instruction pre-read reads no import, and carries a chain
+  // files (the base file and the managed-settings.d drop-ins; the host applies them above every other
+  // level and --setting-sources user does not switch them off). With a rule in any source the instruction pre-read reads no import, and carries a chain
   // file only when no Read rule can cover it by the segment test (readRuleCovers in instructions.cjs). A missing file
   // holds none; a file that cannot be judged refuses the start like a project settings file that
-  // cannot be judged. The managed path is the documented one per system, or
-  // OMC_PROVIDER_MANAGED_SETTINGS_FILE for a test or an installation.
+  // cannot be judged. The managed base path is the documented one per system, or
+  // OMC_PROVIDER_MANAGED_SETTINGS_FILE for a test or an installation; its managed-settings.d siblings count too.
   let readRules = [];
   if (onProvider) {
     try {
       readRules = [
         ...projectRestrictions.read,
         ...settingsLib.settingsReadRules(join(configDir, 'settings.json'), 'user'),
-        ...settingsLib.settingsReadRules(settingsLib.managedSettingsFile(env), 'managed'),
+        ...settingsLib.managedSettingsFiles(env).flatMap((file) => settingsLib.settingsReadRules(file, 'managed')),
       ];
     } catch (e) { record({ ...baseRow, session_id: null, result: RESULT.ABORTED_PROJECT_SETTINGS, reason: String((e && e.message) || e).slice(0, 200) }); fail(2, `${e && e.message || e}; worker start aborted`); }
   }
