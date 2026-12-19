@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { chmodSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, chownSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -12,6 +12,12 @@ import {
 } from '../binary-attestation.js';
 
 const roots: string[] = [];
+
+// The user's private group is the group whose gid is the user's uid (the layout `useradd -U` makes); root has none.
+const ownUid = process.getuid?.();
+const isRootOrUnknown = ownUid === undefined || ownUid === 0;
+const fixtureGroupIsPrivate = !isRootOrUnknown && process.getgid?.() === ownUid;
+const canChownToPrivateGroup = !isRootOrUnknown && (process.getgroups?.() ?? []).includes(ownUid);
 
 function fixture(): { dir: string; binary: string } {
   const root = mkdtempSync(join(tmpdir(), 'omc-binary-attest-'));
@@ -74,9 +80,22 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     expect(refusalCode(() => attestBinary(binary))).toBe('file_writable_by_others');
   });
 
-  it('refuses a group-writable ancestor without the sticky bit', () => {
+  it.skipIf(fixtureGroupIsPrivate)('refuses a 0775 ancestor owned by the user whose group is not the user private group', () => {
     const { dir, binary } = fixture();
     chmodSync(dir, 0o775);
+    expect(refusalCode(() => attestBinary(binary))).toBe('ancestor_writable');
+  });
+
+  it.skipIf(!canChownToPrivateGroup)('accepts a 0775 ancestor owned by the user whose group is the user private group', () => {
+    const { dir, binary } = fixture();
+    chownSync(dir, -1, ownUid as number);
+    chmodSync(dir, 0o775);
+    expect(refusalCode(() => attestBinary(binary))).toBeUndefined();
+  });
+
+  it('refuses a world-writable ancestor whatever its group', () => {
+    const { dir, binary } = fixture();
+    chmodSync(dir, 0o777);
     expect(refusalCode(() => attestBinary(binary))).toBe('ancestor_writable');
   });
 

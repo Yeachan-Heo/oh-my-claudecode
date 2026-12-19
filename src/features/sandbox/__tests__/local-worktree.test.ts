@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileS
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { resolveOmcPath } from '../../../lib/worktree-paths.js';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
 
@@ -86,6 +87,22 @@ describe('local_worktree sandbox provider', () => {
     expect(existsSync(branch.location)).toBe(false);
     expect(git(repo, ['worktree', 'list', '--porcelain'])).not.toContain(branch.location);
     expect(() => provider.destroy(branch.branch_isolation_id)).not.toThrow();
+  });
+
+  it('refuses to destroy a branch whose registry location is outside the sandboxes directory', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const outside = join(mkdtempSync(join(tmpdir(), 'omc-sandbox-outside-')), 'checkout');
+    git(repo, ['worktree', 'add', '--detach', outside, 'HEAD']);
+    const registryPath = resolveOmcPath('state/sandbox/registry.json', repo);
+    const registry = JSON.parse(readFileSync(registryPath, 'utf8')) as { branches: Record<string, { location: string }> };
+    registry.branches[branch.branch_isolation_id]!.location = outside;
+    writeFileSync(registryPath, JSON.stringify(registry));
+
+    expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('unsafe_branch_location');
+    expect(existsSync(join(outside, 'a.txt'))).toBe(true);
+    rmSync(join(outside, '..'), { recursive: true, force: true });
   });
 
   it('keeps the snapshot while another holder remains, and drops it when the last holder is released', () => {
