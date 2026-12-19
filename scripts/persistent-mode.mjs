@@ -183,6 +183,15 @@ async function reportHerdrStop() {
   await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('Stop', { ...herdrStopInput, blocking: stopBlocking }), () => {});
 }
 
+// Skip before the runtime imports and the Stop work (stdin wait, context load) so
+// DISABLE_OMC and OMC_SKIP_HOOKS exit on the hook's own clock. A skipped Stop
+// still reports idle to the Herdr bridge.
+if (shouldSkipPersistentModeHook()) {
+  await reportHerdrStop();
+  writeSafeContinue(() => process.exit(0));
+  await new Promise(() => undefined);
+}
+
 function forceSafeExit(message) {
   try {
     if (message) process.stderr.write(message + "\n");
@@ -1920,8 +1929,11 @@ async function taskListStopReminder(data, sessionId) {
 
 async function main() {
   try {
+    if (shouldSkipPersistentModeHook()) {
+      writeSafeContinue();
+      return;
+    }
     contextText = await loadContextText();
-    // The payload is read before the skip check: a skipped hook still reports its Stop state to the Herdr bridge.
     const input = await readStdin();
     let data = {};
     try {
@@ -1931,10 +1943,6 @@ async function main() {
       return;
     }
     herdrStopInput = data;
-    if (shouldSkipPersistentModeHook()) {
-      writeSafeContinue();
-      return;
-    }
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
