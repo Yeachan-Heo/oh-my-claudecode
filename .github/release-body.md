@@ -1,29 +1,22 @@
-# oh-my-claudecode v5.19.0: bind reviewer verdicts, account command for, the task list
+# oh-my-claudecode v5.20.0: block a subagent's, refuse questions during
 
 ## Release Notes
 
-Release with **6 new features** across **6 merged PRs**.
+Release with **2 new features** across **2 merged PRs**.
 
 ### Highlights
 
-- **feat(ultragoal): bind reviewer verdicts to the committed tree for the strict final gate** (#5632)
-- **feat(provider): account command for listing, session pins, resets and terminal-only add and remove** (#5640)
-- **feat(task-list): the task list tool answers with the list as it stands** (#5643)
-- **feat(task-list): remind a Stop with open tasks behind OMC_TASK_LIST_STOP** (#5650)
-- **feat(task-list): native start notice names the host task tool; SessionStart records the session model** (#5628)
+- **feat(subagent-tracker): block a subagent's Stop once while its task list has open tasks** (#5651)
+- **feat(ultragoal): refuse questions during a run unless a blocker is recorded** (#5618)
 
 ### New Features
 
-- **feat(ultragoal): bind reviewer verdicts to the committed tree for the strict final gate** (#5632)
-- **feat(provider): account command for listing, session pins, resets and terminal-only add and remove** (#5640)
-- **feat(task-list): the task list tool answers with the list as it stands** (#5643)
-- **feat(task-list): remind a Stop with open tasks behind OMC_TASK_LIST_STOP** (#5650)
-- **feat(task-list): native start notice names the host task tool; SessionStart records the session model** (#5628)
-- **feat(hooks): add role Bash guard with read-only and verify profiles** (#5619)
+- **feat(subagent-tracker): block a subagent's Stop once while its task list has open tasks** (#5651)
+- **feat(ultragoal): refuse questions during a run unless a blocker is recorded** (#5618)
 
 ### Stats
 
-- **6 PRs merged** | **6 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **2 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
 
 ### Install / Update
 
@@ -32,7 +25,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.19.0
+npm install -g oh-my-claude-sisyphus@5.20.0
 ```
 
 **Claude Code plugin:**
@@ -41,7 +34,7 @@ npm install -g oh-my-claude-sisyphus@5.19.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.18.0...v5.19.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.19.0...v5.20.0
 
 ## Contributors
 
