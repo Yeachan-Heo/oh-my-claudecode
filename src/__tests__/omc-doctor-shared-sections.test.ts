@@ -32,7 +32,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     const lookup = locateScript.match(/node -p '[^']+'/g) ?? [];
     expect(lookup).toHaveLength(1);
     const program = lookup.join('');
-    expect(skillAndGuide.split(program)).toHaveLength(14); // Eight script blocks and five config blocks.
+    expect(skillAndGuide.split(program)).toHaveLength(15); // Nine script blocks (the CLAUDE.md fix of the guide is one) and five config blocks.
     for (const text of [skillAndGuide, locateScript]) {
       expect(text.replaceAll(program, '')).not.toMatch(/\bnode -[pe]\b|\$\(npm /);
     }
@@ -44,14 +44,16 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
   test('the locator line is one text, in every shell block that runs the script, before the first call', () => {
     expect(locatorLine).not.toBe('');
     const withLocator = bashBlocks().filter((block) => block.split('\n').includes(locatorLine));
-    const callers = bashBlocks().filter((block) => block.includes('node "$S" '));
+    // The CLAUDE.md fix of the guide sources the locator too, and runs the coordinator script it finds.
+    const callers = bashBlocks().filter((block) => block.includes('node "$S" ') || block.includes('setup-claude-md.sh'));
     expect(withLocator).toEqual(callers);
-    // Seven blocks run the eight commands (Step 1 and its npm line share one block), and the Guide block prints a section.
-    expect(callers).toHaveLength(8);
+    // Seven blocks run the eight commands (Step 1 and its npm line share one block), the Guide block prints a section,
+    // and the CLAUDE.md fix runs the coordinator.
+    expect(callers).toHaveLength(9);
     for (const block of callers) {
       const lines = block.split('\n');
       expect(lines.filter((line) => line === locatorLine)).toEqual([locatorLine]);
-      expect(lines.indexOf(locatorLine)).toBeLessThan(lines.findIndex((line) => line.startsWith('node "$S" ')));
+      expect(lines.indexOf(locatorLine)).toBeLessThan(lines.findIndex((line) => line.startsWith('node "$S" ') || line.startsWith('bash "$(dirname')));
     }
     // The plugin root the host gives is the first argument, then OMC_PLUGIN_ROOT, then the global npm package, which npm
     // is asked for only when neither variable has the file.
