@@ -116,12 +116,18 @@ function sleep(ms: number): Promise<void> {
 
 /** True when the pid of the state is a headroom `proxy` process started on the recorded port. */
 function isRecordedProxyProcess(state: HeadroomProxyState): boolean {
-  return processArgs(state.pid) !== null; // RED-MUTATION: guards removed, restored in GREEN
+  const args = processArgs(state.pid);
+  if (args === null) return false;
+  const portAt = args.indexOf('--port');
+  return args.includes('proxy')
+    && args.some((arg) => /headroom/i.test(arg))
+    && portAt >= 0
+    && args[portAt + 1] === String(state.port);
 }
 
 /** The state names a running proxy: its pid is the recorded proxy and it answers GET /health. */
 async function isRunningProxy(state: HeadroomProxyState): Promise<boolean> {
-  return isRecordedProxyProcess(state); // RED-MUTATION: health gate removed, restored in GREEN
+  return isRecordedProxyProcess(state) && await fetchHealth(state.port);
 }
 
 /** Signals the recorded pid only when it is verified as the proxy, then removes the pidfile. */
