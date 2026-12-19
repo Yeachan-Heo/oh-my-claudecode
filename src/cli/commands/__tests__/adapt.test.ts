@@ -6,7 +6,18 @@ import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { adaptCommand } from '../adapt.js';
 
 const OWNERS = ['omc-owned', 'shared-contract', 'target-observed'];
-const ENV_KEYS = ['OMC_STATE_DIR', 'OMC_ADAPT', 'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'HERDR_BIN_PATH', 'OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG'];
+const ENV_KEYS = [
+  'OMC_STATE_DIR',
+  'OMC_ADAPT',
+  'OMC_HERDR_BRIDGE',
+  'CLAUDE_CONFIG_DIR',
+  'HERDR_ENV',
+  'HERDR_PANE_ID',
+  'HERDR_SOCKET_PATH',
+  'HERDR_BIN_PATH',
+  'OMC_OPENCLAW',
+  'OMC_OPENCLAW_CONFIG',
+];
 
 let tmp: string;
 let cwd: string;
@@ -38,6 +49,8 @@ beforeEach(() => {
   for (const key of ENV_KEYS) delete process.env[key];
   process.env.OMC_STATE_DIR = join(tmp, 'central');
   process.env.OMC_ADAPT = '1';
+  // The probe reads the Claude config directory; keep it in the sandbox so the developer's real config is never read.
+  process.env.CLAUDE_CONFIG_DIR = join(tmp, 'claude-config');
   stateRoot = getOmcRoot(cwd);
   mkdirSync(join(stateRoot, 'state'), { recursive: true });
   writeFileSync(join(stateRoot, 'state', 'ralph-state.json'), '{"active":false}\n');

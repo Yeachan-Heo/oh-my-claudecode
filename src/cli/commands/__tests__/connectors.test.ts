@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { routeBoundary } from '../../../connectors/routes.js';
 import {
   brief,
   githubPublicProbe,
@@ -102,16 +103,33 @@ function installFakes(): void {
       '  *"-X GET"*) ;;',
       '  *) echo "method is not GET: $*" >&2; exit 1 ;;',
       'esac',
+      // A list call with page=N serves <name>-page-N.json when the test wrote that page, and the default fixture otherwise.
+      `page=$(printf '%s' "$*" | sed -n 's/.*page=\\([0-9]*\\).*/\\1/p')`,
+      `pick() { if [ -f "${root}/$1-page-$page.json" ]; then cat "${root}/$1-page-$page.json"; else cat "$2"; fi; }`,
       'case "$*" in',
       `  *search/repositories*) cat "${repos}" ;;`,
-      `  *"pulls/1/comments"*) cat "${reviewComments}" ;;`,
-      `  *"pulls/1/reviews"*) cat "${reviews}" ;;`,
-      `  *"/comments"*) cat "${comments}" ;;`,
+      `  *"pulls/1/comments"*) pick review-comments "${reviewComments}" ;;`,
+      `  *"pulls/1/reviews"*) pick reviews "${reviews}" ;;`,
+      `  *"/comments"*) pick comments "${comments}" ;;`,
       `  *"/issues/1"*) cat "${issue}" ;;`,
       '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;',
       'esac',
     ].join('\n'),
   );
+}
+
+/** The page `page` of a list the fake gh serves: name is comments, review-comments or reviews. */
+function writePage(name: string, page: number, items: unknown[]): void {
+  writeFileSync(join(root, `${name}-page-${page}.json`), JSON.stringify(items));
+}
+
+function issueComment(id: number, at: string): Record<string, unknown> {
+  return { id, html_url: `https://github.com/o/r/issues/1#issuecomment-${id}`, created_at: at, updated_at: at, user: { login: 'x' }, body: 'PRIVATE COMMENT TEXT' };
+}
+
+/** The ISO time `seconds` after 2026-12-02T00:00:00Z. */
+function secondAt(seconds: number): string {
+  return new Date(Date.parse('2026-12-02T00:00:00Z') + seconds * 1000).toISOString();
 }
 
 function argvLog(): string {
@@ -307,9 +325,75 @@ describe('omc connectors github-reply-monitor', () => {
     ]);
   });
 
+  it('asks for the cursor as since= and reads the next page after a full one', async () => {
+    writePage('comments', 1, Array.from({ length: 100 }, (_, i) => issueComment(1000 + i, secondAt(i))));
+    writePage('comments', 2, [issueComment(2000, '2026-12-05T00:00:00Z')]);
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout).newComments).toHaveLength(101);
+    expect(argvLog()).toContain('since=2026-12-01T00%3A00%3A00Z');
+    expect(argvLog()).toContain('page=2');
+    expect(argvLog()).not.toContain('page=3');
+  });
+
+  it('stops with an error, and saves no cursor, when a list runs past 1000 items', async () => {
+    for (let page = 1; page <= 10; page += 1) {
+      writePage('comments', page, Array.from({ length: 100 }, (_, i) => issueComment(page * 1000 + i, secondAt(page * 100 + i))));
+    }
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('more than 1000 items');
+    expect(argvLog()).not.toContain('page=11');
+    expect(existsSync(join(connectorsDir(), 'cursors', 'o__r__1.json'))).toBe(false);
+  });
+
+  it('refuses a first run without --since, and reads nothing', async () => {
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', json: true, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('no cursor yet');
+    expect(argvLog()).toBe('');
+  });
+
+  it('refuses an invalid --since without calling GitHub', async () => {
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: 'not-a-time', json: true, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('--since must be an ISO time');
+    expect(argvLog()).toBe('');
+  });
+
+  it('refuses a cursor file that is not valid JSON, and reads nothing', async () => {
+    mkdirSync(join(connectorsDir(), 'cursors'), { recursive: true });
+    writeFileSync(join(connectorsDir(), 'cursors', 'o__r__1.json'), '{not json');
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', json: true, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('not valid JSON');
+    expect(argvLog()).toBe('');
+  });
+
+  it('reports an item created in the cursor second when it appears after the first run, and only once', async () => {
+    const url = 'https://github.com/o/r/issues/1';
+    writeFixture('comments', [issueComment(11, '2026-12-03T00:00:05Z')]);
+    const first = await githubReplyMonitor({ issueUrl: url, since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(JSON.parse(first.stdout).newComments.map((c: { id: number }) => c.id)).toEqual([11]);
+    // A second reply lands in the same second, after the first run listed the comments.
+    writeFixture('comments', [issueComment(11, '2026-12-03T00:00:05Z'), issueComment(12, '2026-12-03T00:00:05Z')]);
+    const second = await githubReplyMonitor({ issueUrl: url, json: true, env });
+    expect(JSON.parse(second.stdout).newComments.map((c: { id: number }) => c.id)).toEqual([12]);
+    const third = await githubReplyMonitor({ issueUrl: url, json: true, env });
+    expect(JSON.parse(third.stdout).newComments).toEqual([]);
+  });
+
   it('an issue URL reads issue comments only, not the pull request endpoints', async () => {
     await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
     expect(argvLog()).not.toContain('/pulls/');
+  });
+});
+
+describe('route boundaries', () => {
+  it('gives a channel outside the table the review boundary, also for names of Object.prototype members', () => {
+    for (const channel of ['constructor', 'toString', 'hasOwnProperty', '__proto__', 'no-such-channel']) {
+      expect(routeBoundary(channel)).toBe('private_needs_review');
+    }
   });
 });
 
@@ -368,24 +452,28 @@ describe('omc connectors publish-gate', () => {
     writeFileSync(join(connectorsDir(), 'consent.json'), JSON.stringify(value));
   }
 
-  it('refuses without an owner consent file and writes no audit entry', async () => {
+  it('does not record a draft without an owner consent file, and writes no audit entry', async () => {
     const result = await publishGate({ draftPath: writeDraft(draft), env });
     expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('draft not recorded');
+    expect(result.stderr).not.toContain('refused');
     expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
   });
 
-  it('refuses when the consent scope names another account', async () => {
+  it('does not record a draft when the consent names another account', async () => {
     writeConsent({ ...consent, account: 'someone-else' });
     const result = await publishGate({ draftPath: writeDraft(draft), env });
     expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('draft not recorded');
     expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
   });
 
-  it('refuses a consent for another channel and writes no audit entry', async () => {
+  it('does not record a draft for a consent on another channel, and writes no audit entry', async () => {
     writeConsent({ ...consent, channel: 'x' });
     const result = await publishGate({ draftPath: writeDraft(draft), env });
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain('channel');
+    expect(result.stderr).toContain('draft not recorded');
     expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
   });
 

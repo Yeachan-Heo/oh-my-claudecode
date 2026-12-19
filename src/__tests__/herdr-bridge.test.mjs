@@ -1,10 +1,10 @@
 /* global process, URL */
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { delimiter, dirname, join, relative } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   herdrSeqPath,
@@ -96,14 +96,44 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     expect(readArgv()[0]).toContain('--state blocked');
   });
 
+  it('sends a Notification message bounded and redacted on the CLI transport', async () => {
+    const message = `open /home/u/p/secret.txt key sk-abcdefghijklmnop1234 ${'x'.repeat(300)}`;
+    await reportHerdrLifecycle('Notification', { cwd: dir, notification_type: 'permission_prompt', message }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    const line = readRawArgv()[0];
+    const sent = line.slice(line.indexOf('--message ') + '--message '.length);
+    expect(sent).toContain('[path]');
+    expect(sent).not.toContain('/home/u');
+    expect(sent).not.toContain('abcdefghijklmnop1234');
+    expect(sent.length).toBeLessThanOrEqual(120);
+  });
+
+  it('sends no message for an event other than a Notification', async () => {
+    await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, message: 'hello there' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readRawArgv()[0]).not.toContain('--message');
+  });
+
   it('does nothing outside a Herdr pane', async () => {
     await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { HERDR_BIN_PATH: bin, HERDR_PANE_ID: 'w1:p1', HERDR_ENV: '1' }, { stateRoot });
     await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { ...PANE_ENV, HERDR_PANE_ID: '%3', HERDR_BIN_PATH: bin }, { stateRoot });
     expect(existsSync(argvLog)).toBe(false);
   });
 
-  it('never runs a PATH-resolved herdr and does not throw', async () => {
-    const outcome = await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: 'herdr' }, { stateRoot });
+  it('never runs a PATH-resolved herdr, even when its directory is on PATH', async () => {
+    const pathBefore = process.env.PATH;
+    process.env.PATH = `${dir}${delimiter}${pathBefore ?? ''}`;
+    let outcome;
+    try {
+      outcome = await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: 'herdr' }, { stateRoot });
+    } finally {
+      process.env.PATH = pathBefore;
+    }
+    expect(outcome.ok).toBe(false);
+    expect(existsSync(argvLog)).toBe(false);
+  });
+
+  it('never runs a relative path to an existing herdr', async () => {
+    // The fake binary exists, reached from the test's working directory by a relative path: a refusal must not run it.
+    const outcome = await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: relative(process.cwd(), bin) }, { stateRoot });
     expect(outcome.ok).toBe(false);
     expect(existsSync(argvLog)).toBe(false);
   });
@@ -143,6 +173,16 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     expect(new Set(seqs).size).toBe(20);
   }, 60_000);
 
+  it('releases the pane when a legacy workflow state file is older than two hours', async () => {
+    mkdirSync(join(stateRoot, 'state'), { recursive: true });
+    const stale = join(stateRoot, 'state', 'ralph-state.json');
+    writeFileSync(stale, JSON.stringify({ active: true }));
+    const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    utimesSync(stale, threeHoursAgo, threeHoursAgo);
+    await reportHerdrLifecycle('SessionEnd', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()).toEqual(['pane release-agent w1:p1 --source omc:runtime --seq N']);
+  });
+
   it('reports idle without releasing while a ralph run is active', async () => {
     mkdirSync(join(stateRoot, 'state'), { recursive: true });
     writeFileSync(join(stateRoot, 'state', 'ralph-state.json'), JSON.stringify({ active: true }));
@@ -154,6 +194,26 @@ describe('herdr lifecycle bridge: CLI transport', () => {
 });
 
 describe('herdr lifecycle bridge: seq store', () => {
+  it('returns within the hook budget while another process holds the seq lock', async () => {
+    const seqPath = herdrSeqPath(stateRoot);
+    mkdirSync(dirname(seqPath), { recursive: true });
+    const lockModule = pathToFileURL(join(SCRIPTS_DIR, 'lib', 'state-lock.mjs')).href;
+    // A live holder: it takes the seq lock and keeps it for the whole test.
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', `import { withStateFileLockSync } from ${JSON.stringify(lockModule)};
+withStateFileLockSync(process.argv[1], () => { process.stdout.write('held\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20000); });`, seqPath]);
+    try {
+      await new Promise((resolve, reject) => {
+        holder.stdout.once('data', resolve);
+        holder.once('error', reject);
+      });
+      const started = Date.now();
+      await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+      expect(Date.now() - started).toBeLessThan(400);
+    } finally {
+      holder.kill('SIGKILL');
+    }
+  }, 30_000);
+
   it('gives a seq above the last one after a lock-contention fallback', () => {
     // A directory where the lock file goes: the lock is never acquired, so nextSeq takes its fallback.
     const lockPath = `${herdrSeqPath(stateRoot)}.mutation.lock`;
@@ -197,6 +257,22 @@ describe('herdr lifecycle bridge: socket transport', () => {
     expect(readArgv()).toEqual([
       'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
     ]);
+  });
+
+  it('sends a Notification message bounded and redacted on the socket transport', async () => {
+    const requests = [];
+    const { server, path } = await listenSocket((request) => requests.push(request));
+    const message = `open /home/u/p/secret.txt key sk-abcdefghijklmnop1234 ${'x'.repeat(300)}`;
+    try {
+      await reportHerdrLifecycle('Notification', { cwd: dir, notification_type: 'permission_prompt', message }, { ...PANE_ENV, HERDR_SOCKET_PATH: path }, { stateRoot });
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    const sent = requests[0].params.message;
+    expect(sent).toContain('[path]');
+    expect(sent).not.toContain('/home/u');
+    expect(sent).not.toContain('abcdefghijklmnop1234');
+    expect(sent.length).toBeLessThanOrEqual(120);
   });
 
   it('opens no connection outside a Herdr pane', async () => {
@@ -244,14 +320,63 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     expect(record.pane_id).toBe('w1:p1');
   });
 
-  it('rolls a team with one user-blocked worker up to blocked', async () => {
-    mkdirSync(join(stateRoot, 'state', 'team', 't1', 'workers', 'w1'), { recursive: true });
-    mkdirSync(join(stateRoot, 'state', 'team', 't1', 'workers', 'w2'), { recursive: true });
+  // A team of the session, in the layout the team runtime writes: manifest.json names the leader session, phase-state.json the phase.
+  function writeTeam(team, { leaderSession = 's1', createdAt = '2026-12-19T10:00:00Z', phase = 'executing' } = {}) {
+    const teamDir = join(stateRoot, 'state', 'team', team);
+    mkdirSync(teamDir, { recursive: true });
+    writeFileSync(join(teamDir, 'manifest.json'), JSON.stringify({ name: team, leader: { session_id: leaderSession }, created_at: createdAt }));
+    writeFileSync(join(teamDir, 'phase-state.json'), JSON.stringify({ current_phase: phase, updated_at: createdAt }));
+    return teamDir;
+  }
+
+  function writeWorker(teamDir, name, status) {
+    mkdirSync(join(teamDir, 'workers', name), { recursive: true });
+    writeFileSync(join(teamDir, 'workers', name, 'status.json'), JSON.stringify(status));
+  }
+
+  function writeTeamModeActive() {
     writeFileSync(join(stateRoot, 'state', 'team-state.json'), JSON.stringify({ active: true }));
-    writeFileSync(join(stateRoot, 'state', 'team', 't1', 'workers', 'w1', 'status.json'), JSON.stringify({ state: 'blocked', reason: 'waiting for user approval', updated_at: 'x' }));
-    writeFileSync(join(stateRoot, 'state', 'team', 't1', 'workers', 'w2', 'status.json'), JSON.stringify({ state: 'working', updated_at: 'x' }));
-    await reportHerdrLifecycle('PostToolUse', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+  }
+
+  it('rolls a team with one user-blocked worker up to blocked', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('t1');
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' });
+    writeWorker(teamDir, 'w2', { state: 'working', updated_at: '2026-12-19T10:05:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
     expect(readArgv()[0]).toContain('--state blocked');
+  });
+
+  it('does not roll up a team that belongs to another session', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('other', { leaderSession: 's2' });
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state working');
+  });
+
+  it('does not roll up a finished team', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('done', { phase: 'completed' });
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state working');
+  });
+
+  it('does not count a worker status written before its team started', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('t2', { createdAt: '2026-12-19T10:00:00Z' });
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-01T00:00:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state working');
+  });
+
+  it('does not roll up inside a team worker, which reports its own pane', async () => {
+    writeTeamModeActive();
+    const teamDir = writeTeam('t1');
+    writeWorker(teamDir, 'w1', { state: 'blocked', reason: 'waiting for user approval', updated_at: '2026-12-19T10:05:00Z' });
+    await reportHerdrLifecycle('PostToolUse', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_TEAM_WORKER: 't1/w2' }, { stateRoot });
+    expect(readArgv()[0]).toContain('--state working');
   });
 
   it('rolls up to working while a worker is active and none waits on the user', () => {
@@ -259,12 +384,23 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
       workers: [{ id: 'a', state: 'working' }, { id: 'b', state: 'blocked', blockedOnUser: false }],
     });
     expect(rollup.state).toBe('working');
-    expect(rollupTeamState({ workers: [{ id: 'a', state: 'done' }], runTerminal: true }).state).toBe('idle');
+    expect(rollupTeamState({ workers: [{ id: 'a', state: 'done' }] }).state).toBe('idle');
+  });
+
+  it('records the Claude Code process as the owner, from OMC_SESSION_OWNER_PID', async () => {
+    await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: '424242' }, { stateRoot });
+    expect(JSON.parse(readFileSync(join(stateRoot, 'adapters', 'herdr', 'authority.json'), 'utf8')).owner_pid).toBe(424242);
+  });
+
+  it('falls back to the parent process as owner when OMC_SESSION_OWNER_PID is not a pid', async () => {
+    await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: '1' }, { stateRoot });
+    expect(JSON.parse(readFileSync(join(stateRoot, 'adapters', 'herdr', 'authority.json'), 'utf8')).owner_pid).toBe(process.ppid);
   });
 });
 
-// Runs one real hook script with the bridge switched on. The payload is the stdin; the state root is under the test directory.
-function runHookScript(script, payload) {
+// Runs one real hook script. The bridge is on unless `switchOn` is false; `extraEnv` is added to the hook's environment.
+// The payload is the stdin; the state root is under the test directory.
+function runHookScript(script, payload, { switchOn = true, extraEnv = {} } = {}) {
   const home = join(dir, 'home');
   mkdirSync(home, { recursive: true });
   const env = {
@@ -277,7 +413,9 @@ function runHookScript(script, payload) {
     CLAUDE_CONFIG_DIR: join(home, '.claude'),
     XDG_CONFIG_HOME: join(home, '.config'),
     OMC_HOOK_BACKGROUND_CHILD: '1',
+    ...extraEnv,
   };
+  if (!switchOn) delete env.OMC_HERDR_BRIDGE;
   for (const key of ['CLAUDE_PLUGIN_ROOT', 'DISABLE_OMC', 'OMC_SKIP_HOOKS', 'HERDR_SOCKET_PATH']) delete env[key];
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(SCRIPTS_DIR, script)], { cwd: dir, env });
@@ -293,6 +431,21 @@ function runHookScript(script, payload) {
 // The last line of a hook's stdout is its JSON output.
 function hookOutput(stdout) {
   return JSON.parse(stdout.trim().split('\n').at(-1));
+}
+
+// Every directory named herdr under an adapters directory below `root`: the bridge's state.
+function herdrStateDirs(root) {
+  const found = [];
+  const walk = (path) => {
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const child = join(path, entry.name);
+      if (entry.name === 'herdr' && path.endsWith('adapters')) found.push(child);
+      else walk(child);
+    }
+  };
+  walk(root);
+  return found;
 }
 
 describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on)', () => {
@@ -342,6 +495,29 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
     });
     expect([snapshot(realStats), snapshot(realHistory)]).toEqual(before);
   }, HOOK_TEST_TIMEOUT_MS);
+
+  it('session-start records the owner from OMC_SESSION_OWNER_PID, as run.cjs sets it for the hook', async () => {
+    await runHookScript('session-start.mjs', { hook_event_name: 'SessionStart', session_id: 's1', source: 'startup' }, {
+      extraEnv: { OMC_SESSION_OWNER_PID: '424242' },
+    });
+    expect(JSON.parse(readFileSync(join(dir, 'omc-state', 'non-git', 'adapters', 'herdr', 'authority.json'), 'utf8')).owner_pid).toBe(424242);
+  }, HOOK_TEST_TIMEOUT_MS);
+
+  it('no hook script does any bridge work with the switch unset', async () => {
+    const payload = { hook_event_name: 'PostToolUse', session_id: 's1', tool_name: 'Bash', tool_input: { command: 'echo ok' }, tool_response: { stdout: 'ok', stderr: '', interrupted: false, isImage: false } };
+    for (const script of ['keyword-detector.mjs', 'post-tool-verifier.mjs', 'session-start.mjs', 'session-end.mjs', 'persistent-mode.mjs', 'permission-handler.mjs', 'herdr-report.mjs']) {
+      await runHookScript(script, payload, { switchOn: false });
+      expect(existsSync(argvLog), script).toBe(false);
+    }
+    expect(herdrStateDirs(dir)).toEqual([]);
+  }, 240_000);
+
+  it('the Herdr report of a SessionEnd comes after the wiki seal and the bootstrap', () => {
+    const source = readFileSync(join(SCRIPTS_DIR, 'session-end.mjs'), 'utf8');
+    const report = source.indexOf("reportHerdrHook('SessionEnd'");
+    expect(report).toBeGreaterThan(source.indexOf('sealWikiManifest('));
+    expect(report).toBeGreaterThan(source.indexOf('publishSessionEndBootstrap('));
+  });
 
   it('session-end releases the pane on SessionEnd when no workflow is active', async () => {
     await runHookScript('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 's1', reason: 'other' });
