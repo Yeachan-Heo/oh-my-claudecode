@@ -861,12 +861,18 @@ const COMMIT_VALUE_OPTIONS = new Set([
 const COMMIT_VALUE_LETTERS = 'mFCct';
 // A git commit whose option words do not decode: one of them may be the hook-bypass flag (commitLabel).
 const COMMIT_UNDECODED_LABEL = 'git commit with an ambiguous ANSI-C word to inspect';
-// The labels of git commit. They are opt-in (main gates them on OMC_GIT_GUARDRAILS=1 only), and a commit is never snapshotted: it discards no work.
+// git commit is checked only when OMC_GIT_GUARDRAILS=1 is set, and that is the only switch that blocks it: without it no commit label is
+// computed, so the search for the first destructive label goes on to the later commands of the line (an unattended mode blocks those).
+// Read once: the hook runs as one process per call.
+const COMMIT_CHECKS = process.env.OMC_GIT_GUARDRAILS === '1';
+// The labels of git commit. A commit is never snapshotted: it discards no work.
 const COMMIT_LABELS = new Set([LABELS.commit, COMMIT_UNDECODED_LABEL]);
 
 // The hook-bypass flag of git commit among its options (before --): --no-verify, any unambiguous prefix of it from --no-v, or -n, also in a short cluster
-// before a value letter (-an, -nm). -mn is -m with the value n, not the flag.
-function commitLabel(args) {
+// before a value letter (-an, -nm). -mn is -m with the value n, not the flag. Under xargs the input can add the flag, so any commit is refused.
+function commitLabel(args, xargs) {
+  if (!COMMIT_CHECKS) return null;
+  if (xargs) return LABELS.commit;
   for (let index = 0; index < args.length && args[index] !== '--'; index += 1) {
     const arg = args[index];
     // A word that may be an option (it starts with a dash, or with a word whose escapes do not decode) is not known when it does not decode.
@@ -914,7 +920,7 @@ function destructiveLabel(tokens) {
       : LABELS.push;
   }
 
-  if (subcommand === 'commit') return commitLabel(args);
+  if (subcommand === 'commit') return commitLabel(args, xargs);
 
   if (subcommand === 'reset') {
     const options = optionsBeforeSeparator(args);
@@ -1143,8 +1149,6 @@ const XARGS_LABELS = new Map([
   ['branch', LABELS.forceDelete],
   ['checkout', LABELS.checkout],
   ['restore', LABELS.restore],
-  // The input of xargs can add the flag to a commit, so a commit under xargs is refused whatever its words.
-  ['commit', LABELS.commit],
 ]);
 
 // True when a here-document at any depth of a text has no closing line: among the here-documents of the text (the ones in the body of
@@ -1224,10 +1228,9 @@ async function main() {
   if (!target) process.exit(0);
   const { label } = target;
 
-  // The commit labels ignore an unattended mode: only the explicit switch blocks them, so the default does not change.
   let activeMode = null;
   if (guard === '1') activeMode = 'explicit';
-  else if (guard !== '0' && !COMMIT_LABELS.has(label)) {
+  else if (guard !== '0') {
     const sessionId = typeof data.session_id === 'string' ? data.session_id : undefined;
     activeMode = await activeUnattendedMode(directory, sessionId);
   }
