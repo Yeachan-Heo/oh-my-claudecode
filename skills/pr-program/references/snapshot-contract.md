@@ -1,6 +1,6 @@
 # PR Program Snapshot Contract
 
-Schema `omc_pr_program_snapshot_v1`. `scripts/collect-snapshot.mjs` writes it; `scripts/diff-snapshot.mjs` and `scripts/monitor-state.mjs` read it. The collector's only source is `gh pr list`, one call per repository.
+Schema `omc_pr_program_snapshot_v1`. `scripts/collect-snapshot.mjs` writes it; `scripts/diff-snapshot.mjs` and `scripts/monitor-state.mjs` read it. The collector's only source is `gh pr list`, one call per repository and requested state.
 
 ## Shape
 
@@ -18,7 +18,7 @@ Schema `omc_pr_program_snapshot_v1`. `scripts/collect-snapshot.mjs` writes it; `
   },
   "result_completeness": {
     "complete": true,
-    "per_repo": [{ "repo": "octo/app", "fetched": 12, "complete": true }]
+    "per_repo": [{ "repo": "octo/app", "state": "open", "fetched": 12, "complete": true }]
   },
   "rows": [
     {
@@ -56,9 +56,10 @@ Schema `omc_pr_program_snapshot_v1`. `scripts/collect-snapshot.mjs` writes it; `
 
 ## Completeness
 
-- Each repository is listed with `gh pr list --state all --limit <n>`, plus `--author` when set.
-- A repository is complete only when gh returned fewer rows than `n`.
-- The snapshot is complete only when every repository is complete.
+- Each repository is listed once per requested state with `gh pr list --repo <repo> --state <state> --limit <n>`, plus `--author` when set. gh filters by state on its side, so closed history does not use up the limit of an open scope.
+- `per_repo` has one entry per listing. A listing is complete only when gh returned fewer rows than `n`.
+- The snapshot is complete only when every listing is complete.
+- The `since` filter runs after the count, so it never makes a listing complete.
 - Only a complete snapshot with the same fingerprint may remove rows and advance the baseline. Otherwise a missing row is not a removal.
 
 ## Material fields
@@ -71,7 +72,7 @@ Added rows and confirmed removals are material. A scope change is reported as `s
 
 ## State files
 
-Under `.omc/state/pr-program/<id>/`:
+Under the state directory `<omc root>/state/pr-program/<id>/`, where `<omc root>` is the `.omc` of the git repository (`monitor-state.mjs --print-state-dir` prints it):
 
 - `current.json`: the latest snapshot, written by the skill before each run.
 - `baseline.json`: the last snapshot allowed to advance the baseline.

@@ -1,13 +1,16 @@
 /* global console, process */
 // Collects one provider-neutral snapshot of pull requests for a PR program.
 // Normalization follows loopx skills/loopx-pr-program (Apache-2.0); the only
-// source here is `gh pr list`, one call per repository.
+// source here is `gh pr list`, one call per repository and requested state.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { SNAPSHOT_SCHEMA } from './diff-snapshot.mjs';
+
+hardenWindowsExeSearch();
 
 export const GH_JSON_FIELDS = 'number,title,state,isDraft,baseRefName,headRefOid,reviewDecision,statusCheckRollup,updatedAt,url';
 
@@ -129,29 +132,33 @@ export async function collect({
     limit,
   };
   const perRepo = [];
-  const rows = [];
+  const rows = new Map();
   for (const repo of scope.repositories) {
-    const argv = ['pr', 'list', '--repo', repo, '--state', 'all', '--limit', String(limit), '--json', GH_JSON_FIELDS];
-    if (author) argv.push('--author', author);
-    const raw = JSON.parse(await run(argv));
-    if (!Array.isArray(raw)) throw new Error(`gh returned no list for ${repo}`);
-    perRepo.push({ repo, fetched: raw.length, complete: raw.length < limit });
-    for (const item of raw) {
-      if (!Number.isInteger(item?.number)) throw new Error(`gh returned a row without a number for ${repo}`);
-      const row = normalizeRow(repo, item, priorities);
-      if (!scope.states.includes(row.state)) continue;
-      if (sinceMs !== null && (row.updated_at === null || Date.parse(row.updated_at) < sinceMs)) continue;
-      rows.push(row);
+    // gh filters by --state on its side, so closed history never uses up --limit of an open scope.
+    for (const state of scope.states) {
+      const argv = ['pr', 'list', '--repo', repo, '--state', state, '--limit', String(limit), '--json', GH_JSON_FIELDS];
+      if (author) argv.push('--author', author);
+      const raw = JSON.parse(await run(argv));
+      if (!Array.isArray(raw)) throw new Error(`gh returned no list for ${repo}`);
+      perRepo.push({ repo, state, fetched: raw.length, complete: raw.length < limit });
+      for (const item of raw) {
+        if (!Number.isInteger(item?.number)) throw new Error(`gh returned a row without a number for ${repo}`);
+        const row = normalizeRow(repo, item, priorities);
+        if (!scope.states.includes(row.state)) continue;
+        if (sinceMs !== null && (row.updated_at === null || Date.parse(row.updated_at) < sinceMs)) continue;
+        // A PR that changed state between two listings is kept once, with the later observation.
+        rows.set(row.ref, row);
+      }
     }
   }
-  rows.sort((a, b) => (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
+  const sorted = [...rows.values()].sort((a, b) => (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
   return {
     schema_version: SNAPSHOT_SCHEMA,
     generated_at: now.toISOString(),
     fingerprint: scopeFingerprint(scope),
     scope,
     result_completeness: { complete: perRepo.every((entry) => entry.complete), per_repo: perRepo },
-    rows,
+    rows: sorted,
   };
 }
 

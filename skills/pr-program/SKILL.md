@@ -28,25 +28,28 @@ Follows one program of pull requests spread over several repositories. Each run 
 ## Steps
 
 1. Check that the project `.gitignore` contains `.omc/`. Without it the monitor refuses to write (`not_ignored`); add the line first.
-2. Take the snapshot from the project root:
+2. Ask for the state directory from the project root, then take the snapshot into it:
 
    ```
-   mkdir -p .omc/state/pr-program/<id>
-   node ${CLAUDE_SKILL_DIR}/scripts/collect-snapshot.mjs --repos <list> [--author <login>] [--states <list>] [--since <ISO date>] [--limit <n>] [--priorities <file>] > .omc/state/pr-program/<id>/current.json
+   node ${CLAUDE_SKILL_DIR}/scripts/monitor-state.mjs --id <id> --print-state-dir
+   mkdir -p <state>
+   node ${CLAUDE_SKILL_DIR}/scripts/collect-snapshot.mjs --repos <list> [--author <login>] [--states <list>] [--since <ISO date>] [--limit <n>] [--priorities <file>] > <state>/current.json
    ```
+
+   `<state>` is the path printed by the first command: the `.omc` root of the git repository, then `state/pr-program/<id>`.
 
    If the command fails (gh missing, not logged in, repository not visible), report the error text and stop. Do not guess rows.
 3. Record the run and compare with the baseline:
 
    ```
-   node ${CLAUDE_SKILL_DIR}/scripts/monitor-state.mjs --id <id> --current .omc/state/pr-program/<id>/current.json [--every <interval>] [--reset-baseline]
+   node ${CLAUDE_SKILL_DIR}/scripts/monitor-state.mjs --id <id> --current <state>/current.json [--every <interval>] [--reset-baseline]
    ```
 
    A quiet run prints nothing; then say nothing to the user. Otherwise it prints a JSON delta:
    - `added`, `removed`: rows that appeared or disappeared. `removed` is trusted only when `baselineAdvance` is true.
    - `changed`: each row with the fields that moved, with before and after values.
    - `scopeChanged: true`: the scope differs from the stored baseline. Report it and ask the user what to do.
-   - `baselineAdvance: false`: the snapshot was incomplete, because a repository returned as many rows as `--limit`. Raise `--limit`, or narrow `--states` or `--since`, and run again.
+   - `baselineAdvance: false`: the snapshot was incomplete, because a repository's listing for one state returned as many rows as `--limit`. Raise `--limit`, or narrow `--states`, and run again. `--since` does not help: it filters after the count.
 4. Report the delta in the user's language: one line per change with why it matters, for example `octo/app#7: head moved, checks now failed`. Do not report unchanged rows.
 
 The first run for an id has no baseline: every row appears as added and the baseline is stored.
@@ -61,6 +64,6 @@ With `--every <interval>`, after a successful run print exactly one line for the
 
 ## Limits
 
-- `complete: false` in the snapshot means a repository hit `--limit`. Removals are not trusted and the baseline does not move.
+- `complete: false` in the snapshot means a repository's listing for one state hit `--limit`. Removals are not trusted and the baseline does not move.
 - `gh pr list` does not return description or review text, work items, themes, requirement ids, or dependencies. These fields are compared only when a producer adds them to the snapshot rows; otherwise they stay unset and never change.
 - The snapshot format and the delta rules are in `references/snapshot-contract.md`.

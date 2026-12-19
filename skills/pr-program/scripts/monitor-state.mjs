@@ -1,13 +1,18 @@
 /* global console, process */
-// Records one reconcile run of a PR program under .omc/state/pr-program/<id>/:
+// Records one reconcile run of a PR program under <omc root>/state/pr-program/<id>/:
 // baseline.json (last complete snapshot) and monitor.json (run counters).
+// The omc root comes from resolveOmcStateRoot, the same resolver as the other skill scripts.
 // Writes are refused unless git ignores the state directory.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { assertSnapshot, diff, resultHash } from './diff-snapshot.mjs';
+
+hardenWindowsExeSearch();
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const INTERVAL_PATTERN = /^([1-9]\d*)([smhd])$/;
@@ -27,14 +32,16 @@ export function parseInterval(text) {
   return Number(match[1]) * UNIT_MS[match[2]];
 }
 
-export function stateDirFor(root, id) {
+export function stateDirFor(omcRoot, id) {
   if (!ID_PATTERN.test(id)) throw new Error('invalid program id: use lowercase letters, digits and dashes');
-  return join(root, '.omc', 'state', 'pr-program', id);
+  return join(omcRoot, 'state', 'pr-program', id);
 }
 
-function assertIgnored(root, path) {
-  const target = relative(root, path);
-  const result = spawnSync('git', ['-C', root, 'check-ignore', '-q', '--', target], { stdio: 'ignore' });
+// git decides ignores relative to the directory that owns the omc root (the repository top level).
+function assertIgnored(omcRoot, path) {
+  const owner = dirname(omcRoot);
+  const target = relative(owner, path);
+  const result = spawnSync('git', ['-C', owner, 'check-ignore', '-q', '--', target], { stdio: 'ignore' });
   if (result.status !== 0) throw new NotIgnoredError(target);
 }
 
@@ -48,13 +55,14 @@ function writeJson(path, value) {
   renameSync(tmp, path);
 }
 
-export function recordRun({ root, id, current, every = null, resetBaseline = false, now = new Date() }) {
+export async function recordRun({ root, id, current, every = null, resetBaseline = false, now = new Date() }) {
   assertSnapshot(current, 'current');
   const nextDueAt = every === null ? null : new Date(now.getTime() + parseInterval(every)).toISOString();
-  const dir = stateDirFor(root, id);
+  const omcRoot = await resolveOmcStateRoot(root);
+  const dir = stateDirFor(omcRoot, id);
   const monitorPath = join(dir, 'monitor.json');
   const baselinePath = join(dir, 'baseline.json');
-  assertIgnored(root, monitorPath);
+  assertIgnored(omcRoot, monitorPath);
   mkdirSync(dir, { recursive: true });
   if (resetBaseline) rmSync(baselinePath, { force: true });
 
@@ -74,7 +82,7 @@ export function recordRun({ root, id, current, every = null, resetBaseline = fal
   return { delta, monitor, report: materialChange };
 }
 
-function main(argv) {
+async function main(argv) {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -83,12 +91,20 @@ function main(argv) {
       current: { type: 'string' },
       every: { type: 'string' },
       'reset-baseline': { type: 'boolean' },
+      'print-state-dir': { type: 'boolean' },
     },
     strict: true,
   });
+  const root = values.root ?? process.cwd();
+  // The skill asks for the state directory first, so current.json is written where the monitor reads it.
+  if (values['print-state-dir']) {
+    if (!values.id) throw new Error('--id is required');
+    process.stdout.write(`${stateDirFor(await resolveOmcStateRoot(root), values.id)}\n`);
+    return;
+  }
   if (!values.id || !values.current) throw new Error('--id and --current are required');
-  const { delta, report } = recordRun({
-    root: values.root ?? process.cwd(),
+  const { delta, report } = await recordRun({
+    root,
     id: values.id,
     current: JSON.parse(readFileSync(values.current, 'utf8')),
     every: values.every ?? null,
@@ -99,10 +115,8 @@ function main(argv) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try {
-    main(process.argv.slice(2));
-  } catch (error) {
+  main(process.argv.slice(2)).catch((error) => {
     console.error(error.message);
     process.exit(1);
-  }
+  });
 }

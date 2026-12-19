@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -126,7 +126,7 @@ describe('pr-program collect-snapshot', () => {
     ]);
   });
 
-  it('filters rows by state and by updated time after the completeness count', async () => {
+  it('filters rows by updated time after the completeness count', async () => {
     const { collect } = await load('collect-snapshot.mjs');
     const gh = fakeGh({
       [REPO]: [
@@ -147,7 +147,7 @@ describe('pr-program collect-snapshot', () => {
 
     expect(snapshot.rows.map((row: any) => row.number)).toEqual([7]);
     expect(snapshot.result_completeness.complete).toBe(true);
-    expect(snapshot.result_completeness.per_repo).toEqual([{ repo: REPO, fetched: 3, complete: true }]);
+    expect(snapshot.result_completeness.per_repo).toEqual([{ repo: REPO, state: 'open', fetched: 2, complete: true }]);
   });
 
   it('lists only the requested state, so a repository with many closed pull requests stays complete', async () => {
@@ -328,7 +328,24 @@ describe('pr-program monitor-state', () => {
     const { recordRun } = await load('monitor-state.mjs');
     const root = gitRoot(null);
 
-    expect(() => recordRun({ root, id: 'demo', current: snapshot([snapshotRow(7)]), now: NOW })).toThrow('not_ignored');
+    await expect(recordRun({ root, id: 'demo', current: snapshot([snapshotRow(7)]), now: NOW })).rejects.toThrow('not_ignored');
+    expect(existsSync(join(root, '.omc'))).toBe(false);
+  });
+
+  it('prints the state directory that the run writes to', () => {
+    const root = gitRoot('.omc/\n');
+    const sub = join(root, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+
+    const result = spawnSync(
+      process.execPath,
+      [join(SKILL_DIR, 'scripts', 'monitor-state.mjs'), '--root', sub, '--id', 'demo', '--print-state-dir'],
+      { encoding: 'utf8' },
+    );
+
+    expect(result.status).toBe(0);
+    // git reports the realpath of the top level, which differs from tmpdir() on macOS.
+    expect(result.stdout).toBe(`${join(realpathSync(root), '.omc', 'state', 'pr-program', 'demo')}\n`);
     expect(existsSync(join(root, '.omc'))).toBe(false);
   });
 

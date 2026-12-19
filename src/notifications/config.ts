@@ -631,6 +631,7 @@ export function isEventEnabled(
       (isPlatformActivated("telegram") && config.telegram?.enabled) ||
       (isPlatformActivated("slack") && config.slack?.enabled) ||
       (isPlatformActivated("slack-bot") && config["slack-bot"]?.enabled) ||
+      (isPlatformActivated("feishu") && config.feishu?.enabled) ||
       (isPlatformActivated("webhook") && config.webhook?.enabled)
     );
   }

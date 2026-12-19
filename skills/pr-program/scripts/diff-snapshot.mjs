@@ -4,6 +4,9 @@
 // advance require a complete snapshot taken with the same scope fingerprint.
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 export const SNAPSHOT_SCHEMA = 'omc_pr_program_snapshot_v1';
 
