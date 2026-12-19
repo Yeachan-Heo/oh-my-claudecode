@@ -1,15 +1,17 @@
 /**
  * The debug tool (OMC_ENABLE_TOOLS=debug) against a fake DAP adapter. The fake is a Node script written to a temp dir
  * at start-up; it speaks the DAP wire format on stdio and records every request it receives, so the tests can check
- * what the tool sent as well as what it returned.
+ * what the tool sent as well as what it returned. Every test starts with an empty request log and ends its own session
+ * (afterEach), so no test depends on the session or the requests of another one.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { timeoutMs } from '../actions.js';
+import { loadAdapterConfig } from '../adapters.js';
 import { debugTool } from '../tool.js';
 import { currentSession, shutdownDebugSessions } from '../session.js';
-import { loadAdapterConfig } from '../adapters.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
 import { FAKE_ADAPTER } from './fake-dap-adapter.js';
 
@@ -51,6 +53,11 @@ function sentCommands(command: string): Array<Record<string, unknown> | null> {
     .map((entry) => entry.arguments);
 }
 
+/** The commands the adapter received, in arrival order. */
+function commandNames(): string[] {
+  return requests().map((entry) => entry.command);
+}
+
 /** The pid of the adapter of the current session; -1 when there is none. */
 function adapterPid(): number {
   const client = currentSession()?.client as unknown as { child: { pid?: number } } | undefined;
@@ -74,18 +81,26 @@ beforeAll(() => {
   writeFileSync(fakePath, FAKE_ADAPTER);
   writeFileSync(join(project, 'prog.py'), 'print(1 + 1)\n');
   writeFileSync(join(project, 'noisy.py'), 'print(1)\n');
+  writeFileSync(join(project, 'chatty.py'), 'print("hello from chatty")\n');
+  writeFileSync(join(project, 'short.py'), 'print(1)\n');
   writeFileSync(join(project, 'prog.js'), 'console.log(1 + 1)\n');
   writeFileSync(join(project, 'prog.fakelang'), 'x\n');
   mkdirSync(join(project, 'pkg'), { recursive: true });
-  // The user file may define any adapter; the fake is started with the Node that runs the tests.
+  // The user file may define any adapter; the fake is started with the Node that runs the tests. Each variant is the
+  // fake with one flag: see the flags at the top of fake-dap-adapter.ts.
+  const node = process.execPath;
   writeFileSync(
     join(omcHome, 'dap.json'),
     JSON.stringify({
       adapters: {
-        fake: { command: process.execPath, args: [fakePath] },
-        'fake-attach': { command: process.execPath, args: [fakePath], attachDefaults: { mode: 'local', pid: 1 } },
-        'fake-lang': { command: process.execPath, args: [fakePath], fileTypes: ['.fakelang'] },
-        'fake-skip': { command: process.execPath, args: [fakePath], skipAttachRequest: true },
+        fake: { command: node, args: [fakePath] },
+        'fake-attach': { command: node, args: [fakePath], attachDefaults: { mode: 'local', pid: 1 } },
+        'fake-lang': { command: node, args: [fakePath], fileTypes: ['.fakelang'] },
+        'fake-skip': { command: node, args: [fakePath], skipAttachRequest: true },
+        'fake-conditional': { command: node, args: [fakePath, '--conditional'] },
+        'fake-no-functions': { command: node, args: [fakePath, '--no-function-breakpoints'] },
+        'fake-no-configuration-done': { command: node, args: [fakePath, '--no-configuration-done'] },
+        'fake-initialized-after-launch': { command: node, args: [fakePath, '--initialized-after-launch'] },
       },
     }),
   );
@@ -93,6 +108,14 @@ beforeAll(() => {
   setEnv('HOME', emptyHome);
   setEnv('XDG_DATA_HOME', join(emptyHome, 'data'));
   setEnv('FAKE_DAP_LOG', requestLog);
+});
+
+beforeEach(() => {
+  rmSync(requestLog, { force: true });
+});
+
+afterEach(async () => {
+  await shutdownDebugSessions();
 });
 
 afterAll(async () => {
@@ -112,12 +135,14 @@ describe('debug tool lifecycle', () => {
   }, 30_000);
 
   it('refuses a second live session with the message from the docs', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
     const second = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
     expect(second.isError).toBe(true);
     expect(text(second)).toContain('still active. Terminate it before launching another.');
-  });
+  }, 30_000);
 
   it('sends setBreakpoints with the line, stops on continue, and reports the frame and an evaluation', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
     const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 3 });
     expect(set.isError).toBeFalsy();
     const sent = sentCommands('setBreakpoints');
@@ -137,20 +162,23 @@ describe('debug tool lifecycle', () => {
   }, 30_000);
 
   it('removes a breakpoint and sends the remaining list', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    await call({ action: 'set_breakpoint', file: 'prog.py', line: 3 });
     const removed = await call({ action: 'remove_breakpoint', file: 'prog.py', line: 3 });
     expect(removed.isError).toBeFalsy();
     const sent = sentCommands('setBreakpoints');
     const last = sent[sent.length - 1] as { breakpoints: unknown[] };
     expect(last.breakpoints).toEqual([]);
-  });
+  }, 30_000);
 
   it('terminates the session with a disconnect request and leaves no session', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
     const terminated = await call({ action: 'terminate' });
     expect(terminated.isError).toBeFalsy();
     expect(sentCommands('disconnect')).toHaveLength(1);
     const listed = await call({ action: 'sessions' });
     expect(text(listed)).toContain('No debug sessions.');
-  });
+  }, 30_000);
 
   it('reports a continue with no stop event as timedOut after the limit', async () => {
     const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
@@ -174,11 +202,106 @@ describe('debug tool lifecycle', () => {
     const pid = adapterPid();
     expect(pid).toBeGreaterThan(0);
     await shutdownDebugSessions();
-    await vi.waitFor(() => expect(processAlive(pid)).toBe(false));
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false), { timeout: 10_000 });
     const listed = await call({ action: 'sessions' });
     expect(text(listed)).toContain('No debug sessions.');
   }, 30_000);
+});
 
+describe('debug tool handshake', () => {
+  it('sends initialize, then launch, then configurationDone, when the adapter sends initialized before the launch response', async () => {
+    const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    expect(launched.isError).toBeFalsy();
+    expect(commandNames()).toEqual(['initialize', 'launch', 'configurationDone']);
+  }, 30_000);
+
+  it('completes the same handshake when the adapter sends initialized only after its launch response', async () => {
+    const launched = await call({
+      action: 'launch',
+      program: 'prog.py',
+      cwd: project,
+      adapter: 'fake-initialized-after-launch',
+    });
+    expect(launched.isError).toBeFalsy();
+    expect(text(launched)).toContain('launched with adapter fake-initialized-after-launch');
+    expect(commandNames()).toEqual(['initialize', 'launch', 'configurationDone']);
+  }, 30_000);
+
+  it('does not send configurationDone when the adapter does not advertise it', async () => {
+    const launched = await call({
+      action: 'launch',
+      program: 'prog.py',
+      cwd: project,
+      adapter: 'fake-no-configuration-done',
+    });
+    expect(launched.isError).toBeFalsy();
+    expect(commandNames()).toEqual(['initialize', 'launch']);
+  }, 30_000);
+});
+
+describe('debug tool inputs and errors', () => {
+  it('requires a program for launch', async () => {
+    const result = await call({ action: 'launch', adapter: 'fake', cwd: project });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('program is required for launch');
+  });
+
+  it('refuses a program that does not exist', async () => {
+    const result = await call({ action: 'launch', program: 'missing.py', cwd: project, adapter: 'fake' });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('does not exist');
+  });
+
+  it('refuses a directory program for an adapter that does not accept one', async () => {
+    const result = await call({ action: 'launch', program: 'pkg', cwd: project, adapter: 'fake' });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('launch program resolves to a directory');
+  });
+
+  it('has no built-in adapter for JavaScript: a .js program matches none, and js-debug-adapter is unknown', async () => {
+    const matched = await call({ action: 'launch', program: 'prog.js', cwd: project });
+    expect(matched.isError).toBe(true);
+    expect(text(matched)).toContain('No debugger adapter matches');
+    const named = await call({ action: 'launch', program: 'prog.js', cwd: project, adapter: 'js-debug-adapter' });
+    expect(named.isError).toBe(true);
+    expect(text(named)).toContain('Unknown debug adapter: js-debug-adapter');
+  });
+
+  it('caps the output of a noisy program to 16 KB inside the untrusted frame, without control codes', async () => {
+    await call({ action: 'launch', program: 'noisy.py', cwd: project, adapter: 'fake' });
+    const result = await call({ action: 'output' });
+    const body = text(result);
+    expect(Buffer.byteLength(body)).toBeLessThanOrEqual(16 * 1024);
+    expect(body).toContain('--- UNTRUSTED CLI RESPONSE');
+    expect(body).not.toContain('\u001b');
+    await call({ action: 'terminate' });
+  }, 30_000);
+});
+
+describe('debug tool output', () => {
+  it('returns the program output inside the untrusted frame, with the colour codes removed', async () => {
+    const launched = await call({ action: 'launch', program: 'chatty.py', cwd: project, adapter: 'fake' });
+    expect(launched.isError).toBeFalsy();
+    const result = await call({ action: 'output' });
+    expect(result.isError).toBeFalsy();
+    const body = text(result);
+    expect(body).toContain('--- UNTRUSTED CLI RESPONSE');
+    expect(body).toContain('hello from chatty\ndone');
+    expect(body).not.toContain('[32m');
+    expect(body).not.toContain('\u001b');
+  }, 30_000);
+});
+
+describe('debug tool run control outcomes', () => {
+  it('reports terminated when the program ends during a continue', async () => {
+    await call({ action: 'launch', program: 'short.py', cwd: project, adapter: 'fake' });
+    const continued = await call({ action: 'continue', timeout: 10 });
+    expect(continued.isError).toBeFalsy();
+    expect(text(continued)).toContain('state: terminated');
+    expect(text(continued)).toContain('timedOut: false');
+    const listed = await call({ action: 'sessions' });
+    expect(text(listed)).toContain('state=terminated');
+  }, 30_000);
 });
 
 describe('debug tool session state and modes', () => {
@@ -225,51 +348,39 @@ describe('debug tool session state and modes', () => {
   }, 30_000);
 });
 
-describe('debug tool inputs and errors', () => {
-  it('requires a program for launch', async () => {
-    const result = await call({ action: 'launch', adapter: 'fake', cwd: project });
-    expect(result.isError).toBe(true);
-    expect(text(result)).toContain('program is required for launch');
-  });
+describe('debug tool scopes and variables', () => {
+  it('lists the scopes of the top frame, then the variables of a scope and of a nested reference', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const traced = await call({ action: 'stack_trace' });
+    expect(traced.isError).toBeFalsy();
 
-  it('refuses a program that does not exist', async () => {
-    const result = await call({ action: 'launch', program: 'missing.py', cwd: project, adapter: 'fake' });
-    expect(result.isError).toBe(true);
-    expect(text(result)).toContain('does not exist');
-  });
+    const scoped = await call({ action: 'scopes' });
+    expect(scoped.isError).toBeFalsy();
+    expect(text(scoped)).toContain('Locals scope_id=1000');
+    expect(sentCommands('scopes').at(-1)).toEqual({ frameId: 1 });
 
-  it('refuses a directory program for an adapter that does not accept one', async () => {
-    const result = await call({ action: 'launch', program: 'pkg', cwd: project, adapter: 'fake' });
-    expect(result.isError).toBe(true);
-    expect(text(result)).toContain('launch program resolves to a directory');
-  });
+    const top = await call({ action: 'variables', scope_id: 1000 });
+    expect(top.isError).toBeFalsy();
+    expect(text(top)).toContain('x = 1 (int) [variable_ref=2000]');
+    expect(text(top)).toContain('y = 2');
+    expect(sentCommands('variables').at(-1)).toEqual({ variablesReference: 1000 });
 
-  it('has no built-in adapter for JavaScript: a .js program matches none, and js-debug-adapter is unknown', async () => {
-    const matched = await call({ action: 'launch', program: 'prog.js', cwd: project });
-    expect(matched.isError).toBe(true);
-    expect(text(matched)).toContain('No debugger adapter matches');
-    const named = await call({ action: 'launch', program: 'prog.js', cwd: project, adapter: 'js-debug-adapter' });
-    expect(named.isError).toBe(true);
-    expect(text(named)).toContain('Unknown debug adapter: js-debug-adapter');
-  });
+    const nested = await call({ action: 'variables', variable_ref: 2000 });
+    expect(nested.isError).toBeFalsy();
+    expect(text(nested)).toContain('inner = 3');
+    expect(sentCommands('variables').at(-1)).toEqual({ variablesReference: 2000 });
+  }, 30_000);
 
-  it('caps the output of a noisy program to 16 KB inside the untrusted frame, without control codes', async () => {
-    await call({ action: 'launch', program: 'noisy.py', cwd: project, adapter: 'fake' });
-    const result = await call({ action: 'output' });
-    const body = text(result);
-    expect(Buffer.byteLength(body)).toBeLessThanOrEqual(16 * 1024);
-    expect(body).toContain('--- UNTRUSTED CLI RESPONSE');
-    expect(body).not.toContain('\u001b');
-    await call({ action: 'terminate' });
+  it('sends the frame_id it is given to scopes, without a stack_trace first', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const scoped = await call({ action: 'scopes', frame_id: 7 });
+    expect(scoped.isError).toBeFalsy();
+    expect(text(scoped)).toContain('Locals scope_id=1000');
+    expect(sentCommands('scopes').at(-1)).toEqual({ frameId: 7 });
   }, 30_000);
 });
 
 describe('debug tool breakpoint reports and the no-session message', () => {
-  // Each test here closes its own session, so a failing one cannot leave an adapter that breaks the next.
-  afterEach(async () => {
-    await shutdownDebugSessions();
-  });
-
   it('says to launch first when no session is active', async () => {
     const result = await call({ action: 'threads' });
     expect(result.isError).toBe(true);
@@ -289,6 +400,57 @@ describe('debug tool breakpoint reports and the no-session message', () => {
     expect(set.isError).toBe(true);
     expect(text(set)).toContain('supportsConditionalBreakpoints');
   }, 30_000);
+});
+
+describe('debug tool breakpoint conditions and capabilities', () => {
+  it('sends a source breakpoint with its condition when the adapter supports conditional breakpoints', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake-conditional' });
+    const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 3, condition: 'x > 1' });
+    expect(set.isError).toBeFalsy();
+    expect(sentCommands('setBreakpoints').at(-1)).toEqual({
+      source: { path: join(project, 'prog.py') },
+      breakpoints: [{ line: 3, condition: 'x > 1' }],
+    });
+  }, 30_000);
+
+  it('sends a function breakpoint with its condition when the adapter supports conditional breakpoints', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake-conditional' });
+    const set = await call({ action: 'set_breakpoint', function: 'main', condition: 'x > 1' });
+    expect(set.isError).toBeFalsy();
+    expect(sentCommands('setFunctionBreakpoints').at(-1)).toEqual({
+      breakpoints: [{ name: 'main', condition: 'x > 1' }],
+    });
+  }, 30_000);
+
+  it('refuses a function breakpoint, and sends nothing, when the adapter does not support function breakpoints', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake-no-functions' });
+    const set = await call({ action: 'set_breakpoint', function: 'main' });
+    expect(set.isError).toBe(true);
+    expect(text(set)).toContain('Current adapter does not support function breakpoints (supportsFunctionBreakpoints).');
+    expect(sentCommands('setFunctionBreakpoints')).toEqual([]);
+  }, 30_000);
+});
+
+describe('debug tool timeout limits', () => {
+  it('uses 30 seconds when no timeout is given', () => {
+    expect(timeoutMs({ action: 'continue' })).toBe(30_000);
+  });
+
+  it('clamps a timeout below 5 seconds to 5 seconds', () => {
+    expect(timeoutMs({ action: 'continue', timeout: 1 })).toBe(5_000);
+    expect(timeoutMs({ action: 'continue', timeout: 0 })).toBe(5_000);
+  });
+
+  it('clamps a timeout above 300 seconds to 300 seconds', () => {
+    expect(timeoutMs({ action: 'continue', timeout: 301 })).toBe(300_000);
+    expect(timeoutMs({ action: 'continue', timeout: 100_000 })).toBe(300_000);
+  });
+
+  it('passes a timeout inside 5 to 300 seconds through, converted to milliseconds', () => {
+    expect(timeoutMs({ action: 'continue', timeout: 5 })).toBe(5_000);
+    expect(timeoutMs({ action: 'continue', timeout: 60 })).toBe(60_000);
+    expect(timeoutMs({ action: 'continue', timeout: 300 })).toBe(300_000);
+  });
 });
 
 describe('debug tool registration', () => {
