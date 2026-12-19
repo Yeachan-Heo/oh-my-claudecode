@@ -2996,7 +2996,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve19.call(this, root, ref);
+      let _sch = resolve23.call(this, root, ref);
       if (_sch === void 0) {
         const schema = (_a = root.localRefs) === null || _a === void 0 ? void 0 : _a[ref];
         const { schemaId } = this.opts;
@@ -3023,7 +3023,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve19(root, ref) {
+    function resolve23(root, ref) {
       let sch;
       while (typeof (sch = this.refs[ref]) == "string")
         ref = sch;
@@ -3887,7 +3887,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve19(baseURI, relativeURI, options) {
+    function resolve23(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -3923,50 +3923,50 @@ var require_fast_uri = __commonJS({
       schemelessOptions.skipEscape = true;
       return serialize(resolved, schemelessOptions);
     }
-    function resolveComponent(base, relative13, options, skipNormalization) {
+    function resolveComponent(base, relative16, options, skipNormalization) {
       const target = {};
       if (!skipNormalization) {
         base = parse10(serialize(base, options), options);
-        relative13 = parse10(serialize(relative13, options), options);
+        relative16 = parse10(serialize(relative16, options), options);
       }
       options = options || {};
-      if (!options.tolerant && relative13.scheme) {
-        target.scheme = relative13.scheme;
-        target.userinfo = relative13.userinfo;
-        target.host = relative13.host;
-        target.port = relative13.port;
-        target.path = removeDotSegments(relative13.path || "");
-        target.query = relative13.query;
+      if (!options.tolerant && relative16.scheme) {
+        target.scheme = relative16.scheme;
+        target.userinfo = relative16.userinfo;
+        target.host = relative16.host;
+        target.port = relative16.port;
+        target.path = removeDotSegments(relative16.path || "");
+        target.query = relative16.query;
       } else {
-        if (relative13.userinfo !== void 0 || relative13.host !== void 0 || relative13.port !== void 0) {
-          target.userinfo = relative13.userinfo;
-          target.host = relative13.host;
-          target.port = relative13.port;
-          target.path = removeDotSegments(relative13.path || "");
-          target.query = relative13.query;
+        if (relative16.userinfo !== void 0 || relative16.host !== void 0 || relative16.port !== void 0) {
+          target.userinfo = relative16.userinfo;
+          target.host = relative16.host;
+          target.port = relative16.port;
+          target.path = removeDotSegments(relative16.path || "");
+          target.query = relative16.query;
         } else {
-          if (!relative13.path) {
+          if (!relative16.path) {
             target.path = base.path;
-            if (relative13.query !== void 0) {
-              target.query = relative13.query;
+            if (relative16.query !== void 0) {
+              target.query = relative16.query;
             } else {
               target.query = base.query;
             }
           } else {
-            if (relative13.path[0] === "/") {
-              target.path = removeDotSegments(relative13.path);
+            if (relative16.path[0] === "/") {
+              target.path = removeDotSegments(relative16.path);
             } else {
               const baseHasAuthority = base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0;
               if (baseHasAuthority && !base.path) {
-                target.path = "/" + relative13.path;
+                target.path = "/" + relative16.path;
               } else if (!base.path) {
-                target.path = relative13.path;
+                target.path = relative16.path;
               } else {
-                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative13.path;
+                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative16.path;
               }
               target.path = base.scheme === void 0 && !baseHasAuthority && target.path[0] !== "/" ? removeDotSegmentsRelative(target.path) : removeDotSegments(target.path);
             }
-            target.query = relative13.query;
+            target.query = relative16.query;
           }
           target.userinfo = base.userinfo;
           target.host = base.host;
@@ -3974,7 +3974,7 @@ var require_fast_uri = __commonJS({
         }
         target.scheme = base.scheme;
       }
-      target.fragment = relative13.fragment;
+      target.fragment = relative16.fragment;
       return target;
     }
     function equal(uriA, uriB, options) {
@@ -4278,7 +4278,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize: normalize8,
-      resolve: resolve19,
+      resolve: resolve23,
       resolveComponent,
       equal,
       serialize,
@@ -17183,7 +17183,7 @@ var Protocol = class {
           return;
         }
         const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-        await new Promise((resolve19) => setTimeout(resolve19, pollInterval));
+        await new Promise((resolve23) => setTimeout(resolve23, pollInterval));
         options?.signal?.throwIfAborted();
       }
     } catch (error2) {
@@ -17200,7 +17200,7 @@ var Protocol = class {
    */
   request(request, resultSchema, options) {
     const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-    return new Promise((resolve19, reject) => {
+    return new Promise((resolve23, reject) => {
       const earlyReject = (error2) => {
         reject(error2);
       };
@@ -17278,7 +17278,7 @@ var Protocol = class {
           if (!parseResult.success) {
             reject(parseResult.error);
           } else {
-            resolve19(parseResult.data);
+            resolve23(parseResult.data);
           }
         } catch (error2) {
           reject(error2);
@@ -17540,12 +17540,12 @@ var Protocol = class {
       }
     } catch {
     }
-    return new Promise((resolve19, reject) => {
+    return new Promise((resolve23, reject) => {
       if (signal.aborted) {
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
         return;
       }
-      const timeoutId = setTimeout(resolve19, interval);
+      const timeoutId = setTimeout(resolve23, interval);
       signal.addEventListener("abort", () => {
         clearTimeout(timeoutId);
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -18421,12 +18421,12 @@ var StdioServerTransport = class {
     this.onclose?.();
   }
   send(message) {
-    return new Promise((resolve19) => {
+    return new Promise((resolve23) => {
       const json = serializeMessage(message);
       if (this._stdout.write(json)) {
-        resolve19();
+        resolve23();
       } else {
-        this._stdout.once("drain", resolve19);
+        this._stdout.once("drain", resolve23);
       }
     });
   }
@@ -18991,7 +18991,7 @@ async function renameWithRetry(tempPath, filePath, maxAttempts = 10, delayMs = 3
       }
       lastError = error2;
       if (attempt < maxAttempts - 1) {
-        await new Promise((resolve19) => setTimeout(resolve19, delayMs));
+        await new Promise((resolve23) => setTimeout(resolve23, delayMs));
       }
     }
   }
@@ -19980,7 +19980,7 @@ async function removeFileIfExists(filePath) {
   }
 }
 function sleep(ms) {
-  return new Promise((resolve19) => setTimeout(resolve19, ms));
+  return new Promise((resolve23) => setTimeout(resolve23, ms));
 }
 
 // src/tools/lsp/client.ts
@@ -20043,14 +20043,14 @@ function hostPathToContainerPath(filePath, context) {
     return (0, import_path6.resolve)(filePath);
   }
   const resolvedPath = (0, import_path6.resolve)(filePath);
-  const relativePath = (0, import_path6.relative)(context.hostWorkspaceRoot, resolvedPath);
-  if (relativePath === "") {
+  const relativePath2 = (0, import_path6.relative)(context.hostWorkspaceRoot, resolvedPath);
+  if (relativePath2 === "") {
     return context.containerWorkspaceRoot;
   }
-  if (relativePath.startsWith("..") || relativePath.includes(`..${import_path6.sep}`)) {
+  if (relativePath2.startsWith("..") || relativePath2.includes(`..${import_path6.sep}`)) {
     return resolvedPath;
   }
-  const posixRelativePath = relativePath.split(import_path6.sep).join("/");
+  const posixRelativePath = relativePath2.split(import_path6.sep).join("/");
   return import_path7.posix.join(context.containerWorkspaceRoot, posixRelativePath);
 }
 function containerPathToHostPath(filePath, context) {
@@ -20058,14 +20058,14 @@ function containerPathToHostPath(filePath, context) {
     return (0, import_path6.resolve)(filePath);
   }
   const normalizedContainerPath = normalizeContainerPath(filePath);
-  const relativePath = import_path7.posix.relative(context.containerWorkspaceRoot, normalizedContainerPath);
-  if (relativePath === "") {
+  const relativePath2 = import_path7.posix.relative(context.containerWorkspaceRoot, normalizedContainerPath);
+  if (relativePath2 === "") {
     return context.hostWorkspaceRoot;
   }
-  if (relativePath.startsWith("..") || relativePath.includes("../")) {
+  if (relativePath2.startsWith("..") || relativePath2.includes("../")) {
     return normalizedContainerPath;
   }
-  return (0, import_path6.resolve)(context.hostWorkspaceRoot, ...relativePath.split("/"));
+  return (0, import_path6.resolve)(context.hostWorkspaceRoot, ...relativePath2.split("/"));
 }
 function hostUriToContainerUri(uri, context) {
   if (!context || !uri.startsWith("file://")) {
@@ -20196,14 +20196,14 @@ function deriveContainerWorkspaceRoot(inspect, hostWorkspaceRoot, workspaceFolde
     if (source === hostWorkspaceRoot) {
       return destination;
     }
-    const relativePath = (0, import_path6.relative)(source, hostWorkspaceRoot);
-    if (relativePath === "" || relativePath.startsWith("..") || relativePath.includes(`..${import_path6.sep}`)) {
+    const relativePath2 = (0, import_path6.relative)(source, hostWorkspaceRoot);
+    if (relativePath2 === "" || relativePath2.startsWith("..") || relativePath2.includes(`..${import_path6.sep}`)) {
       continue;
     }
     if (!bestMountMatch || source.length > bestMountMatch.sourceLength) {
       bestMountMatch = {
         sourceLength: source.length,
-        destination: import_path7.posix.join(destination, relativePath.split(import_path6.sep).join("/"))
+        destination: import_path7.posix.join(destination, relativePath2.split(import_path6.sep).join("/"))
       };
     }
   }
@@ -20640,7 +20640,7 @@ var LspClient = class _LspClient {
 Install with: ${this.serverConfig.installHint}`
       );
     }
-    return new Promise((resolve19, reject) => {
+    return new Promise((resolve23, reject) => {
       const command = this.devContainerContext ? "docker" : this.serverConfig.command;
       const args = this.devContainerContext ? ["exec", "-i", "-w", this.devContainerContext.containerWorkspaceRoot, this.devContainerContext.containerId, this.serverConfig.command, ...this.serverConfig.args] : this.serverConfig.args;
       this.process = (0, import_child_process6.spawn)(command, args, {
@@ -20689,7 +20689,7 @@ Install with: ${this.serverConfig.installHint}`
           return;
         }
         this.initialized = true;
-        resolve19();
+        resolve23();
       }).catch((error2) => {
         if (this.process === child && this.connectionGeneration === connectionGeneration) {
           this.forceKill();
@@ -20948,13 +20948,13 @@ ${content}`;
     const message = `Content-Length: ${Buffer.byteLength(content)}\r
 \r
 ${content}`;
-    return new Promise((resolve19, reject) => {
+    return new Promise((resolve23, reject) => {
       const timeoutHandle = setTimeout(() => {
         this.pendingRequests.delete(id);
         reject(new Error(`LSP request '${method}' timed out after ${effectiveTimeout}ms`));
       }, effectiveTimeout);
       this.pendingRequests.set(id, {
-        resolve: resolve19,
+        resolve: resolve23,
         reject,
         timeout: timeoutHandle
       });
@@ -21134,7 +21134,7 @@ ${content}`;
     });
     this.assertCurrentConnection(child, connectionGeneration);
     this.openDocuments.add(hostUri);
-    await new Promise((resolve19) => setTimeout(resolve19, 100));
+    await new Promise((resolve23) => setTimeout(resolve23, 100));
     this.assertCurrentConnection(child, connectionGeneration);
     this.throwIfTerminal();
   }
@@ -21366,7 +21366,7 @@ ${content}`;
     if (this.diagnostics.has(key)) {
       return Promise.resolve();
     }
-    return new Promise((resolve19, reject) => {
+    return new Promise((resolve23, reject) => {
       let resolved = false;
       const removeWaiter = (waiter2) => {
         const waiters = this.diagnosticWaiters.get(key);
@@ -21385,7 +21385,7 @@ ${content}`;
           if (error2) {
             reject(error2);
           } else {
-            resolve19();
+            resolve23();
           }
         }
       };
@@ -21393,7 +21393,7 @@ ${content}`;
         if (!resolved) {
           resolved = true;
           removeWaiter(waiter);
-          resolve19();
+          resolve23();
         }
       }, timeoutMs);
       const existing = this.diagnosticWaiters.get(key) || [];
@@ -23238,13 +23238,13 @@ function getOmcRoot(worktreeRoot, env = process.env, warn = console.warn) {
   }
   return (0, import_path12.join)(root, OmcPaths.ROOT);
 }
-function resolveOmcPath(relativePath, worktreeRoot) {
-  validatePath(relativePath);
+function resolveOmcPath(relativePath2, worktreeRoot) {
+  validatePath(relativePath2);
   const omcDir = getOmcRoot(worktreeRoot);
-  const fullPath = (0, import_path12.normalize)((0, import_path12.resolve)(omcDir, relativePath));
+  const fullPath = (0, import_path12.normalize)((0, import_path12.resolve)(omcDir, relativePath2));
   const relativeToOmc = (0, import_path12.relative)(omcDir, fullPath);
   if (relativeToOmc.startsWith("..") || relativeToOmc.startsWith(import_path12.sep + "..")) {
-    throw new Error(`Path escapes omc boundary: ${relativePath}`);
+    throw new Error(`Path escapes omc boundary: ${relativePath2}`);
   }
   return fullPath;
 }
@@ -23252,8 +23252,8 @@ function resolveStatePath(stateName, worktreeRoot) {
   const normalizedName = stateName.endsWith("-state") ? stateName : `${stateName}-state`;
   return resolveOmcPath(`state/${normalizedName}.json`, worktreeRoot);
 }
-function ensureOmcDir(relativePath, worktreeRoot) {
-  const fullPath = resolveOmcPath(relativePath, worktreeRoot);
+function ensureOmcDir(relativePath2, worktreeRoot) {
+  const fullPath = resolveOmcPath(relativePath2, worktreeRoot);
   if (!(0, import_fs12.existsSync)(fullPath)) {
     try {
       (0, import_fs12.mkdirSync)(fullPath, { recursive: true });
@@ -25056,7 +25056,7 @@ var SessionLock = class {
   }
 };
 function sleep2(ms) {
-  return new Promise((resolve19) => setTimeout(resolve19, ms));
+  return new Promise((resolve23) => setTimeout(resolve23, ms));
 }
 
 // src/tools/python-repl/socket-client.ts
@@ -25086,7 +25086,7 @@ var JsonRpcError = class extends Error {
   }
 };
 async function sendSocketRequest(socketPath, method, params, timeout = 6e4) {
-  return new Promise((resolve19, reject) => {
+  return new Promise((resolve23, reject) => {
     const id = (0, import_crypto3.randomUUID)();
     const request = {
       jsonrpc: "2.0",
@@ -25176,7 +25176,7 @@ async function sendSocketRequest(socketPath, method, params, timeout = 6e4) {
           }
           if (!settled) {
             settled = true;
-            resolve19(response.result);
+            resolve23(response.result);
           }
         } catch (e) {
           if (!settled) {
@@ -28146,8 +28146,8 @@ function validBoundaryShape(value, sessionId) {
     "fileIdentity"
   ]) || typeof sessionId !== "string" || value.sessionId !== sessionId || typeof value.transcriptRoot !== "string" || (0, import_path28.resolve)(value.transcriptRoot) !== value.transcriptRoot || typeof value.transcriptPath !== "string" || (0, import_path28.resolve)(value.transcriptPath) !== value.transcriptPath || (0, import_path28.basename)(value.transcriptPath) !== `${sessionId}.jsonl` || value.transcriptBasename !== `${sessionId}.jsonl` || !safeInteger(value.byteOffset) || !validFileIdentity(value.fileIdentity) || value.fileIdentity.size !== value.byteOffset)
     return false;
-  const relativePath = (0, import_path28.relative)(value.transcriptRoot, value.transcriptPath);
-  return relativePath.length > 0 && relativePath !== ".." && !relativePath.startsWith(`..${import_path28.sep}`);
+  const relativePath2 = (0, import_path28.relative)(value.transcriptRoot, value.transcriptPath);
+  return relativePath2.length > 0 && relativePath2 !== ".." && !relativePath2.startsWith(`..${import_path28.sep}`);
 }
 function validateNamedWorkflowStateStructure(state, sessionId) {
   if (!Object.prototype.hasOwnProperty.call(state, "workflow") || !Object.prototype.hasOwnProperty.call(state, "workflowRunId") || !Object.prototype.hasOwnProperty.call(state, "pipelineTracking")) return null;
@@ -28382,7 +28382,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
           continue;
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve19) => setTimeout(resolve19, 25));
+        await new Promise((resolve23) => setTimeout(resolve23, 25));
         continue;
       }
       try {
@@ -28403,7 +28403,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
           }
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve19) => setTimeout(resolve19, 25));
+        await new Promise((resolve23) => setTimeout(resolve23, 25));
       }
     }
     return await fn();
@@ -30541,7 +30541,7 @@ function withFileLockSync(lockPath, fn, opts) {
   }
 }
 function sleep3(ms) {
-  return new Promise((resolve19) => setTimeout(resolve19, ms));
+  return new Promise((resolve23) => setTimeout(resolve23, ms));
 }
 async function acquireFileLock(lockPath, opts) {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
@@ -31486,7 +31486,7 @@ function mergeArrays(fieldName, base, incoming) {
       return mergeScalarArray(base, incoming);
   }
 }
-function mergeByKey(base, incoming, keyFn, resolve19) {
+function mergeByKey(base, incoming, keyFn, resolve23) {
   const seen = /* @__PURE__ */ new Map();
   for (const item of base) {
     seen.set(keyFn(item), item);
@@ -31495,7 +31495,7 @@ function mergeByKey(base, incoming, keyFn, resolve19) {
     const key = keyFn(item);
     const existing = seen.get(key);
     if (existing) {
-      seen.set(key, resolve19(existing, item));
+      seen.set(key, resolve23(existing, item));
     } else {
       seen.set(key, item);
     }
@@ -33435,7 +33435,8 @@ var TOOL_CATEGORIES = {
   HINDSIGHT: "hindsight",
   RESEARCH: "research",
   SSH: "ssh",
-  IMAGE: "image"
+  IMAGE: "image",
+  ARTIFACT: "artifact"
 };
 
 // src/tools/deepinit-manifest.ts
@@ -35088,10 +35089,10 @@ function loadAllSkills(projectRoot) {
         continue;
       }
       const skillId = metadata.id;
-      const relativePath = (0, import_path48.normalize)((0, import_path48.relative)(candidate.sourceDir, candidate.path));
+      const relativePath2 = (0, import_path48.normalize)((0, import_path48.relative)(candidate.sourceDir, candidate.path));
       const skill = {
         path: candidate.path,
-        relativePath,
+        relativePath: relativePath2,
         scope: candidate.scope,
         metadata,
         content,
@@ -35531,7 +35532,8 @@ var DISABLE_TOOLS_GROUP_MAP = {
   "hindsight": "hindsight",
   "research": "research",
   "ssh": "ssh",
-  "image": "image"
+  "image": "image",
+  "artifact": "artifact"
 };
 var OPT_IN_GROUPS = [
   "sqlite",
@@ -35544,7 +35546,8 @@ var OPT_IN_GROUPS = [
   "hindsight",
   "research",
   "ssh",
-  "image"
+  "image",
+  "artifact"
 ];
 function parseGroupList(value) {
   const groups = /* @__PURE__ */ new Set();
@@ -35592,6 +35595,1335 @@ function filterDisabledTools(tools, envValue) {
   return tools.filter((tool) => !tool.category || !disabledGroups.has(tool.category));
 }
 
+// src/notifications/redact.ts
+var TOKEN_RULES = [
+  // Slack tokens: xoxb-..., xapp-..., xoxp-..., xoxa-...
+  [/\b(xox[bpae]-)[A-Za-z0-9-]+/g, "$1****"],
+  [/\b(xapp-)[A-Za-z0-9-]+/g, "$1****"],
+  // Telegram bot tokens in URL paths: /bot123456:ABC.../
+  [/\/bot(\d+):[A-Za-z0-9_-]+/g, "/bot$1:****"],
+  // Telegram bot tokens standalone: 123456789:AAHfoo-bar_Baz
+  [/\b(\d{8,12}):[A-Za-z0-9_-]{20,}\b/g, "$1:****"],
+  // Bearer/Bot authorization values in error strings
+  [/(Bearer\s+)\S+/gi, "$1****"],
+  [/(Bot\s+)\S+/gi, "$1****"],
+  // Anthropic API keys: sk-ant-api...
+  [/\b(sk-ant-api)[A-Za-z0-9_-]+/g, "$1****"],
+  // GitHub tokens: ghp_, gho_, ghs_, github_pat_
+  [/\b(ghp_)[A-Za-z0-9]+/g, "$1****"],
+  [/\b(gho_)[A-Za-z0-9]+/g, "$1****"],
+  [/\b(ghs_)[A-Za-z0-9]+/g, "$1****"],
+  [/\b(github_pat_)[A-Za-z0-9_]+/g, "$1****"],
+  // AWS access key IDs: AKIA... and the temporary ASIA...
+  [/\b(AKIA|ASIA)[A-Z0-9]{16}\b/g, "$1****"]
+];
+var MASK = "****";
+function keyShapesEnabled() {
+  return process.env.OMC_REDACT_KEY_SHAPES === "1";
+}
+function redactTokens(input, options = {}) {
+  if (!(options.keyShapes ?? keyShapesEnabled())) {
+    return TOKEN_RULES.reduce((text2, [pattern, replacement]) => text2.replace(pattern, replacement), input);
+  }
+  const ranges = [];
+  let text = input;
+  for (const [pattern, replacement] of TOKEN_RULES) {
+    text = text.replace(pattern, (match, head, offset) => {
+      const kept = replacement.replace("$1", () => head).length - MASK.length;
+      ranges.push([offset + kept, offset + match.length, MASK]);
+      return match.slice(0, kept) + "*".repeat(match.length - kept);
+    });
+  }
+  for (const range of keyShapeRanges(input)) ranges.push(range);
+  return applyMasks(input, ranges);
+}
+var REDACT_KEY_SHAPES_PREFIXES = [
+  ["sk-", 8],
+  ["sk_live_", 16],
+  ["sk_test_", 16],
+  ["rk_", 16],
+  ["AIza", 20],
+  ["gsk_", 20],
+  ["xai-", 20],
+  ["hf_", 20]
+];
+var REDACT_KEY_SHAPES_PHRASES = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASS", "PWD", "CREDENTIALS"];
+function isWordChar(code) {
+  return code === 95 || code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122;
+}
+function isTokenChar(code) {
+  return code === 45 || isWordChar(code);
+}
+function assignmentNameEnd(input, i) {
+  const n = input.length;
+  let j = i;
+  while (j < n && isWordChar(input.charCodeAt(j))) j++;
+  if (j - i < 3) return -1;
+  const name = input.slice(i, j).toUpperCase();
+  return REDACT_KEY_SHAPES_PHRASES.some((phrase) => name.includes(phrase)) ? j : -1;
+}
+function isSkippable(c) {
+  return c === '"' || c === "'" || c === "[" || c === "]";
+}
+function separatorsAfter(input, from, tables) {
+  const n = input.length;
+  const found = [];
+  const skipBlanks = (start) => {
+    let k = start;
+    while (k < n && (input[k] === " " || input[k] === "	")) k++;
+    return k;
+  };
+  const first = skipBlanks(from);
+  if (!isSkippable(input[first])) {
+    if (input[first] === "=" || input[first] === ":") found.push(first);
+    return found;
+  }
+  const followed = tables.followed ??= new Uint8Array(n + 1);
+  const stack = [first];
+  while (stack.length > 0) {
+    const entry = stack.pop();
+    if (followed[entry]) continue;
+    followed[entry] = 1;
+    const k = skipBlanks(entry);
+    if (!isSkippable(input[k])) {
+      if (input[k] === "=" || input[k] === ":") found.push(k);
+      continue;
+    }
+    if (input[k] === "[") {
+      const close = (tables.closeFrom ??= closeIndexes(input))[k + 1];
+      if (close >= 0) stack.push(close + 1);
+      const open3 = skipBlanks(k + 1);
+      const quote = input[open3];
+      if (quote === '"' || quote === "'") {
+        for (const escaped of quote === '"' ? [true] : [false, true]) {
+          const map = quote === "'" && escaped ? tables.keyEnds : tables.ends;
+          let table = map.get(quote);
+          if (!table) {
+            table = valueEnds(input, quote, escaped);
+            map.set(quote, table);
+          }
+          const end = table[open3 + 1];
+          if (input[end] !== quote) continue;
+          const after = skipBlanks(end + 1);
+          if (input[after] === "]") stack.push(after + 1);
+        }
+      }
+    }
+    stack.push(k + 1);
+  }
+  return found;
+}
+function closeIndexes(input) {
+  const n = input.length;
+  const closeFrom = new Int32Array(n + 1);
+  closeFrom[n] = -1;
+  for (let p = n - 1; p >= 0; p--) closeFrom[p] = input.charCodeAt(p) === 93 ? p : closeFrom[p + 1];
+  return closeFrom;
+}
+function valueEnds(input, quote, escapes = quote === '"') {
+  const n = input.length;
+  const ends = new Int32Array(n + 1);
+  ends[n] = n;
+  for (let p = n - 1; p >= 0; p--) {
+    const c = input[p];
+    if (quote ? c === quote || c === "\n" : ` 	\r
+"'&;|,)}`.includes(c)) ends[p] = p;
+    else if (quote && escapes && c === "\\" && p + 1 < n && input[p + 1] !== "\n") ends[p] = ends[p + 2];
+    else ends[p] = ends[p + 1];
+  }
+  return ends;
+}
+function keyShapeRanges(input) {
+  const n = input.length;
+  const ranges = [];
+  const tables = { ends: /* @__PURE__ */ new Map(), keyEnds: /* @__PURE__ */ new Map() };
+  let keySkipUntil = 0;
+  let jwtSkipUntil = 0;
+  for (let i = 0; i < n; i++) {
+    if (i > 0 && isWordChar(input.charCodeAt(i - 1))) continue;
+    const nameEnd = assignmentNameEnd(input, i);
+    if (nameEnd >= 0) {
+      for (const separator of separatorsAfter(input, nameEnd, tables)) {
+        let valueStart = separator + 1;
+        while (valueStart < n && (input[valueStart] === " " || input[valueStart] === "	")) valueStart++;
+        const quote = input[valueStart] === '"' || input[valueStart] === "'" ? input[valueStart] : "";
+        if (quote) valueStart++;
+        let table = tables.ends.get(quote);
+        if (!table) tables.ends.set(quote, table = valueEnds(input, quote));
+        if (table[valueStart] > valueStart) ranges.push([valueStart, table[valueStart], MASK]);
+      }
+    }
+    if (i >= keySkipUntil) {
+      for (const [prefix, minLength] of REDACT_KEY_SHAPES_PREFIXES) {
+        if (!input.startsWith(prefix, i)) continue;
+        let j = i + prefix.length;
+        while (j < n && isTokenChar(input.charCodeAt(j))) j++;
+        if (j - (i + prefix.length) >= minLength) {
+          ranges.push([i + prefix.length, j, MASK]);
+          keySkipUntil = j;
+        }
+        break;
+      }
+    }
+    if (i >= jwtSkipUntil && input.startsWith("eyJ", i)) {
+      let j = i + 3;
+      while (j < n && isTokenChar(input.charCodeAt(j))) j++;
+      jwtSkipUntil = j;
+      if (j - i >= 11 && input[j] === ".") {
+        let k = j + 1;
+        while (k < n && isTokenChar(input.charCodeAt(k))) k++;
+        if (k - (j + 1) >= 8 && input[k] === ".") {
+          let m = k + 1;
+          while (m < n && isTokenChar(input.charCodeAt(m))) m++;
+          if (m - (k + 1) >= 8) ranges.push([i + 3, m, "***"]);
+        }
+      }
+    }
+  }
+  return ranges;
+}
+function applyMasks(input, ranges) {
+  if (ranges.length === 0) return input;
+  ranges.sort((a, b) => a[0] - b[0]);
+  let out = "";
+  let pos = 0;
+  for (const [start, end, mask] of ranges) {
+    if (start < pos) {
+      if (end > pos) pos = end;
+      continue;
+    }
+    out += input.slice(pos, start) + mask;
+    pos = end;
+  }
+  return out + input.slice(pos);
+}
+
+// src/tools/artifact/core.ts
+var import_crypto13 = require("crypto");
+var import_fs46 = require("fs");
+var import_path54 = require("path");
+
+// src/tools/tool-output.ts
+var import_fs45 = require("fs");
+var import_path53 = require("path");
+
+// src/agents/prompt-helpers.ts
+var import_fs44 = require("fs");
+var import_path52 = require("path");
+var import_url6 = require("url");
+
+// src/agents/utils.ts
+var import_fs43 = require("fs");
+var import_path51 = require("path");
+var import_url5 = require("url");
+
+// src/agents/standing-principles.ts
+var import_fs42 = require("fs");
+var import_path50 = require("path");
+
+// src/agents/prompt-helpers.ts
+function getPackageDir() {
+  if (typeof __dirname !== "undefined" && __dirname) {
+    const currentDirName = (0, import_path52.basename)(__dirname);
+    const parentDirName = (0, import_path52.basename)((0, import_path52.dirname)(__dirname));
+    if (currentDirName === "bridge") {
+      return (0, import_path52.join)(__dirname, "..");
+    }
+    if (currentDirName === "agents" && (parentDirName === "src" || parentDirName === "dist")) {
+      return (0, import_path52.join)(__dirname, "..", "..");
+    }
+  }
+  try {
+    const __filename2 = (0, import_url6.fileURLToPath)(importMetaUrl);
+    const __dirname2 = (0, import_path52.dirname)(__filename2);
+    const currentDirName = (0, import_path52.basename)(__dirname2);
+    if (currentDirName === "bridge") {
+      return (0, import_path52.join)(__dirname2, "..");
+    }
+    return (0, import_path52.join)(__dirname2, "..", "..");
+  } catch {
+  }
+  return process.cwd();
+}
+var _cachedRoles = null;
+function getValidAgentRoles() {
+  if (_cachedRoles) return _cachedRoles;
+  try {
+    if (typeof __AGENT_ROLES__ !== "undefined" && Array.isArray(__AGENT_ROLES__) && __AGENT_ROLES__.length > 0) {
+      _cachedRoles = __AGENT_ROLES__;
+      return _cachedRoles;
+    }
+  } catch {
+  }
+  try {
+    const agentsDir = (0, import_path52.join)(getPackageDir(), "agents");
+    const files = (0, import_fs44.readdirSync)(agentsDir);
+    _cachedRoles = files.filter((f) => f.endsWith(".md")).map((f) => (0, import_path52.basename)(f, ".md")).sort();
+  } catch (err) {
+    console.error("[prompt-injection] CRITICAL: Could not scan agents/ directory for role discovery:", err);
+    _cachedRoles = [];
+  }
+  return _cachedRoles;
+}
+var VALID_AGENT_ROLES = getValidAgentRoles();
+
+// src/tools/tool-output.ts
+var cutNote = (cut) => `
+[${cut} bytes cut]`;
+function capToolText(text, maxBytes) {
+  if (!Number.isInteger(maxBytes) || maxBytes < 64) {
+    throw new RangeError(`maxBytes must be an integer of at least 64, got ${maxBytes}`);
+  }
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= maxBytes) return text;
+  let keep = maxBytes - Buffer.byteLength(cutNote(bytes.length));
+  while (keep > 0 && (bytes[keep] & 192) === 128) keep--;
+  return bytes.subarray(0, keep).toString("utf8") + cutNote(bytes.length - keep);
+}
+function resolveToolFile(path13, options) {
+  const resolved = (0, import_path53.resolve)(path13);
+  if (!options.insideProject && !isToolPathRestricted()) return resolved;
+  const root = (0, import_fs45.realpathSync)(validateWorkingDirectory());
+  const real = (0, import_fs45.realpathSync)(resolved);
+  const rel = (0, import_path53.relative)(root, real);
+  if (rel === ".." || rel.startsWith(`..${import_path53.sep}`) || (0, import_path53.isAbsolute)(rel)) {
+    throw new Error(`Path is outside the project root: ${path13}`);
+  }
+  return real;
+}
+
+// src/tools/artifact/core.ts
+function isSafeRelative(value) {
+  if (value === "" || value.startsWith("/") || value.includes("\\") || /^[A-Za-z]:/.test(value)) return false;
+  const normalized = import_path54.posix.normalize(value);
+  return normalized !== ".." && !normalized.startsWith("../") && !normalized.startsWith("/");
+}
+var canonicalRelative = (value) => import_path54.posix.normalize(value).replace(/\/+$/, "");
+var relativePath = external_exports.string().refine(isSafeRelative, "must be a path inside the folder");
+var bindingSchema = external_exports.object({
+  name: external_exports.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/, "must be a valid variable name"),
+  kind: external_exports.enum(["sqlite", "kv", "blob"]),
+  migrations: external_exports.array(relativePath.refine((folder) => canonicalRelative(folder) !== ".", "must name a folder, not the artifact itself")).optional()
+}).strict();
+var cronSchema = external_exports.object({
+  schedule: external_exports.string().min(1),
+  path: external_exports.string().regex(/^\//, "must start with /").optional()
+}).strict();
+var manifestSchema = external_exports.object({
+  assets: relativePath.optional(),
+  spa: external_exports.boolean().optional(),
+  server: relativePath.optional(),
+  bindings: external_exports.array(bindingSchema).optional(),
+  crons: external_exports.array(cronSchema).optional()
+}).strict();
+function parseArtifactManifest(json) {
+  const parsed = manifestSchema.safeParse(json);
+  if (!parsed.success) {
+    throw new Error(
+      `artifact.json: ${parsed.error.issues.map((issue2) => `${issue2.path.join(".") || "(root)"} ${issue2.message}`).join("; ")}`
+    );
+  }
+  const bindings = (parsed.data.bindings ?? []).map((binding) => ({
+    ...binding,
+    migrations: binding.migrations?.map(canonicalRelative)
+  }));
+  const names = /* @__PURE__ */ new Set();
+  for (const binding of bindings) {
+    if (names.has(binding.name)) throw new Error(`artifact.json: binding ${binding.name} is listed twice`);
+    names.add(binding.name);
+  }
+  return {
+    assets: parsed.data.assets === void 0 ? void 0 : canonicalRelative(parsed.data.assets),
+    spa: parsed.data.spa ?? false,
+    server: parsed.data.server === void 0 ? void 0 : canonicalRelative(parsed.data.server),
+    bindings,
+    crons: parsed.data.crons ?? []
+  };
+}
+var CONTENT_TYPES = /* @__PURE__ */ new Map([
+  ["html", "text/html; charset=utf-8"],
+  ["htm", "text/html; charset=utf-8"],
+  ["css", "text/css; charset=utf-8"],
+  ["js", "text/javascript; charset=utf-8"],
+  ["mjs", "text/javascript; charset=utf-8"],
+  ["json", "application/json"],
+  ["map", "application/json"],
+  ["txt", "text/plain; charset=utf-8"],
+  ["xml", "application/xml"],
+  ["svg", "image/svg+xml"],
+  ["png", "image/png"],
+  ["jpg", "image/jpeg"],
+  ["jpeg", "image/jpeg"],
+  ["gif", "image/gif"],
+  ["webp", "image/webp"],
+  ["avif", "image/avif"],
+  ["ico", "image/x-icon"],
+  ["woff", "font/woff"],
+  ["woff2", "font/woff2"],
+  ["wasm", "application/wasm"],
+  ["pdf", "application/pdf"],
+  ["mp4", "video/mp4"],
+  ["webm", "video/webm"]
+]);
+function contentTypeFor(path13) {
+  return CONTENT_TYPES.get(import_path54.posix.extname(path13).slice(1).toLowerCase()) ?? "application/octet-stream";
+}
+var MAX_FILE_BYTES = 25 * 1024 * 1024;
+var MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+var SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/;
+var REFUSED_FOLDER = /* @__PURE__ */ new Set([".git", ".omc", ".ssh"]);
+function refuseCredentialText(path13, bytes) {
+  if (bytes.includes(0)) return;
+  const text = bytes.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(bytes)) return;
+  if (redactTokens(text, { keyShapes: true }) !== text) {
+    throw new Error(`${path13} contains a token that looks like a credential; remove it before publishing.`);
+  }
+}
+function collectArtifactFiles(root) {
+  const files = [];
+  let total = 0;
+  const walk = (dir, rel) => {
+    const entries = (0, import_fs46.readdirSync)(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const path13 = rel === "" ? entry.name : `${rel}/${entry.name}`;
+      const full = (0, import_path54.join)(dir, entry.name);
+      if (entry.isSymbolicLink()) throw new Error(`${path13} is a symbolic link; symbolic links are not published.`);
+      if (entry.isDirectory()) {
+        if (REFUSED_FOLDER.has(entry.name)) throw new Error(`${path13} is a ${entry.name} folder and is not published.`);
+        walk(full, path13);
+        continue;
+      }
+      if (!entry.isFile()) throw new Error(`${path13} is not a regular file.`);
+      if (SECRET_NAME.test(entry.name)) {
+        throw new Error(`${path13} looks like a secret file (.env, .npmrc, *.pem or an SSH key) and is not published.`);
+      }
+      const size = (0, import_fs46.lstatSync)(full).size;
+      if (size > MAX_FILE_BYTES) throw new Error(`${path13} is ${size} bytes; the limit is 25 MiB per file.`);
+      total += size;
+      if (total > MAX_TOTAL_BYTES) throw new Error("The folder is over 100 MiB in total; the limit is 100 MiB.");
+      const bytes = (0, import_fs46.readFileSync)(full);
+      refuseCredentialText(path13, bytes);
+      files.push({ path: path13, bytes, contentType: contentTypeFor(path13) });
+    }
+  };
+  walk(root, "");
+  return files;
+}
+function requiredCapabilities(manifest) {
+  const needed = [];
+  if (manifest.spa) needed.push("spa");
+  if (manifest.server !== void 0) needed.push("server");
+  for (const binding of manifest.bindings) needed.push(binding.kind);
+  if (manifest.crons.length > 0) needed.push("cron");
+  return needed;
+}
+var artifactReceiptSchema = external_exports.object({
+  id: external_exports.string(),
+  provider: external_exports.string(),
+  /** The pinned destination. An update or delete against another destination is refused. */
+  target: external_exports.string(),
+  url: external_exports.string(),
+  /** The published objects, by path relative to the artifact. */
+  objects: external_exports.array(external_exports.string()),
+  state: external_exports.unknown(),
+  updated: external_exports.string()
+});
+var ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
+function assertArtifactId(id) {
+  if (!ID_PATTERN.test(id)) {
+    throw new Error("id must be 1 to 48 characters: lowercase letters, digits and hyphens, starting with a letter or digit.");
+  }
+}
+function resolveArtifactId(given, dir) {
+  if (given !== void 0) {
+    assertArtifactId(given);
+    return given;
+  }
+  const slug = import_path54.posix.basename(dir.replace(/\\/g, "/")).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32).replace(/-+$/, "");
+  return `${slug || "artifact"}-${(0, import_crypto13.randomBytes)(4).toString("hex")}`;
+}
+function receiptDir(root) {
+  return (0, import_path54.join)(getOmcRoot(root), "artifacts");
+}
+function receiptPath(root, id) {
+  return (0, import_path54.join)(receiptDir(root), `${id}.json`);
+}
+function readReceipt(root, id) {
+  const path13 = receiptPath(root, id);
+  if (!(0, import_fs46.existsSync)(path13)) return void 0;
+  const parsed = artifactReceiptSchema.safeParse(JSON.parse((0, import_fs46.readFileSync)(path13, "utf8")));
+  if (!parsed.success) throw new Error(`The receipt of ${id} is unreadable: ${path13}`);
+  return parsed.data;
+}
+function tryReadReceipt(root, id) {
+  try {
+    return readReceipt(root, id);
+  } catch {
+    return void 0;
+  }
+}
+function writeReceipt(root, receipt) {
+  ensureDirSync(receiptDir(root));
+  atomicWriteJsonSync(receiptPath(root, receipt.id), receipt);
+}
+function readManifest(files) {
+  const file = files.find((item) => item.path === "artifact.json");
+  if (!file) return { spa: false, bindings: [], crons: [] };
+  let json;
+  try {
+    json = JSON.parse(file.bytes.toString("utf8"));
+  } catch {
+    throw new Error("artifact.json is not valid JSON.");
+  }
+  return parseArtifactManifest(json);
+}
+function splitFiles(all, manifest) {
+  const migrationFolders = manifest.bindings.flatMap((binding) => binding.migrations ?? []);
+  const isServerSide = (path13) => path13 === manifest.server || migrationFolders.some((folder) => path13.startsWith(`${folder}/`));
+  if (manifest.server !== void 0 && !all.some((file) => file.path === manifest.server)) {
+    throw new Error(`The server file ${manifest.server} is not in the folder.`);
+  }
+  const assets = manifest.assets === void 0 || manifest.assets === "." ? "" : manifest.assets;
+  const served = all.filter((file) => file.path !== "artifact.json" && !isServerSide(file.path)).filter((file) => assets === "" || file.path.startsWith(`${assets}/`)).map((file) => ({ ...file, path: assets === "" ? file.path : file.path.slice(assets.length + 1) }));
+  const serverFiles = {};
+  for (const file of all) if (isServerSide(file.path)) serverFiles[file.path] = file.bytes;
+  return { served, serverFiles };
+}
+async function publishArtifact(args, deps) {
+  if (args.confirm_public !== true) {
+    throw new Error(
+      "artifact_publish makes the files public: anyone with the link can open them. Set confirm_public to true to confirm."
+    );
+  }
+  const id = resolveArtifactId(args.id, args.dir);
+  const provider = deps.providers[args.provider];
+  if (!provider) {
+    const configured = Object.keys(deps.providers);
+    throw new Error(
+      `Provider ${args.provider} is not configured. Configured: ${configured.length > 0 ? configured.join(", ") : "none"}.`
+    );
+  }
+  const requested = (0, import_path54.resolve)(deps.root, args.dir);
+  if (!(0, import_fs46.existsSync)(requested)) throw new Error(`No such folder: ${args.dir}`);
+  if (!(0, import_fs46.statSync)(requested).isDirectory()) {
+    throw new Error(
+      requested.endsWith(".md") ? "Markdown is not published: render it to HTML and publish the folder that holds the HTML." : `${args.dir} is not a folder.`
+    );
+  }
+  const folder = resolveToolFile(requested, { insideProject: false });
+  const all = collectArtifactFiles(folder);
+  const manifest = readManifest(all);
+  const missing = requiredCapabilities(manifest).filter((item) => !provider.capabilities.includes(item));
+  if (missing.length > 0) {
+    throw new Error(`${provider.name} cannot host ${missing.join(", ")}; the publish was refused before any upload.`);
+  }
+  if (manifest.crons.length > 0 && manifest.server === void 0) {
+    throw new Error("crons run in the server code: add a server file to artifact.json.");
+  }
+  const { served, serverFiles } = splitFiles(all, manifest);
+  if (served.length === 0 && manifest.server === void 0) {
+    throw new Error("Nothing to publish: the folder has no public files and no server file.");
+  }
+  const target = await provider.target();
+  const previous = readReceipt(deps.root, id);
+  if (previous !== void 0) {
+    if (previous.provider !== provider.id) {
+      throw new Error(`Artifact ${id} was published to ${previous.provider}, not ${provider.id}.`);
+    }
+    if (previous.target !== target) {
+      throw new Error(`Artifact ${id} is pinned to ${previous.target}; it cannot move to ${target}.`);
+    }
+  }
+  const sorted = [...served].sort((a, b) => a.path.localeCompare(b.path));
+  const entry = sorted.some((file) => file.path === "index.html") ? "index.html" : sorted[0]?.path ?? "";
+  const result = await provider.publish({ id, entry, files: sorted, serverFiles, manifest, previous });
+  writeReceipt(deps.root, {
+    id,
+    provider: provider.id,
+    target,
+    url: result.url,
+    objects: [...result.objects],
+    state: result.state,
+    updated: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  return `Published ${id} with ${provider.name}: ${result.url}
+${sorted.length} file(s); receipt .omc/artifacts/${id}.json`;
+}
+function listArtifacts(deps) {
+  const dir = receiptDir(deps.root);
+  if (!(0, import_fs46.existsSync)(dir)) return "No artifacts published from this project.";
+  const names = (0, import_fs46.readdirSync)(dir).filter((name) => name.endsWith(".json")).sort();
+  const lines = names.map((name) => {
+    const id = name.slice(0, -".json".length);
+    const receipt = tryReadReceipt(deps.root, id);
+    return receipt ? `${id}	${receipt.provider}	${receipt.url}	${receipt.objects.length} object(s)	${receipt.updated}` : `${id}	unreadable receipt`;
+  });
+  return lines.length > 0 ? lines.join("\n") : "No artifacts published from this project.";
+}
+async function deleteArtifact(id, deps) {
+  assertArtifactId(id);
+  const receipt = readReceipt(deps.root, id);
+  if (receipt === void 0) throw new Error(`No artifact ${id} is recorded under .omc/artifacts.`);
+  const provider = deps.providers[receipt.provider];
+  if (!provider) {
+    throw new Error(`Provider ${receipt.provider} is not configured, so ${id} cannot be deleted from here.`);
+  }
+  const target = await provider.target();
+  if (receipt.target !== target) {
+    throw new Error(`Artifact ${id} is pinned to ${receipt.target}; it cannot be deleted from ${target}.`);
+  }
+  await provider.remove(receipt);
+  (0, import_fs46.unlinkSync)(receiptPath(deps.root, id));
+  return `Deleted ${id} from ${provider.name}; its receipt is removed.`;
+}
+
+// src/tools/artifact-tools.ts
+var OUTPUT_MAX_BYTES = 24 * 1024;
+var publishShape = {
+  dir: external_exports.string().describe("Folder to publish, relative to the project root or absolute. A Markdown file as dir is refused."),
+  provider: external_exports.string().describe("Provider: s3, vercel or cloudflare, as configured."),
+  id: external_exports.string().optional().describe("Artifact ID (lowercase letters, digits, hyphens). Reuse it to update."),
+  confirm_public: external_exports.boolean().optional().describe("Must be true: anyone with the link can open the files.")
+};
+var publishObject = external_exports.object(publishShape);
+var deleteObject = external_exports.object({ id: external_exports.string().describe("ID of the artifact, as listed by artifact_list.") });
+function parseWith(schema, args) {
+  const parsed = schema.safeParse(args ?? {});
+  if (!parsed.success) {
+    throw new Error(parsed.error.issues.map((issue2) => `${issue2.path.join(".") || "(args)"}: ${issue2.message}`).join("; "));
+  }
+  return parsed.data;
+}
+function artifactTools(deps) {
+  const root = () => deps.root ?? validateWorkingDirectory();
+  const run = async (task) => {
+    try {
+      return { content: [{ type: "text", text: capToolText(await task(), OUTPUT_MAX_BYTES) }] };
+    } catch (error2) {
+      const message = error2 instanceof Error ? error2.message : String(error2);
+      return {
+        content: [{ type: "text", text: capToolText(redactTokens(message, { keyShapes: true }), OUTPUT_MAX_BYTES) }],
+        isError: true
+      };
+    }
+  };
+  return [
+    {
+      name: "artifact_publish",
+      description: "Publish a folder to a public URL with a provider. Refuses secret files, credential-shaped text, oversized folders and what the provider cannot host. Needs confirm_public true.",
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      schema: publishShape,
+      handler: (args) => run(async () => {
+        const input = parseWith(publishObject, args);
+        return publishArtifact(input, { root: root(), providers: deps.providers });
+      })
+    },
+    {
+      name: "artifact_list",
+      description: "List the artifacts published from this project: ID, provider, URL and the objects each one holds.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      schema: {},
+      handler: () => run(async () => listArtifacts({ root: root(), providers: deps.providers }))
+    },
+    {
+      name: "artifact_delete",
+      description: "Delete an artifact: the objects its receipt lists, then the receipt. Other data the provider keeps stays.",
+      annotations: { destructiveHint: true, openWorldHint: true },
+      schema: { id: deleteObject.shape.id },
+      handler: (args) => run(async () => {
+        const { id } = parseWith(deleteObject, args);
+        return deleteArtifact(id, { root: root(), providers: deps.providers });
+      })
+    }
+  ];
+}
+
+// src/tools/artifact/cloudflare.ts
+var import_crypto14 = require("crypto");
+var COMPATIBILITY_DATE = "2026-11-01";
+var BATCH_BYTES = 15 * 1024 * 1024;
+var ENTRY = "__omc_entry.mjs";
+var APP = "app.mjs";
+var bindingStateSchema = external_exports.object({ kind: external_exports.enum(["sqlite", "kv", "blob"]), id: external_exports.string() });
+var stateSchema = external_exports.object({
+  script: external_exports.string(),
+  bindings: external_exports.record(external_exports.string(), bindingStateSchema).optional()
+});
+var CloudflareApiError = class extends Error {
+  status;
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+};
+function cloudflareProvider(env) {
+  const accountId = env.CLOUDFLARE_ACCOUNT_ID?.trim() ?? "";
+  const token = env.CLOUDFLARE_API_TOKEN?.trim() ?? "";
+  if (accountId === "" || token === "") return void 0;
+  const base = (env.OMC_ARTIFACT_CF_API?.trim() || "https://api.cloudflare.com/client/v4").replace(/\/+$/, "");
+  const cloudflare = { accountId, base, token, api: cloudflareApi(token, `${base}/accounts/${accountId}`) };
+  return {
+    id: "cloudflare",
+    name: "Cloudflare",
+    capabilities: ["static", "spa", "server", "sqlite", "kv", "blob", "cron"],
+    target: async () => `cloudflare:${accountId}`,
+    publish: (request) => publishCloudflare(cloudflare, request),
+    remove: async (receipt) => {
+      const state = stateSchema.safeParse(receipt.state);
+      if (!state.success) return;
+      await cloudflare.api("DELETE", `/workers/scripts/${state.data.script}`).catch((error2) => {
+        if (!(error2 instanceof CloudflareApiError && error2.status === 404)) throw error2;
+      });
+    }
+  };
+}
+function cloudflareApi(token, accountUrl) {
+  return async (method, path13, body) => {
+    const headers = { authorization: `Bearer ${token}` };
+    let payload;
+    if (body instanceof FormData) {
+      payload = body;
+    } else if (body !== void 0) {
+      headers["content-type"] = "application/json";
+      payload = JSON.stringify(body);
+    }
+    const response = await fetch(`${accountUrl}${path13}`, { method, headers, body: payload });
+    const parsed = await response.json().catch(() => void 0);
+    if (response.ok && parsed?.success !== false) return parsed?.result;
+    const reason = parsed?.errors?.map((error2) => `${error2.code}: ${error2.message}`).join("; ") ?? `HTTP ${response.status}`;
+    throw new CloudflareApiError(
+      `Cloudflare ${method} ${path13} failed: ${redactTokens(reason, { keyShapes: true })}`,
+      response.status
+    );
+  };
+}
+function contentHash(path13, bytes) {
+  const extension = /\.([^./]+)$/.exec(path13)?.[1] ?? "";
+  return (0, import_crypto14.createHash)("sha256").update(Buffer.from(Buffer.from(bytes).toString("base64") + extension)).digest("hex").slice(0, 32);
+}
+function batchesOf(missing, byHash) {
+  const batches = [];
+  let current = [];
+  let size = 0;
+  for (const hash of missing) {
+    const file = byHash.get(hash);
+    if (file === void 0) throw new Error(`Cloudflare asked for a file that was not published: ${hash}.`);
+    if (current.length > 0 && size + file.bytes.length > BATCH_BYTES) {
+      batches.push(current);
+      current = [];
+      size = 0;
+    }
+    current.push([hash, file]);
+    size += file.bytes.length;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+async function uploadAssets(cloudflare, script, files) {
+  const hashed = files.map((file) => ({ file, path: `/${file.path}`, hash: contentHash(file.path, file.bytes) }));
+  const byHash = new Map(hashed.map((item) => [item.hash, item.file]));
+  const session = await cloudflare.api(
+    "POST",
+    `/workers/scripts/${script}/assets-upload-session`,
+    {
+      manifest: Object.fromEntries(hashed.map((item) => [item.path, { hash: item.hash, size: item.file.bytes.length }]))
+    }
+  );
+  let jwt = session.jwt;
+  for (const batch of batchesOf((session.buckets ?? []).flat(), byHash)) {
+    const form = new FormData();
+    for (const [hash, file] of batch) {
+      form.set(hash, new File([Buffer.from(file.bytes).toString("base64")], hash, { type: file.contentType }));
+    }
+    const response = await fetch(`${cloudflare.base}/accounts/${cloudflare.accountId}/workers/assets/upload?base64=true`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${session.jwt}` },
+      body: form
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      throw new CloudflareApiError(
+        `Cloudflare asset upload failed: HTTP ${response.status} ${redactTokens(text.slice(0, 300), { keyShapes: true })}`,
+        response.status
+      );
+    }
+    jwt = JSON.parse(text).result?.jwt ?? jwt;
+  }
+  return jwt;
+}
+var resourceName = (script, binding) => `${script}-${binding.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`.slice(0, 63).replace(/-+$/, "");
+async function provision(cloudflare, kind, name) {
+  try {
+    if (kind === "sqlite") return (await cloudflare.api("POST", "/d1/database", { name })).uuid;
+    if (kind === "kv") return (await cloudflare.api("POST", "/storage/kv/namespaces", { title: name })).id;
+    await cloudflare.api("POST", "/r2/buckets", { name });
+    return name;
+  } catch (error2) {
+    const found = await find(cloudflare, kind, name);
+    if (found === void 0) throw error2;
+    return found;
+  }
+}
+async function find(cloudflare, kind, name) {
+  if (kind === "sqlite") {
+    const databases = await cloudflare.api(
+      "GET",
+      `/d1/database?name=${encodeURIComponent(name)}`
+    );
+    return databases.find((database) => database.name === name)?.uuid;
+  }
+  if (kind === "kv") {
+    const namespaces = await cloudflare.api("GET", "/storage/kv/namespaces");
+    return namespaces.find((namespace) => namespace.title === name)?.id;
+  }
+  try {
+    await cloudflare.api("GET", `/r2/buckets/${name}`);
+    return name;
+  } catch {
+    return void 0;
+  }
+}
+async function migrate(cloudflare, database, files) {
+  const query = async (sql) => cloudflare.api("POST", `/d1/database/${database}/query`, { sql });
+  await query(
+    "CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL);"
+  );
+  const applied = new Set((await query("SELECT name FROM d1_migrations"))[0]?.results.map((row) => String(row.name)));
+  for (const file of files) {
+    if (applied.has(file.name)) continue;
+    await query(`${file.sql}
+INSERT INTO d1_migrations (name) VALUES ('${file.name.replaceAll("'", "''")}');`).catch(
+      (error2) => {
+        const reason = error2 instanceof Error ? error2.message : String(error2);
+        throw new Error(`Migration ${file.name} failed, so the new server was not deployed: ${reason}`);
+      }
+    );
+  }
+}
+var STATIC_ENTRY = "export default { fetch: (request, env) => env.ASSETS.fetch(request) };\n";
+function entryModule(server2, origin, crons) {
+  if (!server2) return STATIC_ENTRY;
+  const targets = {};
+  for (const cron of crons) {
+    const paths = targets[cron.schedule] ?? [];
+    paths.push(cron.path ?? null);
+    targets[cron.schedule] = paths;
+  }
+  return [
+    `import user from "./${APP}";`,
+    `const origin = ${JSON.stringify(origin)};`,
+    `const crons = ${JSON.stringify(targets)};`,
+    `const secret = ${JSON.stringify((0, import_crypto14.randomUUID)())};`,
+    'const header = "x-omc-cron";',
+    'const normalize = (path) => decodeURIComponent(path).replace(/\\/+/g, "/").replace(/(.)\\/$/, "$1").toLowerCase();',
+    "const paths = new Set(Object.values(crons).flat().filter((path) => path !== null).map(normalize));",
+    "const invoke = (method, input, env, ctx) =>",
+    '  typeof user === "function" ? new user(ctx, env)[method](input) : user[method](input, env, ctx);',
+    "const worker = {",
+    "  fetch(request, env, ctx) {",
+    "    const trusted = request.headers.get(header) === secret;",
+    "    if (request.headers.has(header)) {",
+    "      request = new Request(request);",
+    "      request.headers.delete(header);",
+    "    }",
+    "    let path;",
+    "    try {",
+    "      path = normalize(new URL(request.url).pathname);",
+    "    } catch {",
+    '      return new Response("Bad request", { status: 400 });',
+    "    }",
+    '    if (!trusted && paths.has(path)) return new Response("Not found", { status: 404 });',
+    '    return invoke("fetch", request, env, ctx);',
+    "  },",
+    "  async scheduled(controller, env, ctx) {",
+    "    for (const path of crons[controller.cron] ?? [null]) {",
+    "      if (path === null) {",
+    '        await invoke("scheduled", controller, env, ctx);',
+    "        continue;",
+    "      }",
+    "      const response = await worker.fetch(new Request(new URL(path, origin), { headers: { [header]: secret } }), env, ctx);",
+    '      if (!response.ok) throw new Error(path + " answered " + response.status);',
+    "    }",
+    "  },",
+    "};",
+    "export default worker;",
+    ""
+  ].join("\n");
+}
+function migrationFiles(request, folders) {
+  return folders.flatMap(
+    (folder) => Object.entries(request.serverFiles).filter(([path13]) => path13.startsWith(`${folder}/`) && path13.endsWith(".sql")).map(([path13, bytes]) => ({ name: path13.slice(folder.length + 1), sql: Buffer.from(bytes).toString("utf8") }))
+  ).sort((a, b) => a.name.localeCompare(b.name));
+}
+async function publishCloudflare(cloudflare, request) {
+  const previous = stateSchema.safeParse(request.previous?.state);
+  const script = previous.success ? previous.data.script : `omc-${request.id}`;
+  const pinned = previous.success ? previous.data.bindings ?? {} : {};
+  const subdomain = (await cloudflare.api("GET", "/workers/subdomain")).subdomain;
+  const origin = `https://${script}.${subdomain}.workers.dev`;
+  const resources = /* @__PURE__ */ new Map();
+  for (const binding of request.manifest.bindings) {
+    const resource = resourceName(script, binding.name);
+    const existing = resources.get(resource);
+    if (existing !== void 0) throw new Error(`Bindings ${existing} and ${binding.name} map to the same resource name.`);
+    resources.set(resource, binding.name);
+  }
+  const bindings = {};
+  for (const binding of request.manifest.bindings) {
+    const kept = pinned[binding.name];
+    bindings[binding.name] = kept?.kind === binding.kind ? { kind: kept.kind, id: kept.id } : { kind: binding.kind, id: await provision(cloudflare, binding.kind, resourceName(script, binding.name)) };
+  }
+  for (const binding of request.manifest.bindings) {
+    if (binding.kind !== "sqlite") continue;
+    const current = bindings[binding.name];
+    if (current === void 0) continue;
+    await migrate(cloudflare, current.id, migrationFiles(request, binding.migrations ?? []));
+  }
+  const jwt = request.files.length > 0 ? await uploadAssets(cloudflare, script, request.files) : void 0;
+  const server2 = request.manifest.server === void 0 ? void 0 : request.serverFiles[request.manifest.server];
+  const metadata = {
+    main_module: ENTRY,
+    compatibility_date: COMPATIBILITY_DATE,
+    compatibility_flags: ["nodejs_compat"],
+    bindings: [
+      ...jwt !== void 0 ? [{ type: "assets", name: "ASSETS" }] : [],
+      ...request.manifest.bindings.map((binding) => {
+        const id = bindings[binding.name]?.id ?? "";
+        if (binding.kind === "sqlite") return { type: "d1", name: binding.name, id };
+        if (binding.kind === "kv") return { type: "kv_namespace", name: binding.name, namespace_id: id };
+        return { type: "r2_bucket", name: binding.name, bucket_name: id };
+      })
+    ],
+    // Secrets are set out of band with "wrangler secret put", so every upload keeps them.
+    keep_bindings: ["secret_text", "secret_key"],
+    ...jwt !== void 0 ? { assets: { jwt, config: { not_found_handling: request.manifest.spa ? "single-page-application" : "none" } } } : {},
+    observability: { enabled: true }
+  };
+  const form = new FormData();
+  form.set("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
+  form.set(ENTRY, new File([entryModule(server2 !== void 0, origin, request.manifest.crons)], ENTRY, { type: "application/javascript+module" }));
+  if (server2 !== void 0) form.set(APP, new File([new Uint8Array(server2)], APP, { type: "application/javascript+module" }));
+  await cloudflare.api("PUT", `/workers/scripts/${script}`, form);
+  if (!previous.success) {
+    await cloudflare.api("POST", `/workers/scripts/${script}/subdomain`, { enabled: true, previews_enabled: false });
+  }
+  const schedules = [...new Set(request.manifest.crons.map((cron) => cron.schedule))].map((cron) => ({ cron }));
+  await cloudflare.api("PUT", `/workers/scripts/${script}/schedules`, schedules);
+  const path13 = request.entry === "index.html" || jwt === void 0 ? "" : request.entry.split("/").map(encodeURIComponent).join("/");
+  const state = { script, bindings };
+  return {
+    url: `${origin}/${path13}`,
+    objects: request.files.map((file) => file.path),
+    state
+  };
+}
+
+// src/tools/artifact/s3.ts
+var import_crypto15 = require("crypto");
+var import_fs47 = require("fs");
+var import_os8 = require("os");
+var import_path55 = require("path");
+function httpUrl(value, name) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${name} must be an http or https URL.`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error(`${name} must be an http or https URL.`);
+  return url;
+}
+function s3Configured(env) {
+  return (env.OMC_ARTIFACT_S3_BUCKET?.trim() ?? "") !== "" && (env.OMC_ARTIFACT_S3_PUBLIC_BASE_URL?.trim() ?? "") !== "";
+}
+function s3Config(env) {
+  const bucket = env.OMC_ARTIFACT_S3_BUCKET?.trim() ?? "";
+  const publicBaseUrl = env.OMC_ARTIFACT_S3_PUBLIC_BASE_URL?.trim() ?? "";
+  if (bucket.includes("/")) throw new Error("OMC_ARTIFACT_S3_BUCKET is a bucket name, without slashes.");
+  const region = env.OMC_ARTIFACT_S3_REGION?.trim() || env.AWS_REGION || env.AWS_DEFAULT_REGION || "us-east-1";
+  const endpoint = (env.OMC_ARTIFACT_S3_ENDPOINT?.trim() || `https://s3.${region}.amazonaws.com`).replace(/\/+$/, "");
+  const endpointUrl = httpUrl(endpoint, "OMC_ARTIFACT_S3_ENDPOINT");
+  httpUrl(publicBaseUrl, "OMC_ARTIFACT_S3_PUBLIC_BASE_URL");
+  return {
+    bucket,
+    prefix: (env.OMC_ARTIFACT_S3_PREFIX ?? "").trim().replace(/^\/+|\/+$/g, ""),
+    region,
+    endpoint,
+    endpointHost: endpointUrl.host,
+    publicBaseUrl: publicBaseUrl.replace(/\/+$/, "")
+  };
+}
+function profileKeys(text, profile) {
+  const keys = {};
+  let inside = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const header = /^\[(.+)\]$/.exec(line);
+    if (header) {
+      inside = header[1]?.trim() === profile;
+      continue;
+    }
+    if (!inside || line === "" || line.startsWith("#") || line.startsWith(";")) continue;
+    const equals = line.indexOf("=");
+    if (equals > 0) keys[line.slice(0, equals).trim()] = line.slice(equals + 1).trim();
+  }
+  return keys;
+}
+function readS3Credentials(env) {
+  if (env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY) {
+    return {
+      accessKeyId: env.AWS_ACCESS_KEY_ID,
+      secretAccessKey: env.AWS_SECRET_ACCESS_KEY,
+      sessionToken: env.AWS_SESSION_TOKEN || void 0
+    };
+  }
+  const profile = env.AWS_PROFILE || "default";
+  const file = env.AWS_SHARED_CREDENTIALS_FILE || (0, import_path55.join)((0, import_os8.homedir)(), ".aws", "credentials");
+  const keys = (0, import_fs47.existsSync)(file) ? profileKeys((0, import_fs47.readFileSync)(file, "utf8"), profile) : {};
+  const accessKeyId = keys.aws_access_key_id;
+  const secretAccessKey = keys.aws_secret_access_key;
+  if (!accessKeyId || !secretAccessKey) {
+    throw new Error(
+      `S3 credentials not found: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or the static keys of profile ${profile} in ${file}.`
+    );
+  }
+  return { accessKeyId, secretAccessKey, sessionToken: keys.aws_session_token || void 0 };
+}
+var sha256Hex = (data) => (0, import_crypto15.createHash)("sha256").update(data).digest("hex");
+var hmac = (key, data) => (0, import_crypto15.createHmac)("sha256", key).update(data).digest();
+var encodeSegment = (segment) => encodeURIComponent(segment).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+var urlPath = (...parts) => parts.join("/").split("/").filter((segment) => segment !== "").map((segment) => encodeURIComponent(segment)).join("/");
+async function s3Request(config2, credentials, method, key, body, contentType) {
+  const endpoint = new URL(config2.endpoint);
+  const pathname = `/${[config2.bucket, ...key.split("/")].map(encodeSegment).join("/")}`;
+  const amzDate = (/* @__PURE__ */ new Date()).toISOString().replace(/[-:]|\.\d{3}/g, "");
+  const dateStamp = amzDate.slice(0, 8);
+  const scope = `${dateStamp}/${config2.region}/s3/aws4_request`;
+  const payloadHash = sha256Hex(body ?? "");
+  const signed = {
+    host: endpoint.host,
+    "x-amz-content-sha256": payloadHash,
+    "x-amz-date": amzDate
+  };
+  if (contentType !== void 0) signed["content-type"] = contentType;
+  if (credentials.sessionToken !== void 0) signed["x-amz-security-token"] = credentials.sessionToken;
+  const names = Object.keys(signed).sort();
+  const canonicalRequest = [
+    method,
+    pathname,
+    "",
+    ...names.map((name) => `${name}:${signed[name]}`),
+    "",
+    names.join(";"),
+    payloadHash
+  ].join("\n");
+  const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256Hex(canonicalRequest)].join("\n");
+  const signingKey = hmac(
+    hmac(hmac(hmac(`AWS4${credentials.secretAccessKey}`, dateStamp), config2.region), "s3"),
+    "aws4_request"
+  );
+  const signature = (0, import_crypto15.createHmac)("sha256", signingKey).update(stringToSign).digest("hex");
+  const sent = {
+    "x-amz-content-sha256": payloadHash,
+    "x-amz-date": amzDate,
+    authorization: `AWS4-HMAC-SHA256 Credential=${credentials.accessKeyId}/${scope}, SignedHeaders=${names.join(";")}, Signature=${signature}`
+  };
+  if (contentType !== void 0) sent["content-type"] = contentType;
+  if (credentials.sessionToken !== void 0) sent["x-amz-security-token"] = credentials.sessionToken;
+  const response = await fetch(`${endpoint.origin}${pathname}`, {
+    method,
+    headers: sent,
+    body: body === void 0 ? void 0 : new Uint8Array(body)
+  });
+  if (!response.ok) {
+    const detail = redactTokens((await response.text()).slice(0, 300), { keyShapes: true });
+    throw new Error(`S3 ${method} ${key} failed with ${response.status}${detail ? `: ${detail}` : ""}`);
+  }
+}
+function s3Provider(env) {
+  if (!s3Configured(env)) return void 0;
+  const objectKey = (config2, artifactId, path13) => [config2.prefix, artifactId, path13].filter((part) => part !== "").join("/");
+  return {
+    id: "s3",
+    name: "S3",
+    capabilities: ["static"],
+    target: async () => {
+      const config2 = s3Config(env);
+      return `s3:${config2.endpointHost}/${config2.bucket}/${config2.prefix}`;
+    },
+    publish: async (request) => {
+      const config2 = s3Config(env);
+      const credentials = readS3Credentials(env);
+      for (const file of request.files) {
+        await s3Request(config2, credentials, "PUT", objectKey(config2, request.id, file.path), file.bytes, file.contentType);
+      }
+      const kept = new Set(request.files.map((file) => file.path));
+      for (const old of request.previous?.objects ?? []) {
+        if (!kept.has(old)) await s3Request(config2, credentials, "DELETE", objectKey(config2, request.id, old));
+      }
+      return {
+        url: `${config2.publicBaseUrl}/${urlPath(config2.prefix, request.id, request.entry)}`,
+        objects: request.files.map((file) => file.path),
+        state: null
+      };
+    },
+    remove: async (receipt) => {
+      const config2 = s3Config(env);
+      const credentials = readS3Credentials(env);
+      for (const object3 of receipt.objects) {
+        await s3Request(config2, credentials, "DELETE", objectKey(config2, receipt.id, object3));
+      }
+    }
+  };
+}
+
+// src/tools/artifact/vercel.ts
+var import_crypto16 = require("crypto");
+var DEPLOY_DEADLINE_MS = 10 * 6e4;
+var POLL_MS = 2e3;
+var UPLOAD_PARALLEL = 16;
+var KNOWN_TYPES = /\.(html?|css|m?js|json|map|txt|xml|svg|png|jpe?g|gif|webp|avif|ico|woff2?|wasm|pdf|mp4|webm)$/i;
+var stateSchema2 = external_exports.object({
+  project: external_exports.string(),
+  projectId: external_exports.string(),
+  /** Blob store IDs by binding name. */
+  stores: external_exports.record(external_exports.string(), external_exports.string()).optional(),
+  /** Whether the project holds its CRON_SECRET. */
+  cron: external_exports.boolean().optional()
+});
+var VercelApiError = class extends Error {
+  status;
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+};
+function vercelProvider(env) {
+  const token = env.VERCEL_TOKEN?.trim() ?? "";
+  if (token === "") return void 0;
+  const base = (env.OMC_ARTIFACT_VERCEL_API?.trim() || "https://api.vercel.com").replace(/\/+$/, "");
+  const teamId = env.VERCEL_TEAM_ID?.trim() || void 0;
+  const call = vercelClient(token, base, teamId);
+  return {
+    id: "vercel",
+    name: "Vercel",
+    capabilities: ["static", "spa", "server", "blob", "cron"],
+    target: async () => `vercel:${teamId ?? "personal"}`,
+    publish: (request) => publishVercel(call, request),
+    remove: async (receipt) => {
+      const state = stateSchema2.safeParse(receipt.state);
+      if (!state.success) return;
+      await call("DELETE", `/v9/projects/${state.data.projectId}`).catch((error2) => {
+        if (!(error2 instanceof VercelApiError && error2.status === 404)) throw error2;
+      });
+    }
+  };
+}
+function vercelClient(token, base, teamId) {
+  return async (method, path13, options = {}) => {
+    const url = new URL(path13, base);
+    if (teamId !== void 0) url.searchParams.set("teamId", teamId);
+    const headers = { authorization: `Bearer ${token}`, ...options.headers };
+    let body;
+    if (options.raw !== void 0) {
+      body = new Uint8Array(options.raw);
+    } else if (options.body !== void 0) {
+      headers["content-type"] = "application/json";
+      body = JSON.stringify(options.body);
+    }
+    const response = await fetch(url, { method, headers, body });
+    const text = await response.text();
+    if (!response.ok) {
+      const message = errorText(text);
+      throw new VercelApiError(
+        `Vercel ${method} ${url.pathname} failed with ${response.status}${message ? `: ${message}` : ""}`,
+        response.status
+      );
+    }
+    return text === "" ? {} : JSON.parse(text);
+  };
+}
+function errorText(text) {
+  let message = text.slice(0, 300);
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed.error?.message === "string") message = parsed.error.message.slice(0, 300);
+  } catch {
+  }
+  return redactTokens(message, { keyShapes: true });
+}
+var projectName = (artifactId) => `omc-${artifactId}`;
+var sha1 = (bytes) => (0, import_crypto16.createHash)("sha1").update(bytes).digest("hex");
+function launcher(cronPaths) {
+  return [
+    'import server from "./server.js";',
+    "",
+    "// Compared as the app's router might normalize them, so no spelling of a cron path skips the secret.",
+    'const normalize = (path) => decodeURIComponent(path).replace(/\\/+/g, "/").replace(/(.)\\/$/, "$1").toLowerCase();',
+    `const crons = new Set(${JSON.stringify(cronPaths)}.map(normalize));`,
+    "",
+    "export default {",
+    "  fetch(request) {",
+    "    const routed = new URL(request.url);",
+    '    const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host");',
+    '    const url = new URL(routed.pathname + routed.search, (request.headers.get("x-forwarded-proto") ?? "https") + "://" + host);',
+    "    let path;",
+    "    try {",
+    "      path = normalize(url.pathname);",
+    "    } catch {",
+    '      return new Response("Bad request", { status: 400 });',
+    "    }",
+    "    const secret = process.env.CRON_SECRET;",
+    '    if (crons.has(path) && (!secret || request.headers.get("authorization") !== "Bearer " + secret))',
+    '      return new Response("Unauthorized", { status: 401 });',
+    "    return server.fetch(new Request(url, request), process.env);",
+    "  },",
+    "};",
+    ""
+  ].join("\n");
+}
+function buildOutput(request) {
+  const { manifest } = request;
+  const hasServer = manifest.server !== void 0;
+  const routes = [
+    { handle: "filesystem" },
+    ...hasServer ? [{ src: "/(.*)", dest: "/__server" }] : manifest.spa ? [{ src: "/(.*)", dest: "/index.html" }] : []
+  ];
+  const overrides = Object.fromEntries(
+    request.files.filter((file) => !KNOWN_TYPES.test(file.path)).map((file) => [file.path, { contentType: file.contentType }])
+  );
+  const output = {
+    "config.json": JSON.stringify({
+      version: 3,
+      routes,
+      overrides,
+      crons: manifest.crons.map((cron) => ({ path: cron.path, schedule: cron.schedule }))
+    })
+  };
+  for (const file of request.files) output[`static/${file.path}`] = file.bytes;
+  if (manifest.server !== void 0) {
+    const server2 = request.serverFiles[manifest.server];
+    if (server2 === void 0) throw new Error(`The server file ${manifest.server} is not in the folder.`);
+    output["functions/__server.func/.vc-config.json"] = JSON.stringify({
+      runtime: "nodejs22.x",
+      handler: "index.js",
+      launcherType: "Nodejs"
+    });
+    output["functions/__server.func/package.json"] = JSON.stringify({ type: "module" });
+    output["functions/__server.func/index.js"] = launcher(
+      manifest.crons.flatMap((cron) => cron.path === void 0 ? [] : [cron.path])
+    );
+    output["functions/__server.func/server.js"] = server2;
+  }
+  return output;
+}
+async function settle(call, deployment, deadline) {
+  if (deployment.readyState === "READY" && deployment.aliasAssigned) return deployment;
+  if (deployment.readyState === "ERROR" || deployment.readyState === "CANCELED") {
+    throw new Error(
+      `Vercel deployment ${deployment.id} failed: ${redactTokens(deployment.errorMessage ?? deployment.readyState, { keyShapes: true })}`
+    );
+  }
+  if (Date.now() > deadline) throw new Error(`Vercel deployment ${deployment.id} was not ready after 10 minutes.`);
+  await new Promise((resolve23) => setTimeout(resolve23, POLL_MS));
+  return settle(call, await call("GET", `/v13/deployments/${deployment.id}`), deadline);
+}
+async function blobStores(call, projectId, name, request, kept) {
+  const stores = { ...kept };
+  const missing = request.manifest.bindings.filter((binding) => binding.kind === "blob" && stores[binding.name] === void 0);
+  if (missing.length === 0) return stores;
+  const variables = (await call("GET", `/v10/projects/${projectId}/env`)).envs;
+  for (const binding of missing) {
+    const connected = variables.find((item) => item.key === `${binding.name}_STORE_ID`)?.contentHint?.storeId;
+    if (connected !== void 0) {
+      stores[binding.name] = connected;
+      continue;
+    }
+    const store = (await call("POST", "/v1/storage/stores/blob", {
+      body: {
+        name: `${name}-${binding.name.toLowerCase().replaceAll("_", "-")}`.slice(0, 70),
+        access: "private"
+      }
+    })).store;
+    await call("POST", `/v1/storage/stores/${store.id}/connections`, {
+      headers: { "x-vercel-use-oidc": "1" },
+      body: {
+        projectId,
+        envVarEnvironments: ["production", "preview"],
+        envVarPrefix: binding.name,
+        skipReadWriteToken: true
+      }
+    });
+    stores[binding.name] = store.id;
+  }
+  return stores;
+}
+async function createProject(call, name) {
+  try {
+    return (await call("POST", "/v11/projects", { body: { name, framework: null, ssoProtection: null } })).id;
+  } catch (error2) {
+    if (!(error2 instanceof VercelApiError && error2.status === 409)) throw error2;
+    return (await call("GET", `/v9/projects/${name}`)).id;
+  }
+}
+async function publishVercel(call, request) {
+  const unrouted = request.manifest.crons.find((cron2) => cron2.path === void 0);
+  if (unrouted !== void 0) {
+    throw new Error(`Vercel runs a cron by calling its path: give the "${unrouted.schedule}" cron a path.`);
+  }
+  const previous = stateSchema2.safeParse(request.previous?.state);
+  const name = projectName(request.id);
+  const projectId = previous.success ? previous.data.projectId : await createProject(call, name);
+  const stores = await blobStores(call, projectId, name, request, previous.success ? previous.data.stores ?? {} : {});
+  const hadCron = previous.success && previous.data.cron === true;
+  const cron = hadCron || request.manifest.crons.length > 0;
+  if (cron && !hadCron) {
+    await call("POST", `/v10/projects/${projectId}/env?upsert=true`, {
+      body: { key: "CRON_SECRET", value: (0, import_crypto16.randomBytes)(32).toString("hex"), type: "encrypted", target: ["production"] }
+    });
+  }
+  const files = Object.entries(buildOutput(request)).map(([path14, content]) => {
+    const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+    return { file: `.vercel/output/${path14}`, bytes, sha: sha1(bytes) };
+  });
+  const unique = [...new Map(files.map((item) => [item.sha, item.bytes])).entries()];
+  for (let start = 0; start < unique.length; start += UPLOAD_PARALLEL) {
+    await Promise.all(
+      unique.slice(start, start + UPLOAD_PARALLEL).map(
+        ([sha, bytes]) => call("POST", "/v2/files", { raw: bytes, headers: { "x-vercel-digest": sha } })
+      )
+    );
+  }
+  const created = await call("POST", "/v13/deployments?prebuilt=1&skipAutoDetectionConfirmation=1", {
+    body: {
+      name,
+      project: projectId,
+      target: "production",
+      files: files.map((item) => ({ file: item.file, sha: item.sha, size: item.bytes.byteLength }))
+    }
+  });
+  const ready = await settle(call, created, Date.now() + DEPLOY_DEADLINE_MS);
+  const domain = ready.alias?.[0];
+  if (domain === void 0) throw new Error(`Vercel deployment ${ready.id} has no production domain.`);
+  const path13 = request.entry === "index.html" ? "" : request.entry.split("/").map(encodeURIComponent).join("/");
+  const state = { project: name, projectId, stores, cron };
+  return {
+    url: `https://${domain}/${path13}`,
+    objects: request.files.map((file) => file.path),
+    state
+  };
+}
+
+// src/tools/artifact/providers.ts
+function artifactProviders(env) {
+  const providers = {};
+  for (const provider of [s3Provider(env), vercelProvider(env), cloudflareProvider(env)]) {
+    if (provider !== void 0) providers[provider.id] = provider;
+  }
+  return providers;
+}
+
 // src/tools/opt-in-tools.ts
 var GROUP_INSTRUCTIONS = {
   [TOOL_CATEGORIES.SQLITE]: "sqlite: sqlite_read reads SQLite databases, read-only.",
@@ -35604,10 +36936,13 @@ var GROUP_INSTRUCTIONS = {
   [TOOL_CATEGORIES.HINDSIGHT]: "hindsight: hindsight_recall, _retain and _reflect use a memory server.",
   [TOOL_CATEGORIES.RESEARCH]: "research: research_start, research_ledger, research_exec, research_complete.",
   [TOOL_CATEGORIES.SSH]: "ssh: ssh_exec runs a command on a registered host.",
-  [TOOL_CATEGORIES.IMAGE]: "image: generate_image creates and edits images."
+  [TOOL_CATEGORIES.IMAGE]: "image: generate_image creates and edits images.",
+  [TOOL_CATEGORIES.ARTIFACT]: "artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL."
 };
 function buildOptInTools(env = process.env) {
-  return [];
+  return [
+    ...isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS) ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT) : []
+  ];
 }
 function optInInstructions(env = process.env) {
   const lines = OPT_IN_GROUPS.filter(

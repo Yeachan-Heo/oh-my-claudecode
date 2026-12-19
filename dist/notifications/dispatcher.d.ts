@@ -5,7 +5,7 @@
  * All sends are non-blocking with timeouts. Failures are swallowed to avoid
  * blocking hooks.
  */
-import type { DiscordNotificationConfig, DiscordBotNotificationConfig, TelegramNotificationConfig, SlackNotificationConfig, SlackBotNotificationConfig, WebhookNotificationConfig, NotificationPayload, NotificationResult, NotificationPlatform, DispatchResult, NotificationConfig, NotificationEvent } from "./types.js";
+import type { DiscordNotificationConfig, DiscordBotNotificationConfig, TelegramNotificationConfig, SlackNotificationConfig, SlackBotNotificationConfig, FeishuNotificationConfig, WebhookNotificationConfig, NotificationPayload, NotificationResult, NotificationPlatform, DispatchResult, NotificationConfig, NotificationEvent } from "./types.js";
 /**
  * Send notification via Discord webhook.
  */
@@ -29,6 +29,11 @@ export declare function sendSlack(config: SlackNotificationConfig, payload: Noti
  * Returns message timestamp (ts) as messageId for reply correlation.
  */
 export declare function sendSlackBot(config: SlackBotNotificationConfig, payload: NotificationPayload): Promise<NotificationResult>;
+/**
+ * Send notification to a Feishu or Lark group chat (IM API, text message).
+ * Returns the new message ID for reply correlation. Failures are not retried.
+ */
+export declare function sendFeishu(config: FeishuNotificationConfig, payload: NotificationPayload): Promise<NotificationResult>;
 /**
  * Send notification via generic webhook (POST JSON).
  */
