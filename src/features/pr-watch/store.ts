@@ -152,13 +152,18 @@ export function readRecord(owner: string, repo: string, number: number, root: st
   return readRecordFile(recordPath(root, owner, repo, number));
 }
 
+/** A watch record, as opposed to another JSON file in the same directory (the wake script's waiter-<session>.json). */
+function isRecord(value: PrWatchRecord | undefined): value is PrWatchRecord {
+  return value !== undefined && typeof value.owner === 'string' && typeof value.binding?.cwd === 'string';
+}
+
 /** Every watched PR, oldest watch first. */
 export function listRecords(root: string = prWatchRoot()): PrWatchRecord[] {
   if (!existsSync(root)) return [];
   const records = readdirSync(root)
     .filter((name) => name.endsWith('.json'))
     .map((name) => readRecordFile(join(root, name)))
-    .filter((record): record is PrWatchRecord => record !== undefined);
+    .filter(isRecord);
   return records.sort((a, b) => a.addedAtMs - b.addedAtMs || a.number - b.number);
 }
 

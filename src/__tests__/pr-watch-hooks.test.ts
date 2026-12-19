@@ -81,7 +81,7 @@ describe('pr-watch hooks', () => {
 
   it('the wake hook exits 2 with the event on stderr and marks it delivered', async () => {
     const result = await run(WAKE, [], { ...env, OMC_PR_WATCH_WAKE_MAX_MS: '20000' }, JSON.stringify({ session_id: 's1', cwd: proj }), 30_000);
-    expect(result.code).toBe(2);
+    expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 2 });
     expect(result.stderr).toContain('[omc pr-watch]');
     expect(result.stderr).toContain('ci_failure');
     expect(result.stderr).toContain('#12');

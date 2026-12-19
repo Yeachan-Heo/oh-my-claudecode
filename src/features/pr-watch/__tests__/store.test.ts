@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -45,6 +45,13 @@ describe('pr-watch store', () => {
     expect(listRecords(root)).toHaveLength(1);
     expect(removeWatch('acme', 'app', 12, root)).toBe(true);
     expect(listRecords(root)).toEqual([]);
+  });
+
+  it('ignores the wake waiter file that shares the directory', () => {
+    addWatch({ owner: 'acme', repo: 'app', number: 12, url: 'u', cwd: '/w/app', nowMs: 1 }, root);
+    writeFileSync(join(root, 'waiter-s1.json'), JSON.stringify({ pid: 1, startMs: 1, lastWakeMs: 0 }));
+    expect(listRecords(root).map((r) => r.number)).toEqual([12]);
+    expect(claimPending('/w/app', 's1', root)).toEqual([]);
   });
 
   it('moves pending events to delivered exactly once', () => {
