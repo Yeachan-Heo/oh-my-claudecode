@@ -18,6 +18,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -28,17 +29,19 @@ import {
   writeFileSync,
 } from 'fs';
 import { homedir } from 'os';
-import { join, resolve, sep } from 'path';
+import { delimiter, join, resolve, sep } from 'path';
 
 const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$/;
 const ACTIVE_FILE = '.active';
 
 // Never copied, cloned, exported or imported: credentials, account state,
-// project history and sessions.
+// project history, sessions and notification tokens. `.omc-launch*` is the
+// runtime directory `omc launch` builds; it links to the credentials and projects.
 const NEVER_COPIED = new Set([
   '.credentials.json',
   '.claude.json',
   '.omc',
+  '.omc-config.json',
   'projects',
   'history.jsonl',
   'sessions',
@@ -55,6 +58,12 @@ const NEVER_COPIED = new Set([
 // Entries copied by `create --clone` without --clone-all.
 const DEFAULT_CLONE = ['settings.json', 'CLAUDE.md', 'CLAUDE-omc.md', 'commands', 'agents', 'skills', 'rules', 'plugins'];
 
+// Alias names that would hide the commands `omc launch` itself runs.
+const RESERVED_ALIAS_NAMES = new Set(['omc', 'claude', 'node', 'git']);
+
+// settings keys (env names, in particular) matching this pattern hold secrets; export removes them.
+const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)$/i;
+
 export interface ProfileCommandDeps {
   /** Runs `omc setup` with CLAUDE_CONFIG_DIR set to the new profile; returns the exit code. */
   runSetup?: (profileDir: string) => number;
@@ -68,6 +77,14 @@ export class ProfileError extends Error {
 
 export function isProfileName(name: string): boolean {
   return PROFILE_NAME_PATTERN.test(name);
+}
+
+function isNeverCopied(name: string): boolean {
+  return NEVER_COPIED.has(name) || name.startsWith('.omc-launch');
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function profilesRoot(env: NodeJS.ProcessEnv = process.env): string {
@@ -102,32 +119,42 @@ export function activeProfileName(root: string = profilesRoot()): string | undef
 }
 
 /**
- * Directory for `omc launch`: an explicit --profile wins, then the sticky
- * profile from `omc profile use`. Returns undefined when neither applies.
+ * Directory for `omc launch`: an explicit --profile wins, then a CLAUDE_CONFIG_DIR
+ * set by the caller, then the sticky profile from `omc profile use`. Returns
+ * undefined when none applies.
  */
 export function resolveLaunchProfileDir(explicitName: string | undefined): string | undefined {
   const root = profilesRoot();
   if (explicitName !== undefined) return requireExisting(root, explicitName);
+  if (process.env.CLAUDE_CONFIG_DIR?.trim()) return undefined;
   const active = activeProfileName(root);
   if (!active) return undefined;
   const dir = profileDirOf(root, active);
   return existsSync(dir) ? dir : undefined;
 }
 
+/**
+ * Copies a file or directory tree. Symbolic links are refused rather than
+ * followed, so a link cannot pull credentials, projects or other data into the copy.
+ */
 function copyTree(src: string, dst: string): void {
-  // statSync follows symlinks, so a link is copied as the regular file or directory it points to.
-  if (statSync(src).isDirectory()) {
+  const stat = lstatSync(src);
+  if (stat.isSymbolicLink()) {
+    throw new ProfileError(`Refusing to copy symbolic link ${src}: clone and export do not follow links.`, 1);
+  }
+  if (stat.isDirectory()) {
     mkdirSync(dst);
     for (const name of readdirSync(src)) copyTree(join(src, name), join(dst, name));
     return;
   }
+  if (!stat.isFile()) throw new ProfileError(`Refusing to copy ${src}: not a regular file or directory.`, 1);
   copyFileSync(src, dst);
 }
 
 function cloneProfile(srcDir: string, dstDir: string, opts: { all: boolean; plugins: boolean }): void {
   mkdirSync(dstDir);
   for (const name of readdirSync(srcDir)) {
-    if (NEVER_COPIED.has(name)) continue;
+    if (isNeverCopied(name)) continue;
     if (!opts.all && !DEFAULT_CLONE.includes(name)) continue;
     if (!opts.plugins && name === 'plugins') continue;
     copyTree(join(srcDir, name), join(dstDir, name));
@@ -148,19 +175,46 @@ function writeActive(root: string, name: string): void {
   writeFileSync(join(root, ACTIVE_FILE), `${name}\n`);
 }
 
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
+function aliasBinDir(): string {
+  return join(homedir(), '.local', 'bin');
 }
 
-function writeAlias(name: string, profileDir: string): void {
-  const binDir = join(homedir(), '.local', 'bin');
+/** True when a file named `name` is on PATH, ignoring the alias path itself. */
+function onPath(name: string, ignored: string): boolean {
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, name);
+    if (candidate === ignored) continue;
+    try {
+      if (statSync(candidate).isFile()) return true;
+    } catch {
+      // Not on this PATH entry, or a dangling link.
+    }
+  }
+  return false;
+}
+
+function assertAliasName(name: string): void {
+  if (RESERVED_ALIAS_NAMES.has(name) || onPath(name, join(aliasBinDir(), name))) {
+    throw new ProfileError(
+      `Alias "${name}" would shadow an existing command; pick another profile name or omit --alias.`,
+      1,
+    );
+  }
+}
+
+function writeAlias(name: string): void {
+  const binDir = aliasBinDir();
   mkdirSync(binDir, { recursive: true });
   const script = join(binDir, name);
-  if (existsSync(script)) {
+  // 'wx' fails on any existing entry, including a dangling symlink, so nothing is written through it.
+  try {
+    writeFileSync(script, `#!/bin/sh\nexec omc launch --profile ${name} "$@"\n`, { mode: 0o755, flag: 'wx' });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     console.log(chalk.yellow(`Alias ${script} already exists; left unchanged.`));
     return;
   }
-  writeFileSync(script, `CLAUDE_CONFIG_DIR=${shellQuote(profileDir)} exec omc launch "$@"\n`, { mode: 0o755 });
   chmodSync(script, 0o755);
   console.log(chalk.gray(`Alias written: ${script}`));
 }
@@ -185,6 +239,7 @@ function createProfile(
   if (opts.cloneAll && opts.clone === undefined) {
     throw new ProfileError('--clone-all needs --clone <source>.', 2);
   }
+  if (opts.alias) assertAliasName(name);
   const target = profileDirOf(root, name);
   if (existsSync(target)) throw new ProfileError(`Profile "${name}" already exists.`, 1);
 
@@ -205,7 +260,7 @@ function createProfile(
     }
   }
   console.log(chalk.green(`Created profile "${name}": ${target}`));
-  if (opts.alias) writeAlias(name, target);
+  if (opts.alias) writeAlias(name);
 }
 
 function listProfiles(root: string): string[] {
@@ -216,13 +271,46 @@ function listProfiles(root: string): string[] {
     .sort();
 }
 
+/**
+ * Removes secret env values and apiKeyHelper from a staged settings file. A file
+ * that is not a JSON object cannot be checked, so it is left out of the archive.
+ */
+function redactSettings(file: string): void {
+  if (!existsSync(file)) return;
+  const settings = readSettingsObject(file);
+  if (!settings) {
+    rmSync(file, { force: true });
+    return;
+  }
+  delete settings.apiKeyHelper;
+  const env = settings.env;
+  if (isJsonObject(env)) {
+    for (const key of Object.keys(env)) {
+      if (SECRET_KEY_PATTERN.test(key)) delete env[key];
+    }
+  }
+  writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+}
+
+function readSettingsObject(file: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    return isJsonObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function exportProfile(root: string, name: string, file: string): void {
   const source = requireExisting(root, name);
   withTempDir(root, 'export', (tmp) => {
     cloneProfile(source, join(tmp, name), { all: true, plugins: true });
+    for (const settings of ['settings.json', 'settings.local.json']) {
+      redactSettings(join(tmp, name, settings));
+    }
     execFileSync('tar', ['-czf', resolve(file), '-C', tmp, name]);
   });
-  console.log(chalk.green(`Exported "${name}" without credentials to ${resolve(file)}`));
+  console.log(chalk.green(`Exported "${name}" without credentials or secret settings to ${resolve(file)}`));
 }
 
 /** Rejects archives with absolute or parent paths, or with links and devices, before extraction. */
@@ -253,7 +341,9 @@ function importProfile(root: string, file: string, name: string | undefined): vo
   withTempDir(root, 'import', (tmp) => {
     execFileSync('tar', ['-xzf', resolve(file), '-C', tmp]);
     const extracted = join(tmp, top);
-    for (const entry of NEVER_COPIED) rmSync(join(extracted, entry), { recursive: true, force: true });
+    for (const entry of readdirSync(extracted)) {
+      if (isNeverCopied(entry)) rmSync(join(extracted, entry), { recursive: true, force: true });
+    }
     renameSync(extracted, target);
   });
   console.log(chalk.green(`Imported profile "${basenameOf(target)}": ${target}`));
@@ -301,9 +391,16 @@ function showProfile(root: string, name: string, asJson: boolean): void {
     'Note: the Claude Console login without an API key is stored outside the config directory,' +
       ' so profiles do not separate it. Profiles isolate configuration, memory, skills and sessions; they are not a sandbox.',
   );
+  console.log(
+    'Note: paths written at setup time (for example the statusLine command) are absolute and still point at the old' +
+      ' directory after clone, rename or import.',
+  );
 }
 
-/** Runs a profile subcommand and maps ProfileError to its exit code. */
+/**
+ * Runs a profile subcommand. ProfileError sets its exit code; any other failure
+ * (missing tar, unreadable or dangling files) prints a message and exits 1.
+ */
 function run(fn: () => void): void {
   try {
     fn();
@@ -313,7 +410,8 @@ function run(fn: () => void): void {
       process.exitCode = err.exitCode;
       return;
     }
-    throw err;
+    console.error(chalk.red(`omc profile: ${err instanceof Error ? err.message : String(err)}`));
+    process.exitCode = 1;
   }
 }
 
@@ -326,7 +424,10 @@ export function profileCommand(deps: ProfileCommandDeps = {}): Command {
     .command('create <name>')
     .description('Create a profile; without --clone it runs omc setup inside it')
     .option('--clone <source>', 'Copy the default set of files from an existing profile')
-    .option('--clone-all', 'With --clone: copy everything except credentials, projects, history and sessions')
+    .option(
+      '--clone-all',
+      'With --clone: copy everything except credentials, account state, projects, history, sessions and notification settings',
+    )
     .option('--no-plugins', 'Do not copy plugins/')
     .option('--alias', 'Write ~/.local/bin/<name> that launches omc with this profile')
     .action((name: string, options: { clone?: string; cloneAll?: boolean; plugins: boolean; alias?: boolean }) => {
@@ -381,7 +482,7 @@ export function profileCommand(deps: ProfileCommandDeps = {}): Command {
 
   command
     .command('export <name> <file>')
-    .description('Export a profile to a .tgz archive without credentials')
+    .description('Export a profile to a .tgz archive without credentials or secret settings values')
     .action((name: string, file: string) => {
       run(() => exportProfile(profilesRoot(), name, file));
     });
