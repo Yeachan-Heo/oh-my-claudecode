@@ -132,6 +132,7 @@ const copy = sourcePath !== null && inSettingsDir(sourcePath)
   : source
     ? join(settingsDir, `${basename(source).replace(/\.json$/, '')}-${createHash('sha256').update(sourcePath).digest('hex').slice(0, 12)}-accounts.json`)
     : join(settingsDir, `${background ? 'background' : 'session'}-${process.pid}.json`);
+const replacesBaseUrl = settingsLib.replacesUserBaseUrl(settings, client.baseUrl);
 try {
   const full = settingsLib.addAccountsSession(settings, {
     profile,
@@ -147,6 +148,8 @@ try {
   fail(3, `cannot prepare the account settings (${e.message}); start aborted`);
 }
 
+// The user's ANTHROPIC_BASE_URL is replaced by the gateway address for this session; the copy keeps the value, and disable writes it back.
+if (replacesBaseUrl) console.error('provider-accounts-launch: ANTHROPIC_BASE_URL of the --settings file is replaced by the account gateway; the value is kept in the copy and restored by disable');
 // The name of the copy of a start without --settings: enable needs it to name the session (the copy is removed when the start ends).
 if (!source) console.error(`provider-accounts-launch: settings copy of this session: ${copy}`);
 
