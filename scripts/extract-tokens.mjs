@@ -1,0 +1,352 @@
+// Deterministic design-token extraction for the design-extract skill.
+//
+// Reads literal values only: custom properties declared in :root (CSS),
+// `colors` and `spacing` objects in tailwind/theme config files, and
+// tokens.json. Project code is never executed.
+//
+// Writes <out>/10_design/tokens.json (W3C-style $value and $type with an omc
+// block) and <out>/90_evidence/conflicts.md. When sources disagree, the higher
+// confidence wins; on equal confidence the first source in path order is kept.
+//
+// Confidence scheme adapted from claude-octopus (MIT),
+// .claude/skills/extract-skill/SKILL.md.
+
+import console from 'node:console';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename, join, relative, resolve, sep } from 'node:path';
+import process from 'node:process';
+import { parseArgs } from 'node:util';
+
+const CONFIDENCE = { code: 0.95, css: 0.9 };
+const SKIP_DIRS = new Set(['.git', '.next', '.omc', 'build', 'coverage', 'dist', 'node_modules', 'out']);
+const MAX_DEPTH = 8;
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const TAILWIND_GROUPS = { colors: 'color', spacing: 'space' };
+
+const KEY = /[A-Za-z_$][\w$]*|\d+(?:\.\d+)?|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"/y;
+const STRING = /'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"/y;
+
+function sourceKindOf(name) {
+  if (name.endsWith('.css')) return 'css';
+  if (/^tailwind\.config\.(?:c|m)?[jt]s$/.test(name)) return 'tailwind';
+  if (/^theme\.(?:c|m)?(?:[jt]s|json)$/.test(name)) return 'theme';
+  if (name === 'tokens.json') return 'tokens-json';
+  return null;
+}
+
+function listFiles(project, outRoot) {
+  const files = [];
+  const visit = (dir, depth) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (depth < MAX_DEPTH && !SKIP_DIRS.has(entry.name) && full !== outRoot) visit(full, depth + 1);
+      } else if (entry.isFile() && sourceKindOf(entry.name) !== null) {
+        files.push(full);
+      }
+    }
+  };
+  visit(project, 0);
+  return files.sort();
+}
+
+function segmentsOf(name) {
+  return name.split('-').filter((part) => part !== '');
+}
+
+function cssCandidates(text) {
+  const css = text.replace(/\/\*[\s\S]*?\*\//g, '');
+  const found = [];
+  for (const [, body] of css.matchAll(/:root\s*\{([^{}]*)\}/g)) {
+    for (const [, name, raw] of body.matchAll(/--([\w-]+)\s*:\s*([^;]+?)\s*(?:;|$)/g)) {
+      if (raw.includes('var(')) continue; // a reference to another property, not a literal value
+      found.push({ segments: segmentsOf(name), value: raw });
+    }
+  }
+  return found;
+}
+
+function matchAt(re, src, index) {
+  re.lastIndex = index;
+  return re.exec(src);
+}
+
+function unescapeText(text) {
+  return text.replace(/\\(.)/g, '$1');
+}
+
+function unquote(text) {
+  const first = text[0];
+  return first === "'" || first === '"' ? unescapeText(text.slice(1, -1)) : text;
+}
+
+function skipTrivia(src, index) {
+  let i = index;
+  while (i < src.length) {
+    if (/\s/.test(src[i])) i += 1;
+    else if (src.startsWith('//', i)) {
+      const end = src.indexOf('\n', i);
+      i = end < 0 ? src.length : end + 1;
+    } else if (src.startsWith('/*', i)) {
+      const end = src.indexOf('*/', i + 2);
+      i = end < 0 ? src.length : end + 2;
+    } else break;
+  }
+  return i;
+}
+
+function skipString(src, index) {
+  const quote = src[index];
+  for (let j = index + 1; j < src.length; j += 1) {
+    if (src[j] === '\\') j += 1;
+    else if (src[j] === quote) return j + 1;
+  }
+  return src.length;
+}
+
+// Moves past one object entry: stops at the depth-0 comma or closing brace that ends it.
+function skipEntry(src, index) {
+  let depth = 0;
+  let i = index;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '"' || c === "'" || c === '`') {
+      i = skipString(src, i);
+      continue;
+    }
+    if (src.startsWith('//', i) || src.startsWith('/*', i)) {
+      i = skipTrivia(src, i);
+      continue;
+    }
+    if (c === '(' || c === '[' || c === '{') depth += 1;
+    else if (c === '}' && depth === 0) return i;
+    else if (c === ')' || c === ']' || c === '}') depth = Math.max(0, depth - 1);
+    else if (c === ',' && depth === 0) return i;
+    i += 1;
+  }
+  return i;
+}
+
+// Parses a JavaScript or JSON object literal made only of string values and nested objects.
+// Entries with any other value (identifiers, calls, template strings) are skipped, never evaluated.
+function parseObject(src, start) {
+  const entries = [];
+  let i = start + 1;
+  for (;;) {
+    i = skipTrivia(src, i);
+    if (i >= src.length) return null;
+    const c = src[i];
+    if (c === '}') return { entries, end: i + 1 };
+    if (c === ',') {
+      i += 1;
+      continue;
+    }
+    const entryStart = i;
+    const key = matchAt(KEY, src, i);
+    if (!key) {
+      i = skipEntry(src, entryStart);
+      continue;
+    }
+    let j = skipTrivia(src, i + key[0].length);
+    if (src[j] !== ':') {
+      i = skipEntry(src, entryStart);
+      continue;
+    }
+    j = skipTrivia(src, j + 1);
+    let entry = null;
+    let next = j;
+    if (src[j] === '{') {
+      const child = parseObject(src, j);
+      if (!child) return null;
+      entry = { key: unquote(key[0]), children: child.entries };
+      next = child.end;
+    } else {
+      const str = matchAt(STRING, src, j);
+      if (str) {
+        entry = { key: unquote(key[0]), value: unescapeText(str[1] ?? str[2]) };
+        next = j + str[0].length;
+      }
+    }
+    const after = entry ? skipTrivia(src, next) : -1;
+    if (entry && (src[after] === ',' || src[after] === '}')) {
+      entries.push(entry);
+      i = after;
+    } else {
+      i = skipEntry(src, entryStart);
+    }
+  }
+}
+
+function entriesToCandidates(entries, prefix) {
+  const found = [];
+  for (const entry of entries) {
+    const own = entry.key === 'DEFAULT' ? [] : segmentsOf(entry.key);
+    const segments = [...prefix, ...own];
+    if ('value' in entry) {
+      if (segments.length > 0) found.push({ segments, value: entry.value });
+    } else {
+      found.push(...entriesToCandidates(entry.children, segments));
+    }
+  }
+  return found;
+}
+
+function tailwindCandidates(text) {
+  const found = [];
+  for (const match of text.matchAll(/['"]?\b(colors|spacing)['"]?\s*:\s*\{/g)) {
+    const open = match.index + match[0].length - 1;
+    const object = parseObject(text, open);
+    if (object) found.push(...entriesToCandidates(object.entries, [TAILWIND_GROUPS[match[1]]]));
+  }
+  return found;
+}
+
+function tokenJsonCandidates(text) {
+  const found = [];
+  const visit = (node, segments) => {
+    if (node !== null && typeof node === 'object' && !Array.isArray(node)) {
+      if (typeof node.$value === 'string') {
+        if (segments.length > 0) {
+          found.push({ segments, value: node.$value, type: typeof node.$type === 'string' ? node.$type : undefined });
+        }
+        return;
+      }
+      for (const [key, child] of Object.entries(node)) {
+        if (!key.startsWith('$')) visit(child, [...segments, ...segmentsOf(key)]);
+      }
+    } else if (typeof node === 'string' && segments.length > 0) {
+      found.push({ segments, value: node });
+    }
+  };
+  visit(JSON.parse(text), []);
+  return found;
+}
+
+function candidatesFrom(kind, text, file) {
+  const confidence = kind === 'css' ? CONFIDENCE.css : CONFIDENCE.code;
+  const found = kind === 'css' ? cssCandidates(text) : kind === 'tokens-json' ? tokenJsonCandidates(text) : tailwindCandidates(text);
+  return found
+    .filter((candidate) => !candidate.segments.includes('__proto__'))
+    .map((candidate) => ({ ...candidate, source: kind === 'css' ? 'css-variable' : kind, confidence, file }));
+}
+
+function inferType(value) {
+  if (/^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.test(value) || /^(?:rgb|rgba|hsl|hsla)\(/i.test(value)) return 'color';
+  if (/^-?\d*\.?\d+(?:px|rem|em)$/.test(value)) return 'dimension';
+  return undefined;
+}
+
+function leafOf(candidate) {
+  const type = candidate.type ?? inferType(candidate.value);
+  return {
+    $value: candidate.value,
+    ...(type === undefined ? {} : { $type: type }),
+    omc: { source: candidate.source, confidence: candidate.confidence, file: candidate.file },
+  };
+}
+
+function compareSegments(a, b) {
+  const length = Math.min(a.length, b.length);
+  for (let i = 0; i < length; i += 1) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return a.length - b.length;
+}
+
+// Returns the dotted path of the token that blocks this leaf, or null when the leaf was placed.
+function insertLeaf(tree, winner) {
+  const { segments } = winner;
+  let node = tree;
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const segment = segments[i];
+    if (!Object.hasOwn(node, segment)) node[segment] = {};
+    else if (node[segment].$value !== undefined) return segments.slice(0, i + 1).join('.');
+    node = node[segment];
+  }
+  const last = segments[segments.length - 1];
+  if (Object.hasOwn(node, last)) return segments.join('.');
+  node[last] = leafOf(winner);
+  return null;
+}
+
+function resolveTokens(candidates) {
+  const groups = new Map();
+  for (const candidate of candidates) {
+    const key = JSON.stringify(candidate.segments);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(candidate);
+  }
+
+  const winners = [];
+  const conflicts = [];
+  for (const group of groups.values()) {
+    group.sort((a, b) => b.confidence - a.confidence); // stable: ties keep discovery order
+    const [winner, ...rest] = group;
+    for (const loser of rest) {
+      if (loser.value !== winner.value) conflicts.push({ path: winner.segments.join('.'), reason: 'value', kept: winner, dropped: loser });
+    }
+    winners.push(winner);
+  }
+
+  winners.sort((a, b) => compareSegments(a.segments, b.segments));
+  const tree = {};
+  for (const winner of winners) {
+    const blocker = insertLeaf(tree, winner);
+    if (blocker !== null) conflicts.push({ path: winner.segments.join('.'), reason: 'shape', blocker, dropped: winner });
+  }
+  return { tree, conflicts };
+}
+
+function describeSource(candidate) {
+  return `\`${candidate.value}\` (${candidate.source}, ${candidate.confidence}, ${candidate.file})`.replace(/\|/g, '\\|');
+}
+
+function renderConflicts(conflicts) {
+  const lines = ['# Token conflicts', '', 'Higher confidence wins. Equal confidence keeps the first source in path order.', ''];
+  if (conflicts.length === 0) return `${[...lines, 'No conflicts.'].join('\n')}\n`;
+  lines.push('| token | kept | dropped | reason |', '|---|---|---|---|');
+  for (const conflict of conflicts) {
+    const kept = conflict.reason === 'value' ? describeSource(conflict.kept) : `\`${conflict.blocker}\` is already a token`;
+    lines.push(`| \`${conflict.path}\` | ${kept} | ${describeSource(conflict.dropped)} | ${conflict.reason} |`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function countLeaves(node) {
+  if (node.$value !== undefined) return 1;
+  return Object.values(node).reduce((sum, child) => sum + countLeaves(child), 0);
+}
+
+function collect(project, outRoot) {
+  const candidates = [];
+  for (const full of listFiles(project, outRoot)) {
+    if (statSync(full).size > MAX_FILE_BYTES) continue;
+    const file = relative(project, full).split(sep).join('/');
+    candidates.push(...candidatesFrom(sourceKindOf(basename(full)), readFileSync(full, 'utf8'), file));
+  }
+  return candidates;
+}
+
+function main(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: { project: { type: 'string', default: '.' }, out: { type: 'string' } },
+  });
+  if (!values.out) throw new Error('usage: extract-tokens.mjs --project <dir> --out <dir>');
+  const project = resolve(values.project);
+  const outRoot = resolve(values.out);
+  const { tree, conflicts } = resolveTokens(collect(project, outRoot));
+
+  mkdirSync(join(outRoot, '10_design'), { recursive: true });
+  mkdirSync(join(outRoot, '90_evidence'), { recursive: true });
+  writeFileSync(join(outRoot, '10_design', 'tokens.json'), `${JSON.stringify(tree, null, 2)}\n`);
+  writeFileSync(join(outRoot, '90_evidence', 'conflicts.md'), renderConflicts(conflicts));
+  console.log(`tokens: ${countLeaves(tree)}, conflicts: ${conflicts.length}`);
+}
+
+try {
+  main(process.argv.slice(2));
+} catch (error) {
+  console.error(`extract-tokens: ${error.message}`);
+  process.exitCode = 1;
+}

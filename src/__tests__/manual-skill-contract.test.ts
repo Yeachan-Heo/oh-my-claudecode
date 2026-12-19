@@ -9,14 +9,16 @@ const ROOT = join(import.meta.dirname, '..', '..');
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
+  { name: 'design-extract', maxBytes: 3500 },
   { name: 'pr-program', maxBytes: 8192 },
 ];
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
-const RELATIVE_LINK = /(?:^|[\s(`'"])((?:references|scripts)\/[\w./-]+)/g;
+// Also matches a link written after `${CLAUDE_SKILL_DIR}/` or `${CLAUDE_PLUGIN_ROOT}/`.
+const RELATIVE_LINK = /\b(?:references|scripts)\/[\w./-]+/g;
 
 function linksIn(text: string): string[] {
-  return [...text.matchAll(RELATIVE_LINK)].map((match) => (match[1] ?? '').replace(/\.+$/, ''));
+  return [...text.matchAll(RELATIVE_LINK)].map((match) => (match[0] ?? '').replace(/\.+$/, ''));
 }
 
 describe('manual skill contract', () => {
@@ -36,7 +38,10 @@ describe('manual skill contract', () => {
     });
 
     it(`${name}: every relative references/ and scripts/ link exists`, () => {
-      const missing = linksIn(text).filter((link) => !existsSync(join(skillDir, link)));
+      // `references/...` lives in the skill directory; `scripts/...` in the skill directory or the plugin root.
+      const missing = linksIn(text).filter(
+        (link) => !existsSync(join(skillDir, link)) && !existsSync(join(ROOT, link)),
+      );
       expect(missing).toEqual([]);
     });
 

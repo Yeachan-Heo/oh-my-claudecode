@@ -41,6 +41,7 @@
     "./skills/debug/",
     "./skills/deep-interview/",
     "./skills/deepinit/",
+    "./skills/design-extract/",
     "./skills/diagram/",
     "./skills/drydock/",
     "./skills/execute/",
