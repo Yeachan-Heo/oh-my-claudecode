@@ -46,8 +46,8 @@ describe('isToolGroupEnabled', () => {
 });
 
 describe('group names', () => {
-  it('has eleven opt-in groups, each a category of the registry', () => {
-    expect(OPT_IN_GROUPS).toHaveLength(11);
+  it('has twelve opt-in groups, each a category of the registry', () => {
+    expect(OPT_IN_GROUPS).toHaveLength(12);
     for (const group of OPT_IN_GROUPS) {
       expect(Object.values(TOOL_CATEGORIES)).toContain(group);
       expect(SHARED_GROUP_MAP[group], group).toBe(group);
