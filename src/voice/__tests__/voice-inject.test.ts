@@ -25,6 +25,7 @@ describe("omc voice inject", () => {
   const names = [
     "CLAUDE_CONFIG_DIR",
     "HERDR_PANE_ID",
+    "OMC_HOME",
     "OMC_TEST_REGISTRY_DIR",
     "OMC_VOICE",
     "OMC_VOICE_PANE",
@@ -44,6 +45,7 @@ describe("omc voice inject", () => {
     fakeTmux(dir, tmuxLog);
     process.env.PATH = `${dir}:${saved.PATH ?? ""}`;
     process.env.CLAUDE_CONFIG_DIR = join(dir, "claude");
+    process.env.OMC_HOME = join(dir, "omc-home");
     process.env.OMC_TEST_REGISTRY_DIR = join(dir, "registry");
     mkdirSync(process.env.OMC_TEST_REGISTRY_DIR);
     process.env.OMC_VOICE = "1";
@@ -71,6 +73,28 @@ describe("omc voice inject", () => {
       .filter((line) => line.startsWith("send-keys|"));
   }
 
+  /** The pending marker a sent utterance writes into the isolated OMC_HOME. */
+  function markerPath(): string {
+    return join(process.env.OMC_HOME as string, "state", "voice-pending.json");
+  }
+
+  /** One registry line; createdAt decides whether the entry is still fresh. */
+  function registryLine(tmuxPaneId: string, createdAt: Date): string {
+    return JSON.stringify({
+      platform: "telegram",
+      messageId: "1",
+      sessionId: "s1",
+      tmuxPaneId,
+      tmuxSessionName: "main",
+      event: "stop",
+      createdAt: createdAt.toISOString(),
+    });
+  }
+
+  function writeRegistry(...lines: string[]): void {
+    writeFileSync(join(process.env.OMC_TEST_REGISTRY_DIR as string, "reply-session-registry.jsonl"), `${lines.join("\n")}\n`);
+  }
+
   it("types SWABBLE_TEXT with Enter and exits 0", async () => {
     process.env.SWABBLE_TEXT = "summarize the diff";
     process.env.SWABBLE_PREFIX = "Voice swabble from mac: ";
@@ -82,6 +106,7 @@ describe("omc voice inject", () => {
       "send-keys|-t|%5|Enter|",
     ]);
     expect(process.exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(markerPath(), "utf8")).createdAt).toEqual(expect.any(Number));
   });
 
   it("takes the argument without the prefix when SWABBLE_TEXT is unset", async () => {
@@ -98,6 +123,7 @@ describe("omc voice inject", () => {
 
     expect(tmuxCalls()).toEqual([]);
     expect(process.exitCode).toBe(3);
+    expect(existsSync(markerPath())).toBe(false);
   });
 
   it("types --text that carries a wake trigger", async () => {
@@ -133,6 +159,7 @@ describe("omc voice inject", () => {
 
     expect(tmuxCalls()).toEqual([]);
     expect(process.exitCode).toBe(2);
+    expect(existsSync(markerPath())).toBe(false);
   });
 
   it("exits 4 when no pane resolves", async () => {
@@ -142,6 +169,7 @@ describe("omc voice inject", () => {
 
     expect(tmuxCalls()).toEqual([]);
     expect(process.exitCode).toBe(4);
+    expect(existsSync(markerPath())).toBe(false);
   });
 
   it("falls back to the last registered pane", async () => {
@@ -171,6 +199,114 @@ describe("omc voice inject", () => {
 
     expect(tmuxCalls()).toEqual([]);
     expect(process.exitCode).toBe(1);
+  });
+
+  it("types OMC_VOICE_PANE when --pane is not given", async () => {
+    process.env.OMC_VOICE_PANE = "%7";
+    process.env.SWABBLE_TEXT = "summarize the diff";
+
+    await runVoice(["inject"]);
+
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%7|-l|summarize the diff|");
+    expect(process.exitCode).toBe(0);
+  });
+
+  it("prefers --pane over OMC_VOICE_PANE", async () => {
+    process.env.OMC_VOICE_PANE = "%7";
+    process.env.SWABBLE_TEXT = "summarize the diff";
+
+    await runVoice(["inject", "--pane", "%5"]);
+
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|summarize the diff|");
+  });
+
+  it("types into the current tmux pane before the registry", async () => {
+    process.env.TMUX = "/tmp/tmux-1000/default,1,0";
+    process.env.TMUX_PANE = "%9";
+    process.env.SWABBLE_TEXT = "summarize the diff";
+    writeRegistry(registryLine("%3", new Date()));
+
+    await runVoice(["inject"]);
+
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%9|-l|summarize the diff|");
+  });
+
+  it("takes --text over the text argument", async () => {
+    await runVoice(["inject", "--pane", "%5", "--text", "hey omc run the tests", "hey omc status"]);
+
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|hey omc run the tests|");
+    expect(process.exitCode).toBe(0);
+  });
+
+  it("exits 1 without a retry when Enter fails after the text is typed", async () => {
+    writeFileSync(join(dir, "tmux"), `#!/bin/sh\n{ for a in "$@"; do printf '%s|' "$a"; done; printf '\\n'; } >> "${tmuxLog}"\ncase "$*" in *Enter*) exit 1;; esac\n`);
+    chmodSync(join(dir, "tmux"), 0o755);
+    process.env.SWABBLE_TEXT = "summarize the diff";
+
+    await runVoice(["inject", "--pane", "%5"]);
+
+    expect(tmuxCalls()).toEqual([
+      "send-keys|-t|%5|-l|summarize the diff|",
+      "send-keys|-t|%5|Enter|",
+    ]);
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(markerPath())).toBe(false);
+  });
+
+  it("exits 4 and sends nothing for a --pane that is not a tmux pane id", async () => {
+    process.env.SWABBLE_TEXT = "summarize the diff";
+
+    await runVoice(["inject", "--pane", "foo"]);
+
+    expect(tmuxCalls()).toEqual([]);
+    expect(process.exitCode).toBe(4);
+    expect(existsSync(markerPath())).toBe(false);
+  });
+
+  it("prints the outcome as JSON with --json", async () => {
+    process.env.SWABBLE_TEXT = "summarize the diff";
+
+    await runVoice(["inject", "--pane", "%5", "--json"]);
+
+    const printed = vi.mocked(console.log).mock.calls.map((call) => call.join(" ")).join("\n");
+    expect(JSON.parse(printed)).toEqual({ outcome: "sent", code: 0, pane: "%5" });
+  });
+
+  it("skips a registry entry older than 24 hours in the fallback", async () => {
+    writeRegistry(
+      registryLine("%5", new Date()),
+      registryLine("%4", new Date(Date.now() - 25 * 60 * 60 * 1000)),
+    );
+    process.env.SWABBLE_TEXT = "summarize the diff";
+
+    await runVoice(["inject"]);
+
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|summarize the diff|");
+    expect(process.exitCode).toBe(0);
+  });
+
+  it("skips a Herdr entry in the registry fallback", async () => {
+    writeRegistry(
+      registryLine("%5", new Date()),
+      registryLine("w1:p2", new Date()),
+    );
+    process.env.SWABBLE_TEXT = "summarize the diff";
+
+    await runVoice(["inject"]);
+
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|summarize the diff|");
+    expect(process.exitCode).toBe(0);
+  });
+
+  it("does not take HERDR_PANE_ID as the current pane; it uses the registry", async () => {
+    process.env.HERDR_PANE_ID = "w1:p2";
+    process.env.SWABBLE_TEXT = "summarize the diff";
+    writeRegistry(registryLine("%5", new Date()));
+
+    await runVoice(["inject"]);
+
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|summarize the diff|");
+    expect(process.exitCode).toBe(0);
   });
 
   it("prints the swabble hook fragment as JSON", async () => {
