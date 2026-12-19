@@ -10,7 +10,7 @@
  */
 
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 
 export interface SSRFValidationResult {
   allowed: boolean;
@@ -35,6 +35,47 @@ const BLOCKED_HOST_PATTERNS = [
   /^\[?::ffff:/i, // IPv6-mapped IPv4 (all private ranges accessible via this prefix)
   /^\[?0{0,4}:{0,2}ffff:/i, // IPv6-mapped IPv4 expanded forms
 ];
+
+// Non-public address ranges for resolved addresses. The name patterns above miss several of them (CGNAT, the
+// documentation and benchmark ranges, 240.0.0.0/4, NAT64, 6to4 and the IPv4-compatible and IPv4-mapped prefixes).
+// IPv6 addresses that embed an IPv4 address are refused as a whole prefix, so the embedded address is not read.
+const NON_PUBLIC_IPV4_RANGES: ReadonlyArray<[string, number]> = [
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10], // CGNAT, includes 100.100.100.200 (cloud metadata on some providers)
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.0.2.0', 24], // documentation
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15], // benchmarking
+  ['198.51.100.0', 24], // documentation
+  ['203.0.113.0', 24], // documentation
+  ['224.0.0.0', 4], // multicast
+  ['240.0.0.0', 4], // reserved, includes 255.255.255.255
+];
+const NON_PUBLIC_IPV6_RANGES: ReadonlyArray<[string, number]> = [
+  ['::', 96], // IPv4-compatible, includes ::
+  ['::ffff:0:0', 96], // IPv4-mapped
+  ['64:ff9b::', 96], // NAT64
+  ['100::', 64], // discard
+  ['2001:db8::', 32], // documentation
+  ['2002::', 16], // 6to4
+  ['fc00::', 7], // unique local
+  ['fe80::', 10], // link-local
+  ['ff00::', 8], // multicast
+];
+const NON_PUBLIC_ADDRESSES = new BlockList();
+for (const [network, prefix] of NON_PUBLIC_IPV4_RANGES) NON_PUBLIC_ADDRESSES.addSubnet(network, prefix, 'ipv4');
+for (const [network, prefix] of NON_PUBLIC_IPV6_RANGES) NON_PUBLIC_ADDRESSES.addSubnet(network, prefix, 'ipv6');
+
+/** True for an address outside the public internet, or for a value that is not an IP address at all. */
+function isNonPublicAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === 0) return true;
+  return NON_PUBLIC_ADDRESSES.check(address, family === 4 ? 'ipv4' : 'ipv6');
+}
 
 // Blocked URL schemes
 const ALLOWED_SCHEMES = ['https:', 'http:'];
@@ -207,8 +248,12 @@ async function resolveHostnameAddresses(hostname: string): Promise<string[]> {
 
 /**
  * Stronger than validateUrlForSSRF: the name-level check runs first, then every
- * address the host name resolves to must pass the same blocked-address patterns.
- * Use it before connecting to a URL the caller did not write itself.
+ * address the host name resolves to must pass the blocked-address patterns and the
+ * non-public address ranges. Use it before connecting to a URL the caller did not write itself.
+ *
+ * This is a check at one moment. The caller must connect to the returned addresses (a pinned lookup, not a second
+ * resolution of the name), and must run the same check on every redirect target. A name can resolve to other
+ * addresses between this check and the connection.
  */
 export async function validatePublicHttpUrl(
   urlString: string,
@@ -235,7 +280,7 @@ export async function validatePublicHttpUrl(
     return { allowed: false, reason: `Hostname '${hostname}' could not be resolved`, addresses };
   }
   for (const address of addresses) {
-    if (BLOCKED_HOST_PATTERNS.some((pattern) => pattern.test(address))) {
+    if (BLOCKED_HOST_PATTERNS.some((pattern) => pattern.test(address)) || isNonPublicAddress(address)) {
       return {
         allowed: false,
         reason: `Hostname '${hostname}' resolves to a blocked internal/private address`,
