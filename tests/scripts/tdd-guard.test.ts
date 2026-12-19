@@ -271,3 +271,45 @@ describe('TDD guard, arming by the tdd skill (OMC_TDD_GUARD=1)', () => {
     expect(run.reason).toContain(ORDER_REFUSAL);
   });
 });
+
+describe('TDD guard, switch off (OMC_TDD_GUARD unset, empty, true or 0)', () => {
+  const STATE_FILE = 'tdd-guard.json';
+  const PASS = 'Test Files 1 passed (1)\n Tests 6 passed (6)';
+  const OFF: Array<[string, Record<string, string>]> = [
+    ['unset', {}],
+    ['empty', { OMC_TDD_GUARD: '' }],
+    ['true', { OMC_TDD_GUARD: 'true' }],
+    ['0', { OMC_TDD_GUARD: '0' }],
+  ];
+
+  /** Every tdd-guard.json below the sandbox, the project directory included. */
+  function stateFiles(root: string): string[] {
+    const found: string[] = [];
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const path = join(root, entry.name);
+      if (entry.isDirectory()) found.push(...stateFiles(path));
+      else if (entry.name === STATE_FILE) found.push(path);
+    }
+    return found;
+  }
+
+  it.each(OFF)('with OMC_TDD_GUARD %s the tdd skill arms nothing and a source Edit is not refused', (_label, env) => {
+    PRE_SKILL_TDD(env);
+    expect(stateFiles(dir), 'the skill call records no state').toEqual([]);
+    const run = runHook('pre-tool-enforcer.mjs', { tool_name: 'Edit', tool_input: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' } }, env);
+    expect(run.denied, `the guard is off; ${run.detail}`).toBe(false);
+  });
+
+  it.each(OFF)('with OMC_TDD_GUARD %s the PostToolUse and PostToolUseFailure hooks write no tdd-guard.json', (_label, env) => {
+    POST_EDIT_OK('src/a.test.ts', env);
+    POST_BASH('npx vitest run', PASS, env);
+    FAIL_BASH('npx vitest run', env);
+    expect(stateFiles(dir), 'no state file was written').toEqual([]);
+  });
+
+  it('the same hook calls with OMC_TDD_GUARD=1 do write the state file, so the check above can fail', () => {
+    POST_EDIT_OK('src/a.test.ts', TDD_ORDER);
+    POST_BASH('npx vitest run', PASS, TDD_ORDER);
+    expect(stateFiles(dir).length, 'the state file is written when the switch is on').toBeGreaterThan(0);
+  });
+});

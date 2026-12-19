@@ -105,6 +105,13 @@ describe("session-idle carries the last assistant reply", () => {
     expect(message).not.toContain("x".repeat(1501));
   });
 
+  it("keeps a reply with an unclosed code fence and unmatched underscores inside one code block", async () => {
+    // Telegram parses the text as Markdown: an unmatched _ or an open ``` makes it reject the message (HTTP 400).
+    const message = await idleMessage({ lastAssistantMessage: "Zrobione: `my_var` i ```ts\nconst a_b = 1;" });
+    expect(message).toContain("**Last reply:**\n```\nZrobione: `my_var` i '''ts\nconst a_b = 1;\n```");
+    expect(message.split("```").length - 1).toBe(2);
+  });
+
   it("leaves the reply out at a level without the pane tail", async () => {
     process.env.OMC_NOTIFY_VERBOSITY = "minimal";
     const message = await idleMessage({ lastAssistantMessage: "Gotowe: 3 pliki" });

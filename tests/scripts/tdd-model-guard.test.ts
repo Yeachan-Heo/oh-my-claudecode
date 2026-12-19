@@ -126,9 +126,10 @@ describe('claude launcher (scripts/provider/lib/claude-child.cjs)', () => {
   it('gives the child no ANTHROPIC_* variables and DISABLE_OMC=1', async () => {
     const { runClaudeChild } = require('../../scripts/provider/lib/claude-child.cjs');
     const echo = join(dir, 'echo-claude');
-    writeFileSync(echo, "#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ a: process.env.ANTHROPIC_BASE_URL ?? null, d: process.env.DISABLE_OMC ?? null }));\n");
+    // ANTHROPIC_BASE_URL is also stripped as a provider key, so the names below are the ones only the ANTHROPIC_* loop removes.
+    writeFileSync(echo, "#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ h: process.env.ANTHROPIC_CUSTOM_HEADERS ?? null, f: process.env.ANTHROPIC_FOO ?? null, a: process.env.ANTHROPIC_BASE_URL ?? null, d: process.env.DISABLE_OMC ?? null }));\n");
     chmodSync(echo, 0o755);
-    const result = await runClaudeChild({ binary: echo, prompt: '', timeoutMs: 5000, env: { PATH: process.env.PATH ?? '', ANTHROPIC_BASE_URL: 'https://example.invalid' }, cwd: dir });
-    expect(JSON.parse(result.stdout)).toEqual({ a: null, d: '1' });
+    const result = await runClaudeChild({ binary: echo, prompt: '', timeoutMs: 5000, env: { PATH: process.env.PATH ?? '', ANTHROPIC_CUSTOM_HEADERS: 'x-test: 1', ANTHROPIC_FOO: 'bar', ANTHROPIC_BASE_URL: 'https://example.invalid' }, cwd: dir });
+    expect(JSON.parse(result.stdout)).toEqual({ h: null, f: null, a: null, d: '1' });
   });
 });

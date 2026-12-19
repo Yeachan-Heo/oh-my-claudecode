@@ -10,7 +10,7 @@ const frontmatter = skillBody.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[
 const bangLines = skillBody.split(/\r?\n/).filter((line) => line.startsWith('!'));
 
 describe('session-audit skill', () => {
-  it('is a manual fork skill that runs the critic and is limited to one script for Bash', () => {
+  it('is a manual fork skill that runs the critic, pre-approves only the bundle script for Bash and disallows Write, Edit, WebFetch, WebSearch and Agent', () => {
     expect(frontmatter).toMatch(/^name: session-audit$/m);
     expect(frontmatter).toMatch(/^disable-model-invocation: true$/m);
     expect(frontmatter).toMatch(/^context: fork$/m);
@@ -18,6 +18,11 @@ describe('session-audit skill', () => {
     expect(frontmatter).toMatch(/^allowed-tools: Bash\(node \*\/scripts\/session-audit-bundle\.mjs \*\)$/m);
     expect(frontmatter).not.toMatch(/Bash\(node \*\)/);
     expect(frontmatter).toMatch(/^disallowed-tools: Write, Edit, WebFetch, WebSearch, Agent$/m);
+  });
+
+  it('states that Bash is not restricted by the frontmatter and lists the Bash residual risk as a probe item', () => {
+    expect(skillBody).toContain('Run no Bash command except the step 1 environment checks and the bundle command of step 2');
+    expect(readFileSync(join(root, 'docs', 'session-audit-probe.md'), 'utf8')).toMatch(/^\| h \| residual risk, Bash:/m);
   });
 
   it('names the four verdict words of the audit profile', () => {
