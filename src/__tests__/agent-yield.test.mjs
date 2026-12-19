@@ -10,12 +10,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   applyYield,
-  classifyYield,
   remainingKeys,
   SCHEMA_RETRY_LIMIT,
   SCHEMA_REASON_MAX_BYTES,
   structuredOf,
 } from '../../scripts/lib/agent-yield.mjs';
+import { classifyYield } from '../../scripts/lib/agent-yield-shape.mjs';
 
 const EMPTY = {
   schema: 'omc.agent_yield.v1',

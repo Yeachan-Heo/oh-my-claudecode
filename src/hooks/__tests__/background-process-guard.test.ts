@@ -102,7 +102,6 @@ describe('Background Process Guard (issue #302)', () => {
         'executor',
         resolvedDirectory,
         'test-session',
-        undefined,
       );
     });
 
@@ -168,7 +167,6 @@ describe('Background Process Guard (issue #302)', () => {
         'executor',
         resolvedDirectory,
         'test-session',
-        undefined,
       );
     });
 
@@ -195,7 +193,6 @@ describe('Background Process Guard (issue #302)', () => {
         'explore',
         resolvedDirectory,
         'test-session',
-        undefined,
       );
     });
 
@@ -281,7 +278,6 @@ describe('Background Process Guard (issue #302)', () => {
         'executor',
         resolvedDirectory,
         'test-session',
-        undefined,
       );
     });
 
@@ -305,7 +301,6 @@ describe('Background Process Guard (issue #302)', () => {
         'executor',
         resolvedDirectory,
         'test-session',
-        undefined,
       );
     });
 

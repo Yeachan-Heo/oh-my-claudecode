@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { addBackgroundTask } from "../hud/background-tasks.js";
 import {
   flushPendingWrites,
   processSubagentStart,
@@ -16,6 +15,7 @@ import {
   type SubagentStopInput,
 } from "../hooks/subagent-tracker/index.js";
 import { readReplayEvents } from "../hooks/subagent-tracker/session-replay.js";
+import type { OwnedTask } from "../hooks/subagent-tracker/owned-jobs.js";
 
 const SESSION = "sess-bg-jobs-gate";
 const REPORT = "Executor report: the change is in place and the focused tests pass.";
@@ -26,6 +26,12 @@ const HOOK = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "scripts"
 let testDir: string;
 let previousGate: string | undefined;
 let previousBgGate: string | undefined;
+// The jobs the PreToolUse hook recorded for the agent a1 (scripts/lib/owned-jobs.mjs); the stop receives them as its owned tasks.
+let ownedTasks: OwnedTask[] = [];
+
+function ownNpmTest(): void {
+  ownedTasks = [{ id: "t1", type: "shell", description: "npm test" }];
+}
 
 function startAgent(agentId: string): void {
   processSubagentStart({
@@ -52,7 +58,7 @@ function stopAgent(agentId: string, extra: Partial<SubagentStopInput> & { backgr
     agent_type: EXECUTOR,
     last_assistant_message: REPORT,
     ...extra,
-  } as SubagentStopInput);
+  } as SubagentStopInput, { ownedTasks });
   flushPendingWrites();
   return output;
 }
@@ -71,6 +77,7 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
     mkdirSync(join(testDir, ".omc", "state"), { recursive: true });
     previousGate = process.env.OMC_SUBAGENT_STOP_GATE;
     previousBgGate = process.env.OMC_BG_JOBS_GATE;
+    ownedTasks = [];
     process.env.OMC_SUBAGENT_STOP_GATE = "1";
     process.env.OMC_BG_JOBS_GATE = "1";
   });
@@ -87,7 +94,7 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
 
   it("blocks a stop while a job the agent owns is still running, naming the job and TaskStop", () => {
     startAgent("a1");
-    addBackgroundTask("t1", "npm test", "bash", testDir, SESSION, "a1");
+    ownNpmTest();
 
     const output = stopAgent("a1", {
       background_tasks: [{ id: "t1", type: "shell", status: "running", command: "npm test" }],
@@ -102,7 +109,7 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
 
   it("matches a host job to the tracked job by command when the ids differ", () => {
     startAgent("a1");
-    addBackgroundTask("t1", "npm test", "bash", testDir, SESSION, "a1");
+    ownNpmTest();
 
     const output = stopAgent("a1", {
       background_tasks: [{ id: "b9", type: "shell", status: "running", command: "npm test" }],
@@ -114,7 +121,7 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
 
   it("lets the fourth stop complete the agent and records the pass in the replay log", () => {
     startAgent("a1");
-    addBackgroundTask("t1", "npm test", "bash", testDir, SESSION, "a1");
+    ownNpmTest();
     const hostJobs = [{ id: "t1", type: "shell", status: "running", command: "npm test" }];
 
     for (let i = 0; i < 3; i++) {
@@ -141,7 +148,7 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
       prompt: "explore the code",
     });
     flushPendingWrites();
-    addBackgroundTask("t1", "npm test", "bash", testDir, SESSION, "a1");
+    ownNpmTest();
 
     const output = stopAgent("a1", {
       agent_type: "Explore",
@@ -155,7 +162,6 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
 
   it("does not block an agent for a job another agent owns", () => {
     startAgent("a1");
-    addBackgroundTask("t1", "npm test", "bash", testDir, SESSION, "a2");
 
     const output = stopAgent("a1", {
       background_tasks: [{ id: "t1", type: "shell", status: "running", command: "npm test" }],
@@ -167,7 +173,7 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
 
   it("ignores a tracked job the host does not confirm as running", () => {
     startAgent("a1");
-    addBackgroundTask("t1", "npm test", "bash", testDir, SESSION, "a1");
+    ownNpmTest();
 
     const output = stopAgent("a1", { background_tasks: [] });
 
@@ -178,7 +184,7 @@ describe("SubagentStop: jobs the agent owns (OMC_BG_JOBS_GATE=1, OMC_SUBAGENT_ST
   it("does nothing when the switch is off", () => {
     delete process.env.OMC_BG_JOBS_GATE;
     startAgent("a1");
-    addBackgroundTask("t1", "npm test", "bash", testDir, SESSION, "a1");
+    ownNpmTest();
 
     const output = stopAgent("a1", {
       background_tasks: [{ id: "t1", type: "shell", status: "running", command: "npm test" }],
@@ -274,7 +280,17 @@ describe("main Stop: host background_tasks and session_crons decide (OMC_BG_JOBS
     expect(String(output.reason)).toContain("[TEAM - Phase: team-exec]");
   });
 
-  it("lets a host job that is still running hold the stop even without a HUD entry", () => {
+  it("lets a session cron count the host reports hold the stop even when background_tasks is an empty list", () => {
+    activeTeam(f);
+
+    const output = runStop(f, { background_tasks: [], session_crons: 2 }, { OMC_BG_JOBS_GATE: "1" });
+
+    expect(output.continue).toBe(true);
+    expect(output.suppressOutput).toBe(true);
+    expect(output.decision).toBeUndefined();
+  });
+
+  it("lets a host job that is still running hold the stop of the team loop even without a recorded owner", () => {
     activeTeam(f);
 
     const output = runStop(

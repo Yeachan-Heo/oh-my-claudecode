@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { saveSession, type SessionRecord } from '../registry.js';
+import { processStartedAt } from '../process-identity.js';
 import { projectWithAlias, runAcp, useAcpEnv } from './support.js';
 
 const MINUTE = 60_000;
@@ -48,7 +49,7 @@ describe('omc acp doctor --reap', () => {
   it('stops the adapter of a record whose owner is gone and that has not been updated for 15 minutes', async () => {
     const { cwd } = projectWithAlias(['--mode', 'pong']);
     const adapter = adapterStandIn();
-    saveSession(running(cwd, 'acp-orphan', { ownerPid: await deadPid(), adapterPid: adapter }));
+    saveSession(running(cwd, 'acp-orphan', { ownerPid: await deadPid(), adapterPid: adapter, adapterStartedAt: processStartedAt(adapter) }));
 
     const output = await runAcp(['doctor', '--reap', '--cwd', cwd]);
 
@@ -70,6 +71,27 @@ describe('omc acp doctor --reap', () => {
       expect(isAlive(adapter)).toBe(true);
     } finally {
       process.kill(-adapter, 'SIGKILL');
+    }
+  }, 20_000);
+
+  it('closes a record whose adapter pid now belongs to another process, and does not signal that process', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    const other = adapterStandIn();
+    // The record names a start time that the live process does not have: the pid was handed to another process.
+    saveSession(running(cwd, 'acp-recycled', { ownerPid: await deadPid(), adapterPid: other, adapterStartedAt: 'Mon Jan  1 00:00:00 1990' }));
+    try {
+      const output = await runAcp(['doctor', '--reap', '--cwd', cwd]);
+
+      expect(output).toContain('reaped: acp-recycled');
+      expect(isAlive(other)).toBe(true);
+      const after = await runAcp(['sessions', '--cwd', cwd]);
+      expect(after[0]).toContain('\tclosed\t');
+    } finally {
+      try {
+        process.kill(-other, 'SIGKILL');
+      } catch {
+        // already gone
+      }
     }
   }, 20_000);
 

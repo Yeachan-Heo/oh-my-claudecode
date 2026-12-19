@@ -72,8 +72,8 @@ describe('agent_yield declaration blocks', () => {
     }
   });
 
-  it('reads a schema and a workpool, and the prompt the subagent gets lists the items and the schema', () => {
-    const parsed = parseAgentDeclaration([
+  it('refuses a schema together with a workpool, since no terminal result would be checked', () => {
+    const refused = parseAgentDeclaration([
       'Check the files.',
       '```omc-yield',
       '{"type": "object", "required": ["files"]}',
@@ -82,13 +82,24 @@ describe('agent_yield declaration blocks', () => {
       '["first file", "second file"]',
       '```',
     ].join('\n'));
-    expect(parsed.declaration).toEqual({ schema: { type: 'object', required: ['files'] }, workpool: ['first file', 'second file'] });
+    expect(refused.declaration).toBeUndefined();
+    expect(refused.refusal).toContain('not both');
+  });
+
+  it('the prompt of a workpool lists the items, and its last step names the items as the result', () => {
+    const parsed = parseAgentDeclaration([
+      'Check the files.',
+      '```omc-workpool',
+      '["first file", "second file"]',
+      '```',
+    ].join('\n'));
+    expect(parsed.declaration).toEqual({ workpool: ['first file', 'second file'] });
     const prompt = renderPrompt(parsed.prompt, parsed.declaration);
     expect(prompt).toContain('Check the files.');
     expect(prompt).toContain('1. first file');
     expect(prompt).toContain('2. second file');
-    expect(prompt).toContain('"required"');
     expect(prompt).not.toContain('```omc-');
+    expect(renderStep({ steps: ['a', 'b'], step: 2, workpool: ['x'] }, 2)).toContain('your workpool items');
   });
 });
 
