@@ -211,4 +211,21 @@ describe('top-of-mind block (UserPromptSubmit, added by skill-injector)', () => 
     expect(run.status).toBe(0);
     expect(contextOf(run.stdout)).toBe('<top-of-mind>\nNever push to main\n</top-of-mind>');
   });
+
+  it('keeps the block and the learned skills of one prompt within the host limit together', () => {
+    for (let i = 1; i <= 3; i++) {
+      writeFile(join(proj, '.omc', 'skills', `release-notes-${i}.md`), `---\nname: Release Notes ${i}\ntriggers:\n  - release notes\n---\n${'Write concise release notes that name every change and its reason. '.repeat(8)}\n`);
+    }
+
+    const run = runHook(
+      { OMC_TOP_OF_MIND_TEXT: 'x'.repeat(9000), OMC_TOP_OF_MIND_MAX_CHARS: String(HOST_LIMIT) },
+      { prompt: 'Please prepare release notes.' },
+    );
+
+    expect(run.status).toBe(0);
+    const context = contextOf(run.stdout) ?? '';
+    expect(context).toContain('### Release Notes 1 (project)');
+    expect(context).toContain(TRUNCATED);
+    expect(context.length).toBeLessThanOrEqual(HOST_LIMIT);
+  });
 });
