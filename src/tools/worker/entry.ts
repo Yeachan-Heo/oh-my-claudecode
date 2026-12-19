@@ -27,6 +27,12 @@ const TASKS: Record<string, Task> = {
     }
     return null;
   },
+  // Renders Mermaid text with beautiful-mermaid. The package is imported here, so the bundle loads it on the first render.
+  mermaid: async (payload) => {
+    const { mermaid, options } = payload as { mermaid: string; options: Record<string, unknown> };
+    const { renderMermaidASCII } = await import('beautiful-mermaid');
+    return renderMermaidASCII(mermaid, options);
+  },
 };
 
 // Only the child process runs the sqlite task. A worker thread cannot be stopped while native SQLite code runs, so a query
