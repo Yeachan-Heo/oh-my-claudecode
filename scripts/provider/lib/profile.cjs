@@ -213,8 +213,6 @@ const TIER = {
   name: rule.str,
   description: rule.str,
   contextWindow: rule.int(1),
-  maxOutput: rule.int(1),
-  input: rule.int(1),
   wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
 };
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
@@ -534,7 +532,7 @@ function accountsOf(profile) {
   return profile.accounts;
 }
 
-// Limits of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
+// Context window of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
 // then the catalog entry of the tier's model id, then the profile default. A tier without its own entry (haiku) follows the sonnet entry.
 function resolveWindows(profile, catalogDoc) {
   const windows = {};
@@ -542,11 +540,7 @@ function resolveWindows(profile, catalogDoc) {
     const entry = profile.models[tier] ?? profile.models.sonnet;
     const known = limitsFor(catalogDoc, entry.id);
     const explicit = entry.contextWindow ?? (profile.contextWindowExplicit ? profile.contextWindow : undefined);
-    windows[tier] = {
-      contextWindow: explicit ?? known?.context ?? profile.contextWindow,
-      maxOutput: entry.maxOutput ?? known?.output ?? null,
-      input: entry.input ?? known?.input ?? null,
-    };
+    windows[tier] = { contextWindow: explicit ?? known?.context ?? profile.contextWindow };
   }
   return windows;
 }

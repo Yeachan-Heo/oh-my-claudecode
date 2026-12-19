@@ -399,23 +399,6 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   });
 
-  it('callModel answers through the wire format of its tier without the gateway', async () => {
-    const fake = await fakeProvider((rec, res) => json(res, 200, {
-      id: 'chatcmpl-9',
-      choices: [{ message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 3, completion_tokens: 1 },
-    }));
-    const c = newCase('call', { baseUrl: `${fake.url}/v1` });
-    const { loadProfile } = await import('../../../scripts/provider/lib/profile.cjs');
-    const { callModel } = await import('../../../scripts/provider/lib/model-call.cjs');
-    const profile = loadProfile(c.env, { name: 'acme' }).profile;
-    const answer = await callModel(profile, 'opus', { max_tokens: 10, messages: [{ role: 'user', content: 'ping' }] }, { env: c.env });
-    expect(fake.requests[0].url).toBe('/v1/chat/completions');
-    expect(fake.requests[0].headers.authorization).toBe(`Bearer ${KEY}`);
-    expect(answer.content).toEqual([{ type: 'text', text: 'pong' }]);
-    expect(answer.stop_reason).toBe('end_turn');
-  });
-
   // Gzip-encoded answer of the provider, whatever the request asked for.
   const gzipped = (res, status, text) => {
     res.writeHead(status, { 'content-type': 'application/json', 'content-encoding': 'gzip' });

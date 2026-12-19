@@ -779,9 +779,10 @@ function collectBody(stream, limit) {
   });
 }
 
-// Sends a provider error answer in the Anthropic error envelope. The status and retry-after pass through; the text is redacted.
+// Sends a provider error answer in the Anthropic error envelope. The status and retry-after pass through; the text is decoded and redacted.
 function sendTranslatedError(res, upstreamRes, buffer, secrets) {
-  const failure = wire.classifyUpstreamError(upstreamRes.statusCode, buffer ?? Buffer.alloc(0));
+  const text = decodeBody(buffer ?? Buffer.alloc(0), upstreamRes.headers['content-encoding']) ?? '';
+  const failure = wire.classifyUpstreamError(upstreamRes.statusCode, text);
   failure.error.message = redactText(failure.error.message, secrets);
   const retryAfter = upstreamRes.headers['retry-after'];
   upstreamRes.destroy();
@@ -844,14 +845,22 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     sendTranslatedError(res, upstreamRes, await collectBody(upstreamRes, opts.maxBufferedBodyBytes), secrets);
     return;
   }
+  // A translated request asks for an unencoded answer. A stream is read as text, so an encoded one is refused.
   if (route.stream) {
+    if (connectionTokens(upstreamRes.headers['content-encoding']).some((token) => token !== 'identity')) {
+      upstreamRes.destroy();
+      sendJson(res, 502, wireErrorBody(502, 'upstream stream is encoded'));
+      return;
+    }
     await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
     return;
   }
   const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
   try {
     if (buffer === null) throw new wire.WireError('upstream answer is too large or broke off', 502);
-    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(buffer.toString('utf8')), route.model, route.ids));
+    const text = decodeBody(buffer, upstreamRes.headers['content-encoding']);
+    if (text === null) throw new wire.WireError('upstream answer could not be decoded', 502);
+    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids));
   } catch (error) {
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
     sendJson(res, 502, wireErrorBody(502, message));
@@ -1173,6 +1182,7 @@ function startServer(opts, auth, clientToken, onReady) {
         return;
       }
       const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method);
+      if (route) headers['accept-encoding'] = 'identity';
 
       let retries = 0;
       let wasRetried = false;
@@ -1273,6 +1283,7 @@ function startServer(opts, auth, clientToken, onReady) {
   async function oneAttempt({ req, res, body, route, ctx, abort, key, account, session }) {
     const { opts: options } = ctx;
     const headers = buildUpstreamHeaders(req.headers, options.upstream.url.host, key, body.length, req.method);
+    if (route) headers['accept-encoding'] = 'identity';
     const result = await attemptOnce(ctx, headers, body, abort.signal);
     if (result.aborted) return { kind: 'aborted' };
     if (!result.res) {
@@ -1336,7 +1347,7 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // No free account: the last quota answer of the account whose bench ends first, with retry-after counted from now. Without
   // a kept answer a plain rate_limit_error. No provider request is made. Returns the status sent.
-  function answerExhausted(res, pick) {
+  function answerExhausted(res, pick, route) {
     const seconds = retryAfterSecondsUntil(pick.resetAt, Date.now());
     const record = pick.account ? accountsLib.lastQuota(pool.view(), env, pick.account) : null;
     if (!record) {
@@ -1344,6 +1355,13 @@ function startServer(opts, auth, clientToken, onReady) {
       res.writeHead(429, { 'content-type': 'application/json', 'retry-after': String(seconds), 'content-length': Buffer.byteLength(text) });
       res.end(text);
       return 429;
+    }
+    if (route) {
+      // The kept answer is the provider's own; a translated request gets it in the Anthropic error envelope.
+      const failure = wire.classifyUpstreamError(record.status, record.body);
+      failure.error.message = redactText(failure.error.message, secrets);
+      sendJson(res, failure.status, { type: 'error', error: failure.error }, { 'retry-after': String(seconds) });
+      return failure.status;
     }
     const headers = [];
     for (let i = 0; i < record.headers.length; i += 2) {
@@ -1380,7 +1398,7 @@ function startServer(opts, auth, clientToken, onReady) {
           await forwardAnswer(res, final, route);
           return { status: final.status, attempts };
         }
-        return { status: answerExhausted(res, pick), attempts };
+        return { status: answerExhausted(res, pick, route), attempts };
       }
       const account = pick.account;
       if (previous !== null && previous !== account) counters.rotations += 1;
