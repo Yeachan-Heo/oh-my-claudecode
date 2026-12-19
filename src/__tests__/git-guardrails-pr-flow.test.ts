@@ -281,6 +281,50 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard('git push origin HEAD 2>/dev/null', PR_FLOW_WORKER)).toBe(0);
   });
 
+  // The same pushes with the guard switched on: the exemption of the worker push must read the push arguments without the redirections.
+  it('allows the worker push with a redirection or a pipe while the guard is on', () => {
+    setBranch(WORKER_BRANCH);
+    const guard = { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' };
+    expect(runGuard('git push -u origin HEAD 2>&1', guard)).toBe(0);
+    expect(runGuard('git push origin HEAD > /tmp/omc-push.log', guard)).toBe(0);
+    expect(runGuard('git push origin HEAD >/dev/null 2>&1', guard)).toBe(0);
+    expect(runGuard('git push origin HEAD | cat', guard)).toBe(0);
+  });
+
+  // A wrapper option that changes the directory (env -C, env --chdir, sudo -D, sudo --chdir) runs the push in another repository: refused.
+  it('refuses a push behind a wrapper option that changes the directory, guard on or off', () => {
+    setBranch(WORKER_BRANCH);
+    for (const command of [
+      'env -C /tmp/elsewhere git push origin HEAD',
+      'env --chdir=/tmp/elsewhere git push origin HEAD',
+      'sudo -D /tmp/elsewhere git push origin HEAD',
+      'sudo --chdir=/tmp/elsewhere git push origin HEAD',
+    ]) {
+      expect(runGuard(command, PR_FLOW_WORKER), command).toBe(2);
+      expect(runGuard(command, { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' }), command).toBe(2);
+    }
+  });
+
+  // A wrapper option that the guard does not read as a directory change still leaves the push outside the plain exemption: the guard decides it.
+  it('does not exempt a worker push that a wrapper option precedes', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('nice -n 5 git push origin HEAD', { ...PR_FLOW_WORKER, OMC_GIT_GUARDRAILS: '1' })).toBe(2);
+  });
+
+  // A persistent alias of git or gh is a second name for a push or a merge: its definition is refused as a change.
+  it('refuses a git or gh alias that names a push or a merge, and allows a read of one', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard("git config alias.pp 'push origin main'", PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard("git config alias.p '!git push origin main'", PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard("git -c alias.pp='push origin main' pp", PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard("git config core.hooksPath /tmp/hooks", PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard("git config core.sshCommand 'ssh -o ProxyCommand=x'", PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard("gh alias set pp 'pr merge'", PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard("gh alias import /tmp/aliases.yml", PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('gh alias list', PR_FLOW_WORKER)).toBe(0);
+    expect(runGuard('git config --get alias.pp', PR_FLOW_WORKER)).toBe(0);
+  });
+
   it('checks the command after a redirection placed before it', () => {
     setBranch(WORKER_BRANCH);
     expect(runGuard('2>/dev/null gh pr merge 1', PR_FLOW_WORKER)).toBe(2);

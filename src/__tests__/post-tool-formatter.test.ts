@@ -250,17 +250,34 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('const  x=1');
   });
 
-  // The formatter note and the rules text share one 9000-character context. The rules file alone fits the budget but not with the note:
-  // the injector must size the rules text by what is left, so the total stays within 9000 characters and the note is kept.
+  // The formatter note and the rules text share one 9000-character context. The rules block is sized so that it fits 9000 characters on its
+  // own but not next to the note: the injector must leave it out, so the total stays within 9000 characters and the note is kept. The block
+  // length is measured from a run without the formatter (the header is fixed, the body grows 11 characters per repeat), so the test does
+  // not depend on a literal size. A rules block that is not injected at all fails the first assertion.
   it('keeps the formatter note and the rules text in one context within 9000 characters', () => {
-    write(join(proj, '.claude', 'rules', 'long.md'), `---\nalwaysApply: true\n---\n${'Rule text. '.repeat(740)}`);
+    const ruleFile = join(proj, '.claude', 'rules', 'long.md');
+    const ruleText = (repeats: number) => `---\nalwaysApply: true\n---\n${'Rule text. '.repeat(repeats)}`;
     writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
     write(join(proj, 'a.ts'), 'const  x=1');
 
+    write(ruleFile, ruleText(10));
+    const probe = runHook(editPayload('a.ts')).hookSpecificOutput?.additionalContext ?? '';
+    expect(probe).toContain('Rule text.');
+    const header = probe.length - 'Rule text. '.repeat(10).length;
+    rmSync(ruleFile);
+
+    const note = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' }).hookSpecificOutput?.additionalContext ?? '';
+    expect(note).toContain('formatted by stub');
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const blockLength = 9000 - note.length + 1;
+    const repeats = Math.ceil((blockLength - header) / 'Rule text. '.length);
+    write(ruleFile, ruleText(repeats));
     const context = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' }).hookSpecificOutput?.additionalContext ?? '';
     expect(context).toContain('formatted by stub');
     expect(context.length).toBeLessThanOrEqual(9000);
+    expect(context).not.toContain('Rule text.');
   });
 
   // An autocorrect tool can rewrite the file and still exit non-zero for an offense it cannot fix: the change is reported, and the next
@@ -275,9 +292,58 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
       config: { rewrite: { command: rewriteAndFail, extensions: ['.ts'] }, second: { command: second, extensions: ['.ts'] } },
     });
 
-    expect(result).toMatchObject({ changed: true, formatter: null });
+    expect(result).toMatchObject({ changed: true, formatter: 'rewrite' });
     expect(result.errors).toHaveLength(1);
     expect(readFileSync(join(proj, 'a.ts'), 'utf8')).toBe('rewritten\n');
+  });
+
+  // The model is told which formatter changed the file, also when that formatter exited non-zero after the rewrite.
+  it('names the formatter that rewrote the file and exited non-zero in the model context', () => {
+    writeUserConfig({
+      rewrite: { command: [process.execPath, '-e', "require('fs').writeFileSync(process.argv[1], 'rewritten\\n'); process.exit(1)", '$FILE'], extensions: ['.ts'] },
+    });
+    write(join(proj, 'a.ts'), 'const  x=1');
+
+    const context = runHook(editPayload('a.ts'), { OMC_FORMATTER: '1' }).hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('formatted by rewrite.');
+    expect(context).not.toContain('null');
+  });
+
+  // The advice sits at the end of the note: a long path is shortened from its front, and the advice is kept whole.
+  it('keeps the advice in the model context when the path is long', () => {
+    const dir = join(proj, 'd'.repeat(70), 'e'.repeat(70));
+    write(join(dir, 'a.ts'), 'const  x=1');
+    writeUserConfig({ stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
+    write(join(proj, 'stub-fmt.mjs'), STUB_FORMATTER);
+
+    const context = runHook(editPayload(join('d'.repeat(70), 'e'.repeat(70), 'a.ts')), { OMC_FORMATTER: '1' }).hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('formatted by stub.');
+    expect(context).toContain('Read it before an edit that depends on its contents.');
+    expect(context).toContain('a.ts');
+    expect(Buffer.byteLength(context, 'utf8')).toBeLessThanOrEqual(CONTEXT_LIMIT_BYTES);
+  });
+
+  // rubocop, standardrb, ktlint and shfmt rewrite a file with their defaults: they run only where the project configures them (as ruff does).
+  it('runs rubocop and shfmt only where the project configures them', () => {
+    writeExecutable(join(binDir, 'rubocop'), `#!${process.execPath}\nrequire('node:fs').writeFileSync('ran.txt', 'rubocop');\n`);
+    writeExecutable(join(binDir, 'shfmt'), `#!${process.execPath}\nrequire('node:fs').writeFileSync('ran.txt', 'shfmt');\n`);
+    write(join(proj, 'a.rb'), 'x  = 1\n');
+    write(join(proj, 'run.sh'), 'echo  hi\n');
+
+    runHook(editPayload('a.rb'), { OMC_FORMATTER: '1' });
+    runHook(editPayload('run.sh'), { OMC_FORMATTER: '1' });
+    expect(existsRan()).toBe(false);
+
+    write(join(proj, '.rubocop.yml'), 'AllCops: {}\n');
+    runHook(editPayload('a.rb'), { OMC_FORMATTER: '1' });
+    expect(readFileSync(join(proj, 'ran.txt'), 'utf8')).toBe('rubocop');
+    rmSync(join(proj, 'ran.txt'));
+
+    runHook(editPayload('run.sh'), { OMC_FORMATTER: '1' });
+    expect(existsRan()).toBe(false);
+    write(join(proj, '.editorconfig'), 'root = true\n');
+    runHook(editPayload('run.sh'), { OMC_FORMATTER: '1' });
+    expect(readFileSync(join(proj, 'ran.txt'), 'utf8')).toBe('shfmt');
   });
 
   // uv format runs ruff with its defaults, so the uv entry runs only where the project configures ruff, as the ruff entry does.

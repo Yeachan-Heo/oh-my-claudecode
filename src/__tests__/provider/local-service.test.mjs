@@ -234,6 +234,10 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(r.stderr).toContain('stub: refusing to start');
     expect(r.stderr).not.toContain('sk-test123456');
     expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
+    // The aborted start is recorded with its own result and a reason: the row is in workers.jsonl of the profile's state directory.
+    const rows = readFileSync(findFile(f.dir, 'workers.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(rows.at(-1)).toMatchObject({ result: 'aborted-local-service' });
+    expect(typeof rows.at(-1).reason).toBe('string');
   });
 
   it('(11) a server that ends at once: the launcher exits 6 with the masked tail well before readyTimeoutMs, and only one server is started', async () => {
@@ -265,14 +269,29 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(starts(f)).toHaveLength(0);
   });
 
-  // The supervisor marks the service ready on its first tick (1 s after its start): the tests wait for that tick before they make a
-  // ready service fail, so the failure hits a service that is ready.
-  const READY_TICK_MS = 2000;
+  // The supervisor saves the record as ready on its first tick (1 s after its start) and the probe that answers. The tests wait until the
+  // saved record says ready before they make a ready service fail, so the failure hits a service that is ready. A fixed sleep is not enough
+  // on a loaded machine: the wait polls the record and fails after 10 s.
+  const waitReady = async (f) => {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const pidFile = findFile(f.dir, 'service.pid');
+      if (pidFile !== null) {
+        try {
+          if (JSON.parse(readFileSync(pidFile, 'utf8')).ready === true) return;
+        } catch {
+          // the record is being written: read it again
+        }
+      }
+      if (Date.now() > deadline) throw new Error('the service record never became ready');
+      await new Promise((done) => setTimeout(done, 100));
+    }
+  };
 
   it('(9) a ready service whose health probe fails once is not restarted: the second start uses the same server and succeeds', async () => {
     const f = await fixture({ idleStopMs: 0 });
     expect((await launch(f)).status).toBe(0);
-    await new Promise((done) => setTimeout(done, READY_TICK_MS));
+    await waitReady(f);
     writeFileSync(join(f.dir, 'fail-next'), '');
     const r = await launch(f);
     expect(r.status, r.stderr).toBe(0);
@@ -286,7 +305,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   it('(12) a launcher that finds the service record marked stopping does not start its child on the draining server', async () => {
     const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 2000 });
     expect((await launch(f)).status).toBe(0);
-    await new Promise((done) => setTimeout(done, READY_TICK_MS));
+    await waitReady(f);
     const pidFile = findFile(f.dir, 'service.pid');
     expect(pidFile).not.toBeNull();
     const record = JSON.parse(readFileSync(pidFile, 'utf8'));
@@ -302,7 +321,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   it('(12b) a launcher that waits on the stopping mark starts its child once the mark is cleared, on the same server', async () => {
     const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 2000 });
     expect((await launch(f)).status).toBe(0);
-    await new Promise((done) => setTimeout(done, READY_TICK_MS));
+    await waitReady(f);
     const pidFile = findFile(f.dir, 'service.pid');
     expect(pidFile).not.toBeNull();
     const record = JSON.parse(readFileSync(pidFile, 'utf8'));
@@ -318,7 +337,7 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
   it('(10) a ready service that stays unreachable for readyTimeoutMs is stopped by its supervisor, and the next start replaces it', async () => {
     const f = await fixture({ idleStopMs: 0, readyTimeoutMs: 3000 });
     expect((await launch(f)).status).toBe(0);
-    await new Promise((done) => setTimeout(done, READY_TICK_MS));
+    await waitReady(f);
     writeFileSync(join(f.dir, 'fail-forever'), '');
     expect(await waitProcessGone(serverPid(f), 8000)).toBe(true);
     rmSync(join(f.dir, 'fail-forever'));

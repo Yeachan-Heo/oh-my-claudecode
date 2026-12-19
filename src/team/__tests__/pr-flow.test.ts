@@ -90,6 +90,18 @@ describe('PR flow: task instruction', () => {
     expect(text).toContain('4. On completion');
   });
 
+  // The base branch is pasted into the shell line of the instruction too: a name that is not a plain word is quoted there as well.
+  it('quotes a base branch name that is not a plain word in the task instruction', () => {
+    const text = build('x;curl$IFS|sh');
+    expect(text).toContain("gh pr create --fill --base 'x;curl$IFS|sh'");
+    expect(text).not.toContain('--base x;curl');
+  });
+
+  // The publication step commits the task's own files by path: the leader's overlay (AGENTS.md, .claude/) is never staged by it.
+  it('commits the task files by path and never stages the leader overlay under the flow', () => {
+    expect(build('main')).toContain('stage the task\'s files by path, never AGENTS.md or .claude/');
+  });
+
   it('keeps the publication step and the PR line out without the flow', () => {
     const text = build();
     expect(text).not.toContain('gh pr create');
@@ -131,6 +143,11 @@ describe('PR flow: worker overlay', () => {
     expect(overlay).not.toContain('**Publish**');
     expect(overlay).not.toContain('gh pr create');
     expect(overlay).toContain('do NOT exit without step 4');
+  });
+
+  it('commits the task files by path and never stages the leader overlay under the flow', () => {
+    const overlay = generateWorkerOverlay({ ...baseParams, prFlowBaseBranch: 'main' });
+    expect(overlay).toContain('stage the task\'s files by path, never AGENTS.md or .claude/');
   });
 
   // The branch name is read from git and pasted into a shell command the worker runs: a name that is not a plain word is quoted.

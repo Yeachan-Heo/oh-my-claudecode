@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'child_process';
+import { execFileSync, spawn, spawnSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -215,7 +215,26 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     readPost('a.txt', { env });
     const reason = readPre('a.txt', { env }).hookSpecificOutput?.permissionDecisionReason ?? '';
     expect(reason).toContain(REASON);
+    // The counter ran: its own sentence is in the reason, so the check above is not a pass on a missing counter.
+    expect(reason).toContain('Action NOT performed');
     expect(reason).not.toContain('Do not repeat the same call');
+  });
+
+  // The counter escalates a repeated refusal of this guard. Its reminder and block texts must not tell the model to stop repeating the call,
+  // since the identical repeat is the way out of this refusal.
+  it('keeps the counter escalation of a read-dedup refusal from saying to stop repeating the call', () => {
+    const env = { ...ON, OMC_JEV_DENIAL_COUNTER: '1', OMC_JEV_DENIAL_K: '1' };
+    const reasons: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      readPost('a.txt', { env });
+      reasons.push(readPre('a.txt', { env }).hookSpecificOutput?.permissionDecisionReason ?? '');
+    }
+    expect(reasons[0]).toContain('[DENIAL COUNTER] ');
+    expect(reasons[2]).toContain('[DENIAL COUNTER: BLOCK]');
+    for (const reason of reasons) {
+      expect(reason).not.toContain('Do not repeat the same call');
+      expect(reason).not.toContain('further repeats of the same call change nothing');
+    }
   });
 
   it('keeps the records of each agent apart', () => {
@@ -224,12 +243,13 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     expect(denied(readPre('a.txt', { agent: 'sub-1' }))).toBe(true);
   });
 
-  it('keeps a full read of a file over the budget only when allow_large is set', () => {
+  // The Read tool has no allow_large parameter: a call that sets one is read like any other, so a file over the budget is not held after it.
+  it('does not hold a full read of a file over the budget, whatever the call says about allow_large', () => {
     readPost('big.txt');
     expect(denied(readPre('big.txt'))).toBe(false);
 
     readPost('big.txt', { input: { allow_large: true } });
-    expect(readPre('big.txt').hookSpecificOutput?.permissionDecisionReason).toContain(REASON);
+    expect(denied(readPre('big.txt'))).toBe(false);
   });
 
   it('never refuses an empty file, an image, or a path in context.readDedup.allowPaths', () => {
@@ -322,6 +342,29 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     expect(keys).not.toContain(realpathSync(files[0]!));
     expect(keys).toContain(realpathSync(files[500]!));
   }, 60_000);
+
+  // Several hook processes record reads of one session at the same time: each read must stay in the state file. Without a lock the
+  // last writer of each round overwrites the records of the others.
+  it('keeps every record when several writers record reads of one session at once', async () => {
+    const stateDir = join(base, 'race-state');
+    const writer = join(base, 'writer.mjs');
+    writeFileSync(writer, `import { pathToFileURL } from 'node:url';\nconst { recordReadDedup } = await import(pathToFileURL(${JSON.stringify(READ_DEDUP_MODULE)}).href);\nfor (const filePath of JSON.parse(process.argv[2])) {\n  recordReadDedup({ stateDir: ${JSON.stringify(stateDir)}, sessionId: 'race-session', toolName: 'Read', toolInput: {}, filePath, env: { OMC_READ_DEDUP: '1' } });\n}\n`);
+    const writers = 8;
+    const perWriter = 25;
+    const lists = Array.from({ length: writers }, (_, w) => Array.from({ length: perWriter }, (_, i) => {
+      const path = join(proj, `race-${w}-${i}.txt`);
+      writeFileSync(path, `${w}:${i}\n`);
+      return realpathSync(path);
+    }));
+    await Promise.all(lists.map((list) => new Promise<void>((resolveDone, reject) => {
+      const child = spawn(process.execPath, [writer, JSON.stringify(list)], { stdio: 'ignore' });
+      child.on('error', reject);
+      child.on('exit', (code) => (code === 0 ? resolveDone() : reject(new Error(`writer exited ${code}`))));
+    })));
+
+    const keys = Object.keys(JSON.parse(readFileSync(join(stateDir, 'read-dedup', 'race-session--main.json'), 'utf8')) as object);
+    expect(keys).toHaveLength(writers * perWriter);
+  }, 90_000);
 
   it('keeps the records through a SessionStart from startup', () => {
     seedUpdateCache();
