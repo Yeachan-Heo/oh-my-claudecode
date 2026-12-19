@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +20,20 @@ vi.mock('../ast-tools.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../ast-tools.js')>();
   return { ...actual, getSgModule: vi.fn(actual.getSgModule) };
 });
+
+// A case-only rename is possible only where the file system tells names apart by case.
+const CASE_SENSITIVE = (() => {
+  const dir = mkdtempSync(join(tmpdir(), 'edit-case-'));
+  try {
+    writeFileSync(join(dir, 'probe.txt'), '');
+    return !existsSync(join(dir, 'PROBE.txt'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
+// The real getSgModule, for the tests that run a step between the read and the write (the parse check is the step before the write).
+const actualSgModule = async () => (await vi.importActual<typeof import('../ast-tools.js')>('../ast-tools.js')).getSgModule();
 
 let outside = '';
 
@@ -368,18 +382,53 @@ describe('edit_file reply and write guards', () => {
     expect(readFileSync(file('crlf.txt'), 'utf8')).toBe('1\r\ndwa\r\n3\r\n');
   });
 
-  it.skipIf(process.getuid?.() === 0)('names the files already written when a later write fails', async () => {
-    writeFileSync(file('a.txt'), '1\n2\n');
-    mkdirSync(file('locked'));
-    writeFileSync(file('locked/b.txt'), '1\n2\n');
-    chmodSync(file('locked'), 0o555);
-    try {
-      const result = await edit(`[a.txt#${snapshotTag('1\n2\n')}]\nPUT 1.=1:\n+x\n[locked/b.txt#${snapshotTag('1\n2\n')}]\nPUT 1.=1:\n+y`);
-      expect(result.isError).toBe(true);
-      expect(result.text).toContain('written before the failure: a.txt');
-    } finally {
-      chmodSync(file('locked'), 0o755);
-    }
+  it('names the files already written when a later write fails', async () => {
+    writeFileSync(file('a.ts'), 'export const a = 1;\n');
+    writeFileSync(file('b.txt'), '1\n2\n');
+    // b.txt changes after the read and before the write, so its snapshot refuses the write. The change is made by the parse
+    // check, which runs between the read and the write and is the first call to getSgModule.
+    const realSgModule = await actualSgModule();
+    vi.mocked(getSgModule).mockImplementationOnce(async () => {
+      writeFileSync(file('b.txt'), '1\n2\n3\n');
+      const later = new Date(Date.now() + 60_000);
+      utimesSync(file('b.txt'), later, later);
+      return realSgModule();
+    });
+    const result = await edit(
+      `[a.ts#${snapshotTag('export const a = 1;\n')}]\nPUT 1.=1:\n+export const a = 2;\n[b.txt#${snapshotTag('1\n2\n')}]\nPUT 1.=1:\n+y`,
+    );
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('written before the failure: a.ts');
+    expect(readFileSync(file('a.ts'), 'utf8')).toBe('export const a = 2;\n');
+  });
+
+  it('names a removed file, and keeps an MV target that appears after the check', async () => {
+    writeFileSync(file('old.txt'), '1\n');
+    writeFileSync(file('c.ts'), 'export const c = 1;\n');
+    writeFileSync(file('b.txt'), '2\n');
+    // z.txt appears during the parse check, after the MV target was checked and before the rename.
+    const realSgModule = await actualSgModule();
+    vi.mocked(getSgModule).mockImplementationOnce(async () => {
+      writeFileSync(file('z.txt'), 'appeared\n');
+      return realSgModule();
+    });
+    const result = await edit(
+      `[old.txt#${snapshotTag('1\n')}]\nREM\n[c.ts#${snapshotTag('export const c = 1;\n')}]\nPUT 1.=1:\n+export const c = 2;\n[b.txt#${snapshotTag('2\n')}]\nMV z.txt`,
+    );
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('MV target appeared after the check');
+    expect(result.text).toContain('written before the failure: c.ts, deleted old.txt');
+    expect(existsSync(file('old.txt'))).toBe(false);
+    expect(existsSync(file('b.txt'))).toBe(true);
+    expect(readFileSync(file('z.txt'), 'utf8')).toBe('appeared\n');
+  });
+
+  it.skipIf(!CASE_SENSITIVE)('renames a file to a name that differs only in case when no other entry has that name', async () => {
+    writeFileSync(file('Readme.md'), '1\n');
+    const result = await edit(`[Readme.md#${snapshotTag('1\n')}]\nMV README.md`);
+    expect(result.isError, result.text).toBe(false);
+    expect(readFileSync(file('README.md'), 'utf8')).toBe('1\n');
+    expect(existsSync(file('Readme.md'))).toBe(false);
   });
 
   it('refuses two MV targets that differ only in case', async () => {
