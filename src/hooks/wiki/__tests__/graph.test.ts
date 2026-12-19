@@ -305,11 +305,11 @@ describe('SCHEMA.md Relations section (sub-step b)', () => {
     ]);
   });
 
-  it('reads competency questions and candidates without turning candidates into relations', () => {
+  it('reads no competency questions or candidate lists, and no candidate becomes a relation', () => {
     const schema = parseRelationSchema(SCHEMA);
 
-    expect(schema?.competencyQuestions).toEqual(['Which engineers contributed to services?']);
-    expect(schema?.candidates).toEqual(['MENTORS']);
+    expect(schema).not.toHaveProperty('competencyQuestions');
+    expect(schema).not.toHaveProperty('candidates');
     expect(schema?.relations.map(r => r.rel)).not.toContain('MENTORS');
   });
 
@@ -746,6 +746,39 @@ describe('wiki_graph queries (sub-step e)', () => {
     expect(runWikiGraph(tempDir, { op: 'backlinks', node: 'billing' })).toContain('alice.md');
   });
 
+  it('lists a [[wikilink]] as a link line in backlinks, next to the relations', () => {
+    writePage(tempDir, {
+      filename: 'carol.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Carol', tags: ['person'], links: ['billing.md'] },
+      content: '\n# Carol\n\nCarol reads [[billing]] every day.\n',
+    });
+
+    expect(runWikiGraph(tempDir, { op: 'backlinks', node: 'billing' })).toContain('link carol.md -> billing.md');
+  });
+
+  it('lists the inbound and outbound relations of a page in neighbors', () => {
+    const text = runWikiGraph(tempDir, { op: 'neighbors', node: 'billing' });
+
+    expect(text).toContain('out  billing.md -[DEPENDS_ON]-> db.md');
+    expect(text).toContain('in   alice.md -[CONTRIBUTED_TO]-> billing.md');
+  });
+
+  it('reports no path when the target is out of reach within two hops', () => {
+    expect(runWikiGraph(tempDir, { op: 'path', from: 'db', to: 'alice' })).toBe('no path within 2 hops');
+  });
+
+  it('names the page that is not in the graph', () => {
+    expect(() => runWikiGraph(tempDir, { op: 'neighbors', node: 'nope' })).toThrow('page not found: nope');
+  });
+
+  it('lists only the relations since the given date in timeline', () => {
+    const text = runWikiGraph(tempDir, { op: 'timeline', since: '2026-03-01' });
+
+    expect(text).toContain('alice.md -[CONTRIBUTED_TO]-> billing.md');
+    expect(text).toContain('cache.md -[DEPENDS_ON]-> redis.md');
+    expect(text).not.toContain('billing.md -[DEPENDS_ON]-> db.md');
+  });
+
   it('drops the edges of a deleted page', () => {
     deletePage(tempDir, 'alice.md');
 
@@ -784,6 +817,37 @@ describe('wiki_graph queries (sub-step e)', () => {
     expect(xml.startsWith('<?xml')).toBe(true);
     expect(xml.match(/<node /g)).toHaveLength(5);
     expect(xml.match(/<edge /g)).toHaveLength(3);
+  });
+
+  it('escapes the markup characters of evidence in GraphML, so the file stays valid XML', () => {
+    const evidence = 'Quote & <b> "q" \'z\'';
+    writePage(tempDir, {
+      filename: 'quote.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        title: 'Quote',
+        relations: [{ rel: 'DEPENDS_ON', to: 'db.md', source: 'raw/quote.md', evidence }],
+      },
+      content: `\n# Quote\n\n${evidence}.\n`,
+    });
+
+    runWikiGraph(tempDir, { op: 'export', format: 'graphml' });
+    const xml = readFileSync(path.join(tempDir, '.omc', 'wiki', 'graph.graphml'), 'utf-8');
+
+    expect(xml).toContain('Quote &amp; &lt;b&gt; &quot;q&quot; &apos;z&apos;');
+    expect(xml).not.toContain('Quote & <b>');
+  });
+
+  it('exports JSON-LD whose context defines the relations, so they survive expansion', () => {
+    const text = runWikiGraph(tempDir, { op: 'export', format: 'jsonld' });
+    const file = path.join(tempDir, '.omc', 'wiki', 'graph.jsonld');
+    const document = JSON.parse(readFileSync(file, 'utf-8'));
+
+    expect(text).toBe(`exported ${Buffer.byteLength(readFileSync(file, 'utf-8'), 'utf-8')} bytes to ${file}`);
+    // Relation names are not terms of the context, so the context has to map them: @vocab does that for every name.
+    expect(document['@context']['@vocab']).toMatch(/^urn:/);
+    const alice = document['@graph'].find((node: { '@id': string }) => node['@id'] === 'alice.md');
+    expect(alice.CONTRIBUTED_TO).toEqual([{ '@id': 'billing.md' }]);
   });
 
   it('writes a large export to a file whole, so it parses, and returns the path', () => {
@@ -936,6 +1000,30 @@ describe('wiki_relation_audit (sub-step f)', () => {
     expect(sampleIds(first)).toHaveLength(50);
     expect(new Set(sampleIds(first)).size).toBe(50);
     expect(sampleIds(second)).toEqual(sampleIds(first));
+  });
+
+  it('reports 26 of 29 as below target, though the rounded percentage is 90', () => {
+    const sentences = Array.from({ length: 29 }, (_, i) => `Alice fact ${i} about billing`);
+    writePage(tempDir, {
+      filename: 'alice.md',
+      frontmatter: {
+        ...frontmatter('Alice', ['person']),
+        relations: sentences.map(sentence => ({
+          rel: 'CONTRIBUTED_TO',
+          to: 'billing.md',
+          source: 'raw/facts.md',
+          evidence: sentence,
+        })),
+      },
+      content: `\n# Alice\n\n${sentences.map(s => `${s}.`).join('\n')}\n`,
+    });
+    const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
+    expect(ids).toHaveLength(29);
+
+    const text = runWikiRelationAudit(tempDir, { verdicts: verdictsWith(ids, 26) });
+
+    expect(text).toContain('26/29 correct (89%), below target');
+    expect(readLog(tempDir)).toContain('26/29 correct (89%)');
   });
 
   it('counts 90% exactly as on target, with no warning', () => {
@@ -1148,6 +1236,84 @@ describe('wiki_merge propose (sub-step g)', () => {
     const text = runWikiMerge(tempDir);
 
     expect(text.split('\n').some(line => line.includes('acme-c.md') && line.includes('acme-d.md') && line.includes('shared neighbours: directory.md'))).toBe(true);
+  });
+
+  it('proposes a same-name pair with shared neighbours at high confidence', () => {
+    writePage(tempDir, {
+      filename: 'acme-e.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Acme', tags: ['org'], links: ['ana.md'] },
+      content: '\n# Acme\n',
+    });
+    writePage(tempDir, {
+      filename: 'acme-f.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Acme', tags: ['org'], links: ['ana.md'] },
+      content: '\n# Acme\n',
+    });
+
+    const text = runWikiMerge(tempDir);
+
+    expect(text.split('\n').some(line => line.includes('acme-e.md') && line.includes('acme-f.md') && line.includes('confidence: high'))).toBe(true);
+  });
+
+  it('proposes an alias that is only a subsequence of a name, with no neighbours, at low confidence', () => {
+    writePage(tempDir, {
+      filename: 'seu-x.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Sea Unit', tags: ['org'], aliases: ['SEU'] },
+      content: '\n# Sea Unit\n',
+    });
+    writePage(tempDir, {
+      filename: 'southeast-x.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Southeast University X', tags: ['org'] },
+      content: '\n# Southeast University X\n',
+    });
+
+    const text = runWikiMerge(tempDir);
+
+    expect(text.split('\n').some(line => line.includes('seu-x.md') && line.includes('southeast-x.md') && line.includes('confidence: low'))).toBe(true);
+  });
+
+  it('compares non-Latin titles, so two pages with the same Cyrillic title are one name', () => {
+    writePage(tempDir, {
+      filename: 'moskva-a.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Москва', tags: ['city'] },
+      content: '\n# Москва\n',
+    });
+    writePage(tempDir, {
+      filename: 'moskva-b.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Москва', tags: ['city'] },
+      content: '\n# Москва\n',
+    });
+
+    expect(runWikiMerge(tempDir)).toContain('same name "Москва"');
+  });
+
+  it('does not take "C++" and "C#" for one name', () => {
+    writePage(tempDir, {
+      filename: 'cpp.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'C++', tags: ['language'] },
+      content: '\n# C++\n',
+    });
+    writePage(tempDir, {
+      filename: 'csharp.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'C#', tags: ['language'] },
+      content: '\n# C#\n',
+    });
+
+    const text = runWikiMerge(tempDir);
+
+    expect(text.split('\n').filter(line => line.includes('cpp.md') || line.includes('csharp.md'))).toHaveLength(0);
+  });
+
+  it('says so when no two pages share a name, alias or subsequence', () => {
+    for (const filename of ['seu.md', 'southeast-university.md', 'acme-a.md', 'acme-b.md']) deletePage(tempDir, filename);
+
+    expect(runWikiMerge(tempDir)).toBe('no merge candidates');
+  });
+
+  it('refuses the merge proposals when graph mode is off', () => {
+    delete process.env.OMC_WIKI_GRAPH;
+
+    expect(() => runWikiMerge(tempDir)).toThrow(/graph mode off/);
   });
 
   it('exposes wiki_merge without an apply op or an approval argument', () => {
