@@ -37,6 +37,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'binary': 'binary',
   'artifact': 'artifact',
   'x': 'x',
+  'media': 'media',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
