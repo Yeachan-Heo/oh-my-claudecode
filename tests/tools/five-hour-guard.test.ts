@@ -2868,6 +2868,47 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     }
   });
 
+  it('a Git Bash /tmp entry of a PATH= word is read on its own wherever it stands in the PATH: a directory of the guard that holds its state file is refused as the first entry is', () => {
+    const f = fixture('msys-tmp-entry-anywhere', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'os.name, os.path, os.sep = "nt", ntpath, ntpath.sep',
+      'os.environ["PATH"] = "C:/bin"',
+      'scan = guard["command_programs"]',
+      'scan.__globals__["written_files"] = lambda: [("state_file", "C:/Users/me/AppData/Local/Temp/hooks/audit.exe")]',
+      'for command in ["PATH=/tmp/hooks:/usr/bin audit.exe", "PATH=/tmp/hooks:$PATH audit.exe", "PATH=C:/bin:/tmp/hooks audit.exe"]:',
+      '    try:',
+      '        list(scan(command))',
+      '    except guard["ScanIncomplete"] as e:',
+      '        assert "Git Bash /tmp" in str(e), (command, str(e))',
+      '        continue',
+      '    raise AssertionError(command + " is read past its /tmp entry")',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('a Git Bash /tmp entry of a PATH= word leaves the PATH unsettled whatever ntpath.isabs says of it: a file of the guard named like the program is named by the program', () => {
+    const f = fixture('msys-tmp-entry-unsettled', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'os.name, os.path, os.sep = "nt", ntpath, ntpath.sep',
+      'os.environ["PATH"] = "C:/bin"',
+      'scan = guard["command_programs"]',
+      'scan.__globals__["written_files"] = lambda: [("state_file", "C:/guard/audit.exe")]',
+      'try:',
+      '    list(scan("PATH=/tmp/hooks:/usr/bin audit.exe"))',
+      'except guard["UnknownProgram"] as e:',
+      '    assert any(ntpath.basename(p) == "audit.exe" for p in e.paths), e.paths',
+      'else:',
+      '    raise AssertionError("the program may be the state file and is read past")',
+    ].join('\n'), [GUARD, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it.skipIf(!IS_WINDOWS)('on Windows a hook entry that a person wrote with forward slashes (D:/a/...) names the bundled hook in another spelling: it is a word of the entry that is not the generated one, so the guard refuses the start as a collision with the hook script, and a generated entry with the native spelling is no collision', () => {
     const f = fixture('win-entry-spelling', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hookSlash = HOOK;   // the test's join: forward slashes
