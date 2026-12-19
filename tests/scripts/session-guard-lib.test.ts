@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { WRITE_PATH_FIELDS, WRITE_TOOLS } from '../../scripts/lib/kernel-path.mjs';
 import {
   carefulLabel,
   freezeVerdict,
@@ -16,6 +17,8 @@ import {
   removeGuardState,
   writeGuardState,
 } from '../../scripts/lib/session-guard.mjs';
+
+const UNREADABLE = 'a command the guard cannot read';
 
 let root = '';
 let base = '';
@@ -91,6 +94,41 @@ describe('freezeVerdict', () => {
     expect(freezeVerdict('Write', { content: 'x' }, base, guard())).toBeNull();
     expect(freezeVerdict('Write', { file_path: join(base, 'README.md') }, base, { careful: true, freeze: null })).toBeNull();
   });
+
+  const pairs = [...WRITE_TOOLS].flatMap((tool) => WRITE_PATH_FIELDS.map((field) => [tool, field] as const));
+
+  it.each(pairs)('denies %s with %s outside the frozen directory', (tool, field) => {
+    expect(freezeVerdict(tool, { [field]: join(base, 'README.md') }, base, guard())).toEqual({
+      path: join(base, 'README.md'),
+      frozen: join(base, 'src'),
+    });
+  });
+
+  it.each(pairs)('passes %s with %s inside the frozen directory', (tool, field) => {
+    expect(freezeVerdict(tool, { [field]: join(base, 'src', 'a.ts') }, base, guard())).toBeNull();
+  });
+
+  it('denies a sibling directory whose name starts with the frozen name', () => {
+    expect(freezeVerdict('Write', { file_path: join(base, 'src2', 'x.ts') }, base, guard())).not.toBeNull();
+    expect(freezeVerdict('Write', { file_path: join(base, 'src-evil', 'x.ts') }, base, guard())).not.toBeNull();
+  });
+
+  it('denies a path through a dangling link (fail closed)', () => {
+    symlinkSync(join(base, 'missing'), join(base, 'src', 'dangling'));
+    expect(freezeVerdict('Write', { file_path: join(base, 'src', 'dangling', 'x') }, base, guard())).not.toBeNull();
+  });
+
+  it('denies a path that uses a regular file as a directory (fail closed)', () => {
+    writeFileSync(join(base, 'src', 'file.txt'), 'x');
+    expect(freezeVerdict('Write', { file_path: join(base, 'src', 'file.txt', 'x') }, base, guard())).not.toBeNull();
+  });
+
+  it('judges every path field of a call, not only the first', () => {
+    expect(freezeVerdict('Write', { file_path: join(base, 'src', 'a.ts'), path: join(base, 'README.md') }, base, guard())).toEqual({
+      path: join(base, 'README.md'),
+      frozen: join(base, 'src'),
+    });
+  });
 });
 
 describe('carefulLabel', () => {
@@ -113,8 +151,40 @@ describe('carefulLabel', () => {
     'mysql -e "DELETE FROM users"',
     'sqlite3 db.sqlite "TRUNCATE t"',
     'psql mydb <<EOF\nDROP TABLE x;\nEOF\n',
+    'for d in a b; do rm -rf "$d"; done',
+    'if [ -d x ]; then rm -rf x; fi',
+    '{ rm -rf x; }',
+    '! git push -f origin main',
+    'while read f; do rm -rf "$f"; done < list.txt',
+    'timeout 5 rm -rf x',
+    'sudo -u root rm -rf x',
+    'xargs rm -r',
+    'sh -lc "rm -rf x"',
+    'echo `rm -rf x`',
+    'git push -uf origin main',
+    'git push -fu origin main',
+    'psql -c "DELETE FROM users; SELECT 1 WHERE true"',
+    'sqlite3 db "DELETE FROM users" "SELECT 1 WHERE 1"',
+    'psql -c "SELECT 1; DELETE FROM users"',
+    '$RM -rf dir',
+    "$'\\x72m' -rf dir",
+    'bash -c "$CMD"',
+    'echo "rm',
   ])('asks before running %j', (command) => {
     expect(carefulLabel(command)).toEqual(expect.any(String));
+  });
+
+  it('names the reason of each kind of command', () => {
+    expect(carefulLabel('rm -rf build')).toBe('rm -r (recursive delete)');
+    expect(carefulLabel('git push -uf origin main')).toBe('git push --force');
+    expect(carefulLabel('psql -c "DELETE FROM users; SELECT 1 WHERE true"')).toBe('SQL DROP, TRUNCATE or DELETE without WHERE');
+  });
+
+  it('names a command the guard cannot read: a tokenizer error, or an expanded command name', () => {
+    expect(carefulLabel('echo "rm')).toBe(UNREADABLE);
+    expect(carefulLabel('$RM -rf dir')).toBe(UNREADABLE);
+    expect(carefulLabel("$'\\x72m' -rf dir")).toBe(UNREADABLE);
+    expect(carefulLabel('bash -c "$CMD"')).toBe(UNREADABLE);
   });
 
   it.each([
@@ -127,6 +197,8 @@ describe('carefulLabel', () => {
     'git clean -n',
     'psql -c "SELECT 1"',
     'sqlite3 db.sqlite "DELETE FROM t WHERE id = 1"',
+    'sqlite3 db.sqlite "SELECT 1; DELETE FROM t WHERE id = 1"',
+    'for f in a b; do echo "$f"; done',
   ])('does not ask before running %j', (command) => {
     expect(carefulLabel(command)).toBeNull();
   });
