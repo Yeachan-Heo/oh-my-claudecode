@@ -69,4 +69,19 @@ describe('session discovery', () => {
     expect(found.map((entry) => entry.sessionId)).toEqual(['s1']);
     expect(found[0].path).toBe(join(projectDir, 's1.jsonl'));
   });
+
+  it('lists only the transcripts of the worktree itself, not those of its main repository or the worktree parent', () => {
+    const repo = join(root, 'repo');
+    const worktree = join(repo, '.claude', 'worktrees', 'feat-x');
+    const mainDir = join(root, 'claude', 'projects', encodeProjectPath(repo));
+    const worktreeDir = join(root, 'claude', 'projects', encodeProjectPath(worktree));
+    mkdirSync(worktree, { recursive: true });
+    mkdirSync(mainDir, { recursive: true });
+    mkdirSync(worktreeDir, { recursive: true });
+    const turn = '{"type":"user","message":{"role":"user","content":"a"}}\n';
+    writeFileSync(join(mainDir, 'm1.jsonl'), turn);
+    writeFileSync(join(worktreeDir, 'w1.jsonl'), turn);
+
+    expect(discoverClaudeSessions(worktree).map((entry) => entry.sessionId)).toEqual(['w1']);
+  });
 });

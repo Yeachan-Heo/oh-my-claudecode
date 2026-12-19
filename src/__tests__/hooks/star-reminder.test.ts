@@ -201,17 +201,24 @@ describe('star reminder background check (session-start --check-star-reminder)',
 
   it('does not call gh once the repository is starred', () => {
     seedState({ checkedAt: null, starred: true, shownAt: null });
-    const bin = fakeGh(root, 'bin-starred', `touch "${marker}"\nexit 0`);
+    // runCheck's PATH has no `touch`, so the stub writes its marker with the shell builtin `:`.
+    const bin = fakeGh(root, 'bin-starred', `: > "${marker}"\nexit 0`);
     runCheck(bin);
     expect(existsSync(marker)).toBe(false);
   });
 
   it('does not call gh once the request was shown', () => {
     seedState({ checkedAt: null, starred: false, shownAt: '2026-12-01T00:00:00.000Z' });
-    const bin = fakeGh(root, 'bin-shown', `touch "${marker}"\nexit 0`);
+    const bin = fakeGh(root, 'bin-shown', `: > "${marker}"\nexit 0`);
     runCheck(bin);
     expect(existsSync(marker)).toBe(false);
     expect(readState().shownAt).toBe('2026-12-01T00:00:00.000Z');
+  });
+
+  it('calls gh when the repository is not yet checked, so the markers above are meaningful', () => {
+    const bin = fakeGh(root, 'bin-control', `: > "${marker}"\nexit 1`);
+    runCheck(bin);
+    expect(existsSync(marker)).toBe(true);
   });
 });
 

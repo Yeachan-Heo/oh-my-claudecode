@@ -99,6 +99,20 @@ describe('captureTerminalCommand --from-file', () => {
     }
   });
 
+  it('masks a secret that an escape sequence splits, and writes no colour for that capture', async () => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, 'token sk-\x1b[1mabcdefghijklmnop1234\x1b[0m end\n');
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain('abcdefghijklmnop1234');
+    }
+    expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ ansi: false });
+  });
+
   it('writes the captured text unmasked with mask: false', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');
