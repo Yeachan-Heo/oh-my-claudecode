@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, join, resolve } from 'path';
 import { applyPatch, writeChange, type ApplyPatchOptions, type PatchRestorer, type PatchWriter } from '../apply.js';
@@ -48,10 +48,10 @@ function patch(lines: string[]): string {
 describe('applyPatch when a restore fails after a failed write', () => {
   it('names the stuck file and the undo id, keeps the record, and the undo puts the file back', () => {
     let writes = 0;
-    const write: PatchWriter = (path, content, mode) => {
+    const write: PatchWriter = (path, content, mode, planned) => {
       writes++;
       if (writes === 2) throw new Error('disk full');
-      writeChange(path, content, mode);
+      writeChange(path, content, mode, planned);
     };
     const restore: PatchRestorer = (path, before, mode) => {
       if (path.endsWith('a.txt')) throw new Error('file is locked');
@@ -128,12 +128,12 @@ describe('applyPatch', () => {
     expect(existsSync(undoDir)).toBe(false);
   });
 
-  it('restores the first two files and removes the added one when the write of the third fails', () => {
+  it('restores an updated and a deleted file when the write of an added file fails', () => {
     const appBefore = readFileSync(join(root, 'src', 'app.py'));
     const oldBefore = readFileSync(join(root, 'old.txt'));
-    const failOnNew: PatchWriter = (path, content, mode) => {
+    const failOnNew: PatchWriter = (path, content, mode, planned) => {
       if (basename(path) === 'new.txt') throw new Error('disk full');
-      writeChange(path, content, mode);
+      writeChange(path, content, mode, planned);
     };
     let caught: unknown;
     try {
@@ -160,10 +160,68 @@ describe('applyPatch', () => {
     expect(existsSync(join(root, 'new.txt'))).toBe(false);
   });
 
+  it('removes a file the patch added when a later write fails, through the real restore', () => {
+    const appBefore = readFileSync(join(root, 'src', 'app.py'));
+    const failOnApp: PatchWriter = (path, content, mode, planned) => {
+      if (basename(path) === 'app.py') throw new Error('disk full');
+      writeChange(path, content, mode, planned);
+    };
+    expect(() =>
+      applyPatch(
+        patch(['*** Add File: added.txt', '+x', '*** Update File: src/app.py', '@@', '-import os', '+import sys']),
+        options(failOnApp),
+      ),
+    ).toThrow('No file was changed.');
+    expect(existsSync(join(root, 'added.txt'))).toBe(false);
+    expect(readFileSync(join(root, 'src', 'app.py')).equals(appBefore)).toBe(true);
+  });
+
+  it('refuses to write a file the user edited after the plan, keeps that edit, and restores the earlier files', () => {
+    writeFileSync(join(root, 'a.txt'), 'alpha\n');
+    writeFileSync(join(root, 'b.txt'), 'beta\n');
+    const later = new Date(Date.now() + 60_000);
+    const editBetween: PatchWriter = (path, content, mode, planned) => {
+      if (basename(path) === 'b.txt') {
+        writeFileSync(path, 'edited by the user\n');
+        utimesSync(path, later, later);
+      }
+      writeChange(path, content, mode, planned);
+    };
+    let caught: unknown;
+    try {
+      applyPatch(
+        patch(['*** Update File: a.txt', '@@', '-alpha', '+ALPHA', '*** Update File: b.txt', '@@', '-beta', '+BETA']),
+        options(editBetween),
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PatchError);
+    expect((caught as Error).message).toMatch(/apply_patch failed at b\.txt: .*after the patch was planned/);
+    expect(readFileSync(join(root, 'b.txt'), 'utf8')).toBe('edited by the user\n');
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
+  });
+
+  it('refuses to create a file that appeared after the plan, and leaves it as the user wrote it', () => {
+    writeFileSync(join(root, 'a.txt'), 'alpha\n');
+    const appearing: PatchWriter = (path, content, mode, planned) => {
+      if (basename(path) === 'c.txt') writeFileSync(path, 'made by the user\n');
+      writeChange(path, content, mode, planned);
+    };
+    expect(() =>
+      applyPatch(
+        patch(['*** Update File: a.txt', '@@', '-alpha', '+ALPHA', '*** Add File: c.txt', '+mine']),
+        options(appearing),
+      ),
+    ).toThrow(/after the patch was planned/);
+    expect(readFileSync(join(root, 'c.txt'), 'utf8')).toBe('made by the user\n');
+    expect(readFileSync(join(root, 'a.txt'), 'utf8')).toBe('alpha\n');
+  });
+
   it('removes the undo record of a patch that was rolled back', () => {
-    const failOnNew: PatchWriter = (path, content, mode) => {
+    const failOnNew: PatchWriter = (path, content, mode, planned) => {
       if (basename(path) === 'new.txt') throw new Error('disk full');
-      writeChange(path, content, mode);
+      writeChange(path, content, mode, planned);
     };
     expect(() =>
       applyPatch(patch(['*** Delete File: old.txt', '*** Add File: new.txt', '+x']), options(failOnNew)),

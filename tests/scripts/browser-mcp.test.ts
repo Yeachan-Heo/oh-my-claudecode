@@ -40,6 +40,8 @@ import { main as launcherMain, nodeProblem } from '../../scripts/browser-mcp.mjs
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = join(REPO, 'scripts', 'browser-mcp.mjs');
 const NODE_SHEBANG = `#!${process.execPath}\n`;
+// The fake Chrome serves its DevTools WebSocket with this package, which a sandbox has no node_modules for.
+const WS_MODULE = join(REPO, 'node_modules', 'ws');
 // The launcher refuses Node.js below 22 (no npm package, global WebSocket). Tests on older runners check the refusal instead.
 const NODE_22_OR_NEWER = Number.parseInt(process.versions.node, 10) >= 22;
 
@@ -69,12 +71,26 @@ function makeSandbox(options: { chrome: boolean }): Sandbox {
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
+const { WebSocketServer } = require(${JSON.stringify(WS_MODULE)});
 const argv = process.argv.slice(2);
 const root = process.env.FAKE_ROOT;
 const port = Number(argv.find((a) => a.startsWith('--remote-debugging-port=')).split('=')[1]);
 fs.appendFileSync(path.join(root, 'chrome-starts.log'), JSON.stringify(argv) + '\\n');
 fs.writeFileSync(path.join(root, 'chrome-argv.json'), JSON.stringify(argv));
 fs.writeFileSync(path.join(root, 'chrome-pid.txt'), String(process.pid));
+// FAKE_CHROME_MODE=sigkill: the process dies by signal during start, as a crashing Chrome does.
+if (process.env.FAKE_CHROME_MODE === 'sigkill') process.kill(process.pid, 'SIGKILL');
+// VICTIM_PID: record whether that process is still alive (not a zombie) when this Chrome starts.
+if (process.env.VICTIM_PID) {
+  let alive = true;
+  try {
+    const stat = fs.readFileSync('/proc/' + process.env.VICTIM_PID + '/stat', 'utf8');
+    alive = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z';
+  } catch {
+    alive = false;
+  }
+  fs.writeFileSync(path.join(root, 'victim-alive-at-start.txt'), alive ? 'alive' : 'dead');
+}
 const server = http.createServer((req, res) => {
   if (req.url === '/json/version') {
     res.setHeader('content-type', 'application/json');
@@ -83,6 +99,21 @@ const server = http.createServer((req, res) => {
     res.statusCode = 404;
     res.end();
   }
+});
+// DevTools WebSocket: on Target.setAutoAttach it answers, attaches one page and raises a dialog on it; a reply to that
+// dialog is logged, so a test can see what the dialog guard answered.
+const wss = new WebSocketServer({ server });
+wss.on('connection', (socket) => {
+  socket.on('message', (data) => {
+    const message = JSON.parse(String(data));
+    if (message.method === 'Target.setAutoAttach') {
+      socket.send(JSON.stringify({ id: message.id, result: {} }));
+      socket.send(JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'S1', targetInfo: { type: 'page' } } }));
+      socket.send(JSON.stringify({ method: 'Page.javascriptDialogOpening', params: { type: 'confirm', message: 'x' }, sessionId: 'S1' }));
+    } else if (message.method === 'Page.handleJavaScriptDialog') {
+      fs.appendFileSync(path.join(root, 'dialog-replies.log'), JSON.stringify(message) + '\\n');
+    }
+  });
 });
 server.listen(port, '127.0.0.1');
 process.on('SIGTERM', () => process.exit(0));
@@ -347,10 +378,30 @@ describe('endpoint shapes and redaction', () => {
     expect(resolveExecutable({ env: { PATH: sb.bin }, platform: 'linux' })).toBe(join(sb.bin, 'chromium'));
   });
 
+  it('a valid CHROME_PATH wins over a chromium on PATH', () => {
+    const sb = makeSandbox({ chrome: false });
+    const pinned = join(sb.root, 'pinned-chrome');
+    writeExecutable(pinned, '');
+    writeExecutable(join(sb.bin, 'chromium'), '');
+    expect(resolveExecutable({ env: { CHROME_PATH: pinned, PATH: sb.bin }, platform: 'linux' })).toBe(pinned);
+  });
+
+  it('an invalid CHROME_PATH gives null even with a chromium on PATH: no fallback', () => {
+    const sb = makeSandbox({ chrome: false });
+    writeExecutable(join(sb.bin, 'chromium'), '');
+    expect(resolveExecutable({ env: { CHROME_PATH: join(sb.root, 'absent-chrome'), PATH: sb.bin }, platform: 'linux' })).toBeNull();
+  });
+
   it('finds the Chrome app of macOS, which is never on PATH', () => {
     const chromeApp = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
     expect(resolveExecutable({ env: { PATH: '' }, platform: 'darwin', isExecutable: (path: string) => path === chromeApp })).toBe(chromeApp);
     expect(resolveExecutable({ env: { PATH: '' }, platform: 'darwin', isExecutable: () => false })).toBeNull();
+  });
+
+  it("rejects auto_accept for an attach profile, whose browser is the user's own", async () => {
+    await expect(loadBrowserProfiles(JSON.stringify({
+      browser: { profiles: { x: { mode: 'attach', cdpUrl: 'http://127.0.0.1:9222', dialogPolicy: 'auto_accept' } } },
+    }))).rejects.toThrow(/auto_accept/);
   });
 
   it('rejects a profile with an unknown mode', async () => {
@@ -413,6 +464,30 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
     const chromeArgv: string[] = JSON.parse(readFileSync(join(sb.root, 'chrome-argv.json'), 'utf8'));
     expect(chromeArgv).not.toContain('--remote-debugging-port=18800');
+  }, 60_000);
+
+  it('run attaches the dialog guard to Chrome and answers the dialog it raises with the profile policy', async () => {
+    const sb = makeSandbox({ chrome: true });
+    writeUserConfig(sb, { browser: { profiles: { omc: { dialogPolicy: 'auto_dismiss' } } } });
+    const release = join(sb.root, 'npx-release');
+    const child = spawn(process.execPath, [SCRIPT, 'run'], {
+      cwd: sb.root,
+      env: sandboxEnv(sb, { FAKE_NPX_ID: 'dg', FAKE_NPX_RELEASE: release }),
+      stdio: 'pipe',
+    });
+    let output = '';
+    child.stdout.on('data', (chunk) => (output += chunk));
+    child.stderr.on('data', (chunk) => (output += chunk));
+    const exited = new Promise<number | null>((resolveExit) => child.on('exit', (code) => resolveExit(code)));
+    const replies = join(sb.root, 'dialog-replies.log');
+    try {
+      await waitFor(() => existsSync(replies));
+    } finally {
+      writeFileSync(release, '');
+    }
+    expect(await exited, output).toBe(0);
+    expect(readLines(replies).map((line) => JSON.parse(line).params)).toEqual([{ accept: false }]);
+    expect(output).not.toContain('dialog guard');
   }, 60_000);
 
   it('run with the default profile works from a plugin copy without node_modules when the project config has no browser key', () => {
@@ -1215,6 +1290,122 @@ setInterval(() => {}, 1000);
       process.env.HOME = savedHome;
       victim.kill();
     }
+  }, 60_000);
+
+  it('a replaced Chrome starts only after the old one has exited, even when it ignores SIGTERM', async () => {
+    const sb = makeSandbox({ chrome: true });
+    // Ignores SIGTERM: only the SIGKILL that follows the wait stops it, so a start that does not wait sees it alive.
+    const victim = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' });
+    const stateDir = join(sb.home, '.omc', 'browser', '.state');
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, 'stuck.json'), JSON.stringify({
+      chromePid: victim.pid,
+      chromeStart: startTimeOf(victim.pid as number),
+      port: 1,
+      webSocketDebuggerUrl: 'ws://127.0.0.1:1/devtools/browser/x',
+      startedAt: new Date().toISOString(),
+    }));
+    const profile = managedProfile('stuck');
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      const acquired = await acquireBrowser({
+        profile,
+        ownerPid: process.pid,
+        env: sandboxEnv(sb, { VICTIM_PID: String(victim.pid) }),
+      });
+      expect(acquired.wsEndpoint).toMatch(/\/devtools\/browser\/fake$/);
+      expect(readFileSync(join(sb.root, 'victim-alive-at-start.txt'), 'utf8')).toBe('dead');
+      expect(isAlive(victim.pid as number)).toBe(false);
+      await releaseBrowser({ profile, ownerPid: process.pid });
+    } finally {
+      process.env.HOME = savedHome;
+      victim.kill('SIGKILL');
+    }
+  }, 60_000);
+
+  it('names the signal when Chrome dies during its start, instead of waiting out the endpoint timeout', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    const started = Date.now();
+    try {
+      await expect(
+        acquireBrowser({
+          profile: managedProfile('crash'),
+          ownerPid: process.pid,
+          env: sandboxEnv(sb, { FAKE_CHROME_MODE: 'sigkill' }),
+          startTimeoutMs: 15_000,
+        }),
+      ).rejects.toThrow(/killed by SIGKILL/);
+    } finally {
+      process.env.HOME = savedHome;
+    }
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 60_000);
+
+  it('two managed profiles that start at once take different ports', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      const [first, second] = await Promise.all([
+        acquireBrowser({ profile: managedProfile('pa'), ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 20_000 }),
+        acquireBrowser({ profile: managedProfile('pb'), ownerPid: process.pid, env: sandboxEnv(sb), lockTimeoutMs: 20_000 }),
+      ]);
+      const portOf = (endpoint: string) => new URL(endpoint.replace(/^ws/, 'http')).port;
+      expect(portOf(first.wsEndpoint)).not.toBe(portOf(second.wsEndpoint));
+      await releaseBrowser({ profile: managedProfile('pa'), ownerPid: process.pid });
+      await releaseBrowser({ profile: managedProfile('pb'), ownerPid: process.pid });
+    } finally {
+      process.env.HOME = savedHome;
+    }
+  }, 60_000);
+
+  it('attaches to a cdpUrl with userinfo, sending the userinfo as a Basic Authorization header', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const expected = `Basic ${Buffer.from('bob:s3cret').toString('base64')}`;
+    let port = 0;
+    const server = createHttpServer((req, res) => {
+      if (req.url?.startsWith('/json/version') && req.headers.authorization === expected) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser/attach` }));
+      } else {
+        res.statusCode = 401;
+        res.end();
+      }
+    });
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()));
+    port = (server.address() as AddressInfo).port;
+    const profile = { ...attachProfile('auth'), cdpUrl: `http://bob:s3cret@127.0.0.1:${port}/?token=abc` };
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    try {
+      const acquired = await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) });
+      expect(acquired.wsEndpoint).toBe(`ws://127.0.0.1:${port}/devtools/browser/attach`);
+      await releaseBrowser({ profile, ownerPid: process.pid });
+    } finally {
+      process.env.HOME = savedHome;
+      await closeServer(server);
+    }
+  }, 60_000);
+
+  it('a failed attach with userinfo names neither the password nor the token', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const profile = { ...attachProfile('authfail'), cdpUrl: 'http://bob:s3cret@127.0.0.1:1/?token=abc' };
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    let message = '';
+    try {
+      await acquireBrowser({ profile, ownerPid: process.pid, env: sandboxEnv(sb) }).catch((error: Error) => {
+        message = error.message;
+      });
+    } finally {
+      process.env.HOME = savedHome;
+    }
+    expect(message).toContain('cannot reach');
+    expect(message).not.toContain('s3cret');
+    expect(message).not.toContain('token=abc');
   }, 60_000);
 
   it('clearStaleLock puts back a lock that another waiter created after the stale judgement', () => {

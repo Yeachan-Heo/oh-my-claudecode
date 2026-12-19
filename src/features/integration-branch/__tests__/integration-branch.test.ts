@@ -562,6 +562,70 @@ describe('carries_supplied through later syncs', () => {
     expect(() => syncIntegrationBranch({ repoPath: repo, execute: true })).toThrow(head);
   });
 
+  it('rebuilds a head that a built sync produced when the base moves, because it holds only built content', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    commitFile(repo, 'base2.txt', 'base2\n', 'base moves');
+    expect(syncIntegrationBranch({ repoPath: repo }).dropped_integration_sha).toBeNull();
+    const result = syncIntegrationBranch({ repoPath: repo, execute: true });
+    expect(result.status).toBe('synced');
+    expect(result.candidate_source).toBe('built');
+    expect(git(repo, 'show', 'refs/heads/integration:base2.txt')).toBe('base2');
+  });
+
+  it('keeps the flag false through an incremental sync of a built head, so a later base move still rebuilds it', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    git(repo, 'checkout', '-q', 'a');
+    commitFile(repo, 'a2.txt', 'a2\n', 'a2');
+    git(repo, 'checkout', '-q', 'main');
+    expect(syncIntegrationBranch({ repoPath: repo, execute: true }).candidate_source).toBe('incremental');
+
+    commitFile(repo, 'base2.txt', 'base2\n', 'base moves');
+    expect(syncIntegrationBranch({ repoPath: repo, execute: true }).status).toBe('synced');
+  });
+
+  it('rebuilds a built head after a source is rewritten, and the branch drops the rewritten commits', () => {
+    const repo = scenarioRepo();
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+
+    // Source a is rewritten: its new commit is not a descendant of the one the built head merged.
+    git(repo, 'checkout', '-q', 'a');
+    git(repo, 'reset', '-q', '--hard', 'main');
+    commitFile(repo, 'a3.txt', 'a3\n', 'a rewritten');
+    git(repo, 'checkout', '-q', 'main');
+
+    const result = syncIntegrationBranch({ repoPath: repo, execute: true });
+    expect(result.status).toBe('synced');
+    expect(git(repo, 'ls-tree', '--name-only', 'refs/heads/integration').split('\n')).not.toContain('a.txt');
+  });
+
+  it('rebuilds a head that a reconciled upstream produced, since that candidate starts from the upstream', () => {
+    const repo = scenarioRepo();
+    const remote = join(root, 'remote-reconciled.git');
+    git(root, 'init', '-q', '--bare', remote);
+    git(repo, 'remote', 'add', 'origin', remote);
+    configure(repo);
+    syncIntegrationBranch({ repoPath: repo, execute: true });
+    const builtHead = git(repo, 'rev-parse', 'refs/heads/integration');
+    git(repo, 'push', '-q', '-u', 'origin', 'integration');
+
+    // A teammate pushes on top of the built head; the local branch is behind, so the sync starts from the upstream.
+    git(repo, 'checkout', '-q', '-b', 'teammate', builtHead);
+    const upstreamHead = commitFile(repo, 'team.txt', 'team\n', 'teammate commit');
+    git(repo, 'push', '-q', 'origin', `${upstreamHead}:refs/heads/integration`);
+    git(repo, 'checkout', '-q', 'main');
+    expect(syncIntegrationBranch({ repoPath: repo, execute: true }).candidate_source).toBe('remote_reconciled');
+
+    commitFile(repo, 'base2.txt', 'base2\n', 'base moves');
+    expect(syncIntegrationBranch({ repoPath: repo, execute: true }).status).toBe('synced');
+  });
+
   it('refuses a supplied candidate that lacks the integration head, and leaves the branch unchanged', () => {
     const repo = scenarioRepo();
     configure(repo);

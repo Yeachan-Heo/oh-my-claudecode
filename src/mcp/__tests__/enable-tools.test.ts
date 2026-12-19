@@ -132,9 +132,33 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
+  // Groups whose tools are not in this tree yet. Their budget rows are checked only for being empty, so a tool that lands in one
+  // of them fails here until the group leaves this list. Every other group must list at least one tool, so a row that stops
+  // registering its tools, or a tool that loses its category, fails the budget test rather than passing on zero bytes.
+  const GROUPS_WITHOUT_TOOLS = [
+    'sqlite',
+    'mermaid',
+    'archive',
+    'conflict',
+    'github',
+    'telegram',
+    'codegraph',
+    'hindsight',
+    'research',
+    'ssh',
+    'image',
+  ];
+  const toolsOfGroup = (group: string) =>
+    buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter((tool) => tool.category === group);
+
   for (const group of OPT_IN_GROUPS) {
     it(`keeps the ListTools entries of group ${group} within ${BUDGET_BYTES[group]} bytes`, () => {
-      const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter((tool) => tool.category === group);
+      const tools = toolsOfGroup(group);
+      if (GROUPS_WITHOUT_TOOLS.includes(group)) {
+        expect(tools, `group ${group} has no tools in this tree`).toHaveLength(0);
+        return;
+      }
+      expect(tools.length, `group ${group} must register its tools`).toBeGreaterThan(0);
       const entries = buildListToolsResponse('', tools).tools;
       const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
       expect(bytes).toBeLessThanOrEqual(BUDGET_BYTES[group]);
@@ -145,6 +169,7 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     const tools = buildAllTools({ OMC_ENABLE_TOOLS: ALL_GROUPS }).filter(
       (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
     );
+    expect(tools.length).toBeGreaterThan(0);
     for (const tool of tools) {
       expect(tool.annotations, tool.name).toBeDefined();
       expect(tool.description.length, tool.name).toBeLessThanOrEqual(4096);

@@ -155,6 +155,22 @@ describe('planner write guard and the patch and text writers', () => {
     expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
   });
 
+  it('denies apply_patch from the planner through a Move to header that leaves the plan directory', () => {
+    const input = { input: ['*** Begin Patch', '*** Update File: .omc/plans/a.md', '*** Move to: src/a.ts', '@@', '-x', '+y', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it('denies apply_patch from the planner through a Delete File header that names a source file', () => {
+    const input = { input: ['*** Begin Patch', '*** Delete File: src/a.js', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
+  it.each(['\r', '\u2028', '\u2029'])('denies a planner header whose path holds a line break character %j that the parser keeps', (separator) => {
+    // The parser keeps this character in the path, and resolves `.omc/plans/a.md<sep>/../../../src/x.js` to src/x.js.
+    const input = { input: ['*** Begin Patch', `*** Add File: .omc/plans/a.md${separator}/../../../src/x.js`, '+evil', '*** End Patch'].join('\n') };
+    expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');
+  });
+
   it('denies a review-records.jsonl write by any agent, through every write tool, while the strict gate is on', () => {
     const records = '.omc/state/review-records.jsonl';
     const gate = { agentType: null, guard: null, extraEnv: { OMC_ULTRAGOAL_STRICT_GATE: '1' } };

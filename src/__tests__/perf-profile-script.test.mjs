@@ -137,15 +137,43 @@ describe('summarizeProfile: V8 CPU profile', () => {
     timeDeltas: [10000, 5000],
   };
 
-  it('converts microsecond time deltas to milliseconds', () => {
+  it('converts microsecond time deltas to milliseconds, charging each sample the time to the next one', () => {
     const result = summarizeProfile(cpuprofile, { top: 15 });
     const [profile] = result.profiles;
 
     expect(result.format).toBe('v8-cpu');
-    expect(profile.observed_weight_ms).toBe(15);
+    // The sample at 10 ms runs to the sample at 15 ms (5 ms). The interval from startTime to the first sample is not a stack.
+    expect(profile.observed_weight_ms).toBe(5);
     expect(profile.self_hotspots).toEqual([
-      { name: 'work', file: 'file:///app.js', line: 5, self_ms: 15, inclusive_ms: 15 },
+      { name: 'work', file: 'file:///app.js', line: 5, self_ms: 5, inclusive_ms: 5 },
     ]);
+  });
+
+  it('accepts a negative time delta and never moves a timestamp backwards', () => {
+    const profile = { ...cpuprofile, samples: [2, 2, 2], timeDeltas: [10000, -3000, 5000], endTime: 20000 };
+    const [observed] = summarizeProfile(profile, { top: 15 }).profiles;
+    // Timestamps: 10 ms, 10 ms (the backward step is floored), 15 ms; the last sample runs to endTime (5 ms).
+    expect(observed.observed_weight_ms).toBe(10);
+    expect(observed.self_hotspots[0].self_ms).toBe(10);
+  });
+
+  it('charges a long gap to the sample before it, as Chrome DevTools does', () => {
+    const profile = {
+      nodes: [
+        { id: 1, callFrame: { functionName: '(root)', url: '', lineNumber: -1 }, children: [2, 3] },
+        { id: 2, callFrame: { functionName: 'before-gap', url: '', lineNumber: -1 }, children: [] },
+        { id: 3, callFrame: { functionName: 'after-gap', url: '', lineNumber: -1 }, children: [] },
+      ],
+      startTime: 0,
+      endTime: 50110,
+      samples: [2, 3],
+      timeDeltas: [100, 50000],
+    };
+    const [observed] = summarizeProfile(profile, { top: 15 }).profiles;
+    expect(observed.self_hotspots[0].name).toBe('before-gap');
+    expect(observed.self_hotspots[0].self_ms).toBeCloseTo(50, 9);
+    expect(observed.self_hotspots[1].name).toBe('after-gap');
+    expect(observed.self_hotspots[1].self_ms).toBeCloseTo(0.01, 9);
   });
 
   it('rejects an object that is neither Speedscope nor V8 CPU JSON', () => {

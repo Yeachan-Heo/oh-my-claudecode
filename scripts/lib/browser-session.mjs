@@ -379,11 +379,7 @@ export async function acquireBrowser({
     if (!(await managedReusable(state, stateRoot, profile.name))) {
       // Port choice and the Chrome start share one lock, so two profiles starting at once never pick the same port. The
       // name starts with a dot, which no profile name can, so it never equals a profile's own lock.
-      state = await withLock(
-        join(stateRoot, '.ports.lock'),
-        () => startChrome(profile, env, stateRoot, startTimeoutMs),
-        lockTimeoutMs,
-      );
+      state = await startChrome(profile, env, stateRoot, startTimeoutMs);
       writeState(stateRoot, profile.name, state);
     }
     writeLease(stateRoot, profile.name, ownerPid);

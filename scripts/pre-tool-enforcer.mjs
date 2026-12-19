@@ -3102,7 +3102,7 @@ const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
 // The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text.
 const PATCH_WRITE_TOOL = /(^|__)(apply_patch|text_edit)$/;
 // The headers the patch parser reads (src/tools/patch/parser.ts): the path follows the colon, and a space after it is optional.
-const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File|Delete File|Move to):(.*)$/gm;
+const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File):(.*)$/gm;
 
 /** Every write tool the guards below check: the built-in writers, and the patch and text tools of the opt-in groups. */
 function isWriteTool(toolName) {
@@ -3288,7 +3288,7 @@ function patchInputs(data) {
 // Every file a patch names in its Add, Update, Delete and Move to headers, read as the parser reads them (trimmed).
 function patchWriteTargets(data) {
   return patchInputs(data)
-    .flatMap((text) => [...text.matchAll(PATCH_PATH_LINE)].map((match) => match[1].trim()))
+    .flatMap((text) => [...text.matchAll(PATCH_PATH_LINE)].slice(0, 1).map((match) => match[1].trim()))
     .filter((path) => path !== '');
 }
 

@@ -103,7 +103,7 @@ describe('planPatch', () => {
   it('plans a delete and an add of the same path as one change', () => {
     const changes = plan(['*** Delete File: old.txt', '*** Add File: old.txt', '+new']);
     expect(changes).toEqual([
-      { path: resolve(dir, 'old.txt'), before: Buffer.from('gone\n'), after: 'new\n', mode: expect.any(Number) },
+      { path: resolve(dir, 'old.txt'), before: Buffer.from('gone\n'), after: 'new\n', mode: expect.any(Number), planned: expect.anything() },
     ]);
   });
 

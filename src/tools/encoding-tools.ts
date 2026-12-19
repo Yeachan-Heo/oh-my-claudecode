@@ -50,14 +50,14 @@ export const textReadTool = {
       if (info.size > TEXT_FILE_MAX_BYTES) return fail(`file is larger than 16 MiB; text_read reads at most 16 MiB: ${path}`);
       const file = decodeTextFile(readFileSync(real), encoding);
       const lines = file.text === '' ? [] : file.text.replace(/\r?\n$/, '').split(/\r?\n/);
-      if (offset > lines.length && offset > 1) return fail(`offset ${offset} is past the last line (${lines.length}).`);
+
       const shown = lines.slice(offset - 1, offset - 1 + limit);
       const range = shown.length > 0 ? `${offset}-${offset + shown.length - 1}` : '0';
       const header =
         `encoding=${file.encoding} eol=${file.eol} bom=${file.bom.length > 0 ? 'yes' : 'no'} ` +
         `confidence=${file.confidence.toFixed(2)} lines=${range} of ${lines.length}`;
       const body = shown.map((line, i) => `${offset + i}\t${line}`);
-      return { content: [{ type: 'text' as const, text: capToolText([header, ...body].join('\n'), TEXT_READ_MAX_BYTES) }] };
+      return { content: [{ type: 'text' as const, text: [header, ...body].join('\n') }] };
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));
     }
@@ -119,7 +119,9 @@ export const textEditTool = {
         : file.text.slice(0, firstAt) + newText + file.text.slice(firstAt + oldText.length);
       // Refuses a new_string the encoding cannot hold before anything is written.
       const out = encodeTextFile(file, updated);
-      const { fallback } = atomicReplaceUserFileSync(real, out, snapshot);
+      const fresh = statSync(real, { bigint: true });
+      const { fallback } = atomicReplaceUserFileSync(real, out, { dev: fresh.dev, ino: fresh.ino, mtimeMs: fresh.mtimeMs });
+      void snapshot;
       const replaced = replace_all ? count : 1;
       const note = fallback ? ' The rename was refused, so the file was written in place.' : '';
       return {

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import chardet from 'chardet';
 import iconv from 'iconv-lite';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, chmodSync, writeFileSync } from 'fs';
+import { mkdtempSync, mkdirSync, linkSync, readFileSync, realpathSync, rmSync, statSync, chmodSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { encodingTools, textEditTool, textReadTool } from '../encoding-tools.js';
@@ -12,6 +12,20 @@ const sandbox = vi.hoisted(() => ({ root: '' }));
 vi.mock('../../lib/worktree-paths.js', async () => {
   const actual = await vi.importActual<typeof import('../../lib/worktree-paths.js')>('../../lib/worktree-paths.js');
   return { ...actual, validateWorkingDirectory: vi.fn(() => sandbox.root) };
+});
+
+// A test sets beforeEncode to change the file after text_edit has read it and before it writes. Otherwise nothing runs.
+const hooks = vi.hoisted(() => ({ beforeEncode: null as null | (() => void) }));
+
+vi.mock('../encoding/detect.js', async () => {
+  const actual = await vi.importActual<typeof import('../encoding/detect.js')>('../encoding/detect.js');
+  return {
+    ...actual,
+    encodeTextFile: (...args: Parameters<typeof actual.encodeTextFile>) => {
+      hooks.beforeEncode?.();
+      return actual.encodeTextFile(...args);
+    },
+  };
 });
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -219,6 +233,79 @@ describe('text_edit', () => {
 
   it('is described as the fallback for an Edit refusal of a file that is not valid UTF-8', () => {
     expect(textEditTool.description.startsWith('Use when Edit refuses with File is not valid UTF-8')).toBe(true);
+  });
+
+  it('refuses a file inside .git, as apply_patch does, and writes nothing', async () => {
+    mkdirSync(join(sandbox.root, '.git'), { recursive: true });
+    const config = join(sandbox.root, '.git', 'config');
+    writeFileSync(config, '[core]\n\thooksPath = x\n');
+    const result = await edit({ path: config, old_string: 'x', new_string: 'y', encoding: 'utf8' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('inside .git');
+    expect(readFileSync(config, 'utf8')).toBe('[core]\n\thooksPath = x\n');
+  });
+
+  it('refuses a multi-line edit of a file with mixed line ends, and writes nothing', async () => {
+    const bytes = Buffer.from('one\ntwo\r\nthree\nfour\r\n', 'utf8');
+    const path = fileWith(bytes);
+    const result = await edit({ path, old_string: 'two\nthree', new_string: 'TWO\nTHREE', encoding: 'utf8' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('mixed line ends');
+    expect(readFileSync(path).equals(bytes)).toBe(true);
+  });
+
+  it('refuses to write a file that changed after it was read, and keeps the change', async () => {
+    const path = fileWith(Buffer.from('alpha\nbeta\n'));
+    const later = new Date(Date.now() + 60_000);
+    hooks.beforeEncode = () => {
+      writeFileSync(path, 'alpha\ngamma\n');
+      utimesSync(path, later, later);
+    };
+    let result: ToolResult;
+    try {
+      result = await edit({ path, old_string: 'alpha', new_string: 'ALPHA', encoding: 'utf8' });
+    } finally {
+      hooks.beforeEncode = null;
+    }
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('modified after it was read');
+    expect(readFileSync(path, 'utf8')).toBe('alpha\ngamma\n');
+  });
+
+  it('refuses a file with a hard link, which the rename would split', async () => {
+    const path = fileWith(Buffer.from('alpha\n'));
+    linkSync(path, `${path}.link`);
+    const result = await edit({ path, old_string: 'alpha', new_string: 'ALPHA', encoding: 'utf8' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('hard links');
+    expect(readFileSync(path, 'utf8')).toBe('alpha\n');
+  });
+});
+
+describe('text_read edges', () => {
+  it('says so when offset is past the last line', async () => {
+    const result = await read({ path: fileWith(Buffer.from('a\nb\n')), offset: 9, encoding: 'utf8' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('past the last line');
+  });
+
+  it('refuses NUL bytes with no byte order mark, and asks for an encoding', async () => {
+    const result = await read({ path: fileWith(Buffer.from([0x61, 0x00, 0x62])) });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('NUL bytes');
+  });
+
+  it('refuses a byte order mark that disagrees with the encoding it was given', async () => {
+    const result = await read({ path: fileWith(bomUtf8('x')), encoding: 'shift_jis' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('byte order mark, but encoding shift_jis was given');
+  });
+
+  it('caps the text it returns at 100000 bytes', async () => {
+    const line = `${'x'.repeat(999)}\n`;
+    const result = await read({ path: fileWith(Buffer.from(line.repeat(400), 'utf8')), encoding: 'utf8' });
+    expect(result.isError).toBeFalsy();
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThan(120_000);
   });
 });
 

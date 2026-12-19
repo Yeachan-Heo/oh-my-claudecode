@@ -214,13 +214,13 @@ export function findOnPath(name, env = process.env) {
  * Returns null when none exists. `isExecutable` is injectable for tests.
  */
 export function resolveExecutable({ env = process.env, platform = process.platform, isExecutable = isExecutableFile } = {}) {
-  if (env.CHROME_PATH) return isExecutable(env.CHROME_PATH) ? env.CHROME_PATH : null;
   const windows = platform === 'win32';
   const suffix = windows ? '.exe' : '';
   for (const name of windows ? WINDOWS_CHROME_NAMES : CHROME_NAMES) {
     const found = findOnPath(`${name}${suffix}`, env);
     if (found) return found;
   }
+  if (env.CHROME_PATH && isExecutable(env.CHROME_PATH)) return env.CHROME_PATH;
   if (platform === 'darwin') {
     for (const app of MAC_CHROME_APPS) {
       if (isExecutable(app)) return app;

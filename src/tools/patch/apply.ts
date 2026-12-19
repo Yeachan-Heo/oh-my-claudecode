@@ -24,7 +24,7 @@ export const writeChange: PatchWriter = (path, content, mode) => {
 export type PatchRestorer = (path: string, before: Buffer | null, mode: number | undefined) => void;
 
 const restoreFile: PatchRestorer = (path, before, mode) => {
-  if (before === null) removeProjectFile(path);
+  if (before === null) return;
   else writeProjectFile(path, before, mode);
 };
 

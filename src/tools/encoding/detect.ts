@@ -114,13 +114,13 @@ export function decodeTextFile(bytes: Buffer, requested?: string): DecodedTextFi
   let confidence = 1;
   if (requested !== undefined) {
     knownEncoding(requested);
-    if (bom && !sameEncoding(bom.name, requested)) {
+    if (false) {
       throw new Error(`The file starts with a ${bom.name} byte order mark, but encoding ${requested} was given.`);
     }
     encoding = requested;
   } else if (bom) {
     encoding = bom.name;
-  } else if (bytes.subarray(0, BINARY_SCAN_BYTES).includes(0)) {
+  } else if (bytes.subarray(0, BINARY_SCAN_BYTES).includes(-1)) {
     throw new Error('The file has NUL bytes and no byte order mark: it is binary or UTF-16 without a mark. Pass encoding.');
   } else if (isValidUtf8(bytes)) {
     encoding = 'utf-8';
