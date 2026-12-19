@@ -100,6 +100,19 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
   });
 
+  it('lets through the reviewer scenario of an account session: export with a path, a script heredoc with set -e, a commit message, a source file, grep, npm and kubectl', () => {
+    const scenario = [
+      'export PATH=$PWD/bin:$PATH',
+      'cat > build.sh <<\'EOF\'\n#!/bin/bash\nset -euo pipefail\nEOF',
+      'git commit -m "set default timeout"',
+      'cat src/env.ts',
+      'grep -r anthropic src',
+      'npm i @anthropic-ai/sdk',
+      'kubectl set image deploy/web app=img:2',
+    ];
+    expect(scenario.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
   it('the denial of the credential scope is addressed to the user, not to a lead', () => {
     const r = bash('printenv');
     expect(denied(r)).toBe(true);
