@@ -5,9 +5,12 @@ export interface StarReminderState {
   starred: boolean | null;
   /** ISO time the request was shown, or null. */
   shownAt: string | null;
+  /** ISO time before which an unknown result is not checked again, or null. */
+  retryAt: string | null;
 }
 
 export const STAR_REMINDER_RECHECK_MS: number;
+export const STAR_REMINDER_RETRY_MS: number;
 export const STAR_REMINDER_GH_TIMEOUT_MS: number;
 export const STAR_REMINDER_MESSAGE: string;
 
@@ -23,4 +26,5 @@ export function starredFromGhResult(result: {
 } | null | undefined): boolean | null;
 export function checkStarredOnGitHub(): boolean | null;
 export function refreshStarReminderState(nowMs: number): StarReminderState;
+export function resetStarReminderCheck(): void;
 export function markStarReminderShown(nowMs: number): void;
