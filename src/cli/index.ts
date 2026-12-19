@@ -56,6 +56,8 @@ import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { captureTerminalCommand } from './commands/capture-terminal.js';
+import { sessionImportCommand } from './commands/session-import.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -74,6 +76,7 @@ import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { interopCommand } from './interop.js';
 import { askCommand, ASK_USAGE } from './ask.js';
+import { asideCommand } from './aside.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
 import { lookoutCommand } from './lookout.js';
@@ -83,6 +86,7 @@ import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
 import { integerOption } from './utils/integer-option.js';
+import { resetStarReminderCheck } from '../../scripts/lib/star-reminder.mjs';
 
 hardenWindowsExeSearch();
 
@@ -223,6 +227,17 @@ program
     await askCommand(args || []);
   });
 
+/**
+ * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
+ */
+program
+  .command('aside [args...]')
+  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .action(async (args: string[]) => {
+    process.exitCode = await asideCommand(args || []);
+  });
 
 /**
  * Config command - Show or validate configuration
@@ -698,6 +713,40 @@ Examples:
     }
   });
 
+
+/**
+ * Config star-reminder subcommand - Turn the one-time GitHub star request at session start on or off
+ */
+program
+  .command('config-star-reminder <state>')
+  .description('Turn the one-time GitHub star request at session start on or off (default: off)')
+  .addHelpText('after', `
+Examples:
+  $ omc config-star-reminder on
+  $ omc config-star-reminder off`)
+  .action((state: string) => {
+    if (state !== 'on' && state !== 'off') {
+      console.error(chalk.red(`Expected "on" or "off", got "${state}"`));
+      process.exit(1);
+    }
+    const config = loadConfigForUpdate();
+    config.starReminder = state === 'on';
+    try {
+      writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+    } catch (error) {
+      console.error(chalk.red('Failed to write configuration:'), error);
+      process.exit(1);
+    }
+    if (state === 'on') {
+      // The next session start checks GitHub again, not at the end of an older 30-day or retry window.
+      try {
+        resetStarReminderCheck();
+      } catch {
+        // Best effort: the check then waits for the window the state already holds.
+      }
+    }
+    console.log(chalk.green(`\u2713 Star request ${state === 'on' ? 'enabled' : 'disabled'}`));
+  });
 
 /**
  * Info command - Show system information
@@ -1218,6 +1267,26 @@ sessionCmd
   });
 
 sessionCmd
+  .command('import [file]')
+  .description('Import a Codex rollout or Claude transcript/export into a bounded, redacted context document')
+  .addOption(new Option('--provider <provider>', 'Source provider; omitted = detected from the file').choices(['codex', 'claude', 'claude-ai']))
+  .addOption(new Option('--discover <kind>', 'List importable sessions of this directory instead of importing a file').choices(['codex', 'claude']))
+  .option('--conversation <id>', 'Conversation to import from a claude.ai export with several conversations')
+  .option('--next-session', 'Point the next session start at this import (read once, then removed)')
+  .option('--json', 'Output the result as JSON')
+  .action(async (file: string | undefined, options) => {
+    const exitCode = await sessionImportCommand(file, {
+      cwd: process.cwd(),
+      provider: options.provider,
+      conversationId: options.conversation,
+      discover: options.discover,
+      nextSession: options.nextSession,
+      json: options.json,
+    });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+sessionCmd
   .command('friction')
   .description('Report local session context-bloat and operator-friction signals')
   .command('report')
@@ -1236,6 +1305,22 @@ sessionCmd
       json: options.json,
       workingDirectory: process.cwd(),
     });
+  });
+
+/**
+ * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
+ */
+program
+  .command('capture-terminal')
+  .description('Save a terminal pane or saved ANSI text as review evidence (text, ANSI, HTML, metadata)')
+  .option('--pane <id>', 'Pane to capture: tmux %N, cmux surface, or herdr wN:pM')
+  .option('--from-file <file>', 'Read ANSI text from this file instead of a pane')
+  .requiredOption('--out <dir>', 'Directory to write the evidence files into')
+  .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
+  .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))
+  .option('--no-mask', 'Write the captured text unmasked. Masking is on by default: it also masks 32+ character mixed ids (UUIDs, hashes) and, when it changes the text, drops the colour of the ANSI file and the HTML')
+  .action(async (options) => {
+    process.exitCode = await captureTerminalCommand(options);
   });
 
 /**
