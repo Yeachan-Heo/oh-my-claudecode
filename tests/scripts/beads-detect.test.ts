@@ -78,7 +78,8 @@ describe('beadsDetectMessage', () => {
     expect(message).toContain('bd prime');
     expect(message).toContain('bd ready');
     expect(message).toContain('--claim');
-    expect(message).toContain('resources/dolt-conflicts.md');
+    expect(message).toContain('DOLT_CONFLICTS_RESOLVE');
+    expect(message).not.toContain('resources/dolt-conflicts.md');
     expect(Buffer.byteLength(message as string, 'utf8')).toBeLessThan(BEADS_HINT_LIMIT_BYTES);
   });
 
@@ -124,6 +125,14 @@ describe('session-start with the beads hint', () => {
     expect(additionalContextOf(runSessionStart(dir, 'startup', on))).toContain('bd prime');
     const cut = additionalContextOf(runSessionStart(dir, 'startup', { ...on, OMC_SESSION_START_CONTEXT_BUDGET: '150' }));
     expect(cut).not.toContain('bd prime');
+  }, 120_000);
+
+  it('adds the hint on startup in a directory with .beads/ and no workspace marker', async () => {
+    const dir = tempDir('no-workspace');
+    mkdirSync(join(dir, '.beads'));
+    const hint = await beadsDetectMessage({ cwd: dir, env: { OMC_BEADS_DETECT: '1' } });
+    const context = additionalContextOf(runSessionStart(dir, 'startup', { OMC_BEADS_DETECT: '1' }));
+    expect(context.endsWith(hint as string)).toBe(true);
   }, 120_000);
 
   it('adds no hint when the switch is unset', () => {

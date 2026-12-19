@@ -232,6 +232,22 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(readFileSync(join(work, 'gh.log'), 'utf8')).toContain(`--commit ${SHA}`);
   });
 
+  it('--acknowledge-gaps records the missed checks, clears the count, and lets a finished window be done', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ started_at: hoursAgo(25), next_check_at: hoursAgo(3), last_delay_seconds: 1800, missed_checks: 2 });
+
+    const r = runScript(['sweep', TAG, '--acknowledge-gaps']);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(out).toMatchObject({ done: true, missed_checks: 0 });
+    const stored = JSON.parse(readFileSync(statePathOf(TAG), 'utf8')) as {
+      missed_checks: number;
+      history: Array<{ acknowledged_gaps?: number }>;
+    };
+    expect(stored.missed_checks).toBe(0);
+    expect(stored.history.at(-1)?.acknowledged_gaps).toBeGreaterThanOrEqual(2);
+  });
+
   it('a release watched for a few minutes stays open and checks again in 180 s', () => {
     fakeGh({ runs: GREEN_RUNS });
     expect(runScript(['start', '--repo', 'o/r', '--tag', TAG]).status).toBe(0);

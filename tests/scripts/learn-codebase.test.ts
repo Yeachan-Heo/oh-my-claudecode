@@ -1,22 +1,32 @@
 // Tests of skills/learn-codebase/scripts/list-sources.mjs: the manifest header, the pages of the text files that --next
-// returns in bounded batches, and the progress file that lets an agent resume reading after a context compaction. Each
-// case builds a temporary directory without a git repository, so the script walks the tree itself. Nothing is mocked:
-// the script runs in a child process.
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+// returns in bounded batches, and the progress file that lets an agent resume reading after a context compaction. The
+// progress file lives under the OMC state root (OMC_STATE_DIR for a directory outside a repository). Each case builds a
+// temporary directory without a git repository, so the script walks the tree itself; the git cases build a repository.
+// Nothing is mocked: the script runs in a child process.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const SCRIPT = fileURLToPath(new URL('../../skills/learn-codebase/scripts/list-sources.mjs', import.meta.url));
-const PROGRESS = join('.omc', 'learn-codebase', 'progress.json');
 
 const dirs: string[] = [];
 
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+// The state root of a directory outside a repository is OMC_STATE_DIR/non-git. The state directory sits inside the
+// directory the script walks, so a listing that still shows the progress file is caught by the walk exclusion.
+function stateOf(dir: string): string {
+  return join(dir, 'omc-state');
+}
+
+function progressOf(dir: string): string {
+  return join(stateOf(dir), 'non-git', 'learn-codebase', 'progress.json');
+}
 
 function makeRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), 'learn-codebase-'));
@@ -34,8 +44,12 @@ function addNotes(dir: string, count: number): void {
   for (let i = 0; i < count; i += 1) writeFileSync(join(dir, `note-${String(i).padStart(3, '0')}.md`), 'x\n');
 }
 
-function run(cwd: string, args: string[]) {
-  const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd, encoding: 'utf8' });
+// Runs the script with OMC_STATE_DIR set to stateDir, or unset when stateDir is null.
+function run(cwd: string, args: string[], stateDir: string | null = stateOf(cwd)) {
+  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_PLUGIN_ROOT: '' };
+  if (stateDir === null) delete env.OMC_STATE_DIR;
+  else env.OMC_STATE_DIR = stateDir;
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd, encoding: 'utf8', env });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
 }
 
@@ -131,11 +145,12 @@ describe('learn-codebase list-sources.mjs --next', () => {
   it('drops a file marked with --done, and does not list the progress file', () => {
     const dir = makeRepo();
     expect(run(dir, ['--done', 'a.ts']).status).toBe(0);
+    expect(existsSync(progressOf(dir))).toBe(true);
     const n = nextOf(dir);
     const paths = n.next.map((f) => f.path);
     expect(paths).toEqual(['c.md', 'my notes.md']);
     expect(n).toMatchObject({ read: 1, remaining: 2 });
-    expect(paths).not.toContain(PROGRESS.replaceAll('\\', '/'));
+    expect(paths.some((p) => p.startsWith('omc-state/'))).toBe(false);
   });
 
   it('refuses a count outside 1 to 100', () => {
@@ -163,7 +178,7 @@ describe('learn-codebase list-sources.mjs --done', () => {
     const dir = makeRepo();
     expect(run(dir, ['--done', 'a.ts']).status).toBe(0);
     expect(run(dir, ['--done', 'a.ts']).status).toBe(0);
-    const progress = JSON.parse(readFileSync(join(dir, PROGRESS), 'utf8')) as { done: string[] };
+    const progress = JSON.parse(readFileSync(progressOf(dir), 'utf8')) as { done: string[] };
     expect(progress.done).toEqual(['a.ts']);
   });
 
@@ -174,11 +189,72 @@ describe('learn-codebase list-sources.mjs --done', () => {
     expect(binary.stderr).toContain('b.bin');
     const missing = run(dir, ['--done', 'nope.ts']);
     expect(missing.status).toBe(1);
-    expect(existsSync(join(dir, PROGRESS))).toBe(false);
+    expect(existsSync(progressOf(dir))).toBe(false);
   });
 
   it('refuses a call without an action', () => {
     const r = run(makeRepo(), []);
     expect(r.status).toBe(2);
+  });
+
+  it('writes the progress file under the OMC state root, not under the directory it runs in', () => {
+    const dir = makeRepo();
+    expect(run(dir, ['--done', 'a.ts']).status).toBe(0);
+    expect(existsSync(join(dir, '.omc'))).toBe(false);
+    expect(existsSync(progressOf(dir))).toBe(true);
+  });
+
+  it('from a subdirectory of a workspace, writes the progress file to the workspace .omc, not to the subdirectory', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'learn-codebase-ws-'));
+    dirs.push(workspace);
+    writeFileSync(join(workspace, '.omc-workspace'), '');
+    const repo = join(workspace, 'repo-a');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+    expect(run(join(repo, 'src'), ['--done', 'a.ts'], null).status).toBe(0);
+    expect(existsSync(join(workspace, '.omc', 'learn-codebase', 'progress.json'))).toBe(true);
+    expect(existsSync(join(repo, 'src', '.omc'))).toBe(false);
+  });
+});
+
+describe('learn-codebase list-sources.mjs in a git repository', () => {
+  function makeGitRepo(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'learn-codebase-git-'));
+    dirs.push(dir);
+    const git = (args: string[]) =>
+      execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], {
+        cwd: dir,
+        stdio: 'ignore',
+      });
+    git(['init', '-q']);
+    writeFileSync(join(dir, 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(dir, 'b.bin'), Buffer.from([0x41, 0x00, 0x42]));
+    writeFileSync(join(dir, 'empty.txt'), '');
+    writeFileSync(join(dir, 'gone.md'), '# gone\n');
+    symlinkSync('a.ts', join(dir, 'link.ts'));
+    git(['add', '-A']);
+    git(['commit', '-qm', 'init']);
+    // A tracked file that is gone from the working tree, and an untracked file that git does not list.
+    rmSync(join(dir, 'gone.md'));
+    writeFileSync(join(dir, 'untracked.md'), 'not added\n');
+    return dir;
+  }
+
+  it('lists only the tracked regular text files that exist, and skips a deleted tracked file and a symlink', () => {
+    const dir = makeGitRepo();
+    const m = manifestOf(dir);
+    expect(m.header.files_text).toBe(1);
+    expect(m.binary).toEqual(['b.bin']);
+    expect(m.empty).toEqual(['empty.txt']);
+    const n = nextOf(dir);
+    expect(n.next.map((f) => f.path)).toEqual(['a.ts']);
+  });
+
+  it('does not list an untracked file, and refuses to mark a deleted tracked file done', () => {
+    const dir = makeGitRepo();
+    expect(nextOf(dir).next.map((f) => f.path)).not.toContain('untracked.md');
+    const r = run(dir, ['--done', 'gone.md']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('gone.md');
   });
 });

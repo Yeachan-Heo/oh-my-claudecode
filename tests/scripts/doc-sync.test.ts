@@ -106,6 +106,8 @@ describe('doc-sync scan', () => {
   it('caps the document list at 30 files and reports capped', () => {
     const cwd = makeRepo();
     for (let i = 0; i < 31; i++) write(cwd, `note-${String(i).padStart(2, '0')}.md`, '# Note\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-qm', 'notes']);
     const result = scan(cwd);
     expect(result.capped).toBe(true);
     expect(result.docs).toHaveLength(30);
@@ -130,6 +132,27 @@ describe('doc-sync scan', () => {
     const r = run(cwd, ['scan']);
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('no comparison base');
+  });
+
+  it('does not list an untracked markdown file, so an unfinished draft is never edited', () => {
+    const cwd = makeRepo();
+    write(cwd, 'NOTES.md', '# Draft\n\nMentions `src/old.ts`.\n');
+    expect(scan(cwd).docs.map((d) => d.path)).not.toContain('NOTES.md');
+  });
+
+  it('adds a warning when the diff against the base is empty, because the base is HEAD', () => {
+    const cwd = makeRepo();
+    git(cwd, ['checkout', '-q', 'main']);
+    git(cwd, ['merge', '-q', '--ff-only', 'feature']);
+    git(cwd, ['checkout', '-q', 'feature']);
+    const result = scan(cwd) as ScanResult & { warning?: string };
+    expect(result.diff_stat).toBe('');
+    expect(result.warning).toContain('--base');
+  });
+
+  it('adds no warning when the diff against the base is not empty', () => {
+    const result = scan(makeRepo()) as ScanResult & { warning?: string };
+    expect(result.warning).toBeUndefined();
   });
 
   it('exits 1 on an unknown option', () => {

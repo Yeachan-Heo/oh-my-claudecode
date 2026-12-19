@@ -31,7 +31,7 @@ if (cmd === 'api') {
   });
   const total = fixture.total_count ?? matches.length;
   const items = matches.slice((page - 1) * 2, page * 2);
-  process.stdout.write(JSON.stringify({ total_count: total, items }));
+  process.stdout.write(JSON.stringify({ total_count: total, incomplete_results: fixture.incomplete_results === true, items }));
   process.exit(0);
 }
 if ((cmd === 'issue' || cmd === 'pr') && sub === 'view') {
@@ -65,6 +65,7 @@ function comment(body: string) {
 interface Fixture {
   items: (ReturnType<typeof issue> & { pull_request?: object })[];
   total_count?: number;
+  incomplete_results?: boolean;
   comments: Record<string, ReturnType<typeof comment>[]>;
 }
 
@@ -161,6 +162,22 @@ describe('plan-clusters issues-snapshot: incomplete snapshot', () => {
 
     expect(r.status).toBe(1);
     expect(r.stderr).toContain('incomplete: 2 of 3');
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+});
+
+describe('plan-clusters issues-snapshot: search reported incomplete', () => {
+  it('exits 1 and writes no file when the search sets incomplete_results, even if every item arrived', () => {
+    const fixture: Fixture = {
+      items: [issue(1), issue(2)],
+      total_count: 2,
+      incomplete_results: true,
+      comments: {},
+    };
+    const r = run(['--repo', 'octo/demo'], fixture);
+
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('incomplete_results');
     expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
   });
 });

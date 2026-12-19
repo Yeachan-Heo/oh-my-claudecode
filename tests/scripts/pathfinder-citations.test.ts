@@ -78,6 +78,22 @@ function run(): { status: number | null; report: Report } {
 }
 
 describe('pathfinder check-citations.mjs', () => {
+  it('reports a citation that leaves the root through ../ as missing-file, even when that file exists', () => {
+    writeFileSync(join(tmp, 'outside.ts'), 'a\nb\nc\n');
+    writeArtifacts({ features: '# Features\n\n- Out: `../outside.ts:1`\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toEqual([expect.objectContaining({ kind: 'missing-file' })]);
+  });
+
+  it('reports an absolute citation to an existing file as missing-file', () => {
+    writeFileSync(join(tmp, 'outside.ts'), 'a\nb\nc\n');
+    writeArtifacts({ features: `# Features\n\n- Abs: \`${join(tmp, 'outside.ts')}:1\`\n` });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toEqual([expect.objectContaining({ kind: 'missing-file' })]);
+  });
+
   it('accepts a point citation, a range, node labels and a proposal citing a new file', () => {
     writeArtifacts({});
     const { status, report } = run();
