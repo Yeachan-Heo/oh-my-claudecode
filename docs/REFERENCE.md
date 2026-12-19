@@ -1077,7 +1077,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ralplan`                 | Consensus planning entrypoint                                                   | `/oh-my-claudecode:ralplan`                 |
 | `reflect`                  | Transcript mining for durable learnings, routed to concrete skill edits        | `/oh-my-claudecode:reflect`                 |
 | `recall`                  | Reconstruct working context from artifacts in trust order                      | `/oh-my-claudecode:recall`                  |
-| `refine`                  | Point-and-fix rounds scored against a rubric frozen before the baseline (plan, code, prose, visual, PRD) | `/oh-my-claudecode:refine` |
+| `refine`                  | Point-and-fix rounds scored against a rubric profile snapshotted at the first scoring call (plan, code, prose, visual, PRD) | `/oh-my-claudecode:refine` |
 | `reframe`                 | Teach the expert words for what the user is building, then rewrite the description with them | `/oh-my-claudecode:reframe`                 |
 | `release`                 | Automated release workflow                                                      | `/oh-my-claudecode:release`                 |
 | `refit`                   | Cross-session retrospective; instrument evidence to user-approved environment fixes | `/oh-my-claudecode:refit` |
@@ -1176,7 +1176,7 @@ Most installed skills are exposed as `/oh-my-claudecode:<registered-name>`. The 
 | `/oh-my-claudecode:ralph <task>`                         | Persistence loop until task completion (`--critic=architect \| critic \| codex`)             |
 | `/oh-my-claudecode:ralplan <description>`                | Iterative planning with consensus structured deliberation                                     |
 | `/oh-my-claudecode:recall`                               | Reconstruct working context from artifacts in trust order                                     |
-| `/oh-my-claudecode:refine <artifact> [--profile P] [--max-rounds N]` | Point-and-fix rounds scored against a rubric frozen before the baseline |
+| `/oh-my-claudecode:refine <artifact> [--profile P] [--max-rounds N]` | Point-and-fix rounds scored against a rubric profile snapshotted at the first scoring call |
 | `/oh-my-claudecode:reframe <description>`                | Teach the expert words for what the user is building, then rewrite the description with them  |
 | `/oh-my-claudecode:sharpen <brief>`                      | Aim a task at its real objective: consumer, expert lens, done-check, non-goals                |
 | `/oh-my-claudecode:show-me-your-work`                    | Start (or read) the append-only decision trail                                                |

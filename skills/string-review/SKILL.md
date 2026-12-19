@@ -16,7 +16,9 @@ Act as a senior UX writer. Look for user-facing strings that are too long, uncle
 
 Suggest changes only. Do not edit any string without user approval.
 
-## Where user-facing text lives in OMC
+## Where user-facing text lives
+
+When reviewing the oh-my-claudecode repository, look in these places:
 
 - Hook messages: `scripts/*.mjs`.
 - CLI output: `src/cli/`.
@@ -52,7 +54,7 @@ Use this checklist to audit strings.
 - **Corrective warnings:** Every warning names one concrete corrective action.
 
 ### Terminology
-Terms come from `GLOSSARY.md` at the repository root. A string that uses a term marked as avoided gets a correction using the preferred term.
+If the reviewed repository has a `GLOSSARY.md` at its root, take terms from it: a string that uses a term marked as avoided gets a correction using the preferred term. If there is no `GLOSSARY.md`, skip this check and say so before the list.
 
 ## Output format
 
