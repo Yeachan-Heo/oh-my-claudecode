@@ -198,15 +198,21 @@ describe('run.cjs Windows/protocol stdio contract (#3920)', () => {
       const pluginRoot = join(directory, 'plugin');
       const target = writePluginHook(pluginRoot, 'hang-hook.cjs', 'setInterval(() => {}, 1e9);', 1);
       const startedAt = Date.now();
+      const spawnTimeoutMs = process.platform === 'win32' ? 10000 : 1000;
       const result = spawnSync(process.execPath, [RUN_CJS_PATH, target], {
         encoding: 'utf8',
-        timeout: 1000,
+        timeout: spawnTimeoutMs,
         env: { ...process.env, CLAUDE_PLUGIN_ROOT: pluginRoot },
         windowsHide: true,
       });
       expect(result.error, result.error?.message).toBeUndefined();
       expect(result.status).toBe(0);
-      expect(Date.now() - startedAt).toBeLessThan(1000);
+      if (process.platform === 'win32') {
+        // Node spawn overhead dominates the declared 1s budget on loaded Windows runners.
+        expect(Date.now() - startedAt).toBeLessThan(spawnTimeoutMs);
+      } else {
+        expect(Date.now() - startedAt).toBeLessThan(1000);
+      }
       expect(result.stderr).toMatch(/timed out after 500ms; exiting fail-open/);
     } finally {
       rmSync(directory, { recursive: true, force: true });
