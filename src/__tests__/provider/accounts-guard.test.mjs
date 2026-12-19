@@ -74,6 +74,16 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(accountsDir, 'journal.jsonl') } }, ENV))).toBe(true);
   });
 
+  it('refuses the environment through ps options, a glob that spells a printer, and env with options or assignments before the printing command', () => {
+    const yes = ['ps eww -o args', 'ps e', 'ps auxe', 'printe?v', '/usr/bin/pr*nv', 'env -u HOME', 'env -C /tmp', 'env FOO=1 printenv ANTHROPIC_CUSTOM_HEADERS', 'env FOO=1 env', 'sudo env', 'bash -c printenv'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+  });
+
+  it('lets through ps with plain options and env that runs a command: the environment rule reads only what prints it', () => {
+    const no = ['ps -o pid,comm', 'env -u HOME node -e 1', 'env FOO=1 node -e 1'];
+    expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
   it('lets through the executor rules that do not apply to a session the user runs: launching claude, git push, stopping a process, writes outside the task', () => {
     const no = ['claude --version', 'provider-launch --help', 'git push origin main', 'git stash', 'kill 4242', 'ls -la', 'npm test', 'echo hello > /tmp/out.txt'];
     expect(no.filter((c) => denied(bash(c)))).toEqual([]);
