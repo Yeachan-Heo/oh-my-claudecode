@@ -318,6 +318,22 @@ describe('validatePublicHttpUrl', () => {
     expect(result.allowed).toBe(true);
   });
 
+  it('gives up on a name whose lookup does not answer within 5 seconds', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(lookup).mockReturnValueOnce(new Promise(() => {}) as never);
+
+      const pending = validatePublicHttpUrl('https://slow.example.com/mcp');
+      await vi.advanceTimersByTimeAsync(5_000);
+      const result = await pending;
+
+      expect(result.allowed).toBe(false);
+      expect(result.reason).toContain('could not be resolved');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('takes a bracketed public IPv6 literal without the brackets', async () => {
     const result = await validatePublicHttpUrl('https://[2606:2800:220:1::1]/mcp');
 
