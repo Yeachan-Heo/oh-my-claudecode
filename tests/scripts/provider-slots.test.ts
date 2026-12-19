@@ -116,7 +116,10 @@ const probeStandIn = (binDir: string, platform: 'darwin' | 'win32', log: string,
       ? `const real = require("node:child_process").spawnSync(${JSON.stringify(REAL_PS)}, args, { encoding: "utf8" }); process.stdout.write(real.stdout || ""); process.exit(real.status ?? 1);`
       : 'const named = /\\.Id\\b/.test(script); for (const id of ids) if (table[id]) process.stdout.write((named ? id + " " : "") + table[id] + "\\n");',
   ].join('\n');
-  writeFileSync(join(binDir, platform === 'darwin' ? 'ps' : 'powershell'), source, { mode: 0o755 });
+  // The Windows probe is found under SystemRoot, where the code runs the system PowerShell by its absolute path.
+  const file = platform === 'darwin' ? join(binDir, 'ps') : join(binDir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, source, { mode: 0o755 });
   return binDir;
 };
 // The calls of a probe stand-in, each the list of pids it was asked about.
@@ -351,7 +354,8 @@ describe('session slots', () => {
       writeFileSync(slotPath, JSON.stringify({ pid: owner, ts: Date.now(), start: named(owner) }), 'utf8');
       const preload = simulatedHostPreload(join(dir, `unreadable-${platform}.cjs`), platform, hidden);
       const log = join(dir, `unreadable-${platform}-probe.log`);
-      const path = probe ? `${probeStandIn(join(dir, `unreadable-${platform}-bin`), probe, log, {}, true)}:${process.env.PATH ?? ''}` : process.env.PATH ?? '';
+      const bin = probe ? probeStandIn(join(dir, `unreadable-${platform}-bin`), probe, log, {}, true) : '';
+      const path = probe ? `${bin}:${process.env.PATH ?? ''}` : process.env.PATH ?? '';
       const judge = [
         'const fs = require("node:fs");',
         `require(${JSON.stringify(preload)});`,
@@ -365,7 +369,7 @@ describe('session slots', () => {
         'fs.writeFileSync(report, JSON.stringify({ live, pauseTake, markerStays, poolTake, slotStays: fs.existsSync(slotPath) }), "utf8");',
       ].join('\n');
       const report = join(dir, `unreadable-${platform}-report.json`);
-      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, markerPath, slotPath], { encoding: 'utf8', env: { ...process.env, PATH: path }, timeout: 30000 });
+      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, markerPath, slotPath], { encoding: 'utf8', env: { ...process.env, PATH: path, SystemRoot: bin || process.env.SystemRoot }, timeout: 30000 });
       expect(judged.status, `the judge of the simulated host runs: ${judged.stderr}`).toBe(0);
       if (probe) expect(probeCalls(log).flat(), 'the reader asked the probe of the platform about the holder').toContain(holder);
       const outcome = JSON.parse(readFileSync(report, 'utf8')) as { live: number[]; pauseTake: string | null; markerStays: boolean; poolTake: string | null; slotStays: boolean };
@@ -431,7 +435,7 @@ describe('session slots', () => {
         'fs.writeFileSync(report, JSON.stringify({ holders, taken }), "utf8");',
       ].join('\n');
       const report = join(dir, `batch-${platform}-report.json`);
-      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, log, String(live.length + 1)], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` }, timeout: 60000 });
+      const judged = spawnSync(process.execPath, ['-e', judge, SLOTS_LIB, slotsDir, report, log, String(live.length + 1)], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, SystemRoot: bin }, timeout: 60000 });
       expect(judged.status, `the judge of the simulated host runs: ${judged.stderr}`).toBe(0);
       const outcome = JSON.parse(readFileSync(report, 'utf8')) as { holders: number[]; taken: string | null };
       expect(outcome.holders, 'the live holders hold the pause, the recycled one holds nothing').toEqual([...holders].sort((a, b) => a - b));

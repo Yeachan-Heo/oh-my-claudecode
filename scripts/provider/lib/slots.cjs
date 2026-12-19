@@ -11,7 +11,7 @@
 // refill passes instead of leaking a freed slot to a start that wins the race against the next pass. One file per
 // holder, so the claim of a second holder never replaces the marker of a live first one.
 const { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } = require('node:fs');
-const { join, win32 } = require('node:path');
+const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { ProfileError, statePath } = require('./profile.cjs');
 
@@ -80,7 +80,7 @@ function startIdentities(pids) {
     try {
       const script = `Get-Process -Id ${probe.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.StartTime) { '{0} {1}' -f $_.Id, $_.StartTime.ToUniversalTime().Ticks } } catch { } }`;
       // The absolute path of the system PowerShell: a bare name would be searched in the cwd first (a planted powershell.exe runs with the rights of the caller).
-      const powershell = win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      const powershell = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
       answered(spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout: 3000, windowsHide: true }), (text) => (/^\d+$/.test(text) ? `ticks:${text}` : null));
     } catch { /* no answer: the identities stay unknown */ }
   }
