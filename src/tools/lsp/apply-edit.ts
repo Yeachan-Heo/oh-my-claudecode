@@ -22,8 +22,8 @@ export function lspApplyEnabled(): boolean {
 export interface ApplyWorkspaceEditOptions {
   /** Edited files must resolve inside this directory (host path). */
   workspaceRoot: string;
-  /** Version the document was opened at, or undefined when it is not open. */
-  openVersion: (filePath: string) => number | undefined;
+  /** Text the server read for the document, or undefined when the server does not hold it open. */
+  openText: (filePath: string) => string | undefined;
 }
 
 export interface AppliedWorkspaceEdit {
@@ -41,7 +41,7 @@ interface TextEdit {
 /** Edit entries as the server sends them; resource operations carry `kind`. */
 interface DocumentChange {
   kind?: string;
-  textDocument?: { uri: string; version?: number | null };
+  textDocument?: { uri: string };
   edits?: TextEdit[];
 }
 
@@ -71,11 +71,8 @@ function pathOfUri(uri: string): string {
   }
 }
 
-/** Group edits by file. Both `changes` and `documentChanges` are read; the version is checked per document. */
-function groupEdits(
-  edit: WorkspaceEdit,
-  openVersion: ApplyWorkspaceEditOptions['openVersion'],
-): Map<string, TextEdit[]> {
+/** Group edits by file. Both `changes` and `documentChanges` are read. */
+function groupEdits(edit: WorkspaceEdit): Map<string, TextEdit[]> {
   const byPath = new Map<string, TextEdit[]>();
   const add = (path: string, edits: TextEdit[]): void => {
     byPath.set(path, [...(byPath.get(path) ?? []), ...edits]);
@@ -92,15 +89,7 @@ function groupEdits(
     if (!change.textDocument || !change.edits) {
       refuse('malformed document change');
     }
-    const path = pathOfUri(change.textDocument.uri);
-    const version = change.textDocument.version;
-    if (typeof version === 'number') {
-      const open = openVersion(path);
-      if (open !== undefined && open !== version) {
-        refuse(`document version ${version} differs from open version ${open}: ${path}`);
-      }
-    }
-    add(path, change.edits);
+    add(pathOfUri(change.textDocument.uri), change.edits);
   }
 
   return byPath;
@@ -153,7 +142,7 @@ function applyTextEdits(content: string, edits: TextEdit[], path: string): strin
   return out + content.slice(cursor);
 }
 
-function planFile(path: string, edits: TextEdit[], rootReal: string): PlannedFile {
+function planFile(path: string, edits: TextEdit[], rootReal: string, serverText: string | undefined): PlannedFile {
   if (!isInside(rootReal, resolve(path))) refuse(`outside workspace root: ${path}`);
   let real: string;
   try {
@@ -172,6 +161,8 @@ function planFile(path: string, edits: TextEdit[], rootReal: string): PlannedFil
   } catch {
     refuse(`not UTF-8: ${path}`);
   }
+  // The positions are the server's view of the file: they are valid only while the file still reads the same.
+  if (serverText !== undefined && serverText !== text) refuse(`changed since the language server read it: ${path}`);
 
   return {
     path: real,
@@ -193,9 +184,9 @@ export function applyWorkspaceEdit(
   const planned: PlannedFile[] = [];
   const seen = new Set<string>();
 
-  for (const [path, edits] of groupEdits(edit, options.openVersion)) {
+  for (const [path, edits] of groupEdits(edit)) {
     if (edits.length === 0) continue;
-    const file = planFile(path, edits, rootReal);
+    const file = planFile(path, edits, rootReal, options.openText(path));
     if (seen.has(file.path)) refuse(`two edits target the same file: ${file.path}`);
     seen.add(file.path);
     planned.push(file);

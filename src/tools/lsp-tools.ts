@@ -101,7 +101,7 @@ async function withLspClient<T>(
 async function applyEditToDisk(client: LspClient, edit: WorkspaceEdit): Promise<string> {
   const applied = applyWorkspaceEdit(edit, {
     workspaceRoot: client.rootDirectory,
-    openVersion: (filePath) => client.getOpenDocumentVersion(filePath),
+    openText: (filePath) => client.getOpenDocumentText(filePath),
   });
   for (const filePath of applied.files) {
     await client.closeDocument(filePath);
@@ -386,6 +386,8 @@ export const lspRenameTool: ToolDefinition<{
   handler: async (args) => {
     const { file, line, character, newName, apply } = args;
     return withLspClient(file, 'rename', async (client) => {
+      // The positions come from the server's copies of the documents: reload them so an edit made on disk is seen.
+      if (apply && lspApplyEnabled()) await client!.reloadOpenDocuments();
       const edit = await client!.rename(file, line - 1, character, newName);
       if (!edit) {
         return 'Rename failed or no edits returned';
@@ -428,6 +430,8 @@ export const lspReplaceSymbolTool: ToolDefinition<{
       };
     }
     return withLspClient(file, 'replace symbol', async (client) => {
+      // The outline comes from the server's copies of the documents: reload them so the ranges match the file on disk.
+      await client!.reloadOpenDocuments();
       const outline = flattenSymbols((await client!.documentSymbols(file)) ?? []);
       const matches = outline.filter((candidate) => candidate.name === symbol);
       if (matches.length === 0) {

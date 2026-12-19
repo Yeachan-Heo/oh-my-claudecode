@@ -915,6 +915,46 @@ While a group is enabled, the server sends one instructions line for it.
 
 The `binary` group analyzes a file with Ghidra. It needs a Ghidra install (`GHIDRA_INSTALL_DIR`), a JDK 17 or later and `pyghidra` for `python3`; `omc doctor binary` checks the three. `binary_open` analyzes a file and makes it the current binary; the other tools work on it. The Ghidra project files are kept in the OMC state directory (`state/binary`). `binary_edit` renames a function, comments an address or retypes a function return type. `binary_script` runs Python in Ghidra, and the read-only role guard refuses both writing tools.
 
+#### `binary_open`
+
+Analyze a binary with Ghidra and make it the current binary.
+
+```
+binary_open(path="firmware.bin")
+```
+
+#### `binary_list`
+
+List the functions, strings, imports or xrefs of the current binary.
+
+```
+binary_list(kind="functions")
+```
+
+#### `binary_get`
+
+Show the decompiled code (`view="decompile"`, the default) or the disassembly (`view="disasm"`) of one function.
+
+```
+binary_get(name="main", view="decompile")
+```
+
+#### `binary_edit`
+
+Rename a function, comment an address, or retype a function return type. Give exactly one of `rename`, `comment` or `retype`.
+
+```
+binary_edit(name="FUN_00101000", rename="parse_header")
+```
+
+#### `binary_script`
+
+Run Python in the Ghidra worker on the current binary. The script can change the project.
+
+```
+binary_script(code="print(currentProgram.getName())")
+```
+
 ## Disabling Tool Groups
 
 Set `OMC_DISABLE_TOOLS` to a comma-separated list of group names to hide those tools from the standalone MCP server and from the in-process server (`omcToolsServer`, `createOmcSession()`) when the server starts. Names are case-insensitive; unknown names are ignored.

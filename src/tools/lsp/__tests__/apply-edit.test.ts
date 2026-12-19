@@ -67,7 +67,7 @@ describe('applyWorkspaceEdit', () => {
       },
     };
 
-    const result = applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openVersion: noOpenDocuments });
+    const result = applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openText: noOpenDocuments });
 
     expect(result.files).toHaveLength(2);
     expect(result.edits).toBe(3);
@@ -85,7 +85,7 @@ describe('applyWorkspaceEdit', () => {
       }],
     };
 
-    applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openVersion: noOpenDocuments });
+    applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openText: noOpenDocuments });
 
     expect(readFileSync(a, 'utf-8')).toBe('let y = 1;\n');
   });
@@ -102,7 +102,7 @@ describe('applyWorkspaceEdit', () => {
       },
     };
 
-    expect(() => applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openVersion: noOpenDocuments }))
+    expect(() => applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openText: noOpenDocuments }))
       .toThrow(/refused: .*outside/);
     expect(readFileSync(a, 'utf-8')).toBe('foo\n');
     expect(readFileSync(x, 'utf-8')).toBe('foo\n');
@@ -110,7 +110,7 @@ describe('applyWorkspaceEdit', () => {
 
   it('refuses a path that does not exist under the root', () => {
     const missing = join('/etc', 'omc-lsp-apply-missing-x');
-    expect(() => applyWorkspaceEdit(edit(missing, [0, 0, 0, 1], 'x'), { workspaceRoot: root, openVersion: noOpenDocuments }))
+    expect(() => applyWorkspaceEdit(edit(missing, [0, 0, 0, 1], 'x'), { workspaceRoot: root, openText: noOpenDocuments }))
       .toThrow(/refused/);
   });
 
@@ -120,7 +120,7 @@ describe('applyWorkspaceEdit', () => {
     const link = join(root, 'link.ts');
     symlinkSync(target, link);
 
-    expect(() => applyWorkspaceEdit(edit(link, [0, 0, 0, 3], 'bar'), { workspaceRoot: root, openVersion: noOpenDocuments }))
+    expect(() => applyWorkspaceEdit(edit(link, [0, 0, 0, 3], 'bar'), { workspaceRoot: root, openText: noOpenDocuments }))
       .toThrow(/refused: .*outside/);
     expect(readFileSync(target, 'utf-8')).toBe('foo\n');
   });
@@ -128,7 +128,7 @@ describe('applyWorkspaceEdit', () => {
   it('refuses resource operations: create, rename and delete', () => {
     for (const kind of ['create', 'rename', 'delete']) {
       const workspaceEdit = { documentChanges: [{ kind, uri: uriOf(join(root, 'n.ts')) }] } as unknown as WorkspaceEdit;
-      expect(() => applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openVersion: noOpenDocuments }))
+      expect(() => applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openText: noOpenDocuments }))
         .toThrow(/refused: .*not supported/);
     }
   });
@@ -139,7 +139,7 @@ describe('applyWorkspaceEdit', () => {
     const bytes = Buffer.from([0x66, 0x6f, 0x6f, 0x20, 0x9c, 0x0a]);
     writeFileSync(a, bytes);
 
-    expect(() => applyWorkspaceEdit(edit(a, [0, 0, 0, 3], 'bar'), { workspaceRoot: root, openVersion: noOpenDocuments }))
+    expect(() => applyWorkspaceEdit(edit(a, [0, 0, 0, 3], 'bar'), { workspaceRoot: root, openText: noOpenDocuments }))
       .toThrow(/not UTF-8/);
     expect(readFileSync(a)).toEqual(bytes);
   });
@@ -156,31 +156,34 @@ describe('applyWorkspaceEdit', () => {
       },
     };
 
-    expect(() => applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openVersion: noOpenDocuments }))
+    expect(() => applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openText: noOpenDocuments }))
       .toThrow(/overlapping/);
     expect(readFileSync(a, 'utf-8')).toBe('abcdef\n');
   });
 
-  it('refuses a document version that differs from the open version', () => {
+  it('refuses a file that changed on disk after the server read it, and writes nothing', () => {
     const a = join(root, 'a.ts');
+    const b = join(root, 'b.ts');
     writeFileSync(a, 'foo\n');
-    const workspaceEdit: WorkspaceEdit = {
-      documentChanges: [{
-        textDocument: { uri: uriOf(a), version: 2 } as { uri: string },
-        edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: 'bar' }],
-      }],
-    };
+    writeFileSync(b, 'foo\n');
+    const serverCopies: Record<string, string> = { [a]: 'foo\n', [b]: 'old\n' };
 
-    expect(() => applyWorkspaceEdit(workspaceEdit, { workspaceRoot: root, openVersion: () => 1 }))
-      .toThrow(/version 2 differs from open version 1/);
+    expect(() => applyWorkspaceEdit({
+      changes: {
+        [uriOf(a)]: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: 'bar' }],
+        [uriOf(b)]: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } }, newText: 'bar' }],
+      },
+    }, { workspaceRoot: root, openText: (path) => serverCopies[path] }))
+      .toThrow(/refused: changed since the language server read it: .*b\.ts/);
     expect(readFileSync(a, 'utf-8')).toBe('foo\n');
+    expect(readFileSync(b, 'utf-8')).toBe('foo\n');
   });
 
   it('uses CRLF line boundaries for positions', () => {
     const a = join(root, 'a.ts');
     writeFileSync(a, 'one\r\nfoo\r\nthree\r\n');
 
-    applyWorkspaceEdit(edit(a, [1, 0, 1, 3], 'bar'), { workspaceRoot: root, openVersion: noOpenDocuments });
+    applyWorkspaceEdit(edit(a, [1, 0, 1, 3], 'bar'), { workspaceRoot: root, openText: noOpenDocuments });
 
     expect(readFileSync(a, 'utf-8')).toBe('one\r\nbar\r\nthree\r\n');
   });
@@ -190,7 +193,7 @@ describe('applyWorkspaceEdit', () => {
     writeFileSync(a, 'foo\n');
     chmodSync(a, 0o755);
 
-    applyWorkspaceEdit(edit(a, [0, 0, 0, 3], 'bar'), { workspaceRoot: root, openVersion: noOpenDocuments });
+    applyWorkspaceEdit(edit(a, [0, 0, 0, 3], 'bar'), { workspaceRoot: root, openText: noOpenDocuments });
 
     expect(readFileSync(a, 'utf-8')).toBe('bar\n');
     expect(statSync(a).mode & 0o777).toBe(0o755);
@@ -200,7 +203,7 @@ describe('applyWorkspaceEdit', () => {
     const a = join(root, 'a.ts');
     writeFileSync(a, 'foo\n');
 
-    const result = applyWorkspaceEdit({ changes: { [uriOf(a)]: [] } }, { workspaceRoot: root, openVersion: noOpenDocuments });
+    const result = applyWorkspaceEdit({ changes: { [uriOf(a)]: [] } }, { workspaceRoot: root, openText: noOpenDocuments });
 
     expect(result).toEqual({ files: [], edits: 0 });
     expect(readFileSync(a, 'utf-8')).toBe('foo\n');

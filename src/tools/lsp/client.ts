@@ -6,9 +6,9 @@
  */
 
 import { spawn, ChildProcess } from 'child_process';
-import { readFileSync, existsSync } from 'fs';
+import { readFileSync, existsSync, realpathSync } from 'fs';
 import { resolve, dirname, parse, join } from 'path';
-import { pathToFileURL } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import {
   resolveDevContainerContext,
   hostUriToContainerUri,
@@ -86,9 +86,19 @@ export function getLspRequestTimeout(
 /** Version the client sends with textDocument/didOpen. It never sends didChange. */
 const OPEN_DOCUMENT_VERSION = 1;
 
-/** Convert a file path to a valid file:// URI (cross-platform) */
+/**
+ * Convert a file path to a valid file:// URI (cross-platform). A symlink resolves to its real path, so one file has one
+ * document key whichever path the caller used to reach it.
+ */
 function fileUri(filePath: string): string {
-  return pathToFileURL(resolve(filePath)).href;
+  const absolute = resolve(filePath);
+  let real = absolute;
+  try {
+    real = realpathSync(absolute);
+  } catch {
+    // Not on disk (yet): keep the resolved path.
+  }
+  return pathToFileURL(real).href;
 }
 
 /**
@@ -254,6 +264,8 @@ export class LspClient {
   private notificationWaiterRejectors = new Set<(error: Error) => void>();
   private openDocuments = new Set<string>();
   private persistentDocuments = new Set<string>();
+  // Text sent with didOpen, by document key. The server answers from this copy until the document is closed or reloaded.
+  private openTexts = new Map<string, string>();
   private documentOpenPromises = new Map<string, Promise<void>>();
   private documentOperationTails = new Map<string, Promise<void>>();
   private documentQueueCancellation = createCancellationSignal();
@@ -836,9 +848,9 @@ export class LspClient {
     return this.workspaceRoot;
   }
 
-  /** Version sent with didOpen, or undefined when the document is not open. */
-  getOpenDocumentVersion(filePath: string): number | undefined {
-    return this.openDocuments.has(fileUri(filePath)) ? OPEN_DOCUMENT_VERSION : undefined;
+  /** Text the server read at didOpen, or undefined when the document is not open. */
+  getOpenDocumentText(filePath: string): string | undefined {
+    return this.openTexts.get(fileUri(filePath));
   }
 
   /**
@@ -897,6 +909,7 @@ export class LspClient {
 
     this.assertCurrentConnection(child, connectionGeneration);
     this.openDocuments.add(hostUri);
+    this.openTexts.set(hostUri, content);
 
     // Wait a bit for the server to process the document
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -930,7 +943,22 @@ export class LspClient {
     } finally {
       if (this.isCurrentConnection(child, connectionGeneration)) {
         this.openDocuments.delete(hostUri);
+        this.openTexts.delete(hostUri);
       }
+    }
+  }
+
+  /**
+   * Read every open document from disk again. Positions the server answers with come from its copy of a document, so a
+   * file edited since it was opened must be reloaded before those positions are used to write the file.
+   */
+  async reloadOpenDocuments(): Promise<void> {
+    for (const hostUri of [...this.openDocuments]) {
+      const filePath = fileURLToPath(hostUri);
+      await this.queueDocumentOperation(hostUri, async () => {
+        await this.closeTransientDocument(filePath);
+        if (existsSync(filePath)) await this.ensureDocumentOpen(filePath);
+      });
     }
   }
 
