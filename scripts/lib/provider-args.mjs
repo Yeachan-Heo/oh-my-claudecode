@@ -9,6 +9,7 @@ export const PROVIDER_BINARIES = {
   grok: 'grok',
   cursor: 'cursor-agent',
   muse: 'muse',
+  throng: 'throng',
 };
 
 /**
@@ -23,10 +24,14 @@ export const PROVIDER_BINARIES = {
  * - grok: `grok --prompt-file <file> --always-approve` (single-turn headless
  *   mode; grok's stdin is reserved for ACP JSON-RPC, never the prompt)
  * - cursor: `cursor-agent --print --force --trust --sandbox disabled <prompt>`
+ * - throng: `throng --mode plan -p -` (always read-only, prompt on stdin)
  * - muse: `muse exec --prompt-file <file> --approval-mode never --user-input-auto-resolve`
  *   (headless; preserves Muse's configured sandbox behavior)
  */
 export function buildProviderArgs(provider, prompt, { pipePromptViaStdin = false, promptFile, readOnly = false } = {}) {
+  if (provider === 'throng') {
+    return ['--mode', 'plan', '-p', '-'];
+  }
   if (provider === 'codex') {
     if (readOnly) {
       return ['exec', '--sandbox', 'read-only', pipePromptViaStdin ? '-' : prompt];
