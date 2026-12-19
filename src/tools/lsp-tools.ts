@@ -23,7 +23,9 @@ import {
   formatDiagnostics,
   formatCodeActions,
   formatWorkspaceEdit,
-  countEdits
+  countEdits,
+  DEFAULT_LSP_REQUEST_TIMEOUT_MS,
+  LSP_SERVERS
 } from './lsp/index.js';
 import { runDirectoryDiagnostics } from './diagnostics/index.js';
 import { isGroupedOutputEnabled } from './grouped-file-output.js';
@@ -510,19 +512,35 @@ export const lspLocalTools = [
 
 let daemonFallbackReported = false;
 
+/** The longest delay a timer accepts; a longer timeout would fire at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+
+/**
+ * Client-side bound for one routed call. A local call starts its server (up to the longest initialize timeout) and then makes one
+ * request, so the daemon call gets the same bound.
+ */
+function daemonCallTimeoutMs(): number {
+  const longestStart = Math.max(
+    DEFAULT_LSP_REQUEST_TIMEOUT_MS,
+    ...Object.values(LSP_SERVERS).map((server) => server.initializeTimeoutMs ?? 0),
+  );
+  return Math.min(longestStart + DEFAULT_LSP_REQUEST_TIMEOUT_MS, MAX_TIMER_MS);
+}
+
 /**
  * Sends a tool call to the shared LSP daemon. When the daemon is unavailable, the local handler answers
  * and one line on stderr says why (once per process).
  */
 function routeThroughDaemon<T extends { name: string; handler: (args: any) => Promise<LspToolResult> }>(tool: T): T {
   const localHandler = tool.handler;
+  const timeoutMs = daemonCallTimeoutMs();
   const routed = {
     ...tool,
     handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
       try {
         // Loaded on first use: the daemon's ensure module pulls in the session lock, which local tools do not need.
         const { callLspDaemon } = await import('./lsp/daemon/ensure.js');
-        return await callLspDaemon(tool.name, args, process.cwd());
+        return await callLspDaemon(tool.name, args, process.cwd(), timeoutMs);
       } catch (error) {
         if (!(error instanceof LspDaemonUnavailableError)) throw error;
         if (!daemonFallbackReported) {

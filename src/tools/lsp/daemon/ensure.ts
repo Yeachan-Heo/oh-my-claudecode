@@ -10,7 +10,7 @@ import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { getRuntimeDir } from '../../python-repl/paths.js';
 import { SessionLock, isProcessAlive } from '../../python-repl/session-lock.js';
-import { LspDaemonConnection, LspDaemonUnavailableError } from './client.js';
+import { LspDaemonConnection, LspDaemonUnavailableError, isLspDaemonEnabled } from './client.js';
 import { LSP_DAEMON_PROTOCOL_VERSION, type LspToolResult } from './protocol.js';
 
 /** How long a client waits for another client's start to finish. */
@@ -266,9 +266,9 @@ export class SharedLspDaemon {
   }
 
   /** Runs one LSP tool on the daemon. Throws LspDaemonUnavailableError when the daemon cannot be used. */
-  async call(tool: string, args: Record<string, unknown>, cwd: string): Promise<LspToolResult> {
+  async call(tool: string, args: Record<string, unknown>, cwd: string, timeoutMs?: number): Promise<LspToolResult> {
     const connection = await this.connect();
-    return connection.call(tool, args, { cwd });
+    return connection.call(tool, args, { cwd, timeoutMs });
   }
 
   /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
@@ -287,9 +287,20 @@ export class SharedLspDaemon {
 
 const sharedDaemon = new SharedLspDaemon(() => ({ paths: resolveLspDaemonPaths(), entryPath: resolveDaemonEntry() }));
 
-/** Runs one LSP tool on the shared daemon. Throws LspDaemonUnavailableError when the daemon cannot be used. */
-export function callLspDaemon(tool: string, args: Record<string, unknown>, cwd: string): Promise<LspToolResult> {
-  return sharedDaemon.call(tool, args, cwd);
+/**
+ * Runs one LSP tool on the shared daemon. Throws LspDaemonUnavailableError when OMC_LSP_DAEMON is not 1 or the daemon cannot be
+ * used. timeoutMs bounds the call on this side; without it the client default applies.
+ */
+export function callLspDaemon(
+  tool: string,
+  args: Record<string, unknown>,
+  cwd: string,
+  timeoutMs?: number,
+): Promise<LspToolResult> {
+  if (!isLspDaemonEnabled()) {
+    return Promise.reject(new LspDaemonUnavailableError('the shared LSP daemon is off: OMC_LSP_DAEMON is not 1'));
+  }
+  return sharedDaemon.call(tool, args, cwd, timeoutMs);
 }
 
 /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
