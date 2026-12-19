@@ -95,7 +95,7 @@ async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
   if (shouldSkipSubagentTracker(action)) {
-    if (agentPoolEnabled() || action === 'start') {
+    if (agentPoolEnabled() || (action === 'start' && process.env.OMC_PROVIDER_STATE_DIR)) {
       try {
         const data = JSON.parse(await readStdin());
         if (action === 'start') recordAgentRole(data);
