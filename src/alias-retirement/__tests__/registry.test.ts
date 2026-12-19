@@ -99,8 +99,8 @@ describe('alias-retirement registry', () => {
     // addition, not an alias retirement.
     // Raised 81 -> 83 canonical when statechart/ketchup-video shipped as
     // real skill directories; this is an addition, not an alias retirement.
-    // Raised 85 -> 88 canonical when accounts, handoff, and task-list shipped
-    // as real skill directories; these are additions, not alias retirements.
+    // Raised 87 -> 88 canonical when accounts (r2/kd-07) and task-list (#5629)
+    // shipped as real skill directories; additions, not alias retirements.
     const all = createBuiltinSkills();
     expect(all).toHaveLength(90);
     const canonical = all.filter((s) => !s.aliasOf);
