@@ -619,8 +619,8 @@ export async function sendTelegramDocument(
     // Every path that ends the upload stops the file read too, so a failed request does not leave the file open.
     const fileStream = createReadStream(input.filePath, { start: 0, end: size - 1 });
     let readBytes = 0;
-    fileStream.on("data", (chunk: Buffer) => {
-      readBytes += chunk.length;
+    fileStream.on("data", (chunk: Buffer | string) => {
+      readBytes += Buffer.byteLength(chunk);
     });
 
     req.on("error", (e) => {
