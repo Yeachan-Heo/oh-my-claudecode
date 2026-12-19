@@ -15,6 +15,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { type GhRunner } from '../../factory/map-ingest.js';
 
 export const FLEET_TAKEOVER_LABEL = 'omc:takeover';
@@ -28,6 +29,7 @@ const CONSECUTIVE_FAILURE_LIMIT = 3;
 /** Takeovers released by one sweep at most. */
 export const AUTO_RELEASE_LIMIT = 3;
 const DAY_MS = 24 * 3600_000;
+const STATE_LOCK_TIMEOUT_MS = 10_000;
 
 export const FLEET_VERDICTS = ['progress', 'waiting', 'ready', 'blocked', 'failed'] as const;
 export type FleetVerdict = (typeof FLEET_VERDICTS)[number];
@@ -117,6 +119,19 @@ function writeFleetState(stateDir: string, state: FleetState): void {
   atomicWriteJsonSync(statePath(stateDir), state);
 }
 
+/**
+ * Read, change and write the registry under one lock, so a write from another `omc fleet` process is not lost. The
+ * change must not wait on GitHub: callers do their gh calls outside it.
+ */
+function updateFleetState<T>(stateDir: string, update: (state: FleetState) => T): T {
+  return withFileLockSync(lockPathFor(statePath(stateDir)), () => {
+    const state = readFleetState(stateDir);
+    const result = update(state);
+    writeFleetState(stateDir, state);
+    return result;
+  }, { timeoutMs: STATE_LOCK_TIMEOUT_MS });
+}
+
 function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
@@ -190,13 +205,13 @@ export interface RoundInput {
  * the next record instead of losing the count.
  */
 export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEntry {
-  const state = readFleetState(ctx.stateDir);
   const key = prKey(input.repo, input.pr);
-  let entry = state.prs[key];
-  if (!entry) {
+  if (!readFleetState(ctx.stateDir).prs[key]) {
     ensureFleetLabels(ctx, input.repo);
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
-    entry = {
+  }
+  let entry = updateFleetState(ctx.stateDir, (state) => {
+    const previous: FleetEntry = state.prs[key] ?? {
       repo: input.repo,
       pr: input.pr,
       rounds: 0,
@@ -208,22 +223,24 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       needsHumanAt: null,
       releasedAt: null,
     };
-  }
-  entry = {
-    ...entry,
-    rounds: entry.rounds + 1,
-    lastRound: input.round,
-    lastVerdict: input.verdict,
-    consecutiveFailures: FAILURE_VERDICTS.has(input.verdict) ? entry.consecutiveFailures + 1 : 0,
-  };
-  state.prs[key] = entry;
-  writeFleetState(ctx.stateDir, state);
+    const next: FleetEntry = {
+      ...previous,
+      rounds: previous.rounds + 1,
+      lastRound: input.round,
+      lastVerdict: input.verdict,
+      consecutiveFailures: FAILURE_VERDICTS.has(input.verdict) ? previous.consecutiveFailures + 1 : 0,
+    };
+    state.prs[key] = next;
+    return next;
+  });
 
   const stopped = entry.rounds >= ctx.settings.maxRounds || entry.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
   if (entry.needsHumanAt === null && stopped) {
     entry = escalate(ctx, entry);
-    state.prs[key] = entry;
-    writeFleetState(ctx.stateDir, state);
+    const escalated = entry;
+    updateFleetState(ctx.stateDir, (state) => {
+      state.prs[key] = escalated;
+    });
   }
   return entry;
 }
@@ -343,8 +360,9 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
     run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
 
     const key = prKey(repo, candidate.pr);
-    state.prs[key] = { ...state.prs[key], takeover: false, releasedAt: iso(ctx.now) };
-    writeFleetState(ctx.stateDir, state);
+    updateFleetState(ctx.stateDir, (current) => {
+      current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
+    });
     released++;
     outcomes.push({ pr: candidate.pr, action: 'released', reason: 'stopped longer than the limit' });
   }
@@ -358,9 +376,8 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
  * before the rearm no longer count, so the next escalation comments again.
  */
 export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {
-  const state = readFleetState(ctx.stateDir);
   const key = prKey(repo, pr);
-  const entry = state.prs[key];
+  const entry = readFleetState(ctx.stateDir).prs[key];
   if (!entry) throw new FleetError(`no fleet record for ${key}`);
 
   const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
@@ -369,16 +386,17 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
   }
   editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
 
-  const rearmed: FleetEntry = {
-    ...entry,
-    rounds: 0,
-    consecutiveFailures: 0,
-    takeover: true,
-    armedAt: iso(ctx.now),
-    needsHumanAt: null,
-    releasedAt: null,
-  };
-  state.prs[key] = rearmed;
-  writeFleetState(ctx.stateDir, state);
-  return rearmed;
+  return updateFleetState(ctx.stateDir, (state) => {
+    const rearmed: FleetEntry = {
+      ...(state.prs[key] ?? entry),
+      rounds: 0,
+      consecutiveFailures: 0,
+      takeover: true,
+      armedAt: iso(ctx.now),
+      needsHumanAt: null,
+      releasedAt: null,
+    };
+    state.prs[key] = rearmed;
+    return rearmed;
+  });
 }

@@ -6,7 +6,7 @@
 import { execFileSync } from 'child_process';
 import { randomBytes } from 'crypto';
 import { existsSync, rmSync } from 'fs';
-import { join } from 'path';
+import { isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
@@ -42,6 +42,12 @@ export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
   state: 'running',
 };
 
+/** Whether `path` is strictly below `parent`. */
+function isInside(parent: string, path: string): boolean {
+  const rel = relative(parent, path);
+  return rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..';
+}
+
 function git(cwd: string, args: readonly string[]): string {
   try {
     return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER_BYTES, windowsHide: true }).trim();
@@ -76,7 +82,7 @@ function removeShadowRef(root: string, nativeRef: string): void {
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const root = repoToplevel(cwd);
   const registryPath = resolveOmcPath('state/sandbox/registry.json', root);
-  const sandboxesDir = 'sandboxes';
+  const sandboxesRoot = resolveOmcPath('sandboxes', root);
 
   const load = (): SandboxRegistry => readRegistry(registryPath);
   const save = (registry: SandboxRegistry): void => writeRegistry(registryPath, registry);
@@ -124,7 +130,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       if (!found) throw new SandboxError('snapshot_not_found', `unknown snapshot "${snapshotId}" (see: omc sandbox list)`);
 
       const branchIsolationId = randomBytes(6).toString('hex');
-      const location = resolveOmcPath(join(sandboxesDir, branchIsolationId), root);
+      const location = join(sandboxesRoot, branchIsolationId);
       git(root, ['worktree', 'add', '--detach', location, found.ref]);
 
       const achieved = 'filesystem_only' as const;
@@ -156,6 +162,10 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       const registry = load();
       const branch = registry.branches[branchIsolationId];
       if (!branch) return;
+      // The location comes from the registry file: never remove a path outside the sandboxes directory.
+      if (!isInside(sandboxesRoot, branch.location)) {
+        throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
+      }
       if (existsSync(branch.location)) {
         git(root, ['worktree', 'remove', '--force', branch.location]);
       } else {

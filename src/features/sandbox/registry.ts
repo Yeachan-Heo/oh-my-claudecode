@@ -14,7 +14,6 @@ import {
   type SandboxListing,
   type SandboxProviderId,
   type SandboxSnapshotDescriptor,
-  type SandboxState,
 } from './spi.js';
 
 export const PARENT_HOLDER = 'parent';
@@ -22,7 +21,7 @@ export const branchHolder = (branchIsolationId: string): string => `branch:${bra
 
 export interface SnapshotRecord {
   readonly provider_id: SandboxProviderId;
-  /** The provider's own handle for the snapshot: a commit id (local_worktree) or an image id (docker_oci). */
+  /** The provider's own handle for the snapshot: the commit id of the shadow checkpoint. */
   readonly native_ref: string;
   readonly descriptor: SandboxSnapshotDescriptor;
   holders: string[];
@@ -38,25 +37,17 @@ export interface BranchRecord {
   readonly achieved_fidelity: FidelityTier;
 }
 
-/** A sandbox that a provider tracks itself (docker_oci containers): its state is ours to keep. */
-export interface SandboxRecord {
-  readonly provider_id: SandboxProviderId;
-  state: SandboxState;
-}
-
 export interface SandboxRegistry {
   /** Keyed by the provider's native ref. */
   snapshots: Record<string, SnapshotRecord>;
   /** Keyed by branch_isolation_id. */
   branches: Record<string, BranchRecord>;
-  /** Keyed by sandbox_id. */
-  sandboxes: Record<string, SandboxRecord>;
 }
 
 export function readRegistry(path: string): SandboxRegistry {
-  if (!existsSync(path)) return { snapshots: {}, branches: {}, sandboxes: {} };
+  if (!existsSync(path)) return { snapshots: {}, branches: {} };
   const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<SandboxRegistry>;
-  return { snapshots: parsed.snapshots ?? {}, branches: parsed.branches ?? {}, sandboxes: parsed.sandboxes ?? {} };
+  return { snapshots: parsed.snapshots ?? {}, branches: parsed.branches ?? {} };
 }
 
 export function writeRegistry(path: string, registry: SandboxRegistry): void {

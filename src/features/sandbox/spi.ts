@@ -2,11 +2,11 @@
  * Provider-neutral sandbox snapshot and fork SPI.
  *
  * Record shapes, fidelity tiers, the quiescence rule (I1), the resume rule (I3) and the secret scrub (I5)
- * follow the loopx RFC provider-neutral-sandbox-snapshot-fork-spi-v0 (Apache-2.0). Providers (local_worktree,
- * docker_oci) live next to this file and only add what their backend can do.
+ * follow the loopx RFC provider-neutral-sandbox-snapshot-fork-spi-v0 (Apache-2.0). The local_worktree provider
+ * (local-worktree.ts) is the only one; a provider adds what its backend can do.
  */
 
-export type SandboxProviderId = 'local_worktree' | 'docker_oci';
+export type SandboxProviderId = 'local_worktree';
 
 /** Fidelity tiers, from the least to the most faithful. */
 export const FIDELITY_TIERS = [
@@ -47,7 +47,7 @@ export interface SandboxBranchHandle {
   readonly branch_isolation_id: string;
   readonly snapshot_id: string;
   readonly provider_id: SandboxProviderId;
-  /** Where the branch lives: a worktree path (local_worktree) or a container name (docker_oci). */
+  /** Where the branch lives: a worktree path. */
   readonly location: string;
   /** Egress policy the branch runs under, or null when the provider does not enforce one. */
   readonly egress_policy_id: string | null;
@@ -70,7 +70,7 @@ export type SandboxErrorCode =
   | 'unsupported_operation'
   | 'unknown_sandbox'
   | 'git_failed'
-  | 'docker_failed';
+  | 'unsafe_branch_location';
 
 export class SandboxError extends Error {
   constructor(readonly code: SandboxErrorCode, message: string) {

@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, statSync } from 'fs';
+import { lstatSync, realpathSync, statSync, type BigIntStats } from 'fs';
 import { dirname } from 'path';
 
 /**
@@ -60,6 +60,24 @@ function assertTrustedOwner(uid: bigint): void {
   }
 }
 
+/**
+ * The user's private group is the group whose gid is the user's uid (the layout `useradd -U` makes). Root has none.
+ */
+function isUserPrivateGroup(gid: bigint): boolean {
+  const uid = process.getuid?.();
+  return uid !== undefined && uid !== 0 && gid === BigInt(uid);
+}
+
+/**
+ * Whether a directory above the binary can be changed by someone else: writable by others, or writable by its group
+ * when that group is not the user's private group. A sticky directory is never refused.
+ */
+function isWritableAncestor(stat: BigIntStats): boolean {
+  if ((stat.mode & 0o1000n) !== 0n) return false;
+  if ((stat.mode & 0o002n) !== 0n) return true;
+  return (stat.mode & 0o020n) !== 0n && !isUserPrivateGroup(stat.gid);
+}
+
 function ancestorsOf(file: string): string[] {
   const dirs: string[] = [];
   for (let dir = dirname(file); ; dir = dirname(dir)) {
@@ -70,10 +88,13 @@ function ancestorsOf(file: string): string[] {
 
 /**
  * Attest the binary at `binaryPath`. The target is `realpathSync` of the path
- * (a symlink to an npm package is allowed). Every directory from the root down
- * to the target's parent must be a real directory owned by root or the current
- * user, and not writable by group or others unless it has the sticky bit.
- * Throws BinaryAttestationRefusedError with the refusal code.
+ * (a symlink to an npm package is allowed). The binary itself must not be
+ * writable by group or others. Every directory from the root down to the
+ * target's parent must be a real directory owned by root or the current user.
+ * Unless it has the sticky bit, such a directory must not be writable by others,
+ * and must not be writable by its group unless that group is the user's private
+ * group (see isUserPrivateGroup). Throws BinaryAttestationRefusedError with the
+ * refusal code.
  */
 export function attestBinary(binaryPath: string): WorkerBinaryAttestation {
   if (process.platform === 'win32') return { status: 'skipped_platform' };
@@ -88,7 +109,7 @@ export function attestBinary(binaryPath: string): WorkerBinaryAttestation {
     const stat = lstatSync(dir, { bigint: true });
     if (stat.isSymbolicLink()) refuse('ancestor_symlink');
     assertTrustedOwner(stat.uid);
-    if ((stat.mode & 0o022n) !== 0n && (stat.mode & 0o1000n) === 0n) refuse('ancestor_writable');
+    if (isWritableAncestor(stat)) refuse('ancestor_writable');
     chain.push({ path: dir, dev: stat.dev.toString(), ino: stat.ino.toString() });
   }
 

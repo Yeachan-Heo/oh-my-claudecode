@@ -3,10 +3,8 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createDockerOciProvider } from '../docker-oci.js';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../local-worktree.js';
 import { SandboxError, type FidelityTier, type SandboxHandle, type SandboxProvider } from '../spi.js';
-import { installFakeDocker } from './fake-docker.js';
 
 /** One provider with a sandbox ready to snapshot, and a tier above what it reaches. */
 interface Subject {
@@ -35,23 +33,6 @@ function localSubject(): Subject {
     // local_worktree reaches filesystem_only, so the next tier is out of reach with nothing to prepare.
     unreachable: { tier: 'filesystem_and_env', prepare: () => undefined },
     dispose: () => rmSync(repo, { recursive: true, force: true }),
-  };
-}
-
-function dockerSubject(): Subject {
-  const root = mkdtempSync(join(tmpdir(), 'omc-sandbox-conformance-docker-'));
-  const docker = installFakeDocker(root);
-  const provider = createDockerOciProvider(join(root, 'state', 'sandbox', 'registry.json'));
-  const handle = provider.attach('ctr');
-  return {
-    provider,
-    handle,
-    // Process tiers need a paused container first; docker reaches filesystem_and_env, so a process tier is out of reach.
-    unreachable: { tier: 'process_tree_quiesced', prepare: () => { provider.pause(handle); } },
-    dispose: () => {
-      docker.restore();
-      rmSync(root, { recursive: true, force: true });
-    },
   };
 }
 
@@ -138,4 +119,3 @@ function conformance(name: string, make: () => Subject): void {
 }
 
 conformance('local_worktree', localSubject);
-conformance('docker_oci', dockerSubject);
