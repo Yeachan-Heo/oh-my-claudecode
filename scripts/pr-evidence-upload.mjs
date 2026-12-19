@@ -116,7 +116,8 @@ function readEvidence(path, reviewed) {
   throw fail(EXIT.failed, `${name}: unsupported file type`);
 }
 
-// The cookie file holds one Cookie header line. Any permission broader than 0600 is refused; Windows has no POSIX mode bits to check.
+// The cookie file holds one line: the cookie pairs, or a copied `Cookie:` header line with its name. Any permission broader than 0600 is
+// refused; Windows has no POSIX mode bits to check.
 function readCookie(path) {
   if (!path) throw fail(EXIT.failed, `set ${COOKIE_FILE} to a file with the web session cookie`);
   let stats;
@@ -129,7 +130,7 @@ function readCookie(path) {
   if (process.platform !== 'win32' && (stats.mode & 0o177) !== 0) {
     throw fail(EXIT.cookieExposed, 'the cookie file must be readable and writable by its owner only (0600)');
   }
-  const cookie = readFileSync(path, 'utf8').trim();
+  const cookie = readFileSync(path, 'utf8').trim().replace(/^cookie:\s*/i, '');
   if (cookie === '' || /[\r\n]/.test(cookie)) throw fail(EXIT.failed, 'the cookie file must hold one non-empty line');
   return cookie;
 }

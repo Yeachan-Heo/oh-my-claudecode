@@ -34,11 +34,14 @@ const BLOCKING_NOTIFICATIONS = new Set([
   'agent_needs_input',
 ]);
 
+/** True inside a Herdr pane: HERDR_ENV=1 and a well-formed pane id. Does not look at the switch. */
+export function herdrInPane(env = process.env) {
+  return env.HERDR_ENV === '1' && PANE_ID_PATTERN.test(env.HERDR_PANE_ID ?? '');
+}
+
 /** Gate: OMC_HERDR_BRIDGE=1, inside a Herdr pane, with a well-formed pane id. */
 export function herdrBridgeEnabled(env = process.env) {
-  return env.OMC_HERDR_BRIDGE === '1'
-    && env.HERDR_ENV === '1'
-    && PANE_ID_PATTERN.test(env.HERDR_PANE_ID ?? '');
+  return env.OMC_HERDR_BRIDGE === '1' && herdrInPane(env);
 }
 
 /** Herdr semantic state for one OMC hook event. Unmapped events are `unknown`. */

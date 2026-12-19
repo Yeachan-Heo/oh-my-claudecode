@@ -141,7 +141,7 @@ function readCursor(file: string): string | null {
 }
 
 /**
- * Comments of an issue or pull request updated after the cursor. The cursor wins over --since; --since only starts
+ * Conversation comments of an issue (or of a pull request, through its /issues/<n> URL) updated after the cursor. The cursor wins over --since; --since only starts
  * the first run. The cursor moves to the newest reported comment and is saved after every run.
  */
 export async function githubReplyMonitor(options: {
@@ -154,7 +154,10 @@ export async function githubReplyMonitor(options: {
   const off = switchOffResult(env);
   if (off) return off;
   const ref = parseGithubIssueUrl(options.issueUrl);
-  if (!ref) return fail('monitor needs an https://github.com/<owner>/<repo>/issues/<n> or /pull/<n> URL');
+  if (!ref) return fail('monitor needs an https://github.com/<owner>/<repo>/issues/<n> URL');
+  if (new URL(options.issueUrl).pathname.split('/')[3] === 'pull') {
+    return fail('monitor reads issue comments only; pass the /issues/<n> URL of the same number (a pull request has conversation comments there, but its review comments and reviews are not read)');
+  }
   const cursorFile = join(connectorsRoot(env), 'cursors', `${ref.owner}__${ref.repo}__${ref.number}.json`);
   let since: string | null;
   try {
@@ -212,8 +215,9 @@ function readJsonFile(path: string): unknown {
 }
 
 /**
- * Records an owner consent and the draft in the audit log, when the consent scope covers the draft's channel and account.
- * Without a consent file nothing is recorded. OMC does not publish; the user or the channel tool does.
+ * Records the draft in the audit log, when the consent file names the draft's channel and account. Without a consent file
+ * nothing is recorded. The consent scope is copied into the audit entry but not checked against the draft, and the gate cannot
+ * tell who wrote the consent file. OMC does not publish; the user or the channel tool does.
  */
 export async function publishGate(options: {
   draftPath: string;
@@ -254,7 +258,7 @@ export async function publishGate(options: {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const audit = join(root, 'audit.jsonl');
   appendFileSync(audit, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
-  return ok(`Recorded consent and audit entry in ${audit}. OMC does not publish; the user or the channel tool does.\n`);
+  return ok(`Recorded the draft in ${audit}; the consent's channel and account matched, its scope is recorded but not checked. OMC does not publish; the user or the channel tool does.\n`);
 }
 
 export interface SourceMapRoute {

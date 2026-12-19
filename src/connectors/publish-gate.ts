@@ -1,6 +1,7 @@
 /**
- * Publish gate: OMC checks an owner consent with a scope and records the consent and the draft in the audit log.
- * OMC never publishes. The user or the channel tool publishes after the gate.
+ * Publish gate: records a draft in the audit log when an owner consent file names the draft's channel and account.
+ * It is a record and a consistency check, not enforcement. It does not evaluate the consent's scope or approval time,
+ * cannot tell who wrote the consent file, and cannot stop a publish made with another tool. OMC never publishes.
  *
  * Audit fields (body, account, time, source map, stop conditions) follow loopx value-connectors (Apache-2.0),
  * docs/agent-reach-ops-source-map.md (publish record and content-ops drafting rules).

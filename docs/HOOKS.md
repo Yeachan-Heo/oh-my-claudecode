@@ -1103,7 +1103,7 @@ With the switch on, the existing hooks report, each within a 250 ms budget:
 | PostToolUse | `post-tool-verifier.mjs` | `working` |
 | SessionStart | `session-start.mjs` | `idle` on `startup`, `resume` and `clear`; `working` on `compact` |
 | PermissionRequest | `permission-handler.mjs` | `blocked` for a Bash permission request that the user decides (the registered matcher is `Bash`); a command the handler auto-allows (`gh pr view`, `git status`, ...) reports nothing. Other permission prompts do not report `blocked` unless you register `herdr-report.mjs` on Notification (`permission_prompt`) |
-| Stop | `persistent-mode.mjs` | `working` when the Stop output blocks the stop, `idle` otherwise |
+| Stop | `persistent-mode.mjs` | `working` when persistent-mode's Stop output blocks the stop, `idle` otherwise. Other Stop hooks (`context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `code-simplifier.mjs`) can block the stop without this report, so the pane then shows `idle` until the next UserPromptSubmit or PostToolUse |
 | SessionEnd | `session-end.mjs` | release the pane when no workflow is active, `idle` otherwise |
 
 **Notification is not registered by default.** `scripts/herdr-report.mjs` reports a Notification (`blocked` for a permission or elicitation prompt, `idle` for an idle prompt). To use it, register it yourself on the Notification event, as with the model overlay. Each matching notification then starts one extra node process, so register it only if you want that report.

@@ -6,7 +6,7 @@ Load this file when a PR needs screenshots or logs as evidence. The upload is do
 
 ## Rules
 
-- Evidence files stay in an untracked directory of the project or in the OMC state directory. The script refuses any other location, a file under a dot directory of the project, and a symlink whose target leaves those places. Never commit screenshots, logs with secrets, cookies or tokens.
+- Evidence files stay in an untracked directory of the project or in the OMC state directory. The script refuses any other location, a file under a dot directory of the project unless it lies in the OMC state directory (the default one is `<project>/.omc`), and a symlink whose target leaves those places. Never commit screenshots, logs with secrets, cookies or tokens.
 - Attach files through the GitHub web upload only. Do not use GitHub Releases or any external file host.
 - The upload needs a logged-in github.com browser session. A token from `gh` is not enough: GitHub's attachment endpoints accept the web session cookie.
 - Text files (`.txt`, `.log`, `.md`, `.json`) are masked for secrets before they leave the machine.
@@ -16,7 +16,7 @@ Load this file when a PR needs screenshots or logs as evidence. The upload is do
 ## Switches and inputs
 
 - `OMC_PR_EVIDENCE_UPLOAD=1` turns the upload on. Without it the script prints a message and exits 2.
-- `OMC_GH_WEB_COOKIE_FILE` names a file holding one `Cookie:` header line of the session. The file must be readable and writable by its owner only (mode 0600). A broader mode exits 4.
+- `OMC_GH_WEB_COOKIE_FILE` names a file holding one line of the session cookies (`name=value; name=value`). A copied `Cookie:` header line, with its name, is accepted too. The file must be readable and writable by its owner only (mode 0600). A broader mode exits 4.
 
 ## Commands
 

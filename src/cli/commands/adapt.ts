@@ -10,11 +10,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  herdrBridgeEnabled,
+  herdrInPane,
   herdrSeqPath,
   readAuthority,
   resolveTrustedHerdrBin,
 } from '../../../scripts/lib/herdr-bridge.mjs';
+import { loadOpenClawConfigFile } from '../../openclaw/config.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 
@@ -74,7 +75,7 @@ function herdrReport(env: NodeJS.ProcessEnv, stateRoot: string): Record<string, 
     target: 'herdr',
     gate: env.OMC_HERDR_BRIDGE === '1' ? 'on' : 'off',
     env: {
-      inPane: herdrBridgeEnabled(env),
+      inPane: herdrInPane(env),
       paneId: env.HERDR_PANE_ID ?? null,
       socketPath,
       binPath,
@@ -87,12 +88,14 @@ function herdrReport(env: NodeJS.ProcessEnv, stateRoot: string): Record<string, 
 }
 
 function openclawReport(env: NodeJS.ProcessEnv): Record<string, unknown> {
-  const configPath = env.OMC_OPENCLAW_CONFIG?.trim() || join(getClaudeConfigDir(), 'omc_config.openclaw.json');
+  // Same path rule as src/openclaw/config.ts: the value is used as given, not trimmed.
+  const configPath = env.OMC_OPENCLAW_CONFIG || join(getClaudeConfigDir(), 'omc_config.openclaw.json');
   return {
     target: 'openclaw',
     gate: env.OMC_OPENCLAW === '1' ? 'on' : 'off',
     configPath,
     configPresent: existsSync(configPath),
+    configValid: loadOpenClawConfigFile(configPath) !== null,
     capabilities: CAPABILITIES.openclaw,
   };
 }
@@ -114,7 +117,7 @@ function doctorChecks(target: AdaptTarget, report: Record<string, unknown>, stat
   }
   return [
     { name: 'gate', ok: report.gate === 'on', detail: 'OMC_OPENCLAW=1' },
-    { name: 'config', ok: report.configPresent === true, detail: String(report.configPath) },
+    { name: 'config', ok: report.configValid === true, detail: `${String(report.configPath)}: valid JSON with enabled true, gateways and hooks` },
   ];
 }
 

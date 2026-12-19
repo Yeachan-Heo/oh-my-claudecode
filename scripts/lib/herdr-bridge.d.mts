@@ -1,6 +1,9 @@
 export const HERDR_BRIDGE_SOURCE: string;
 export const HERDR_BRIDGE_AGENT: string;
 
+/** True inside a Herdr pane: HERDR_ENV=1 and a well-formed pane id. The switch is not looked at. */
+export function herdrInPane(env?: Record<string, string | undefined>): boolean;
+
 /** True only inside a Herdr pane with OMC_HERDR_BRIDGE=1 and a well-formed pane id. */
 export function herdrBridgeEnabled(env?: Record<string, string | undefined>): boolean;
 

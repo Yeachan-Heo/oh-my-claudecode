@@ -19,6 +19,25 @@ const CONFIG_FILE = process.env.OMC_OPENCLAW_CONFIG
 let _cachedConfig: OpenClawConfig | undefined | null = null;
 
 /**
+ * Parse one OpenClaw config file. Returns null when the file is missing, is not valid JSON, or
+ * has enabled false or no gateways or hooks. The doctor check in `omc adapt` uses the same rule.
+ */
+export function loadOpenClawConfigFile(path: string): OpenClawConfig | null {
+  if (!existsSync(path)) return null;
+  try {
+    // An editor that saves "UTF-8 with BOM" keeps U+FEFF as the first character,
+    // which JSON.parse rejects.
+    const raw = JSON.parse(
+      stripLeadingUtf8Bom(readFileSync(path, "utf-8")),
+    ) as OpenClawConfig;
+    if (!raw.enabled || !raw.gateways || !raw.hooks) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Read and cache the OpenClaw configuration.
  *
  * Returns null when:
@@ -38,27 +57,9 @@ export function getOpenClawConfig(): OpenClawConfig | null {
     return _cachedConfig ?? null;
   }
 
-  if (!existsSync(CONFIG_FILE)) {
-    _cachedConfig = undefined;
-    return null;
-  }
-
-  try {
-    // An editor that saves "UTF-8 with BOM" keeps U+FEFF as the first character,
-    // which JSON.parse rejects.
-    const raw = JSON.parse(
-      stripLeadingUtf8Bom(readFileSync(CONFIG_FILE, "utf-8")),
-    ) as OpenClawConfig;
-    if (!raw.enabled || !raw.gateways || !raw.hooks) {
-      _cachedConfig = undefined;
-      return null;
-    }
-    _cachedConfig = raw;
-    return raw;
-  } catch {
-    _cachedConfig = undefined;
-    return null;
-  }
+  const config = loadOpenClawConfigFile(CONFIG_FILE);
+  _cachedConfig = config ?? undefined;
+  return config;
 }
 
 /**

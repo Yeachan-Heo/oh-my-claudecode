@@ -2,7 +2,7 @@
 
 ## Consent file
 
-Default path: `<OMC state root>/connectors/consent.json`, or `--consent <path>`. Written by the owner, not by an agent.
+Default path: `<OMC state root>/connectors/consent.json`, or `--consent <path>`. The owner writes it. The gate reads the file as given and cannot check who wrote it.
 
 ```json
 {
@@ -29,6 +29,8 @@ No consent file means publication is refused and nothing is recorded.
 ```
 
 The draft's channel and account must equal the consent's. A mismatch is refused.
+
+What is not checked: the consent `scope` is copied into the audit entry but not compared with the draft, `approved_at` is not compared with any time limit, and the consent is not bound to one draft. The gate is a record and a consistency check. It does not stop a publish made with another tool.
 
 ## Audit log
 
