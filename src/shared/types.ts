@@ -556,6 +556,9 @@ export const CLI_HOME_VARIABLE_BY_PROVIDER: Partial<Record<TeamRoleProvider, str
   codex: 'CODEX_HOME',
 };
 
+/** Id of a `team.accounts` entry: 1 to 64 letters, digits, `_` or `-`, starting with a letter or digit. */
+export const TEAM_CLI_ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
 /** A CLI account: its id and the home directory of that CLI. */
 export interface TeamCliAccount {
   id: string;

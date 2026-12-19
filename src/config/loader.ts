@@ -22,6 +22,7 @@ import {
   CANONICAL_TEAM_ROLES,
   CLI_HOME_VARIABLE_BY_PROVIDER,
   KNOWN_AGENT_NAMES,
+  TEAM_CLI_ACCOUNT_ID,
 } from "../shared/types.js";
 import { getConfigDir } from "../utils/paths.js";
 import { parseJsonc } from "../utils/jsonc.js";
@@ -526,7 +527,6 @@ const REASONING_EFFORT_BY_PROVIDER: Record<string, Set<string>> = {
   grok: new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
 };
 
-const TEAM_ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const TEAM_ACCOUNT_FIELDS = new Set(["id", "type", "key"]);
 
 /** Validates `team.accounts` (CLI accounts) and returns their ids. */
@@ -547,7 +547,7 @@ function validateTeamAccounts(accounts: unknown): Set<string> {
         throw new Error(`[OMC] ${at}.${key}: field is not allowed (allowed: id, type, key)`);
       }
     }
-    if (typeof account.id !== "string" || !TEAM_ACCOUNT_ID.test(account.id)) {
+    if (typeof account.id !== "string" || !TEAM_CLI_ACCOUNT_ID.test(account.id)) {
       throw new Error(`[OMC] ${at}.id: must be an id of 1 to 64 letters, digits, _ or -`);
     }
     if (ids.has(account.id)) {
@@ -896,6 +896,17 @@ function parseTeamRoleOverridesFromEnv(): Record<string, TeamRoleAssignmentSpec>
   }
 }
 
+/**
+ * `team.accounts` names credential directories that become a worker's CODEX_HOME. The project file is part of the
+ * repository, so only the user config may define accounts.
+ */
+function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
+  const team = (projectConfig as Record<string, unknown>).team;
+  if (team && typeof team === "object" && (team as Record<string, unknown>).accounts !== undefined) {
+    throw new Error("[OMC] project team.accounts: not allowed in .claude/omc.jsonc; define CLI accounts in the user config");
+  }
+}
+
 export function loadConfig(workingDirectory?: string): PluginConfig {
   const paths = getConfigPaths(workingDirectory);
 
@@ -913,6 +924,7 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   const projectConfig = loadJsoncFile(paths.project);
   if (projectConfig) {
     validateAutopilotWorkflows(projectConfig, "project");
+    rejectProjectTeamAccounts(projectConfig);
     config = deepMerge(config, projectConfig);
   }
 

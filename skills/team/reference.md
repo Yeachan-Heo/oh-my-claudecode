@@ -115,7 +115,7 @@ User-friendly aliases normalize via `normalizeDelegationRole()` — e.g. `review
 }
 ```
 
-Each entry takes exactly `id`, `type` (`"cli"`), and `key.dir`. `dir` must be an absolute path; `~` is not expanded. Ids are unique and use letters, digits, `_` or `-`.
+Each entry takes exactly `id`, `type` (`"cli"`), and `key.dir`. `dir` must be an absolute path; `~` is not expanded. Ids are unique and use letters, digits, `_` or `-`. Only the user config (`~/.config/claude-omc/config.jsonc`) may define `team.accounts`; a `team.accounts` key in the project file `.claude/omc.jsonc` fails with an error. A role in either file may name an account defined in the user config.
 
 `orchestrator` is pinned to `claude`; only `model` is user-configurable. Any other key on `orchestrator` is rejected by the validator.
 
