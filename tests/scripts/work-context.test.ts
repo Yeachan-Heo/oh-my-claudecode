@@ -1,10 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
-import { detectWorkContext, writeWorkContextMode } from '../../scripts/lib/work-context.mjs';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import {
+  detectWorkContext,
+  scanProjectFiles,
+  workContextNoteFor,
+  writeWorkContextMode,
+} from '../../scripts/lib/work-context.mjs';
 
 const REPORT_PROMPT = 'Napisz raport badawczy z podsumowaniem literatury';
 
@@ -84,11 +89,100 @@ describe('detectWorkContext', () => {
         explicit_override: false,
         knowledge_terms: [],
         dev_terms: [],
+        files_scanned: true,
         manifests: [],
         doc_files: 0,
         code_files: 0,
       },
     });
+  });
+
+  it('lists the project files only when they can decide: the prompt terms tie and no mode is explicit', () => {
+    const files = vi.fn(() => ['package.json']);
+    detectWorkContext({ prompt: 'summarize the interviews', files, state: 'auto' });
+    detectWorkContext({ prompt: 'fix the failing test', files, state: 'knowledge' });
+    expect(files).not.toHaveBeenCalled();
+
+    const tied = detectWorkContext({ prompt: '', files, state: 'auto' });
+    expect(files).toHaveBeenCalledTimes(1);
+    expect(tied.signals.files_scanned).toBe(true);
+    expect(tied.signals.manifests).toEqual(['package.json']);
+  });
+});
+
+describe('scanProjectFiles', () => {
+  const scanRoots: string[] = [];
+  const tree = (files: Record<string, string>): string => {
+    const root = mkdtempSync(join(tmpdir(), 'work-context-scan-'));
+    scanRoots.push(root);
+    for (const [name, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, name)), { recursive: true });
+      writeFileSync(join(root, name), content);
+    }
+    return root;
+  };
+  afterAll(() => {
+    for (const root of scanRoots) rmSync(root, { recursive: true, force: true });
+  });
+
+  it('lists the root files before a large subdirectory can use up the limit', () => {
+    const many: Record<string, string> = { 'package.json': '{}' };
+    for (let index = 0; index < 510; index += 1) many[`docs/note-${index}.md`] = '';
+    const files = scanProjectFiles(tree(many));
+    expect(files).toContain('package.json');
+    expect(files).toHaveLength(500);
+  });
+
+  it('skips dot directories and node_modules, and goes two directory levels down', () => {
+    const files = scanProjectFiles(
+      tree({
+        'top.md': '',
+        '.git/config': '',
+        'node_modules/pkg/index.js': '',
+        'a/b/shallow.md': '',
+        'a/b/c/deep.md': '',
+      }),
+    );
+    expect(files.sort()).toEqual(['a/b/shallow.md', 'top.md']);
+  });
+});
+
+describe('workContextNoteFor', () => {
+  const noteRoots: string[] = [];
+  const omcRoot = (): string => {
+    const root = mkdtempSync(join(tmpdir(), 'work-context-note-'));
+    noteRoots.push(root);
+    return root;
+  };
+  afterAll(() => {
+    for (const root of noteRoots) rmSync(root, { recursive: true, force: true });
+  });
+
+  const knowledge = (): ReturnType<typeof detectWorkContext> =>
+    detectWorkContext({ prompt: 'summarize the interviews', files: [], state: 'auto' });
+  const devHigh = (): ReturnType<typeof detectWorkContext> =>
+    detectWorkContext({ prompt: 'fix the failing test in the api endpoint', files: [], state: 'auto' });
+  const lowConfidence = (): ReturnType<typeof detectWorkContext> => detectWorkContext({ files: [], state: 'auto' });
+
+  it('does not repeat the note after a low-confidence prompt between two knowledge prompts', () => {
+    const root = omcRoot();
+    expect(workContextNoteFor(root, 'session-a', knowledge())).toContain(NOTE_START);
+    expect(workContextNoteFor(root, 'session-a', lowConfidence())).toBe('');
+    expect(workContextNoteFor(root, 'session-a', knowledge())).toBe('');
+  });
+
+  it('gives the note again after a confident dev reading in the same session', () => {
+    const root = omcRoot();
+    expect(workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
+    expect(workContextNoteFor(root, 'session-b', devHigh())).toBe('');
+    expect(workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
+  });
+
+  it('gives the note on every due prompt without a valid session id, and records nothing', () => {
+    const root = omcRoot();
+    expect(workContextNoteFor(root, '', knowledge())).toContain(NOTE_START);
+    expect(workContextNoteFor(root, '../escape', knowledge())).toContain(NOTE_START);
+    expect(existsSync(join(root, 'state'))).toBe(false);
   });
 });
 
@@ -170,4 +264,29 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
     expect(runKeywordHook(cwd, 'hello there', 'session-stored', ON)).toContain(NOTE_START);
   });
+
+  it('reads a project of document files only as knowledge when the prompt does not decide', () => {
+    const cwd = projectWith({ 'notes/a.md': '', 'notes/b.docx': '' });
+    expect(runKeywordHook(cwd, 'hello there', 'session-docs-only', ON)).toContain(NOTE_START);
+  });
+
+  it('reads a project with a package manifest as dev, even with markdown files', () => {
+    const cwd = projectWith({ 'package.json': '{}', 'docs/a.md': '', 'docs/b.md': '' });
+    expect(runKeywordHook(cwd, 'hello there', 'session-manifest', ON)).not.toContain(NOTE_START);
+  });
+
+  it('gives no note for a document project while the switch is off', () => {
+    const cwd = projectWith({ 'notes/a.md': '', 'notes/b.docx': '' });
+    expect(runKeywordHook(cwd, 'hello there', 'session-docs-off')).not.toContain(NOTE_START);
+  });
 });
+
+/** A git project with the given files (relative paths) written into it. */
+function projectWith(files: Record<string, string>): string {
+  const cwd = fixtureProject();
+  for (const [name, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(cwd, name)), { recursive: true });
+    writeFileSync(join(cwd, name), content);
+  }
+  return cwd;
+}

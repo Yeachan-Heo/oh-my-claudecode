@@ -86,6 +86,40 @@ describe('omc km', () => {
     expect(errors[0]).toContain('[OMC] Failed to update the work context mode');
   });
 
+  it('wires on, off, auto and status in the root program to the stored mode', async () => {
+    const previousSkipParse = process.env.OMC_CLI_SKIP_PARSE;
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    vi.stubEnv('OMC_STATE_DIR', stateDir);
+    vi.stubEnv('OMC_KNOWLEDGE_MODE', '1');
+    vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    try {
+      vi.resetModules();
+      const { buildProgram } = await import('../index.js');
+      const program = buildProgram();
+      const km = program.commands.find((command) => command.name() === 'km');
+      expect(km?.commands.map((command) => command.name())).toEqual(['on', 'off', 'auto', 'status']);
+
+      for (const [action, mode] of [
+        ['on', 'knowledge'],
+        ['off', 'dev'],
+        ['auto', 'auto'],
+      ] as const) {
+        await program.parseAsync(['node', 'omc', 'km', action], { from: 'node' });
+        expect(exit).toHaveBeenLastCalledWith(0);
+        expect(storedMode()).toBe(mode);
+      }
+
+      await program.parseAsync(['node', 'omc', 'km', 'status'], { from: 'node' });
+      expect(printed).toContain('mode: auto');
+      expect(printed).toContain('switch OMC_KNOWLEDGE_MODE: on');
+    } finally {
+      vi.unstubAllEnvs();
+      if (previousSkipParse === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
+      else process.env.OMC_CLI_SKIP_PARSE = previousSkipParse;
+    }
+  });
+
   it('on tells the user when the switch that enables the hook note is not set', () => {
     expect(kmCommand('on', { cwd: dir, env: env() })).toBe(0);
     expect(printed).toContain('OMC_KNOWLEDGE_MODE=1 is not set: the work context note stays off until it is.');

@@ -93,6 +93,35 @@ describe('omc docs export', () => {
     expect(args[args.indexOf('--pdf-engine') + 1]).toBe('typst');
   });
 
+  it('uses xelatex as the pdf engine when only xelatex is on PATH', async () => {
+    writeExecutable(bin, 'xelatex', FAKE_TOOL);
+
+    const code = await docsExportCommand('a.md', { to: 'pdf', out: 'a.pdf' });
+
+    expect(code).toBe(0);
+    const args = recordedArgs();
+    expect(args[args.indexOf('--pdf-engine') + 1]).toBe('xelatex');
+  });
+
+  it('passes --reference-doc to pandoc for docx, and refuses it for pdf and md without calling pandoc', async () => {
+    writeFileSync(join(cwd, 'brand.docx'), 'style');
+    expect(await docsExportCommand('a.md', { to: 'docx', out: 'a.docx', referenceDoc: 'brand.docx' })).toBe(0);
+    const args = recordedArgs();
+    expect(args[args.indexOf('--reference-doc') + 1]).toBe('brand.docx');
+
+    rmSync(join(bin, 'args.txt'));
+    expect(await docsExportCommand('a.md', { to: 'pdf', out: 'a.pdf', referenceDoc: 'brand.docx' })).toBe(1);
+    expect(await docsExportCommand('a.md', { to: 'md', out: 'b.md', referenceDoc: 'brand.docx' })).toBe(1);
+    expect(existsSync(join(bin, 'args.txt'))).toBe(false);
+  });
+
+  it('exits 1 when the reference document does not exist, without calling pandoc', async () => {
+    const code = await docsExportCommand('a.md', { to: 'docx', out: 'a.docx', referenceDoc: 'missing.docx' });
+
+    expect(code).toBe(1);
+    expect(existsSync(join(bin, 'args.txt'))).toBe(false);
+  });
+
   it('exits 2 with install instructions when pandoc is missing', async () => {
     process.env.PATH = join(work, 'empty');
     mkdirSync(join(work, 'empty'));
@@ -192,5 +221,35 @@ describe('omc docs export', () => {
     const message = vi.mocked(console.error).mock.calls.map((call) => call.join(' ')).join('\n');
     expect(message).toContain('pandoc failed: bad input');
     expect(existsSync(join(cwd, 'a.pptx'))).toBe(false);
+  });
+});
+
+describe('omc docs export through the root program', () => {
+  it('passes --to, --out, --reference-doc and --force from the command line to the export', async () => {
+    const previousSkipParse = process.env.OMC_CLI_SKIP_PARSE;
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    try {
+      // The program is imported with the real PATH; the fake pandoc is put on PATH only for the export.
+      process.env.PATH = realPath;
+      vi.resetModules();
+      const { buildProgram } = await import('../index.js');
+      writeFileSync(join(cwd, 'brand.docx'), 'style');
+      writeFileSync(join(cwd, 'a.docx'), 'original bytes');
+      process.env.PATH = bin;
+
+      await buildProgram().parseAsync(
+        ['node', 'omc', 'docs', 'export', 'a.md', '--to', 'docx', '--out', 'a.docx', '--reference-doc', 'brand.docx', '--force'],
+        { from: 'node' },
+      );
+
+      expect(exit).toHaveBeenCalledWith(0);
+      const args = recordedArgs();
+      expect(args[args.indexOf('--reference-doc') + 1]).toBe('brand.docx');
+      expect(readFileSync(join(cwd, 'a.docx'), 'utf8')).toBe('fake');
+    } finally {
+      if (previousSkipParse === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
+      else process.env.OMC_CLI_SKIP_PARSE = previousSkipParse;
+    }
   });
 });

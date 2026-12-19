@@ -17,7 +17,9 @@ export interface WorkContextSignals {
   knowledge_terms: string[];
   /** The distinct words of the prompt that match a dev term. */
   dev_terms: string[];
-  /** Root-level package manager files found among the files. */
+  /** False when the project files were not listed: an explicit mode, or a prompt that decided on its own. */
+  files_scanned: boolean;
+  /** Root-level package manager files found among the files (none when the files were not listed). */
   manifests: string[];
   doc_files: number;
   code_files: number;
@@ -32,8 +34,11 @@ export interface WorkContextResult {
 export interface DetectWorkContextInput {
   /** The prompt text. Matching ignores case. */
   prompt?: string;
-  /** Project file paths relative to the project root. */
-  files?: readonly string[];
+  /**
+   * Project file paths relative to the project root, or a function that returns them. The function is called only when
+   * the files can decide: no explicit mode, and the prompt terms tie.
+   */
+  files?: readonly string[] | (() => readonly string[]);
   /** The stored mode. */
   state?: WorkContextMode;
   /** A mode from the caller; it wins over state when it is dev or knowledge. */
@@ -50,7 +55,7 @@ export function detectWorkContext(input?: DetectWorkContextInput): WorkContextRe
 /** The state file of the stored mode: <omcRoot>/state/work-context.json. */
 export function workContextStatePath(omcRoot: string): string;
 
-/** The stored mode. A missing, unreadable or unknown file reads as auto. */
+/** The stored mode. A missing, unreadable, non-regular or unknown file reads as auto. */
 export function readWorkContextMode(omcRoot: string): WorkContextMode;
 
 /** Store the mode atomically. Throws when the mode is unknown or the file cannot be written. */
@@ -60,14 +65,16 @@ export function writeWorkContextMode(omcRoot: string, mode: WorkContextMode): vo
 export const KNOWLEDGE_WORK_NOTE: string;
 
 /**
- * Project file paths relative to the project root, with forward slashes. Two directory levels at most, at most `limit`
- * files; dot directories and node_modules are skipped. A directory that cannot be read contributes nothing.
+ * Project file paths relative to the project root, with forward slashes. Breadth first, so root files come first; two
+ * directory levels at most; at most `limit` files and 200 directories read. Dot directories and node_modules are skipped.
+ * A directory that cannot be read contributes nothing.
  */
 export function scanProjectFiles(directory: string, limit?: number): string[];
 
 /**
  * The hook note with its trailing blank line, or '' when none is due: the result is knowledge with high or medium
- * confidence, and the session has not had the note since the context last changed. Records the last result in
- * <omcRoot>/state/sessions/<sessionId>/work-context-seen.json when the session id is valid.
+ * confidence, and the session has not had the note since the context last changed. Records the last confident result
+ * (knowledge, or other for a dev reading) in <omcRoot>/state/sessions/<sessionId>/work-context-seen.json when the session
+ * id is valid. A low-confidence result leaves the record unchanged.
  */
 export function workContextNoteFor(omcRoot: string, sessionId: string | undefined, result: WorkContextResult): string;
