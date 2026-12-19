@@ -5,9 +5,10 @@
  * packages/coding-agent/src/session-import/service.ts (importCodexSessions).
  */
 import { closeSync, openSync, readdirSync, readSync, statSync } from 'fs';
-import { basename, join, parse, resolve } from 'path';
+import { basename, dirname, join, parse, resolve } from 'path';
 import { homedir } from 'os';
 import { buildCurrentProjectTargets } from '../session-history-search/index.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 
 export interface DiscoveredSession {
   path: string;
@@ -70,11 +71,21 @@ export function discoverCodexSessions(cwd: string, codexHome: string = codexHome
   return found.sort((a, b) => b.mtime - a.mtime).map(({ mtime: _mtime, ...entry }) => entry);
 }
 
+/**
+ * A session transcript: a `.jsonl` directly inside a project directory under `<claudeDir>/projects`.
+ * Subagent logs (nested, or `agent-*.jsonl` at the root) and stray `.json` files are not sessions.
+ */
+function isProjectSessionFile(filePath: string, projectsDir: string): boolean {
+  const name = basename(filePath);
+  return name.endsWith('.jsonl') && !name.startsWith('agent-') && dirname(dirname(filePath)) === projectsDir;
+}
+
 /** Claude Code transcripts of the current project, newest first. */
 export function discoverClaudeSessions(cwd: string): DiscoveredSession[] {
   const current = resolve(cwd);
+  const projectsDir = join(getClaudeConfigDir(), 'projects');
   return buildCurrentProjectTargets(current)
-    .filter((target) => target.sourceType === 'project-transcript')
+    .filter((target) => target.sourceType === 'project-transcript' && isProjectSessionFile(target.filePath, projectsDir))
     .map((target) => {
       const mtime = statSync(target.filePath).mtimeMs;
       return {
