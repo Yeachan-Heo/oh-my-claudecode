@@ -1,5 +1,6 @@
-import { realpathSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { deliverToChannelInbox } from '../../features/ai-comments/channel-inbox.js';
 import { deliverToTmuxPane, startAiCommentWatch } from '../../features/ai-comments/watch.js';
@@ -23,7 +24,9 @@ export function watchCommand(): Command {
 
   watch
     .command('comments')
-    .description('Send AI!, AI? and AI comments from repo files to a session (requires OMC_WATCH=1)')
+    .description(
+      'Send AI!, AI? and AI comments from repo files to a session (requires OMC_WATCH=1). Changed files are read even when git pull, checkout or merge brought them in, so their AI comments are sent too.',
+    )
     .option('--sink <sink>', 'delivery sink: tmux or channel (channel requires OMC_CHANNEL=1)', 'tmux')
     .option('--pane <id>', 'tmux pane id, for example %3 (default: the current pane)')
     .option('--print-mcp-config', 'print the .mcp.json entry for the omc-channel server (requires OMC_CHANNEL=1)')
@@ -37,7 +40,13 @@ function runWatchComments(options: WatchCommentsOptions): void {
     if (!requireEnv('OMC_CHANNEL', 'omc watch comments --print-mcp-config is off. Set OMC_CHANNEL=1 to enable it.')) {
       return;
     }
-    console.log(JSON.stringify(channelMcpConfig(), null, 2));
+    const config = channelMcpConfig(runningModuleDir());
+    if (config === null) {
+      console.error('The omc-channel bundle (bridge/channel-mcp.cjs) is missing from this installation.');
+      process.exitCode = 1;
+      return;
+    }
+    console.log(JSON.stringify(config, null, 2));
     return;
   }
 
@@ -86,8 +95,25 @@ function requireEnv(name: string, message: string): boolean {
   return false;
 }
 
-/** The .mcp.json entry for the omc-channel server bundle that sits next to the running CLI. */
-function channelMcpConfig(): { mcpServers: Record<string, { command: string; args: string[] }> } {
-  const bundle = join(dirname(realpathSync(process.argv[1])), 'channel-mcp.cjs');
+/** Directory of the running module: __dirname in the esbuild bundle (bridge/cli.cjs), the file URL in dist/ and src/. */
+function runningModuleDir(): string {
+  return typeof __dirname !== 'undefined' ? __dirname : dirname(fileURLToPath(import.meta.url));
+}
+
+/**
+ * The .mcp.json entry for the omc-channel server, or null when its bundle is missing. The bundle is
+ * bridge/channel-mcp.cjs of the package: beside the module in the esbuild bundle, and in the bridge/ of an
+ * ancestor from dist/ or src/. argv[1] is the bin shim (bin/oh-my-claudecode.js), so it is not used.
+ */
+export function channelMcpConfig(
+  moduleDir: string,
+): { mcpServers: Record<string, { command: string; args: string[] }> } | null {
+  const bundle = [
+    join(moduleDir, 'channel-mcp.cjs'),
+    join(moduleDir, '..', 'bridge', 'channel-mcp.cjs'),
+    join(moduleDir, '..', '..', 'bridge', 'channel-mcp.cjs'),
+    join(moduleDir, '..', '..', '..', 'bridge', 'channel-mcp.cjs'),
+  ].find((path) => existsSync(path));
+  if (bundle === undefined) return null;
   return { mcpServers: { 'omc-channel': { command: process.execPath, args: [bundle] } } };
 }

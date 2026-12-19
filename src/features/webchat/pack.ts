@@ -8,21 +8,12 @@
  * from the package root, the same way the ask command finds its scripts.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { type AdvisorInputLib, loadAdvisorInput } from './advisor-input.js';
 import { WebchatError } from './types.js';
 
-const ADVISOR_INPUT_SCRIPT = join('scripts', 'provider', 'lib', 'advisor-input.cjs');
 const DEFAULT_MAP_BYTES = 8000;
-
-interface AdvisorInputLib {
-  verifyPath(raw: string, base: string, options: { env: NodeJS.ProcessEnv }): { real?: string; refusal?: string };
-  redactPatterns(text: string): string;
-  caps(env: NodeJS.ProcessEnv): { input: number };
-}
 
 export const WEBCHAT_HEADER = [
   'You change the repository below. Answer only with file blocks, in one of these two forms.',
@@ -30,25 +21,6 @@ export const WEBCHAT_HEADER = [
   'Edit: a line with the path, then one or more sections. A section is the line `<<<<<<< SEARCH`, the exact existing text, the line `=======`, the new text and the line `>>>>>>> REPLACE`. The existing text must occur exactly once in the file. The sections may stand in a fenced block or without one.',
   'Change only the files under EDITABLE FILES. The READ-ONLY files are context. Never write absolute paths, `..`, or paths under .git, .claude or .omc.',
 ].join('\n');
-
-let advisorInput: AdvisorInputLib | null = null;
-
-function packageRoot(): string {
-  // The CommonJS bundle (bridge/cli.cjs) has __dirname; source and dist use import.meta.url.
-  const here = typeof __dirname !== 'undefined' ? __dirname : dirname(fileURLToPath(import.meta.url));
-  for (const up of [join(here, '..'), join(here, '..', '..'), join(here, '..', '..', '..')]) {
-    if (existsSync(join(up, ADVISOR_INPUT_SCRIPT))) return up;
-  }
-  throw new WebchatError(`${ADVISOR_INPUT_SCRIPT} is missing from the package`);
-}
-
-function loadAdvisorInput(): AdvisorInputLib {
-  if (advisorInput === null) {
-    const script = join(packageRoot(), ADVISOR_INPUT_SCRIPT);
-    advisorInput = createRequire(script)(script) as AdvisorInputLib;
-  }
-  return advisorInput;
-}
 
 export interface WebchatPackOptions {
   /** Repository root (the git top level). Every listed path is checked against it. */

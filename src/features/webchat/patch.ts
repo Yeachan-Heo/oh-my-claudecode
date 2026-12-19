@@ -15,6 +15,7 @@ import { closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicReplaceUserFileSync, atomicWriteFileSync, type UserFileSnapshot } from '../../lib/atomic-write.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
+import { loadAdvisorInput } from './advisor-input.js';
 import { WebchatError } from './types.js';
 
 const FENCE = /^(`{3,})/;
@@ -22,7 +23,6 @@ const PATH_LINE = /^[A-Za-z0-9._@+\-/]+$/;
 const SEARCH_MARKER = '<<<<<<< SEARCH';
 const DIVIDER = '=======';
 const REPLACE_MARKER = '>>>>>>> REPLACE';
-const PROTECTED_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 
 export interface WebchatEdit {
   search: string;
@@ -164,9 +164,9 @@ function checkedTarget(root: string, realRoot: string, path: string): string {
     throw refuse(path, 'it is outside the repository');
   }
   const parts = rel.split(sep);
-  if (parts.some((part) => PROTECTED_COMPONENTS.has(part))) {
-    throw refuse(path, '.git, .claude and .omc are not editable');
-  }
+  // The same name rules as the copy path (verifyPath): protected components, key files and credential patterns.
+  const refusal = loadAdvisorInput().writeRefusal(path, parts.join('/'));
+  if (refusal !== null) throw refuse(path, refusal);
   let current = root;
   for (const part of parts) {
     current = join(current, part);

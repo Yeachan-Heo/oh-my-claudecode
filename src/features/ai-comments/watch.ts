@@ -8,6 +8,9 @@ import { type AiComment, buildAiCommentPrompt, detectAiComments } from './detect
 const MAX_FILE_BYTES = 1024 * 1024;
 const IGNORED_DIRS = new Set(['.git', 'node_modules']);
 
+/** The keys of the comments delivered so far, by file. */
+type Delivered = Map<string, Set<string>>;
+
 /** One batch for a sink: the prompt and the first comment that triggered it. */
 export interface AiCommentDelivery {
   prompt: string;
@@ -30,16 +33,17 @@ export interface AiCommentWatchHandle {
 }
 
 /**
- * Watches the repository and sends each new `AI!` and `AI?` comment once.
- * Notes in the same file travel with it as context. A comment is recorded as
- * sent only after `deliver` succeeds.
+ * Watches the repository and sends each new `AI!` and `AI?` comment once. A comment that is still in its
+ * file is not sent again when its line moves. A comment that has left its file is forgotten, so the same
+ * comment written again is sent again. Notes in the same file travel with it as context. A comment is
+ * recorded as sent only after `deliver` succeeds.
  */
 export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWatchHandle {
   const { root, deliver } = options;
   const debounceMs = options.debounceMs ?? 300;
   const omcRel = relative(root, options.omcRoot);
   const statePath = join(options.omcRoot, 'state', 'watch', 'sent.json');
-  const sent = loadSent(statePath);
+  const delivered = loadDelivered(statePath);
   const changed = new Set<string>();
   let timer: NodeJS.Timeout | undefined;
 
@@ -48,7 +52,12 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
     const files = [...changed];
     changed.clear();
     for (const file of files) {
-      processFile(root, omcRel, file, sent, deliver, statePath);
+      try {
+        processFile(root, omcRel, file, delivered, deliver, statePath);
+      } catch (error) {
+        // A file that cannot be read now must not end the watch.
+        console.error(`omc watch comments: ${file}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   };
 
@@ -57,6 +66,9 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
     changed.add(name.toString());
     if (timer) clearTimeout(timer);
     timer = setTimeout(flush, debounceMs);
+  });
+  watcher.on('error', (error) => {
+    console.error(`omc watch comments: ${error.message}`);
   });
 
   return {
@@ -79,13 +91,48 @@ function processFile(
   root: string,
   omcRel: string,
   rel: string,
-  sent: Set<string>,
+  delivered: Delivered,
   deliver: (delivery: AiCommentDelivery) => boolean,
   statePath: string,
 ): void {
   if (rel.split(/[\\/]/).some((segment) => IGNORED_DIRS.has(segment))) return;
   if (isUnder(rel, omcRel)) return;
 
+  const content = readWatchedFile(root, rel);
+  if (content === null) {
+    // Deleted, ignored, binary or too large: it holds no comment to send, so its record is dropped.
+    if (delivered.delete(rel)) saveDelivered(statePath, delivered);
+    return;
+  }
+
+  const comments = detectAiComments(rel, content);
+  const actions = keyComments(rel, comments).filter(({ comment }) => comment.kind !== 'note');
+  const present = new Set(actions.map(({ key }) => key));
+  const known = delivered.get(rel) ?? new Set<string>();
+  let recordChanged = false;
+  for (const key of known) {
+    if (!present.has(key)) {
+      known.delete(key);
+      recordChanged = true;
+    }
+  }
+
+  const fresh = actions.filter(({ key }) => !known.has(key));
+  if (fresh.length > 0) {
+    const prompt = buildAiCommentPrompt([{ file: rel, content, comments }]);
+    if (deliver({ prompt, trigger: fresh[0].comment })) {
+      for (const { key } of fresh) known.add(key);
+      recordChanged = true;
+    }
+  }
+
+  if (known.size > 0) delivered.set(rel, known);
+  else delivered.delete(rel);
+  if (recordChanged) saveDelivered(statePath, delivered);
+}
+
+/** The text of a file to read for comments, or null when it holds none: missing, ignored, binary or too large. */
+function readWatchedFile(root: string, rel: string): string | null {
   let size: number;
   let isFile: boolean;
   try {
@@ -93,23 +140,14 @@ function processFile(
     size = stats.size;
     isFile = stats.isFile();
   } catch {
-    return; // deleted before it was read
+    return null; // deleted before it was read
   }
-  if (!isFile || size > MAX_FILE_BYTES) return;
-  if (isGitIgnored(root, rel)) return;
+  if (!isFile || size > MAX_FILE_BYTES) return null;
+  if (isGitIgnored(root, rel)) return null;
 
   const bytes = readFileSync(join(root, rel));
-  if (bytes.includes(0)) return; // binary file
-  const content = bytes.toString('utf8');
-
-  const comments = detectAiComments(rel, content);
-  const fresh = comments.filter((comment) => comment.kind !== 'note' && !sent.has(keyOf(comment)));
-  if (fresh.length === 0) return;
-
-  const prompt = buildAiCommentPrompt([{ file: rel, content, comments }]);
-  if (!deliver({ prompt, trigger: fresh[0] })) return;
-  for (const comment of fresh) sent.add(keyOf(comment));
-  saveSent(statePath, sent);
+  if (bytes.includes(0)) return null; // binary file
+  return bytes.toString('utf8');
 }
 
 function isUnder(rel: string, dir: string): boolean {
@@ -122,23 +160,37 @@ function isGitIgnored(root: string, rel: string): boolean {
   return result.status === 0;
 }
 
-function keyOf(comment: AiComment): string {
-  return createHash('sha256')
-    .update(`${comment.file}\n${comment.line}\n${comment.text}`)
-    .digest('hex')
-    .slice(0, 16);
+/**
+ * Each comment with its key. The key is the file, the text and the occurrence of that text in the file,
+ * not the line, so a comment keeps its key when lines move above it.
+ */
+function keyComments(file: string, comments: readonly AiComment[]): Array<{ key: string; comment: AiComment }> {
+  const occurrences = new Map<string, number>();
+  return comments.map((comment) => {
+    const occurrence = occurrences.get(comment.text) ?? 0;
+    occurrences.set(comment.text, occurrence + 1);
+    const key = createHash('sha256').update(`${file}\n${comment.text}\n${occurrence}`).digest('hex').slice(0, 16);
+    return { key, comment };
+  });
 }
 
-function loadSent(statePath: string): Set<string> {
+function loadDelivered(statePath: string): Delivered {
   try {
     const parsed: unknown = JSON.parse(readFileSync(statePath, 'utf8'));
-    return new Set(Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : []);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return new Map();
+    return new Map(
+      Object.entries(parsed).map(([file, keys]): [string, Set<string>] => [
+        file,
+        new Set(Array.isArray(keys) ? keys.filter((key): key is string => typeof key === 'string') : []),
+      ]),
+    );
   } catch {
-    return new Set();
+    return new Map();
   }
 }
 
-function saveSent(statePath: string, sent: Set<string>): void {
+function saveDelivered(statePath: string, delivered: Delivered): void {
   mkdirSync(dirname(statePath), { recursive: true, mode: 0o700 });
-  writeFileSync(statePath, JSON.stringify([...sent]), { mode: 0o600 });
+  const record = Object.fromEntries([...delivered].map(([file, keys]): [string, string[]] => [file, [...keys]]));
+  writeFileSync(statePath, JSON.stringify(record), { mode: 0o600 });
 }

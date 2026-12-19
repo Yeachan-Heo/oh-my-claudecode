@@ -48,10 +48,21 @@ function caps(env) {
 // The credential patterns of the Bash guard for file paths (the same function the guard uses; built from the running
 // session configuration in the environment).
 const credentialPatterns = (env = process.env) => guardConfig(env).fileCredentials;
-// Components refused under the worktree (like the file guard); key files: .env and variants (.env, .env.name),
-// certificates and PEM keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name).
+// Components refused under the worktree (like the file guard), compared case-insensitively: macOS and Windows file systems
+// treat .GIT and .git as one directory. Key files: .env and variants (.env, .env.name), certificates and PEM keys (*.pem),
+// OpenSSH keys (id_rsa and id_rsa.name), also case-insensitive for the same reason.
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
-const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
+const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/i;
+const CREDENTIAL_REFUSAL = 'credential pattern (login of the host, copies of the session settings, provider key and profile files)';
+const COMPONENT_REFUSAL = 'component .git, .claude or .omc (shared repository state and session configuration)';
+const KEY_REFUSAL = 'key file (.env*, *.pem, id_rsa*)';
+const credentialRefusal = (raw, env) => (credentialPatterns(env).some((re) => re.test(raw)) ? CREDENTIAL_REFUSAL : null);
+// The refusal of a path relative to the worktree (slash-separated) by its components and file name; null when allowed.
+function locationRefusal(rel) {
+  if (rel.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x.toLowerCase()))) return COMPONENT_REFUSAL;
+  if (KEY_NAME_PATTERN.test(basename(rel))) return KEY_REFUSAL;
+  return null;
+}
 const UNDER_DIRECTORY = (path, directory) => { const s = String(path).replace(/\/+$/, ''); const k = String(directory).replace(/\/+$/, ''); return s === k || s.startsWith(`${k}/`); };
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
@@ -61,17 +72,24 @@ const MARKER_RESERVE = 64;
 // Fail-closed: a path that cannot be resolved, is inaccessible or is outside the base is a refusal. Returns { real } or
 // { refusal: reason }.
 function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env } = {}) {
-  if (credentialPatterns(env).some((re) => re.test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  const credential = credentialRefusal(raw, env);
+  if (credential) return { refusal: credential };
   const absolute = isAbsolute(raw) ? raw : join(base, raw);
   let real;
   try { real = realpathFn(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
   let baseReal;
   try { baseReal = realpathFn(base); } catch { return { refusal: 'base directory inaccessible' }; }
   if (!UNDER_DIRECTORY(real, baseReal)) return { refusal: `outside the worktree (${base})` };
-  const rel = relative(baseReal, real);
-  if (rel.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(basename(rel))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
+  const location = locationRefusal(relative(baseReal, real));
+  if (location) return { refusal: location };
   return { real };
+}
+
+// The refusal of a path that an answer may write: the name rules of verifyPath, for a path that may not exist yet (so there
+// is no realpath). rel is the slash-separated path relative to the worktree; the caller refuses symbolic links and paths
+// outside it. Returns the refusal reason, or null when the path may be written.
+function writeRefusal(raw, rel, env = process.env) {
+  return credentialRefusal(raw, env) ?? locationRefusal(rel);
 }
 
 // Question fields: a line `NAME: text` starts a field only when NAME is one of the template fields (TEMPLATE); other
@@ -484,4 +502,4 @@ function compareDiffHash({ base, diffBase = 'HEAD', startHash, startHead = null,
   return false;
 }
 
-module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };
+module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns };
