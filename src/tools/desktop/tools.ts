@@ -21,18 +21,27 @@ const actSchema = {
   action: z
     .enum(['invoke', 'focus', 'set_text', 'click', 'key'])
     .describe(
-      'invoke: default action of the element. focus: give it keyboard focus. set_text: replace the text of an editable field (needs focus). click: pointer click at its centre. key: send keys to the focused window.',
+      'invoke: default action of the element. focus: give it keyboard focus. set_text: replace the text of an editable field (needs focus). click: pointer click at its centre, on the screen. key: send keys to the focused window.',
     ),
   text: z.string().max(4000).optional().describe('Text for set_text.'),
   keys: z.string().max(200).optional().describe('Keys for key, in xdotool syntax, for example "ctrl+s".'),
   foreground: z
     .boolean()
     .optional()
-    .describe('Raise the window before acting. Default false: the action runs in the background when the system allows it.'),
+    .describe(
+      'Raise the window before acting. Default: true for click and key, which act on the screen; false for invoke, focus and set_text, which run in the background when the system allows it.',
+    ),
 };
 
-/** A tree whose JSON is larger than this is refused before the engine stores it, so one observation stays within a result a client takes. */
-const MAX_SNAPSHOT_BYTES = 512 * 1024;
+/**
+ * An observation whose JSON is larger than this is refused, and its tree is not kept as a base. This is the tool's own cap:
+ * a client may refuse a smaller result, and the error does not say how to narrow the observation.
+ */
+const MAX_RESULT_BYTES = 512 * 1024;
+
+/** The note on click and key: they act on the screen, so the target is not checked against the element. */
+const SCREEN_ACTION_NOTE =
+  'click and key act on the screen, not on the element: the input goes to whatever is at that point or to the focused window. The window was asked to take focus only when foreground is true.';
 
 export interface DesktopToolDeps {
   /** Returns the backend for one call. Throws DesktopError(backend_unavailable) when the system has none. */
@@ -82,17 +91,19 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
   const observe: ToolDefinition<typeof observeSchema> = {
     name: 'desktop_observe',
     description:
-      'Reads the accessibility tree of a desktop window (Linux X11, AT-SPI). The first call, or a call after a change the tree cannot be diffed for, returns mode "full" with a reason. Later calls return mode "diff" with only the changed elements, or mode "no_change". Elements with an action, or focusable or editable, carry a token; pass it to desktop_act. A text longer than 1000 characters is cut: its element carries textTruncated: true and textDigest of the whole text. A tree of more than 2000 nodes, or a helper that did not finish, gives complete:false: that tree has no tokens and is no base for a diff. A tree over 512 KiB is refused with error too_large.',
+      'Reads the accessibility tree of a desktop window (Linux X11, AT-SPI). The first call, or a call after a change the tree cannot be diffed for, returns mode "full" with a reason. Later calls return mode "diff" with only the changed elements, or mode "no_change". Elements with an action, or focusable or editable, carry a token; pass it to desktop_act. A text longer than 1000 characters, or a name longer than 200, is cut: its element carries textTruncated or nameTruncated, and a digest of the whole value. A tree of more than 2000 nodes, or one whose child could not be read, gives complete:false: that tree has no tokens and is no base for a diff. A helper that does not finish in 10 s is an error backend_unavailable with the message "did not finish", not a tree. An observation over 512 KiB is refused with error too_large.',
     category: TOOL_CATEGORIES.DESKTOP,
     annotations: { readOnlyHint: true, openWorldHint: false },
     schema: observeSchema,
     handler: async (args) => {
       try {
-        const snapshot = await deps.backend().snapshot(args.window);
-        if (Buffer.byteLength(JSON.stringify(snapshot.nodes)) > MAX_SNAPSHOT_BYTES) {
+          const result = deps.engine.observe(args.window, await deps.backend().snapshot(args.window));
+        const body = JSON.stringify(result);
+        if (Buffer.byteLength(body) > MAX_RESULT_BYTES) {
+          deps.engine.forget(args.window);
           return text({ error: 'too_large', message: 'The window has too much accessibility data for one observation.' }, true);
         }
-        return text(deps.engine.observe(args.window, snapshot));
+        return text(body);
       } catch (error) {
         return errorResult(error);
       }
@@ -102,7 +113,7 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
   const act: ToolDefinition<typeof actSchema> = {
     name: 'desktop_act',
     description:
-      'Acts on one element named by a token from desktop_observe. The token is checked against the last observation of its window: an element that was removed or changed since then is refused with error "element_stale" before anything is sent. An element is identified by its position in the tree, so an element that moves into the position of the observed one, with the same content, is not refused; the helper checks the role and name again when the action runs. key sends keys to the focused window and is not tied to the token element. Returns a short confirmation, not an observation; call desktop_observe to see the result.',
+      'Acts on one element named by a token from desktop_observe. The token is checked against the last observation of its window: an element that was removed or changed since then is refused with error "element_stale" before anything is sent. An element is identified by its position in the tree, so an element that moves into the position of the observed one, with the same content, is not refused; the helper checks the role and name again when the action runs. key sends keys to the focused window and is not tied to the token element. An action that does not finish in 10 s is an error action_unknown: it may have been applied, so observe before repeating it. Returns a short confirmation, not an observation; call desktop_observe to see the result.',
     category: TOOL_CATEGORIES.DESKTOP,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     schema: actSchema,
@@ -111,14 +122,16 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
         const action = toDesktopAction(args);
         if (typeof action === 'string') return text({ error: 'invalid_arguments', message: action }, true);
         const resolved = deps.engine.resolveToken(args.token);
+        const screen = args.action === 'click' || args.action === 'key';
         await deps.backend().act({
           identity: resolved.identity,
           role: resolved.role,
           name: resolved.name,
+          ...(resolved.nameDigest !== undefined ? { nameDigest: resolved.nameDigest } : {}),
           action,
-          foreground: args.foreground ?? false,
+          foreground: args.foreground ?? screen,
         });
-        return text({ ok: true, action: args.action });
+        return text({ ok: true, action: args.action, ...(screen ? { note: SCREEN_ACTION_NOTE } : {}) });
       } catch (error) {
         return errorResult(error);
       }

@@ -17,7 +17,12 @@ export interface SnapshotNode {
   /** Identity of the parent node; null for a direct child of the window. */
   parent: NativeIdentity | null;
   role: string;
+  /** The name, cut to the helper's per-node limit when it is longer. */
   name: string;
+  /** True when the helper cut the name to its per-node limit. */
+  nameTruncated?: boolean;
+  /** Digest of the whole name, sent with a cut name so that a change past the cut is visible. */
+  nameDigest?: string;
   text?: string;
   /** True when the helper cut the text to its per-node limit. */
   textTruncated?: boolean;
@@ -48,6 +53,8 @@ export interface ActRequest {
   name: string;
   action: DesktopAction;
   foreground: boolean;
+  /** Digest of the whole name when the observation cut it: the helper compares the full name through it. */
+  nameDigest?: string;
 }
 
 export interface DesktopBackend {
@@ -63,6 +70,7 @@ export const DESKTOP_ERROR_CODES = [
   'no_focused_text_input',
   'target_ambiguous',
   'backend_unavailable',
+  'action_unknown',
 ] as const;
 
 export type DesktopErrorCode = (typeof DESKTOP_ERROR_CODES)[number];

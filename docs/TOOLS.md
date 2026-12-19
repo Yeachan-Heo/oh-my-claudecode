@@ -20,6 +20,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Wiki](#wiki) — Persistent project knowledge pages
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
+- [Desktop](#desktop) — Read a desktop window and act on its elements (opt-in with `OMC_DESKTOP=1`, Linux X11)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
@@ -818,6 +819,32 @@ Without `id`, lists the saved results. With `id`, returns `limit` characters (de
 agent_result()
 agent_result(id="<agent_id>", offset=4000)
 agent_result(id="<agent_id>", query="items.0.n")
+```
+
+---
+
+## Desktop
+
+Reads a desktop window through the accessibility tree and acts on one element of it. Registered only when `OMC_DESKTOP=1` is set when the MCP server starts. Linux with X11 only: it needs python3-gi, gir1.2-atspi-2.0 and AT-SPI enabled, and `xdotool` for `click` and `key`.
+
+Tools: `desktop_observe` and `desktop_act`.
+
+- `desktop_observe(window)` reads the tree of a top-level window by its title. The first call, or a call the tree cannot be diffed for, returns `mode: "full"` with a `reason`; later calls return `mode: "diff"` with the changed elements, or `mode: "no_change"`. An element with an action, or focusable or editable, carries a `token`.
+- `desktop_act(token, action, text?, keys?, foreground?)` acts on the element of a token from the last observation of its window. `action` is `invoke`, `focus`, `set_text` (needs `text`), `click` or `key` (needs `keys`, in xdotool syntax). A token of an element that was removed or changed is refused with `element_stale` before anything is sent.
+
+Limits:
+
+- An element is identified by its position in the tree (the application and the index path), not by an object id. A token stays valid while the content at its position is unchanged, so an element that moves into the position of a removed one is acted on. `desktop_act` checks the role and the name again when it runs.
+- A text longer than 1000 characters, or a name longer than 200, is cut. The element then carries `textTruncated` or `nameTruncated` and a digest of the whole value.
+- A window of more than 2000 nodes, or one whose child could not be read, gives `complete: false`: that tree has no tokens and is no base for a diff.
+- An observation over 512 KiB is refused with `too_large`.
+- A helper that does not finish in 10 s is `backend_unavailable`. An action that does not finish in 10 s is `action_unknown`: it may have been applied, so observe before repeating it.
+- `click` and `key` act on the screen, not on the element. The input goes to whatever is at that point or to the focused window. They raise the window of the element by default (`foreground: true`); `invoke`, `focus` and `set_text` do not, unless `foreground` is set.
+
+```
+desktop_observe(window="Notes")
+desktop_act(token="<token>", action="set_text", text="hello")
+desktop_act(token="<token>", action="key", keys="ctrl+s")
 ```
 
 ---

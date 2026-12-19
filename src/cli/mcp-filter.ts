@@ -33,7 +33,11 @@ export function mcpFilterCommand(): Command {
       }
       let matcher;
       try {
-        matcher = loadMcpPayloadFilterMatcher({ candidates, env: process.env });
+        matcher = loadMcpPayloadFilterMatcher({
+          candidates,
+          env: process.env,
+          onNotice: (message) => console.error(`mcp-filter: ${message}`),
+        });
       } catch (error) {
         console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
         process.exitCode = 2;

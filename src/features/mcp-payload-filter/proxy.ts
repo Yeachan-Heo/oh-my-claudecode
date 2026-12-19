@@ -117,6 +117,19 @@ function exitCodeOf(code: number | null, signal: NodeJS.Signals | null): number 
 }
 
 /**
+ * The line that reports a server command which could not be started. On Windows a command such as npx is a .cmd shim, and
+ * Node does not start a shim without cmd.exe: the line then says how to name the executable.
+ */
+export function startFailureNotice(command: string, error: NodeJS.ErrnoException, platform: NodeJS.Platform): string {
+  const notice = `mcp-filter: cannot start ${command}: ${error.message}`;
+  const shim = (error.code === 'ENOENT' || error.code === 'EINVAL') && !/\.exe$/i.test(command);
+  if (platform === 'win32' && shim) {
+    return `${notice}. On Windows, a command such as npx is a .cmd shim: give the full path of its executable, or run it as "cmd /c <command>".`;
+  }
+  return notice;
+}
+
+/**
  * Runs the server command behind the proxy and resolves with the exit code:
  * the server's own code, 128 + signal number when it died from a signal, 127 or
  * 126 when it could not be started.
@@ -170,7 +183,7 @@ export function runMcpPayloadFilterProxy(options: McpPayloadFilterProxyOptions):
     child.stderr.pipe(options.errorOutput, { end: false });
 
     child.on('error', (error: NodeJS.ErrnoException) => {
-      options.errorOutput.write(`mcp-filter: cannot start ${options.command}: ${error.message}\n`);
+      options.errorOutput.write(`${startFailureNotice(options.command, error, process.platform)}\n`);
       finish(error.code === 'ENOENT' ? 127 : 126);
     });
     child.on('close', (code, signal) => finish(exitCodeOf(code, signal)));

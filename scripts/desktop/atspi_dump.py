@@ -3,7 +3,8 @@
 #
 # Commands:
 #   dump  {"window": title}                      -> {"root", "complete", "nodes"}: the tree of one top-level window
-#   act   {"identity", "role", "name", "action"} -> {"ok": true}: one action on one element, after a role and name check
+#   act   {"identity", "role", "name", "nameDigest", "action", "foreground"} -> {"ok": true}: one action on one element,
+#         after a role and name check (the name is compared through nameDigest when the dump cut it)
 #
 # On failure the exit code is 1 and stdout is {"error": code, "message": text}; codes: element_stale, write_not_applied,
 # no_focused_text_input, target_ambiguous, backend_unavailable.
@@ -19,6 +20,7 @@ import subprocess
 import sys
 
 MAX_NODES = 2000
+NAME_LIMIT = 200
 TEXT_LIMIT = 1000
 TEXT_BUDGET = 100000
 STATES = ("showing", "focusable", "focused", "enabled", "editable")
@@ -96,6 +98,22 @@ def _actions(acc):
     return [action.get_name(index) for index in range(action.get_n_actions())]
 
 
+def _digest(value):
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def _name(acc, node, budget):
+    # Adds "name" to the node with the same bounds as a text: at most NAME_LIMIT characters and at most the budget left.
+    # A cut name gets "name_truncated" and "name_digest", the digest of the whole name. Returns the budget left.
+    name = acc.get_name() or ""
+    keep = min(len(name), NAME_LIMIT, budget)
+    node["name"] = name[:keep]
+    if keep < len(name):
+        node["name_truncated"] = True
+        node["name_digest"] = _digest(name)
+    return budget - keep
+
+
 def _text(acc, node, budget):
     # Adds "text" to the node: at most TEXT_LIMIT characters and at most the budget left in the dump. A cut text gets
     # "text_truncated" and "text_digest", the digest of the whole text, so a change past the cut is visible. Nodes
@@ -108,8 +126,7 @@ def _text(acc, node, budget):
     node["text"] = text.get_text(0, keep)
     if keep < count:
         node["text_truncated"] = True
-        whole = text.get_text(0, count)
-        node["text_digest"] = hashlib.sha256(whole.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+        node["text_digest"] = _digest(text.get_text(0, count))
     return budget - keep
 
 
@@ -131,22 +148,22 @@ def dump(request, Atspi):
     nodes = []
     complete = True
     budget = TEXT_BUDGET
-    # Depth-first walk: a parent is listed before its children, as the revision engine expects.
+    # Depth-first walk: a parent is listed before its children, as the revision engine expects. The owner is the same
+    # for every node of the window, so a node names its parent by path only.
     stack = [(root, root_path, None)]
     while stack:
         acc, path, parent = stack.pop()
         if len(nodes) >= MAX_NODES:
             complete = False
             break
-        identity = {"owner": owner, "path": path}
         node = {
-            "identity": identity,
+            "identity": {"owner": owner, "path": path},
             "parent": parent,
             "role": acc.get_role_name(),
-            "name": acc.get_name() or "",
             "actions": _actions(acc),
             "states": _states(acc, Atspi),
         }
+        budget = _name(acc, node, budget)
         budget = _text(acc, node, budget)
         nodes.append(node)
         children = []
@@ -157,7 +174,7 @@ def dump(request, Atspi):
                 continue
             children.append((child, "%s/%d" % (path, index)))
         for child, child_path in reversed(children):
-            stack.append((child, child_path, identity))
+            stack.append((child, child_path, path))
     return {"root": {"owner": owner, "path": root_path}, "complete": complete, "nodes": nodes}
 
 
@@ -170,14 +187,39 @@ def _xdotool(args):
         raise HelperError("write_not_applied", "xdotool did not perform the input.")
 
 
+def _same_name(acc, request):
+    # The whole name is compared through its digest when the dump cut it; the name of the request is only the shown part.
+    full = acc.get_name() or ""
+    if request.get("nameDigest") is not None:
+        return _digest(full) == request["nameDigest"]
+    return full == request["name"]
+
+
+def _click_point(acc, Atspi):
+    # The centre of the element on the screen. An element that is not showing, has no size, or has a centre off the
+    # screen has no place to click: xdotool would click at 0,0 or read a negative number as an option.
+    component = acc.get_component_iface()
+    if component is None:
+        raise HelperError("write_not_applied", "The element has no position.")
+    rect = component.get_extents(Atspi.CoordType.SCREEN)
+    if "showing" not in _states(acc, Atspi) or rect.width <= 0 or rect.height <= 0:
+        raise HelperError("write_not_applied", "The element is not showing, so it has no place to click.")
+    x = rect.x + rect.width // 2
+    y = rect.y + rect.height // 2
+    if x < 0 or y < 0:
+        raise HelperError("write_not_applied", "The element is off the screen.")
+    return x, y
+
+
 def act(request, Atspi):
     acc = _resolve(Atspi, request["identity"])
     if acc is None:
         raise HelperError("element_stale", "The element is gone.")
-    if acc.get_role_name() != request["role"] or (acc.get_name() or "") != request["name"]:
+    if acc.get_role_name() != request["role"] or not _same_name(acc, request):
         raise HelperError("element_stale", "The element changed.")
 
     kind = request["action"]["kind"]
+    point = _click_point(acc, Atspi) if kind == "click" else None
     if request.get("foreground"):
         window = acc
         while window is not None and window.get_role_name() not in ("frame", "dialog", "window"):
@@ -208,13 +250,7 @@ def act(request, Atspi):
         if _read_text(acc) != request["action"]["text"]:
             raise HelperError("write_not_applied", "The text field does not hold the new text.")
     elif kind == "click":
-        component = acc.get_component_iface()
-        if component is None:
-            raise HelperError("write_not_applied", "The element has no position.")
-        rect = component.get_extents(Atspi.CoordType.SCREEN)
-        x = rect.x + rect.width // 2
-        y = rect.y + rect.height // 2
-        _xdotool(["mousemove", "--sync", str(x), str(y), "click", "1"])
+        _xdotool(["mousemove", "--sync", str(point[0]), str(point[1]), "click", "1"])
     elif kind == "key":
         keys = request["action"]["keys"]
         if keys.startswith("-"):

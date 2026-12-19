@@ -62,22 +62,28 @@ function parseNode(value: unknown): SnapshotNode {
   const node = value as Record<string, unknown>;
   if (
     !isIdentity(node?.identity) ||
-    (node.parent !== null && !isIdentity(node.parent)) ||
+    (node.parent !== null && typeof node.parent !== 'string') ||
     typeof node.role !== 'string' ||
     typeof node.name !== 'string' ||
     !isStringArray(node.actions) ||
     !isStringArray(node.states) ||
     (node.text !== undefined && typeof node.text !== 'string') ||
     (node.text_truncated !== undefined && typeof node.text_truncated !== 'boolean') ||
-    (node.text_digest !== undefined && typeof node.text_digest !== 'string')
+    (node.text_digest !== undefined && typeof node.text_digest !== 'string') ||
+    (node.name_truncated !== undefined && typeof node.name_truncated !== 'boolean') ||
+    (node.name_digest !== undefined && typeof node.name_digest !== 'string')
   ) {
     throw new DesktopError('backend_unavailable', 'The AT-SPI helper returned a node of an unexpected shape.');
   }
+  const identity = node.identity as NativeIdentity;
   return {
-    identity: node.identity,
-    parent: node.parent as NativeIdentity | null,
+    identity,
+    // The helper names the parent by its path; every node of a window has the owner of the window.
+    parent: node.parent === null ? null : { owner: identity.owner, path: node.parent as string },
     role: node.role,
     name: node.name,
+    ...(node.name_truncated !== undefined ? { nameTruncated: node.name_truncated as boolean } : {}),
+    ...(node.name_digest !== undefined ? { nameDigest: node.name_digest as string } : {}),
     ...(node.text !== undefined ? { text: node.text as string } : {}),
     ...(node.text_truncated !== undefined ? { textTruncated: node.text_truncated as boolean } : {}),
     ...(node.text_digest !== undefined ? { textDigest: node.text_digest as string } : {}),
@@ -116,10 +122,14 @@ interface HelperResult {
 
 /**
  * Runs the helper with one command and an optional JSON input on stdin. Resolves with the stdout text. A helper that is
- * still running at the time limit is killed and reported as too slow, so a window too large for the limit is not mistaken
- * for a broken installation.
+ * still running at the time limit is killed and rejects with the error onTimeout returns.
  */
-function runHelper(command: string, input: unknown, timeoutMs: number): Promise<HelperResult> {
+function runHelper(
+  command: string,
+  input: unknown,
+  timeoutMs: number,
+  onTimeout: () => DesktopError,
+): Promise<HelperResult> {
   return new Promise((resolve, reject) => {
     const child = spawn('python3', [dumpScriptPath(), command], { stdio: ['pipe', 'pipe', 'ignore'] });
     let stdout = '';
@@ -133,7 +143,7 @@ function runHelper(command: string, input: unknown, timeoutMs: number): Promise<
       action();
     };
     timer = setTimeout(() => {
-      settle(() => reject(new DesktopError('backend_unavailable', `The AT-SPI helper did not finish in ${timeoutMs / 1000} s; the window may be too large.`)));
+      settle(() => reject(onTimeout()));
       child.kill('SIGKILL');
     }, timeoutMs);
     child.stdout.setEncoding('utf8');
@@ -160,7 +170,9 @@ export function createAtspiBackend(options: AtspiBackendOptions = {}): DesktopBa
   const actTimeoutMs = options.actTimeoutMs ?? ACT_TIMEOUT_MS;
   return {
     async snapshot(window: string): Promise<WindowSnapshot> {
-      const result = await runHelper('dump', { window }, snapshotTimeoutMs);
+      const result = await runHelper('dump', { window }, snapshotTimeoutMs, () =>
+        new DesktopError('backend_unavailable', `The AT-SPI helper did not finish in ${snapshotTimeoutMs / 1000} s; the window may be too large.`),
+      );
       if (result.exitCode !== 0) throw helperError(result.stdout, result.exitCode);
       let parsed: unknown;
       try {
@@ -172,7 +184,10 @@ export function createAtspiBackend(options: AtspiBackendOptions = {}): DesktopBa
     },
 
     async act(request: ActRequest): Promise<void> {
-      const result = await runHelper('act', request, actTimeoutMs);
+      // The helper may have applied the action before the limit: the caller must observe before it repeats the action.
+      const result = await runHelper('act', request, actTimeoutMs, () =>
+        new DesktopError('action_unknown', `The action did not finish in ${actTimeoutMs / 1000} s and may have been applied. Observe the window before repeating it.`),
+      );
       if (result.exitCode !== 0) throw helperError(result.stdout, result.exitCode);
     },
   };

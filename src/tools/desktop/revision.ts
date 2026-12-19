@@ -30,6 +30,10 @@ export interface ViewNode {
   parent: string | null;
   role: string;
   name: string;
+  /** Present and true only when the name was cut at the helper's per-node limit; the name is then a prefix. */
+  nameTruncated?: boolean;
+  /** Present only with nameTruncated: the digest of the whole name, which the comparison uses. */
+  nameDigest?: string;
   text: string | null;
   /** Present and true only when the text was cut at the helper's per-node limit: the caller must not read it as the whole value. */
   textTruncated?: boolean;
@@ -64,6 +68,8 @@ export interface ResolvedToken {
   identity: NativeIdentity;
   role: string;
   name: string;
+  /** Digest of the whole name when the observation cut the name; the helper compares through it. */
+  nameDigest?: string;
 }
 
 export interface RevisionEngineOptions {
@@ -110,6 +116,8 @@ function contentKey(node: ViewNode): string {
     node.parent,
     node.role,
     node.name,
+    node.nameTruncated === true,
+    node.nameDigest ?? null,
     node.text,
     node.textTruncated === true,
     node.textDigest ?? null,
@@ -124,6 +132,7 @@ function pickView(node: ViewNode): ViewNode {
     parent: node.parent,
     role: node.role,
     name: node.name,
+    ...(node.nameTruncated === true ? { nameTruncated: true, nameDigest: node.nameDigest } : {}),
     text: node.text,
     ...(node.textTruncated === true ? { textTruncated: true, textDigest: node.textDigest } : {}),
     actions: node.actions,
@@ -206,6 +215,7 @@ export class DesktopRevisionEngine {
       parent: node.parent === null ? null : this.idOf(node.parent),
       role: node.role,
       name: node.name,
+      ...(node.nameTruncated === true ? { nameTruncated: true, nameDigest: node.nameDigest } : {}),
       text: node.text ?? null,
       ...(node.textTruncated === true ? { textTruncated: true, textDigest: node.textDigest } : {}),
       actions: node.actions,
@@ -264,8 +274,8 @@ export class DesktopRevisionEngine {
   }
 
   /**
-   * Resolves a token for an action. Throws element_stale when the token is unknown, its element is gone (removed or
-   * recreated, which gives it a new id), or it changed after the token was issued.
+   * Resolves a token for an action. Throws element_stale when the token is unknown, its element is gone (removed, or no
+   * longer at its position), or it changed after the token was issued.
    */
   resolveToken(token: string): ResolvedToken {
     const record = this.tokens.get(token);
@@ -275,12 +285,19 @@ export class DesktopRevisionEngine {
     const stored = this.windows.get(record.window);
     const node = stored?.nodes.find((candidate) => candidate.id === record.id);
     if (node === undefined) {
-      throw new DesktopError('element_stale', 'The element is gone (removed or recreated). Observe again.');
+      throw new DesktopError('element_stale', 'The element is gone (removed, or no longer at its position). Observe again.');
     }
     if (node.rev !== record.rev) {
       throw new DesktopError('element_stale', 'The element changed after the token was issued. Observe again.');
     }
-    return { window: record.window, id: record.id, identity: node.identity, role: node.role, name: node.name };
+    return {
+      window: record.window,
+      id: record.id,
+      identity: node.identity,
+      role: node.role,
+      name: node.name,
+      ...(node.nameDigest !== undefined ? { nameDigest: node.nameDigest } : {}),
+    };
   }
 
   private idOf(identity: NativeIdentity): string {
@@ -337,7 +354,8 @@ export class DesktopRevisionEngine {
     }
   }
 
-  private forget(window: string): void {
+  /** Drops the last tree of a window and its tokens, so that the next observation starts over. */
+  forget(window: string): void {
     this.windows.delete(window);
     this.dropTokens(window, new Set());
   }

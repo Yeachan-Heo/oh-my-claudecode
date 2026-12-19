@@ -29,7 +29,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
-import { forgetSubagentNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
+import { claimForegroundNeed, needReminder, parseNeed, takeSubagentNeeds } from './lib/subagent-need.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1220,7 +1220,7 @@ function foregroundNeed(toolName, toolInput, rawResponse) {
 }
 
 // The reminders of the agent questions (OMC_SUBAGENT_QUESTIONS=1), each reported once. A foreground agent's question is
-// also recorded when the agent stops; this result reports it, so its record is dropped first. The questions of background
+// also recorded when the agent stops; this result reports it unless a hand-over of the main conversation already did. The questions of background
 // agents that ended since the last PostToolUse of the main conversation are handed over here; a PostToolUse inside an
 // agent leaves them for the parent.
 async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory) {
@@ -1232,8 +1232,7 @@ async function subagentNeedMessage(toolName, toolInput, rawResponse, data, direc
     const omcRoot = await resolveOmcStateRoot(directory);
     const reminders = [];
     const foreground = foregroundNeed(toolName, toolInput, rawResponse);
-    if (foreground) {
-      if (hasSession) forgetSubagentNeed(omcRoot, sessionId, foreground.agentId);
+    if (foreground && (!hasSession || claimForegroundNeed(omcRoot, sessionId, foreground.agentId))) {
       reminders.push(needReminder(foreground));
     }
     if (hasSession && !(data.agent_id || data.agentId)) {

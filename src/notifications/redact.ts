@@ -9,6 +9,9 @@
 
 // The regex rules, in the order they run, each with its replacement: the captured head stays visible and the
 // rest of the match becomes ****.
+const BEARER_RULE: readonly [pattern: RegExp, replacement: string] = [/(Bearer\s+)\S+/gi, '$1****'];
+const BOT_RULE: readonly [pattern: RegExp, replacement: string] = [/(Bot\s+)\S+/gi, '$1****'];
+
 const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = [
   // Slack tokens: xoxb-..., xapp-..., xoxp-..., xoxa-...
   [/\b(xox[bpae]-)[A-Za-z0-9-]+/g, '$1****'],
@@ -18,8 +21,8 @@ const TOKEN_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]
   // Telegram bot tokens standalone: 123456789:AAHfoo-bar_Baz
   [/\b(\d{8,12}):[A-Za-z0-9_-]{20,}\b/g, '$1:****'],
   // Bearer/Bot authorization values in error strings
-  [/(Bearer\s+)\S+/gi, '$1****'],
-  [/(Bot\s+)\S+/gi, '$1****'],
+  BEARER_RULE,
+  BOT_RULE,
   // Anthropic API keys: sk-ant-api...
   [/\b(sk-ant-api)[A-Za-z0-9_-]+/g, '$1****'],
   // GitHub tokens: ghp_, gho_, ghs_, github_pat_
@@ -59,16 +62,21 @@ type MaskRange = [start: number, end: number, mask: string];
  * take the name, the quote or the separator of an assignment away from the scan (`ghp_PASSWORD=canary` is
  * an assignment whatever the `ghp_` rule does to its name). Every range they find is masked in one pass.
  */
-export function redactTokens(input: string, options: { keyShapes?: boolean } = {}): string {
+export function redactTokens(input: string, options: { keyShapes?: boolean; authorizationValues?: boolean } = {}): string {
+  // The Bearer and Bot rules match any word after the word "bot" or "bearer" in ordinary prose; a caller whose text is not
+  // an error string can leave them out with authorizationValues: false.
+  const rules = options.authorizationValues === false
+    ? TOKEN_RULES.filter((rule) => rule !== BEARER_RULE && rule !== BOT_RULE)
+    : TOKEN_RULES;
   if (!(options.keyShapes ?? keyShapesEnabled())) {
-    return TOKEN_RULES.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
+    return rules.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
   }
   const ranges: MaskRange[] = [];
   // The rules run one after the other, each on what the one before left, as without the switch. The text
   // keeps its length (a masked part becomes `*` characters, which no rule treats differently from ****), so
   // the position of every match is a position in the original input.
   let text = input;
-  for (const [pattern, replacement] of TOKEN_RULES) {
+  for (const [pattern, replacement] of rules) {
     text = text.replace(pattern, (match: string, head: string, offset: number) => {
       const kept = replacement.replace('$1', () => head).length - MASK.length; // what stays visible of the match
       ranges.push([offset + kept, offset + match.length, MASK]);

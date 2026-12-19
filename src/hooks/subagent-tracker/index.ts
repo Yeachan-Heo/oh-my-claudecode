@@ -1069,6 +1069,14 @@ export function processSubagentStop(
     ? currentTreeBinding(input.cwd, Math.max(0, Math.min(TREE_BINDING_BUDGET_MS, preLockDeadline - now())))
     : undefined;
 
+  // Question of the agent (OMC_SUBAGENT_QUESTIONS=1), read and recorded before the state lock. A NEED report is a question
+  // for the parent, so the completion gate does not send it back; and its record is a file write that must not hold the
+  // lock, where a stop that misses the lock would drop the question with its tracking update.
+  const need = sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1"
+    ? parseNeed(resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input).text)
+    : null;
+  if (need && sessionId && input.agent_id) recordSubagentNeed(getOmcRoot(input.cwd), sessionId, input.agent_id, need);
+
   try {
     return withFileLockSync(lockPath, () => {
       const state = readTrackingState(input.cwd, sessionId);
@@ -1099,7 +1107,7 @@ export function processSubagentStop(
 
       // Completion gate (OMC_SUBAGENT_STOP_GATE=1). The reminder count lives on the agent entry, so a
       // stop without a tracked entry is not gated: it could never reach the reminder limit.
-      if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1") {
+      if (agentIndex !== -1 && process.env.OMC_SUBAGENT_STOP_GATE === "1" && !need) {
         const gated = state.agents[agentIndex];
         const report = resolveSubagentReport(getOmcRoot(input.cwd), sessionId, input.agent_id, input);
         const verdict = evaluateStopGate({
@@ -1114,13 +1122,6 @@ export function processSubagentStop(
           writeTrackingStateLocked(input.cwd, state, sessionId);
           return { continue: true, decision: "block", reason: verdict.reason };
         }
-      }
-
-      // Question of the agent (OMC_SUBAGENT_QUESTIONS=1): the next PostToolUse of the main conversation hands it over.
-      if (sessionId && input.agent_id && process.env.OMC_SUBAGENT_QUESTIONS === "1") {
-        const omcRoot = getOmcRoot(input.cwd);
-        const need = parseNeed(resolveSubagentReport(omcRoot, sessionId, input.agent_id, input).text);
-        if (need) recordSubagentNeed(omcRoot, sessionId, input.agent_id, need);
       }
 
       if (agentIndex !== -1) {
