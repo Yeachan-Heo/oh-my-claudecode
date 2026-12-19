@@ -60,6 +60,7 @@ import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { effectResolveCommand } from './commands/effect.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
+import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import {
   teleportCommand,
@@ -1376,6 +1377,18 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+const planCmd = program
+  .command('plan')
+  .description('Plan attestation: record the approved text of a plan file');
+
+planCmd
+  .command('attest <file>')
+  .description('Attest the current text of a plan file (a local record, not a human approval)')
+  .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
+  .action((file: string, options: { checkboxOnly?: boolean }) => {
+    planAttestCommand(file, options);
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).

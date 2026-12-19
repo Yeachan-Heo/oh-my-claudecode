@@ -14,6 +14,7 @@ import {
   listUltragoalPlanIds,
   readUltragoalPlan,
   recordFinalReviewBlockers,
+  recordUserBlocker,
   resolveActivePlanId,
   startNextUltragoal,
   summarizeUltragoalPlan,
@@ -31,6 +32,7 @@ Usage:
   omc ultragoal complete-goals [<goal-id>] [--retry-failed] [--plan-id <id>] [--json]
   omc ultragoal add-goal --title <title> --objective <text> [--evidence <text>] [--plan-id <id>] [--json]
   omc ultragoal record-review-blockers --goal-id <id> --title <title> --objective <text> --evidence <review-findings> --claude-goal-json <active-json-or-path> [--plan-id <id>] [--json]
+  omc ultragoal record-user-blocker --goal-id <id> --evidence <text> [--plan-id <id>] [--json]
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
   omc ultragoal list-plans [--json]
@@ -274,6 +276,21 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       if (json) printJson({ ok: true, plan: result.plan, blockedGoal: result.blockedGoal, addedGoal: result.addedGoal, summary: summarizeUltragoalPlan(result.plan) });
       else {
         console.log(`ultragoal final review blockers recorded: ${result.blockedGoal.id} -> review_blocked; added ${result.addedGoal.id}`);
+        printStatus(result.plan);
+      }
+      return;
+    }
+
+    if (command === 'record-user-blocker') {
+      const goalId = readValue(rest, '--goal-id');
+      const evidence = readValue(rest, '--evidence');
+      if (!goalId) throw new UltragoalError('Missing --goal-id.');
+      if (!evidence?.trim()) throw new UltragoalError('Missing --evidence.');
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
+      const result = await recordUserBlocker(cwd, { goalId, evidence, planId });
+      if (json) printJson({ ok: true, plan: result.plan, blockedGoal: result.goal, summary: summarizeUltragoalPlan(result.plan) });
+      else {
+        console.log(`ultragoal user blocker recorded: ${result.goal.id} stays ${result.goal.status}`);
         printStatus(result.plan);
       }
       return;
