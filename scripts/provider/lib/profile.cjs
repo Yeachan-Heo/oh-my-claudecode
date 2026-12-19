@@ -7,6 +7,7 @@
 const { existsSync, readFileSync } = require('node:fs');
 const { homedir } = require('node:os');
 const { join, resolve } = require('node:path');
+const { catalogEnabled, limitsFor, loadModelCatalog } = require('./model-catalog.cjs');
 
 class ProfileError extends Error {
   constructor(code, message) {
@@ -18,6 +19,18 @@ class ProfileError extends Error {
 }
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
+const URL_RULE = 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])';
+// Headers and body fields that the gateway sets itself: a profile's extra values may not replace them.
+const GATEWAY_HEADERS = Object.freeze(['authorization', 'x-api-key', 'host', 'content-length']);
+const GATEWAY_BODY_FIELDS = Object.freeze(['model', 'messages', 'stream']);
+// IPv4 of a private network (RFC 1918). Only a profile without a key may send plain http there.
+function isPrivateNetworkHost(hostname) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(hostname);
+  if (!match) return false;
+  const first = Number(match[1]);
+  const second = Number(match[2]);
+  return first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
+}
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
 const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold']);
 
@@ -95,6 +108,9 @@ const PROFILE_DEFAULTS = Object.freeze({
     limits: Object.freeze({ perTask: 4, perGroup: 4, topSlots: 2, queueWaitMs: 15000 }),
   }),
   rescue: Object.freeze({ mode: 'off', threshold: 2, advisorLimit: 2 }),
+  extraHeaders: Object.freeze({}),
+  extraBody: Object.freeze({}),
+  sessionAffinityHeader: null,
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
@@ -127,8 +143,7 @@ const rule = {
     if (typeof v !== 'string') fail(p, 'a URL string');
     let parsed;
     try { parsed = new URL(v); } catch { fail(p, 'a URL string'); }
-    // https, or plain http only for a loopback host: the key is sent to this address, so it must not travel in clear text to a remote host.
-    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && LOOPBACK_HOSTS.includes(parsed.hostname))) fail(p, 'an https URL, or an http URL for a loopback host (127.0.0.1, localhost or [::1])');
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') fail(p, URL_RULE);
     return v;
   },
   int: (min, max = Number.MAX_SAFE_INTEGER) => (v, p) => {
@@ -162,11 +177,39 @@ const rule = {
     }
     return [...v];
   },
+  // A header name the profile may add or use; the gateway's own headers are not allowed.
+  headerName: (v, p) => {
+    const lower = typeof v === 'string' ? v.toLowerCase() : '';
+    if (!/^[a-z0-9!#$%&'*+.^_`|~-]+$/.test(lower)) fail(p, 'a valid header name');
+    if (GATEWAY_HEADERS.includes(lower)) fail(p, 'a header the gateway sets itself (authorization, x-api-key, host, content-length) is not allowed here');
+    return lower;
+  },
+  // Extra request headers and body fields of the profile, sent with each provider request (openclaw docs/concepts/model-providers/custom-providers.md).
+  extraHeaders: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object of header names to strings');
+    const out = {};
+    for (const [name, value] of Object.entries(v)) {
+      const lower = rule.headerName(name, `${p}.${name}`);
+      if (typeof value !== 'string' || /[\r\n\0]/.test(value)) fail(`${p}.${name}`, 'a string without line breaks');
+      out[lower] = value;
+    }
+    return out;
+  },
+  extraBody: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object');
+    for (const name of Object.keys(v)) {
+      if (GATEWAY_BODY_FIELDS.includes(name)) fail(`${p}.${name}`, 'a field the gateway sets itself (model, messages, stream) is not allowed here');
+    }
+    return { ...v };
+  },
   apiKey: (v, p) => {
-    if (!isPlain(v)) fail(p, 'an object with exactly one of file, env, command');
+    const shape = 'an object with exactly one of file, env, command, or none: true';
+    if (!isPlain(v)) fail(p, shape);
     const keys = Object.keys(v);
-    if (keys.length !== 1 || !['file', 'env', 'command'].includes(keys[0])) {
-      fail(p, 'an object with exactly one of file, env, command');
+    if (keys.length !== 1 || !['file', 'env', 'command', 'none'].includes(keys[0])) fail(p, shape);
+    if (keys[0] === 'none') {
+      if (v.none !== true) fail(`${p}.none`, 'true');
+      return { none: true };
     }
     return { [keys[0]]: rule.str(v[keys[0]], `${p}.${keys[0]}`) };
   },
@@ -211,13 +254,28 @@ const TIER = {
   id: rule.str,
   name: rule.str,
   description: rule.str,
+  contextWindow: rule.int(1),
+  maxOutput: rule.int(1),
+  input: rule.int(1),
+  wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
+  // USD per million tokens. The gateway does not use the prices; the cost reports read them.
+  pricing: {
+    input: rule.num(0, 1000000),
+    output: rule.num(0, 1000000),
+    cacheWrite: rule.num(0, 1000000),
+    cacheRead: rule.num(0, 1000000),
+  },
 };
+const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
 // Schema tree: a function validates a leaf; a nested object describes an object section.
 const SCHEMA = {
   baseUrl: rule.url,
   apiKey: rule.apiKey,
   accounts: rule.accounts,
+  extraHeaders: rule.extraHeaders,
+  extraBody: rule.extraBody,
+  sessionAffinityHeader: (v, p) => (v === null ? null : rule.headerName(v, p)),
   shimNames: rule.strs,
   claudeBinary: rule.nullableStr,
   stateDir: rule.nullableStr,
@@ -485,6 +543,8 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warnings = [];
   const base = JSON.parse(JSON.stringify(PROFILE_DEFAULTS));
   const profile = applyShape(SCHEMA, input, base, `profiles.${chosen}`, warnings);
+  // The defaults are copied before the file is applied, so only the file says whether contextWindow was set.
+  profile.contextWindowExplicit = input.contextWindow !== undefined;
   // The old single key source becomes a pool of 1 account; from here on the code reads only `accounts`.
   if (profile.apiKey !== undefined) {
     profile.accounts = [singleAccount(profile.apiKey)];
@@ -502,6 +562,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   if (testUrl) profile.baseUrl = testUrl;
 
   requireFields(profile, chosen);
+  checkEndpoint(profile, chosen);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
@@ -509,7 +570,28 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   profile.quota.pool.dir = profile.quota.pool.dir ? resolve(expandHome(profile.quota.pool.dir)) : null;
   profile.worker.ruleFile = expandHome(profile.worker.ruleFile);
   profile.accounts = profile.accounts.map((entry) => (entry.key.file ? { ...entry, key: { file: resolve(expandHome(entry.key.file)) } } : entry));
+  if (catalogEnabled(env)) {
+    profile.windows = resolveWindows(profile, loadModelCatalog(stateDirOf(profile, env)));
+    profile.contextWindow = profile.windows[profile.models.default].contextWindow;
+  }
   return { name: chosen, file: path, profile, fromFile: true };
+}
+
+// Limits of each tier, used only with the catalog switch on. A tier's own value, then the profile's contextWindow when the file sets it,
+// then the catalog entry of the tier's model id, then the profile default. A tier without its own entry (haiku) follows the sonnet entry.
+function resolveWindows(profile, catalogDoc) {
+  const windows = {};
+  for (const tier of TIERS) {
+    const entry = profile.models[tier] ?? profile.models.sonnet;
+    const known = limitsFor(catalogDoc, entry.id);
+    const explicit = entry.contextWindow ?? (profile.contextWindowExplicit ? profile.contextWindow : undefined);
+    windows[tier] = {
+      contextWindow: explicit ?? known?.context ?? profile.contextWindow,
+      maxOutput: entry.maxOutput ?? known?.output ?? null,
+      input: entry.input ?? known?.input ?? null,
+    };
+  }
+  return windows;
 }
 
 // The pool of 1 account that a single key source stands for (the old apiKey, or the test-only key file).
@@ -525,6 +607,25 @@ function accountsOf(profile) {
 // True when the profile has a subscription account (type oauth-token): its token must never be copied into a settings file.
 function hasSubscriptionAccount(profile) {
   return accountsOf(profile).some((entry) => entry.type === 'oauth-token');
+}
+
+// True when no account of the profile carries a key (apiKey none): the gateway then sends no credential.
+function isKeyless(profile) {
+  return accountsOf(profile).every((entry) => entry.key.none === true);
+}
+
+// Where the key goes: an https address, or a loopback address over http. A keyless profile (apiKey none) may also use a private network
+// address over http, because no secret travels there. The rule follows claw-code docs/local-openai-compatible-providers.md (MIT).
+function checkEndpoint(profile, chosen) {
+  const url = new URL(profile.baseUrl);
+  const loopback = LOOPBACK_HOSTS.includes(url.hostname);
+  if (isKeyless(profile)) {
+    if (!loopback && !isPrivateNetworkHost(url.hostname)) {
+      fail(`profiles.${chosen}.apiKey`, 'none only with a base URL on a loopback or private network host (127.0.0.1, localhost, [::1], 10/8, 172.16/12, 192.168/16)');
+    }
+    return;
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) fail(`profiles.${chosen}.baseUrl`, URL_RULE);
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
@@ -577,6 +678,8 @@ module.exports = {
   loadProfile,
   accountsOf,
   hasSubscriptionAccount,
+  isKeyless,
+  isPrivateNetworkHost,
   profilesFilePath,
   stateDirOf,
   statePath,

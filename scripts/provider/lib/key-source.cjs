@@ -16,6 +16,7 @@ function cleanKey(text) {
 
 // First source that yields a non-empty key wins. Failure messages name the source, never the key or its path.
 function obtainKey(sources, env) {
+  if (sources.none) return { key: null };
   const failures = [];
   if (sources.command) {
     const run = spawnSync(expandHome(sources.command), [], {
@@ -51,6 +52,6 @@ function obtainKey(sources, env) {
   return { error: `no usable API key: ${failures.join('; ')}` };
 }
 
-const keySourcesOf = (key) => ({ command: key.command ?? null, file: key.file ?? null, env: key.env ?? null });
+const keySourcesOf = (key) => ({ none: key.none === true, command: key.command ?? null, file: key.file ?? null, env: key.env ?? null });
 
 module.exports = { KEY_COMMAND_TIMEOUT_MS, cleanKey, keySourcesOf, obtainKey };

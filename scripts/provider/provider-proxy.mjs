@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, Buffer, URL, AbortController, setTimeout, clearTimeout, setInterval, clearInterval */
 // Local loopback proxy for an Anthropic-compatible provider, and the command that controls it.
 //
 //   provider-proxy.mjs start  [options]   start the shared background server (idempotent)
@@ -10,7 +11,8 @@
 // with the provider key that only the server holds, retries throttling (429) and 5xx answers
 // before the client sees them, and streams every other answer without buffering. With the account
 // pool enabled in the profile, the key is that of the account chosen for the session, and an
-// exhausted pool answers locally (see "Account pool" in docs/PROVIDER-WORKERS.md).
+// exhausted pool answers locally (see "Account pool" in docs/PROVIDER-WORKERS.md). A profile model whose
+// wireApi is chat-completions or responses gets its requests and answers translated (lib/wire.cjs).
 //
 // Options (command line wins over OMC_PROVIDER_PROXY_<NAME> environment variables, which win
 // over the profile selected with --profile, which wins over the defaults below):
@@ -53,23 +55,28 @@ import https from 'node:https';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./lib/redact.cjs');
-const { ProfileError, accountsOf, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
+const { ProfileError, accountsOf, isKeyless, isPrivateNetworkHost, loadProfile, stateDirOf, expandHome, LOOPBACK_HOSTS } = require('./lib/profile.cjs');
 const proxyState = require('./lib/proxy-state.cjs');
 const accountsLib = require('./lib/accounts.cjs');
 const { obtainKey, keySourcesOf } = require('./lib/key-source.cjs');
 const { responseClass } = require('./lib/failure-class.cjs');
 const { FAILURE_CLASSES, ACCOUNT_REASONS } = require('./lib/vocab.cjs');
+const wire = require('./lib/wire.cjs');
 
 const SELF = fileURLToPath(import.meta.url);
 
 // Fixed unprivileged port: long-lived clients cache the proxy URL, so it must survive restarts.
 const DEFAULT_PORT = 33177;
 const MIB = 1024 * 1024;
+// Ping interval of a translated stream, and the number of client sessions whose tool id tables are kept.
+const PING_INTERVAL_MS = 1000;
+const MAX_TOOL_SESSIONS = 256;
 
 // name: [flag, environment suffix, minimum, maximum]; defaults in DEFAULTS.
 const INT_OPTIONS = {
@@ -154,7 +161,7 @@ function connectionTokens(value) {
 }
 
 // Headers for the upstream request: client headers minus the dropped ones, the upstream Host,
-// the real key as Authorization (and as x-api-key only when the client used that header).
+// the real key as Authorization (and as x-api-key only when the client used that header). Without a key (apiKey none) no credential is sent.
 export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLength, method) {
   const named = new Set(connectionTokens(clientHeaders.connection));
   const out = {};
@@ -164,8 +171,10 @@ export function buildUpstreamHeaders(clientHeaders, upstreamHost, key, bodyLengt
     out[lower] = value;
   }
   out.host = upstreamHost;
-  out.authorization = `Bearer ${key}`;
-  if (Object.keys(clientHeaders).some((name) => name.toLowerCase() === 'x-api-key')) out['x-api-key'] = key;
+  if (key) {
+    out.authorization = `Bearer ${key}`;
+    if (Object.keys(clientHeaders).some((name) => name.toLowerCase() === 'x-api-key')) out['x-api-key'] = key;
+  }
   if (bodyLength > 0 || ['POST', 'PUT', 'PATCH'].includes(method)) out['content-length'] = String(bodyLength);
   return out;
 }
@@ -179,6 +188,25 @@ function keptHeaders(rawHeaders) {
     if (!['content-encoding', 'content-length'].includes(flat[i].toLowerCase())) out.push(flat[i], flat[i + 1]);
   }
   return out;
+}
+
+// Value of the session affinity header: the first 16 hex characters of sha256 of the Claude Code session id, so the provider's router
+// keeps one session on one backend without seeing the id. The idea comes from crush (BSL); this code is our own.
+function sessionAffinityValue(sessionId) {
+  return createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
+}
+
+// The profile's extraBody merged into a /v1/messages request body. Other requests, and bodies that are not a JSON object, pass unchanged.
+function withExtraBody(method, pathOnly, payload, extra) {
+  if (method !== 'POST' || pathOnly !== '/v1/messages' || Object.keys(extra).length === 0) return payload;
+  let parsed;
+  try {
+    parsed = JSON.parse(payload.toString('utf8'));
+  } catch {
+    return payload;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return payload;
+  return Buffer.from(JSON.stringify({ ...parsed, ...extra }));
 }
 
 // Flat [name, value, ...] list of provider response headers without hop-by-hop headers.
@@ -278,9 +306,9 @@ export function redactText(text, secrets = []) {
 
 const isLoopbackHostname = (hostname) => LOOPBACK_HOSTS.includes(hostname) || hostname === '::1';
 
-// Parsed upstream URL. https is required, except http on a loopback host. A URL from the
-// environment must be loopback so a stray exported variable cannot redirect the real key.
-export function parseUpstream(value, { fromEnv = false } = {}) {
+// Parsed upstream URL. https is required, except http on a loopback host, or on a private network host when no key is sent (noKey).
+// A URL from the environment must be loopback so a stray exported variable cannot redirect the real key.
+export function parseUpstream(value, { fromEnv = false, noKey = false } = {}) {
   let url;
   try {
     url = new URL(String(value).trim());
@@ -290,8 +318,9 @@ export function parseUpstream(value, { fromEnv = false } = {}) {
   if (url.username || url.password) throw new OptionError('upstream must not contain credentials');
   if (url.search || url.hash) throw new OptionError('upstream must not contain a query or a fragment');
   const loopback = isLoopbackHostname(url.hostname);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
-    throw new OptionError('upstream must use https (http is allowed only for a loopback host)');
+  const plainOk = loopback || (noKey && isPrivateNetworkHost(url.hostname));
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && plainOk)) {
+    throw new OptionError('upstream must use https (http is allowed only for a loopback host, or for a private network host without a key)');
   }
   if (fromEnv && !loopback) throw new OptionError('an upstream given through the environment must be a loopback address');
   const basePath = url.pathname.replace(/\/+$/, '');
@@ -379,14 +408,18 @@ function resolveOptions(parsed, env) {
   }
   if (opts.retryMaxDelayMs < opts.retryBaseDelayMs) opts.retryMaxDelayMs = opts.retryBaseDelayMs;
 
+  // No key is sent when the profile is keyless (apiKey none) and no key source is given on the command line or in the environment.
+  const keyOverride = [parsed.flags.apiKeyCommand, parsed.flags.apiKeyFile, parsed.flags.apiKeyEnv, env[`${ENV_PREFIX}API_KEY_COMMAND`], env[`${ENV_PREFIX}API_KEY_FILE`], env[`${ENV_PREFIX}API_KEY_ENV`]].some(nonEmpty);
+  const noKey = Boolean(profile) && isKeyless(profile) && !keyOverride;
+
   // Upstream: command line, then the environment (loopback only), then the profile.
   const testUpstream = nonEmpty(env[`${ENV_PREFIX}TEST_UPSTREAM`]);
   const envUpstream = nonEmpty(env[`${ENV_PREFIX}UPSTREAM`]);
   let upstream;
-  if (nonEmpty(parsed.flags.upstream)) upstream = parseUpstream(parsed.flags.upstream);
+  if (nonEmpty(parsed.flags.upstream)) upstream = parseUpstream(parsed.flags.upstream, { noKey });
   else if (testUpstream) upstream = parseUpstream(testUpstream, { fromEnv: true });
   else if (envUpstream) upstream = parseUpstream(envUpstream, { fromEnv: true });
-  else if (profile) upstream = parseUpstream(profile.baseUrl);
+  else if (profile) upstream = parseUpstream(profile.baseUrl, { noKey });
   else throw new OptionError('no upstream: use --upstream, OMC_PROVIDER_PROXY_UPSTREAM or --profile');
   opts.upstream = upstream;
 
@@ -397,6 +430,7 @@ function resolveOptions(parsed, env) {
     command: nonEmpty(parsed.flags.apiKeyCommand) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_COMMAND`]) ?? fromProfile.command ?? null,
     file: nonEmpty(parsed.flags.apiKeyFile) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_FILE`]) ?? fromProfile.file ?? null,
     env: nonEmpty(parsed.flags.apiKeyEnv) ?? nonEmpty(env[`${ENV_PREFIX}API_KEY_ENV`]) ?? fromProfile.env ?? null,
+    none: noKey,
   };
 
   let patterns = parsed.patterns;
@@ -648,6 +682,128 @@ function sendJson(res, status, body, headers = {}) {
 }
 
 const errorBody = (message) => ({ type: 'error', error: { type: 'proxy_error', message } });
+const wireErrorBody = (status, message) => ({ type: 'error', error: { type: status >= 500 ? 'api_error' : 'invalid_request_error', message } });
+
+// --- wire translation (profile models with wireApi other than anthropic) ------------------------------
+
+// The translation of one client request, or null when the request goes to the provider unchanged.
+function wireRoute(models, method, pathOnly, body, ids) {
+  if (method !== 'POST' || pathOnly !== '/v1/messages' || !wire.usesTranslation(models)) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(body.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const wireApi = wire.wireApiFor(models, parsed.model);
+  if (wireApi === 'anthropic') return null;
+  const prepared = wire.prepareRequest(wireApi, parsed, ids);
+  return {
+    wireApi, path: prepared.path, body: Buffer.from(JSON.stringify(prepared.body)), model: parsed.model, stream: prepared.body.stream === true, ids,
+  };
+}
+
+// Whole body of a provider answer, or null when it is larger than limit or breaks off before its end.
+function collectBody(stream, limit) {
+  return new Promise((done) => {
+    const chunks = [];
+    let size = 0;
+    stream.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        stream.destroy();
+        done(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.once('end', () => done(Buffer.concat(chunks)));
+    stream.once('error', () => done(null));
+    stream.once('close', () => {
+      if (!stream.complete) done(null);
+    });
+  });
+}
+
+// Sends a provider error answer in the Anthropic error envelope. The status and retry-after pass through; the text is redacted.
+function sendTranslatedError(res, upstreamRes, buffer, secrets) {
+  const failure = wire.classifyUpstreamError(upstreamRes.statusCode, buffer ?? Buffer.alloc(0));
+  failure.error.message = redactText(failure.error.message, secrets);
+  const retryAfter = upstreamRes.headers['retry-after'];
+  upstreamRes.destroy();
+  sendJson(res, failure.status, { type: 'error', error: failure.error }, retryAfter ? { 'retry-after': retryAfter } : {});
+}
+
+// Streams a translated answer event by event. A ping goes out after a second without output, and a full client
+// socket pauses the provider read until it drains.
+function streamTranslated(res, upstreamRes, translator) {
+  return new Promise((done) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    let last = Date.now();
+    let closed = false;
+    const write = (text) => {
+      if (!text || closed) return;
+      last = Date.now();
+      if (!res.write(text)) {
+        upstreamRes.pause();
+        res.once('drain', () => upstreamRes.resume());
+      }
+    };
+    const timer = setInterval(() => {
+      if (Date.now() - last >= PING_INTERVAL_MS) write(wire.PING_FRAME);
+    }, PING_INTERVAL_MS);
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(timer);
+      res.end();
+      done();
+    };
+    const decoder = new StringDecoder('utf8');
+    write(translator.start());
+    upstreamRes.on('data', (chunk) => write(translator.push(decoder.write(chunk))));
+    upstreamRes.once('end', () => {
+      write(translator.end(decoder.end()));
+      close();
+    });
+    upstreamRes.once('error', () => {
+      write(translator.fail('upstream stream failed'));
+      close();
+    });
+    upstreamRes.once('close', () => {
+      if (!upstreamRes.complete) {
+        write(translator.fail('upstream stream ended early'));
+        close();
+      }
+    });
+    res.once('close', () => {
+      upstreamRes.destroy();
+      close();
+    });
+  });
+}
+
+// Answers a provider response to a translated request that is not retried.
+async function answerTranslated(res, upstreamRes, route, opts, secrets) {
+  const code = upstreamRes.statusCode;
+  if (code < 200 || code > 299) {
+    sendTranslatedError(res, upstreamRes, await collectBody(upstreamRes, opts.maxBufferedBodyBytes), secrets);
+    return;
+  }
+  if (route.stream) {
+    await streamTranslated(res, upstreamRes, wire.createStreamTranslator(route.wireApi, { model: route.model, ids: route.ids }));
+    return;
+  }
+  const buffer = await collectBody(upstreamRes, opts.maxBufferedBodyBytes);
+  try {
+    if (buffer === null) throw new wire.WireError('upstream answer is too large or broke off', 502);
+    sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(buffer.toString('utf8')), route.model, route.ids));
+  } catch (error) {
+    const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
+    sendJson(res, 502, wireErrorBody(502, message));
+  }
+}
 
 function sameToken(given, expected) {
   const a = createHash('sha256').update(String(given)).digest();
@@ -699,6 +855,8 @@ function attemptOnce(ctx, headers, body, signal) {
     signal.addEventListener('abort', onAbort, { once: true });
     const tls = upstream.url.protocol === 'https:';
     const transport = tls ? https : http;
+    // The affinity header is set per attempt; its value is derived from the session id only.
+    const sent = ctx.affinity ? { ...headers, [ctx.affinity.name]: sessionAffinityValue(ctx.affinity.sessionId) } : headers;
     try {
       req = transport.request({
         protocol: upstream.url.protocol,
@@ -706,7 +864,7 @@ function attemptOnce(ctx, headers, body, signal) {
         port: upstream.url.port || (tls ? 443 : 80),
         path: ctx.path,
         method: ctx.method,
-        headers,
+        headers: sent,
         agent: false,
       }, (res) => {
         clear();
@@ -859,6 +1017,22 @@ function startServer(opts, auth, clientToken, onReady) {
     }, opts.idleTimeoutSeconds * 1000);
   }
 
+  // Tool id tables, one per Claude Code session (header x-claude-code-session-id), kept for MAX_TOOL_SESSIONS sessions.
+  const toolSessions = new Map();
+  const toolIdsFor = (headers) => {
+    const session = String(headers['x-claude-code-session-id'] ?? '');
+    let ids = toolSessions.get(session);
+    if (ids === undefined) {
+      if (toolSessions.size >= MAX_TOOL_SESSIONS) toolSessions.delete(toolSessions.keys().next().value);
+      ids = new wire.ToolIds();
+      toolSessions.set(session, ids);
+    }
+    return ids;
+  };
+  const models = opts.profile ? opts.profile.models : null;
+  const extraBody = opts.profile ? opts.profile.extraBody : {};
+  const extraHeaders = opts.profile ? opts.profile.extraHeaders : {};
+
   const allowedHosts = () => new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
 
   async function handle(req, res) {
@@ -924,22 +1098,42 @@ function startServer(opts, auth, clientToken, onReady) {
       })();
       // Per-request context: the path and method must travel with this request alone, because a
       // retry resumes after a sleep while other requests run through the same handler.
-      const ctx = { upstream: opts.upstream, opts, path: opts.upstream.basePath + target, method: req.method };
+      const pathOnly = target.split('?')[0];
+      if (pathOnly === '/v1/messages/count_tokens' && wire.usesTranslation(models)) {
+        status = 404;
+        sendJson(res, 404, { type: 'error', error: { type: 'not_found_error', message: 'count_tokens is not available through this provider' } });
+        return;
+      }
+      let route = null;
+      try {
+        route = wireRoute(models, req.method, pathOnly, body.body, toolIdsFor(req.headers));
+      } catch (error) {
+        if (!(error instanceof wire.WireError)) throw error;
+        status = error.status;
+        sendJson(res, error.status, wireErrorBody(error.status, error.message));
+        return;
+      }
+      const payload = withExtraBody(req.method, pathOnly, route ? route.body : body.body, extraBody);
+      const sessionId = String(req.headers['x-claude-code-session-id'] ?? '');
+      const ctx = {
+        upstream: opts.upstream, opts, path: opts.upstream.basePath + (route ? route.path : target), method: req.method, route,
+        affinity: opts.profile && opts.profile.sessionAffinityHeader && sessionId ? { name: opts.profile.sessionAffinityHeader, sessionId } : null,
+      };
       if (pool) {
         const outcome = await poolRequest({
-          req, res, body: body.body, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
+          req, res, body: payload, ctx, abort, session: accountsLib.sessionName(req.headers['x-claude-code-session-id']),
         });
         status = outcome.status;
         attempts = outcome.attempts;
         return;
       }
-      const headers = buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, body.body.length, req.method);
+      const headers = { ...buildUpstreamHeaders(req.headers, opts.upstream.url.host, key, payload.length, req.method), ...extraHeaders };
 
       let retries = 0;
       let wasRetried = false;
       for (;;) {
         attempts++;
-        const result = await attemptOnce(ctx, headers, body.body, abort.signal);
+        const result = await attemptOnce(ctx, headers, payload, abort.signal);
         if (result.aborted) return;
 
         let held = null;
@@ -951,11 +1145,12 @@ function startServer(opts, auth, clientToken, onReady) {
           if (code !== 429 && !(code >= 500 && code <= 599)) {
             status = code;
             if (wasRetried) counters.retry_successes++;
-            await forward(res, upstreamRes, [], false);
+            if (route) await answerTranslated(res, upstreamRes, route, opts, secrets);
+            else await forward(res, upstreamRes, [], false);
             return;
           }
           heldStatus = code;
-          const read = await readHeld(upstreamRes, opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
+          const read = await readHeld(upstreamRes, route ? opts.maxBufferedBodyBytes : opts.heldBodyCapBytes, opts.responseHeaderTimeoutMs);
           if (abort.signal.aborted) {
             upstreamRes.destroy();
             return;
@@ -986,7 +1181,8 @@ function startServer(opts, auth, clientToken, onReady) {
         const exhausted = opts.retryMaxAttempts !== 0 && retries >= opts.retryMaxAttempts;
         if (permanent || exhausted) {
           status = heldStatus;
-          if (held) await forward(res, held.upstreamRes, held.chunks, held.complete);
+          if (held && route) sendTranslatedError(res, held.upstreamRes, heldBuffer, secrets);
+          else if (held) await forward(res, held.upstreamRes, held.chunks, held.complete);
           else sendJson(res, heldStatus, errorBody(timedOut ? 'upstream timed out' : 'upstream unavailable'));
           return;
         }
@@ -1027,8 +1223,8 @@ function startServer(opts, auth, clientToken, onReady) {
   // One request to the provider with the key of `account`. Answers 2xx and 3xx are forwarded here, while the account slot
   // is held. Every other answer is read up to heldBodyCapBytes and classified (responseClass); the caller decides.
   async function oneAttempt({ req, res, body, ctx, abort, key, account, session }) {
-    const { opts: options } = ctx;
-    const headers = buildUpstreamHeaders(req.headers, options.upstream.url.host, key, body.length, req.method);
+    const { opts: options, route } = ctx;
+    const headers = { ...buildUpstreamHeaders(req.headers, options.upstream.url.host, key, body.length, req.method), ...extraHeaders };
     const result = await attemptOnce(ctx, headers, body, abort.signal);
     if (result.aborted) return { kind: 'aborted' };
     if (!result.res) {
@@ -1040,11 +1236,12 @@ function startServer(opts, auth, clientToken, onReady) {
     const code = upstreamRes.statusCode;
     if (code >= 200 && code < 400) {
       accountsLib.markSuccess(pool.view(), env, { session, account, now: Date.now() });
-      await forward(res, upstreamRes, [], false);
+      if (route) await answerTranslated(res, upstreamRes, route, options, secrets);
+      else await forward(res, upstreamRes, [], false);
       return { kind: 'success', status: code };
     }
     if (code === 429) counters.rate_limit_429 += 1;
-    const read = await readHeld(upstreamRes, options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
+    const read = await readHeld(upstreamRes, route ? options.maxBufferedBodyBytes : options.heldBodyCapBytes, options.responseHeaderTimeoutMs);
     if (abort.signal.aborted) {
       upstreamRes.destroy();
       return { kind: 'aborted' };
@@ -1078,8 +1275,10 @@ function startServer(opts, auth, clientToken, onReady) {
   }
 
   // Sends a held answer (or the proxy's own error when the provider gave none) to the client.
-  async function forwardAnswer(res, answer) {
-    if (answer.held) {
+  async function forwardAnswer(res, answer, route) {
+    if (answer.held && route) {
+      sendTranslatedError(res, answer.held.upstreamRes, Buffer.concat(answer.held.chunks), secrets);
+    } else if (answer.held) {
       await forward(res, answer.held.upstreamRes, answer.held.chunks, answer.held.complete);
     } else {
       sendJson(res, answer.status, errorBody(answer.timedOut ? 'upstream timed out' : 'upstream unavailable'));
@@ -1129,7 +1328,7 @@ function startServer(opts, auth, clientToken, onReady) {
       const pick = accountsLib.select(pool.view(), env, { session, avoid, now: Date.now() });
       if (!pick.ok) {
         if (final) {
-          await forwardAnswer(res, final);
+          await forwardAnswer(res, final, ctx.route);
           return { status: final.status, attempts };
         }
         return { status: answerExhausted(res, pick), attempts };
@@ -1158,12 +1357,12 @@ function startServer(opts, auth, clientToken, onReady) {
         return { status: outcome.status, attempts };
       }
       if (outcome.kind === 'other') {
-        await forwardAnswer(res, outcome);
+        await forwardAnswer(res, outcome, ctx.route);
         return { status: outcome.status, attempts };
       }
       if (outcome.kind === 'forbidden') {
         accountsLib.refuse(pool.view(), env, { session, account, reason: 'forbidden', now });
-        await forwardAnswer(res, outcome);
+        await forwardAnswer(res, outcome, ctx.route);
         return { status: outcome.status, attempts };
       }
       // The held answer is dropped unless it is the one sent to the client (the final infra answer).
@@ -1213,7 +1412,7 @@ function startServer(opts, auth, clientToken, onReady) {
         avoid.push(account);
         continue;
       }
-      await forwardAnswer(res, final);
+      await forwardAnswer(res, final, ctx.route);
       return { status: final.status, attempts };
     }
   }
@@ -1444,10 +1643,9 @@ function ensureClientToken(opts) {
 // The pool gets the profile name and the profile file, never a key: the server reads the keys itself.
 function serverArguments(opts, tokenFile) {
   const args = ['_serve', '--upstream', opts.upstream.target, '--state-dir', opts.stateDir];
+  if (opts.profile) args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
   for (const [name, [flag]] of Object.entries(INT_OPTIONS)) args.push(flag, String(opts[name]));
-  if (opts.pool) {
-    args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
-  } else {
+  if (!opts.pool) {
     if (opts.keySources.command) args.push('--api-key-command', opts.keySources.command);
     if (opts.keySources.file) args.push('--api-key-file', opts.keySources.file);
     if (opts.keySources.env) args.push('--api-key-env', opts.keySources.env);
