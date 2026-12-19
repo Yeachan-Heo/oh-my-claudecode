@@ -7,7 +7,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -97,6 +97,20 @@ describe('scoreRubric', () => {
     expect(result.verdict).toBe('fail');
   });
 
+  it('passes at exactly the aggregate target when every criterion is at least 3', () => {
+    const result = scoreRubric(profileRubric('plan'), [3, 4, 4, 4, 4]);
+    expect(result.aggregate).toBe(95);
+    expect(result.failingCriteria).toEqual([]);
+    expect(result.verdict).toBe('pass');
+  });
+
+  it('gives fail, not unverified, when a null criterion sits beside a failing one', () => {
+    const result = scoreRubric(profileRubric('plan'), [4, 4, null, 4, 2]);
+    expect(result.verdict).toBe('fail');
+    expect(result.failingCriteria).toEqual([PLAN_NAMES[4]]);
+    expect(result.unverifiedCriteria).toEqual([PLAN_NAMES[2]]);
+  });
+
   it('passes when every criterion is 4', () => {
     const result = scoreRubric(profileRubric('plan'), [4, 4, 4, 4, 4]);
     expect(result.aggregate).toBe(100);
@@ -164,6 +178,15 @@ describe('scripts/rubric-score.mjs CLI', () => {
     expect(cliScore('plan', [3, 3, 3, 3, 3]).status).toBe(0);
   });
 
+  it('exits 1 with no stdout when the run dir is an existing file', () => {
+    const notADir = join(runDir, 'file');
+    writeFileSync(notADir, '');
+    const result = cli(['--run-dir', notADir, '--profile', 'plan', '--scores', '[4,4,4,4,4]']);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('rubric-score:');
+  });
+
   it('exits 2 on an unknown profile, bad JSON or a wrong number of scores', () => {
     expect(cliScore('nope', [4]).status).toBe(2);
     expect(cli(['--run-dir', runDir, '--profile', 'plan', '--scores', '[4,4,']).status).toBe(2);
@@ -199,6 +222,7 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
   const stepStart = (n: number) => skill.indexOf(`**${n}.`);
   const step0 = skill.slice(stepStart(0), stepStart(1));
   const step2 = skill.slice(stepStart(2), stepStart(3));
+  const step3 = skill.slice(stepStart(3), stepStart(4));
   const step4 = skill.slice(stepStart(4), skill.indexOf('## Stop rules'));
 
   it('documents every non-zero exit code the CLI returns', () => {
@@ -226,6 +250,15 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
 
   it('tells the model where the ordered criterion names come from before it builds --scores', () => {
     expect(step2).toMatch(/criterion names[^.]*in order[^.]*references\/rubrics\.json/);
+  });
+
+  it('stops on unverified when no scored criterion is below 3', () => {
+    const stopRules = skill.slice(skill.indexOf('## Stop rules'), skill.indexOf('## Report'));
+    expect(stopRules).toMatch(/`unverified`[^\n]*no scored criterion is below 3[^\n]*stop/);
+  });
+
+  it('never edits a null criterion in step 3', () => {
+    expect(step3).toMatch(/lowest-scored non-null criterion/);
   });
 
   it('describes the prd profile as the four PRD categories only', () => {
