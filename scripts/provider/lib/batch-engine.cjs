@@ -483,7 +483,7 @@ async function collectOnce(ctx, dir, batchId = null) {
     }
     if (!status.resultsUrl) throw new BatchError(EXIT.FAILURE, `task ${task.id}: batch ${attempt.remoteId} ended without a results_url; collect again`);
     // results_url in the answer only proves that the batch has results; the wire builds the URL from the batch id.
-    const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId });
+    const rows = await ctx.wire.results({ baseUrl: ctx.baseUrl, apiKey, remoteId: attempt.remoteId, resultsUrl: status.resultsUrl });
     applyResults(task, attempt, rows, lines);
     attempt.state = 'collected';
     ledger.writeRecord(dir, task);
