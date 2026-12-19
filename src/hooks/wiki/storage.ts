@@ -36,9 +36,22 @@ const WIKI_DIR = 'wiki';
 const INDEX_FILE = 'index.md';
 const LOG_FILE = 'log.md';
 const ENVIRONMENT_FILE = 'environment.md';
-/** Graph schema. Page slugs are lowercase, so this name never collides with a page. */
+/** Graph schema. */
 export const SCHEMA_FILE = 'SCHEMA.md';
 const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE, SCHEMA_FILE]);
+const RESERVED_FILES_LOWERCASE = new Set([...RESERVED_FILES].map(name => name.toLowerCase()));
+
+/**
+ * Reserved names match without regard to case. On Windows and default macOS file systems SCHEMA.md and schema.md are
+ * one file, and the title "Schema" gives the page slug schema.md, so the case-sensitive check is not enough.
+ */
+function isReservedFile(filename: string): boolean {
+  return RESERVED_FILES_LOWERCASE.has(filename.toLowerCase());
+}
+
+function isSchemaFile(filename: string): boolean {
+  return filename.toLowerCase() === SCHEMA_FILE.toLowerCase();
+}
 
 // ============================================================================
 // Path helpers
@@ -272,6 +285,7 @@ function safeWikiPath(wikiDir: string, filename: string): string | null {
 
 /** Read a single wiki page by filename. Returns null if not found or unparseable. */
 export function readPage(root: string, filename: string): WikiPage | null {
+  if (isSchemaFile(filename)) return null;
   const wikiDir = getWikiDir(root);
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return null;
@@ -299,7 +313,7 @@ export function listPages(root: string): string[] {
   if (!existsSync(wikiDir)) return [];
 
   return readdirSync(wikiDir)
-    .filter(f => f.endsWith('.md') && !RESERVED_FILES.has(f))
+    .filter(f => f.endsWith('.md') && !isReservedFile(f))
     .sort();
 }
 
@@ -330,7 +344,7 @@ export function readLog(root: string): string | null {
 
 /** Write a wiki page to disk. MUST be called inside withWikiLock. */
 export function writePageUnsafe(root: string, page: WikiPage): void {
-  if (RESERVED_FILES.has(page.filename)) {
+  if (isReservedFile(page.filename)) {
     throw new Error(`Cannot write to reserved wiki file: ${page.filename}`);
   }
   const wikiDir = ensureWikiDir(root);
@@ -341,6 +355,7 @@ export function writePageUnsafe(root: string, page: WikiPage): void {
 
 /** Delete a wiki page. MUST be called inside withWikiLock. */
 export function deletePageUnsafe(root: string, filename: string): boolean {
+  if (isSchemaFile(filename)) return false;
   const wikiDir = getWikiDir(root);
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return false;
@@ -528,7 +543,7 @@ function legacyFilenames(title: string): string[] {
 function findPageFilename(title: string, getPage: PageLookup): string {
   const slug = titleToSlug(title);
   const [legacy] = legacyFilenames(title);
-  if (legacy === slug || RESERVED_FILES.has(legacy)) return slug;
+  if (legacy === slug || isReservedFile(legacy)) return slug;
 
   const page = getPage(legacy);
   return page && titleToSlug(page.frontmatter.title) === slug ? legacy : slug;
@@ -544,6 +559,15 @@ function findPageFilename(title: string, getPage: PageLookup): string {
  */
 export function resolvePageFilename(root: string, title: string): string {
   return findPageFilename(title, filename => readPage(root, filename));
+}
+
+/**
+ * Get the filename of a page named either by its title or by its filename ("billing.md"). A name ending in .md is a
+ * filename when that page exists; otherwise it is a title.
+ */
+export function resolvePageReference(root: string, name: string): string {
+  if (name.endsWith('.md') && readPage(root, name)) return name;
+  return resolvePageFilename(root, name);
 }
 
 /** Get the names in the [[wiki-link]] references of a text. */

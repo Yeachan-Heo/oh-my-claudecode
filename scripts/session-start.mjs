@@ -17,7 +17,6 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
 // model-overlay: block for the session model (opt-in OMC_MODEL_OVERLAY=1)
 import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSessionOwnerPid, resolveStartModel, sessionDirFor, writeHostModel, writeSessionModel } from './lib/model-overlay.mjs';
-import { currentBranch, projectRegistersStartBlock } from './lib/project-registers.mjs';
 import { pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots } from './lib/cache-occupancy.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
@@ -2307,10 +2306,11 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     }
 
     // Project registers (opt-in OMC_PROJECT_REGISTERS=1): the design revisions of this branch and the open-issue counts.
-    // The block is fitted after the advisories and before the workspace layout block, so it never displaces the restore
+    // The block is read in a child step with its own budget, so a slow git call or a large designs folder cannot hold up
+    // this hook. It is fitted after the advisories and before the workspace layout block, so it never displaces the restore
     // or an advisory that fits, and the layout block stays the lowest-priority start block.
     const registersBlock = process.env.OMC_PROJECT_REGISTERS === '1'
-      ? projectRegistersStartBlock(omcRoot, currentBranch(directory))
+      ? await settledStep(runAbsorbedStep('registers', { omcRoot, directory }))
       : null;
     const registersDelivered = registersBlock
       ? fitStartBlocks(messages, [registersBlock], resolveSessionStartContextBudget())

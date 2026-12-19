@@ -15,6 +15,9 @@ process.once('message', async ({ step, options, deadline }) => {
     } else if (step === 'tree') {
       const { buildWorkspaceTree } = await import('./workspace-tree.mjs');
       result = buildWorkspaceTree(options.directory, { deadlineMs: options.deadlineMs, skipPaths: options.skipPaths });
+    } else if (step === 'registers') {
+      const { currentBranch, projectRegistersStartBlock } = await import('./project-registers.mjs');
+      result = projectRegistersStartBlock(options.omcRoot, currentBranch(options.directory));
     } else {
       options.stateRoot ??= await resolveOmcStateRoot(options.directory);
       if (step === 'stale') {

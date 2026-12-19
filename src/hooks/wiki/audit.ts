@@ -34,6 +34,7 @@ export function runWikiRelationAudit(root: string, input: { verdicts?: WikiRelat
   }
   const relations = liveRelations(root);
   const sample = drawSample(relations);
+  if (sample.length === 0) return 'No relations to audit.';
 
   if (!input.verdicts) {
     return [
