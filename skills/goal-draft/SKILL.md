@@ -19,7 +19,7 @@ The Goal condition is re-fed every turn. An independent evaluator decides comple
 So a good condition makes the agent PRODUCE evidence before it proposes completion: run the named check, then paste the decisive output line. A check that ran long before may have to run again.
 
 - A claim that the user confirmed, chose, or approved something needs a real user message as evidence.
-- Vague or subjective conditions never produce decisive evidence; the loop then runs until a limit is hit.
+- Vague or subjective conditions never produce decisive evidence; the goal then keeps running until the user runs `/goal clear`.
 
 ## Step 0 — should this be a Goal at all?
 
@@ -27,7 +27,7 @@ Say no, briefly, when the request is a one-shot task, needs a design or product 
 
 ## Step 1 — existing goal
 
-Claude Code has no tool that reads the active Goal. If the user refers to an existing goal, draft a tightened version of that same goal. If it is unclear whether they want to replace the active Goal, ask in Step 3. Never draft a second concurrent goal.
+Claude Code documents no tool that reads the active Goal; the user sees it by running `/goal` with no arguments. If the user refers to an existing goal, draft a tightened version of that same goal. If it is unclear whether they want to replace the active Goal, ask in Step 3. Never draft a second concurrent goal.
 
 ## Step 2 — ground the draft in the workspace
 
@@ -67,7 +67,7 @@ Rules:
 - Put anything that must not change in Must not. Keep push, delete, publish, and force-push only inside Must not, unless the user explicitly allowed them.
 - Prefer "the smallest safe change in `<scope>`" over open-ended refactors.
 - Keep the whole condition under about 1200 characters. Everything the agent can derive from the workspace stays out.
-- Budget is a stopping agreement for the model, not a runtime limit. Do not claim that writing it sets a timer or the Goal token budget. When the user needs an enforced ceiling, tell them to set `model.goalMaxTurns` or `model.goalMaxActiveMinutes` in their settings. That takes effect after a restart and only for Goals created afterwards. Never write the setting into the condition. Preserve a user-specified budget.
+- Budget is a stopping agreement for the model, not a runtime limit. Claude Code's `/goal` documents no turn or time ceiling. A goal clears only when the evaluator confirms the condition, judges it impossible, or a turn fails on an error the user must fix; `/goal clear` removes it sooner. Do not claim that writing Budget sets a timer, a token cap, or any ceiling. Preserve a user-specified budget.
 
 ## Step 5 — self-check with the validator
 
