@@ -57,3 +57,5 @@ are summarized once per upstream source here rather than file-by-file.
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |
 | `scripts/check-omc-playbooks.mjs` | mechanism | pstack check-playbooks | extends/anchor validation for project playbook extensions |
+| `<autonomy>` block in `docs/CLAUDE.md`, `policy/autonomy` section | text | [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex) (MIT), `docs/prompt-guidance-fragments/core-operating-principles.md` | source comment in `src/agents/prompt-ssot/sections.ts` |
+| `task-contract/verification` loop sentence | text | [oh-my-codex](https://github.com/Yeachan-Heo/oh-my-codex) (MIT), `docs/prompt-guidance-fragments/core-verification-and-sequencing.md` | source comment in `src/agents/prompt-ssot/sections.ts` |

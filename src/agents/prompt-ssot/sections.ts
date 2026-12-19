@@ -32,6 +32,15 @@ export const PROMPT_SECTIONS: readonly PromptSection[] = [
 - Do not add new dependencies without an explicit request or approval.
 - Keep diffs small, reversible, and easy to review.`,
   },
+  // Adapted from oh-my-codex (MIT): docs/prompt-guidance-fragments/core-operating-principles.md
+  {
+    id: 'policy/autonomy',
+    kind: 'policy',
+    owner: 'prompt-ssot-owner',
+    version: 1,
+    body: `## Autonomy
+Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask only for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth. Skills that define their own approval gates take precedence over this block.`,
+  },
   {
     id: 'policy/delegation-rules',
     kind: 'policy',
@@ -79,15 +88,17 @@ Cancel an execution mode when work is done and verified, or when blocked and una
 Do not cancel while work is still incomplete; fix and retry a single failed subtask instead.`,
   },
   // -------------------------------------------------------- task contract
+  // Loop sentence adapted from oh-my-codex (MIT): docs/prompt-guidance-fragments/core-verification-and-sequencing.md
   {
     id: 'task-contract/verification',
     kind: 'task-contract',
     owner: 'prompt-ssot-owner',
-    version: 1,
+    version: 2,
     body: `## Verification
 Verify before claiming completion: identify what proves the claim, run the verification, read the output, then report with evidence.
 If verification fails, keep iterating rather than reporting incomplete work.
-Before concluding, confirm: zero pending tasks, tests passing, zero errors, verification evidence collected.`,
+Before concluding, confirm: zero pending tasks, tests passing, zero errors, verification evidence collected.
+Loop: claim and criteria, smallest validation that proves it, read the output, report with evidence; run dependent tasks in order.`,
   },
   {
     id: 'task-contract/execution-protocols',
