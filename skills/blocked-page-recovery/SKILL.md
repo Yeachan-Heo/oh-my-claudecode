@@ -16,9 +16,11 @@ Use this when a page will not fetch: 403 or 429, a Cloudflare "Just a moment..."
 1. Wayback Machine  - archive.org "available" API (snapshot + timestamp)
 2. archive.today    - domain rotation: archive.ph, .md, .li, .is
 3. Jina Reader      - only if JINA_API_KEY is set (live server-side render)
-4. API-first pivot  - a feed or sitemap of the same host (see the script's "feeds")
+4. API-first pivot  - same-host API, .json, feed or sitemap (`--pivot`, needs OMC_PAGE_RECOVERY=1)
 5. Real browser     - the browser tool, the last and most expensive resort
 ```
+
+Steps 1 to 4 are the script (step 4 only with `--pivot`). For step 5 read `references/browser-tier.md`: archive, platform reader, then browser layers.
 
 Run steps 1 to 3 in one shot:
 
@@ -26,15 +28,17 @@ Run steps 1 to 3 in one shot:
 node "${CLAUDE_PLUGIN_ROOT}/scripts/recover-page.mjs" "<url>" --json
 ```
 
-The script tries each route in order, rejects bad bodies (see "Fake successes"), and prints the first genuine copy with its provenance. Exit code 0 means recovered, 3 means no route worked; the JSON then lists `tried` and `next`. The JSON also lists `feeds`, the candidate RSS, Atom and sitemap addresses for step 4.
+The script tries each route in order, rejects bad bodies (see "Fake successes"), and prints the first genuine copy with its provenance. Exit code 0 means recovered, 3 means no route worked. The JSON `tried` list holds one `{route, outcome}` entry per attempt (`ok`, `none`, `rate_limited`, `stub`, `too_small`, `error`). On failure `next.pivot` lists the same-host addresses for step 4 and `next.browser` names the browser layer.
+
+Step 4 runs in the same call with `--pivot` and `OMC_PAGE_RECOVERY=1`. It queries at most six same-host addresses, in the order of `next.pivot`, never GraphQL. See [API-first pivot](#api-first-pivot).
 
 ## Privacy
 
-The page address is sent to archive.org and archive.today, and to Jina when `JINA_API_KEY` is set. Ask the user before you run the script, and do not run it without their agreement.
+The page address is sent to archive.org and archive.today, and to Jina when `JINA_API_KEY` is set. Ask the user before you run the script, and do not run it without their agreement. `--pivot` sends requests to the blocked site itself, not to a third party: tell the user this before you run it.
 
 The script refuses, with exit 2 and no request, a URL that carries credentials, a query string or a fragment (tokens and signatures live there), a private or local host (including names such as `printer.local`, `wiki.internal` or `nas.lan`, and the 100.64.0.0/10 range), or a host without a dot. Do not work around a refusal with `--allow-private` unless the user agrees that this URL may go to those services.
 
-The body it prints is cut at 100000 characters; the `--json` output carries `truncated` and the feeds before the body.
+The body it prints is cut at 100000 characters; the `--json` output carries `truncated` and the status and the routes tried before the body.
 
 ## Provenance discipline
 
