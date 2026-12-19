@@ -207,17 +207,22 @@ function isAccountPoolGateway(env) {
   }
 }
 
+// True when a URL names an Anthropic host (api.anthropic.com or a subdomain of anthropic.com). An unparsable URL is no Anthropic host.
+function isAnthropicUrl(value) {
+  try {
+    const host = new URL(value).hostname;
+    return host === 'api.anthropic.com' || host.endsWith('.anthropic.com');
+  } catch {
+    return false;
+  }
+}
+
 // True when ANTHROPIC_BASE_URL points outside Anthropic. An unparsable URL counts as foreign.
 function isForeignProvider(env) {
   const base = env.ANTHROPIC_BASE_URL;
   if (!base) return false;
   if (isAccountPoolGateway(env)) return false;
-  try {
-    const host = new URL(base).hostname;
-    return !(host === 'api.anthropic.com' || host.endsWith('.anthropic.com'));
-  } catch {
-    return true;
-  }
+  return !isAnthropicUrl(base);
 }
 
 module.exports = {
@@ -235,5 +240,6 @@ module.exports = {
   executorEnv,
   configDirOf,
   isAccountPoolGateway,
+  isAnthropicUrl,
   isForeignProvider,
 };
