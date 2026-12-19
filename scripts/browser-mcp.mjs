@@ -28,6 +28,7 @@ import {
   browserDataDir,
 } from './lib/browser-profiles.mjs';
 import { startDialogGuard } from './lib/browser-dialog-guard.mjs';
+import { loadBrowserPackage } from './lib/browser-packages.mjs';
 import {
   acquireBrowser,
   managedState,
@@ -105,8 +106,8 @@ function unregisterServer(env) {
 }
 
 async function deepCheck({ profile, cwd, env, out }) {
-  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-  const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+  const { Client } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await loadBrowserPackage('@modelcontextprotocol/sdk/client/stdio.js');
   const omcRoot = await resolveOmcStateRoot(cwd);
   const ownerPid = process.pid;
   const { wsEndpoint } = await acquireBrowser({ profile, omcRoot, ownerPid, env });

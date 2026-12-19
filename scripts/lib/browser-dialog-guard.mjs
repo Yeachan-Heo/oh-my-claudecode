@@ -7,7 +7,9 @@
  * browser_handle_dialog) is rejected after DIALOG_TIMEOUT_MS, so a page cannot block the browser forever.
  * `auto_dismiss` and `auto_accept` answer at once.
  */
-import WebSocket from 'ws';
+import { loadBrowserPackage } from './browser-packages.mjs';
+
+const WebSocket = (await loadBrowserPackage('ws')).default;
 
 export const DIALOG_TIMEOUT_MS = 300_000;
 

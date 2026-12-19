@@ -9,7 +9,9 @@ import { accessSync, constants, readFileSync, existsSync, statSync } from 'node:
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { parse as parseJsonc } from 'jsonc-parser';
+import { loadBrowserPackage } from './browser-packages.mjs';
+
+const { parse: parseJsonc } = await loadBrowserPackage('jsonc-parser');
 
 // Pinned Playwright MCP release. Bump it deliberately: the tool schemas it advertises change with it.
 export const PLAYWRIGHT_MCP_VERSION = '0.0.88';
@@ -105,8 +107,9 @@ export function buildChromeArgs({ port, userDataDir, headless, root = process.ge
   return args;
 }
 
-export function browserDataDir(profileName, home = homedir()) {
-  return join(home, '.omc', 'browser', profileName);
+/** Chrome user-data directory of a profile. It sits under the user's home, not the repository, so every repository shares it. */
+export function browserDataDir(profileName) {
+  return join(homedir(), '.omc', 'browser', profileName);
 }
 
 function isExecutableFile(path) {

@@ -10,7 +10,6 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { homedir } from 'node:os';
 import { browserDataDir, buildChromeArgs, findFreePort, parseCdpUrl, redactUrl, resolveExecutable } from './browser-profiles.mjs';
 
 const START_TIMEOUT_MS = 20_000;
@@ -172,7 +171,7 @@ async function startChrome(profile, env) {
     throw new Error('Chrome not found: set CHROME_PATH or install google-chrome, chromium or chromium-browser');
   }
   const port = await findFreePort();
-  const userDataDir = browserDataDir(profile.name, homedir());
+  const userDataDir = browserDataDir(profile.name);
   mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
   const startErrors = [];
   const child = spawn(executable, buildChromeArgs({ port, userDataDir, headless: profile.headless }), {
