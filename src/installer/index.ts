@@ -1848,22 +1848,32 @@ function renderCompactPlaybookSelector(catalog: PlaybookCatalog | undefined, ski
   return renderPlaybookSelector(owner, catalog);
 }
 
-export function compactPluginSkillPayload(targetRoot: string): { compacted: number; totalBytes: number; errors: string[] } {
+/** Manual-only skills (`disable-model-invocation: true`) are not listed to the model, so their shim costs no model context. */
+function isModelInvocableSkill(content: string): boolean {
+  return parseFrontmatter(content).metadata['disable-model-invocation'] !== 'true';
+}
+
+/**
+ * `totalBytes` counts every compacted shim; `contextBytes` counts only the shims
+ * of model-invocable skills, which are the ones that enter model context.
+ */
+export function compactPluginSkillPayload(targetRoot: string): { compacted: number; totalBytes: number; contextBytes: number; errors: string[] } {
   const skillsDir = join(targetRoot, 'skills');
   const fullBodiesDir = join(targetRoot, PLUGIN_FULL_SKILL_BODIES_DIR);
   const errors: string[] = [];
   let compacted = 0;
   let totalBytes = 0;
+  let contextBytes = 0;
 
   if (!existsSync(skillsDir)) {
-    return { compacted, totalBytes, errors };
+    return { compacted, totalBytes, contextBytes, errors };
   }
 
   try {
     mkdirSync(fullBodiesDir, { recursive: true });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { compacted, totalBytes, errors: [`Failed to create ${fullBodiesDir}: ${message}`] };
+    return { compacted, totalBytes, contextBytes, errors: [`Failed to create ${fullBodiesDir}: ${message}`] };
   }
 
   const skillEntries = (() => {
@@ -1877,7 +1887,7 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
   })();
 
   if (!skillEntries) {
-    return { compacted, totalBytes, errors };
+    return { compacted, totalBytes, contextBytes, errors };
   }
 
   // Validate an existing catalog once, before rewriting any skills. Payloads
@@ -1889,7 +1899,7 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
       catalog = loadPlaybookCatalog(skillsDir);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      return { compacted, totalBytes, errors: [`Failed to read the bundled playbook catalog at ${catalogPath}: ${message}`] };
+      return { compacted, totalBytes, contextBytes, errors: [`Failed to read the bundled playbook catalog at ${catalogPath}: ${message}`] };
     }
   }
 
@@ -1908,7 +1918,9 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
 
       const shim = renderCompactPluginSkillShim(entry.name, content, renderCompactPlaybookSelector(catalog, entry.name));
       writeFileSync(skillPath, shim);
-      totalBytes += Buffer.byteLength(shim, 'utf-8');
+      const shimBytes = Buffer.byteLength(shim, 'utf-8');
+      totalBytes += shimBytes;
+      if (isModelInvocableSkill(content)) contextBytes += shimBytes;
       compacted += 1;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1916,7 +1928,7 @@ export function compactPluginSkillPayload(targetRoot: string): { compacted: numb
     }
   }
 
-  return { compacted, totalBytes, errors };
+  return { compacted, totalBytes, contextBytes, errors };
 }
 
 export function copyPluginSyncPayload(sourceRoot: string, targetRoots: string[]): { synced: boolean; errors: string[] } {
