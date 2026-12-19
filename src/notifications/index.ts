@@ -116,6 +116,7 @@ import { interpolateTemplate } from "./template-engine.js";
 import { redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
+import { platformAdapter } from "./platforms/registry.js";
 
 /**
  * Sends the reply as a Telegram voice note when the last incoming voice message is within the reply window.
@@ -314,7 +315,7 @@ export async function notify(
           if (
             r.success &&
             r.messageId &&
-            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot")
+            (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || platformAdapter(r.platform) !== undefined)
           ) {
             registerMessage({
               platform: r.platform,

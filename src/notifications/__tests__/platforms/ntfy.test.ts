@@ -61,6 +61,7 @@ describe("ntfy publish", () => {
     const headers = init.headers as Record<string, string>;
     expect(headers.Authorization).toBe("Bearer tk_x");
     expect(headers.Title).toBe("session-idle");
+    expect(headers.Tags).toBe("omc");
     expect(headers["X-Markdown"]).toBeUndefined();
   });
 
@@ -110,6 +111,44 @@ describe("ntfy inbound", () => {
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://ntfy.example/omc-topic/json");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer tk_x");
+  });
+
+  it("drops a message the adapter published itself, tagged omc", async () => {
+    const controller = new AbortController();
+    const received: string[] = [];
+    const fetchImpl = vi.fn(async () =>
+      streamResponse([
+        `{"id":"m1","time":1,"event":"message","topic":"omc-topic","message":"own notice","tags":["omc"]}\n`,
+        `{"id":"m2","time":2,"event":"message","topic":"omc-topic","message":"continue"}\n`,
+      ]),
+    );
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onMessage: (message) => {
+        received.push(message.text);
+        controller.abort();
+      },
+    });
+    expect(received).toEqual(["continue"]);
+  });
+
+  it("does not subscribe without a token, since an open topic trusts every publisher", async () => {
+    const log = vi.fn();
+    const fetchImpl = vi.fn(async () => jsonResponse(401));
+    await runNtfyInbound({
+      settings: { ...settings, token: undefined },
+      signal: new AbortController().signal,
+      log,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onMessage: vi.fn(),
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("OMC_NTFY_TOKEN"));
   });
 
   it("stops at 401 after one log line and never delivers", async () => {

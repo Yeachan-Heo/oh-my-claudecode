@@ -2,7 +2,10 @@
  * ntfy adapter: publishes notifications to a topic and reads the topic's JSON stream for inbound messages.
  * Settings come from the environment: OMC_NTFY_TOPIC, OMC_NTFY_SERVER_URL (default https://ntfy.sh),
  * OMC_NTFY_TOKEN (Bearer token, or user:password for Basic), OMC_NTFY_PUBLISH_TOPIC, OMC_NTFY_MARKDOWN=1.
- * The topic is the sender identity; the Title header is not used for authorization.
+ * The topic is the sender identity; the Title header is not used for authorization. Inbound needs OMC_NTFY_TOKEN:
+ * without a token the subscription is not opened, because on a public topic the name is the only secret. Allow-listing
+ * a topic trusts every publisher on it. Each publication carries the tag "omc"; inbound messages with that tag are
+ * this adapter's own output and are not delivered.
  */
 
 import type { NotificationPayload, NotificationResult } from "../types.js";
@@ -10,6 +13,8 @@ import type { InboundHandler, PlatformAdapter } from "./registry.js";
 
 /** ntfy caps one message at 4096 characters; longer text is published as several messages. */
 export const NTFY_MAX_MESSAGE_CHARS = 4096;
+/** Tag on every publication; inbound messages carrying it were published by this adapter and are dropped. */
+const OWN_TAG = "omc";
 const DEFAULT_SERVER_URL = "https://ntfy.sh";
 /** Reconnect pauses after a failed subscribe, in milliseconds; the last value repeats. */
 const RETRY_DELAYS_MS = [2000, 5000, 10000, 30000, 60000];
@@ -76,6 +81,7 @@ export async function sendNtfy(
       ...requestHeaders(settings),
       Title: payload.event,
       Priority: "3",
+      Tags: OWN_TAG,
     };
     if (settings.markdown) headers["X-Markdown"] = "yes";
     try {
@@ -126,13 +132,14 @@ async function readEvents(body: ReadableStream<Uint8Array>, settings: NtfySettin
       buffered = buffered.slice(newline + 1);
       newline = buffered.indexOf("\n");
       if (line === "") continue;
-      let event: { id?: unknown; event?: unknown; message?: unknown };
+      let event: { id?: unknown; event?: unknown; message?: unknown; tags?: unknown };
       try {
         event = JSON.parse(line);
       } catch {
         continue;
       }
       if (event.event !== "message" || typeof event.message !== "string" || typeof event.id !== "string") continue;
+      if (Array.isArray(event.tags) && event.tags.includes(OWN_TAG)) continue;
       onMessage({
         platform: "ntfy",
         chat: settings.topic,
@@ -151,6 +158,10 @@ async function readEvents(body: ReadableStream<Uint8Array>, settings: NtfySettin
  */
 export async function runNtfyInbound(options: NtfyInboundOptions): Promise<void> {
   const { settings, onMessage, signal, log } = options;
+  if (settings.token === undefined) {
+    log("WARN: ntfy inbound not started: OMC_NTFY_TOKEN is not set (inbound needs an access-controlled topic)");
+    return;
+  }
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? delay;
   const url = `${settings.serverUrl}/${encodeURIComponent(settings.topic)}/json`;

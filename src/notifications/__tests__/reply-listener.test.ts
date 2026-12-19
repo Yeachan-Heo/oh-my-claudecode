@@ -493,7 +493,8 @@ describe("reply-listener", () => {
 
       // Confirmation/feedback code is inside "if (success)" blocks
       // The else blocks only increment error counters
-      const successBlocks = source.match(/if \(success\) \{[\s\S]*?messagesInjected/g);
+      // The brace limit stops a match at the first closing brace, so the injectReply log branch is not joined to the ingress counter
+      const successBlocks = source.match(/if \(success\) \{[^}]*?messagesInjected/g);
       expect(successBlocks).not.toBeNull();
       // one for a routed chat message (no confirmation message, see deliverRoutedMessages), one for injectReply, one for
       // Discord, one for Telegram text, one for Telegram files (handleTelegramMedia), one for Telegram voice (no feedback),

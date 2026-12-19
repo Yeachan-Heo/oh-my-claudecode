@@ -2,6 +2,9 @@
  * Pairing of an unknown chat sender. The first message from a sender that is not allowed gets a pairing code; the
  * code is sent through the adapter's send to the owner. `omc notify pair approve <platform> <code>` adds the sender to
  * the platform's allow file (0600) and drops the code. A wrong code changes nothing.
+ *
+ * Limits per platform: at most PAIRING_MAX_PENDING pending codes, each valid for PAIRING_WINDOW_MS; a sender gets at
+ * most one pairing message per PAIRING_WINDOW_MS. A full list refuses new senders until a code expires or is approved.
  */
 
 import { randomInt } from "node:crypto";
@@ -15,6 +18,11 @@ import { writeSecureJson } from "./secure-json.js";
 export const PAIRING_CODE_LENGTH = 6;
 /** Upper-case letters and digits without the look-alikes 0, O, 1, I and L. */
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+export const PAIRING_MAX_PENDING = 10;
+/** A pending code expires, and a sender is sent at most one pairing message, within this window (milliseconds). */
+export const PAIRING_WINDOW_MS = 60 * 60 * 1000;
+/** Longest sender id shown to the owner. */
+const MAX_SHOWN_SENDER_CHARS = 64;
 
 export interface PairingPaths {
   pendingFile: string;
@@ -30,21 +38,43 @@ export function pairingPaths(platform: string): PairingPaths {
 
 interface PendingEntry {
   senderId: string;
+  createdAt: number;
 }
 
 interface PendingFile {
   codes: Record<string, PendingEntry>;
+  /** Time of the last pairing message per sender id. */
+  lastSent: Record<string, number>;
 }
 
-function readPending(file: string): PendingFile {
-  if (!existsSync(file)) return { codes: {} };
+function recordOf(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+}
+
+/** Read the pending file, dropping every entry older than the window; a broken file reads as empty. */
+function readPending(file: string, now: number): PendingFile {
+  const pending: PendingFile = { codes: {}, lastSent: {} };
+  if (!existsSync(file)) return pending;
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf-8"));
-    const codes = typeof parsed === "object" && parsed !== null ? (parsed as { codes?: unknown }).codes : undefined;
-    return typeof codes === "object" && codes !== null ? { codes: codes as Record<string, PendingEntry> } : { codes: {} };
+    parsed = JSON.parse(readFileSync(file, "utf-8"));
   } catch {
-    return { codes: {} };
+    return pending;
   }
+  const fresh = (at: unknown): at is number => typeof at === "number" && now - at >= 0 && now - at < PAIRING_WINDOW_MS;
+  for (const [code, entry] of Object.entries(recordOf(recordOf(parsed).codes))) {
+    const { senderId, createdAt } = recordOf(entry);
+    if (typeof senderId === "string" && fresh(createdAt)) pending.codes[code] = { senderId, createdAt };
+  }
+  for (const [senderId, at] of Object.entries(recordOf(recordOf(parsed).lastSent))) {
+    if (fresh(at)) pending.lastSent[senderId] = at;
+  }
+  return pending;
+}
+
+/** The sender id as the owner sees it: characters outside a safe set become "?", and the length is capped. */
+function displaySenderId(senderId: string): string {
+  return senderId.replace(/[^A-Za-z0-9._@:+-]/g, "?").slice(0, MAX_SHOWN_SENDER_CHARS);
 }
 
 function randomCode(): string {
@@ -55,35 +85,44 @@ function randomCode(): string {
 
 /**
  * The pairing code of a sender. A sender that already has a pending code gets the same one back with created false.
+ * Returns null when the platform's pending list is full or the sender was sent a pairing message within the window.
  */
 export function issuePairingCode(
   platform: string,
   senderId: string,
   paths: PairingPaths = pairingPaths(platform),
-): { code: string; created: boolean } {
-  const pending = readPending(paths.pendingFile);
+  now: number = Date.now(),
+): { code: string; created: boolean } | null {
+  const pending = readPending(paths.pendingFile, now);
   const existing = Object.entries(pending.codes).find(([, entry]) => entry.senderId === senderId);
   if (existing) return { code: existing[0], created: false };
+  if (Object.keys(pending.codes).length >= PAIRING_MAX_PENDING) return null;
+  if (Object.hasOwn(pending.lastSent, senderId)) return null;
 
   let code = randomCode();
   while (pending.codes[code] !== undefined) code = randomCode();
-  pending.codes[code] = { senderId };
+  pending.codes[code] = { senderId, createdAt: now };
+  pending.lastSent[senderId] = now;
   writeSecureJson(paths.pendingFile, pending);
   return { code, created: true };
 }
 
 export type ApprovalResult = { ok: true; senderId: string } | { ok: false; error: string };
 
-/** Add the sender of a pending code to the allow file. An unknown code is refused and leaves every file unchanged. */
+/**
+ * Add the sender of a pending code to the allow file. An unknown or expired code is refused and leaves every file
+ * unchanged.
+ */
 export function approvePairing(
   platform: string,
   code: string,
   paths: PairingPaths = pairingPaths(platform),
+  now: number = Date.now(),
 ): ApprovalResult {
   const key = code.trim().toUpperCase();
-  const pending = readPending(paths.pendingFile);
-  const entry = pending.codes[key];
-  if (entry === undefined) return { ok: false, error: `no pending pairing code ${key} for ${platform}` };
+  const pending = readPending(paths.pendingFile, now);
+  const entry = Object.hasOwn(pending.codes, key) ? pending.codes[key] : undefined;
+  if (entry === undefined) return { ok: false, error: `no pending pairing code ${key} for ${platform}, or it expired` };
 
   const allowed = readAllowedSenders(paths.allowFile);
   if (!allowed.includes(entry.senderId)) allowed.push(entry.senderId);
@@ -106,20 +145,22 @@ function readAllowedSenders(file: string): string[] {
 }
 
 /**
- * Send the pairing code for a sender that is not allowed. Only the first request for a sender is sent; repeats
- * return null so an unknown sender cannot flood the owner.
+ * Send the pairing code for a sender that is not allowed. A repeat within the window, or a full pending list, returns
+ * null so an unknown sender cannot flood the owner.
  */
 export async function requestPairing(
   adapter: PlatformAdapter,
   senderId: string,
   paths: PairingPaths = pairingPaths(adapter.id),
+  now: number = Date.now(),
 ): Promise<NotificationResult | null> {
-  const { code, created } = issuePairingCode(adapter.id, senderId, paths);
-  if (!created) return null;
+  const issued = issuePairingCode(adapter.id, senderId, paths, now);
+  if (issued === null || !issued.created) return null;
+  const { code } = issued;
   return adapter.send({
     event: "ask-user-question",
     sessionId: "pairing",
-    message: `Pairing code for ${adapter.id} sender ${senderId}: ${code}. Approve with: omc notify pair approve ${adapter.id} ${code}`,
+    message: `Pairing code for ${adapter.id} sender ${displaySenderId(senderId)}: ${code}. Approve with: omc notify pair approve ${adapter.id} ${code}`,
     timestamp: new Date().toISOString(),
   });
 }
