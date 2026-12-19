@@ -122,9 +122,69 @@ describe('Stop and session end writers', () => {
     expect(existsSync(coordinatorEventsPath(sessionId))).toBe(false);
   });
 
+  it('a Stop re-entered with stop_hook_active is released and still records the turn', () => {
+    const key = 'turn-key-reentry';
+    spawnSync(process.execPath, [PERSISTENT], { input: stopInput('sess-reentry', { stop_hook_active: true }), env: hookEnv({ OMC_COORDINATOR_SESSION_KEY: key }), encoding: 'utf8', timeout: 120_000 });
+    expect(eventsOf(key)).toEqual([expect.objectContaining({ type: 'turn_completed', session_id: 'sess-reentry' })]);
+  });
+
   it('a session end writes session_ended for the same key', () => {
     const key = 'end-key-1';
     spawnSync(process.execPath, [SESSION_END], { input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'sess-end', cwd: project, reason: 'other' }), env: hookEnv({ OMC_COORDINATOR_SESSION_KEY: key }), encoding: 'utf8', timeout: 120_000 });
     expect(eventsOf(key)).toEqual([expect.objectContaining({ type: 'session_ended', session_id: 'sess-end' })]);
+  });
+});
+
+// A plain host session (no key in its environment) is recorded only when coordinator.enabled is on AND the registry holds its session_id.
+describe('plain sessions recorded through the registry', () => {
+  const configFile = () => join(home, '.claude', '.omc-config.json');
+  const registryFile = () => join(tmp, 'omc-home', 'state', 'coordinator', 'sessions.json');
+  const register = (sessionId: string) => {
+    mkdirSync(join(tmp, 'omc-home', 'state', 'coordinator'), { recursive: true });
+    const now = new Date().toISOString();
+    writeFileSync(registryFile(), JSON.stringify({ version: 1, sessions: [{ key: sessionId, id: null, sessionId, settingsPath: null, cwd: project, idempotencyKey: null, name: sessionId, profile: null, registered: true, forked: false, createdAt: now, updatedAt: now }] }));
+  };
+  const setEnabled = (enabled: boolean) => writeFileSync(configFile(), JSON.stringify({ coordinator: { enabled } }));
+  const stopFor = (sessionId: string, extra: Record<string, unknown> = {}) => spawnSync(process.execPath, [PERSISTENT], {
+    input: JSON.stringify({ hook_event_name: 'Stop', cwd: project, session_id: sessionId, stop_hook_active: false, last_assistant_message: 'ready', ...extra }),
+    env: hookEnv(),
+    encoding: 'utf8',
+    timeout: 120_000,
+  });
+
+  afterAll(() => {
+    rmSync(configFile(), { force: true });
+    rmSync(registryFile(), { force: true });
+  });
+
+  it('enabled and registered: Stop writes turn_completed and SessionEnd writes session_ended under the session_id', () => {
+    setEnabled(true);
+    register('sess-reg-on');
+    stopFor('sess-reg-on');
+    expect(eventsOf('sess-reg-on')).toEqual([expect.objectContaining({ type: 'turn_completed', session_id: 'sess-reg-on' })]);
+    spawnSync(process.execPath, [SESSION_END], { input: JSON.stringify({ hook_event_name: 'SessionEnd', session_id: 'sess-reg-on', cwd: project, reason: 'other' }), env: hookEnv(), encoding: 'utf8', timeout: 120_000 });
+    expect(eventsOf('sess-reg-on').at(-1)).toEqual(expect.objectContaining({ type: 'session_ended' }));
+  });
+
+  it('enabled but not registered: no log file is written', () => {
+    setEnabled(true);
+    stopFor('sess-enabled-only');
+    expect(existsSync(coordinatorEventsPath('sess-enabled-only'))).toBe(false);
+  });
+
+  it('registered but not enabled: no log file is written', () => {
+    setEnabled(false);
+    register('sess-reg-off');
+    stopFor('sess-reg-off');
+    expect(existsSync(coordinatorEventsPath('sess-reg-off'))).toBe(false);
+  });
+
+  it('the last assistant message is bounded to TURN_TEXT_MAX_CHARS and masked', () => {
+    setEnabled(true);
+    register('sess-reg-text');
+    stopFor('sess-reg-text', { last_assistant_message: `ghp_abcdefghijklmnop123 ${'a'.repeat(20_000)}` });
+    const [row] = eventsOf('sess-reg-text') as Array<{ last_assistant_message: string }>;
+    expect(row.last_assistant_message.length).toBeLessThanOrEqual(16_000);
+    expect(row.last_assistant_message).not.toContain('ghp_abcdefghijklmnop');
   });
 });

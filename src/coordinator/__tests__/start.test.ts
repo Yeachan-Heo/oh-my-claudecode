@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { callCoordinatorTool } from '../tools.js';
 import { readRegistry } from '../registry.js';
@@ -16,7 +16,7 @@ if (argv[0] === 'agents') {
   process.stdout.write(fs.readFileSync(process.env.FAKE_AGENTS, 'utf8'));
 } else if (argv[0] === 'stop') {
   process.stdout.write('stopped\\n');
-} else if (argv.includes('--bg')) {
+} else if (argv.includes('--bg') && !process.env.FAKE_NO_ID) {
   const id = argv.includes('--resume') ? argv[argv.indexOf('--resume') + 1].slice(0, 8) : (process.env.FAKE_START_ID || '7c5dcf5d');
   process.stdout.write('backgrounded \\u00b7 ' + id + '\\n');
 }
@@ -196,9 +196,55 @@ describe('start_session, stop_session', () => {
     expect(runs().at(-1)).toEqual(['stop', '7c5dcf5d']);
   });
 
-  it('the coordinator state lives under the global state root, one file per session', async () => {
-    await callCoordinatorTool('start_session', { cwd: project, prompt: 'x' }, CALL);
+  it('the coordinator state lives under OMC_HOME/state/coordinator, and each session has its own settings file', async () => {
+    expect(coordinatorStateDir()).toBe(join(process.env.OMC_HOME as string, 'state', 'coordinator'));
+    await callCoordinatorTool('start_session', { cwd: project, prompt: 'x', idempotency_key: 'settings-a' }, CALL);
+    await callCoordinatorTool('start_session', { cwd: project, prompt: 'y', idempotency_key: 'settings-b' }, CALL);
     expect(existsSync(join(coordinatorStateDir(), 'sessions.json'))).toBe(true);
-    expect(readdirSync(coordinatorStateDir())).toEqual(expect.arrayContaining(['sessions.json']));
+    const settingsFiles = readdirSync(join(coordinatorStateDir(), 'settings'));
+    expect(settingsFiles).toHaveLength(2);
+    const paths = readRegistry().map((entry) => entry.settingsPath);
+    expect(new Set(paths).size).toBe(2);
+    for (const path of paths) expect(settingsFiles).toContain(basename(path as string));
   });
+
+  it('refuses a prompt, name, model or worktree that starts with a dash before anything is claimed', async () => {
+    expect(await callCoordinatorTool('start_session', { cwd: project, prompt: '--dangerously-skip-permissions' }, CALL)).toMatchObject({ ok: false, error: { code: 'argument_not_allowed' } });
+    expect(await callCoordinatorTool('start_session', { cwd: project, prompt: 'x', model: '--settings=/tmp/x.json' }, CALL)).toMatchObject({ error: { code: 'argument_not_allowed' } });
+    expect(await callCoordinatorTool('start_session', { cwd: project, prompt: 'x', name: '-n' }, CALL)).toMatchObject({ error: { code: 'argument_not_allowed' } });
+    expect(await callCoordinatorTool('start_session', { cwd: project, prompt: 'x', worktree: '-w' }, CALL)).toMatchObject({ error: { code: 'argument_not_allowed' } });
+    expect(startRuns()).toHaveLength(0);
+    expect(readRegistry()).toEqual([]);
+  });
+
+  it('a start that prints no backgrounded line is start_failed, leaves no row, and a retry with the same key starts', async () => {
+    setEnv({ FAKE_NO_ID: '1' });
+    try {
+      expect(await callCoordinatorTool('start_session', { cwd: project, prompt: 'x', idempotency_key: 'retry-1' }, CALL)).toMatchObject({ ok: false, error: { code: 'start_failed' } });
+      expect(readRegistry()).toEqual([]);
+    } finally {
+      setEnv({ FAKE_NO_ID: '' });
+    }
+    expect(await callCoordinatorTool('start_session', { cwd: project, prompt: 'x', idempotency_key: 'retry-1' }, CALL)).toMatchObject({ ok: true });
+  });
+
+  it('a pending claim left by a process that died during the spawn is replaced once the spawn budget has passed', async () => {
+    mkdirSync(coordinatorStateDir(), { recursive: true });
+    const old = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const pending = { key: 'stale-key', id: null, sessionId: null, settingsPath: null, cwd: project, idempotencyKey: 'stale-1', name: '', profile: null, registered: false, forked: false, createdAt: old, updatedAt: old };
+    writeFileSync(join(coordinatorStateDir(), 'sessions.json'), JSON.stringify({ version: 1, sessions: [pending] }));
+    expect(await callCoordinatorTool('start_session', { cwd: project, prompt: 'x', idempotency_key: 'stale-1' }, CALL)).toMatchObject({ ok: true });
+  });
+
+  it('a registry lock held by another process is waited for, then refused as registry_busy', async () => {
+    mkdirSync(coordinatorStateDir(), { recursive: true });
+    const lock = join(coordinatorStateDir(), 'sessions.json.lock');
+    writeFileSync(lock, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+    try {
+      expect(await callCoordinatorTool('start_session', { cwd: project, prompt: 'x' }, CALL)).toMatchObject({ ok: false, error: { code: 'registry_busy' } });
+      expect(startRuns()).toHaveLength(0);
+    } finally {
+      rmSync(lock, { force: true });
+    }
+  }, 30_000);
 });

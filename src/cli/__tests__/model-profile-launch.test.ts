@@ -181,4 +181,18 @@ describe('launchCommand --model-profile', () => {
     expect(error).toHaveBeenCalledWith(expect.stringMatching(/--model-profile requires a profile name/));
     expect(capturedArgs).toBeNull();
   });
+
+  it('exits 1 without launching when no config defines the profile name, and lists the defined names', async () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      throw new Error(`process.exit(${code})`);
+    }) as typeof process.exit);
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(runLaunch(['--model-profile', 'ecoo'])).resolves.toBeUndefined();
+
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(error).toHaveBeenCalledWith(expect.stringMatching(/ecoo.*eco, bare|eco, bare/));
+    expect(capturedArgs).toBeNull();
+    expect(process.env.OMC_MODEL_PROFILE).toBeUndefined();
+  });
 });
