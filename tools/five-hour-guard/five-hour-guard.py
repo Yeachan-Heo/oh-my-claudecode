@@ -538,8 +538,10 @@ def unsettled_entry(entry, here, settled):
     """Whether one entry of a PATH cannot be read here: a parameter that nothing gives a value to at its place, a leading `~`, a NUL character,
     a relative entry where no cd or -C named the directory, or a brace (a list the shell expands). The entry may then be a directory of the guard's
     file of the program's name, which only the session can see, so that file is named by the program's word (named_by_path). A command `command -p`
-    looks the program up in the default path, which is known (system_search_dirs), and an entry that is an absolute path with no parameter is known."""
-    return has_unsettled(entry, settled) or entry.startswith('~') or '\0' in entry or (not os.path.isabs(entry) and not here) or '{' in entry or '}' in entry
+    looks the program up in the default path, which is known (system_search_dirs), and an entry that is an absolute path with no parameter is known.
+    On Windows a Git Bash `/tmp` entry is unsettled too: the temporary directory of the hook session is not known here, and whether ntpath.isabs
+    takes `/tmp/x` for an absolute path depends on the Python version."""
+    return has_unsettled(entry, settled) or entry.startswith('~') or '\0' in entry or (not os.path.isabs(entry) and not here) or '{' in entry or '}' in entry or (os.name == 'nt' and re.match(r'/tmp(?:[/\\]|$)', entry, re.IGNORECASE) is not None)
 
 
 def path_known(path_values, path_unknown, settled):
@@ -566,6 +568,14 @@ def path_entries(text):
     Windows the shell (Git Bash) writes a drive as /c/...: that entry is read as C:/... here, the form Python reads. Any other entry is kept
     as it is, and unreadable_entry refuses the ones that start with a slash."""
     return [msys_drive(d) for d in text.split(':')]
+
+
+def path_word_entries(text):
+    """The entries of the value of a `PATH=` word on Windows, split at each colon that separates two entries. A drive colon (`C:/dir`, as
+    WINDOWS_DRIVE reads it, also after the `=` of a whole PATH= word) is no separator there and stays in its entry."""
+    drives = {m.end() - 1 for m in re.finditer(r'(?:^|(?<=[:=]))(?:[\\/]{2}[?.][\\/])?[A-Za-z]:(?=[/\\$]|$)', text)}
+    cuts = [i for i, c in enumerate(text) if c == ':' and i not in drives]
+    return [text[start:end] for start, end in zip([0] + [i + 1 for i in cuts], cuts + [len(text)])]
 
 
 def canon_name(name):
@@ -727,8 +737,12 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     path = msys_drive(os.path.expanduser(os.path.expandvars(piece)))   # (a Git Bash drive is the drive it names: msys_drive, as in word_files)
     # Git Bash mounts the session's temporary directory at /tmp. The guard's TEMP need not be the hook's, so the directory is not known here, and the path
     # match whole components against both the file and its ancestors: a PATH entry or cd can name a directory containing an absent output.
-    if os.name == 'nt' and re.match(r'^/tmp(?:[/\\]|$)', path, re.IGNORECASE):
-        tail = [n for n in re.split(r'[\\/]+', path[4:]) if n not in ('', '.')]
+    # The entries of a PATH= word are checked one by one: `PATH=/tmp/hooks:/usr/bin audit` names the directory of its first entry too.
+    entries = (path_word_entries(path) if path_word else [path]) if os.name == 'nt' else []
+    for entry in entries:
+        if not re.match(r'^/tmp(?:[/\\]|$)', entry, re.IGNORECASE):
+            continue
+        tail = [n for n in re.split(r'[\\/]+', entry[4:]) if n not in ('', '.')]
         suffix = name_key(os.sep.join(n.rstrip('. ') for n in tail))
         part = os.sep + suffix + os.sep
         if not tail or '..' in tail or re.search(r'[*?\[$]', suffix) or any(part in name_key(path_key(out)) + os.sep for _label, out in written_files()):
