@@ -103,6 +103,11 @@ function takeLock(dir, options = {}) {
       if (!state.orphan) throw busy;
       options.beforeTakeover?.();
       // Takeover by rename: one process can move this lock file. The loser sees ENOENT and tries the create again.
+      // Window: from the rename below until this command's next create, no lock file exists. The takeover runs only when the
+      // owner's pid is dead, so the window opens only for an orphan. A second taker that creates its lock inside the window
+      // makes this command's create fail with EEXIST; the lock it then reads is a live holder's, so this command reports busy.
+      // Accepted (see the PR text). The restore below ("the lock changed during takeover") still has a window of its own:
+      // a third command that creates a lock between that rename and the link can overlap the restored holder.
       const stale = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.stale`;
       try {
         renameSync(file, stale);

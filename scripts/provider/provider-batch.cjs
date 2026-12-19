@@ -3,7 +3,7 @@
 // Off unless OMC_BATCH=1. Usage:
 //   provider-batch check
 //   provider-batch run <plan.json> [--dry-run] [--expect <digest>]
-//   provider-batch collect <task-id> [--wait] [--timeout <seconds>]
+//   provider-batch collect <task-id> [--wait] [--timeout <seconds>] [--batch <remote-id>]
 //   provider-batch retry <task-id> [--max-output-tokens <n>]
 //   provider-batch cancel <task-id>
 //   provider-batch list
@@ -27,7 +27,7 @@ const USAGE = 'usage: provider-batch <check|run|collect|retry|cancel|list|clean>
 const SHAPE = Object.freeze({
   check: { positional: 0, flags: [], values: [] },
   run: { positional: 1, flags: ['dry-run'], values: ['expect'] },
-  collect: { positional: 1, flags: ['wait'], values: ['timeout'] },
+  collect: { positional: 1, flags: ['wait'], values: ['timeout', 'batch'] },
   retry: { positional: 1, flags: [], values: ['max-output-tokens'] },
   cancel: { positional: 1, flags: [], values: [] },
   list: { positional: 0, flags: [], values: [] },
@@ -99,6 +99,7 @@ async function main(argv, env) {
       return engine.collect(ctx, subject, {
         wait: options.wait === true,
         timeoutMs: options.timeout === undefined ? null : wholeNumber(options.timeout, 'timeout') * 1000,
+        batchId: options.batch ?? null,
       });
     case 'retry':
       return engine.retry(ctx, subject, {
