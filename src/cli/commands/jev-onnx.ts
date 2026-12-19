@@ -206,6 +206,8 @@ export interface JevOnnxServeOptions {
   omcRoot?: string;
   env?: NodeJS.ProcessEnv;
   io?: JevOnnxIo;
+  /** Builds the classifier; the default is the ONNX one. The tests pass a fake, the command never does. */
+  makeClassifier?: typeof createClassifier;
 }
 
 /**
@@ -232,9 +234,10 @@ export async function jevOnnxServeCommand(options: JevOnnxServeOptions): Promise
   }
   const models = options.models.length > 0 ? options.models : [DEFAULT_MODEL_ID];
   const onnxRoot = rootOf(options.omcRoot);
+  const makeClassifier = options.makeClassifier ?? createClassifier;
   let classifier: ReturnType<typeof createClassifier>;
   try {
-    classifier = createClassifier({ onnxRoot, models, threads, maxLoaded });
+    classifier = makeClassifier({ onnxRoot, models, threads, maxLoaded });
   } catch (error) {
     if (error instanceof JevOnnxUnsupportedModelError) {
       io.err(error.message);

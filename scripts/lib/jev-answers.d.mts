@@ -9,6 +9,7 @@ export interface JevAnswerFields {
   noul?: unknown;
   choice?: unknown;
   score?: unknown;
+  truncated?: unknown;
 }
 
 /** A Jev answer, or the lack of one. */
@@ -17,7 +18,7 @@ export type JevAnswerInput = JevAnswerFields | null | undefined;
 /** A probability of "yes" at or above this value reads as yes. */
 export const NOUL_YES_THRESHOLD: number;
 
-/** The probability of "yes" in a Noul answer (0-1), a boolean as 1 or 0; undefined otherwise. */
+/** The probability of "yes" in a Noul answer (0-1), a boolean as 1 or 0; undefined otherwise, and for an answer marked truncated. */
 export function noulProbability(answer: JevAnswerInput): number | undefined;
 
 /** A Noul answer as yes or no; null when the value is unreadable (missing, not finite, or outside 0-1). */
@@ -29,8 +30,8 @@ export function noulIsYes(answer: JevAnswerInput): boolean;
 /** Yes for a probability from noulProbability; undefined is not yes. */
 export function isYesProbability(probability: number | undefined): boolean;
 
-/** The choice of an answer in lower case, or undefined. */
+/** The choice of an answer in lower case, or undefined (also for an answer marked truncated). */
 export function choiceOf(answer: JevAnswerInput): string | undefined;
 
-/** The score of an answer when it is a finite number within [min, max], or undefined. */
+/** The score of an answer when it is a finite number within [min, max], or undefined (also for an answer marked truncated). */
 export function scoreOf(answer: JevAnswerInput, min: number, max: number): number | undefined;

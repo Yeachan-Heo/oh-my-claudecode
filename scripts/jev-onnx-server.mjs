@@ -19,7 +19,12 @@ export const MAX_BODY_BYTES = 256 * 1024;
 export const MAX_QUESTIONS = 40;
 export const DEFAULT_PORT = 8768;
 export const DEFAULT_MAX_CHARS = 8000;
+// Requests in flight at once (waiting for the classifier included); one more gets 503. The compaction hook sends up to six
+// requests of one batch at a time, so the cap leaves room for a second client.
+export const MAX_PENDING = 8;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1']);
+// The Host header of a request to a loopback address: a DNS name, even one that points at this machine, is refused.
+const LOOPBACK_HOST_HEADER = /^(?:127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/;
 
 /** A server setting that cannot be served: a host that is not loopback, a bad port, a missing classifier. */
 export class JevOnnxConfigError extends Error {
@@ -59,16 +64,24 @@ function readBody(req) {
     });
     req.on('end', () => resolve({ tooLarge, text: Buffer.concat(chunks).toString('utf8') }));
     req.on('error', reject);
+    // A client that goes away before its body ends never emits 'end': the request then settles and frees its slot.
+    req.on('close', () => reject(new Error('the request closed before its body ended')));
   });
+}
+
+/** Whether a Content-Type header names application/json (parameters such as a charset are allowed). */
+function isJsonContentType(value) {
+  return String(value ?? '').split(';')[0].trim().toLowerCase() === 'application/json';
 }
 
 /**
  * The answers to one Jev request. Each question is classified on its own, against its own labels; a question that
  * cannot be scored fails the whole request with JevOnnxInputError. The request's model names one of the served models
  * when it is one; any other value (the Jev alias, for example) gets the first served model. An answer whose state was
- * cut carries `truncated: true` (see answerFor).
+ * cut carries `truncated: true` (see answerFor). A `signal` that aborts (the client went away) stops the request before
+ * its next question, so an abandoned batch costs at most one classifier run more.
  */
-export async function answerJevRequest(body, { classify, models, maxChars }) {
+export async function answerJevRequest(body, { classify, models, maxChars, signal }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     throw new JevOnnxInputError('the body must be a JSON object');
   }
@@ -85,6 +98,7 @@ export async function answerJevRequest(body, { classify, models, maxChars }) {
   const chosen = typeof model === 'string' && models.includes(model) ? model : models[0];
   const answers = Object.create(null);
   for (const name of names) {
+    signal?.throwIfAborted();
     const question = questions[name];
     const { labels } = questionLabels(question);
     const input = classifiedInput(question.instructions, body.state, maxChars);
@@ -96,35 +110,54 @@ export async function answerJevRequest(body, { classify, models, maxChars }) {
 
 /**
  * The HTTP server, not yet listening. Only POST /v1/systemone is served; any other path is 404 and any other method on
- * it is 405. A body over MAX_BODY_BYTES is 413, a request the classifier cannot serve is 422, and a classifier failure
- * is 500 with no detail.
+ * it is 405. A Host that is not a loopback address is 403 (a page on another site cannot read the answers through a
+ * rebound name), a Content-Type that is not application/json is 415, and MAX_PENDING requests in flight are 503. A body
+ * over MAX_BODY_BYTES is 413, a request the classifier cannot serve is 422, and a classifier failure is 500 with no detail.
  */
 export function createJevOnnxServer({ classify, models, maxChars = DEFAULT_MAX_CHARS }) {
   if (typeof classify !== 'function') throw new JevOnnxConfigError('a classify function is required');
   if (!Array.isArray(models) || models.length === 0) throw new JevOnnxConfigError('at least one served model is required');
+  let pending = 0;
   return createServer(async (req, res) => {
+    // The client's connection closing aborts the request: no answer goes out to it, and its batch stops before the next question.
+    const gone = new AbortController();
+    res.once('close', () => gone.abort());
     try {
+      if (!LOOPBACK_HOST_HEADER.test(req.headers.host ?? '')) return send(res, 403, { error: 'the host is not a loopback address' });
       const { pathname } = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (pathname !== JEV_PATH) return send(res, 404, { error: 'not found' });
       if (req.method !== 'POST') {
         res.setHeader('Allow', 'POST');
         return send(res, 405, { error: 'method not allowed' });
       }
-      const { tooLarge, text } = await readBody(req);
-      if (tooLarge) return send(res, 413, { error: `request body exceeds ${MAX_BODY_BYTES} bytes` });
-      let body;
-      try {
-        body = JSON.parse(text);
-      } catch {
-        return send(res, 400, { error: 'the body is not JSON' });
+      if (!isJsonContentType(req.headers['content-type'])) {
+        return send(res, 415, { error: 'the content type must be application/json' });
       }
+      if (pending >= MAX_PENDING) return send(res, 503, { error: 'the server is busy' });
+      pending++;
       try {
-        return send(res, 200, await answerJevRequest(body, { classify, models, maxChars }));
-      } catch (error) {
-        if (error instanceof JevOnnxInputError) return send(res, 422, { error: error.message });
-        return send(res, 500, { error: 'classification failed' });
+        const { tooLarge, text } = await readBody(req);
+        if (tooLarge) return send(res, 413, { error: `request body exceeds ${MAX_BODY_BYTES} bytes` });
+        let body;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return send(res, 400, { error: 'the body is not JSON' });
+        }
+        let answers;
+        try {
+          answers = await answerJevRequest(body, { classify, models, maxChars, signal: gone.signal });
+        } catch (error) {
+          if (gone.signal.aborted) return;
+          if (error instanceof JevOnnxInputError) return send(res, 422, { error: error.message });
+          return send(res, 500, { error: 'classification failed' });
+        }
+        return send(res, 200, answers);
+      } finally {
+        pending--;
       }
     } catch {
+      if (gone.signal.aborted) return;
       if (!res.headersSent) send(res, 500, { error: 'request failed' });
       else res.destroy();
     }

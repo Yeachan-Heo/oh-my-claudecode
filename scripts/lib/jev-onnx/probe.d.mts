@@ -9,6 +9,7 @@ export interface ProbeRow {
   predicted: string;
   topProbability: number;
   hit: boolean;
+  truncated: boolean;
 }
 
 export interface ProbeResult {
@@ -18,6 +19,8 @@ export interface ProbeResult {
   meanTop: number;
   minTop: number;
   maxTop: number;
+  /** The examples the classifier cut to its token limit. */
+  truncated: number;
   rows: ProbeRow[];
 }
 

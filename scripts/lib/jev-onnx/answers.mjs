@@ -107,7 +107,7 @@ function distribution(probabilities, count) {
 /**
  * The answer to one question from the probabilities of its labels (aligned with questionLabels(question).labels). When the
  * state the classifier read was cut (`truncated`), the answer carries `truncated: true`: it is scored on the head of the
- * state only, and a point may ignore it. The field is absent otherwise.
+ * state only, and the readers of scripts/lib/jev-answers.mjs read it as no answer. The field is absent otherwise.
  *
  * @returns {object} `{type:'choice', choice, probabilities, confidence}`, `{type:'noul', noul}` or
  * `{type:'score', score, confidence}`, with `truncated: true` when the state was cut

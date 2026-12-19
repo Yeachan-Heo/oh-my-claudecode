@@ -38,12 +38,13 @@ export function parseExamples(text) {
 /**
  * Classify every example and measure the result. classify({instructions, state}, labels, modelId) resolves to
  * {probabilities, truncated}, one probability per label; an example is a state with no instructions, so the classifier
- * reads it as the question's text does. A tie for the top probability goes to the label listed first.
+ * reads it as the question's text does. A tie for the top probability goes to the label listed first. An example the
+ * classifier cut to its token limit is counted in `truncated`: the probabilities were measured on the head of its text.
  */
 export async function runProbe({ classify, examples, modelId }) {
   const rows = [];
   for (const example of examples) {
-    const { probabilities } = await classify({ instructions: '', state: example.text }, example.labels, modelId);
+    const { probabilities, truncated } = await classify({ instructions: '', state: example.text }, example.labels, modelId);
     let top = 0;
     for (let i = 1; i < probabilities.length; i++) if (probabilities[i] > probabilities[top]) top = i;
     rows.push({
@@ -51,6 +52,7 @@ export async function runProbe({ classify, examples, modelId }) {
       predicted: example.labels[top],
       topProbability: probabilities[top],
       hit: example.labels[top] === example.expected,
+      truncated: truncated === true,
     });
   }
   const hits = rows.filter((row) => row.hit).length;
@@ -62,12 +64,14 @@ export async function runProbe({ classify, examples, modelId }) {
     meanTop: tops.reduce((sum, value) => sum + value, 0) / rows.length,
     minTop: Math.min(...tops),
     maxTop: Math.max(...tops),
+    truncated: rows.filter((row) => row.truncated).length,
     rows,
   };
 }
 
-/** One line for the terminal: accuracy first, then the spread of the top probabilities. */
+/** One line for the terminal: accuracy first, then the spread of the top probabilities, then the examples cut to the token limit. */
 export function formatProbe(result) {
   const round = (value) => value.toFixed(2);
-  return `accuracy ${round(result.accuracy)} (${result.hits}/${result.total}); top probability mean ${round(result.meanTop)}, min ${round(result.minTop)}, max ${round(result.maxTop)}`;
+  const cut = result.truncated > 0 ? `; ${result.truncated}/${result.total} examples were cut to the token limit` : '';
+  return `accuracy ${round(result.accuracy)} (${result.hits}/${result.total}); top probability mean ${round(result.meanTop)}, min ${round(result.minTop)}, max ${round(result.maxTop)}${cut}`;
 }

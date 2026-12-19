@@ -4437,12 +4437,14 @@ async function drainJevUsage(record, pending, scoring = true, withCosts = false)
   for (const s of still) pending.slots.delete(s);
 }
 
-// Score 0-1 from an answer on the four levels (0-3), else undefined.
+// Score 0-1 from an answer on the four levels (0-3), else undefined. An answer the local server marked truncated has no score.
 function scoreOf(answer) {
   const max = COMPACTION_HOOK.main.criteria.length - 1;
   const s = answerScore(answer, 0, max);
   return s === undefined ? undefined : s / max;
 }
+// The score of one answer, for the tests of the truncated mark.
+export const scoreOfAnswer = (answer) => scoreOf(answer);
 
 // Every record names the module this process loaded: module_rev is the sha256 of the module file (the digest sha256sum prints), read
 // once per process through $.fs from the module's own URL, else from CLAUDE_PLUGIN_ROOT/hooks; null when neither can be read. A running

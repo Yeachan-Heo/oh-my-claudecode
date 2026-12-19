@@ -137,12 +137,21 @@ function fittingText(input, fits) {
   return { text: textOf(input, low), truncated: low < input.state.length };
 }
 
-/** The reserved GLiClass markers may not appear in the criteria or the text: they would rewrite the rubric. */
+/**
+ * The reserved GLiClass markers may not appear in the criteria or the instructions: they would rewrite the rubric. A marker
+ * in the state is split by a zero-width space, so the tokenizer reads it as text and the rubric stays as it is.
+ */
 function checkReservedMarkers(input, labels) {
   const marked = (value) => RESERVED_MARKERS.test(value.normalize('NFKC'));
-  if (labels.some((label) => !label.trim() || marked(label)) || marked(input.instructions) || marked(input.state)) {
-    throw new JevOnnxInputError('the criteria and the text must not contain the reserved GLiClass markers');
+  if (labels.some((label) => !label.trim() || marked(label)) || marked(input.instructions)) {
+    throw new JevOnnxInputError('the criteria and the instructions must not contain the reserved GLiClass markers');
   }
+}
+
+/** The state as text the tokenizer reads with no reserved marker in it (the state is NFKC-normalized only when it holds one). */
+function splitReservedMarkers(state) {
+  if (!RESERVED_MARKERS.test(state.normalize('NFKC'))) return state;
+  return state.normalize('NFKC').replace(/<<(LABEL|SEP|EXAMPLE)>>/g, '<\u200B<$1>>');
 }
 
 /** GLiClass: the labels and the text are packed in one input; the logits are one per label. Resolves to `{logits, truncated}`. */
@@ -155,8 +164,9 @@ function gliclassScorer(ort, tokenizer, session, maxTokens) {
   }
   return async (input, labels) => {
     checkReservedMarkers(input, labels);
+    const safe = { instructions: input.instructions, state: splitReservedMarkers(input.state) };
     const packedOf = (text) => `${labels.map((label) => `<<LABEL>>${label}`).join('')}<<SEP>>${text}`;
-    const text = fittingText(input, (candidate) => encodeModelText(tokenizer, packedOf(candidate)).ids.length <= maxTokens);
+    const text = fittingText(safe, (candidate) => encodeModelText(tokenizer, packedOf(candidate)).ids.length <= maxTokens);
     if (text === undefined) {
       throw new JevOnnxInputError(`the instructions and the criteria alone exceed the GLiClass ${maxTokens}-token limit`);
     }
