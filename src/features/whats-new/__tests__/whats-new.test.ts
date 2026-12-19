@@ -159,6 +159,30 @@ describe('whats-new consent', () => {
     expect(existsSync(`${settings}.bak`)).toBe(false);
   });
 
+  it('record on reads the ledger before it changes settings.json, so a corrupt ledger leaves the settings alone', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '{}\n');
+    mkdirSync(dirname(ledgerPath()), { recursive: true });
+    writeFileSync(ledgerPath(), '{not json');
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(1);
+    expect(readFileSync(settings, 'utf8')).toBe('{}\n');
+    expect(existsSync(`${settings}.bak`)).toBe(false);
+  });
+
+  it('record on names the --force hazard when the existing value is a list of points', () => {
+    const settings = join(config, 'settings.json');
+    const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,skill-trigger"
+  }\n}\n';
+    writeFileSync(settings, before);
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain('lists other points');
+    expect(readFileSync(settings, 'utf8')).toBe(before);
+  });
+
   it('record on refuses to overwrite a switch the user set to another value, and changes nothing', () => {
     const settings = join(config, 'settings.json');
     const before = '{\n  "env": {\n    "OMC_JEV": "all:active"\n  }\n}\n';
@@ -240,7 +264,7 @@ describe('whats-new consent', () => {
     mkdirSync(project, { recursive: true });
     writeFileSync(join(plugin, 'package.json'), JSON.stringify({ version: CURRENT }));
 
-    const run = (notice: boolean): string => {
+    const run = (notice: boolean, dir: string = project): string => {
       const env: NodeJS.ProcessEnv = {
         PATH: process.env.PATH ?? '',
         HOME: home,
@@ -252,8 +276,8 @@ describe('whats-new consent', () => {
       };
       if (notice) env.OMC_WHATS_NEW_NOTICE = '1';
       const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'session-start.mjs')], {
-        cwd: project,
-        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'whats-new-notice', cwd: project, source: 'startup' }),
+        cwd: dir,
+        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'whats-new-notice', cwd: dir, source: 'startup' }),
         encoding: 'utf8',
         timeout: 60000,
         env,
@@ -265,5 +289,12 @@ describe('whats-new consent', () => {
 
     expect(run(true)).toContain('1 new switch waits for a decision');
     expect(run(false)).not.toContain('wait for a decision');
+
+    // Inside a repository the notice comes from the normal workspace path, not the no-workspace branch.
+    const workspace = join(home, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    expect(spawnSync('git', ['init', '-q'], { cwd: workspace }).status).toBe(0);
+    expect(run(true, workspace)).toContain('1 new switch waits for a decision');
+    expect(run(false, workspace)).not.toContain('wait for a decision');
   }, 120000);
 });
