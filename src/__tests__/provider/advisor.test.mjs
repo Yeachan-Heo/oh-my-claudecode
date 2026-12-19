@@ -574,6 +574,22 @@ for (const p of procs) p.on('exit', (code) => { finished++; if (code === 0) ok++
     const r2 = advisor(inputOn(wt, { OMC_PROVIDER_ADVISOR_DIFF_BASE: startRef }), [withoutFiles]);
     check(r2.status === 0 && r2.stdin.includes('=== diff file b.go ===') && r2.stdin.includes('TASK DIFF (git diff'), js(r2.stdin.slice(0, 800)));
   });
+  it('(K16) untracked files go through verifyPath like named files: an untracked symlink to a file outside the worktree, an untracked .env.local and an untracked .omc/ file are omitted with their reason and their content is not in stdin; none of them is in shown', () => {
+    const wt = worktree();
+    const outside = join(TMP, 'outside-k16.txt');
+    writeFileSync(outside, 'OUTSIDE-KEY-PLAIN-7731\n'); // a bare key-like value that no secret pattern matches
+    symlinkSync(outside, join(wt, 'notes.txt'));
+    writeFileSync(join(wt, '.env.local'), 'ENVLOCAL-PLAIN-42\n');
+    mkdirSync(join(wt, '.omc'), { recursive: true });
+    writeFileSync(join(wt, '.omc', 'x.txt'), 'OMC-STATE-PLAIN-55\n');
+    const r = advisor(inputOn(wt), [withoutFiles]);
+    check(r.status === 0 && r.called, js({ s: r.status, e: r.stderr.slice(0, 140) }));
+    check(!r.stdin.includes('OUTSIDE-KEY-PLAIN-7731') && !r.stdin.includes('ENVLOCAL-PLAIN-42') && !r.stdin.includes('OMC-STATE-PLAIN-55'), js(r.stdin.slice(-600)));
+    check(r.stdin.includes('UNTRACKED FILES OMITTED:') && r.stdin.includes('notes.txt (outside the worktree') && r.stdin.includes('.env.local (key file') && r.stdin.includes('.omc/x.txt (component .git, .claude or .omc'), js(r.stdin.slice(-600)));
+    const w = lastRow();
+    const shown = w.shown || {};
+    check(!('notes.txt' in shown) && !('.env.local' in shown) && !('.omc/x.txt' in shown), js(shown));
+  });
   it('(K14) parseDiff: the marker `\\ No newline at end of file` has no number and is not in shown (a 3-line file = shown [1,2,3]); a diff row `+++ b/bad` as the content of an added line does not replace the file name and the numbering does not shift', () => {
     const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
     const diff1 = [
