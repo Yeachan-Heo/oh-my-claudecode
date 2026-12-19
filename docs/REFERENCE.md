@@ -736,24 +736,6 @@ omc lookout scan --strict   # exit 1 when review is recommended (for scripts)
 - `--json` emits the full report; exit codes: `0` for every successful non-strict scan and for strict scans without a review-recommended verdict, `1` for `--strict` with a review-recommended verdict, `2` for a usage/scan error
 - High-risk verdicts pair with approval gates and checkpoints: `omc graph run --approval-mode remote --checkpoint`, `omc checkpoint create`
 
-### `omc plan attest`
-
-Records the SHA-256 of an approved plan file, so a later edit is visible. The attested hash is a local record, not the user's approval.
-
-```bash
-omc plan attest                        # the only PRD under .omc/plans/
-omc plan attest path/to/prd.md         # an explicit file
-omc plan attest --checkbox-only        # tick changes of "- [ ]" / "- [x]" keep the attestation
-omc plan attest --show                 # status of the default plan: none | match | changed
-omc plan attest --show --target root   # status of the legacy brief
-omc plan attest --clear --target <plan-id>
-```
-
-- `--target root` selects `.omc/ultragoal/brief.md`; `--target <plan-id>` selects `.omc/ultragoal/plans/<plan-id>/brief.md`. An unknown id exits 2 and changes nothing.
-- `--show` and `--clear` each act on the default plan or on the `--target` plan. They are mutually exclusive, and `--target` and a file path are mutually exclusive.
-- Usage and selector errors exit 2; other errors exit 1.
-- With several PRDs and no file or `--target`, the command exits 2 and lists them.
-
 ### Graph approval gates (remote approvals)
 
 Graph runtime `human-approval` nodes support two gate styles via `omc graph run`:
@@ -788,12 +770,24 @@ Use OMC's terminal and library surfaces in non-interactive environments:
 
 ## CLI Commands: plan attest
 
-### `omc plan attest <file> [--checkbox-only]`
+### `omc plan attest`
+
+```bash
+omc plan attest                        # the only PRD under .omc/plans/
+omc plan attest path/to/prd.md         # an explicit file
+omc plan attest --checkbox-only        # tick changes of "- [ ]" / "- [x]" keep the attestation
+omc plan attest --show                 # status of the default plan: none | match | changed
+omc plan attest --show --target root   # status of the legacy brief
+omc plan attest --clear --target <plan-id>
+```
 
 Records the file's current text as its attested version in the project's plan attestation registry (`state/plan-attest.json` under the OMC state root). The record is a local hash, not a human approval.
 
 - Without `--checkbox-only`, the current text becomes the attested version.
 - With `--checkbox-only`, the file must already have an attested version and differ from it only in checkbox state (`- [ ]` and `- [x]`). Otherwise the command refuses, prints one line and exits with code 1.
+- `--show` prints the status and the attested hash; `--clear` removes the attested version. They are mutually exclusive, and `--checkbox-only` applies to attest only.
+- `--target root` selects `.omc/ultragoal/brief.md`; `--target <plan-id>` selects `.omc/ultragoal/plans/<plan-id>/brief.md`. An unknown id exits 2 and changes nothing. `--target` and a file path are mutually exclusive.
+- Usage and selector errors exit 2; other errors exit 1. With several PRDs and no file or `--target`, the command exits 2 and lists them.
 
 The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)).
 

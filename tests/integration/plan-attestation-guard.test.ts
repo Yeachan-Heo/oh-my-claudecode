@@ -157,7 +157,7 @@ describe('plan attest command', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const savedExitCode = process.exitCode;
     try {
-      expect(() => planAttestCommand(fx.plan, { checkboxOnly: true })).not.toThrow();
+      expect(() => planAttestCommand({ file: fx.plan, checkboxOnly: true })).not.toThrow();
       expect(process.exitCode).toBe(1);
       expect(error).toHaveBeenCalledWith(expect.stringContaining('no attested version'));
     } finally {

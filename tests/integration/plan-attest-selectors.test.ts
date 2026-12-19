@@ -46,7 +46,7 @@ function registryPlans(project: string): Record<string, unknown> {
   return JSON.parse(readFileSync(file, 'utf8')).plans;
 }
 
-describe('plan attest selectors (E20-03)', () => {
+describe('plan attest selectors', () => {
   it('--show prints the attested SHA-256 of the default PRD, equal to sha256sum', () => {
     const project = makeProject();
     const prd = write(join(project, '.omc', 'plans', 'prd-a.md'), '# PRD\n- [ ] A\n');
