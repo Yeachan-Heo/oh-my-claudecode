@@ -22,6 +22,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
+- [Debug](#debug) — One DAP debugger session (opt-in with `OMC_ENABLE_TOOLS=debug`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -903,6 +904,40 @@ The opt-in write guards judge every path that a call names in its sections (`OMC
 
 ---
 
+## Debug
+
+Drives one Debug Adapter Protocol (DAP) session: a program is launched, run to breakpoints, and inspected. The tool is an opt-in group ([Enabling Tool Groups](#enabling-tool-groups)). Program output, variable values and evaluation results are returned as untrusted data, capped at 16 KB per result.
+
+One session is live at a time. A session that stays idle for 10 minutes is closed, and the MCP server closes it when it stops. Each action has a `timeout` in seconds (5 to 300, default 30); `continue` returns `timedOut: true` when the program does not stop within it.
+
+### Tools
+
+#### `debug`
+
+One tool with an `action` field:
+
+- Session: `launch` (`program`, `args`, `cwd`, `adapter`), `sessions`, `terminate`.
+- Run control: `continue`.
+- Breakpoints: `set_breakpoint` and `remove_breakpoint` (`file` with `line`, or `function`, with `condition`).
+- Inspection: `threads`, `stack_trace`, `scopes` (`frame_id`), `variables` (`variable_ref` or `scope_id`), `evaluate` (`expression`).
+- Other: `output` (the program output kept for the session).
+
+A `launch` without `adapter` picks an adapter by the file extension of `program`, preferring the one whose root marker (`go.mod`, `Cargo.toml`, `pyproject.toml`, `package.json`, and others) lies above the program. An action the adapter does not support returns an error that names the capability (for example `supportsFunctionBreakpoints`).
+
+Code navigation and diagnostics for the same code are the LSP tools, which are not in this group: `lsp_find_references`, `lsp_diagnostics`, `lsp_rename`, `lsp_code_actions` and `lsp_code_action_resolve`.
+
+### Adapters
+
+Built-in adapters: `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`, `rdbg`. Each needs its program on `PATH`; a missing one is an error with the install hint.
+
+JavaScript and TypeScript have no built-in adapter. A `.js` or `.ts` program matches none, and a `js-debug` adapter defined in the user `dap.json` is not verified: the client does not answer the `startDebugging` request that such an adapter sends to open the debugged program's session, so breakpoints do not bind. Debugging Node code is not part of this tool yet.
+
+Adapters are defined in `dap.json` in the OMC home directory (`OMC_HOME`, or the XDG config directory). The file has the form `{ "adapters": { "<name>": { "command": "...", "args": [], "connectMode": "stdio", "fileTypes": [".py"], "rootMarkers": [], "launchDefaults": {}, "attachDefaults": {}, "acceptsDirectoryProgram": false, "skipAttachRequest": false } } }`. The fields are optional except `command` for a new adapter. `connectMode` is `stdio` (default), `tcp` (the adapter listens on a loopback port that replaces `${port}` in `args`), or `socket` (the adapter listens on a unix socket path that replaces `${socket}`).
+
+A `.omc/dap.json` file in the project is not read for adapters. A project cannot change the command, the arguments or the launch and attach defaults of an adapter, because those decide what runs on the user's machine. The tool warns on stderr that the file is ignored, and only the user file defines adapters.
+
+---
+
 ## Artifacts
 
 Publishes a folder of files to a public URL through a provider. Opt-in group `artifact`: register it with `OMC_ENABLE_TOOLS=artifact`. Every artifact is public: anyone with the link can open it, so `artifact_publish` needs `confirm_public: true`.
@@ -983,6 +1018,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
 | `edit` | `edit_file` |
+| `debug` | `debug` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 
 ## Disabling Tool Groups

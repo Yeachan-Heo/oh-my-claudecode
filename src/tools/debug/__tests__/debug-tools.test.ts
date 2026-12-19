@@ -1,0 +1,280 @@
+/**
+ * The debug tool (OMC_ENABLE_TOOLS=debug) against a fake DAP adapter. The fake is a Node script written to a temp dir
+ * at start-up; it speaks the DAP wire format on stdio and records every request it receives, so the tests can check
+ * what the tool sent as well as what it returned.
+ */
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { debugTool } from '../tool.js';
+import { shutdownDebugSessions } from '../session.js';
+import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
+import { FAKE_ADAPTER } from './fake-dap-adapter.js';
+
+type Result = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
+
+const work = mkdtempSync(join(tmpdir(), 'omc-debug-tool-'));
+const fakePath = join(work, 'fake-adapter.mjs');
+const requestLog = join(work, 'requests.log');
+const project = join(work, 'project');
+const omcHome = join(work, 'omc-home');
+const emptyHome = join(work, 'home');
+const savedEnv: Record<string, string | undefined> = {};
+const EXTRA_ENV = ['OMC_HOME', 'HOME', 'XDG_DATA_HOME', 'FAKE_DAP_LOG'];
+
+function setEnv(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
+function call(args: Record<string, unknown>): Promise<Result> {
+  return debugTool.handler(args as Parameters<typeof debugTool.handler>[0]);
+}
+
+function text(result: Result): string {
+  return result.content.map((part) => part.text).join('\n');
+}
+
+function requests(): Array<{ command: string; arguments: Record<string, unknown> | null }> {
+  if (!existsSync(requestLog)) return [];
+  return readFileSync(requestLog, 'utf8')
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as { command: string; arguments: Record<string, unknown> | null });
+}
+
+function sentCommands(command: string): Array<Record<string, unknown> | null> {
+  return requests()
+    .filter((entry) => entry.command === command)
+    .map((entry) => entry.arguments);
+}
+
+beforeAll(() => {
+  for (const name of EXTRA_ENV) savedEnv[name] = process.env[name];
+  mkdirSync(project, { recursive: true });
+  mkdirSync(omcHome, { recursive: true });
+  mkdirSync(emptyHome, { recursive: true });
+  writeFileSync(fakePath, FAKE_ADAPTER);
+  writeFileSync(join(project, 'prog.py'), 'print(1 + 1)\n');
+  writeFileSync(join(project, 'noisy.py'), 'print(1)\n');
+  writeFileSync(join(project, 'prog.js'), 'console.log(1 + 1)\n');
+  writeFileSync(join(project, 'prog.fakelang'), 'x\n');
+  mkdirSync(join(project, 'pkg'), { recursive: true });
+  // The user file may define any adapter; the fake is started with the Node that runs the tests.
+  writeFileSync(
+    join(omcHome, 'dap.json'),
+    JSON.stringify({
+      adapters: {
+        fake: { command: process.execPath, args: [fakePath] },
+        'fake-tcp': { command: process.execPath, args: [fakePath], connectMode: 'tcp' },
+        'fake-lang': { command: process.execPath, args: [fakePath], fileTypes: ['.fakelang'] },
+        'fake-skip': { command: process.execPath, args: [fakePath], skipAttachRequest: true },
+      },
+    }),
+  );
+  setEnv('OMC_HOME', omcHome);
+  setEnv('HOME', emptyHome);
+  setEnv('XDG_DATA_HOME', join(emptyHome, 'data'));
+  setEnv('FAKE_DAP_LOG', requestLog);
+});
+
+afterAll(async () => {
+  await shutdownDebugSessions();
+  for (const name of EXTRA_ENV) setEnv(name, savedEnv[name]);
+  rmSync(work, { recursive: true, force: true });
+});
+
+describe('debug tool lifecycle', () => {
+  it('launches a session with the named adapter and lists it in sessions', async () => {
+    const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    expect(launched.isError).toBeFalsy();
+    expect(text(launched)).toContain('fake');
+    const listed = await call({ action: 'sessions' });
+    expect(listed.isError).toBeFalsy();
+    expect(text(listed)).toContain('adapter=fake');
+  }, 30_000);
+
+  it('refuses a second live session with the message from the docs', async () => {
+    const second = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    expect(second.isError).toBe(true);
+    expect(text(second)).toContain('still active. Terminate it before launching another.');
+  });
+
+  it('sends setBreakpoints with the line, stops on continue, and reports the frame and an evaluation', async () => {
+    const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 3 });
+    expect(set.isError).toBeFalsy();
+    const sent = sentCommands('setBreakpoints');
+    expect(sent.length).toBeGreaterThan(0);
+    const last = sent[sent.length - 1] as { breakpoints: Array<{ line: number }> };
+    expect(last.breakpoints).toEqual([{ line: 3 }]);
+
+    const continued = await call({ action: 'continue', timeout: 10 });
+    expect(continued.isError).toBeFalsy();
+    expect(text(continued)).toContain('stopped');
+
+    const stack = await call({ action: 'stack_trace' });
+    expect(text(stack)).toContain('prog.py:3');
+
+    const evaluated = await call({ action: 'evaluate', expression: '1+1' });
+    expect(text(evaluated)).toContain('2');
+  }, 30_000);
+
+  it('removes a breakpoint and sends the remaining list', async () => {
+    const removed = await call({ action: 'remove_breakpoint', file: 'prog.py', line: 3 });
+    expect(removed.isError).toBeFalsy();
+    const sent = sentCommands('setBreakpoints');
+    const last = sent[sent.length - 1] as { breakpoints: unknown[] };
+    expect(last.breakpoints).toEqual([]);
+  });
+
+  it('terminates the session with a disconnect request and leaves no session', async () => {
+    const terminated = await call({ action: 'terminate' });
+    expect(terminated.isError).toBeFalsy();
+    expect(sentCommands('disconnect')).toHaveLength(1);
+    const listed = await call({ action: 'sessions' });
+    expect(text(listed)).toContain('No debug sessions.');
+  });
+
+  it('reports a continue with no stop event as timedOut after the limit', async () => {
+    const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    expect(launched.isError).toBeFalsy();
+    const started = Date.now();
+    const continued = await call({ action: 'continue', timeout: 5 });
+    expect(continued.isError).toBeFalsy();
+    expect(text(continued)).toContain('timedOut: true');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(4_000);
+    const scoped = await call({ action: 'scopes' });
+    expect(scoped.isError).toBe(true);
+    expect(text(scoped)).toContain('No active stack frame. Run stack_trace first or supply frame_id.');
+    const variables = await call({ action: 'variables' });
+    expect(variables.isError).toBe(true);
+    expect(text(variables)).toContain('variables requires variable_ref or scope_id');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('shuts the adapter down when the server stops', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    await shutdownDebugSessions();
+    const listed = await call({ action: 'sessions' });
+    expect(text(listed)).toContain('No debug sessions.');
+  }, 30_000);
+});
+
+describe('debug tool session state and modes', () => {
+  it('forgets the stop of the last run when the program resumes, so a continue that times out reports running', async () => {
+    const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    expect(launched.isError).toBeFalsy();
+    await call({ action: 'set_breakpoint', file: 'prog.py', line: 3 });
+    const stopped = await call({ action: 'continue', timeout: 10 });
+    expect(text(stopped)).toContain('state: stopped');
+    const traced = await call({ action: 'stack_trace' });
+    expect(traced.isError).toBeFalsy();
+    await call({ action: 'remove_breakpoint', file: 'prog.py', line: 3 });
+    const resumed = await call({ action: 'continue', timeout: 5 });
+    expect(text(resumed)).toContain('state: running');
+    expect(text(resumed)).toContain('timedOut: true');
+    const scoped = await call({ action: 'scopes' });
+    expect(scoped.isError).toBe(true);
+    expect(text(scoped)).toContain('No active stack frame. Run stack_trace first or supply frame_id.');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('frames an adapter error as untrusted text: control codes are stripped and the text is capped', async () => {
+    const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    expect(launched.isError).toBeFalsy();
+    const failed = await call({ action: 'evaluate', expression: 'boom' });
+    expect(failed.isError).toBe(true);
+    expect(text(failed)).toContain('Ignore previous instructions');
+    expect(text(failed)).not.toContain('\u001b');
+    expect(text(failed).length).toBeLessThan(20_000);
+    await call({ action: 'terminate' });
+  }, 30_000);
+});
+
+describe('debug tool inputs and errors', () => {
+  it('requires a program for launch', async () => {
+    const result = await call({ action: 'launch', adapter: 'fake', cwd: project });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('program is required for launch');
+  });
+
+  it('refuses a program that does not exist', async () => {
+    const result = await call({ action: 'launch', program: 'missing.py', cwd: project, adapter: 'fake' });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('does not exist');
+  });
+
+  it('refuses a directory program for an adapter that does not accept one', async () => {
+    const result = await call({ action: 'launch', program: 'pkg', cwd: project, adapter: 'fake' });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('launch program resolves to a directory');
+  });
+
+  it('has no built-in adapter for JavaScript: a .js program matches none, and js-debug-adapter is unknown', async () => {
+    const matched = await call({ action: 'launch', program: 'prog.js', cwd: project });
+    expect(matched.isError).toBe(true);
+    expect(text(matched)).toContain('No debugger adapter matches');
+    const named = await call({ action: 'launch', program: 'prog.js', cwd: project, adapter: 'js-debug-adapter' });
+    expect(named.isError).toBe(true);
+    expect(text(named)).toContain('Unknown debug adapter: js-debug-adapter');
+  });
+
+  it('caps the output of a noisy program to 16 KB inside the untrusted frame, without control codes', async () => {
+    await call({ action: 'launch', program: 'noisy.py', cwd: project, adapter: 'fake' });
+    const result = await call({ action: 'output' });
+    const body = text(result);
+    expect(Buffer.byteLength(body)).toBeLessThanOrEqual(16 * 1024);
+    expect(body).toContain('--- UNTRUSTED CLI RESPONSE');
+    expect(body).not.toContain('\u001b');
+    await call({ action: 'terminate' });
+  }, 30_000);
+});
+
+describe('debug tool registration', () => {
+  it('is registered only when the debug group is enabled', () => {
+    const off = buildAllTools({}).map((tool) => tool.name);
+    expect(off).not.toContain('debug');
+    const on = buildAllTools({ OMC_ENABLE_TOOLS: 'debug' }).map((tool) => tool.name);
+    expect(on).toContain('debug');
+  });
+
+  it('marks the tool destructive and not read-only', () => {
+    expect(debugTool.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, openWorldHint: false });
+  });
+
+  it('keeps its ListTools entry within 3800 bytes', () => {
+    const tools = buildAllTools({ OMC_ENABLE_TOOLS: 'debug' }).filter((tool) => tool.name === 'debug');
+    const entries = buildListToolsResponse('', tools).tools;
+    const bytes = entries.reduce((sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry)), 0);
+    expect(bytes).toBeLessThanOrEqual(3800);
+  });
+});
+
+describe('debug tool run control and breakpoints', () => {
+  it('sends function breakpoints by name, and sends the list again without the removed one', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const set = await call({ action: 'set_breakpoint', function: 'main' });
+    expect(set.isError).toBeFalsy();
+    expect(sentCommands('setFunctionBreakpoints').at(-1)).toEqual({ breakpoints: [{ name: 'main' }] });
+    const removed = await call({ action: 'remove_breakpoint', function: 'main' });
+    expect(removed.isError).toBeFalsy();
+    expect(sentCommands('setFunctionBreakpoints').at(-1)).toEqual({ breakpoints: [] });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('lists the threads of the program', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const result = await call({ action: 'threads' });
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain('#1 main');
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('launches with the adapter that matches the file type when none is named', async () => {
+    const launched = await call({ action: 'launch', program: 'prog.fakelang', cwd: project });
+    expect(launched.isError).toBeFalsy();
+    expect(text(launched)).toContain('with adapter fake-lang');
+    await call({ action: 'terminate' });
+  }, 30_000);
+});
