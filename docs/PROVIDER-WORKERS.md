@@ -24,6 +24,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `accountPool` | object | defaults in Notes | Account pool settings: `enabled` (boolean, `false`; `true` makes the local proxy serve every account, see "Account pool" in the proxy chapter), `transport` (`gateway`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name or null). |
 | `models.opus`, `models.sonnet` | `{ id, name?, description? }` | `id` required | Identifiers of the large models. |
 | `models.haiku` | same | optional | When absent, `sonnet` is used for the haiku tier. |
+| `models.<tier>.wireApi` | `anthropic`, `chat-completions` or `responses` | `anthropic` | Wire format of that model at the provider. `anthropic` sends the request unchanged. The other two translate requests and answers (text, tools, images, streams) through the gateway; a context overflow becomes a 400 `invalid_request_error` with `capability_rejected: prompt_too_long`. No auto-detection; any other value is a profile error that names the field. |
 | `models.default` | `opus`, `sonnet` or `haiku` | `sonnet` | Model of the main session. |
 | `shimNames` | string[] | `[]` | Extra shim names next to `claude`. |
 | `claudeBinary` | path or null | null | Real `claude` binary. |
