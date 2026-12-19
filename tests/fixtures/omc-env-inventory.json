@@ -982,6 +982,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",
       "class": "internal"
     },
