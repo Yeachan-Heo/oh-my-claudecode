@@ -28,9 +28,10 @@ const MODULES = [
   'figma-use-slides',
 ];
 
-function run(args: string[]): { code: number | null; output: string; stdout: string } {
+function run(args: string[], env: NodeJS.ProcessEnv = cleanEnv()): { code: number | null; output: string; stdout: string } {
   const result = spawnSync(process.execPath, [SCRIPT, ...args], {
     cwd: REPO_ROOT,
+    env,
     encoding: 'utf8',
     windowsHide: true,
     timeout: 60_000,
@@ -38,16 +39,24 @@ function run(args: string[]): { code: number | null; output: string; stdout: str
   return { code: result.status, output: `${result.stdout}${result.stderr}`, stdout: result.stdout };
 }
 
-const GIT_ENV = {
-  ...process.env,
-  GIT_AUTHOR_NAME: 'fixture',
-  GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
-  GIT_COMMITTER_NAME: 'fixture',
-  GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
-};
+// The caller's environment without GIT_* variables. A git hook exports GIT_DIR and GIT_INDEX_FILE, and a fixture must
+// never act on that repository.
+function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.startsWith('GIT_')) env[key] = value;
+  }
+  return { ...env, ...extra };
+}
 
 function git(cwd: string, args: string[]): string {
-  return execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const env = cleanEnv({
+    GIT_AUTHOR_NAME: 'fixture',
+    GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'fixture',
+    GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  });
+  return execFileSync('git', args, { cwd, env, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
 function writeFiles(root: string, files: Record<string, string>): void {
@@ -88,6 +97,12 @@ describe('scripts/figma-skills.mjs', () => {
     expect(result.code).toBe(2);
     expect(result.output).toContain('figma.com/legal/developer-terms');
     expect(readdirSync(dest)).toEqual([]);
+  });
+
+  it('status reads the shipped lock and reports nothing fetched', () => {
+    const result = run(['status', '--dest', join(root, 'dest')]);
+    expect(result.code, result.output).toBe(0);
+    expect(result.stdout.trim()).toBe('not fetched');
   });
 
   describe.skipIf(process.platform === 'win32')('against a local upstream fixture', () => {
@@ -175,6 +190,72 @@ describe('scripts/figma-skills.mjs', () => {
 
       expect(run(['path', '../figma-use', '--dest', dest, '--lock', lockFile]).code).toBe(1);
       expect(run(['path', 'figma-missing', '--dest', dest, '--lock', lockFile]).code).toBe(1);
+    });
+
+    it('an installed file that no longer matches the lock is not reported as fetched', () => {
+      const upstream = makeUpstream(root, {
+        'skills/figma-use/SKILL.md': USE_TEXT,
+        'skills/figma-code-connect/SKILL.md': CONNECT_TEXT,
+      });
+      const lockFile = join(root, 'lock.json');
+      lockFor(upstream.revision, upstream.repo, lockFile);
+      const dest = join(root, 'dest');
+      expect(run(['fetch', '--accept-figma-terms', '--dest', dest, '--lock', lockFile]).code).toBe(0);
+
+      writeFileSync(join(dest, upstream.revision, 'figma-use', 'SKILL.md'), '# edited after fetch\n');
+      const status = run(['status', '--dest', dest, '--lock', lockFile]);
+      expect(status.code).toBe(0);
+      expect(status.stdout.trim()).toBe('not fetched');
+      expect(run(['path', 'figma-use', '--dest', dest, '--lock', lockFile]).code).toBe(1);
+    });
+
+    it('a second fetch replaces an existing install', () => {
+      const upstream = makeUpstream(root, {
+        'skills/figma-use/SKILL.md': USE_TEXT,
+        'skills/figma-code-connect/SKILL.md': CONNECT_TEXT,
+      });
+      const lockFile = join(root, 'lock.json');
+      lockFor(upstream.revision, upstream.repo, lockFile);
+      const dest = join(root, 'dest');
+      const fetch = ['fetch', '--accept-figma-terms', '--dest', dest, '--lock', lockFile];
+      expect(run(fetch).code).toBe(0);
+      const again = run(fetch);
+      expect(again.code, again.output).toBe(0);
+      const status = run(['status', '--dest', dest, '--lock', lockFile]);
+      expect(status.stdout).toContain(`fetched ${upstream.revision}`);
+      expect(readFileSync(join(dest, upstream.revision, 'figma-use', 'SKILL.md'), 'utf8')).toBe(USE_TEXT);
+    });
+
+    it('path and status use the plugin data directory when --dest is absent', () => {
+      const upstream = makeUpstream(root, {
+        'skills/figma-use/SKILL.md': USE_TEXT,
+        'skills/figma-code-connect/SKILL.md': CONNECT_TEXT,
+      });
+      const lockFile = join(root, 'lock.json');
+      lockFor(upstream.revision, upstream.repo, lockFile);
+      const data = join(root, 'plugin-data');
+      const env = cleanEnv({ CLAUDE_PLUGIN_DATA: data });
+      const fetched = run(['fetch', '--accept-figma-terms', '--lock', lockFile], env);
+      expect(fetched.code, fetched.output).toBe(0);
+      const path = run(['path', 'figma-use', '--lock', lockFile], env);
+      expect(path.code, path.output).toBe(0);
+      expect(path.stdout.trim()).toBe(join(data, 'figma-skills', upstream.revision, 'figma-use', 'SKILL.md'));
+    });
+
+    it('an empty --dest is a usage error', () => {
+      const upstream = makeUpstream(root, { 'skills/figma-use/SKILL.md': USE_TEXT });
+      const lockFile = join(root, 'lock.json');
+      lockFor(upstream.revision, upstream.repo, lockFile);
+      expect(run(['path', 'figma-use', '--dest', '', '--lock', lockFile]).code).toBe(2);
+    });
+
+    it.skipIf(!process.env.GIT_DIR)('fixture git runs leave the repository named by GIT_DIR untouched', () => {
+      const outer = process.env.GIT_DIR as string;
+      const listed = () => execFileSync('git', ['--git-dir', outer, 'ls-files', '--cached'], { cwd: root, encoding: 'utf8' }).trim();
+      const before = listed();
+      const upstream = makeUpstream(root, { 'skills/figma-use/SKILL.md': USE_TEXT });
+      expect(existsSync(join(upstream.repo, '.git'))).toBe(true);
+      expect(listed()).toBe(before);
     });
 
     it('lock refuses a module directory that is not in the upstream checkout', () => {
