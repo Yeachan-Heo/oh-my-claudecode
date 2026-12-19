@@ -187,7 +187,7 @@ function usesModelRewrite(env: NodeJS.ProcessEnv): boolean {
 }
 
 /**
- * Runs `claude -p` with the rewrite prompt. Resolves null on error, non-zero exit, timeout or an over-long reply.
+ * Runs `claude -p` with the rewrite prompt. Resolves null on error, non-zero exit, empty output, timeout or an over-long reply.
  *
  * The reply text is untrusted input (it can quote web pages or files), so the call gets the provider advisor's restriction
  * set: no tools, no project or user settings, no slash commands, no MCP servers, plan permission mode. It runs in an empty
@@ -254,8 +254,13 @@ function rewriteWithModel(text: string, env: NodeJS.ProcessEnv, timeoutMs: numbe
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      rmSync(dir, { recursive: true, force: true });
       resolve(value);
+      // Best effort: a directory still in use (Windows) must not throw out of an event or timer callback.
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {
+        // The temporary directory is left behind.
+      }
     }
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
@@ -266,7 +271,7 @@ function rewriteWithModel(text: string, env: NodeJS.ProcessEnv, timeoutMs: numbe
       }
     });
     child.on("error", () => finish(null));
-    child.on("close", (code) => finish(code === 0 ? output.trim() : null));
+    child.on("close", (code) => finish(code === 0 ? output.trim() || null : null));
     child.stdin.on("error", () => finish(null));
     child.stdin.end(text);
   });
