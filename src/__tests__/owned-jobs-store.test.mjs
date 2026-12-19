@@ -1,4 +1,3 @@
-/* global process */
 /**
  * The owned-jobs record of a subagent (OMC_BG_JOBS_GATE=1) keeps a bounded, masked prefix of each command and a hash of the whole command.
  * The full command, with any token in it, never reaches the state file.
