@@ -252,6 +252,8 @@ describe('validateServiceUrl', () => {
 
   it.each(['ftp://127.0.0.1', 'file:///etc/hosts', 'not a url', ''])('refuses %j', (url) => {
     expect(validateServiceUrl(url, loopbackHttp).allowed).toBe(false);
+  });
+});
 
 describe('validatePublicHttpUrl', () => {
   it('rejects a name-level violation without resolving the name', async () => {
