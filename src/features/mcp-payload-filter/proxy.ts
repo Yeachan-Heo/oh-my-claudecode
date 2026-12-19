@@ -1,0 +1,151 @@
+import { spawn } from 'child_process';
+import { constants as osConstants } from 'os';
+import { StringDecoder } from 'string_decoder';
+import { decodeValue, encodeValue, type TermMatcher } from './codec.js';
+
+/**
+ * stdio proxy between an MCP client and a real MCP server.
+ *
+ * Server to client: `result`, `error` and the `params` of server requests and
+ * notifications are encoded. Client to server: `tools/call` `params.arguments`
+ * is decoded. JSON-RPC ids and methods are never changed. Without a matcher the
+ * proxy forwards every line unchanged.
+ */
+
+export interface McpPayloadFilterProxyOptions {
+  command: string;
+  args: string[];
+  matcher: TermMatcher | null;
+  input: NodeJS.ReadableStream;
+  output: NodeJS.WritableStream;
+  errorOutput: NodeJS.WritableStream;
+}
+
+const FORWARDED_SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+
+type Message = Record<string, unknown>;
+
+function parseMessage(line: string): Message | undefined {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Message) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function encodeServerLine(line: string, matcher: TermMatcher | null): string {
+  if (matcher === null) return line;
+  const message = parseMessage(line);
+  if (message === undefined) return line;
+  if ('method' in message) {
+    if (message.params !== undefined) message.params = encodeValue(message.params, matcher);
+  } else {
+    if ('result' in message) message.result = encodeValue(message.result, matcher);
+    if ('error' in message) message.error = encodeValue(message.error, matcher);
+  }
+  return JSON.stringify(message);
+}
+
+function decodeClientLine(line: string, matcher: TermMatcher | null): string {
+  if (matcher === null) return line;
+  const message = parseMessage(line);
+  if (message === undefined || message.method !== 'tools/call') return line;
+  const params = message.params;
+  if (params === null || typeof params !== 'object' || !('arguments' in params)) return line;
+  const record = params as Message;
+  record.arguments = decodeValue(record.arguments, matcher);
+  return JSON.stringify(message);
+}
+
+/** Splits a byte stream into lines, keeping UTF-8 sequences that span chunks intact. */
+class LineReader {
+  private readonly decoder = new StringDecoder('utf8');
+  private pending = '';
+
+  constructor(private readonly onLine: (line: string) => void) {}
+
+  push(chunk: Buffer | string): void {
+    this.pending += typeof chunk === 'string' ? chunk : this.decoder.write(chunk);
+    let index = this.pending.indexOf('\n');
+    while (index !== -1) {
+      this.onLine(this.pending.slice(0, index));
+      this.pending = this.pending.slice(index + 1);
+      index = this.pending.indexOf('\n');
+    }
+  }
+
+  /** Returns the unterminated remainder, if any. */
+  finish(): string {
+    const rest = this.pending + this.decoder.end();
+    this.pending = '';
+    return rest;
+  }
+}
+
+function exitCodeOf(code: number | null, signal: NodeJS.Signals | null): number {
+  if (code !== null) return code;
+  if (signal !== null) return 128 + (osConstants.signals[signal] ?? 0);
+  return 1;
+}
+
+/**
+ * Runs the server command behind the proxy and resolves with the exit code:
+ * the server's own code, 128 + signal number when it died from a signal, 127 or
+ * 126 when it could not be started.
+ */
+export function runMcpPayloadFilterProxy(options: McpPayloadFilterProxyOptions): Promise<number> {
+  const { matcher } = options;
+  return new Promise((resolve) => {
+    const child = spawn(options.command, options.args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const forwarders = FORWARDED_SIGNALS.map((signal) => {
+      const forward = (): void => {
+        child.kill(signal);
+      };
+      process.on(signal, forward);
+      return { signal, forward };
+    });
+
+    const clientReader = new LineReader((line) => {
+      child.stdin.write(`${decodeClientLine(line, matcher)}\n`);
+    });
+    const onInput = (chunk: Buffer | string): void => clientReader.push(chunk);
+    const onInputEnd = (): void => {
+      const rest = clientReader.finish();
+      if (rest !== '') child.stdin.write(`${decodeClientLine(rest, matcher)}\n`);
+      child.stdin.end();
+    };
+    // The server may exit before the client finishes writing; the resulting EPIPE is
+    // reported through the exit code, not here.
+    child.stdin.on('error', () => undefined);
+    options.input.on('data', onInput);
+    options.input.on('end', onInputEnd);
+
+    let settled = false;
+    const finish = (code: number): void => {
+      if (settled) return;
+      settled = true;
+      for (const { signal, forward } of forwarders) process.off(signal, forward);
+      options.input.off('data', onInput);
+      options.input.off('end', onInputEnd);
+      options.input.pause();
+      resolve(code);
+    };
+
+    const serverReader = new LineReader((line) => {
+      options.output.write(`${encodeServerLine(line, matcher)}\n`);
+    });
+    child.stdout.on('data', (chunk: Buffer) => serverReader.push(chunk));
+    child.stdout.on('end', () => {
+      const rest = serverReader.finish();
+      if (rest !== '') options.output.write(encodeServerLine(rest, matcher));
+    });
+    child.stderr.pipe(options.errorOutput, { end: false });
+
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      options.errorOutput.write(`mcp-filter: cannot start ${options.command}: ${error.message}\n`);
+      finish(error.code === 'ENOENT' ? 127 : 126);
+    });
+    child.on('close', (code, signal) => finish(exitCodeOf(code, signal)));
+  });
+}

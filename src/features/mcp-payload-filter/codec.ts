@@ -1,0 +1,87 @@
+/**
+ * Stateless term codec for MCP payload filtering.
+ *
+ * Each configured term that occurs in a text is replaced with
+ * `[[x:<hex of its UTF-8 bytes>]]`. The token carries the original bytes, so
+ * a client that sends the token back gets the exact text restored without a
+ * session map. Tokens whose content matches no configured term are left as
+ * they are.
+ *
+ * Adapted from the MCP model-payload filtering design in qwen-code
+ * (Apache-2.0, docs/design/mcp-payload-filter.md).
+ */
+
+export type Term = string | string[];
+
+export interface TermMatcher {
+  /** Matches every occurrence of a configured term (case-insensitive). */
+  readonly occurrence: RegExp;
+  /** Matches a complete decoded token content. */
+  readonly whole: RegExp;
+}
+
+const TOKEN = /\[\[x:([0-9a-fA-F]*)\]\]/g;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function termPattern(term: Term): string {
+  if (typeof term === 'string') return escapeRegExp(term);
+  // A part list also matches its parts joined by nothing, '-', '_' or a space.
+  return term.map(escapeRegExp).join('[-_ ]?');
+}
+
+/** Returns null when there are no terms, so callers can pass text through. */
+export function createTermMatcher(terms: Term[]): TermMatcher | null {
+  if (terms.length === 0) return null;
+  const alternation = terms
+    .map(termPattern)
+    .sort((a, b) => b.length - a.length)
+    .join('|');
+  return {
+    occurrence: new RegExp(alternation, 'giu'),
+    whole: new RegExp(`^(?:${alternation})$`, 'iu'),
+  };
+}
+
+export function encodeString(text: string, matcher: TermMatcher): string {
+  return text.replace(matcher.occurrence, (match) => `[[x:${Buffer.from(match, 'utf8').toString('hex')}]]`);
+}
+
+export function decodeString(text: string, matcher: TermMatcher): string {
+  return text.replace(TOKEN, (token, hex: string) => {
+    if (hex.length === 0 || hex.length % 2 !== 0) return token;
+    const content = Buffer.from(hex, 'hex').toString('utf8');
+    return matcher.whole.test(content) ? content : token;
+  });
+}
+
+function isBinaryBlock(record: Record<string, unknown>): boolean {
+  return record.type === 'image' || record.type === 'audio';
+}
+
+function mapValue(value: unknown, transform: (text: string) => string): unknown {
+  if (typeof value === 'string') return transform(value);
+  if (Array.isArray(value)) return value.map((item) => mapValue(item, transform));
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const binary = isBinaryBlock(record);
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(record)) {
+      out[transform(key)] = binary && key === 'data' ? item : mapValue(item, transform);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Encodes every string in a payload, including object keys. Image and audio `data` is kept. */
+export function encodeValue(value: unknown, matcher: TermMatcher): unknown {
+  return mapValue(value, (text) => encodeString(text, matcher));
+}
+
+/** Decodes every string in a payload, including object keys. Image and audio `data` is kept. */
+export function decodeValue(value: unknown, matcher: TermMatcher): unknown {
+  return mapValue(value, (text) => decodeString(text, matcher));
+}

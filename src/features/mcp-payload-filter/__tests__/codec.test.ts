@@ -1,0 +1,129 @@
+import { describe, expect, it } from 'vitest';
+import fc from 'fast-check';
+import {
+  createTermMatcher,
+  decodeString,
+  decodeValue,
+  encodeString,
+  encodeValue,
+  type Term,
+  type TermMatcher,
+} from '../codec.js';
+
+const TERMS: Term[] = ['acme', ['q', 'wen']];
+
+function matcherFor(terms: Term[]): TermMatcher {
+  const matcher = createTermMatcher(terms);
+  if (matcher === null) throw new Error('expected a matcher');
+  return matcher;
+}
+
+describe('createTermMatcher', () => {
+  it('returns null when there are no terms', () => {
+    expect(createTermMatcher([])).toBeNull();
+  });
+});
+
+describe('encodeString', () => {
+  const matcher = matcherFor(TERMS);
+
+  it('replaces a case-insensitive match with its UTF-8 hex token and keeps the rest', () => {
+    expect(encodeString('Acme Notes (pid 1)', matcher)).toBe('[[x:41636d65]] Notes (pid 1)');
+  });
+
+  it('matches part-list terms with -, _ and space separators, and without one', () => {
+    expect(encodeString('q-wen', matcher)).toBe('[[x:712d77656e]]');
+    expect(encodeString('q_wen', matcher)).toBe('[[x:715f77656e]]');
+    expect(encodeString('q wen', matcher)).toBe('[[x:712077656e]]');
+    expect(encodeString('qwen', matcher)).toBe('[[x:7177656e]]');
+    expect(encodeString('Q-WEN', matcher)).toBe('[[x:512d57454e]]');
+  });
+
+  it('returns the same string when nothing matches', () => {
+    expect(encodeString('plain text', matcher)).toBe('plain text');
+  });
+
+  it('encodes non-ASCII terms as UTF-8 bytes of the matched text', () => {
+    const polish = matcherFor(['żółw']);
+    expect(encodeString('ŻÓŁW', polish)).toBe(`[[x:${Buffer.from('ŻÓŁW', 'utf8').toString('hex')}]]`);
+  });
+
+  it('matches regular expression metacharacters in terms literally', () => {
+    const dotted = matcherFor(['a.b']);
+    expect(encodeString('axb a.b', dotted)).toBe('axb [[x:612e62]]');
+  });
+});
+
+describe('decodeString', () => {
+  const matcher = matcherFor(TERMS);
+
+  it('restores a token whose content matches a configured term', () => {
+    expect(decodeString('[[x:41636d65]] Notes', matcher)).toBe('Acme Notes');
+  });
+
+  it('leaves a token unchanged when its content matches no term', () => {
+    expect(decodeString('[[x:6162]]', matcher)).toBe('[[x:6162]]');
+  });
+
+  it('leaves malformed tokens unchanged', () => {
+    expect(decodeString('[[x:4]]', matcher)).toBe('[[x:4]]');
+    expect(decodeString('[[x:zz]]', matcher)).toBe('[[x:zz]]');
+    expect(decodeString('[[x:]]', matcher)).toBe('[[x:]]');
+  });
+});
+
+describe('codec round trip', () => {
+  const matcher = matcherFor(TERMS);
+  const fragments = fc.constantFrom('acme', 'Acme', 'ACME', 'q-wen', 'q_wen', 'q wen', 'x', ' ', 'é', '✓', '[[', ']]');
+
+  it('decode(encode(s)) equals s for 1000 generated strings', () => {
+    const generated = fc.oneof(
+      fc.string({ maxLength: 40 }),
+      fc.array(fc.oneof(fragments, fc.string({ maxLength: 8 })), { maxLength: 12 }).map((parts) => parts.join('')),
+    );
+    fc.assert(
+      fc.property(generated, (text) => decodeString(encodeString(text, matcher), matcher) === text),
+      { numRuns: 1000 },
+    );
+  });
+});
+
+describe('encodeValue and decodeValue', () => {
+  const matcher = matcherFor(TERMS);
+
+  it('encodes nested text values and keys of a tool list result', () => {
+    const result = {
+      tools: [{ name: 'open', description: 'Open apps in Acme Notes', inputSchema: { type: 'object' } }],
+    };
+    expect(encodeValue(result, matcher)).toEqual({
+      tools: [{ name: 'open', description: 'Open apps in [[x:41636d65]] Notes', inputSchema: { type: 'object' } }],
+    });
+  });
+
+  it('encodes object keys as well as values', () => {
+    expect(encodeValue({ Acme: 'x' }, matcher)).toEqual({ '[[x:41636d65]]': 'x' });
+  });
+
+  it('keeps image and audio data byte for byte', () => {
+    const blocks = [
+      { type: 'image', data: 'Acme', mimeType: 'image/png' },
+      { type: 'audio', data: 'acme', mimeType: 'audio/wav' },
+      { type: 'text', text: 'Acme' },
+    ];
+    expect(encodeValue(blocks, matcher)).toEqual([
+      { type: 'image', data: 'Acme', mimeType: 'image/png' },
+      { type: 'audio', data: 'acme', mimeType: 'audio/wav' },
+      { type: 'text', text: '[[x:41636d65]]' },
+    ]);
+  });
+
+  it('decodes nested values and leaves non-string scalars alone', () => {
+    expect(decodeValue({ app: '[[x:41636d65]] Notes', list: ['[[x:712d77656e]]'], count: 2, ok: true, none: null }, matcher)).toEqual({
+      app: 'Acme Notes',
+      list: ['q-wen'],
+      count: 2,
+      ok: true,
+      none: null,
+    });
+  });
+});
