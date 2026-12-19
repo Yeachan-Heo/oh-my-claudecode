@@ -1,7 +1,8 @@
 /**
  * render_mermaid: renders a Mermaid diagram to plain text for the terminal (opt-in group `mermaid`). The text comes from
  * beautiful-mermaid, run in the tool worker under a time limit, so a slow render cannot block the MCP server. The full
- * text is saved as an artifact under .omc/artifacts/mermaid/, and the result names that file on its last line.
+ * text is saved as an artifact under .omc/artifacts/mermaid/, and the result names that file on its last line. If the file
+ * cannot be saved, the diagram is still returned, and the last line says so.
  */
 
 import { createHash } from 'crypto';
@@ -81,7 +82,8 @@ export function createRenderMermaidTool(timeoutMs: number = MERMAID_RENDER_TIMEO
     description:
       'Renders a Mermaid diagram to plain text. The full text goes to an artifact file named on the last line.',
     schema: renderMermaidShape,
-    annotations: { readOnlyHint: true },
+    // Every successful render writes an artifact file, so the tool is not read-only.
+    annotations: { readOnlyHint: false },
     handler: async (rawArgs) => {
       // The standalone server passes the arguments without a schema parse, so the limits are checked here.
       const parsed = renderMermaidInput.safeParse(rawArgs);
@@ -99,8 +101,13 @@ export function createRenderMermaidTool(timeoutMs: number = MERMAID_RENDER_TIMEO
           colorMode: 'none',
         };
         const diagram = await renderDiagram(args.mermaid, options, timeoutMs);
-        const artifact = saveArtifact(diagram, args.mermaid, options);
-        const footer = `\nSaved artifact: ${artifact}`;
+        // The render has succeeded: a file that cannot be saved must not take the diagram with it.
+        let footer: string;
+        try {
+          footer = `\nSaved artifact: ${saveArtifact(diagram, args.mermaid, options)}`;
+        } catch (error) {
+          footer = `\nArtifact not saved: ${error instanceof Error ? error.message : String(error)}`;
+        }
         const body = capToolText(diagram, RESULT_MAX_BYTES - Buffer.byteLength(footer));
         return { content: [{ type: 'text' as const, text: body + footer }] };
       } catch (error) {
