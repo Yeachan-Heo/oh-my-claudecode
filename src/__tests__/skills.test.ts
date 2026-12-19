@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (88 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (90 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 90 entries: 88 canonical skills + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(90);
+      // 92 entries: 90 canonical skills + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(92);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -147,6 +147,7 @@ describe('Builtin Skills', () => {
         'debug',
         'deep-interview',
         'deepinit',
+        'design-lineage',
         'diagram',
         'drydock',
         'execute',
@@ -164,6 +165,7 @@ describe('Builtin Skills', () => {
         'in-your-own-words',
         'intent',
         'interrogate',
+        'issues',
         'ketchup',
         'ketchup-video',
         'launch',
@@ -959,7 +961,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      expect(names).toHaveLength(88);
+      // 90 canonical skills: 88 before design-lineage and issues were added.
+      expect(names).toHaveLength(90);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1000,8 +1003,9 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703
-      expect(names).toHaveLength(90);
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703;
+      // design-lineage and issues added as real skill directories (92 = 90 canonical + 2 aliases)
+      expect(names).toHaveLength(92);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
