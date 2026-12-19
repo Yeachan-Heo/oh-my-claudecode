@@ -255,12 +255,13 @@ describe('lock state (sub-step d)', () => {
     expect(first.success).toBe(true);
     const path = first.path as string;
     setSkillFlag(path, 'locked', true, NOW);
+    const before = readFileSync(path, 'utf8');
 
-    const second = writeSkill({ ...request, solution: 'Overwrite attempt' }, projectRoot, 'empty-parser');
+    const second = writeSkill(request, projectRoot, 'empty-parser');
 
     expect(second.success).toBe(false);
     expect(second.error).toBe('Skill file already exists: empty-parser.md');
-    expect(readFileSync(path, 'utf8')).toContain('Guard the empty case');
+    expect(readFileSync(path, 'utf8')).toBe(before);
   });
 });
 
