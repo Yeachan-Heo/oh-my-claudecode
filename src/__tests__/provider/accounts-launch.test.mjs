@@ -45,7 +45,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
   afterAll(() => tmp.cleanup());
 
   // A fresh case: profile file with one oauth-token account (key file holds KEY), the pool switch as given, the settings file of the launcher.
-  function fixture({ pool = true, accounts, baseUrl = ANTHROPIC_TARGET } = {}) {
+  function fixture({ pool = true, accounts, baseUrl = ANTHROPIC_TARGET, transport = 'gateway' } = {}) {
     counter += 1;
     const dir = join(tmp.dir, `c${counter}`);
     const home = join(dir, 'home');
@@ -56,7 +56,7 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     const profile = {
       baseUrl,
       accounts: accounts ?? [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: keyFile } }],
-      accountPool: { enabled: pool },
+      accountPool: { enabled: pool, transport },
       stateDir: join(dir, 'state'),
       shimNames: [],
       models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' },
@@ -568,6 +568,69 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     } finally {
       await stub.stop();
     }
+  });
+  describe('--resume-on: the session goes on another account', () => {
+    it('(8) process transport: no gateway; the child gets the account token only, the scrub flag, the pool state; the session is pinned and on the account', () => {
+      const f = fixture({ transport: 'process' });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+      expect(r.argv).toEqual(['--resume', 'sess-1', 'prompt']);
+      expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(KEY);
+      expect(r.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe('1');
+      expect(r.env.OMC_ACCOUNTS_STATE_DIR).toBe(f.accountsDir);
+      expect(r.env.OMC_ACCOUNTS_PROFILE).toBe('acme');
+      expect(r.env.OMC_ACCOUNT_POOL).toBeUndefined();
+      expect(r.env.ANTHROPIC_BASE_URL).toBeUndefined();
+      expect(existsSync(join(f.accountsDir, 'settings'))).toBe(false);
+      const state = JSON.parse(readFileSync(join(f.accountsDir, 'state.json'), 'utf8'));
+      expect(state.sessions['sess-1']).toMatchObject({ account: 'main', pin: { account: 'main', strict: false } });
+      expect(`${r.argv.join(' ')}\n${r.stdout}\n${r.stderr}`).not.toContain(KEY);
+    });
+
+    it('(9) process transport with ANTHROPIC_API_KEY in the environment: exit 2, claude not called, nothing pinned', () => {
+      const f = fixture({ transport: 'process' });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1'], { ANTHROPIC_API_KEY: 'x-api' });
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/ANTHROPIC_API_KEY/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(10) an unknown account or a missing session id: exit 2, claude not called', () => {
+      const f = fixture({ transport: 'process' });
+      expect(f.run(['--resume-on', 'nobody', '--session', 'sess-1']).status).toBe(2);
+      expect(f.run(['--resume-on', 'main']).status).toBe(2);
+      expect(f.run(['--resume-on', 'main', '--session', 'bad/id']).status).toBe(2);
+      expect(f.run(['--resume-on', 'main', '--session', 'sess-1']).called).toBe(true);
+    });
+
+    it('(11) a benched account: exit 3, claude not called, the session is not moved', () => {
+      const f = fixture({ transport: 'process' });
+      const { markFailure } = require('../../../scripts/provider/lib/accounts.cjs');
+      markFailure(f.profile, f.env, { account: 'main', reason: 'retry_after', resetAt: Date.now() + 3_600_000 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1']);
+      expect(r.status).toBe(3);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/benched/);
+      const state = JSON.parse(readFileSync(join(f.accountsDir, 'state.json'), 'utf8'));
+      expect(state.sessions['sess-1']).toBeUndefined();
+    });
+
+    it('(12) gateway transport: the gateway starts as usual, the session resumes with the copy of the settings and is pinned to the account', async () => {
+      const f = fixture();
+      const stub = gateway(f);
+      try {
+        const r = f.run(['--resume-on', 'main', '--session', 'sess-1', 'prompt']);
+        expect(r.status, r.stderr).toBe(0);
+        expect(r.argv.slice(0, 2)).toEqual(['--resume', 'sess-1']);
+        expect(r.argv).toContain('--settings');
+        const state = JSON.parse(readFileSync(join(f.accountsDir, 'state.json'), 'utf8'));
+        expect(state.sessions['sess-1'].pin).toEqual({ account: 'main', strict: false });
+      } finally {
+        await stub.stop();
+      }
+    });
   });
 });
 
