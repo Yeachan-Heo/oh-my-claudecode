@@ -228,6 +228,14 @@ describe('content rules, PreToolUse (pre-tool-enforcer.mjs)', () => {
     expect(denyReason(bash('git push --force b'))).toBeDefined();
   });
 
+  it('a deny rule refuses an input over 65536 characters, since its tail cannot be checked, and logs text-truncated', () => {
+    writeRule('.omc/rules/no-force-push.md', FORCE_PUSH_RULE, 'Never force push.');
+    const reason = denyReason(bash(`${'x'.repeat(70000)} git push --force`));
+    expect(reason).toMatch(/^\[RULE \.omc\/rules\/no-force-push\.md\] Never force push\./);
+    expect(reason).toContain('could not be checked');
+    expect(contentRows()).toEqual([expect.objectContaining({ rule: '.omc/rules/no-force-push.md', reason: 'text-truncated' })]);
+  });
+
   it('two hook processes that fire different once-rules at the same time both keep their key in the state', async () => {
     writeRule('.omc/rules/a.md', "condition: 'npm test'", 'Text A.');
     writeRule('.omc/rules/b.md', "condition: 'npm run lint'", 'Text B.');

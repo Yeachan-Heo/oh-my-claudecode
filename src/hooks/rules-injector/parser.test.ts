@@ -2,6 +2,24 @@ import { describe, expect, it } from 'vitest';
 
 import { parseRuleFrontmatter } from './parser.js';
 
+// An unquoted condition that is a YAML flow array or a block scalar is not a regex: it is marked invalid, so the rule is skipped.
+describe('parseRuleFrontmatter condition values', () => {
+  it('marks an unquoted flow array as an invalid field', () => {
+    expect(parseRuleFrontmatter('---\ncondition: ["git push --force", "rm -rf"]\n---\nbody').metadata.invalidFields).toEqual(['condition']);
+  });
+
+  it('marks a block scalar indicator (| > |- >-) as an invalid field', () => {
+    for (const indicator of ['|', '>', '|-', '>-']) {
+      expect(parseRuleFrontmatter(`---\ncondition: ${indicator}\n  git push\n---\nbody`).metadata.invalidFields).toEqual(['condition']);
+    }
+  });
+
+  it('takes a quoted pattern that starts with [ or | literally, with no invalid field', () => {
+    expect(parseRuleFrontmatter('---\ncondition: "[ab]"\n---\nbody').metadata).toEqual({ condition: '[ab]' });
+    expect(parseRuleFrontmatter("---\ncondition: '|'\n---\nbody").metadata).toEqual({ condition: '|' });
+  });
+});
+
 // Rule files authored on Windows use CRLF line endings. The frontmatter
 // delimiter regex tolerates `\r`, but the multi-line array branch matches
 // items with `/^\s+-\s*(.*)$/`, and JS `.`/`$` do not span a trailing `\r`.

@@ -167,11 +167,19 @@ describe('matchContentRules', () => {
     expect(matchContentRules([rule], { on: 'tool-output', toolName: 'Bash', text: 'DeprecationWarning' }).matches).toHaveLength(1);
   });
 
-  it('a rule with globs needs a file path that matches them', () => {
+  it('a call that names a file matches a rule with globs only when the path matches them', () => {
     const rule = contentRule({ condition: 'TODO', globs: 'src/**/*.ts' });
     expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Write', text: 'TODO', filePath: `${ROOT}/src/a/b.ts` }).matches).toHaveLength(1);
     expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Write', text: 'TODO', filePath: `${ROOT}/docs/a.md` }).matches).toHaveLength(0);
-    expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text: 'TODO' }).matches).toHaveLength(0);
+  });
+
+  it('a call without a file path (Bash, final-text) is not filtered by globs, applyTo or an empty globs key', () => {
+    const scoped = contentRule({ condition: 'git\\s+push.*--force', globs: '**/*.ts' });
+    expect(matchContentRules([scoped], { on: 'tool-input', toolName: 'Bash', text: 'git push --force' }).matches).toHaveLength(1);
+    const copilot = contentRule({ condition: 'git\\s+push.*--force', globs: ['**'], action: 'deny' });
+    expect(matchContentRules([copilot], { on: 'tool-input', toolName: 'Bash', text: 'git push --force' }).matches).toHaveLength(1);
+    const empty = contentRule({ condition: 'TODO', globs: '' });
+    expect(matchContentRules([empty], { on: 'tool-input', toolName: 'Bash', text: 'TODO' }).matches).toHaveLength(1);
   });
 
   it('a list of conditions matches when any one matches', () => {
@@ -198,5 +206,32 @@ describe('matchContentRules', () => {
     const text = `needle${'x'.repeat(70000)}`;
     expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text: `${'x'.repeat(65536)}needle` }).matches).toHaveLength(0);
     expect(matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text }).matches).toHaveLength(1);
+  });
+
+  it('reports a cut text as truncated, and a rule that does not match the cut text as skipped, not as a clean no-match', () => {
+    const rule = contentRule({ condition: 'needle' });
+    const result = matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text: `${'x'.repeat(70000)}needle` });
+    expect(result.truncated).toBe(true);
+    expect(result.matches).toHaveLength(0);
+    expect(result.skipped).toEqual([rule]);
+    expect(result.timedOut).toEqual([]);
+  });
+
+  it('a text within the limit is not truncated and a rule that does not match is not skipped', () => {
+    const rule = contentRule({ condition: 'needle' });
+    const result = matchContentRules([rule], { on: 'tool-input', toolName: 'Bash', text: 'nothing here' });
+    expect(result.truncated).toBe(false);
+    expect(result.skipped).toEqual([]);
+  });
+
+  it('the rules after the call budget ran out are skipped: not matched, not timed out, so not disabled', () => {
+    const rules = Array.from({ length: 6 }, (_, index) => contentRule({ condition: '^(a|aa)+$' }, `rules/slow-${index}.md`));
+    const started = Date.now();
+    const result = matchContentRules(rules, { on: 'tool-input', toolName: 'Bash', text: `${'a'.repeat(50)}!` });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(result.matches).toEqual([]);
+    expect(result.timedOut.length).toBeLessThanOrEqual(5);
+    expect(result.skipped).toContain(rules[5]);
+    expect(result.timedOut.length + result.skipped.length).toBe(6);
   });
 });
