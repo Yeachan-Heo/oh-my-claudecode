@@ -20,7 +20,7 @@ import {
   type SmitherySearchResult,
 } from '../../lib/smithery-registry.js';
 import { isRemoteMcpDisabled } from '../../lib/security-config.js';
-import { addUnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
+import { addUnifiedMcpRegistryEntry, getUnifiedMcpRegistryEntry } from '../../installer/mcp-registry.js';
 import { integerOption } from '../utils/integer-option.js';
 
 const execFileAsync = promisify(execFile);
@@ -120,7 +120,8 @@ function collectInputValues(server: SmitherySearchResult, entries: readonly stri
   for (const entry of entries) {
     const separator = entry.indexOf('=');
     if (separator <= 0) {
-      throw new McpCommandError(`--input expects key=value, got "${entry}"`);
+      // The entry itself is not echoed: a value given without its key is often a secret.
+      throw new McpCommandError('--input expects key=value (an entry without a key was given)');
     }
     const key = entry.slice(0, separator);
     if (!declared.has(key)) {
@@ -216,6 +217,8 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       ? server.config
       : buildSmitheryStdioConfig(server.name, values);
     const name = toConfigName(server.name);
+    // A user-scope add writes over an entry with the same name; the user is told before any write.
+    const replaces = scope === 'user' && getUnifiedMcpRegistryEntry(name) !== undefined;
 
     console.log(`Server: ${server.name} (${server.display.displayName})`);
     console.log(`Scope: ${scope}`);
@@ -227,9 +230,15 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
     for (const warning of server.warnings) {
       console.log(chalk.yellow(`Warning: ${warning}`));
     }
+    if (replaces) {
+      console.log(chalk.yellow(`Warning: this replaces existing entry ${name} in the OMC MCP registry.`));
+    }
 
     if (!options.yes) {
-      const confirmed = await (io.confirm ?? askConfirm)(`Add ${name} with this configuration? [y/N] `);
+      const question = replaces
+        ? `Replace existing entry ${name} with this configuration? [y/N] `
+        : `Add ${name} with this configuration? [y/N] `;
+      const confirmed = await (io.confirm ?? askConfirm)(question);
       if (!confirmed) {
         console.log('Not added.');
         return 1;
@@ -241,7 +250,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
       console.log(`Added ${name} to the Claude Code project scope.`);
     } else {
       const sync = addUnifiedMcpRegistryEntry(name, config);
-      console.log(`Added ${name} to the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`);
+      console.log(`${replaces ? 'Replaced' : 'Added'} ${name} in the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`);
     }
     return 0;
   } catch (error) {
