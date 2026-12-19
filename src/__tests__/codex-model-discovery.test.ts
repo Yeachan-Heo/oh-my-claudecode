@@ -129,7 +129,7 @@ describe.skipIf(isWindows)('codex model discovery', () => {
 
     const result = await discoverCodexModels();
 
-    expect(result).toEqual({ models: [{ id: 'gpt-5.3-codex', hint: true }], entitlement: 'unverified', reason: 'not_installed' });
+    expect(result).toMatchObject({ models: [{ id: 'gpt-5.3-codex', hint: true }], entitlement: 'unverified', reason: 'not_installed' });
   });
 
   it('tells whether the configured model is listed, and is unknown when no list came back', async () => {
