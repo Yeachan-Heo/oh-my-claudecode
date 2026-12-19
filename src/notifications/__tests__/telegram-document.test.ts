@@ -27,6 +27,8 @@ vi.mock("https", async () => {
         return true;
       };
       req.destroy = () => {};
+      // ClientRequest has setTimeout; the upload sets the response wait after the file is sent.
+      req.setTimeout = () => req;
       req.end = (chunk?: Buffer | string) => {
         if (chunk !== undefined) req.write(chunk);
         setImmediate(() => {
