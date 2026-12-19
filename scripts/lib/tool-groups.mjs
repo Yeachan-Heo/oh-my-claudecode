@@ -33,6 +33,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'research': 'research',
   'ssh': 'ssh',
   'image': 'image',
+  'edit': 'edit',
   'artifact': 'artifact',
 };
 
@@ -49,6 +50,7 @@ const OPT_IN_GROUPS = [
   'research',
   'ssh',
   'image',
+  'edit',
   'artifact',
 ];
 
