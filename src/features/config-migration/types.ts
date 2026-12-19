@@ -13,10 +13,14 @@ export type MigrationAction =
   | 'already-read'
   | 'add-import';
 
-/** A file that apply writes. `content` is the full new file content. */
+/**
+ * A file that apply writes. `content` is the full new file content. `mode` is the permission bits to set after the write
+ * (the source file's). Absent: the target keeps its own mode, or gets the default of a new file.
+ */
 export interface MigrationFileWrite {
   path: string;
   content: Uint8Array;
+  mode?: number;
 }
 
 export interface MigrationItem {

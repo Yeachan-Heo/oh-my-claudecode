@@ -111,7 +111,8 @@ export function checkOwner(sessionId, pid, options = {}) {
   const path = ownerPath(sessionId);
   if (!path) return 'invalid';
   if (readOwnerRecord(path)?.pid === pid) return 'own';
-  const result = claimSession(sessionId, pid, identity(pid), options);
+  // The host's own identity is probed under the same limit as the owner's: the hook must not wait longer for it.
+  const result = claimSession(sessionId, pid, (options.probe ?? identity)(pid, SESSION_OWNER_PROBE_MS), options);
   if (result === 'claimed') return 'own';
   if (result === 'held') return 'foreign';
   return 'unknown';

@@ -94,16 +94,25 @@ export function parseBackgroundId(output) {
   return BACKGROUND_ID_PATTERN.exec(String(output))?.[1] ?? null;
 }
 
+// A free-text value the host CLI would read as an option (a leading dash). The callers refuse these first; this is the last check before a spawn.
+const OPTION_LIKE = /^\s*-/;
+function optionLikeArgument({ prompt, name, model, worktree }) {
+  const values = [prompt, name, model, worktree].filter((value) => typeof value === 'string');
+  return values.some((value) => OPTION_LIKE.test(value)) ? { status: null, error: new Error('a prompt, name, model or worktree that starts with "-" is read as an option of the host CLI'), output: '', id: null } : null;
+}
+
 // Runs the claude command (the starter) with the given argv. The output is stdout and stderr together; the id is the short id of the
-// `backgrounded` line, or null. A spawn error comes back as `error`, never thrown.
-export function runBackgroundCommand({ starter, argv, cwd, env, timeout = 120_000 }) {
-  const started = spawnSync(starter, argv, { cwd, encoding: 'utf8', timeout, env });
+// `backgrounded` line, or null. A spawn error comes back as `error`, never thrown. maxBuffer bounds stdout and stderr of the command.
+export function runBackgroundCommand({ starter, argv, cwd, env, timeout = 120_000, maxBuffer = 1024 * 1024 }) {
+  const started = spawnSync(starter, argv, { cwd, encoding: 'utf8', timeout, env, maxBuffer });
   const output = `${started.stdout || ''}${started.stderr || ''}`;
   return { status: started.status, error: started.error ?? null, output, id: parseBackgroundId(output) };
 }
 
 // A new background session: `<starter> --bg --name <name> [--model m] [--effort e] [--permission-mode p] [--worktree [name]] [--settings <file>] "<prompt>"`.
 export function startBackgroundSession({ starter, cwd, env, name, prompt, settingsFile, permissionMode, model, effort, worktree }) {
+  const refused = optionLikeArgument({ prompt, name, model, worktree });
+  if (refused) return refused;
   const argv = ['--bg', '--name', name];
   if (model) argv.push('--model', model);
   if (effort) argv.push('--effort', effort);
@@ -117,6 +126,8 @@ export function startBackgroundSession({ starter, cwd, env, name, prompt, settin
 // A new turn in an existing background session: `<starter> --bg --resume <full session id> [--settings <file>] "<prompt>"`.
 // The host continues the session under the same id or, when it cannot, starts a copy and prints a `note:` line.
 export function resumeBackgroundSession({ starter, cwd, env, sessionId, prompt, settingsFile }) {
+  const refused = optionLikeArgument({ prompt });
+  if (refused) return refused;
   const argv = ['--bg', '--resume', sessionId];
   if (settingsFile) argv.push('--settings', settingsFile);
   argv.push(prompt);

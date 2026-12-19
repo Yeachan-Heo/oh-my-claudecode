@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
@@ -52,17 +52,28 @@ describe('config migration: instruction files', () => {
     expect(readFileSync(join(projectDir, 'CLAUDE.md'), 'utf-8')).toBe(claudeMd);
   });
 
-  it('reports AGENTS.md without CLAUDE.md as already-read and writes nothing', () => {
+  it('plans CLAUDE.md with the AGENTS.md import when there is no CLAUDE.md, since the host loads only CLAUDE.md at start', () => {
     writeFileSync(join(projectDir, 'AGENTS.md'), '# Agents\n');
 
     const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
 
     expect(plan.items.filter(item => item.kind === 'instruction').map(item => [item.name, item.action])).toEqual([
-      ['AGENTS.md', 'already-read'],
+      ['AGENTS.md', 'add-import'],
     ]);
     const result = applyMigrationPlan(plan, { overwrite: false });
-    expect(result.written).toEqual([]);
-    expect(existsSync(join(projectDir, 'CLAUDE.md'))).toBe(false);
+    expect(result.written).toHaveLength(1);
+    expect(readFileSync(join(projectDir, 'CLAUDE.md'), 'utf-8')).toBe('@AGENTS.md\n');
+  });
+
+  it('does not rewrite a CLAUDE.md that is a symbolic link', () => {
+    writeFileSync(join(projectDir, 'AGENTS.md'), '# Agents\n');
+    symlinkSync(join(projectDir, 'AGENTS.md'), join(projectDir, 'CLAUDE.md'));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+
+    expect(plan.items.find(item => item.name === 'AGENTS.md')?.action).toBe('skip-symlink');
+    applyMigrationPlan(plan, { overwrite: true });
+    expect(lstatSync(join(projectDir, 'CLAUDE.md')).isSymbolicLink()).toBe(true);
   });
 
   it('treats a CLAUDE.md that already imports AGENTS.md as skip-identical', () => {

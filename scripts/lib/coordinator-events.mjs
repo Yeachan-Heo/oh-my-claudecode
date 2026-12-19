@@ -11,7 +11,7 @@
  * the gate events). A session is recorded only when its key is known: the OMC_COORDINATOR_SESSION_KEY of its environment, or
  * the session_id of a session added with register_session while coordinator.enabled is true.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
@@ -59,6 +59,22 @@ export function writeCoordinatorFile(path, value) {
   const temporary = `${path}.${randomUUID().slice(0, 8)}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(value)}\n`, { encoding: 'utf8', mode: 0o600 });
   renameSync(temporary, path);
+  return path;
+}
+
+/**
+ * Like writeCoordinatorFile, but the path must not exist yet: the file is linked into place, so a second writer of the same
+ * answer or decision gets EEXIST and never replaces the first one. Used for the gate answers and decisions.
+ */
+export function writeCoordinatorFileOnce(path, value) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${randomUUID().slice(0, 8)}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(value)}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    linkSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
   return path;
 }
 

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, lstatSync, readFileSync } from 'fs';
 import { dirname, join } from 'path';
 
 import { getCodexConfigPath } from '../../installer/mcp-registry.js';
@@ -23,8 +23,19 @@ export function planInstructionItems(options: MigrationPlanOptions): MigrationIt
     if (existsSync(agents)) {
       const claudeMd = join(projectRoot, 'CLAUDE.md');
       if (!existsSync(claudeMd)) {
-        // Without CLAUDE.md the host reads AGENTS.md itself, so nothing is needed.
-        items.push({ ...base, action: 'already-read', name: 'AGENTS.md', source: agents });
+        // Claude Code loads CLAUDE.md at session start and not AGENTS.md; AGENTS.md reaches the model only after a file access
+        // in its directory (the OMC injector). The import is created so the instructions load from the first turn.
+        items.push({
+          ...base,
+          action: 'add-import',
+          name: 'AGENTS.md',
+          source: agents,
+          target: claudeMd,
+          writes: [{ path: claudeMd, content: Buffer.from(`${AGENTS_IMPORT}\n`, 'utf-8') }],
+        });
+      } else if (lstatSync(claudeMd).isSymbolicLink()) {
+        // Often CLAUDE.md -> AGENTS.md, which the host already reads. A rewrite would replace the link with a copy.
+        items.push({ ...base, action: 'skip-symlink', name: 'AGENTS.md', source: agents, target: claudeMd, reason: 'CLAUDE.md is a symbolic link and is not rewritten' });
       } else {
         const text = readFileSync(claudeMd, 'utf-8');
         if (AGENTS_IMPORT_LINE.test(text)) {

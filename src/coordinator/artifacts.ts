@@ -1,9 +1,10 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { appendCoordinatorEvent } from '../../scripts/lib/coordinator-events.mjs';
+import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { getOmcRoot, resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { CoordinatorError } from './envelope.js';
-import { readEvents } from './events.js';
+import { readAllEvents } from './events.js';
 import { entryOf } from './turns.js';
 
 /**
@@ -17,7 +18,7 @@ const MAX_FILE_BYTES = 256 * 1024;
 const MAX_LISTED = 500;
 
 function sessionCwd(key: string, fallback: string): string {
-  const reported = [...readEvents(key, 0, 500)].reverse().find((event) => typeof event.cwd === 'string' && event.cwd !== '');
+  const reported = readAllEvents(key).reverse().find((event) => typeof event.cwd === 'string' && event.cwd !== '');
   return typeof reported?.cwd === 'string' ? reported.cwd : fallback;
 }
 
@@ -69,7 +70,7 @@ export function readArtifacts(session: string, path: string | undefined): Record
   const file = resolveInside(root, path);
   const info = statSync(file);
   if (info.size > MAX_FILE_BYTES) throw new CoordinatorError('file_too_large', `${path} is larger than 256 KiB`);
-  return { path, content: readFileSync(file, 'utf8') };
+  return { path, content: maskSecrets(readFileSync(file, 'utf8')) };
 }
 
 export function reportStatus(session: string, note: unknown): Record<string, unknown> {

@@ -1056,7 +1056,12 @@ export interface ParsedCodexMcpRegistry {
   typeFieldsPresent: Set<string>;
   /** Servers whose env table exists but could not be read in full. */
   unreadableEnv: Set<string>;
+  /** Per server, the Codex keys (and tables) the registry format does not carry; they are not in `entries`. */
+  droppedFields: Map<string, string[]>;
 }
+
+/** Keys of a Codex server table that the unified registry carries. Any other key is reported in droppedFields. */
+const CARRIED_CODEX_SERVER_KEYS = new Set(['command', 'args', 'url', 'type', 'env', 'headers', 'startup_timeout_sec']);
 
 type TomlMultilineDelimiter = '"""' | "'''";
 
@@ -1084,6 +1089,12 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
   const entries: UnifiedMcpRegistry = {};
   const typeFieldsPresent = new Set<string>();
   const unreadableEnv = new Set<string>();
+  const droppedFields = new Map<string, string[]>();
+  const dropField = (server: string, field: string) => {
+    const fields = droppedFields.get(server) ?? [];
+    if (!fields.includes(field)) fields.push(field);
+    droppedFields.set(server, fields);
+  };
   const lines = content.split(/\r?\n/);
   let currentName: string | null = null;
   let currentEntry: UnifiedMcpRegistryEntry = {};
@@ -1133,6 +1144,8 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
         currentSection = 'server';
       } else {
         flushCurrent();
+        // A table of a server that the registry does not carry (for example [mcp_servers.x.oauth]) is reported as a whole.
+        if (name && CODEX_MCP_SERVER_NAME_PATTERN.test(name) && tableKeys.length >= 3) dropField(name, `[${tableKeys.slice(2).join('.')}]`);
       }
       continue;
     }
@@ -1206,6 +1219,9 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
       const parsed = Number(value);
       if (Number.isFinite(parsed) && parsed > 0) currentEntry.timeout = parsed;
     }
+    if (currentSection === 'server' && !CARRIED_CODEX_SERVER_KEYS.has(key)) {
+      dropField(currentName, key);
+    }
   }
 
   flushCurrent();
@@ -1213,6 +1229,7 @@ export function parseCodexMcpRegistryEntries(content: string): ParsedCodexMcpReg
     entries: Object.fromEntries(Object.entries(entries).sort(([left], [right]) => left.localeCompare(right))),
     typeFieldsPresent,
     unreadableEnv,
+    droppedFields,
   };
 }
 
@@ -1283,6 +1300,19 @@ export function readUnifiedMcpRegistry(): UnifiedMcpRegistry {
   for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
     if (existsSync(registryPath)) {
       return loadRegistryFromDisk(registryPath);
+    }
+  }
+  return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));
+}
+
+/**
+ * readUnifiedMcpRegistry for a caller that writes the registry back: a registry file that exists but is not valid JSON
+ * throws, so the file is never replaced by the servers of one import.
+ */
+export function readUnifiedMcpRegistryStrict(): UnifiedMcpRegistry {
+  for (const registryPath of getUnifiedMcpRegistryPathCandidates()) {
+    if (existsSync(registryPath)) {
+      return normalizeRegistry(JSON.parse(readFileSync(registryPath, 'utf-8')));
     }
   }
   return extractClaudeMcpRegistry(readJsonObject(getClaudeMcpConfigPath()));

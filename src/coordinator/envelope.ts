@@ -26,6 +26,16 @@ export class CoordinatorError extends Error {
   }
 }
 
+/**
+ * A value the host CLI would read as an option when it is passed as an argument (a prompt, name, model or worktree that
+ * starts with a dash, such as --permission-mode=bypassPermissions). Refused before anything is started or sent.
+ */
+export function refuseOptionLike(value: unknown, field: string): void {
+  if (typeof value === 'string' && value.trimStart().startsWith('-')) {
+    throw new CoordinatorError('argument_not_allowed', `${field} starts with "-", so the host CLI would read it as an option`);
+  }
+}
+
 export function okResult<T>(operation: string, data: T): CoordinatorSuccess<T> {
   return { ok: true, operation, data };
 }

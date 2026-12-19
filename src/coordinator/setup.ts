@@ -58,12 +58,21 @@ function codexTable(node: string, bundle: string): string {
   ].join('\n');
 }
 
-/** Replaces the block between the coordinator markers, or appends it. Atomic, with a copy of the old file. */
+/**
+ * Replaces the block between the coordinator markers, or appends it. Atomic, with a copy of the old file. A file with one
+ * marker only, or with the table outside the markers, is refused: rewriting it would delete the settings between the markers.
+ */
 function writeCodexBlock(path: string, table: string): void {
   const block = `${CODEX_BEGIN}\n${table}${CODEX_END}\n`;
   const old = existsSync(path) ? readFileSync(path, 'utf8') : '';
   const start = old.indexOf(CODEX_BEGIN);
   const end = start === -1 ? -1 : old.indexOf(CODEX_END, start);
+  if ((start === -1) !== (old.indexOf(CODEX_END) === -1) || (start !== -1 && end === -1)) {
+    throw new CoordinatorError('codex_markers_unpaired', `${path} has one of the coordinator markers without the other; fix it by hand, then run setup again`);
+  }
+  if (start === -1 && /^\[mcp_servers\.omc_coordinator\]/m.test(old)) {
+    throw new CoordinatorError('codex_table_exists', `${path} already has [mcp_servers.omc_coordinator] outside the markers; remove it by hand, then run setup again`);
+  }
   const next = start !== -1 && end !== -1
     ? `${old.slice(0, start)}${block}${old.slice(end + CODEX_END.length).replace(/^\n/, '')}`
     : `${old.endsWith('\n') || old === '' ? old : `${old}\n`}${old === '' ? '' : '\n'}${block}`;
@@ -93,13 +102,26 @@ function checkHost(starter: string, env: NodeJS.ProcessEnv): string[] {
   return lines;
 }
 
-/** Starts a session, waits for one turn, stops it. Uses the configured starter (a fake in tests, claude otherwise). */
-async function smoke(starter: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+/**
+ * Starts a session, waits for its turn, and stops it in every case. The smoke passes only when the turn completed. Lines go
+ * to `lines` as they happen, so a failure still reports the session to stop. Uses the configured starter (a fake in tests).
+ */
+async function smoke(env: NodeJS.ProcessEnv, lines: string[]): Promise<boolean> {
   const cwd = process.cwd();
   const started = await startSession({ cwd, prompt: 'Reply with the single word ok.', name: 'omc-smoke' }, env);
-  const waited = await waitTurn({ session: started.key }, env, 0, 600_000);
-  const stopped = stopSession(started.key, env);
-  return [`smoke: started ${started.id}`, `smoke: turn ${JSON.stringify(waited)}`, `smoke: stopped ${stopped.id}`];
+  lines.push(`smoke: started ${started.id} (key ${started.key})`);
+  try {
+    const waited = await waitTurn({ session: started.key }, env, 0, 600_000);
+    lines.push(`smoke: turn ${JSON.stringify(waited)}`);
+    return waited.completed === true;
+  } finally {
+    try {
+      const stopped = stopSession(started.key, env);
+      lines.push(`smoke: stopped ${stopped.id}`);
+    } catch (error) {
+      lines.push(`smoke: session ${started.id} (key ${started.key}) was not stopped: ${error instanceof Error ? error.message : String(error)}; stop it by hand`);
+    }
+  }
 }
 
 export async function runSetup(options: SetupOptions, env: NodeJS.ProcessEnv = process.env): Promise<SetupResult> {
@@ -114,8 +136,8 @@ export async function runSetup(options: SetupOptions, env: NodeJS.ProcessEnv = p
     }
     if (options.smoke) {
       lines.push(...checkHost(starter, env));
-      lines.push(...(await smoke(starter, env)));
-      return { exitCode: 0, lines };
+      const completed = await smoke(env, lines);
+      return { exitCode: completed ? 0 : 1, lines: completed ? lines : [...lines, 'smoke: the turn did not complete'] };
     }
     if (options.client === 'claude') {
       lines.push(`claude mcp add --scope user omc_coordinator -- ${node} ${bundle}`);

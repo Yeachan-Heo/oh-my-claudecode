@@ -2,8 +2,8 @@ import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
 import { coordinatorEnabled, isCoordinatorKey } from '../../scripts/lib/coordinator-events.mjs';
 import { resumeBackgroundSession, runBackgroundCommand } from '../../scripts/lib/bg-session.mjs';
 import { readHostAgents, type HostAgent } from './agents.js';
-import { CoordinatorError } from './envelope.js';
-import { lastSeq, readEvents, type CoordinatorEvent } from './events.js';
+import { CoordinatorError, refuseOptionLike } from './envelope.js';
+import { lastSeq, readAllEvents, readEvents, type CoordinatorEvent } from './events.js';
 import { findEntry, readRegistry, updateRegistry, type RegistryEntry } from './registry.js';
 
 /**
@@ -15,6 +15,11 @@ const POLL_MS = 250;
 const TAIL_BYTES = 64 * 1024;
 /** Stop-hook reads with the host in `done` and no turn_completed row before the wait gives up. */
 const DONE_WITHOUT_EVENT_READS = 3;
+/**
+ * After a wait starts, `done` reads count toward the Stop-hook failure only once the host has shown `working` or this time
+ * has passed: the host may still show the previous turn's `done` for a moment after a send.
+ */
+const SEND_GRACE_MS = 1_500;
 
 const starterOf = (env: NodeJS.ProcessEnv): string => env.OMC_JEV_SESSION_STARTER?.trim() || 'claude';
 
@@ -51,6 +56,7 @@ export function sendPrompt(args: Record<string, unknown>, env: NodeJS.ProcessEnv
   if (/^[/!]/.test(prompt.trimStart())) {
     throw new CoordinatorError('prompt_not_allowed', 'a prompt that starts with / or ! is a command of the host, not a message: it is not sent');
   }
+  refuseOptionLike(prompt, 'prompt');
   const onFork = args.on_fork === undefined ? 'adopt' : args.on_fork;
   if (onFork !== 'adopt' && onFork !== 'stop') throw new CoordinatorError('on_fork_invalid', 'on_fork is adopt or stop');
   const entry = entryOf(session);
@@ -92,20 +98,27 @@ export function sendPrompt(args: Record<string, unknown>, env: NodeJS.ProcessEnv
 
 export async function waitTurn(args: Record<string, unknown>, env: NodeJS.ProcessEnv, afterSeq: number, timeoutMs: number): Promise<Record<string, unknown>> {
   const entry = entryOf(requireText(args.session, 'session_required', 'session is required'));
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   let doneReads = 0;
+  let sawWorking = false;
   for (;;) {
-    const events = readEvents(entry.key, afterSeq, 500);
+    const events = readAllEvents(entry.key).filter((event) => event.seq > afterSeq);
     const failed = events.find((event) => event.type === 'turn_failed');
     if (failed) throw new CoordinatorError('turn_failed', `the turn failed: ${String(failed.error ?? 'unknown error')}`);
     const completed = [...events].reverse().find((event) => event.type === 'turn_completed');
     const row = hostRowOf(entry, readHostAgents(starterOf(env), env));
-    if (completed && row?.state === 'done') {
+    if (row?.state === 'working') sawWorking = true;
+    // A session that left the host list can still have a finished turn in the log: that turn is the answer.
+    if (completed && (row === undefined || row.state === 'done')) {
       return { completed: true, turn_id: completed.seq, last_assistant_message: completed.last_assistant_message ?? '' };
+    }
+    if (row === undefined && events.some((event) => event.type === 'session_ended')) {
+      throw new CoordinatorError('session_ended', 'the session ended before its turn completed');
     }
     if (row?.state === 'blocked') return { blocked: true, waiting_for: row.waitingFor ?? null };
     if (row?.state === 'done' && !completed) {
-      doneReads += 1;
+      if (sawWorking || Date.now() - startedAt >= SEND_GRACE_MS) doneReads += 1;
       if (doneReads >= DONE_WITHOUT_EVENT_READS) {
         throw new CoordinatorError('turn_ended_without_event', 'the host reports the session done but no turn_completed row came; the Stop hook may be off (OMC_SKIP_HOOKS) or the coordinator is not enabled');
       }
@@ -130,7 +143,8 @@ export function readTail(args: Record<string, unknown>, env: NodeJS.ProcessEnv):
   const entry = entryOf(requireText(args.session, 'session_required', 'session is required'));
   if (!entry.id) throw new CoordinatorError('session_id_pending', 'the session has no short id yet');
   const lines = typeof args.lines === 'number' && Number.isInteger(args.lines) && args.lines > 0 ? Math.min(args.lines, 2000) : 50;
-  const result = runBackgroundCommand({ starter: starterOf(env), argv: ['logs', entry.id], cwd: entry.cwd, env });
+  // A long log is read whole, so the tail is cut from the full text; the default 1 MiB buffer would fail such a read.
+  const result = runBackgroundCommand({ starter: starterOf(env), argv: ['logs', entry.id], cwd: entry.cwd, env, maxBuffer: 64 * 1024 * 1024 });
   if (result.error || result.status !== 0) throw new CoordinatorError('logs_failed', `claude logs failed (${result.error ? result.error.message : `exit ${result.status}`})`);
   const masked = maskSecrets(result.output);
   const bounded = masked.length > TAIL_BYTES ? masked.slice(masked.length - TAIL_BYTES) : masked;

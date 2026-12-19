@@ -4,7 +4,7 @@ import { delimiter, isAbsolute, resolve, sep } from 'node:path';
 import { checkTrust, runBackgroundCommand, settingsPathFor, startBackgroundSession, writeSettings } from '../../scripts/lib/bg-session.mjs';
 import { countSessions, poolEnabled, sessionLimit } from '../../scripts/lib/jev-pool.mjs';
 import { loadConfig } from '../config/loader.js';
-import { CoordinatorError } from './envelope.js';
+import { CoordinatorError, refuseOptionLike } from './envelope.js';
 import { findEntry, readRegistry, updateRegistry, type RegistryEntry } from './registry.js';
 import { settingsDir } from './paths.js';
 import { coordinatedSessionHooks } from './gates.js';
@@ -17,6 +17,12 @@ import { coordinatedSessionHooks } from './gates.js';
 
 export const PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
+/**
+ * A pending start (the entry written before `claude --bg` runs) older than this is a start whose process died during the
+ * spawn: the spawn timeout is 120 s, the margin covers the rest. A retry with its idempotency key replaces it.
+ */
+const PENDING_CLAIM_MS = 150_000;
 
 export interface StartArgs {
   cwd?: unknown;
@@ -37,6 +43,8 @@ export interface StartedSession {
   cwd: string;
   profile: string | null;
   settingsPath: string;
+  /** True when the idempotency key named a session that was already started: nothing was started now. */
+  replayed: boolean;
 }
 
 const starterOf = (env: NodeJS.ProcessEnv): string => env.OMC_JEV_SESSION_STARTER?.trim() || 'claude';
@@ -97,8 +105,16 @@ function profileMain(profile: string, cwd: string): string | undefined {
   return profiles[profile].main;
 }
 
+function isStalePending(entry: RegistryEntry): boolean {
+  return entry.id === null && Date.parse(entry.createdAt) < Date.now() - PENDING_CLAIM_MS;
+}
+
 export async function startSession(args: StartArgs, env: NodeJS.ProcessEnv): Promise<StartedSession> {
   const prompt = requireText(args.prompt, 'prompt_required', 'prompt is required');
+  refuseOptionLike(prompt, 'prompt');
+  refuseOptionLike(args.name, 'name');
+  refuseOptionLike(args.model, 'model');
+  refuseOptionLike(args.worktree, 'worktree');
   const permissionMode = args.permission_mode === undefined ? undefined : String(args.permission_mode);
   if (permissionMode !== undefined && !(PERMISSION_MODES as readonly string[]).includes(permissionMode)) {
     throw new CoordinatorError('permission_mode_not_allowed', `permission_mode ${permissionMode} is not allowed; use one of ${PERMISSION_MODES.join(', ')}`);
@@ -117,13 +133,18 @@ export async function startSession(args: StartArgs, env: NodeJS.ProcessEnv): Pro
   const model = typeof args.model === 'string' && args.model.trim() !== '' ? args.model : profileModel;
   const idempotencyKey = typeof args.idempotency_key === 'string' && args.idempotency_key !== '' ? args.idempotency_key : null;
 
+  // The pool count runs a claude command, so it runs before the registry lock is taken, not inside it.
+  const replayable = idempotencyKey !== null && readRegistry().some((entry) => entry.idempotencyKey === idempotencyKey && !isStalePending(entry));
+  const ceiling = replayable ? null : poolCeilingReached(env);
+
   // A repeated call with the same idempotency key returns the session it started, without a second start.
-  const claim = updateRegistry((entries): { entries: RegistryEntry[]; value: { existing: RegistryEntry | null; pending: RegistryEntry | null } } => {
+  const claim = updateRegistry((stored): { entries: RegistryEntry[]; value: { existing: RegistryEntry | null; pending: RegistryEntry | null } } => {
+    let entries = stored;
     if (idempotencyKey) {
       const existing = entries.find((entry) => entry.idempotencyKey === idempotencyKey);
-      if (existing) return { entries, value: { existing, pending: null } };
+      if (existing && !isStalePending(existing)) return { entries, value: { existing, pending: null } };
+      if (existing) entries = entries.filter((entry) => entry !== existing);
     }
-    const ceiling = poolCeilingReached(env);
     if (ceiling) throw new CoordinatorError('session_limit', `the session pool is full (${ceiling.sessions}/${ceiling.limit})`);
     const now = new Date().toISOString();
     const pending: RegistryEntry = {
@@ -131,10 +152,11 @@ export async function startSession(args: StartArgs, env: NodeJS.ProcessEnv): Pro
     };
     return { entries: [...entries, pending], value: { existing: null, pending } };
   });
-  if (claim.existing) return toStarted(claim.existing);
+  if (claim.existing) return { ...toStarted(claim.existing), replayed: true };
   const pending = claim.pending as RegistryEntry;
   const name = typeof args.name === 'string' && args.name.trim() !== '' ? args.name : `coordinator-${pending.key.slice(0, 8)}`;
   const settingsFile = settingsPathFor({ dir: settingsDir(), name: pending.key });
+  let hostId: string | null = null;
   try {
     writeSettings(settingsFile, {
       role: 'worker',
@@ -161,19 +183,32 @@ export async function startSession(args: StartArgs, env: NodeJS.ProcessEnv): Pro
       throw new CoordinatorError('start_failed', `claude --bg failed (${started.error ? started.error.message : `exit ${started.status}`}): ${started.output.trim().slice(0, 300)}`);
     }
     if (!started.id) throw new CoordinatorError('start_failed', 'claude --bg printed no backgrounded line');
+    hostId = started.id;
     const id = started.id;
-    updateRegistry((entries) => ({
-      entries: entries.map((entry) => (entry.key === pending.key ? { ...entry, id, name, settingsPath: settingsFile, updatedAt: new Date().toISOString() } : entry)),
-      value: undefined,
-    }));
-    return { key: pending.key, id, name, cwd, profile, settingsPath: settingsFile };
+    try {
+      updateRegistry((entries) => ({
+        entries: entries.map((entry) => (entry.key === pending.key ? { ...entry, id, name, settingsPath: settingsFile, updatedAt: new Date().toISOString() } : entry)),
+        value: undefined,
+      }));
+    } catch (error) {
+      // The host has the session already. The pending row stays, so the id is not lost silently: the error names it.
+      throw new CoordinatorError('registry_busy', `session ${id} started but the registry did not record it; stop it with claude stop ${id} (${error instanceof Error ? error.message : String(error)})`);
+    }
+    return { key: pending.key, id, name, cwd, profile, settingsPath: settingsFile, replayed: false };
   } catch (error) {
-    updateRegistry((entries) => ({ entries: entries.filter((entry) => entry.key !== pending.key), value: undefined }));
+    // Only a start that produced no host id is removed. The removal is best effort: the original error is the one to report.
+    if (hostId === null) {
+      try {
+        updateRegistry((entries) => ({ entries: entries.filter((entry) => entry.key !== pending.key), value: undefined }));
+      } catch {
+        // the pending row is left for the stale-claim rule to replace
+      }
+    }
     throw error;
   }
 }
 
-function toStarted(entry: RegistryEntry): StartedSession {
+function toStarted(entry: RegistryEntry): Omit<StartedSession, 'replayed'> {
   if (!entry.id) throw new CoordinatorError('start_pending', 'a session with this idempotency key is still starting');
   return { key: entry.key, id: entry.id, name: entry.name, cwd: entry.cwd, profile: entry.profile, settingsPath: entry.settingsPath ?? '' };
 }

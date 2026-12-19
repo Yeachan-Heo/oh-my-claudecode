@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
-import { withFileLockSync } from '../lib/file-lock.js';
+import { acquireFileLockSync, releaseFileLockSync } from '../lib/file-lock.js';
 import { CoordinatorError } from './envelope.js';
 import { coordinatorStateDir, registryLockPath, registryPath } from './paths.js';
 
@@ -53,18 +53,26 @@ export function readRegistry(): RegistryEntry[] {
   return sessions as RegistryEntry[];
 }
 
+/** How long a writer waits for the registry lock held by another coordinator process before it gives up as registry_busy. */
+const REGISTRY_LOCK_WAIT_MS = 10_000;
+
 /**
  * Runs fn on the registry under the registry lock and writes the result back atomically. fn returns the new list and a value.
+ * A writer waits up to REGISTRY_LOCK_WAIT_MS for the lock; a lock still held after that is registry_busy.
  */
 export function updateRegistry<T>(fn: (entries: RegistryEntry[]) => { entries: RegistryEntry[]; value: T }): T {
   mkdirSync(coordinatorStateDir(), { recursive: true });
-  return withFileLockSync(registryLockPath(), () => {
+  const handle = acquireFileLockSync(registryLockPath(), { timeoutMs: REGISTRY_LOCK_WAIT_MS, retryDelayMs: 25 });
+  if (!handle) throw new CoordinatorError('registry_busy', 'the session registry is held by another coordinator process; try again');
+  try {
     const next = fn(readRegistry());
     mkdirSync(dirname(registryPath()), { recursive: true });
     const file: RegistryFile = { version: 1, sessions: next.entries };
     atomicWriteFileSync(registryPath(), JSON.stringify(file, null, 2) + '\n');
     return next.value;
-  });
+  } finally {
+    releaseFileLockSync(handle);
+  }
 }
 
 export function findEntry(entries: RegistryEntry[], session: string): RegistryEntry | undefined {

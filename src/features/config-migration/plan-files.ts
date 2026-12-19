@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'fs';
 import { dirname, join } from 'path';
 
 import { getCodexConfigPath } from '../../installer/mcp-registry.js';
@@ -186,7 +186,8 @@ function planSkillDir(
       const content = rel === 'SKILL.md'
         ? Buffer.from(withFrontmatter(bytes.toString('utf-8'), entry), 'utf-8')
         : bytes;
-      return { path: join(skillTarget, rel), content };
+      // The executable bits of a copied script are kept: a skill that runs its script directly needs them.
+      return { path: join(skillTarget, rel), content, mode: statSync(join(dir, rel)).mode & 0o777 };
     });
     items.push(fileItem(
       { kind: 'skill', origin: base.origin, scope: base.scope, source: dir },
