@@ -213,6 +213,26 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('cut');
   });
 
+  it('suggests a larger limit only while the limit is below 100', async () => {
+    const callers = Array.from({ length: 20 }, (_, i) => ({ name: `c${i}`, kind: 'function', filePath: 'a.ts', startLine: i + 1 }));
+    const stdout = JSON.stringify({ symbol: 'helper', total: 150, truncated: true, callers });
+    fakeCli({ stdout });
+    const below = await run({ op: 'callers', target: 'helper', limit: 20 });
+    expect(below.content[0].text).toContain('pass a larger limit (max 100)');
+    fakeCli({ stdout });
+    const atMax = await run({ op: 'callers', target: 'helper', limit: 100 });
+    expect(atMax.content[0].text).toContain('cut');
+    expect(atMax.content[0].text).not.toContain('pass a larger limit');
+  });
+
+  it('reports a CLI error that names the index file as the CLI error, not as a missing index', async () => {
+    fakeCli({ code: 1, stderr: 'SQLITE_BUSY: database is locked (.codegraph/codegraph.db)' });
+    const result = await run({ op: 'callers', target: 'foo' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('database is locked');
+    expect(result.content[0].text).not.toContain('codegraph init');
+  });
+
   it('passes the requested limit to callers and callees', async () => {
     const argvFile = fakeCli({ stdout: JSON.stringify({ symbol: 'foo', callers: [] }) });
     await run({ op: 'callers', target: 'foo', limit: 5 });
