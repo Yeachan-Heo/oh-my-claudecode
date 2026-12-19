@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { isAbsolute, join, relative, resolve, sep } from 'path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
 vi.unmock('node:child_process');
@@ -110,6 +110,10 @@ function parseOutput(result: ReturnType<typeof runHook>): Record<string, any> | 
 }
 
 describe('planner write guard and the patch and text writers', () => {
+  // These calls run the guard, which writes its log: the log is cleared on both sides so no other test reads these rows.
+  beforeEach(() => rmSync(logPath, { force: true }));
+  afterEach(() => rmSync(logPath, { force: true }));
+
   it('denies apply_patch from the planner when the patch names a source file', () => {
     const input = { input: ['*** Begin Patch', '*** Update File: src/a.js', '@@', '-x', '+y', '*** End Patch'].join('\n') };
     expect(verdictOf(callTool('mcp__t__apply_patch', '', { input }))).toBe('deny');

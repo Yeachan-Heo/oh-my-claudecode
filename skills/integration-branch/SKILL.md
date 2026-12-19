@@ -35,4 +35,6 @@ export OMC_INTEGRATION_BRANCH=1
 - A branch checked out in a clean worktree is reset with `git reset --hard` only after Git confirms that worktree is the branch's own top-level checkout. A dirty checkout stops the sync.
 - Candidate worktrees are removed by their own path (`git worktree remove`), never with `git worktree prune`.
 - Git hooks run as they do for a normal merge, including `post-checkout` for the candidate worktree.
-- Requires Git 2.36 or later (`git worktree list -z`).
+- Any Git that supports `worktree`, `rev-parse --git-common-dir` and `merge-base --is-ancestor` works; no version check is made.
+- A branch that was pushed keeps the commits of its upstream. A source rewritten after the push (a rebase or a force-push) does not remove its old commits from the integration branch: the upstream stays an ancestor of the candidate so the branch stays in sync. Removing them takes a rewrite of the upstream as well (a force-push), because every candidate must contain the upstream.
+- The receipt records whether the integration head holds commits of a supplied candidate (`carries_supplied`). Such a head is never rebuilt over unless the candidate contains it. A receipt written before this field is treated as carrying them.

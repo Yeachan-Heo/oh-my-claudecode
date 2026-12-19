@@ -874,9 +874,14 @@ describe('browser launcher repo and install rules', () => {
   it('the profile loader imports without packages and names the missing jsonc-parser package when it reads a config', () => {
     const imported = runWithoutPackages('browser-profiles.mjs', '');
     expect(imported.status, `${imported.stdout}${imported.stderr}`).toBe(0);
-    const result = runWithoutPackages('browser-profiles.mjs', 'await m.loadBrowserProfiles("{}");');
+    const result = runWithoutPackages('browser-profiles.mjs', 'await m.loadBrowserProfiles("{ \\"browser\\": {} }");');
     expect(result.status).not.toBe(0);
     expect(`${result.stdout}${result.stderr}`).toContain('omc-browser: missing npm package "jsonc-parser"');
+  }, 60_000);
+
+  it('reads an OMC config that does not mention browser without jsonc-parser', () => {
+    const result = runWithoutPackages('browser-profiles.mjs', 'await m.loadBrowserProfiles("{ \\"tools\\": {} }");');
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
   }, 60_000);
 });
 

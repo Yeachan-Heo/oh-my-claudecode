@@ -663,10 +663,10 @@ function candidatePlan(repo: string, plan: IntegrationPlan, resolved: ResolvedSt
   if (incremental !== null) {
     return incremental;
   }
-  // With a local head, an upstream that is an ancestor of it is not merged in again: a rewritten source would keep its old
-  // commits through that merge. Without a local branch the upstream is the only copy of the branch's commits.
+  // The upstream is merged in again, so the candidate keeps it as an ancestor and a pushed branch stays in sync. A source
+  // rewritten after the push therefore keeps its old commits on the branch (documented in the integration-branch skill).
   const upstreamInputs: ResolvedRef[] =
-    local === null && upstream !== null && upstreamSha !== null ? [{ ref: upstream.ref, sha: upstreamSha }] : [];
+    upstream !== null && upstreamSha !== null ? [{ ref: upstream.ref, sha: upstreamSha }] : [];
   return { source: 'built', start: base.sha, sources: [...upstreamInputs, ...resolved.sources] };
 }
 

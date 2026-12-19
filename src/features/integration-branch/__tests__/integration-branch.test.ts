@@ -368,7 +368,7 @@ describe('integration head of a supplied candidate after the base moves', () => 
 });
 
 describe('pushed integration branch and rewritten sources', () => {
-  it('does not keep the old merge of the pushed branch when a source was rewritten', () => {
+  it('keeps the commits of a rewritten source on the pushed branch, and the branch stays in sync with its upstream', () => {
     const repo = scenarioRepo();
     const remote = join(root, 'remote.git');
     git(root, 'init', '-q', '--bare', remote);
@@ -384,8 +384,10 @@ describe('pushed integration branch and rewritten sources', () => {
     git(repo, 'checkout', '-q', 'main');
 
     expect(syncIntegrationBranch({ repoPath: repo, execute: true }).status).toBe('synced');
-    expect(() => git(repo, 'cat-file', '-e', 'refs/heads/integration:a.txt')).toThrow();
+    // The pushed head is kept as an ancestor, so the old a.txt stays and the branch is in sync with origin.
+    expect(git(repo, 'show', 'refs/heads/integration:a.txt')).toBe('a');
     expect(git(repo, 'show', 'refs/heads/integration:a3.txt')).toBe('a3');
+    expect(isAncestor(repo, 'refs/remotes/origin/integration', 'refs/heads/integration')).toBe(true);
   });
 });
 
