@@ -9,6 +9,8 @@
 import { request as httpsRequest, type RequestOptions } from "https";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
+import { createReadStream, statSync } from "fs";
+import { randomBytes } from "crypto";
 import type { Socket } from "net";
 import type {
   DiscordNotificationConfig,
@@ -197,14 +199,16 @@ function createTelegramProxyConnection(
 function telegramRequestOptions(
   bodyLength: number,
   botToken: string,
+  method: "sendMessage" | "sendDocument" = "sendMessage",
+  contentType = "application/json",
 ): RequestOptions {
   const options: RequestOptions = {
     hostname: TELEGRAM_API_HOST,
-    path: `/bot${botToken}/sendMessage`,
+    path: `/bot${botToken}/${method}`,
     method: "POST",
     family: 4, // Force IPv4 - fetch/undici has IPv6 issues on some systems
     headers: {
-      "Content-Type": "application/json",
+      "Content-Type": contentType,
       "Content-Length": bodyLength,
     },
     timeout: SEND_TIMEOUT_MS,
@@ -515,6 +519,116 @@ export async function sendTelegram(
       error: error instanceof Error ? error.message : "Unknown error",
     };
   }
+}
+
+/** Largest file the Bot API accepts through sendDocument. */
+const TELEGRAM_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024;
+
+export interface TelegramDocumentInput {
+  /** Absolute path of a regular file; the caller has checked that it lies inside the project. */
+  filePath: string;
+  /** Name shown in the chat. Quotes and line breaks are replaced. */
+  fileName: string;
+  caption?: string;
+}
+
+/**
+ * Send a file to a Telegram chat with sendDocument. The file is streamed from disk as multipart/form-data, so it is
+ * never held in memory. Each refusal (configuration, token, not a regular file, over the Bot API limit) sends no request.
+ * Error texts never contain the bot token.
+ */
+export async function sendTelegramDocument(
+  config: TelegramNotificationConfig,
+  input: TelegramDocumentInput,
+): Promise<NotificationResult> {
+  const fail = (error: string): NotificationResult => ({
+    platform: "telegram",
+    success: false,
+    error: config.botToken ? error.split(config.botToken).join("****") : error,
+  });
+
+  if (!config.enabled || !config.botToken || !config.chatId) {
+    return { platform: "telegram", success: false, error: "Not configured" };
+  }
+  if (!validateTelegramToken(config.botToken)) {
+    return { platform: "telegram", success: false, error: "Invalid bot token format" };
+  }
+
+  let size: number;
+  try {
+    const stats = statSync(input.filePath);
+    if (!stats.isFile()) return fail("Not a regular file");
+    if (stats.size > TELEGRAM_MAX_DOCUMENT_BYTES) return fail("File is larger than 50 MiB");
+    size = stats.size;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "unknown";
+    return fail(`Cannot read file (${code})`);
+  }
+
+  const boundary = `omc${randomBytes(16).toString("hex")}`;
+  const safeName = input.fileName.replace(/["\r\n]/g, "_");
+  const fieldPart = (name: string, value: string): string =>
+    `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+  const head = Buffer.from(
+    fieldPart("chat_id", config.chatId) +
+      (input.caption ? fieldPart("caption", input.caption) : "") +
+      `--${boundary}\r\nContent-Disposition: form-data; name="document"; filename="${safeName}"\r\n` +
+      "Content-Type: application/octet-stream\r\n\r\n",
+    "utf-8",
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, "utf-8");
+
+  return new Promise<NotificationResult>((resolve) => {
+    const req = httpsRequest(
+      telegramRequestOptions(
+        head.length + size + tail.length,
+        config.botToken,
+        "sendDocument",
+        `multipart/form-data; boundary=${boundary}`,
+      ),
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf-8");
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            let messageId: string | undefined;
+            try {
+              const body = JSON.parse(text);
+              if (body?.result?.message_id !== undefined) messageId = String(body.result.message_id);
+            } catch {
+              // Non-fatal: the file was sent, only the message id is lost
+            }
+            resolve({ platform: "telegram", success: true, messageId });
+            return;
+          }
+          let description: string | undefined;
+          try {
+            const body = JSON.parse(text);
+            if (typeof body?.description === "string") description = body.description;
+          } catch {
+            // Keep the status line only
+          }
+          resolve(fail(`HTTP ${res.statusCode}${description ? `: ${description}` : ""}`));
+        });
+      },
+    );
+
+    req.on("error", (e) => resolve(fail(e.message)));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(fail("Request timeout"));
+    });
+
+    const file = createReadStream(input.filePath);
+    file.on("error", (e) => {
+      req.destroy();
+      resolve(fail(`Cannot read file (${(e as NodeJS.ErrnoException).code ?? "unknown"})`));
+    });
+    file.on("end", () => req.end(tail));
+    req.write(head);
+    file.pipe(req, { end: false });
+  });
 }
 
 /**
