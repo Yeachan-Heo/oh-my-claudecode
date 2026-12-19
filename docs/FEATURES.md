@@ -422,6 +422,8 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
+Everything is off by default.
+
 ### Commands
 
 - `omc voice status`: switch, engine, chosen voice.
@@ -432,6 +434,7 @@ const entries = await readLedger(path);
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
+| `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
 | `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
 
@@ -439,7 +442,7 @@ The speech engine runs without `OMC_*` variables and without credential variable
 
 ### Implementation
 
-- Modules: `src/voice/` (`tts.ts`, `config.ts`, `voices.ts`); CLI: `src/cli/commands/voice.ts`.
+- Modules: `src/voice/` (`speech-text.ts`, `tts.ts`, `config.ts`, `voices.ts`); CLI: `src/cli/commands/voice.ts`.
 
 ## Jev Task-Size Configuration
 
