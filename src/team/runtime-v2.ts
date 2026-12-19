@@ -2844,10 +2844,57 @@ function recoveryDescriptorError(
     : "launch_descriptor_unresolvable";
 }
 
+function workerBinaryAttestationRefused(
+  descriptor: WorkerLaunchDescriptor,
+): boolean {
+  try {
+    assertWorkerBinaryAttested(
+      descriptor.provider,
+      descriptor.binary_attestation,
+    );
+    return false;
+  } catch (error) {
+    return isWorkerBinaryAttestationRefusal(error);
+  }
+}
+
+/** Whether this recovery has a split marker, i.e. a pane it split and has not yet proven stopped or carried. */
+async function recoveryPaneSplitsExist(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+): Promise<boolean> {
+  if (!isSafeRecoveryRequestId(recoveryId)) return true;
+  const markers = await readdir(
+    absPath(
+      input.cwd,
+      TeamPaths.recoveryPaneSplits(input.teamName, recoveryId),
+    ),
+  ).catch(() => []);
+  return markers.length > 0;
+}
+
 /**
- * Stops a recovery pane that this attempt split or adopted but cannot give a context. The split marker is cleared only
- * when the pane is proven dead; otherwise it stays, so the unverified pane remains recorded. Returns whether the pane is
- * proven dead.
+ * Whether this recovery already holds a pane (committed on the worker row or split), a split marker or a task
+ * reservation. Such a recovery must settle that state in the spawn path; only a recovery holding none is refused early.
+ */
+async function recoveryHoldsPaneOrTasks(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  worker: WorkerInfo,
+): Promise<boolean> {
+  if (worker.recovery_id === recoveryId) return true;
+  if (await recoveryPaneSplitsExist(input, recoveryId)) return true;
+  const tasks = await teamListTasks(input.teamName, input.cwd);
+  return tasks.some(
+    (task) =>
+      task.recovery_reservation?.recovery_id === recoveryId ||
+      task.recovery_adoption?.recovery_id === recoveryId,
+  );
+}
+
+/**
+ * Stops a pane this attempt split but in which no provider was started, and clears its split marker only when the pane
+ * is proven dead. Returns whether the pane is proven dead.
  */
 async function discardRecoveryPane(
   input: RecoverDeadWorkerOwnerInput,
@@ -2865,11 +2912,11 @@ async function discardRecoveryPane(
 }
 
 /**
- * Ends a recovery pane whose binary fails attestation: no context will reach it, so it is stopped instead of being left
- * without an owner. Only this refusal stops a pane; every other descriptor failure leaves it as it was. A stop that is
- * not proven is a transient cleanup failure, so the recovery is retried and the pane stays recorded.
+ * Ends a split pane whose binary fails attestation before the provider is spawned into it. Only this refusal stops a
+ * pane; every other descriptor failure leaves it as it was. A stop that is not proven is a transient cleanup failure, so
+ * the recovery is retried and the pane stays recorded.
  */
-async function refuseRecoveryPane(
+async function refuseUnspawnedRecoveryPane(
   instance: TeamInstanceBinding,
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
@@ -2885,6 +2932,67 @@ async function refuseRecoveryPane(
     async () => {
       await assertTeamInstanceUnderLock(instance);
       return discardRecoveryPane(input, recoveryId, ownership, paneAttemptId);
+    },
+  );
+  if (!stopped) return "worker_cleanup_incomplete";
+  pendingRecoveryPanes.delete(recoveryId);
+  return recoveryDescriptorError(error);
+}
+
+/**
+ * Ends an adopted recovery pane whose binary fails attestation. The provider in it was started by this recovery's
+ * current launch, so it is stopped with that launch's fenced cleanup, the same cleanup a prior launch gets. The pane is
+ * reported stopped only when that cleanup proves the provider gone; otherwise the marker stays and the retry is transient.
+ */
+async function refuseAdoptedRecoveryPane(
+  instance: TeamInstanceBinding,
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  provider: WorkerLaunchDescriptor["provider"],
+  ownership: WorkerPaneOwnership,
+  paneAttemptId: string,
+  error: unknown,
+): Promise<RecoverDeadWorkerV2Error> {
+  if (!isWorkerBinaryAttestationRefusal(error))
+    return recoveryDescriptorError(error);
+  const stopped = await withTeamInstanceLifecycleLock(
+    instance.cwd,
+    instance.team_name,
+    async () => {
+      await assertTeamInstanceUnderLock(instance);
+      const launch = await loadCurrentWorkerLaunchAttempt({
+        cwd: input.cwd,
+        teamName: input.teamName,
+        instanceId: instance.instance_id,
+        workerName: input.workerName,
+        provider,
+      });
+      if (
+        !launch ||
+        launch.pane_id !== ownership.paneId ||
+        launch.context?.kind !== "recovery" ||
+        launch.context.recovery_id !== recoveryId ||
+        launch.context.pane_attempt_id !== paneAttemptId
+      )
+        return false;
+      const fence = paneTreeFence(ownership);
+      const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
+        launch,
+        "worker_binary_attestation_failed",
+        async () => {
+          try {
+            await fence.terminate();
+            await killOwnedWorkerPane(ownership);
+            return (await getOwnedWorkerLiveness(ownership)) === "dead";
+          } catch {
+            return false;
+          }
+        },
+        fence.read,
+      ).catch(() => false);
+      if (cleaned)
+        await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
+      return cleaned;
     },
   );
   if (!stopped) return "worker_cleanup_incomplete";
@@ -4778,6 +4886,18 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       }
     }
 
+    // A refused binary ends a recovery that holds no pane, split marker or reservation right here, before the saga
+    // reserves a task. A recovery that holds one keeps the spawn path, which stops that pane first.
+    if (
+      workerBinaryAttestationRefused(launchDescriptor) &&
+      !(await recoveryHoldsPaneOrTasks(input, recoveryId, worker))
+    )
+      return finalizeBoundRecoveryOwnerTerminal(
+        input,
+        recoveryId,
+        recoveryError(input, recoveryId, "worker_binary_attestation_failed"),
+      );
+
     const replacementGeneration =
       existingAttempt &&
       worker.recovery_id === recoveryId &&
@@ -5180,10 +5300,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               } catch (error) {
                 return {
                   ok: false,
-                  error: await refuseRecoveryPane(
+                  error: await refuseAdoptedRecoveryPane(
                     instance,
                     input,
                     sagaInput.recoveryId,
+                    launchDescriptor.provider,
                     adopted.ownership,
                     committedPane.paneAttemptId,
                     error,
@@ -5305,10 +5426,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             } catch (error) {
               return {
                 ok: false,
-                error: await refuseRecoveryPane(
+                error: await refuseAdoptedRecoveryPane(
                   instance,
                   input,
                   sagaInput.recoveryId,
+                  launchDescriptor.provider,
                   adopted.ownership,
                   context.pane_attempt_id,
                   error,
@@ -5472,6 +5594,12 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             launchDescriptor.binary_attestation,
           );
         } catch (error) {
+          // A leftover split marker names a pane this recovery has not proven stopped; the retry stays transient until it is.
+          if (
+            isWorkerBinaryAttestationRefusal(error) &&
+            (await recoveryPaneSplitsExist(input, sagaInput.recoveryId))
+          )
+            return { ok: false, error: "worker_cleanup_incomplete" };
           return { ok: false, error: recoveryDescriptorError(error) };
         }
 
@@ -5662,11 +5790,11 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             committed: false,
           };
         } catch (error) {
-          // Refused before the provider spawn, so the split pane is empty: it is stopped the way the other refusals stop theirs.
+          // Refused before the provider spawn, so the split pane has no provider to stop: it is killed alone and kept recorded until proven dead.
           if (isWorkerBinaryAttestationRefusal(error)) {
             return {
               ok: false,
-              error: await refuseRecoveryPane(
+              error: await refuseUnspawnedRecoveryPane(
                 instance,
                 input,
                 sagaInput.recoveryId,
