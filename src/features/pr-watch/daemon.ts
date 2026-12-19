@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeF
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveDaemonModulePath } from '../../utils/daemon-module-path.js';
+import { createBudgetGate, parseRateLimit, type BudgetGate } from './budget.js';
 import { commentsEvents, fetchPrComments, isGapExceeded, newestUpdate } from './comments.js';
 import { fetchPrFacts, runGh, type GhRunner } from './gh.js';
 import { listRecords, mutateRecord, prWatchRoot, type PrWatchRecord } from './store.js';
@@ -23,6 +24,7 @@ export interface PrWatchConfig {
 export interface DaemonState {
   offset: number;
   errors: number;
+  budget?: BudgetGate;
 }
 
 export interface PrWatchCycleContext {
@@ -125,6 +127,13 @@ async function pollRecord(ctx: PrWatchCycleContext, record: PrWatchRecord): Prom
 
 /** One pass over the watched PRs. A PR that fails to read is logged and skipped; the next cycle tries it again. */
 export async function runPrWatchCycle(ctx: PrWatchCycleContext, state: DaemonState): Promise<CycleReport> {
+  const rate = await ctx.runGh(['api', 'rate_limit'], { cwd: ctx.root });
+  if (rate.code !== 0) throw new Error(`gh api rate_limit failed: ${rate.stderr.trim()}`);
+  state.budget ??= createBudgetGate(ctx.config.budgetReserve);
+  const decision = state.budget.observe(parseRateLimit(rate.stdout));
+  if (decision.event) ctx.log({ event: decision.event });
+  if (decision.skip) return { polled: 0, skipped: 'budget' };
+
   const open = listRecords(ctx.root).filter((record) => record.lastState !== 'MERGED' && record.lastState !== 'CLOSED');
   const window = selectWindow(open, ctx.config.limit, state);
   for (const record of window) {
