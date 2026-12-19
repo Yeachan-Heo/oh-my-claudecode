@@ -90,6 +90,36 @@ describe('research_ledger claim and evidence', () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('at most 200 claims');
   });
+
+  it('refuses evidence once the ledger holds 2000 entries', async () => {
+    await call(claimArgs('run-1', 'first'));
+    const evidence = Array.from({ length: 2000 }, (_, i) => ({ claimId: 'c1', source: `s${i}`, verdict: 'support' }));
+    writeFileSync(researchLedgerPath('run-1'), JSON.stringify({ claims: [{ id: 'c1' }], evidence }));
+    const result = await call(evidenceArgs('run-1', 'c1', 'one too many', 'support'));
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('at most 2000 entries');
+  });
+
+  it.each([
+    ['claim', { claim: 'x'.repeat(2001) }],
+    ['unknowns', { unknowns: Array.from({ length: 21 }, (_, i) => `u${i}`) }],
+  ])('refuses a %s over its schema limit and creates no file', async (field, override) => {
+    const result = await call({ ...claimArgs('run-1', 'first'), ...override });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(field);
+    expect(existsSync(researchLedgerPath('run-1'))).toBe(false);
+  });
+
+  it.each([
+    ['a JSON object without the claims and evidence arrays', '{}', 'ledger.json has an unexpected shape'],
+    ['truncated JSON', '{"claims":', 'JSON'],
+  ])('reports %s as a tool error on status', async (_, content, message) => {
+    mkdirSync(dirname(researchLedgerPath('run-1')), { recursive: true });
+    writeFileSync(researchLedgerPath('run-1'), content);
+    const result = await call({ op: 'status', researchSessionID: 'run-1' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(message);
+  });
 });
 
 describe('research_ledger researchSessionID', () => {

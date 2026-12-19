@@ -76,6 +76,15 @@ describe('evaluateResearchLedger', () => {
     expect(verdict.finalVerdict).toBe('rejected');
     expect(verdict.reason).toBe('dropCondition matched by contradictory source: c');
   });
+
+  it('rejects a claim whose drop condition says unresolved when a source is uncertain', () => {
+    const verdict = evaluateResearchLedger(item({ dropCondition: 'drop while unresolved' }), [
+      entry('support', 'a'),
+      entry('uncertain', 'u'),
+    ]);
+    expect(verdict.finalVerdict).toBe('rejected');
+    expect(verdict.reason).toBe('dropCondition matched by unresolved evidence: u');
+  });
 });
 
 describe('validateResearchPlanItem', () => {
