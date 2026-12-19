@@ -34,7 +34,7 @@ import { getGlobalOmcStateCandidates, getGlobalOmcStateRoot } from '../utils/pat
 const SECURE_FILE_MODE = 0o600;
 
 /** Maximum age for entries (24 hours) */
-const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /** Lock settings */
 const LOCK_TIMEOUT_MS = 2000;

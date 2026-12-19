@@ -8,7 +8,7 @@
 
 import { sendToPaneOutcome } from "../features/rate-limit-wait/tmux-detector.js";
 import { sanitizeReplyInput } from "../notifications/reply-listener.js";
-import { loadAllMappings } from "../notifications/session-registry.js";
+import { MAX_AGE_MS, loadAllMappings } from "../notifications/session-registry.js";
 import { getCurrentTmuxPaneId } from "../notifications/tmux.js";
 import { writeVoicePending } from "./pending.js";
 import { lineWakes, readWakeTriggers } from "./wake.js";
@@ -49,14 +49,23 @@ function textFor(request: InjectRequest, env: NodeJS.ProcessEnv): { text: string
   return { text: argument.startsWith(prefix) ? argument.slice(prefix.length) : argument, checkTriggers: true };
 }
 
-/** Pane order: --pane, OMC_VOICE_PANE, the current pane, the pane of the last registry entry. */
+/** A tmux pane id as tmux prints it (%N). Herdr ids (wN:pM) are not tmux panes and send-keys cannot address them. */
+const TMUX_PANE_ID = /^%\d+$/;
+
+/**
+ * Pane order: --pane, OMC_VOICE_PANE, the current tmux pane, the pane of the last registry entry younger than
+ * MAX_AGE_MS. The last two are best effort: nothing checks that the pane still runs Claude Code.
+ */
 function paneFor(request: InjectRequest, env: NodeJS.ProcessEnv): string | null {
   if (request.pane) return request.pane;
   const configured = env.OMC_VOICE_PANE?.trim();
   if (configured) return configured;
   const current = getCurrentTmuxPaneId();
-  if (current) return current;
-  const last = loadAllMappings().filter((mapping) => mapping.tmuxPaneId !== "").at(-1);
+  if (current && TMUX_PANE_ID.test(current)) return current;
+  const now = Date.now();
+  const last = loadAllMappings()
+    .filter((mapping) => TMUX_PANE_ID.test(mapping.tmuxPaneId) && now - new Date(mapping.createdAt).getTime() < MAX_AGE_MS)
+    .at(-1);
   return last ? last.tmuxPaneId : null;
 }
 

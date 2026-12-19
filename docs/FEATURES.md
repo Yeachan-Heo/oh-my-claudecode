@@ -433,7 +433,7 @@ Read assistant replies aloud. Speak requests into a tmux pane and start a turn w
 - `omc voice wake run [--pane <id>]`: runs `OMC_VOICE_WAKE_CMD`; a detector line that contains a trigger (lower case, after normalization) runs one `listen` turn. Other lines start nothing, and a line that arrives during a turn is dropped. A failed turn is printed at once and the detector keeps running. SIGINT, SIGTERM or SIGHUP to omc ends the detector. A detector ended by a signal is reported by that signal's name.
 - Hands-free needs SoX (`rec`) or `OMC_VOICE_REC_CMD`. Without them the ffmpeg fallback waits for ENTER on the terminal, so a wake turn does not start by itself.
 - `omc voice set <id|name|part of a name>`: saves `voice.voiceId` to `.omc-config.json`. An existing file is written in place, so a symbolic link to it stays a link. The saved voice is shown by `omc voice status` and passed to the speech engine as `{voice}` when a Stop reply is read aloud.
-- `omc voice inject [--text <text>] [--pane <id>] [--json] [text]`: types text from a speech-to-text hook into the pane with Enter. Text comes from `SWABBLE_TEXT`, then `--text`, then the last argument without `SWABBLE_PREFIX`. Text without `SWABBLE_TEXT` must contain a wake trigger. Exit codes: 0 sent, 2 `OMC_VOICE` is not 1, 3 rejected by a wake trigger, 4 no pane, 1 other errors.
+- `omc voice inject [--text <text>] [--pane <id>] [--json] [text]`: types text from a speech-to-text hook into a pane with Enter. The pane is `--pane`, then `OMC_VOICE_PANE`, then the current tmux pane, then the pane of the last registered session that is less than 24 hours old. The pane must run Claude Code: the text is typed into it, and a shell pane would run it as a command. Text comes from `SWABBLE_TEXT`, then `--text`, then the last argument without `SWABBLE_PREFIX`. Text without `SWABBLE_TEXT` must contain a wake trigger. Exit codes: 0 sent, 2 `OMC_VOICE` is not 1, 3 rejected by a wake trigger, 4 no pane, 1 other errors.
 - `omc voice setup --swabble`: prints the `hook` fragment for `~/.config/swabble/config.json` (`{"command":"omc","args":["voice","inject"]}`).
 
 ### Variables
@@ -445,7 +445,7 @@ Read assistant replies aloud. Speak requests into a tmux pane and start a turn w
 | `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
 | `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
-| `OMC_VOICE_PANE` | none | tmux pane for `omc voice inject` when `--pane` is not given. |
+| `OMC_VOICE_PANE` | none | tmux pane for `omc voice inject` when `--pane` is not given. Without it the current or last registered pane is used. |
 | `OMC_VOICE_REC_CMD` | SoX `rec`, else ffmpeg | Argv template with `{audio_path}`; runs until it exits. |
 | `OMC_VOICE_STT_CMD` | none | Argv template with `{audio_path}`; prints the text on stdout. |
 | `OMC_VOICE_STT_URL` | none | OpenAI-compatible `/v1/audio/transcriptions` endpoint. |
