@@ -369,7 +369,8 @@ function withFixture(fn) {
   try {
     return fn(fixture);
   } finally {
-    rmSync(fixture.root, { recursive: true, force: true });
+    // A background writer can still be removing entries on loaded runners, so retry ENOTEMPTY.
+    rmSync(fixture.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
