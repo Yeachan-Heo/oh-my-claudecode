@@ -789,7 +789,8 @@ describe('scaleUp launch config', () => {
       'demo-team',
       1,
       'codex',
-      [{ subject: 'review', description: 'read the change and judge it', role: 'critic' }],
+      // The owner and the role are set: the worker's role is read from its owned task (see scaleUpOwned), not from the subject text.
+      [{ subject: 'review', description: 'read the change and judge it', owner: 'worker-1', role: 'critic' }],
       cwd,
       { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
     );

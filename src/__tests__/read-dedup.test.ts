@@ -33,6 +33,8 @@ interface Call {
   env?: Record<string, string>;
   session?: string;
   dir?: string;
+  // The transcript of the call: its last assistant message id names the model response, which the denial counter counts once.
+  transcript?: string;
 }
 
 let base: string;
@@ -102,6 +104,7 @@ function readPre(file: string, call: Call = {}): HookOutput {
     tool_use_id: 'toolu_read',
     session_id: call.session ?? SESSION,
     ...(call.agent ? { agent_id: call.agent } : {}),
+    ...(call.transcript ? { transcript_path: call.transcript } : {}),
   }, call.env ?? ON, call.dir ?? proj);
   return parse(stdout);
 }
@@ -225,9 +228,12 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
   it('keeps the counter escalation of a read-dedup refusal from saying to stop repeating the call', () => {
     const env = { ...ON, OMC_JEV_DENIAL_COUNTER: '1', OMC_JEV_DENIAL_K: '1' };
     const reasons: string[] = [];
+    // Each refusal is a separate model response (its own transcript message id): repeats within one response do not move the counter.
     for (let i = 0; i < 3; i += 1) {
-      readPost('a.txt', { env });
-      reasons.push(readPre('a.txt', { env }).hookSpecificOutput?.permissionDecisionReason ?? '');
+      const transcript = join(base, `transcript-${i}.jsonl`);
+      writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { id: `msg_${i}` } })}\n`);
+      readPost('a.txt', { env, transcript });
+      reasons.push(readPre('a.txt', { env, transcript }).hookSpecificOutput?.permissionDecisionReason ?? '');
     }
     expect(reasons[0]).toContain('[DENIAL COUNTER] ');
     expect(reasons[2]).toContain('[DENIAL COUNTER: BLOCK]');
@@ -244,12 +250,13 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
   });
 
   // The Read tool has no allow_large parameter: a call that sets one is read like any other, so a file over the budget is not held after it.
+  // The read-budget preflight may still refuse this file (it warns, then denies, a full read of an oversized file): the check is that dedup does not hold it.
   it('does not hold a full read of a file over the budget, whatever the call says about allow_large', () => {
     readPost('big.txt');
-    expect(denied(readPre('big.txt'))).toBe(false);
+    expect(readPre('big.txt').hookSpecificOutput?.permissionDecisionReason ?? '').not.toContain(REASON);
 
     readPost('big.txt', { input: { allow_large: true } });
-    expect(denied(readPre('big.txt'))).toBe(false);
+    expect(readPre('big.txt').hookSpecificOutput?.permissionDecisionReason ?? '').not.toContain(REASON);
   });
 
   it('never refuses an empty file, an image, or a path in context.readDedup.allowPaths', () => {
