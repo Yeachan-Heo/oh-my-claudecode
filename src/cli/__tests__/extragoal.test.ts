@@ -78,7 +78,7 @@ function writeFakeProvider(dir: string, provider: string): string {
     '  mode = seq[Math.min(n, seq.length - 1)];',
     "  fs.writeFileSync(env.FAKE_COUNTER, String(n + 1));",
     '}',
-    "if (mode === 'write') fs.writeFileSync(require('path').join(process.cwd(), 'notes.txt'), 'written by reviewer\n');",
+    "if (mode === 'write') fs.writeFileSync(require('path').join(process.cwd(), 'notes.txt'), 'written by reviewer\\n');",
     "if (mode === 'fail') { process.stderr.write('fake auth error: not logged in'); process.exit(1); }",
     'const token = (prompt.match(/INPUT TOKEN: (\\S+)/) || [])[1] || "missing";',
     "const lines = [];",
