@@ -80,7 +80,7 @@ const seqsOf = (body: string) => (JSON.parse(body).records as Array<{ seq: numbe
 function rawRequest(port: number, requestLine: string): Promise<string> {
   return new Promise((resolve, reject) => {
     let text = '';
-    const socket: Socket = connect(port, '127.0.0.1', () => socket.write(`${requestLine}\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`));
+    const socket: Socket = connect(port, '127.0.0.1', () => socket.write(`${requestLine}\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`));
     socket.setEncoding('utf8');
     socket.on('data', (chunk: string) => { text += chunk; });
     socket.on('error', (error) => { if ((error as NodeJS.ErrnoException).code === 'ECONNRESET') resolve(text); else reject(error); });
