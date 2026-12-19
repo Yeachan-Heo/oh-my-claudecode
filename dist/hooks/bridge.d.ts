@@ -53,12 +53,12 @@ export interface HookInput {
 export interface HookOutput {
     /** Whether to continue with the operation */
     continue: boolean;
+    /** 'block' sends `reason` back to a subagent, which keeps working (SubagentStop) */
+    decision?: "block";
     /** Optional message to inject into context */
     message?: string;
     /** Reason for blocking (when continue=false) */
     reason?: string;
-    /** Holds back a SubagentStop; `reason` is shown to the agent */
-    decision?: "block";
     /** Modified tool input (for pre-tool hooks) */
     modifiedInput?: unknown;
 }
