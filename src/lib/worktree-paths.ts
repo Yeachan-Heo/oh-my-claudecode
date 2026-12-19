@@ -216,9 +216,11 @@ function resolveSuperprojectRoot(cwd: string): string | null {
 
   let anchor: string | null = null;
   let probeCwd = cacheKey;
-  let completed = false;
+  // Without an enclosing repository there is no superproject to find, so the
+  // answer is known without a git process (about 80 ms a call on Windows).
+  let completed = cannotHaveSuperproject(cacheKey);
   // Bounded by submodule nesting depth; guard against pathological loops.
-  for (let depth = 0; depth < 32; depth++) {
+  for (let depth = 0; !completed && depth < 32; depth++) {
     let superRoot: string;
     try {
       superRoot = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], {
@@ -591,6 +593,44 @@ function canonicalizeExistingPath(path: string): string | null {
   }
 }
 
+/**
+ * True when Git is told where the repository is through the environment, so
+ * the `.git` entries on disk do not say whether `cwd` is inside a work tree.
+ */
+function gitRepositoryComesFromEnvironment(): boolean {
+  return Boolean(process.env.GIT_DIR || process.env.GIT_WORK_TREE);
+}
+
+/**
+ * True when `cwd` exists and neither it nor any ancestor holds a `.git` entry.
+ *
+ * Git finds a work tree by walking up to a `.git` entry, and
+ * classifyGitShowToplevelStdout() already rejects a toplevel that has none, so
+ * `git rev-parse --show-toplevel` cannot answer 'ok' from such a directory.
+ * Returns false for a missing directory, which keeps the spawn and its error.
+ */
+function hasNoGitMetadataAbove(cwd: string): boolean {
+  if (gitRepositoryComesFromEnvironment()) return false;
+  const cwdReal = canonicalizeExistingPath(cwd);
+  return cwdReal !== null && findGitMetadataDir(cwdReal) === null;
+}
+
+/**
+ * True when `cwd` cannot be inside a submodule: the work tree that holds it
+ * has no `.git` entry above it. `git rev-parse --show-superproject-working-tree`
+ * looks for the superproject from the parent of the toplevel, so it prints
+ * nothing when no repository encloses that parent.
+ */
+function cannotHaveSuperproject(cwd: string): boolean {
+  if (gitRepositoryComesFromEnvironment()) return false;
+  const cwdReal = canonicalizeExistingPath(cwd);
+  if (cwdReal === null) return false;
+  const metadataDir = findGitMetadataDir(cwdReal);
+  if (metadataDir === null) return true;
+  const parent = dirname(metadataDir);
+  return parent === metadataDir || findGitMetadataDir(parent) === null;
+}
+
 function sameCanonicalPath(left: string, right: string): boolean {
   const a = expandPathForCompare(left);
   const b = expandPathForCompare(right);
@@ -681,10 +721,15 @@ export function probeGitTopLevel(cwd: string): GitTopLevelProbe {
   // process. A render scope (HUD render or aggregate state read) is
   // intentionally limited to one invocation.
   let result: GitTopLevelProbe;
-  try {
-    result = classifyGitShowToplevelStdout(runGitShowToplevel(cwd), cwd);
-  } catch (error) {
-    result = classifyGitShowToplevelError(error);
+  if (!gitShowToplevelProbeForTests && hasNoGitMetadataAbove(cwd)) {
+    // Read from disk on every call, so this is a fresh answer, not a cached one.
+    result = { status: 'not_a_repository' };
+  } else {
+    try {
+      result = classifyGitShowToplevelStdout(runGitShowToplevel(cwd), cwd);
+    } catch (error) {
+      result = classifyGitShowToplevelError(error);
+    }
   }
   if (scope && scopeKey) {
     scope.gitTopLevelProbes.set(scopeKey, result);
