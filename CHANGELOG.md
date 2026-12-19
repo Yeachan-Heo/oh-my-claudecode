@@ -1,3 +1,30 @@
+# oh-my-claudecode v5.19.0: bind reviewer verdicts, account command for, the task list
+
+## Release Notes
+
+Release with **6 new features** across **6 merged PRs**.
+
+### Highlights
+
+- **feat(ultragoal): bind reviewer verdicts to the committed tree for the strict final gate** (#5632)
+- **feat(provider): account command for listing, session pins, resets and terminal-only add and remove** (#5640)
+- **feat(task-list): the task list tool answers with the list as it stands** (#5643)
+- **feat(task-list): remind a Stop with open tasks behind OMC_TASK_LIST_STOP** (#5650)
+- **feat(task-list): native start notice names the host task tool; SessionStart records the session model** (#5628)
+
+### New Features
+
+- **feat(ultragoal): bind reviewer verdicts to the committed tree for the strict final gate** (#5632)
+- **feat(provider): account command for listing, session pins, resets and terminal-only add and remove** (#5640)
+- **feat(task-list): the task list tool answers with the list as it stands** (#5643)
+- **feat(task-list): remind a Stop with open tasks behind OMC_TASK_LIST_STOP** (#5650)
+- **feat(task-list): native start notice names the host task tool; SessionStart records the session model** (#5628)
+- **feat(hooks): add role Bash guard with read-only and verify profiles** (#5619)
+
+### Stats
+
+- **6 PRs merged** | **6 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
 # oh-my-claudecode v5.18.0: omc tasks starts,, list the workspace, gateway account pool
 
 ## Release Notes
