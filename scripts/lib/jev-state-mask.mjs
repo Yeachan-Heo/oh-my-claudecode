@@ -51,7 +51,7 @@ const COMPACTION_SECRET_PATH = new RegExp([
   `${boundedBefore('netrc', `${SECRET_NAME}{0,80}[._]`)}${String.raw`\b`}`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
-  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX, SECRET_ENV)}${SECRET_ENV}`,
+  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX)}${SECRET_ENV}`,
 ].join('|'), 'i');
 
 // More general secret paths than the compaction module knows, for the state of every point (the compaction
