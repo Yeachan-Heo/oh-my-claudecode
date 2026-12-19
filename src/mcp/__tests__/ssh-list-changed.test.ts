@@ -1,7 +1,7 @@
 /**
  * ListTools reads a tool's description on each request when the tool has `describe`. With the ssh group on, the
- * standalone server declares listChanged and tells the client when the host registry changes, so the next ListTools
- * shows the new hosts. With the group off it declares nothing and watches nothing.
+ * standalone server declares listChanged and tells the client when either host registry file changes, so the next
+ * ListTools shows the new hosts. With the group off it declares nothing and ssh_exec is not listed.
  */
 import { execFileSync, spawn, type ChildProcess } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
@@ -78,6 +78,11 @@ class ServerClient {
     this.child.stdin?.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
   }
 
+  /** How many messages with this method the server has sent so far. */
+  count(method: string): number {
+    return this.messages.filter((message) => message.method === method).length;
+  }
+
   async waitFor(predicate: (message: Message) => boolean, timeoutMs = 60_000): Promise<Message> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -146,6 +151,17 @@ describe('standalone server with the ssh group', () => {
     const after = await client.listTools(3);
     const sshAfter = after.find((tool) => tool.name === 'ssh_exec');
     expect(sshAfter?.description).toContain('- prod (example.com) | unknown');
+
+    // The project registry is watched too: a second notification follows a change to it.
+    const notificationsBefore = client.count('notifications/tools/list_changed');
+    mkdirSync(join(repo, '.omc'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'ssh-hosts.json'), JSON.stringify([{ name: 'staging', host: 'staging.example.com' }]));
+    await client.waitFor(() => (client?.count('notifications/tools/list_changed') ?? 0) > notificationsBefore);
+
+    const final = await client.listTools(4);
+    const sshFinal = final.find((tool) => tool.name === 'ssh_exec');
+    expect(sshFinal?.description).toContain('- prod (example.com) | unknown');
+    expect(sshFinal?.description).toContain('- staging (staging.example.com) | unknown [project]');
   }, 150_000);
 });
 
