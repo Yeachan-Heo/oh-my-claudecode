@@ -61,7 +61,7 @@ describe('omc-doctor cache commands: occupancy records', { timeout: 120_000 }, (
   test('the doctor tells a record of another place from a local one exactly as the helper of the runtime does', () => {
     const lib = readFileSync(path.join(ROOT, 'scripts', 'lib', 'cache-occupancy.mjs'), 'utf8');
     const libSource = lib.slice(lib.indexOf('function machineId()'), lib.indexOf('function alive(')).replace('export function', 'function');
-    const doctorSource = scriptText.slice(scriptText.indexOf('const machineId = '), scriptText.indexOf('// A record is ignored only when')).replace(/^const (\w+) = /gm, 'var $1 = ');
+    const doctorSource = scriptText.slice(scriptText.indexOf('const machineId = '), scriptText.indexOf('// A local record is ignored only when')).replace(/^const (\w+) = /gm, 'var $1 = ');
     const records = [{}, { host: '' }, { host: 5 }, { host: null }, { host: 'machine-a' }, { host: 'machine-a|pid:[1]' }, { host: 'machine-a|id-1|pid:[1]' }, { host: 'machine-a|id-2|pid:[1]' }, { host: 'machine-a|id-1|' }, { host: 'machine-a||' }, { host: 'machine-b|id-1|pid:[2]' }, { host: 'machine-b||pid:[2]' }, { host: 'machine-a|Windows_NT:GUID-1|' }, { host: 'machine-a|Darwin:UUID-1|' }, { host: 'id-1|pid:[1]' }, { host: 'id-2|pid:[1]' }, { host: 'id-1|' }, { host: '|' }, { host: 'Windows_NT:GUID-1|' }, { host: 'Darwin:UUID-1|' }, undefined];
     // The machine id comes from the first readable of two files; on Windows and macOS from the one program that names the machine; where nothing names it the machine is unknown.
     const worlds: World[] = [
@@ -92,7 +92,7 @@ describe('omc-doctor cache commands: occupancy records', { timeout: 120_000 }, (
   test('a record of a machine with the same host name but another machine id is foreign, and a machine nothing names has only foreign records, in the runtime helper and in the doctor', () => {
     const lib = readFileSync(path.join(ROOT, 'scripts', 'lib', 'cache-occupancy.mjs'), 'utf8');
     const libSource = lib.slice(lib.indexOf('function machineId()'), lib.indexOf('function alive(')).replace('export function', 'function');
-    const doctorSource = scriptText.slice(scriptText.indexOf('const machineId = '), scriptText.indexOf('// A record is ignored only when')).replace(/^const (\w+) = /gm, 'var $1 = ');
+    const doctorSource = scriptText.slice(scriptText.indexOf('const machineId = '), scriptText.indexOf('// A local record is ignored only when')).replace(/^const (\w+) = /gm, 'var $1 = ');
     const base = { host: 'build-host', files: {}, namespace: 'pid:[4026531836]' };
     const linux = (id: string): World => ({ ...base, kind: 'Linux', files: { '/etc/machine-id': `${id}\n` } });
     const windows = (id: string | null): World => ({ ...base, kind: 'Windows_NT', program: id ? windowsAnswer(id) : { status: 1, stdout: '' } });
@@ -137,7 +137,7 @@ describe('omc-doctor cache commands: occupancy records', { timeout: 120_000 }, (
   test('the place of a machine does not change with its host name, in the runtime helper and in the doctor', () => {
     const lib = readFileSync(path.join(ROOT, 'scripts', 'lib', 'cache-occupancy.mjs'), 'utf8');
     const libSource = lib.slice(lib.indexOf('function machineId()'), lib.indexOf('function alive(')).replace('export function', 'function');
-    const doctorSource = scriptText.slice(scriptText.indexOf('const machineId = '), scriptText.indexOf('// A record is ignored only when')).replace(/^const (\w+) = /gm, 'var $1 = ');
+    const doctorSource = scriptText.slice(scriptText.indexOf('const machineId = '), scriptText.indexOf('// A local record is ignored only when')).replace(/^const (\w+) = /gm, 'var $1 = ');
     const named = (host: string, world: Omit<World, 'host'>): World => ({ ...world, host });
     const worlds: Array<[string, Omit<World, 'host'>]> = [
       ['a machine id file and a PID namespace', { files: { '/etc/machine-id': 'id-1\n' }, namespace: 'pid:[1]', kind: 'Linux' }],
