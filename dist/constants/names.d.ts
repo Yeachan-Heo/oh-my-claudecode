@@ -18,6 +18,7 @@ export declare const TOOL_CATEGORIES: {
     readonly DEEPINIT: "deepinit";
     readonly WIKI: "wiki";
     readonly TASK_LIST: "task-list";
+    readonly AGENT_RESULT: "agent-result";
     readonly SQLITE: "sqlite";
     readonly MERMAID: "mermaid";
     readonly ARCHIVE: "archive";

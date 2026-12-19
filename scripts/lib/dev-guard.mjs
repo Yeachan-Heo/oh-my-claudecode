@@ -31,7 +31,7 @@
 
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import { posix } from 'node:path';
-import { tokenizeBash } from './shell-checks.mjs'; // import cycle: tokenizeBash is only called at run time, never while the modules load
+import { tokenizeBash } from './shell-parse.mjs';
 import { DEV_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 
 export const DEV_GUARD_CLASS = 'dev-path';
@@ -223,7 +223,7 @@ const envSplitText = (text) => text.replace(/\\(.)/gs, (pair, c) => (c === '_' ?
 // [name, ...args] without leading keywords, assignments and wrappers: { name, args, xargs, replace }, or null when nothing is left.
 // xargs: the command is fed by a pipe; replace: the replace string of xargs -I, -i or --replace. env -S TEXT is a command line of its own: it
 // comes back as eval with TEXT followed by the remaining arguments, but when TEXT starts with an option or with time (a program to env) its words go through env's options again.
-function devUnwrap(values, keywords = new Set()) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline
+export function devUnwrap(values, keywords = new Set()) { // keywords: indexes of the words that are a plain unquoted time at the start of a pipeline
   let at = 0;
   let keyword = true; // still at the start of the command, where time is the keyword of the shell (only -p and -- follow it)
   let xargs = false;
@@ -285,7 +285,7 @@ function devUnwrap(values, keywords = new Set()) { // keywords: indexes of the w
   }
 }
 
-function sedInPlaceFiles(args) {
+export function sedInPlaceFiles(args) {
   let inPlace = false;
   let scripted = false;
   let literal = false;
@@ -311,7 +311,7 @@ function sedInPlaceFiles(args) {
   return inPlace ? (scripted ? operands : operands.slice(1)) : [];
 }
 
-function perlInPlaceFiles(args) {
+export function perlInPlaceFiles(args) {
   let inPlace = false;
   let scripted = false;
   let literal = false;
@@ -335,7 +335,7 @@ function perlInPlaceFiles(args) {
 // (each pair is [option, value, index of the word that holds the option]; shortValue: letters; longValue: names or a predicate; shortAttached: letters with an optional argument, which is only ever attached, so
 // the rest of the cluster after them is their value and not further options). Under- or over-consuming a value only matters when it hides or
 // shows a /dev path.
-function parseGetopt(args, shortValue = '', longValue = [], shortAttached = '') {
+export function parseGetopt(args, shortValue = '', longValue = [], shortAttached = '') {
   const shorts = [];
   const longs = [];
   const operands = [];
