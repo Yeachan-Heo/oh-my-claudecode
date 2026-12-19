@@ -17,18 +17,18 @@ Score an artifact against a rubric profile snapshotted at the first scoring call
 ## Arguments
 
 - `<artifact-path>`: the artifact to refine. The original is never overwritten.
-- `--profile`: `plan`, `code-change`, `prose-proposal`, `visual-artifact`, `general-artifact` or `prd`. When omitted, pick the profile that matches the artifact and say which one you picked.
+- `--profile`: `plan`, `code-change`, `prose-proposal`, `visual-artifact`, `general-artifact` or `prd`. When omitted, pick the profile that matches the artifact and say which one you picked. The `prd` profile scores the four PRD categories only; the sub-checks of `prd-score` are not used.
 - `--max-rounds N`: fix rounds, 1 to 5. Default 5.
 
-Run state lives in `.omc/artifacts/refine/<slug>-<timestamp>/`: `rubric.json`, `rubric.lock`, `guards.md`, one `round-N/` copy per round and `report.md`.
+Run state lives in `.omc/artifacts/refine/<slug>-<timestamp>/`: `rubric.json`, `rubric.lock`, `anchors.md`, `guards.md`, one `round-N/` copy per round and `report.md`.
 
 ## Steps
 
-**0. Profile.** Pick the profile. Its criteria and weights are fixed in `references/rubrics.json`, and the script scores exactly those criteria under their shipped names. The script cannot take a new, renamed, removed or reordered criterion, and it refuses a score list that does not have one entry per criterion. Write one artifact-specific anchor per criterion for each score level. The critic uses the anchors; the script does not read them. Do not change the anchors after seeing a score.
+**0. Profile.** Pick the profile. Its criteria and weights are fixed in `references/rubrics.json`, and the script scores exactly those criteria under their shipped names. The script cannot take a new, renamed, removed or reordered criterion, and it refuses a score list that does not have one entry per criterion. Create the run directory and write `anchors.md` there before any score: one artifact-specific anchor per criterion for each score level from 0 to 4. The critic uses the anchors; the script does not read them. Do not change `anchors.md` after seeing a score.
 
 **1. Guards before the baseline.** Choose the checks that can really run: the repository's tests, link checks, rendering at desktop and narrow width, or a user-supplied acceptance command. Record in `guards.md` what was actually run and its result. A missing tool or unavailable source is `unverified`, never `pass`. Label human or model judgments as such.
 
-**2. Baseline score.** Spawn a fresh `oh-my-claudecode:critic` through Task. It gets no history from earlier rounds. It scores each criterion from 0 to 4 with evidence against the anchors, and writes `null` for a criterion it cannot check. Then run the script. Its first call writes `rubric.json` and `rubric.lock`, a snapshot of the shipped profile; a later call whose profile differs exits 4. The lock covers only the profile; anchors and scores are not locked:
+**2. Baseline score.** Spawn a fresh `oh-my-claudecode:critic` through Task. It gets no history from earlier rounds. Give it the artifact, the path to `anchors.md`, and the criterion names in order, read from `references/rubrics.json` for the chosen profile. It scores each criterion from 0 to 4 with evidence against the anchors, and writes `null` for a criterion it cannot check. Build `--scores` in that same order, then run the script. Its first call writes `rubric.json` and `rubric.lock`, a snapshot of the shipped profile; a later call whose profile differs exits 4. The lock covers only the profile; anchors and scores are not locked:
 
 ```
 node "${CLAUDE_PLUGIN_ROOT}/scripts/rubric-score.mjs" --run-dir <run-dir> --profile <profile> --scores '<json array, one entry per criterion>'
@@ -38,7 +38,7 @@ Exit 0 means scored. Exit 1 is an unexpected failure, such as an unwritable run 
 
 **3. Fix the lowest criterion.** `oh-my-claudecode:executor` works on a copy in `round-N/`. It changes only what the lowest-scored criterion needs, starting with any criterion below 3. The copy is the only thing it edits.
 
-**4. Re-score.** Spawn a fresh critic again with the same profile, score the copy, and run the script with the same `--run-dir`. Then go back to step 3 unless a stop rule fires.
+**4. Re-score.** Spawn a fresh critic again with the same profile, the same `anchors.md` path and the criterion names in order, score the copy, and run the script with the same `--run-dir`. Then go back to step 3 unless a stop rule fires.
 
 ## Stop rules
 

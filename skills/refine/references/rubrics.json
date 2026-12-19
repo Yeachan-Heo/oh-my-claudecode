@@ -1,5 +1,5 @@
 {
-  "source": "claude-octopus config/refinement-rubrics.md (MIT); PRD categories and subcriteria from claude-octopus commands/prd-score.md (MIT)",
+  "source": "claude-octopus config/refinement-rubrics.md (MIT); PRD categories from claude-octopus commands/prd-score.md (MIT)",
   "scale": { "min": 0, "max": 4 },
   "criterionMinimum": 3,
   "aggregateTarget": 95,
@@ -47,45 +47,10 @@
     },
     "prd": {
       "criteria": [
-        {
-          "name": "AI-specific optimization",
-          "weight": 25,
-          "subcriteria": [
-            { "name": "Sequential Phases", "points": 10 },
-            { "name": "Explicit Non-Goals", "points": 8 },
-            { "name": "Structured Format", "points": 7 }
-          ]
-        },
-        {
-          "name": "Traditional PRD core",
-          "weight": 25,
-          "subcriteria": [
-            { "name": "Problem Statement", "points": 7 },
-            { "name": "Goals & Metrics", "points": 8 },
-            { "name": "User Personas", "points": 5 },
-            { "name": "Technical Specs", "points": 5 }
-          ]
-        },
-        {
-          "name": "Implementation clarity",
-          "weight": 30,
-          "subcriteria": [
-            { "name": "Functional Requirements", "points": 10 },
-            { "name": "Non-Functional Requirements", "points": 5 },
-            { "name": "Architecture", "points": 10 },
-            { "name": "Phased Implementation", "points": 5 }
-          ]
-        },
-        {
-          "name": "Completeness",
-          "weight": 20,
-          "subcriteria": [
-            { "name": "Risk Assessment", "points": 5 },
-            { "name": "Dependencies", "points": 3 },
-            { "name": "Examples", "points": 7 },
-            { "name": "Documentation Quality", "points": 5 }
-          ]
-        }
+        { "name": "AI-specific optimization", "weight": 25 },
+        { "name": "Traditional PRD core", "weight": 25 },
+        { "name": "Implementation clarity", "weight": 30 },
+        { "name": "Completeness", "weight": 20 }
       ]
     }
   }
