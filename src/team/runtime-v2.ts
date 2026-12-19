@@ -2840,28 +2840,30 @@ function recoveryDescriptorError(
 
 /**
  * Stops a recovery pane that this attempt split or adopted but cannot give a context. The split marker is cleared only
- * when the pane is proven dead; otherwise it stays, so the unverified pane remains recorded.
+ * when the pane is proven dead; otherwise it stays, so the unverified pane remains recorded. Returns whether the pane is
+ * proven dead.
  */
 async function discardRecoveryPane(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
   ownership: WorkerPaneOwnership,
   paneAttemptId: string,
-): Promise<void> {
+): Promise<boolean> {
   await killOwnedWorkerPane(ownership).catch(() => undefined);
   const liveness = await getOwnedWorkerLiveness(ownership).catch(
     () => "unknown" as const,
   );
-  // RED MUTATION: the split marker is never cleared, so the adopted-pane test must fail.
-  if (liveness === "dead" && false)
-    await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
+  if (liveness !== "dead") return false;
+  await clearRecoveryPaneSplit(input, recoveryId, paneAttemptId);
+  return true;
 }
 
 /**
- * Ends an adopted recovery pane whose binary fails attestation: no context will reach it, so it is stopped instead of
- * being left without an owner. Only this refusal stops a pane; every other descriptor failure leaves it as it was.
+ * Ends a recovery pane whose binary fails attestation: no context will reach it, so it is stopped instead of being left
+ * without an owner. Only this refusal stops a pane; every other descriptor failure leaves it as it was. A stop that is
+ * not proven is a transient cleanup failure, so the recovery is retried and the pane stays recorded.
  */
-async function refuseAdoptedRecoveryPane(
+async function refuseRecoveryPane(
   instance: TeamInstanceBinding,
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
@@ -2869,10 +2871,16 @@ async function refuseAdoptedRecoveryPane(
   paneAttemptId: string,
   error: unknown,
 ): Promise<RecoverDeadWorkerV2Error> {
-  await withTeamInstanceLifecycleLock(instance.cwd, instance.team_name, async () => {
-    await assertTeamInstanceUnderLock(instance);
-    await discardRecoveryPane(input, recoveryId, ownership, paneAttemptId);
-  });
+  const stopped = await withTeamInstanceLifecycleLock(
+    instance.cwd,
+    instance.team_name,
+    async () => {
+      await assertTeamInstanceUnderLock(instance);
+      return discardRecoveryPane(input, recoveryId, ownership, paneAttemptId);
+    },
+  );
+  if (!stopped) return "worker_cleanup_incomplete";
+  pendingRecoveryPanes.delete(recoveryId);
   return recoveryDescriptorError(error);
 }
 
@@ -5164,7 +5172,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               } catch (error) {
                 return {
                   ok: false,
-                  error: await refuseAdoptedRecoveryPane(
+                  error: await refuseRecoveryPane(
                     instance,
                     input,
                     sagaInput.recoveryId,
@@ -5289,7 +5297,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             } catch (error) {
               return {
                 ok: false,
-                error: await refuseAdoptedRecoveryPane(
+                error: await refuseRecoveryPane(
                   instance,
                   input,
                   sagaInput.recoveryId,
@@ -5646,6 +5654,23 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             committed: false,
           };
         } catch (error) {
+          // Refused before the provider spawn, so the split pane is empty: it is stopped the way the other refusals stop theirs.
+          if (
+            error instanceof Error &&
+            error.message.startsWith("worker_binary_attestation_failed:")
+          ) {
+            return {
+              ok: false,
+              error: await refuseRecoveryPane(
+                instance,
+                input,
+                sagaInput.recoveryId,
+                pending.ownership,
+                paneAttemptId,
+                error,
+              ),
+            };
+          }
           await withTeamInstanceLifecycleLock(
             instance.cwd,
             instance.team_name,
