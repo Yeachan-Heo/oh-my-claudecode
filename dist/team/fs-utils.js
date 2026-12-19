@@ -6,8 +6,9 @@
  * All directory creates default to 0o700 (owner-only access).
  * Atomic writes use PID+timestamp temp files to prevent collisions.
  */
-import { writeFileSync, existsSync, mkdirSync, renameSync, realpathSync } from 'fs';
-import { dirname, resolve, relative, basename, join } from 'path';
+import { writeFileSync, existsSync, mkdirSync, renameSync } from 'fs';
+import { dirname, resolve, relative } from 'path';
+import { safeRealpath } from '../lib/safe-realpath.js';
 /** Atomic write: write JSON to temp file with permissions, then rename (prevents corruption on crash) */
 export function atomicWriteJson(filePath, data, mode = 0o600) {
     const dir = dirname(filePath);
@@ -21,32 +22,6 @@ export function atomicWriteJson(filePath, data, mode = 0o600) {
 export function ensureDirWithMode(dirPath, mode = 0o700) {
     if (!existsSync(dirPath))
         mkdirSync(dirPath, { recursive: true, mode });
-}
-/** Resolve a path through symlinks where possible, falling back to resolve for non-existent paths.
- *  Walks up the directory tree to the nearest existing ancestor, resolves it via realpathSync,
- *  then re-appends all non-existent segments. This handles macOS symlinks like /var -> /private/var
- *  consistently regardless of how many intermediate directories are missing. */
-function safeRealpath(p) {
-    try {
-        return realpathSync(p);
-    }
-    catch {
-        const segments = [];
-        let current = resolve(p);
-        while (!existsSync(current)) {
-            segments.unshift(basename(current));
-            const parent = dirname(current);
-            if (parent === current)
-                break; // filesystem root
-            current = parent;
-        }
-        try {
-            return join(realpathSync(current), ...segments);
-        }
-        catch {
-            return resolve(p);
-        }
-    }
 }
 /** Validate that a resolved path is under the expected base directory. Throws if not.
  *  Uses realpathSync to resolve symlinks, preventing symlink-based escapes. */

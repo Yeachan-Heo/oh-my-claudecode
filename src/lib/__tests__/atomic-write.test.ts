@@ -4,8 +4,11 @@ import type { FileHandle } from 'fs/promises';
 
 import {
   chmodSync,
+  closeSync,
   existsSync,
+  fstatSync,
   linkSync,
+  openSync,
   mkdtempSync,
   mkdirSync,
   readdirSync,
@@ -13,6 +16,7 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'fs';
 import { join } from 'path';
@@ -23,6 +27,40 @@ import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { acquireStateFileLockAtPathSync, getStateFileLockFailureKind, releaseStateFileLockSync, withStateFileLockAtPathSync, withStateFileLockSync } from '../../../scripts/lib/atomic-write.mjs';
 
 import { tmpdir } from 'os';
+
+const fsSyncControl = vi.hoisted(() => ({
+  accessDenied: false,
+  // Refuse renames of temporary files, as Windows does for a file another process holds open.
+  renameBusy: false,
+  // Fail the next positional or sequential write once.
+  failNextWrite: false,
+}));
+
+vi.mock('fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    accessSync: (...args: Parameters<typeof actual.accessSync>) => {
+      if (fsSyncControl.accessDenied) {
+        throw Object.assign(new Error(`EACCES: permission denied, access '${String(args[0])}'`), { code: 'EACCES' });
+      }
+      return actual.accessSync(...args);
+    },
+    renameSync: (...args: Parameters<typeof actual.renameSync>) => {
+      if (fsSyncControl.renameBusy && String(args[0]).includes('.tmp.')) {
+        throw Object.assign(new Error(`EBUSY: resource busy or locked, rename '${String(args[0])}'`), { code: 'EBUSY' });
+      }
+      return actual.renameSync(...args);
+    },
+    writeSync: (...args: Parameters<typeof actual.writeSync>) => {
+      if (fsSyncControl.failNextWrite) {
+        fsSyncControl.failNextWrite = false;
+        throw Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO' });
+      }
+      return actual.writeSync(...args);
+    },
+  };
+});
 
 const fsPromisesControl = vi.hoisted(() => ({
   renameHook: undefined as undefined | ((from: string | URL, to: string | URL) => Promise<void>),
@@ -52,6 +90,7 @@ vi.mock('fs/promises', async importOriginal => {
 });
 
 import {
+  atomicReplaceUserFileSync,
   atomicWriteBatchSync,
   atomicWriteFileSync,
   atomicWriteJson,
@@ -798,6 +837,207 @@ describe('atomicWriteJson', () => {
       expect(getStateFileLockFailureKind()).toBe('unverifiable');
     } finally {
       errorSpy.mockRestore();
+    }
+  });
+});
+
+function userFileSnapshot(filePath: string) {
+  const fd = openSync(filePath, 'r');
+  try {
+    const stats = fstatSync(fd, { bigint: true });
+    return { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+describe('atomicReplaceUserFileSync', () => {
+  const directories: string[] = [];
+
+  afterEach(() => {
+    fsSyncControl.accessDenied = false;
+    fsSyncControl.renameBusy = false;
+    fsSyncControl.failNextWrite = false;
+    for (const directory of directories.splice(0)) {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  const makeDirectory = (name: string): string => {
+    const directory = mkdtempSync(join(tmpdir(), `atomic-replace-${name}-`));
+    directories.push(directory);
+    return directory;
+  };
+
+  const leftovers = (directory: string): string[] =>
+    readdirSync(directory).filter(name => name.includes('.tmp.') || name.includes('.rollback.'));
+
+  it('keeps the mode of the replaced file and writes the new content', () => {
+    const directory = makeDirectory('mode');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    chmodSync(filePath, 0o644);
+    const expected = userFileSnapshot(filePath);
+
+    atomicReplaceUserFileSync(filePath, 'new\n', expected);
+
+    expect(readFileSync(filePath, 'utf8')).toBe('new\n');
+    expect(statSync(filePath).mode & 0o777).toBe(0o644);
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('refuses a target with other hard links and leaves both names unchanged', () => {
+    const directory = makeDirectory('nlink');
+    const filePath = join(directory, 'a.ts');
+    const other = join(directory, 'b.ts');
+    writeFileSync(filePath, 'old\n');
+    linkSync(filePath, other);
+    const expected = userFileSnapshot(filePath);
+
+    expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow(/hard links/);
+
+    expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    expect(readFileSync(other, 'utf8')).toBe('old\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('refuses a target replaced after it was read, before anything is written', () => {
+    const directory = makeDirectory('replaced');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    // Keep the old inode alive so the replacement cannot reuse its number.
+    const keep = openSync(filePath, 'r');
+    try {
+      unlinkSync(filePath);
+      writeFileSync(filePath, 'foreign\n');
+      expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('target was replaced');
+    } finally {
+      closeSync(keep);
+    }
+
+    expect(readFileSync(filePath, 'utf8')).toBe('foreign\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('refuses a target replaced after the checks, at the rename boundary', () => {
+    const directory = makeDirectory('recheck');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+
+    expect(() =>
+      atomicReplaceUserFileSync(filePath, 'new\n', expected, {
+        beforeTargetRecheck: () => {
+          unlinkSync(filePath);
+          writeFileSync(filePath, 'foreign\n');
+        },
+      }),
+    ).toThrow('target was replaced');
+
+    expect(readFileSync(filePath, 'utf8')).toBe('foreign\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('refuses a target whose content changed after it was read', () => {
+    const directory = makeDirectory('modified');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    writeFileSync(filePath, 'changed by another writer\n');
+    // Force a different mtime so the check cannot pass by timing luck.
+    const later = new Date(Date.now() + 5000);
+    utimesSync(filePath, later, later);
+
+    expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('modified after it was read');
+    expect(readFileSync(filePath, 'utf8')).toBe('changed by another writer\n');
+  });
+
+  it('refuses a target without write access, even when the process may write anyway', () => {
+    const directory = makeDirectory('access');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.accessDenied = true;
+
+    expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('target is not writable');
+
+    fsSyncControl.accessDenied = false;
+    expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  const withPlatform = <T>(platform: string, run: () => T): T => {
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { configurable: true, value: platform });
+    try {
+      return run();
+    } finally {
+      Object.defineProperty(process, 'platform', { configurable: true, value: originalPlatform });
+    }
+  };
+
+  it('writes in place on Windows when the rename is refused, and reports the fallback', () => {
+    const directory = makeDirectory('fallback');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.renameBusy = true;
+
+    const result = withPlatform('win32', () => atomicReplaceUserFileSync(filePath, 'new\n', expected));
+
+    expect(result).toEqual({ fallback: true });
+    expect(readFileSync(filePath, 'utf8')).toBe('new\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('restores the previous content when the in-place write fails on Windows', () => {
+    const directory = makeDirectory('restore');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.renameBusy = true;
+
+    expect(() =>
+      withPlatform('win32', () =>
+        atomicReplaceUserFileSync(filePath, 'new\n', expected, {
+          // Runs after the temporary file is written, so the next write is the in-place one.
+          beforeTargetRecheck: () => {
+            fsSyncControl.failNextWrite = true;
+          },
+        }),
+      ),
+    ).toThrow('EIO');
+
+    expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it('does not fall back outside Windows: a refused rename throws and leaves the file unchanged', () => {
+    const directory = makeDirectory('no-fallback');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    const expected = userFileSnapshot(filePath);
+    fsSyncControl.renameBusy = true;
+
+    expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('EBUSY');
+
+    expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    expect(leftovers(directory)).toEqual([]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('refuses a read-only file in a writable directory', () => {
+    const directory = makeDirectory('readonly');
+    const filePath = join(directory, 'a.ts');
+    writeFileSync(filePath, 'old\n');
+    chmodSync(filePath, 0o444);
+    const expected = userFileSnapshot(filePath);
+
+    try {
+      expect(() => atomicReplaceUserFileSync(filePath, 'new\n', expected)).toThrow('target is not writable');
+      expect(readFileSync(filePath, 'utf8')).toBe('old\n');
+    } finally {
+      chmodSync(filePath, 0o644);
     }
   });
 });

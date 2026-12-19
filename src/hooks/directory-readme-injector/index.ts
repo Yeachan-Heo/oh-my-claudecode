@@ -9,14 +9,15 @@
  */
 
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   loadInjectedPaths,
   saveInjectedPaths,
   clearInjectedPaths,
 } from './storage.js';
-import { CONTEXT_FILENAMES, TRACKED_TOOLS } from './constants.js';
+import { AGENTS_FILENAME, CONTEXT_FILENAMES, TRACKED_TOOLS } from './constants.js';
 import { packContext } from '../context-limit-notice.js';
+import { isNativeDedupeEnabled, loadInstructionsLoadedRealPaths } from '../rules-injector/instructions-loaded.js';
 
 // Re-export submodules
 export * from './types.js';
@@ -182,11 +183,14 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
 
     const dir = dirname(resolved);
     const cache = getSessionCache(sessionID);
+    const nativeRealPaths = isNativeDedupeEnabled() ? loadInstructionsLoadedRealPaths(sessionID) : new Set<string>();
     const entries = [];
     for (const contextPath of findContextFilesUp(dir)) {
       // Track by full file path to allow both README.md and AGENTS.md
       // from the same directory to be independently injected
       if (cache.has(contextPath)) continue;
+      // Claude Code reads AGENTS.md natively; its load is in the journal, so the copy is not injected again.
+      if (basename(contextPath) === AGENTS_FILENAME && nativeRealPaths.has(safeRealpath(contextPath))) continue;
 
       try {
         const content = readFileSync(contextPath, 'utf-8');

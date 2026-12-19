@@ -118,4 +118,5 @@ export declare function ralphVerify(options: {
     session?: string;
     writeBaseline?: boolean;
     timeoutMs?: number;
+    fresh?: boolean;
 }, directory?: string, now?: Date): number;

@@ -1083,6 +1083,7 @@ sessionCmd
     .option('-s, --session <id>', 'Restrict search to a specific session id')
     .option('--since <duration|date>', 'Only include matches since a duration (e.g. 7d, 24h) or absolute date')
     .option('--project <scope>', 'Project scope. Defaults to current project. Use "all" to search all local projects')
+    .option('--workspace-only', 'Search only the active workspace history without parent or legacy fallback')
     .option('--json', 'Output results as JSON')
     .option('--case-sensitive', 'Match query case-sensitively')
     .option('--context <chars>', 'Approximate snippet context on each side of a match', integerOption(0), 120)
@@ -1096,6 +1097,7 @@ sessionCmd
         caseSensitive: options.caseSensitive,
         context: options.context,
         workingDirectory: process.cwd(),
+        workspaceOnly: options.workspaceOnly,
     });
 });
 sessionCmd
@@ -1410,6 +1412,22 @@ program
     const lines = renderMissionBoard(state, config);
     console.log(lines.length > 0 ? lines.join('\n') : '(no active missions)');
 });
+program
+    .command('tasks [words...]')
+    .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file] (opt-in: OMC_TASK_LIST=1)')
+    .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
+    .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
+    .option('--json', 'Print the lists as JSON')
+    .action(async (words, options) => {
+    const { tasksCommand } = await import('./commands/tasks.js');
+    const result = await tasksCommand(words, {
+        session: options.session,
+        agent: options.agent,
+        json: options.json ?? false,
+    });
+    console.log(result.stdout);
+    process.exitCode = result.code;
+});
 /**
  * Team command - CLI API for team worker lifecycle operations
  * Exposes OMC's `omc team api` interface.
@@ -1462,7 +1480,7 @@ program
  * Writes plan/ledger artifacts under .omc/ultragoal/ and prints model-facing
  * handoff text that tells the active Claude agent when to invoke /goal,
  * checkpoint progress, and gate final completion behind ai-slop-cleaner +
- * verification + $code-review evidence. The shell cannot mutate the Claude
+ * verification + final review evidence. The shell cannot mutate the Claude
  * session /goal directive; this command only persists durable state.
  */
 program

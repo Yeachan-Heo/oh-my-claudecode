@@ -253,12 +253,12 @@ Why good: Generic criteria replaced with specific, testable criteria.
 Correct parallel delegation:
 ```
 
-Task(subagent_type="oh-my-claudecode:executor", model="haiku", prompt="Add type export for UserConfig")
-Task(subagent_type="oh-my-claudecode:executor", model="sonnet", prompt="Implement the caching layer for API responses")
-Task(subagent_type="oh-my-claudecode:executor", model="opus", prompt="Refactor auth module to support OAuth2 flow")
+Task(subagent_type="oh-my-claudecode:executor", model="haiku", prompt="Add type export for UserConfig. verification: parent")
+Task(subagent_type="oh-my-claudecode:executor", model="sonnet", prompt="Implement the caching layer for API responses. verification: parent")
+Task(subagent_type="oh-my-claudecode:executor", model="opus", prompt="Refactor auth module to support OAuth2 flow. verification: parent")
 
 ```
-Why good: Three independent tasks fired simultaneously at appropriate tiers.
+Why good: Three independent tasks fired simultaneously at appropriate tiers. They share one tree, so each carries `verification: parent`; the parent runs the build and tests once after all three return.
 </Good>
 
 <Good>

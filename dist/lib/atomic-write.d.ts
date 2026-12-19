@@ -21,7 +21,10 @@ export interface AtomicWriteOperations {
 export declare function ensureDirSync(dir: string): void;
 /** Optional hooks used by ownership-fenced publishers at the rename boundary. */
 export interface AtomicWriteHooks {
-    readonly beforeRename?: () => void;
+    readonly beforeRename?: (ctx: {
+        fd: number;
+        tempPath: string;
+    }) => void;
     readonly afterRename?: () => void;
 }
 /**
@@ -80,6 +83,28 @@ export declare function atomicWriteSync(filePath: string, content: string, hooks
  * @throws Error if write operation fails
  */
 export declare function atomicWriteFileSync(filePath: string, content: string | Uint8Array, hooks?: AtomicWriteHooks, operations?: AtomicWriteOperations): void;
+/** Identity of a user file as it was read, from `fstat` of the open descriptor with BigInt fields. */
+export interface UserFileSnapshot {
+    readonly dev: bigint;
+    readonly ino: bigint;
+    readonly mtimeMs: bigint;
+}
+/** Test seam for races between the pre-publication checks and the rename. */
+export interface UserFileReplaceTestHooks {
+    readonly beforeTargetRecheck?: () => void;
+}
+/**
+ * Replace the content of an existing user file, keeping its mode and owner.
+ * Refuses a target that is not a regular file, that is not writable, that has
+ * other hard links (the rename would split them), or that was replaced or
+ * modified after `expected` was read.
+ *
+ * Returns `{ fallback: true }` when Windows refused the rename and the content
+ * was written into the existing file instead; that path is not atomic.
+ */
+export declare function atomicReplaceUserFileSync(filePath: string, content: string | Uint8Array, expected: UserFileSnapshot, testHooks?: UserFileReplaceTestHooks): {
+    fallback: boolean;
+};
 /**
  * Write JSON data atomically to a file (synchronous version).
  * Uses temp file + atomic rename pattern with fsync for durability.

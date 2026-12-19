@@ -5,7 +5,6 @@
  *
  * Bundled as CJS via esbuild (scripts/build-runtime-cli.mjs).
  */
-import type { TeamRuntime } from './runtime.js';
 import type { TeamConfig as PersistedTeamConfig } from './types.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 import { type RecoverDeadWorkerOwnerInput } from './runtime-owner-client.js';
@@ -20,7 +19,9 @@ export interface RuntimeWorkerPaneRefresh {
  * Retain startup panes for explicit cleanup, but include committed recovery
  * replacements from the revisioned config before publishing cleanup evidence.
  */
-export declare function refreshRuntimeWorkerPaneIds(runtime: Pick<TeamRuntime, 'workerPaneIds'>, teamName: string, cwd: string, instanceId: string): Promise<RuntimeWorkerPaneRefresh | null>;
+export declare function refreshRuntimeWorkerPaneIds(runtime: {
+    workerPaneIds: string[];
+}, teamName: string, cwd: string, instanceId: string): Promise<RuntimeWorkerPaneRefresh | null>;
 export type AllDeadRecoveryEvidence = 'all_dead' | 'alive' | 'unknown' | 'clear';
 export declare function classifyAllDeadRecoveryEvidence(refresh: RuntimeWorkerPaneRefresh, workers: TeamSnapshotV2['workers'], hasOutstanding: boolean): AllDeadRecoveryEvidence;
 /** Private owner dispatch entry point used by durable recovery admission. */

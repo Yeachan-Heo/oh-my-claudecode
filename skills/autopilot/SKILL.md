@@ -99,7 +99,7 @@ V1 does not support `stageModels`, model routing, provider or role selection; in
    - Executor (Haiku): Simple tasks
    - Executor (Sonnet): Standard tasks
    - Executor (Opus): Complex tasks
-   - Run independent tasks in parallel
+   - Run independent tasks in parallel. Each parallel executor carries `verification: parent` and runs only its own diagnostics and tests; the build and the full test suite run once, in Phase 3.
 
 4. **Phase 3 - QA**: Cycle until all tests pass
    - Build, lint, test, fix failures

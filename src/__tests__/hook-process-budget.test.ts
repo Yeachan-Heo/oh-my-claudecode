@@ -48,7 +48,8 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 1,
-  Stop: 7,
+  InstructionsLoaded: 2,
+  Stop: 9, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   SessionEnd: 1,
 };
 
@@ -62,7 +63,8 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 1,
-  Stop: 9,
+  InstructionsLoaded: 3,
+  Stop: 13, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   SessionEnd: 1,
 };
 

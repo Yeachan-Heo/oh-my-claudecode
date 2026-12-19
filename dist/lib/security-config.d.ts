@@ -8,10 +8,12 @@
  *    - "strict": all security features enabled
  *    - unset/other: per-feature defaults apply
  *
- * 2. Config file (.claude/omc.jsonc or ~/.config/claude-omc/config.jsonc)
- *    security section — granular overrides (highest precedence)
+ * 2. Config files — security section, granular overrides
+ *    - ~/.config/claude-omc/config.jsonc (user): baseline over defaults
+ *    - .claude/omc.jsonc (project): can only tighten the user settings
+ *      (a flag applies only when true; hardMaxIterations only when lower)
  *
- * Precedence: config file > OMC_SECURITY env var > defaults (all off)
+ * Precedence: config files > OMC_SECURITY env var > defaults (all off)
  */
 export interface SecurityConfig {
     /** Restrict ast_grep_search/replace path to project root */

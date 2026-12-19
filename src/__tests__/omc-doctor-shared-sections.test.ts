@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allCommands, bashBlocks, blockOf, codeOf, commands, GUIDE_CALL, GUIDE_GUARD, locateScript, locatorLine, ROOT, runBlock, runCommand, runnable, SCRIPT, scriptSection, scriptText, skillAndGuide, skillText } from './helpers/omc-doctor-cache-fixture.js';
+import { allCommands, bashBlocks, blockOf, codeOf, commands, GUIDE_CALL, GUIDE_GUARD, locateScript, locatorLine, ROOT, runBlock, runCommand, runnable, SCRIPT, scriptSection, scriptText, skillAndGuide, guideSection } from './helpers/omc-doctor-cache-fixture.js';
 import { copyPluginSyncPayload } from '../installer/index.js';
 import { versionCommand } from './helpers/omc-doctor-step1.js';
 
@@ -32,8 +32,8 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     const lookup = locateScript.match(/node -p '[^']+'/g) ?? [];
     expect(lookup).toHaveLength(1);
     const program = lookup.join('');
-    expect(skillText.split(program)).toHaveLength(14); // Eight script blocks and five config blocks.
-    for (const text of [skillText, locateScript]) {
+    expect(skillAndGuide.split(program)).toHaveLength(14); // Eight script blocks and five config blocks.
+    for (const text of [skillAndGuide, locateScript]) {
       expect(text.replaceAll(program, '')).not.toMatch(/\bnode -[pe]\b|\$\(npm /);
     }
     expect(locateScript).toContain('spawnSync("npm root -g",');
@@ -67,7 +67,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
   });
 
   test('each of the eight commands is called once, and the script knows every command the skill calls', () => {
-    const called = [...skillText.matchAll(/^node "\$S" ([a-z0-9-]+)$/gm)].map((match) => match[1]);
+    const called = [...skillAndGuide.matchAll(/^node "\$S" ([a-z0-9-]+)$/gm)].map((match) => match[1]);
     expect([...called].sort()).toEqual([...allCommands].sort());
     const dispatch = scriptSection('dispatch');
     for (const command of called) expect({ command, known: dispatch.includes(command.includes('-') ? `'${command}'` : command) }).toEqual({ command, known: true });
@@ -566,19 +566,16 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
   });
 
   describe('the CLAUDE.md fix and the stated rule', () => {
-    const section = (heading: string) => {
-      const start = skillText.indexOf(`### ${heading}`);
-      return skillText.slice(start, skillText.indexOf('\n### ', start + 1) === -1 ? undefined : skillText.indexOf('\n### ', start + 1));
-    };
+    const section = (name: string) => guideSection(name);
 
     test('the CLAUDE.md fix copies an existing file to a new destination before it writes', () => {
-      const fix = section('Fix: Missing/Outdated CLAUDE.md');
+      const fix = section('fix-missing-claude-md');
       expect(fix).toContain('When that file exists, first copy it (`cp -n -p`) to a new `CLAUDE.md.bak-<UTC time>-<pid>` beside it and write only after the copy succeeded');
       expect(fix).toContain('if it fails, leave CLAUDE.md as it is and say so');
     });
 
     test('the legacy section names the rule once: a destination that does not exist yet, never a fixed .bak name', () => {
-      const text = section('Fix: Legacy Curl-Installed Content');
+      const text = section('fix-legacy-curl-content');
       expect(text).toContain('a reversible move (`mv`) to a sibling backup that does not exist yet, `<name>.bak-<UTC time>-<pid>`, made by `K` below, which stops when that name exists');
       expect(text).toContain('a fixed `.bak` name is replaced or nested into by a second run');
       expect(text).toContain('(`K commands <file>...`)');

@@ -58,6 +58,7 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import {
   teleportCommand,
@@ -1374,6 +1375,18 @@ Examples:
     process.exit(exitCode);
   });
 
+const planCmd = program
+  .command('plan')
+  .description('Plan attestation: record the approved text of a plan file');
+
+planCmd
+  .command('attest <file>')
+  .description('Attest the current text of a plan file (a local record, not a human approval)')
+  .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
+  .action((file: string, options: { checkboxOnly?: boolean }) => {
+    planAttestCommand(file, options);
+  });
+
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
 
@@ -1563,6 +1576,23 @@ program
     const lines = renderMissionBoard(state, config);
 
     console.log(lines.length > 0 ? lines.join('\n') : '(no active missions)');
+  });
+
+program
+  .command('tasks [words...]')
+  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file] (opt-in: OMC_TASK_LIST=1)')
+  .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
+  .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
+  .option('--json', 'Print the lists as JSON')
+  .action(async (words: string[], options) => {
+    const { tasksCommand } = await import('./commands/tasks.js');
+    const result = await tasksCommand(words, {
+      session: options.session,
+      agent: options.agent,
+      json: options.json ?? false,
+    });
+    console.log(result.stdout);
+    process.exitCode = result.code;
   });
 
 /**
