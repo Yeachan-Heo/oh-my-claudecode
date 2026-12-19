@@ -59,7 +59,7 @@ function proposeMerges(root: string): WikiMergeProposal[] {
 
       const na = neighbours.get(a.filename)!;
       const nb = neighbours.get(b.filename)!;
-      // A link between the two candidates is a connection, the same as a shared neighbour: a stub that links to the full page is a merge candidate.
+      // A link between the two candidates connects them as a shared neighbour does: a stub that links to the full page is a candidate.
       const linked = na.has(b.filename);
       const shared = [...na].filter(n => nb.has(n) && n !== a.filename && n !== b.filename).sort();
       if (!linked && na.size > 0 && nb.size > 0 && shared.length === 0) continue;

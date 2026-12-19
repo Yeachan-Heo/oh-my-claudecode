@@ -550,7 +550,8 @@ export const wikiDeleteTool: ToolDefinition<{
         };
       }
       const root = resolved.root;
-      const deleted = deletePage(root, resolvePageReference(root, args.page));
+      const filename = resolvePageReference(root, args.page);
+      const deleted = deletePage(root, filename);
 
       if (!deleted) {
         return {
