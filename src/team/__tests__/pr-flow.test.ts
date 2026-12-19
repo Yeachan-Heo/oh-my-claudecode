@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { executeTeamApiOperation } from '../api-interop.js';
+import { prFlowPublishBase } from '../cli-worker-contract.js';
 import { ensureWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 import { getWorkerEnv, withPrFlowEnv } from '../model-contract.js';
 import { buildV2TaskInstruction, startTeamV2 } from '../runtime-v2.js';
@@ -68,6 +69,27 @@ describe('PR flow: task instruction', () => {
     expect(text).toContain('6. On failure');
   });
 
+  // A task that changed no file has nothing to publish: the step says so, and the completion gate lets it finish without a PR line.
+  it('says that a task which changed no files skips the publication step', () => {
+    expect(build('main')).toContain('a task that changed no files skips this step');
+  });
+
+  // A reviewer judges and does not publish: prFlowPublishBase drops the base for the reviewer roles, so the instruction has no step and no PR line.
+  it('gives a reviewer under the flow no publication step and no PR line', () => {
+    const text = buildV2TaskInstruction(
+      'pr-team',
+      'worker-1',
+      { subject: 'Review', description: 'Read the change.' },
+      '1',
+      'claude',
+      undefined,
+      prFlowPublishBase('critic', 'main'),
+    );
+    expect(text).not.toContain('gh pr create');
+    expect(text).not.toContain('PR: <url>');
+    expect(text).toContain('4. On completion');
+  });
+
   it('keeps the publication step and the PR line out without the flow', () => {
     const text = build();
     expect(text).not.toContain('gh pr create');
@@ -103,10 +125,12 @@ describe('PR flow: worker overlay', () => {
     expect(overlay).toContain('you need it for step 4');
   });
 
-  // A reviewer on Claude gets the publication step too: the step is not limited to the reviewers with a CLI output contract.
-  it('gives a Claude reviewer under the flow the publication step', () => {
-    const overlay = generateWorkerOverlay({ ...baseParams, prFlowBaseBranch: 'main', reviewerRole: true });
-    expect(overlay).toContain('4. **Publish** the branch as a pull request');
+  // A reviewer gets no publication step, whatever its provider: the call site passes prFlowPublishBase's result, which is undefined for it.
+  it('gives a reviewer under the flow no publication step', () => {
+    const overlay = generateWorkerOverlay({ ...baseParams, prFlowBaseBranch: prFlowPublishBase('critic', 'main'), reviewerRole: true });
+    expect(overlay).not.toContain('**Publish**');
+    expect(overlay).not.toContain('gh pr create');
+    expect(overlay).toContain('do NOT exit without step 4');
   });
 
   // The branch name is read from git and pasted into a shell command the worker runs: a name that is not a plain word is quoted.
@@ -259,6 +283,117 @@ describe('PR flow: completion requires a PR line', () => {
       claim_token: claimToken,
       result: 'Summary: x',
     }, cwd);
+    expect(completed.ok).toBe(false);
+    if (completed.ok) return;
+    expect(completed.error.message).toBe('result must contain PR: <url> in PR flow');
+  });
+});
+
+describe('PR flow: a task that changed no file completes without a PR line', () => {
+  let cwd: string;
+  let repoDir: string;
+  let teamName: string;
+  let worktreePath: string;
+  let previousHome: string | undefined;
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-pr-flow-readonly-'));
+    repoDir = mkdtempSync(join(tmpdir(), 'omc-pr-flow-repo-'));
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.email', 'test@test.com'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'pipe' });
+    writeFileSync(join(repoDir, 'README.md'), '# Test\n');
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'Initial commit'], { cwd: repoDir, stdio: 'pipe' });
+    teamName = `pr-readonly-${randomUUID().slice(0, 8)}`;
+    previousHome = process.env.HOME;
+    process.env.HOME = cwd;
+    process.env[PR_FLOW] = '1';
+    const worktree = ensureWorkerWorktree(teamName, 'worker-1', repoDir, { mode: 'named', requireCleanLeader: false });
+    worktreePath = worktree!.path;
+    const base = join(getOmcRoot(cwd), 'state', 'team', teamName);
+    await mkdir(join(base, 'tasks'), { recursive: true });
+    await mkdir(join(base, 'mailbox'), { recursive: true });
+    await mkdir(join(base, 'events'), { recursive: true });
+    // The worker's record names its worktree, so the gate can read what the task changed.
+    await writeFile(join(base, 'config.json'), JSON.stringify({
+      name: teamName,
+      task: 'pr flow',
+      agent_type: 'executor',
+      worker_count: 1,
+      max_workers: 20,
+      workers: [{
+        name: 'worker-1',
+        index: 1,
+        role: 'executor',
+        assigned_tasks: [],
+        worktree_repo_root: repoDir,
+        worktree_path: worktreePath,
+        worktree_branch: worktree!.branch,
+      }],
+      created_at: new Date().toISOString(),
+      tmux_session: 'test:0',
+      next_task_id: 2,
+      pr_flow_base_branch: 'main',
+    }, null, 2));
+    await writeFile(join(base, 'tasks', '1.json'), JSON.stringify({
+      id: '1',
+      subject: 'Read-only review',
+      description: 'read the change and report',
+      status: 'pending',
+      owner: 'worker-1',
+      created_at: new Date().toISOString(),
+      version: 1,
+    }, null, 2));
+  });
+
+  afterEach(async () => {
+    delete process.env[PR_FLOW];
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    cleanupTeamWorktrees(teamName, repoDir);
+    rmSync(repoDir, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  async function claimed(): Promise<string> {
+    const claim = await executeTeamApiOperation('claim-task', {
+      team_name: teamName,
+      task_id: '1',
+      worker: 'worker-1',
+    }, cwd);
+    if (!claim.ok) throw new Error(`claim failed: ${JSON.stringify(claim.error)}`);
+    return (claim.data as { claimToken?: string }).claimToken as string;
+  }
+
+  const complete = (claimToken: string) => executeTeamApiOperation('transition-task-status', {
+    team_name: teamName,
+    task_id: '1',
+    from: 'in_progress',
+    to: 'completed',
+    claim_token: claimToken,
+    result: 'Summary: read-only review, no change',
+  }, cwd);
+
+  // The review changed nothing in the worktree: there is nothing to publish, so no PR line is asked for.
+  it('completes a task whose worktree has no change, without a PR line', async () => {
+    const completed = await complete(await claimed());
+    expect(completed.ok, JSON.stringify(completed)).toBe(true);
+  });
+
+  it('refuses a task that left an untracked file in its worktree, without a PR line', async () => {
+    writeFileSync(join(worktreePath, 'notes.txt'), 'changed\n');
+    const completed = await complete(await claimed());
+    expect(completed.ok).toBe(false);
+    if (completed.ok) return;
+    expect(completed.error.message).toBe('result must contain PR: <url> in PR flow');
+  });
+
+  it('refuses a task that committed a change in its worktree, without a PR line', async () => {
+    writeFileSync(join(worktreePath, 'notes.txt'), 'changed\n');
+    execFileSync('git', ['add', 'notes.txt'], { cwd: worktreePath, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'worker change'], { cwd: worktreePath, stdio: 'pipe' });
+    const completed = await complete(await claimed());
     expect(completed.ok).toBe(false);
     if (completed.ok) return;
     expect(completed.error.message).toBe('result must contain PR: <url> in PR flow');

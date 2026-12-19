@@ -313,6 +313,34 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
     expect(result.errors[1]).toBe('slow2: time budget used up');
   }, 30_000);
 
+  // The hook entry that runs the formatter has a 3 s timeout (hooks/hooks.json), so a call with the switch on must end inside it: with the
+  // default budget a formatter that hangs is cut before the hook is killed.
+  it('cuts a hanging formatter inside the default budget, within the 3 s hook timeout', () => {
+    const hang = [process.execPath, '-e', 'setTimeout(() => {}, 60000)'];
+    write(join(proj, 'c.ts'), 'const  z=1');
+
+    const start = Date.now();
+    const result = formatter.formatAfterEdit({
+      filePath: 'c.ts',
+      cwd: proj,
+      config: { slow: { command: hang, extensions: ['.ts'] } },
+    });
+
+    expect(Date.now() - start).toBeLessThan(3000);
+    expect(result.errors[0]).toMatch(/^slow: /);
+  }, 30_000);
+
+  // The rules injector is the one PostToolUse handler for Read, Write, Edit and MultiEdit: its timeout is the 3 s every hook has, for every user.
+  it('keeps the 3 s timeout of the rules injector hook entry', () => {
+    const hooks = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'utf8')) as {
+      hooks: { PostToolUse: Array<{ hooks: Array<{ timeout?: number; args?: string[] }> }> };
+    };
+    const entries = hooks.hooks.PostToolUse.flatMap((group) => group.hooks)
+      .filter((hook) => hook.args?.some((arg) => arg.endsWith('post-tool-rules-injector.mjs')));
+    expect(entries).toHaveLength(1);
+    expect(entries[0].timeout).toBe(3);
+  });
+
   // Windows: a package bin is a shell shim and a .CMD or .BAT file needs a shell, so neither is run.
   it('does not run a package formatter on Windows, and runs it elsewhere', () => {
     write(join(proj, 'package.json'), JSON.stringify({ devDependencies: { prettier: '3.0.0' } }));
