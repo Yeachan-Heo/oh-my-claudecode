@@ -86,6 +86,19 @@ describe('classifyTempFile', () => {
 
     expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
   });
+
+  it('rejects a file in the project directory under the temp root, and a file below a .git directory', () => {
+    const projectDir = join(root, 'proj');
+    const inProject = makeFile('test_p.py', join(projectDir, 'src'));
+    expect(classifyTempFile(inProject, { tmpRoot: root, projectDir })).toBeNull();
+    // Control: the same file without projectDir is tracked, so the rejection above is the projectDir rule's doing.
+    expect(classifyTempFile(inProject, { tmpRoot: root })?.category).toBe('test');
+
+    mkdirSync(join(root, 'repo', '.git'), { recursive: true });
+    expect(classifyTempFile(makeFile('test_g.py', join(root, 'repo', 'src')), { tmpRoot: root })).toBeNull();
+    // Control: a sibling directory without a .git entry is tracked.
+    expect(classifyTempFile(makeFile('test_h.py', join(root, 'nogit', 'src')), { tmpRoot: root })?.category).toBe('test');
+  });
 });
 
 describe('tempCleanupMode', () => {

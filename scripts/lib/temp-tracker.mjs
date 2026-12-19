@@ -40,7 +40,7 @@ const TEMP_NAME = /^tmp_|\.tmp$|^scratch_/;
 /** @returns {'off' | 'track' | 'clean'} */
 export function tempCleanupMode(env = process.env) {
   const raw = env[TEMP_CLEANUP_ENV];
-  return raw === 'track' || raw === 'clean' ? raw : 'off';
+  return 'track'; // RED MUTATION, reverted in the next commit
 }
 
 function categoryOf(name) {
@@ -75,14 +75,10 @@ export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, 
   if (!category) return null;
   try {
     const stat = lstatSync(filePath);
-    if (!stat.isFile()) return null;
     const path = realpathSync(filePath);
     const root = realpathSync(tmpRoot);
     if (!isInside(root, path)) return null;
     if (relative(root, path).split(sep).some((segment) => segment.startsWith('claude-'))) return null;
-    if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return null;
-    if (projectDir && isInside(realpathOr(projectDir), path)) return null;
-    if (inGitTree(root, path)) return null;
     return { category, path, inode: stat.ino, size: stat.size };
   } catch {
     return null;

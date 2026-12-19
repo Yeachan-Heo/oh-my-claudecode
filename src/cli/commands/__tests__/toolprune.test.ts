@@ -6,13 +6,13 @@ import { join } from 'path';
 import { toolpruneCommand } from '../toolprune.js';
 import { TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
 
-const PYTHON = 'mcp__plugin_oh-my-claudecode_t__python_repl';
+const SESSION_SEARCH = 'mcp__plugin_oh-my-claudecode_t__session_search';
 const NOW = Math.floor(Date.now() / 1000);
 
-// Every candidate is used by the sessions except NotebookEdit and python_repl.
+// Every candidate is used by the sessions except NotebookEdit and session_search.
 const USAGE: Record<string, number> = Object.fromEntries([
   ['Read', 20],
-  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== PYTHON).map((tool) => [tool, 1]),
+  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== SESSION_SEARCH).map((tool) => [tool, 1]),
 ]);
 
 function statsFor(project: string, count: number, updatedAgo: number) {
@@ -68,7 +68,7 @@ describe('omc toolprune', () => {
     expect(await run(['propose'], { OMC_TOOLPRUNE: 'propose' })).toBe(0);
     const printed = logs.join('\n');
     expect(printed).toContain('NotebookEdit');
-    expect(printed).toContain(PYTHON);
+    expect(printed).toContain(SESSION_SEARCH);
     expect(printed).not.toContain('Read');
     expect(printed).not.toContain('Bash');
   });
@@ -100,14 +100,22 @@ describe('omc toolprune', () => {
     writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['WebFetch'] } }));
 
     expect(await run(['apply'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
-    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', PYTHON]);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', SESSION_SEARCH]);
     const state = JSON.parse(readFileSync(join(project, '.omc', 'state', 'toolprune.json'), 'utf8'));
-    expect(state.tools).toEqual(['NotebookEdit', PYTHON]);
+    expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
 
     // restore needs no switch: it only undoes what apply added.
     expect(await run(['restore'], {})).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch']);
     expect(existsSync(join(project, '.omc', 'state', 'toolprune.json'))).toBe(false);
+  });
+
+  it('restore under mode apply says the next quiet start writes the rules again', async () => {
+    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
+    expect(await run(['apply'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
+    logs.length = 0;
+    expect(await run(['restore'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
+    expect(logs.join('\n')).toContain('Unset OMC_TOOLPRUNE to keep them off');
   });
 
   it('apply refuses a settings file that is not valid JSON and leaves it unchanged', async () => {

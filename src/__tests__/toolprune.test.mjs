@@ -23,7 +23,7 @@ import {
 } from '../../scripts/lib/toolprune.mjs';
 import { buildAllTools } from '../mcp/tool-registry.js';
 
-const PYTHON = `${TOOLPRUNE_MCP_PREFIX}python_repl`;
+const SESSION_SEARCH = `${TOOLPRUNE_MCP_PREFIX}session_search`;
 const NOW = 1_800_000_000;
 
 function withTempDir(fn) {
@@ -108,11 +108,11 @@ describe('candidates', () => {
 describe('proposeTools', () => {
   it('proposes the candidates unused in the last five sessions of the project that have at least twenty calls each', () => {
     const project = '/work/p';
-    const counts = usageExcept(['NotebookEdit', PYTHON]);
+    const counts = usageExcept(['NotebookEdit', SESSION_SEARCH]);
     const stats = statsOf(
       [1, 2, 3, 4, 5, 6].map((n) => session(project, { ...counts, Read: 30 }, n * 100)),
     );
-    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', PYTHON]);
+    expect(proposeTools(stats, project, { sessions: 5, minCalls: 20 })).toEqual(['NotebookEdit', SESSION_SEARCH]);
   });
 
   it('proposes nothing with four qualifying sessions', () => {
@@ -146,9 +146,10 @@ describe('proposeTools', () => {
     expect(proposal.filter((name) => /(^|__)(state_|notepad_|project_memory_|list_omc_skills|load_omc_skills_)/.test(name))).toEqual([]);
   });
 
-  it('proposes no tool that the skills or AGENTS.md name, because the guidance tells the model to call it', () => {
+  it('proposes no tool that the skills, agents, commands or AGENTS.md name, because the guidance tells the model to call it', () => {
     const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const guidance = [join(repo, 'AGENTS.md'), ...filesUnder(join(repo, 'skills'))].map((file) => readFileSync(file, 'utf8')).join('\n');
+    const sources = [join(repo, 'AGENTS.md'), ...filesUnder(join(repo, 'skills')), ...filesUnder(join(repo, 'agents')), ...filesUnder(join(repo, 'commands'))];
+    const guidance = sources.map((file) => readFileSync(file, 'utf8')).join('\n');
     const named = TOOLPRUNE_CANDIDATES
       .map((name) => name.replace(TOOLPRUNE_MCP_PREFIX, ''))
       .filter((bare) => new RegExp(`(?<![A-Za-z0-9])${bare}(?![A-Za-z0-9_])`).test(guidance));
@@ -157,12 +158,19 @@ describe('proposeTools', () => {
 
   it('counts a call made under the mcp__t__ name as a use of the plugin name', () => {
     const project = '/work/p';
-    const counts = { Read: 30, mcp__t__python_repl: 1 };
+    const counts = { Read: 30, mcp__t__session_search: 1 };
     const stats = statsOf([1, 2, 3, 4, 5].map((n) => session(project, counts, n * 100)));
     const proposal = proposeTools(stats, project, { sessions: 5, minCalls: 20 });
-    expect(proposal).not.toContain(PYTHON);
+    expect(proposal).not.toContain(SESSION_SEARCH);
     expect(proposal).toContain('NotebookEdit');
   });
+});
+
+it('never proposes python_repl or lsp_goto_definition, which the scientist and critic agents name', () => {
+  const python = `${TOOLPRUNE_MCP_PREFIX}python_repl`;
+  expect(TOOLPRUNE_CANDIDATES).not.toContain(python);
+  expect(TOOLPRUNE_CANDIDATES).not.toContain(`${TOOLPRUNE_MCP_PREFIX}lsp_goto_definition`);
+  expect(TOOLPRUNE_NEVER_PRUNED).toContain(python);
 });
 
 function filesUnder(dir) {
@@ -192,7 +200,7 @@ describe('applyToolPruneAtSessionStart', () => {
   const APPLY = { OMC_TOOLPRUNE: 'apply' };
   // Six sessions of the repository, all more than an hour old, that use every candidate except the two named ones.
   const quietStats = (repo) =>
-    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', PYTHON]), n * 100 + 3600)));
+    statsOf([1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', SESSION_SEARCH]), n * 100 + 3600)));
 
   it('writes nothing and returns nothing unless the mode is apply', () => {
     withTempDir((repo) => {
@@ -211,9 +219,10 @@ describe('applyToolPruneAtSessionStart', () => {
       const notice = applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW });
       expect(notice).toContain('removed 2 unused tool(s)');
       expect(notice).toContain('omc toolprune restore');
+      expect(notice).toContain('unsetting OMC_TOOLPRUNE');
       expect(notice.length).toBeLessThan(200);
       const settings = JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8'));
-      expect(settings.permissions.deny).toEqual(['NotebookEdit', PYTHON]);
+      expect(settings.permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
       // The same proposal again changes nothing and returns nothing.
       expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
     });
@@ -241,15 +250,15 @@ describe('applyTools and restoreTools', () => {
         JSON.stringify({ model: 'opus', permissions: { deny: ['Bash(rm -rf *)', 'WebFetch'] } }, null, 2),
       );
 
-      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', PYTHON]);
-      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', PYTHON] });
+      const applied = applyTools(repo, ['WebFetch', 'NotebookEdit', SESSION_SEARCH]);
+      expect(applied).toMatchObject({ ok: true, added: ['NotebookEdit', SESSION_SEARCH] });
       const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterApply.model).toBe('opus');
-      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', PYTHON]);
+      expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', SESSION_SEARCH]);
       const state = JSON.parse(readFileSync(join(repo, '.omc', 'state', 'toolprune.json'), 'utf8'));
-      expect(state.tools).toEqual(['NotebookEdit', PYTHON]);
+      expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
 
-      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', PYTHON] });
+      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', SESSION_SEARCH] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');

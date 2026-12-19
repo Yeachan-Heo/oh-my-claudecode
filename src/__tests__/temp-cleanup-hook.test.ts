@@ -65,6 +65,11 @@ function file(dir: string, name: string): string {
   return path;
 }
 
+// A Write call that created the file, reported the way the host reports a new file (response type create).
+function created(session: string, path: string, extra: Record<string, unknown> = {}): void {
+  postTool(session, { tool_name: 'Write', tool_input: { file_path: path }, tool_response: { type: 'create', filePath: path }, ...extra }, 'track');
+}
+
 describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
   it('tracks a test file that a Write call created under the system temp dir', () => {
     const target = file(join(work, 'omc-t'), 'test_a.py');
@@ -106,8 +111,11 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
   });
 
   it('ignores a test file in a project tree, a notes file, a symlink and a file under the scratchpad', () => {
-    const session = 'hook-ignored';
-    const inProject = file(project, 'test_b.py');
+    // Each rejected case is a created file that only its own rule refuses. The control at the end has the same payload and is tracked.
+    const repo = join(work, 'app');
+    mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const inRepo = file(join(repo, 'src'), 'test_b.py');
     const notes = file(work, 'notes.md');
     const linkTarget = file(work, 'test_target.py');
     const link = join(work, 'test_link.py');
@@ -115,17 +123,30 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     const scratch = join(work, 'scratch-dir');
     const inScratch = file(scratch, 'test_s.py');
 
-    for (const path of [inProject, notes, link]) {
-      postTool(session, { tool_name: 'Write', tool_input: { file_path: path }, tool_response: { success: true } }, 'track');
-    }
-    postTool(session, {
-      tool_name: 'Write',
-      tool_input: { file_path: inScratch },
-      tool_response: { success: true },
-      scratchpad_dir: scratch,
-    }, 'track');
+    created('hook-in-repo', inRepo, { cwd: repo }); // git tree and project directory rules
+    created('hook-notes', notes); // name rule
+    created('hook-link', link); // not a regular file
+    created('hook-scratch', inScratch, { scratchpad_dir: scratch }); // scratchpad rule
 
-    expect(trackedEntries(session)).toEqual([]);
+    expect(entriesIn(repo, 'hook-in-repo')).toEqual([]);
+    expect(trackedEntries('hook-notes')).toEqual([]);
+    expect(trackedEntries('hook-link')).toEqual([]);
+    expect(trackedEntries('hook-scratch')).toEqual([]);
+
+    const control = file(work, 'test_control.py');
+    created('hook-control', control);
+    expect(trackedEntries('hook-control').map((entry) => entry.path)).toEqual([realpathSync(control)]);
+  });
+
+  it('does not track a test file in a project without git under the temp dir', () => {
+    // A project without .git keeps its state under HOME (no project .omc). The tracked control shows where that state is.
+    const plain = join(work, 'plain-app');
+    const inPlain = file(join(plain, 'src'), 'foo.test.ts');
+    created('hook-plain', inPlain, { cwd: plain });
+    const control = file(work, 'test_plain_control.py');
+    created('hook-plain', control, { cwd: plain });
+
+    expect(entriesIn(home, 'hook-plain').map((entry) => entry.path)).toEqual([realpathSync(control)]);
   });
 
   it('tracks a temp file whose path a Bash mktemp call printed', () => {
@@ -142,11 +163,26 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     expect(entries[0]).toMatchObject({ path: realpathSync(made), category: 'temp' });
   });
 
+  it('tracks a mktemp template name and not the default mktemp name', () => {
+    // A default mktemp prints tmp.XXXXXXXXXX, which the name rules do not match. A template with a tmp_ name does match.
+    const defaultName = file(work, 'tmp.AbC123xyz0');
+    const template = file(work, 'tmp_k2.txt');
+
+    postTool('hook-mktemp-default', { tool_name: 'Bash', tool_input: { command: 'mktemp' }, tool_response: { stdout: `${defaultName}\n`, stderr: '' } }, 'track');
+    postTool('hook-mktemp-default', { tool_name: 'Bash', tool_input: { command: 'mktemp /tmp/tmp_k2.XXXX' }, tool_response: { stdout: `${template}\n`, stderr: '' } }, 'track');
+
+    expect(trackedEntries('hook-mktemp-default').map((entry) => entry.path)).toEqual([realpathSync(template)]);
+  });
+
   it('writes no state with the switch off', () => {
     const target = file(join(work, 'omc-off'), 'test_off.py');
 
-    postTool('hook-off', { tool_name: 'Write', tool_input: { file_path: target }, tool_response: { success: true } });
+    postTool('hook-off', { tool_name: 'Write', tool_input: { file_path: target }, tool_response: { type: 'create', filePath: target } });
 
     expect(existsSync(join(project, '.omc', 'state', 'sessions', 'hook-off'))).toBe(false);
+
+    // The same call with the switch on tracks the file, so the missing state above is the switch's doing.
+    postTool('hook-off-control', { tool_name: 'Write', tool_input: { file_path: target }, tool_response: { type: 'create', filePath: target } }, 'track');
+    expect(trackedEntries('hook-off-control')).toHaveLength(1);
   });
 });

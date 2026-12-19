@@ -13,14 +13,14 @@ import process from 'node:process';
 import { TOOLPRUNE_CANDIDATES } from '../../scripts/lib/toolprune.mjs';
 
 const SCRIPT_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'session-start.mjs');
-const PYTHON = 'mcp__plugin_oh-my-claudecode_t__python_repl';
-// Every candidate is used by the sessions except NotebookEdit and python_repl, so those two are the proposal.
+const SESSION_SEARCH = 'mcp__plugin_oh-my-claudecode_t__session_search';
+// Every candidate is used by the sessions except NotebookEdit and session_search, so those two are the proposal.
 const USAGE = Object.fromEntries([
   ['Read', 20],
-  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== PYTHON).map((tool) => [tool, 1]),
+  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== SESSION_SEARCH).map((tool) => [tool, 1]),
 ]);
 
-// Runs the hook once in a fresh project with statistics of six sessions that used every candidate but NotebookEdit and python_repl.
+// Runs the hook once in a fresh project with statistics of six sessions that used every candidate but NotebookEdit and session_search.
 function runSessionStart(env, { sessionUpdatedAgo = 7200 } = {}) {
   const sandbox = mkdtempSync(join(tmpdir(), 'session-start-toolprune-'));
   try {
@@ -76,7 +76,7 @@ describe('session-start tool pruning (OMC_TOOLPRUNE)', () => {
     const { context, settings } = runSessionStart({ OMC_TOOLPRUNE: 'apply' });
     expect(context).toContain('Tool pruning removed 2 unused tool(s)');
     expect(context).toContain('omc toolprune restore');
-    expect(settings.permissions.deny).toEqual(['NotebookEdit', PYTHON]);
+    expect(settings.permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
   }, 120000);
 
   it('writes nothing and adds no line in mode propose or when the switch is unset', () => {
