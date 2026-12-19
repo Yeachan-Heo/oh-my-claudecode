@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp } from './_helpers.mjs';
 
@@ -98,6 +98,27 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     ];
     expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
     expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: clientToken } }, ENV))).toBe(true);
+  });
+
+  it('refuses env with an option that takes an argument and no command after it: the variables are printed the same way', () => {
+    const yes = ['env -u FOO', 'env -i -u FOO', "bash -c 'env -u FOO'", 'sh -c "env -u FOO"', 'env -u FOO | grep TOKEN'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    expect(denied(bash('env -u FOO node -v'))).toBe(false);
+  });
+
+  it('refuses a search or a read whose path is a directory that holds credential files, its parents included, and lets an unrelated directory through', () => {
+    const home = join(tmp.dir, 'home');
+    const tool = (name, path) => guard.guardResponse({ tool_name: name, tool_input: { path } }, ENV);
+    const yes = [accountsDir, proxyDir, dirname(accountsDir), home, join(home, '.claude'), join(tmp.dir, 'keys'), join(tmp.dir, 'profile')];
+    const passed = yes.flatMap((p) => ['Grep', 'Glob'].filter((name) => !denied(tool(name, p))).map((name) => `${name} ${p}`));
+    expect(passed).toEqual([]);
+    expect(denied(tool('Grep', join(tmp.dir, 'project')))).toBe(false);
+  });
+
+  it('refuses a command longer than the length cap in an account session, with the cap message', () => {
+    const r = bash(`echo ${'a'.repeat(16400)}`);
+    expect(denied(r)).toBe(true);
+    expect(r.hookSpecificOutput.permissionDecisionReason).toMatch(/longer than 16384 characters/);
   });
 
   it('lets through the executor rules that do not apply to a session the user runs: launching claude, git push, stopping a process, writes outside the task', () => {
