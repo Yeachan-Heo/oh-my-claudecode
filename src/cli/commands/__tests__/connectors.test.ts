@@ -221,6 +221,15 @@ describe('omc connectors install-check', () => {
   });
 });
 
+describe('omc connectors install-check with a malformed agent-reach', () => {
+  it('exits 1 with the doctor message when agent-reach prints null', async () => {
+    fakeBinary('agent-reach', 'echo null');
+    const result = await installCheck({ json: false, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('agent-reach doctor --json did not print a JSON object');
+  });
+});
+
 describe('evidence card', () => {
   it('is rejected at exit 1 when operation is external_write, and nothing is written', async () => {
     mkdirSync(join(connectorsDir(), 'cards'), { recursive: true });

@@ -173,6 +173,35 @@ describe('herdr lifecycle bridge: CLI transport', () => {
     expect(new Set(seqs).size).toBe(20);
   }, 60_000);
 
+  it('keeps a developer pane socket out of the concurrent report processes', async () => {
+    const requests = [];
+    const { server, path } = await listenSocket((request) => requests.push(request));
+    const stateDir = join(dir, 'state-dir');
+    const previous = { socket: process.env.HERDR_SOCKET_PATH, state: process.env.OMC_STATE_DIR };
+    process.env.HERDR_SOCKET_PATH = path;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      const children = Array.from({ length: 3 }, () => new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [REPORT_SCRIPT], {
+          cwd: dir,
+          env: { ...process.env, ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_STATE_DIR: stateDir },
+        });
+        child.on('error', reject);
+        child.on('exit', (code) => resolve(code));
+        child.stdin.end(JSON.stringify({ hook_event_name: 'Notification', notification_type: 'permission_prompt', cwd: dir }));
+      }));
+      expect(await Promise.all(children)).toEqual([0, 0, 0]);
+    } finally {
+      if (previous.socket === undefined) delete process.env.HERDR_SOCKET_PATH;
+      else process.env.HERDR_SOCKET_PATH = previous.socket;
+      if (previous.state === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = previous.state;
+      await new Promise((resolve) => server.close(resolve));
+    }
+    expect(requests).toHaveLength(0);
+    expect(readSeqs()).toHaveLength(3);
+  }, 60_000);
+
   it('releases the pane when a legacy workflow state file is older than two hours', async () => {
     mkdirSync(join(stateRoot, 'state'), { recursive: true });
     const stale = join(stateRoot, 'state', 'ralph-state.json');
@@ -331,6 +360,27 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     const record = JSON.parse(readFileSync(authorityPath, 'utf8'));
     expect(record.owner_pid).not.toBe(4194303);
     expect(record.pane_id).toBe('w1:p1');
+    expect(record.acquired_at).not.toBe('x');
+  });
+
+  it('keeps the authority record of a live owner when its report fails on SessionStart', async () => {
+    mkdirSync(join(stateRoot, 'adapters', 'herdr'), { recursive: true });
+    const authorityPath = join(stateRoot, 'adapters', 'herdr', 'authority.json');
+    writeFileSync(authorityPath, JSON.stringify({ pane_id: 'w9:p9', source: 'omc:runtime', owner_pid: process.pid, acquired_at: 'x', updated_at: 'x' }));
+    const failing = join(dir, 'failing-herdr');
+    writeFileSync(failing, '#!/bin/sh\nexit 1\n');
+    chmodSync(failing, 0o755);
+    await reportHerdrLifecycle('SessionStart', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: failing }, { stateRoot });
+    expect(JSON.parse(readFileSync(authorityPath, 'utf8'))).toMatchObject({ pane_id: 'w9:p9', owner_pid: process.pid });
+  });
+
+  it('does not rewrite an unchanged authority record on a report', async () => {
+    mkdirSync(join(stateRoot, 'adapters', 'herdr'), { recursive: true });
+    const authorityPath = join(stateRoot, 'adapters', 'herdr', 'authority.json');
+    const stamp = new Date(Date.now() - 60 * 1000).toISOString();
+    writeFileSync(authorityPath, JSON.stringify({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's1', acquired_at: stamp, updated_at: stamp }));
+    await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.pid) }, { stateRoot });
+    expect(JSON.parse(readFileSync(authorityPath, 'utf8')).updated_at).toBe(stamp);
   });
 
   // A team of the session, in the layout the team runtime writes: manifest.json names the leader session, phase-state.json the phase.
@@ -593,6 +643,24 @@ describe('herdr lifecycle bridge: call sites in the real hook scripts (switch on
       'pane report-agent w1:p1 --source omc:runtime --agent claude --state idle --seq N',
     ]);
   }, HOOK_TEST_TIMEOUT_MS);
+});
+
+describe('herdr lifecycle bridge: call-site guards', () => {
+  // Every hook script that loads the bridge does so only under the switch, so a removed guard fails here, not on every tool call.
+  it('loads the bridge only under the OMC_HERDR_BRIDGE switch at each call site', () => {
+    const sites = [];
+    for (const file of readdirSync(SCRIPTS_DIR).filter((name) => name.endsWith('.mjs'))) {
+      const lines = readFileSync(join(SCRIPTS_DIR, file), 'utf8').split('\n');
+      lines.forEach((line, index) => {
+        if (!line.includes("import('./lib/herdr-bridge.mjs')")) return;
+        const nearby = lines.slice(Math.max(0, index - 2), index + 1).some((text) => text.includes('OMC_HERDR_BRIDGE'));
+        const earlyReturn = /OMC_HERDR_BRIDGE !== '1'\)\s*return/.test(lines.slice(0, index).join('\n'));
+        sites.push({ file, guarded: nearby || earlyReturn });
+      });
+    }
+    expect(sites.map((site) => site.file).sort()).toHaveLength(7);
+    expect(sites.filter((site) => !site.guarded)).toEqual([]);
+  });
 });
 
 describe('herdr lifecycle bridge: message sanitizing', () => {
