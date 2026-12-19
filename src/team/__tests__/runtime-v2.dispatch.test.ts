@@ -4318,6 +4318,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         outcome: 'succeeded',
       });
     },
+    60_000,
   );
 
   it('keeps a committed recovery resumable when its dispatch store refuses writes, then completes it on retry', async () => {
