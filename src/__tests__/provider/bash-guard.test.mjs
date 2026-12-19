@@ -511,6 +511,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(passedOf(["$'a\\nb'", "$'a\\tb'", "echo $'plain text'"])).toEqual([]);
     expect(passedOf(["$'printenv\\q'", "echo $'k\\cll'"])).toEqual([]);
   });
+  it('(27h) a short \\u escape (one to four hex digits) and a short \\U escape (one to eight) are decoded as Bash decodes them: a u6b escape spells kill, a U6b escape spells kill, a u6e escape spells printenv; an echo of a decoded escape still passes', () => {
+    expect(refusedOf(["$'\\u6b'ill -9 -1", "$'\\U6b'ill 1", "pri$'\\u6e'tenv", "$'\\u65'nv", "$'\\u6b\\u69ll' 1"])).toEqual([]);
+    expect(denied(respond("echo $'\\u41'"))).toBe(false);
+  });
   it('(26g) the answer is fast and fails closed on long input: thousands of words, deep quote nests and long chains', () => {
     const started = Date.now();
     const long = `${'echo a; '.repeat(1900)}ls`;
