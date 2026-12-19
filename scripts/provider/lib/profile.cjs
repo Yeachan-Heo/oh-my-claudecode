@@ -463,6 +463,26 @@ function requireFields(profile, name) {
   }
 }
 
+// The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
+// another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
+function checkFallback(profile, name, profiles) {
+  const fallback = profile.accountPool.fallbackProfile;
+  if (fallback === null) return;
+  const field = `profiles.${name}.accountPool.fallbackProfile`;
+  if (!profile.accountPool.enabled) throw new ProfileError('bad_field', `provider profile field ${field}: needs accountPool.enabled true`);
+  if (fallback === name || !Object.keys(profiles).includes(fallback)) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: expected the name of another defined profile`);
+  }
+  const target = profiles[fallback];
+  if (!isPlain(target) || !isPlain(target.accountPool) || target.accountPool.enabled !== true) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile needs accountPool.enabled true`);
+  }
+  const other = isPlain(target) && isPlain(target.accountPool) ? target.accountPool.fallbackProfile : undefined;
+  if (other !== undefined && other !== null) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile must not have a fallback of its own`);
+  }
+}
+
 function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warn = onWarning ?? ((text) => process.stderr.write(`${text}\n`));
   const path = file ?? profilesFilePath(env);
@@ -502,6 +522,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   if (testUrl) profile.baseUrl = testUrl;
 
   requireFields(profile, chosen);
+  checkFallback(profile, chosen, doc.profiles);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;

@@ -65,6 +65,7 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import {
   teleportCommand,
@@ -1433,6 +1434,18 @@ backupCmd
   .description('Compare two archives or restored directories by SHA-256 and print added, removed and changed paths as JSON')
   .action(async (a, b) => {
     process.exit(await backupCompareCommand(a, b));
+  });
+
+const planCmd = program
+  .command('plan')
+  .description('Plan attestation: record the approved text of a plan file');
+
+planCmd
+  .command('attest <file>')
+  .description('Attest the current text of a plan file (a local record, not a human approval)')
+  .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
+  .action((file: string, options: { checkboxOnly?: boolean }) => {
+    planAttestCommand(file, options);
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
