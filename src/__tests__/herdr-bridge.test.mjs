@@ -16,6 +16,8 @@ import {
 } from '../../scripts/lib/herdr-bridge.mjs';
 
 const SCRIPTS_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'scripts');
+// The hook entry point's seq lock limits (scripts/lib/herdr-bridge.mjs HOOK_SEQ_LOCK).
+const HOOK_LOCK_FOR_TEST = { attempts: 3, busyTimeoutMs: 20, processProbeTimeoutMs: 50, overallTimeoutMs: 100 };
 const REPORT_SCRIPT = join(SCRIPTS_DIR, 'herdr-report.mjs');
 const PANE_ENV = { HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', OMC_HERDR_BRIDGE: '1' };
 const HOOK_TEST_TIMEOUT_MS = 60_000;
@@ -306,16 +308,23 @@ withStateFileLockSync(process.argv[1], () => { console.log('held'); Atomics.wait
     }
   }, 30_000);
 
-  it('gives a seq above the last one after a lock-contention fallback', () => {
-    // A directory where the lock file goes: the lock is never acquired, so nextSeq takes its fallback.
+  it('issues no seq while the lock is held, so two contended calls in one millisecond never share a value', () => {
+    // A directory where the lock file goes: the lock is never acquired.
     const lockPath = `${herdrSeqPath(stateRoot)}.mutation.lock`;
     mkdirSync(lockPath, { recursive: true });
-    const started = Date.now();
-    const fallback = nextSeq(stateRoot);
+    expect(nextSeq(stateRoot, undefined, HOOK_LOCK_FOR_TEST)).toBeNull();
+    expect(nextSeq(stateRoot, undefined, HOOK_LOCK_FOR_TEST)).toBeNull();
     rmSync(lockPath, { recursive: true, force: true });
     const next = nextSeq(stateRoot);
-    expect(fallback).toBeGreaterThanOrEqual(started);
-    expect(next).toBeGreaterThan(fallback);
+    expect(next).toBeGreaterThanOrEqual(Date.now() - 60_000);
+  });
+
+  it('sends no report with an unpersisted seq while the seq lock is held', async () => {
+    const lockPath = `${herdrSeqPath(stateRoot)}.mutation.lock`;
+    mkdirSync(lockPath, { recursive: true });
+    const outcome = await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir }, { ...PANE_ENV, HERDR_BIN_PATH: bin }, { stateRoot, seqLock: HOOK_LOCK_FOR_TEST });
+    expect(outcome.ok).toBe(false);
+    expect(readRawArgv()).toEqual([]);
   });
 });
 
@@ -382,6 +391,29 @@ describe('herdr lifecycle bridge: socket transport', () => {
 });
 
 describe('herdr lifecycle bridge: hook budget', () => {
+  it('reports within the hook budget when the state root lookup takes longer than the budget', async () => {
+    // The plugin's dist module takes 400 ms to load, so the state root lookup alone outlasts the 250 ms hook budget.
+    const plugin = join(dir, 'slow-plugin');
+    mkdirSync(join(plugin, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(plugin, 'package.json'), '{"type":"module"}\n');
+    writeFileSync(join(plugin, 'dist', 'lib', 'worktree-paths.js'), `export function getOmcRoot() {\n  const end = Date.now() + 400;\n  while (Date.now() < end) { /* busy */ }\n  return ${JSON.stringify(stateRoot)};\n}\n`);
+    const previous = { ...process.env };
+    Object.assign(process.env, { ...PANE_ENV, HERDR_BIN_PATH: bin, CLAUDE_PLUGIN_ROOT: plugin });
+    let outcome;
+    try {
+      outcome = await reportHerdrHook('UserPromptSubmit', { cwd: dir }, { budgetMs: 250 });
+    } finally {
+      for (const key of Object.keys(PANE_ENV).concat(['HERDR_BIN_PATH', 'CLAUDE_PLUGIN_ROOT'])) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+    }
+    expect(outcome?.ok).toBe(true);
+    expect(readArgv()).toEqual([
+      'pane report-agent w1:p1 --source omc:runtime --agent claude --state working --seq N',
+    ]);
+  });
+
   it('returns within the hook budget when the binary hangs', async () => {
     const hanging = join(dir, 'hanging-herdr');
     writeFileSync(hanging, '#!/bin/sh\nsleep 5\n');
@@ -433,6 +465,16 @@ describe('herdr lifecycle bridge: authority and team rollup', () => {
     writeAuthorityRecord({ pane_id: 'w1:p1', source: 'omc:runtime', owner_pid: process.pid, session_id: 's1', acquired_at: stamp, updated_at: stamp });
     await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, OMC_SESSION_OWNER_PID: String(process.pid) }, { stateRoot });
     expect(authorityRecords()[0].updated_at).toBe(stamp);
+  });
+
+  it('keeps the record of its session when a Stop without a session id reports the pane', async () => {
+    const owner = { OMC_SESSION_OWNER_PID: String(process.pid) };
+    await reportHerdrLifecycle('UserPromptSubmit', { cwd: dir, session_id: 's1' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, ...owner }, { stateRoot });
+    // A skipped or non-JSON Stop reaches the bridge with no session id.
+    await reportHerdrLifecycle('Stop', { cwd: dir, blocking: false }, { ...PANE_ENV, HERDR_BIN_PATH: bin, ...owner }, { stateRoot });
+    expect(authorityRecords()).toEqual([expect.objectContaining({ pane_id: 'w1:p1', session_id: 's1' })]);
+    await reportHerdrLifecycle('SessionEnd', { cwd: dir, session_id: 's1', reason: 'other' }, { ...PANE_ENV, HERDR_BIN_PATH: bin, ...owner }, { stateRoot });
+    expect(authorityRecords()).toEqual([]);
   });
 
   it('keeps one record per pane, so two sessions in two panes do not rewrite each other\'s record', async () => {

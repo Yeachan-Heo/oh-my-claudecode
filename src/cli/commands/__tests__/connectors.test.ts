@@ -399,6 +399,17 @@ describe('omc connectors github-reply-monitor', () => {
     expect(argvLog()).not.toContain('/pulls/');
   });
 
+  it('an issue URL of a pull request reads its reviews and review comments too', async () => {
+    // The issue payload of a pull request names it with pull_request; the URL says /issues/ and so does not.
+    writeFixture('issue', { ...ISSUE_JSON, pull_request: { url: 'https://api.github.com/repos/o/r/pulls/1' } });
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(result.exitCode).toBe(0);
+    expect(argvLog()).toContain('repos/o/r/pulls/1/reviews');
+    const kinds = JSON.parse(result.stdout).newComments.map((c: { kind: string; id: number }) => `${c.kind}:${c.id}`);
+    expect(kinds).toEqual(expect.arrayContaining(['review:31', 'review_comment:21', 'issue_comment:11']));
+    expect(kinds).not.toContain('review:34');
+  });
+
   it('orders a review comment by its review: a comment drafted before the cursor is reported when its review is submitted after it', async () => {
     mkdirSync(join(connectorsDir(), 'cursors'), { recursive: true });
     writeFileSync(
