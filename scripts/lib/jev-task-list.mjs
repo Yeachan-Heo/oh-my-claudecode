@@ -1042,13 +1042,13 @@ function fold(path, key, env) {
 export const foldedRecord = (f) => ({ ...f.record, folded: [...f.done, ...f.absorbed].slice(-Math.max(EVENTS_KEPT, f.absorbed.length)) });
 
 // --- event journal of the lists (opt-in: OMC_TASK_JOURNAL=1) -----------------------------------------------------------------
-// Every list change that syncList publishes is one numbered record in <logdir>/journal/: the list after the change, and the operation of the
-// call that made it. The number is the next one of the file journal/seq, taken under its own lock; the record is written to a temp file and
+// Every fold that syncList publishes is one numbered record in <logdir>/journal/: the list after the fold, and the operation of the last call the
+// fold took in (a fold can take several pending calls of one folder at once; one record covers them all, and `op` names the last of them). The number is the next one of the file journal/seq, taken under its own lock; the record is written to a temp file and
 // linked to its name, which never overwrites an existing record. A failed write is a row in task-list.jsonl and never breaks the hook.
 export const journalDir = (env = process.env) => join(taskListLogDir(env), 'journal');
 export const journalOn = (env = process.env) => env.OMC_TASK_LIST === '1' && env.OMC_TASK_JOURNAL === '1';
 
-// The operation of a list change, from the call that made it: replace, start, done, advance, create, update or complete.
+// The operation of the last call a fold took in, from that call: replace, start, done, advance, create, update or complete.
 function journalOp(tool, input) {
   if (tool === 'TodoWrite' || input?.items !== undefined) return 'replace';
   if (tool === 'TaskCreate') return 'create';
@@ -1060,15 +1060,19 @@ function journalOp(tool, input) {
   return 'update';
 }
 
-// The number of the next record: one more than the number in journal/seq (1 when there is no file yet), skipping a number whose record
-// already exists (a record linked before journal/seq was written). A seq file that holds no number is an error.
+// The number of the next record: one more than the highest number ever assigned. That is the larger of journal/seq and the highest record on
+// disk, so a lost or corrupt seq file never restarts the numbering below a consumer's checkpoint. A seq file that holds no number is ignored
+// (the listing decides). A number whose record already exists is skipped (a record linked before journal/seq was written).
 function nextJournalSeq(dir, seqPath) {
-  let seq = 1;
-  if (existsSync(seqPath)) {
+  let highest = 0;
+  try {
     const text = readFileSync(seqPath, 'utf8').trim();
-    if (!/^\d{1,12}$/.test(text)) throw new Error('journal seq is not a number');
-    seq = Number(text) + 1;
+    if (/^\d{1,12}$/.test(text)) highest = Number(text);
+  } catch { /* no seq file yet */ }
+  for (const name of readdirSync(dir)) {
+    if (JOURNAL_RECORD.test(name)) highest = Math.max(highest, Number(name.slice(0, 12)));
   }
+  let seq = highest + 1;
   while (existsSync(join(dir, `${String(seq).padStart(12, '0')}.json`))) seq += 1;
   return seq;
 }
@@ -1171,7 +1175,13 @@ export function readJournal(since, limit, env = process.env) {
     if (numberOf(name) <= since) continue;
     if (records.length >= limit) break;
     const { record } = readRecord(join(dir, name));
-    if (record) records.push(record);
+    if (!record) {
+      // A listed record that cannot be read (pruned after the listing, or corrupt) is a hole: the batch never runs past it. The records before it
+      // are returned; a reader whose checkpoint sits before the hole is refused, as a pruned window is, with the hole's successor as the floor.
+      if (records.length === 0) return { truncated: true, since, floor: numberOf(name) + 1, head: top, records: [] };
+      break;
+    }
+    records.push(record);
   }
   return { truncated: false, since, floor, head: top, records };
 }

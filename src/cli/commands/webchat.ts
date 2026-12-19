@@ -11,6 +11,7 @@
 
 import { Command } from 'commander';
 import { readFileSync } from 'node:fs';
+import { relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable } from 'node:stream';
 import { probeGitTopLevel } from '../../lib/worktree-paths.js';
@@ -55,11 +56,20 @@ interface PackOptions {
   map?: boolean;
 }
 
+/**
+ * The listed paths as the repository root sees them. A path is read as the shell gives it: relative to the directory the command runs in
+ * (or absolute), so `util.ts` in a subdirectory names that directory's file, not the root's.
+ */
+function rootRelative(root: string, cwd: string, files: string[]): string[] {
+  return files.map((file) => relative(root, resolve(cwd, file)).split(sep).join('/'));
+}
+
 function packOf(root: string, instructions: string, options: PackOptions) {
+  const cwd = process.cwd();
   return {
     root,
-    addFiles: options.add,
-    readFiles: options.read,
+    addFiles: rootRelative(root, cwd, options.add),
+    readFiles: rootRelative(root, cwd, options.read),
     includeMap: options.map === true,
     instructions,
   };
@@ -96,8 +106,8 @@ export function stdinLines(input: Readable, interactive: boolean): { next(): Pro
 
 function addPackOptions(cmd: Command): Command {
   return cmd
-    .option('--add <file>', 'file the answer may change (repeat for more files)', collect, [])
-    .option('--read <file>', 'file given to the chat as context only (repeat for more files)', collect, [])
+    .option('--add <file>', 'file the answer may change; a relative path is from the current directory (repeat for more files)', collect, [])
+    .option('--read <file>', 'file given to the chat as context only; a relative path is from the current directory (repeat for more files)', collect, [])
     .option('--map', 'include the list of tracked files (cut at OMC_WEBCHAT_MAP_BYTES, default 8000)', false)
     .argument('[instructions]', 'what the chat should do', '');
 }
@@ -144,7 +154,7 @@ export function webchatCommand(): Command {
     await guarded(async () => {
       const root = repositoryRoot(process.cwd());
       const env = process.env;
-      const listed = [...options.add, ...options.read];
+      const listed = rootRelative(root, process.cwd(), [...options.add, ...options.read]);
       const lines = stdinLines(process.stdin, Boolean(process.stdin.isTTY));
       try {
         await runWebchatLoop(

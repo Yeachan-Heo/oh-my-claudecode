@@ -11,7 +11,7 @@
  * always, not only under OMC_RESTRICT_TOOL_PATHS.
  */
 
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicReplaceUserFileSync, atomicWriteFileSync, type UserFileSnapshot } from '../../lib/atomic-write.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
@@ -90,15 +90,35 @@ function parseSections(lines: string[], start: number): { edits: WebchatEdit[]; 
   return { edits, next: i };
 }
 
+/**
+ * The line that closes a fence opened with `ticks`: bare backticks, at least as many as the opening. A longer outer fence therefore holds
+ * the shorter fences of its content (the header of the package asks the chat for one).
+ */
 function closingFence(lines: string[], from: number, ticks: string, openedAt: number): number {
   for (let j = from; j < lines.length; j++) {
-    if (lines[j].trim() === ticks) return j;
+    const trimmed = lines[j].trim();
+    if (trimmed.length >= ticks.length && /^`+$/.test(trimmed)) return j;
   }
   throw new WebchatError(`the fenced block opened at line ${openedAt} is not closed (the answer may be cut off)`);
 }
 
+/** True when a fence opened in the body is never closed inside it: the outer fence closed at the inner one, so the body is cut. */
+function unbalancedFence(body: string[]): boolean {
+  let openTicks = 0;
+  for (const line of body) {
+    const fence = /^(`{3,})(.*)$/.exec(line.trim());
+    if (!fence) continue;
+    if (openTicks === 0) openTicks = fence[1].length;
+    else if (fence[2].trim() === '' && fence[1].length >= openTicks) openTicks = 0;
+  }
+  return openTicks !== 0;
+}
+
 function blockFromBody(path: string, body: string[], openedAt: number): WebchatBlock {
   if (!body.some((line) => line.trim() === SEARCH_MARKER)) {
+    if (unbalancedFence(body)) {
+      throw new WebchatError(`line ${openedAt}: the whole-file block for ${path} has an unclosed code fence inside it (use a longer outer fence)`);
+    }
     return { kind: 'file', path, content: joinSection(body) };
   }
   const { edits, next } = parseSections(body, 0);
@@ -231,13 +251,45 @@ function refuseMaskedWrite(file: PlannedFile, lib: AdvisorInputLib): void {
   }
 }
 
+/** The line ending of a text: CRLF when most of its line endings are CRLF, else LF. */
+function eolOf(text: string): '\r\n' | '\n' {
+  const crlf = (text.match(/\r\n/g) ?? []).length;
+  const lf = (text.match(/\n/g) ?? []).length;
+  return crlf > 0 && crlf * 2 > lf ? '\r\n' : '\n';
+}
+
+/** The text with every line ending set to eol. */
+const withEol = (text: string, eol: string): string => text.replace(/\r?\n/g, eol);
+
 function applyEdit(content: string, edit: WebchatEdit, path: string): string {
-  const first = content.indexOf(edit.search);
+  const eol = eolOf(content);
+  let search = withEol(edit.search, eol);
+  let replace = withEol(edit.replace, eol);
+  // A file with no final newline ends in its last line: a SEARCH that ends the file matches there without the newline its section adds.
+  if (!content.includes(search) && search.endsWith(eol) && content.endsWith(search.slice(0, -eol.length))) {
+    search = search.slice(0, -eol.length);
+    if (replace.endsWith(eol)) replace = replace.slice(0, -eol.length);
+  }
+  const first = content.indexOf(search);
   if (first < 0) throw new WebchatError(`${path}: the SEARCH text is not in the file`);
-  if (content.indexOf(edit.search, first + 1) >= 0) {
+  if (content.indexOf(search, first + 1) >= 0) {
     throw new WebchatError(`${path}: the SEARCH text occurs more than once; it must occur exactly once`);
   }
-  return content.slice(0, first) + edit.replace + content.slice(first + edit.search.length);
+  return content.slice(0, first) + replace + content.slice(first + search.length);
+}
+
+/** Restores the files already written by a failed run, from the content they had. Returns the paths that could not be restored. */
+function rollBack(written: PlannedFile[]): string[] {
+  const failed: string[] = [];
+  for (const file of [...written].reverse()) {
+    try {
+      if (file.current.exists && file.current.content !== null) atomicWriteFileSync(file.target, file.current.content);
+      else unlinkSync(file.target);
+    } catch {
+      failed.push(file.path);
+    }
+  }
+  return failed;
 }
 
 /**
@@ -256,7 +308,8 @@ export function applyWebchatBlocks(root: string, blocks: WebchatBlock[], options
       planned.set(target, file);
     }
     if (block.kind === 'file') {
-      file.content = block.content;
+      // A whole-file answer takes the line endings of the file it replaces (a new file gets LF).
+      file.content = withEol(block.content, eolOf(file.current.content ?? ''));
       file.wholeFile = true;
     } else {
       if (file.content === null) throw new WebchatError(`${block.path} does not exist; SEARCH/REPLACE needs an existing file`);
@@ -271,13 +324,26 @@ export function applyWebchatBlocks(root: string, blocks: WebchatBlock[], options
     changes.push({ path: file.path, action });
   }
   if (options.dryRun) return changes;
-  for (const file of planned.values()) {
-    if (file.content === null) continue;
-    if (file.current.exists && file.current.snapshot) {
-      atomicReplaceUserFileSync(file.target, file.content, file.current.snapshot);
-    } else {
-      atomicWriteFileSync(file.target, file.content);
+  const written: PlannedFile[] = [];
+  try {
+    for (const file of planned.values()) {
+      if (file.content === null) continue;
+      if (file.current.exists && file.current.snapshot) {
+        atomicReplaceUserFileSync(file.target, file.content, file.current.snapshot);
+      } else {
+        atomicWriteFileSync(file.target, file.content);
+      }
+      written.push(file);
     }
+  } catch (error) {
+    // A write that fails midway must not leave a half-applied answer: the files already written go back to their content.
+    const detail = error instanceof Error ? error.message : String(error);
+    const stuck = rollBack(written);
+    throw new WebchatError(
+      stuck.length === 0
+        ? `nothing was left applied (earlier files were restored): ${detail}`
+        : `partly applied; these files could not be restored: ${stuck.join(', ')}: ${detail}`,
+    );
   }
   return changes;
 }

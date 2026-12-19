@@ -69,7 +69,7 @@ async function offerAnswer(root: string, text: string, io: WebchatRunIo): Promis
     applyWebchatBlocks(root, blocks, { dryRun: false });
     io.log('Applied.');
   } catch (error) {
-    io.log(`Not applied: ${message(error)}`);
+    io.log(`Apply failed: ${message(error)}`);
   }
   return true;
 }

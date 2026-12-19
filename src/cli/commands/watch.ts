@@ -77,7 +77,14 @@ function runWatchComments(options: WatchCommentsOptions): void {
     target = `tmux pane ${paneId}`;
   }
 
-  const handle = startAiCommentWatch({ root, omcRoot, deliver });
+  const handle = startAiCommentWatch({
+    root,
+    omcRoot,
+    deliver,
+    onFatal: () => {
+      process.exitCode = 1;
+    },
+  });
   console.log(`Watching ${root} for AI comments; sending to ${target}.`);
 
   const stop = () => {

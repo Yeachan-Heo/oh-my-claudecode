@@ -26,6 +26,8 @@ export interface AiCommentWatchOptions {
   deliver: (delivery: AiCommentDelivery) => boolean;
   /** Quiet time before changed files are read. Default 300 ms. */
   debounceMs?: number;
+  /** Called once when the watch cannot cover the repository (out of watches or descriptors) and has stopped. */
+  onFatal?: () => void;
 }
 
 export interface AiCommentWatchHandle {
@@ -67,8 +69,16 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
     if (timer) clearTimeout(timer);
     timer = setTimeout(flush, debounceMs);
   });
-  watcher.on('error', (error) => {
+  watcher.on('error', (error: NodeJS.ErrnoException) => {
     console.error(`omc watch comments: ${error.message}`);
+    // Out of inotify watches or descriptors: some directories are no longer watched, so AI comments there would be missed without a sign.
+    // The watch stops instead of running on with partial coverage.
+    if (error.code === 'ENOSPC' || error.code === 'EMFILE') {
+      console.error('omc watch comments: the watch stops, because it cannot cover every directory of the repository (raise fs.inotify.max_user_watches)');
+      if (timer) clearTimeout(timer);
+      watcher.close();
+      options.onFatal?.();
+    }
   });
 
   return {
@@ -120,9 +130,23 @@ function processFile(
   const fresh = actions.filter(({ key }) => !known.has(key));
   if (fresh.length > 0) {
     const prompt = buildAiCommentPrompt([{ file: rel, content, comments }]);
-    if (deliver({ prompt, trigger: fresh[0].comment })) {
-      for (const { key } of fresh) known.add(key);
+    let sent = false;
+    let reason = '';
+    try {
+      sent = deliver({ prompt, trigger: fresh[0].comment });
+    } catch (error) {
+      reason = `: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    if (sent) {
+      for (const { key, comment } of fresh) {
+        known.add(key);
+        // What was typed or sent into the session is shown here, so a comment from a file the user did not edit is visible.
+        console.log(`omc watch comments: sent ${rel}:${comment.line}: ${comment.text}`);
+      }
       recordChanged = true;
+    } else {
+      // The comments stay unrecorded, so the next change of the file delivers them again.
+      console.error(`omc watch comments: delivery of ${rel} failed${reason}; it is retried on the next change of the file`);
     }
   }
 

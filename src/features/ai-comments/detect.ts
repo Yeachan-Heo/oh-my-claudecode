@@ -23,18 +23,36 @@ export interface AiCommentFile {
   comments: readonly AiComment[];
 }
 
-const COMMENT_MARKER = /(#|\/\/|--)(.*)$/;
 const LEADING_AI = /^AI([!?])?(?!\w)/;
 const TRAILING_AI = /(?<!\w)AI([!?])?$/;
 const CONTEXT_LINES = 3;
+/** Prose files: their `#` lines are headings and their `//` lines are text, so they hold no code comment. */
+const PROSE_FILE = /\.(md|mdx|markdown|txt|rst|adoc)$/i;
+
+/** The index of the comment marker that starts a comment on the line, or -1: a marker inside a quoted string does not count. */
+function markerStart(line: string): number {
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote !== null) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') quote = ch;
+    else if (ch === '#' || (ch === '/' && line[i + 1] === '/') || (ch === '-' && line[i + 1] === '-')) return i;
+  }
+  return -1;
+}
 
 export function detectAiComments(file: string, content: string): AiComment[] {
+  if (PROSE_FILE.test(file)) return [];
   const comments: AiComment[] = [];
   const lines = content.split(/\r?\n/);
   for (let index = 0; index < lines.length; index++) {
-    const marker = COMMENT_MARKER.exec(lines[index]);
-    if (!marker) continue;
-    const text = marker[2].trim();
+    const start = markerStart(lines[index]);
+    if (start < 0) continue;
+    const text = lines[index].slice(start).replace(/^(#|\/\/|--)/, '').trim();
     const kind = classify(text);
     if (kind === null) continue;
     comments.push({ file, line: index + 1, text, kind });

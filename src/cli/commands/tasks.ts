@@ -280,8 +280,8 @@ const windowRefused = (window: { since: number; floor: number; head: number }): 
 async function eventsCommand(words: string[], cwd: string, env: NodeJS.ProcessEnv, options: TasksOptions): Promise<TasksResult> {
   const [sub, ...rest] = words;
   if (sub !== 'tail' && sub !== 'export' && sub !== 'prune' && sub !== 'serve') return { code: 1, stdout: EVENTS_USAGE };
-  if (sub === 'serve') return serveJournal(options, env);
   if (env.OMC_TASK_JOURNAL !== '1') return { code: 1, stdout: '', stderr: JSON.stringify({ code: 'events_journal_disabled' }) };
+  if (sub === 'serve') return serveJournal(options, env);
   if (sub === 'prune') return { code: 0, stdout: `Pruned ${pruneJournal(env)} records` };
   if (sub === 'export') return exportJournal(rest.join(' ').trim(), cwd, env);
   return tailJournal(options, env);
@@ -291,7 +291,12 @@ async function eventsCommand(words: string[], cwd: string, env: NodeJS.ProcessEn
 async function serveJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promise<TasksResult> {
   const port = numberOption(options.port, 0, 0, 65535);
   if (port === null) return { code: 1, stdout: EVENTS_USAGE };
-  const server = await startTaskEventsServer({ env, port });
+  let server: Awaited<ReturnType<typeof startTaskEventsServer>>;
+  try {
+    server = await startTaskEventsServer({ env, port });
+  } catch (error) {
+    return { code: 1, stdout: '', stderr: `Not served: ${error instanceof Error ? error.message : String(error)}` };
+  }
   const write = options.write ?? ((text: string) => { process.stdout.write(text); });
   write(`Listening on http://${server.host}:${server.port}\n`);
   await new Promise<void>((resolve) => {
@@ -308,20 +313,30 @@ async function tailJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promi
   const limit = numberOption(options.limit, LIMIT_DEFAULT, 1, LIMIT_MAX);
   if (since === null || limit === null) return { code: 1, stdout: EVENTS_USAGE };
   const write = options.write ?? ((text: string) => { process.stdout.write(text); });
+  // Stdin is watched only by a follow run that asked to stop at its end. Every exit below releases it (listener removed,
+  // stream paused), so a returned command never keeps the process alive on an open pipe or terminal.
+  const stdin = options.follow && options.exitOnStdinEof ? (options.stdin ?? process.stdin) : null;
   let stdinEnded = false;
-  if (options.exitOnStdinEof) {
-    const stdin = options.stdin ?? process.stdin;
-    stdin.on('end', () => { stdinEnded = true; });
+  const onEnd = () => { stdinEnded = true; };
+  if (stdin) {
+    stdin.on('end', onEnd);
     stdin.resume();
   }
-  let cursor = since;
-  for (;;) {
-    const batch = readJournal(cursor, limit, env);
-    if (batch.truncated) return windowRefused(batch);
-    for (const record of batch.records) write(`${JSON.stringify(record)}\n`);
-    if (batch.records.length > 0) cursor = batch.records[batch.records.length - 1].seq;
-    if (!options.follow || stdinEnded) return { code: 0, stdout: '' };
-    await new Promise((resolve) => setTimeout(resolve, FOLLOW_MS));
+  try {
+    let cursor = since;
+    for (;;) {
+      const batch = readJournal(cursor, limit, env);
+      if (batch.truncated) return windowRefused(batch);
+      for (const record of batch.records) write(`${JSON.stringify(record)}\n`);
+      if (batch.records.length > 0) cursor = batch.records[batch.records.length - 1].seq;
+      if (!options.follow || stdinEnded) return { code: 0, stdout: '' };
+      await new Promise((resolve) => setTimeout(resolve, FOLLOW_MS));
+    }
+  } finally {
+    if (stdin) {
+      stdin.removeListener('end', onEnd);
+      stdin.pause();
+    }
   }
 }
 

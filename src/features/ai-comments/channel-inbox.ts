@@ -27,19 +27,15 @@ export function writeChannelInboxEntry(omcRoot: string, entry: ChannelInboxEntry
   return join(dir, name);
 }
 
-/** Channel sink for `omc watch comments --sink channel`. Returns false when the write fails. */
+/** Channel sink for `omc watch comments --sink channel`. A failed write throws, so the watcher reports it and keeps the comment unsent. */
 export function deliverToChannelInbox(omcRoot: string, delivery: AiCommentDelivery): boolean {
-  try {
-    writeChannelInboxEntry(omcRoot, {
-      content: delivery.prompt,
-      meta: {
-        kind: delivery.trigger.kind,
-        file: delivery.trigger.file,
-        line: delivery.trigger.line,
-      },
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  writeChannelInboxEntry(omcRoot, {
+    content: delivery.prompt,
+    meta: {
+      kind: delivery.trigger.kind,
+      file: delivery.trigger.file,
+      line: delivery.trigger.line,
+    },
+  });
+  return true;
 }

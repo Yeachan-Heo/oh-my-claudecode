@@ -70,7 +70,7 @@ export function skipped(eventToken: string, env?: NodeJS.ProcessEnv): boolean;
 /** Why the task list tool's call is refused by the list it meets, or null when the list takes it. */
 export function updateRejection(items: TaskListItem[], input: unknown): string | null;
 
-/** One record of the event journal: the list after one change, and the operation of the call that made it. */
+/** One record of the event journal: the list after one published fold, and the operation of the last call that fold took in. */
 export interface JournalRecord {
   v: number;
   seq: number;
