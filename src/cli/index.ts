@@ -62,6 +62,7 @@ import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { planAttestCommand } from './commands/plan-attest.js';
+import { skillStatesCommand, SKILLS_HELP } from './commands/skill-states.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
@@ -1732,6 +1733,21 @@ program
   .addHelpText('after', `\n${ULTRAGOAL_HELP}`)
   .action(async (args: string[]) => {
     await ultragoalCommand(args);
+  });
+
+/**
+ * Skills command - list and switch bundled skill states (OMC_SKILL_STATES=1 enforces them)
+ */
+program
+  .command('skills')
+  .description('List and switch bundled skill states (enforced with OMC_SKILL_STATES=1)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'skills subcommand arguments')
+  .addHelpText('after', `\n${SKILLS_HELP}`)
+  .action(async (args: string[]) => {
+    await skillStatesCommand(args);
   });
 
 /**
