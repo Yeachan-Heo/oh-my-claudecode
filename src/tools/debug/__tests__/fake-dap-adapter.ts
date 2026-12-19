@@ -4,7 +4,7 @@
 // JSON line to the file named by FAKE_DAP_LOG.
 //
 // Requests with a debug-tool behaviour: launch, attach, configurationDone, setBreakpoints (line 99 is not verified),
-// setFunctionBreakpoints, continue (stops at a breakpoint), threads, stackTrace, evaluate, next, stepIn, stepOut, pause,
+// setFunctionBreakpoints (function nosuchfn is not verified), continue (stops at a breakpoint), threads, stackTrace, evaluate, next, stepIn, stepOut, pause,
 // instruction and data breakpoints, disassemble, writeMemory, modules, loadedSources, scopes, variables, x-echo and disconnect.
 // Program names: noisy.py emits 200 KB of output, chatty.py a short coloured line, short.py ends with a terminated event on continue.
 // Flags (passed after the script path in the adapter's args): --conditional (supportsConditionalBreakpoints),
@@ -91,7 +91,11 @@ function serve(input, output) {
         return;
       }
       case 'setFunctionBreakpoints':
-        respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map(() => ({ verified: true })) });
+        respond(request, {
+          breakpoints: (request.arguments.breakpoints ?? []).map((b) => (b.name === 'nosuchfn'
+            ? { verified: false, message: 'function not found' }
+            : { verified: true })),
+        });
         return;
       case 'continue':
         respond(request, { allThreadsContinued: true });
