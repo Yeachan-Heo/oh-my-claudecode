@@ -36,6 +36,7 @@ vi.mock("https", async () => {
       const req = new EventEmitter() as import("events").EventEmitter & {
         write(chunk: Buffer | string): boolean;
         destroy(): void;
+        setTimeout(ms: number): unknown;
         end(chunk?: Buffer | string): void;
       };
       req.write = (chunk: Buffer | string) => {
@@ -43,6 +44,8 @@ vi.mock("https", async () => {
         return true;
       };
       req.destroy = () => {};
+      // ClientRequest has setTimeout; the upload sets the response wait after the file is sent.
+      req.setTimeout = () => req;
       req.end = (chunk?: Buffer | string) => {
         if (chunk !== undefined) req.write(chunk);
         setImmediate(() => {
