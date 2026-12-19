@@ -257,10 +257,6 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
       try { unlinkSync(path); } catch {}
       continue;
     }
-    if (isForeignOwner(record) && Date.now() - Date.parse(record.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
-      try { unlinkSync(path); } catch {}
-      continue;
-    }
     records.push({ path, record });
   }
   // A precomputed map (same-process reuse, issue #3995) verifies records
@@ -277,6 +273,11 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
         records,
       ));
   for (const { path, record } of records) {
+    // Checked here, after the machine is named: judging a foreign record reads the machine id, which must not spawn the naming program early.
+    if (isForeignOwner(record) && Date.now() - Date.parse(record.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
+      try { unlinkSync(path); } catch {}
+      continue;
+    }
     const current = currentIdentities.get(record.pid);
     if ((windows && stale(record)) || (current && current !== record.processStartIdentity && !isForeignOwner(record))) {
       try { unlinkSync(path); } catch {}

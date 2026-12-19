@@ -251,7 +251,6 @@ export function readOccupiedPluginRoots(configDir = getClaudeConfigDir(), option
     }
     try { record = JSON.parse(content); } catch { try { unlinkSync(path); } catch { /* best effort */ } continue; }
     if (!validRecord(record)) { try { unlinkSync(path); } catch { /* best effort */ } continue; }
-    if (isForeignOwner(record) && now - Date.parse(record.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) { try { unlinkSync(path); } catch { /* best effort */ } continue; }
     const age = now - Date.parse(record.updatedAt);
     // The clock of another host is not judged here: a record of another place cannot be told invalid by its date.
     if (age < -5 * 60 * 1000 && !isForeignOwner(record)) { try { unlinkSync(path); } catch { /* best effort */ } continue; }
@@ -264,6 +263,8 @@ export function readOccupiedPluginRoots(configDir = getClaudeConfigDir(), option
     ? options.identities
     : processStartIdentities([...records.filter(({ record }) => !isForeignOwner(record)).map(({ record }) => record.pid), ...(options.includePids ?? [])]);
   for (const { path, record } of records) {
+    // Checked here, after the machine is named: judging a foreign record reads the machine id, which must not spawn the naming program early.
+    if (isForeignOwner(record) && Date.now() - Date.parse(record.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) { try { unlinkSync(path); } catch { /* best effort */ } continue; }
     // A record of another host or PID namespace is not probed: no local probe can judge its owner (the readers of the helper ask only for the others).
     const currentIdentity = isForeignOwner(record)
       ? null
