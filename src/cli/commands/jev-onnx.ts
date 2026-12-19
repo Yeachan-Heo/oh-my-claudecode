@@ -70,8 +70,7 @@ export function jevOnnxModelsCommand(options: { omcRoot?: string; io?: JevOnnxIo
   for (const model of MODELS) {
     const source = model.source.kind === 'hub' ? 'download' : 'local export';
     const present = existsSync(modelDirOf(onnxRoot, model)) ? 'present' : 'absent';
-    const note = model.family === 'gliner' ? ' (not supported by serve: it extracts entities)' : '';
-    io.out(`${model.id}\t${model.family}\t${source}\t${model.source.revision}\t${present}${note}`);
+    io.out(`${model.id}\t${model.family}\t${source}\t${model.source.revision}\t${present}`);
   }
   io.out(`default: ${DEFAULT_MODEL_ID}`);
   return 0;

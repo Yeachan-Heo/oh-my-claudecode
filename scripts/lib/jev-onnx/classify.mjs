@@ -5,7 +5,7 @@
  * not into OMC's own package, and they are loaded only when a classifier starts.
  *
  * GLiClass scores all labels in one pass: a softmax over the label logits. DeBERTa NLI scores each label as a hypothesis:
- * a softmax over the entailment logits. GLiNER extracts entities rather than classifying, so it is refused here.
+ * a softmax over the entailment logits.
  * Probabilities are model estimates, not calibrated guarantees; `omc jev-onnx probe` measures them on examples.
  *
  * Input shapes follow OpenClaw's ONNX plugin (MIT), extensions/onnx/src/model-loader.ts.
@@ -37,7 +37,7 @@ export class JevOnnxRuntimeError extends Error {
   }
 }
 
-/** A model the server cannot classify with (unknown, or an entity extractor). */
+/** A model the server cannot classify with (not in the catalog, or not served). */
 export class JevOnnxUnsupportedModelError extends Error {
   constructor(message) {
     super(message);
@@ -123,7 +123,7 @@ function textOf({ instructions, state }, cut) {
 /**
  * The longest text the input can make that `fits` accepts: the state is cut to the longest prefix that fits. A token count
  * grows with the prefix, so a binary search finds it. Returns undefined when the instructions alone do not fit, since the
- * instructions are never cut.
+ * instructions are never cut. `truncated` says the state was cut.
  */
 function fittingText(input, fits) {
   if (!fits(textOf(input, 0))) return undefined;
@@ -134,7 +134,7 @@ function fittingText(input, fits) {
     if (fits(textOf(input, middle))) low = middle;
     else high = middle - 1;
   }
-  return textOf(input, low);
+  return { text: textOf(input, low), truncated: low < input.state.length };
 }
 
 /** The reserved GLiClass markers may not appear in the criteria or the text: they would rewrite the rubric. */
@@ -145,7 +145,7 @@ function checkReservedMarkers(input, labels) {
   }
 }
 
-/** GLiClass: the labels and the text are packed in one input; the logits are one per label. */
+/** GLiClass: the labels and the text are packed in one input; the logits are one per label. Resolves to `{logits, truncated}`. */
 function gliclassScorer(ort, tokenizer, session, maxTokens) {
   const labelToken = tokenizer.token_to_id('<<LABEL>>');
   const separatorToken = tokenizer.token_to_id('<<SEP>>');
@@ -160,7 +160,7 @@ function gliclassScorer(ort, tokenizer, session, maxTokens) {
     if (text === undefined) {
       throw new JevOnnxInputError(`the instructions and the criteria alone exceed the GLiClass ${maxTokens}-token limit`);
     }
-    const encoded = encodeModelText(tokenizer, packedOf(text));
+    const encoded = encodeModelText(tokenizer, packedOf(text.text));
     const labelCount = encoded.ids.filter((token) => token === labelToken).length;
     const separatorCount = encoded.ids.filter((token) => token === separatorToken).length;
     if (labelCount !== labels.length || separatorCount !== 1 || (exampleToken !== undefined && encoded.ids.includes(exampleToken))) {
@@ -176,11 +176,11 @@ function gliclassScorer(ort, tokenizer, session, maxTokens) {
       || scores.dims[1] !== labels.length || scores.data.length !== labels.length) {
       throw new Error('GLiClass returned a label-logit tensor of an unexpected shape');
     }
-    return Array.from(scores.data);
+    return { logits: Array.from(scores.data), truncated: text.truncated };
   };
 }
 
-/** DeBERTa NLI: each label is a hypothesis paired with the text; the entailment logit is the label's score. */
+/** DeBERTa NLI: each label is a hypothesis paired with the text; the entailment logit is the label's score. Resolves to `{logits, truncated}`. */
 function debertaScorer(ort, tokenizer, session, maxTokens) {
   const pad = tokenizer.token_to_id('[PAD]');
   if (pad === undefined) throw new Error('the DeBERTa tokenizer is missing its padding token');
@@ -190,7 +190,7 @@ function debertaScorer(ort, tokenizer, session, maxTokens) {
     if (text === undefined) {
       throw new JevOnnxInputError(`the instructions and the criteria alone exceed the DeBERTa ${maxTokens}-token limit`);
     }
-    const pairs = pairsOf(text);
+    const pairs = pairsOf(text.text);
     const logits = [];
     for (let offset = 0; offset < pairs.length; offset += DEBERTA_BATCH) {
       const batch = pairs.slice(offset, offset + DEBERTA_BATCH);
@@ -213,7 +213,7 @@ function debertaScorer(ort, tokenizer, session, maxTokens) {
       }
       for (let row = 0; row < batch.length; row++) logits.push(scores.data[row * 2]);
     }
-    return logits;
+    return { logits, truncated: text.truncated };
   };
 }
 
@@ -221,8 +221,9 @@ function debertaScorer(ort, tokenizer, session, maxTokens) {
  * A classifier for the given models. `models` lists the model ids the server answers with; the first one is the default.
  * At most `maxLoaded` sessions stay in memory (the least recently used is released). Calls run one at a time.
  *
- * classify({ instructions, state }, labels, modelId) resolves to one probability per label, in the order of labels. The
- * state is cut to the model's token limit; the instructions and the labels are never cut.
+ * classify({ instructions, state }, labels, modelId) resolves to `{ probabilities, truncated }`: one probability per label,
+ * in the order of labels, and whether the state was cut to the model's token limit (the instructions and the labels are
+ * never cut).
  * warm() loads the runtime and the first `maxLoaded` models, so that a missing runtime or a bad file fails at startup.
  */
 export function createClassifier({
@@ -242,9 +243,6 @@ export function createClassifier({
   for (const id of models) {
     const model = findModel(id);
     if (!model) throw new JevOnnxUnsupportedModelError(`unknown model ${id}`);
-    if (model.family === 'gliner') {
-      throw new JevOnnxUnsupportedModelError(`${id} is not supported by serve: GLiNER extracts entities, it does not classify`);
-    }
   }
 
   const sessions = new Map();
@@ -314,7 +312,8 @@ export function createClassifier({
       if (!models.includes(modelId)) throw new JevOnnxUnsupportedModelError(`${modelId} is not served`);
       return serialized(async () => {
         const entry = await acquire(modelId);
-        return softmax(await entry.scorer(input, labels));
+        const { logits, truncated } = await entry.scorer(input, labels);
+        return { probabilities: softmax(logits), truncated };
       });
     },
     async close() {

@@ -5,8 +5,9 @@
  * http://127.0.0.1:<port>/v1/systemone and the judgment points send their requests here: a loopback endpoint takes no
  * key, and a request that fails degrades to the heuristic twin as with any other endpoint.
  *
- * The classifier is injected: classify({instructions, state}, labels, modelId) resolves to one probability per label, aligned
- * with labels (see lib/jev-onnx/classify.mjs for the ONNX one). The server holds no model and makes no network call of its own.
+ * The classifier is injected: classify({instructions, state}, labels, modelId) resolves to {probabilities, truncated}, one
+ * probability per label aligned with labels, and whether the classifier cut the state (see lib/jev-onnx/classify.mjs for
+ * the ONNX one). The server holds no model and makes no network call of its own.
  */
 
 import { createServer } from 'node:http';
@@ -14,7 +15,8 @@ import { answerFor, classifiedInput, JevOnnxInputError, questionLabels } from '.
 
 export const JEV_PATH = '/v1/systemone';
 export const MAX_BODY_BYTES = 256 * 1024;
-export const MAX_QUESTIONS = 32;
+// The compaction hook sends up to BATCH (40) questions per request; the test pins the two together.
+export const MAX_QUESTIONS = 40;
 export const DEFAULT_PORT = 8768;
 export const DEFAULT_MAX_CHARS = 8000;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1']);
@@ -63,7 +65,8 @@ function readBody(req) {
 /**
  * The answers to one Jev request. Each question is classified on its own, against its own labels; a question that
  * cannot be scored fails the whole request with JevOnnxInputError. The request's model names one of the served models
- * when it is one; any other value (the Jev alias, for example) gets the first served model.
+ * when it is one; any other value (the Jev alias, for example) gets the first served model. An answer whose state was
+ * cut carries `truncated: true` (see answerFor).
  */
 export async function answerJevRequest(body, { classify, models, maxChars }) {
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -85,8 +88,8 @@ export async function answerJevRequest(body, { classify, models, maxChars }) {
     const question = questions[name];
     const { labels } = questionLabels(question);
     const input = classifiedInput(question.instructions, body.state, maxChars);
-    const probabilities = await classify(input, labels, chosen);
-    answers[name] = answerFor(question, probabilities);
+    const scored = await classify(input, labels, chosen);
+    answers[name] = answerFor(question, scored.probabilities, input.truncated || scored.truncated);
   }
   return { answers, model: chosen };
 }

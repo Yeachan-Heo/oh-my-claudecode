@@ -105,14 +105,18 @@ function distribution(probabilities, count) {
 }
 
 /**
- * The answer to one question from the probabilities of its labels (aligned with questionLabels(question).labels).
+ * The answer to one question from the probabilities of its labels (aligned with questionLabels(question).labels). When the
+ * state the classifier read was cut (`truncated`), the answer carries `truncated: true`: it is scored on the head of the
+ * state only, and a point may ignore it. The field is absent otherwise.
  *
- * @returns {object} `{type:'choice', choice, probabilities, confidence}`, `{type:'noul', noul}` or `{type:'score', score, confidence}`
+ * @returns {object} `{type:'choice', choice, probabilities, confidence}`, `{type:'noul', noul}` or
+ * `{type:'score', score, confidence}`, with `truncated: true` when the state was cut
  */
-export function answerFor(question, probabilities) {
+export function answerFor(question, probabilities, truncated = false) {
   const { type, keys, labels } = questionLabels(question);
   const p = distribution(probabilities, labels.length);
-  if (type === 'noul') return { type: 'noul', noul: p[0] };
+  const cut = truncated ? { truncated: true } : {};
+  if (type === 'noul') return { type: 'noul', noul: p[0], ...cut };
   let best = 0;
   for (let i = 1; i < p.length; i++) if (p[i] > p[best]) best = i;
   if (type === 'choice') {
@@ -121,11 +125,12 @@ export function answerFor(question, probabilities) {
       choice: keys[best],
       probabilities: Object.fromEntries(keys.map((key, i) => [key, p[i]])),
       confidence: p[best],
+      ...cut,
     };
   }
   let score = 0;
   for (let i = 0; i < p.length; i++) score += i * p[i];
-  return { type: 'score', score, confidence: p[best] };
+  return { type: 'score', score, confidence: p[best], ...cut };
 }
 
 /** The instructions of a question as one text: a string, or an object `{question, compare, focus}` read field by field. */
@@ -155,11 +160,16 @@ export function instructionsText(instructions) {
 /**
  * The input a classifier reads for one question: its instructions as text, and the state as JSON cut to maxChars
  * characters (the client already cuts the state; the server keeps its own limit as well). The classifier cuts the state
- * again to the token limit of its model; the instructions and the criteria are never cut.
+ * again to the token limit of its model; the instructions and the criteria are never cut. `truncated` says the state was
+ * cut here.
  *
- * @returns {{ instructions: string, state: string }}
+ * @returns {{ instructions: string, state: string, truncated: boolean }}
  */
 export function classifiedInput(instructions, state, maxChars) {
   const stateJson = typeof state === 'string' ? state : JSON.stringify(state ?? null);
-  return { instructions: instructionsText(instructions), state: stateJson.slice(0, maxChars) };
+  return {
+    instructions: instructionsText(instructions),
+    state: stateJson.slice(0, maxChars),
+    truncated: stateJson.length > maxChars,
+  };
 }

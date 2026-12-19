@@ -24,7 +24,11 @@ export interface ProbeResult {
 export function parseExamples(text: string): ProbeExample[];
 
 export function runProbe(options: {
-  classify: (input: { instructions: string; state: string }, labels: string[], modelId: string) => Promise<number[]>;
+  classify: (
+    input: { instructions: string; state: string },
+    labels: string[],
+    modelId: string,
+  ) => Promise<{ probabilities: number[]; truncated: boolean }>;
   examples: ProbeExample[];
   modelId: string;
 }): Promise<ProbeResult>;

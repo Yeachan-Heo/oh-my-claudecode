@@ -33,11 +33,6 @@ function preset(id, name, repository, revision, files, family = 'gliclass') {
   return { id, name, family, maxTokens: 512, source };
 }
 
-const GLINER_TOKENIZER_FILES = [
-  file(8341713, 'cbc8ae6037812709c9c26f2a160f8dc48b0440bcb79c8141804259ae2d6adac3', 'tokenizer.json'),
-  file(646, 'fd4a31dc2f1f17e31638c5f0e783b81cdb2fbe6bddd116a8d9e5d50d78148cf1', 'tokenizer_config.json'),
-];
-
 export const MODELS = Object.freeze([
   preset('gliclass-edge-v3.0', 'GLiClass Edge v3', 'cnmoro/gliclass-edge-v3.0-onnx', '1167c26c90183f20165120292dc5c7684af406ae', [
     file(131130181, '5289497ae11bb612806e56eefa168c6338e3e5d9f548e8012f1e10560e19fa8f'),
@@ -47,14 +42,6 @@ export const MODELS = Object.freeze([
     file(747316021, '1395fde4ae8de8e41f51080c18a09c48c704b5a1dd34d78950b6c9a11efddd7b'),
     file(8649499, '9db2e87fbab9819100edd8d6dc7a54f82167045d04bfb752039dae4efb9cd85c', 'tokenizer.json'),
   ]),
-  preset('gliner2.5-small-v1', 'GLiNER 2.5 Small', 'nicolasembleton/gliner2.5-small-v1-onnx', '5e2e3f51adfb0eeb7c1f83464400b4d498d41659', [
-    file(288521577, '12dda5cf4b0e9ed3af17596cef1cdbd22185a32fcc230af4f476353b5e4ade1f', 'onnx/model.onnx'),
-    ...GLINER_TOKENIZER_FILES,
-  ], 'gliner'),
-  preset('gliner2.5-base-v1', 'GLiNER 2.5 Base', 'nicolasembleton/gliner2.5-base-v1-onnx', 'b29dcb3c273644e833837933533ac37274fe585e', [
-    file(746400205, 'db56fe723c14e856ab5618a5bceb66b55a1e8d2cf5f3026202c45e6ff4b86f42', 'onnx/model.onnx'),
-    ...GLINER_TOKENIZER_FILES,
-  ], 'gliner'),
   preset('deberta-v3-base-zeroshot-v2.0', 'DeBERTa Zero-shot v2', 'MoritzLaurer/deberta-v3-base-zeroshot-v2.0', '8e7e5af5983a0ddb1a5b45a38b129ab69e2258e8', [
     file(738563249, 'd46fa6c1addc598abd34af8651120291f51417ddfce45b9d5f70bc32d3efa81c', 'onnx/model.onnx'),
     file(1016, 'a1c8011b852ae46d6ac26160d358fa595861d261352885f8f7bfcd2811030d9f', 'config.json'),

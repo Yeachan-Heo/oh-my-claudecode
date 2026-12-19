@@ -8,7 +8,7 @@ export interface ModelFile {
 export type ModelPreset = {
   id: string;
   name: string;
-  family: 'gliclass' | 'gliner' | 'deberta';
+  family: 'gliclass' | 'deberta';
   maxTokens: number;
   source:
     | { kind: 'hub'; repository: string; revision: string; files: ModelFile[] }

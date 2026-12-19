@@ -36,14 +36,14 @@ export function parseExamples(text) {
 }
 
 /**
- * Classify every example and measure the result. classify({instructions, state}, labels, modelId) resolves to one
- * probability per label; an example is a state with no instructions, so the classifier reads it as the question's text
- * does. A tie for the top probability goes to the label listed first.
+ * Classify every example and measure the result. classify({instructions, state}, labels, modelId) resolves to
+ * {probabilities, truncated}, one probability per label; an example is a state with no instructions, so the classifier
+ * reads it as the question's text does. A tie for the top probability goes to the label listed first.
  */
 export async function runProbe({ classify, examples, modelId }) {
   const rows = [];
   for (const example of examples) {
-    const probabilities = await classify({ instructions: '', state: example.text }, example.labels, modelId);
+    const { probabilities } = await classify({ instructions: '', state: example.text }, example.labels, modelId);
     let top = 0;
     for (let i = 1; i < probabilities.length; i++) if (probabilities[i] > probabilities[top]) top = i;
     rows.push({

@@ -11,11 +11,12 @@ export interface QuestionLabels {
 }
 
 export function questionLabels(question: unknown): QuestionLabels;
-export function answerFor(question: unknown, probabilities: number[]): Record<string, unknown>;
+export function answerFor(question: unknown, probabilities: number[], truncated?: boolean): Record<string, unknown>;
 export function instructionsText(instructions: unknown): string;
 export interface ClassifiedInput {
   instructions: string;
   state: string;
+  truncated: boolean;
 }
 
 export function classifiedInput(instructions: unknown, state: unknown, maxChars: number): ClassifiedInput;
