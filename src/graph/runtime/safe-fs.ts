@@ -283,19 +283,20 @@ export function writeOperationFileAtomically(
 }
 
 /**
- * Create one contained artifact with `O_EXCL`: when two writers race, exactly
- * one creates `name` and the other fails with EEXIST. Contents are written and
- * fsynced through the descriptor; a failed write removes the partial file. A
- * reader that polls mid-write sees a truncated JSON prefix, which never parses.
+ * Create one contained artifact so that it appears complete or not at all: the contents are written and
+ * fsynced under a temp name, then hard-linked to `name`. The link fails with EEXIST when `name` exists, so of
+ * two racing writers exactly one lands, and a reader never sees a partial file under `name`. Nothing is ever
+ * unlinked at `name`: an existing file of any content is kept.
  */
-export function createOperationFileExclusively(
+export function linkOperationFileExclusively(
   operations: DirectoryOperations,
   name: string,
   contents: string | Buffer,
 ): void {
   assertSafeContainedFileName(name);
+  const temporary = `${name}.tmp.${randomBytes(6).toString("hex")}`;
   const fd = operations.open(
-    name,
+    temporary,
     fsConstants.O_WRONLY |
       fsConstants.O_CREAT |
       fsConstants.O_EXCL |
@@ -303,15 +304,20 @@ export function createOperationFileExclusively(
     0o600,
   );
   try {
-    assertPrivateRegularFile(fd, name);
+    assertPrivateRegularFile(fd, temporary);
     writeSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
     fsyncSync(fd);
   } catch (error) {
     closeSync(fd);
-    try { operations.unlink(name); } catch { /* best-effort partial cleanup */ }
+    try { operations.unlink(temporary); } catch { /* best-effort temp cleanup */ }
     throw error;
   }
   closeSync(fd);
+  try {
+    operations.link(temporary, name);
+  } finally {
+    try { operations.unlink(temporary); } catch { /* best-effort temp cleanup */ }
+  }
   operations.sync();
 }
 

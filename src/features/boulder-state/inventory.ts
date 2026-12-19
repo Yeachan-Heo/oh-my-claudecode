@@ -105,8 +105,10 @@ function assertPlanId(id: string): void {
   }
 }
 
+/** Path of a plan relative to the project; an absolute path when the plan lives outside it (a centralized ultragoal root). */
 function repoRelative(directory: string, path: string): string {
-  return relative(resolve(directory), path).split('\\').join('/');
+  const rel = relative(resolve(directory), path).split('\\').join('/');
+  return rel === '..' || rel.startsWith('../') ? path : rel;
 }
 
 async function modifiedAt(path: string): Promise<string> {

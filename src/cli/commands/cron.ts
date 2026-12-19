@@ -19,7 +19,6 @@ import { createHash } from 'crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
 import { extname, join, relative, resolve, sep } from 'path';
 import { getProjectOmcDir } from '../../lib/worktree-paths.js';
-import { notify } from '../../notifications/index.js';
 import {
   buildSchedulePlan,
   defaultIntakeRunner,
@@ -68,6 +67,8 @@ const CRON_FIELD = /^[0-9*/,-]+$/;
 const DEFAULT_TIMEOUT_SEC = 120;
 const MAX_TIMEOUT_SEC = 3600;
 const MAX_OUTPUT_BYTES = 3500;
+/** Largest stdout or stderr a job may print before it is stopped: spawnSync's default 1 MiB is far below a log dump. */
+const MAX_CHILD_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_STDERR_CHARS = 400;
 const INTERPRETERS: Record<string, string> = { '.sh': 'bash', '.py': 'python3' };
 /** Characters that cannot be written into a crontab or schtasks line safely. */
@@ -237,6 +238,7 @@ function executeScript(cwd: string, job: CronJob, script: { relPath: string; int
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     timeout: job.timeoutSec * 1000,
+    maxBuffer: MAX_CHILD_OUTPUT_BYTES,
   });
   const stderrTail = (child.stderr ?? '').trim().slice(-MAX_STDERR_CHARS);
   const alert = (headline: string): ScriptOutcome => ({
@@ -246,6 +248,10 @@ function executeScript(cwd: string, job: CronJob, script: { relPath: string; int
 
   if (child.error && (child.error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
     return alert(`cron ${job.name} failed (timed out after ${job.timeoutSec} s)`);
+  }
+  // The script did start: only its output exceeded the buffer.
+  if (child.error && (child.error as NodeJS.ErrnoException).code === 'ENOBUFS') {
+    return alert(`cron ${job.name} failed (output larger than ${MAX_CHILD_OUTPUT_BYTES / (1024 * 1024)} MiB)`);
   }
   if (child.error) {
     return alert(`cron ${job.name} failed (cannot start ${script.interpreter}: ${(child.error as NodeJS.ErrnoException).code ?? child.error.message})`);
@@ -271,7 +277,16 @@ async function deliverNotify(job: CronJob, cwd: string, text: string): Promise<b
     else delete process.env[switchName];
   }
   try {
-    const result = await notify('cron-output', { sessionId: `cron:${job.name}`, projectPath: cwd, cronOutput: text });
+    // Loaded here, not at import: `omc` starts without the notification stack unless cron is switched on.
+    const { notify } = await import('../../notifications/index.js');
+    // A cron output takes no reply, so it must not register the current tmux or Herdr pane for one.
+    const result = await notify('cron-output', {
+      sessionId: `cron:${job.name}`,
+      projectPath: cwd,
+      cronOutput: text,
+      tmuxPaneId: '',
+      tmuxSession: '',
+    });
     return result?.anySuccess === true;
   } finally {
     for (const [switchName, value] of saved) {
@@ -378,9 +393,18 @@ export function removeCronJob(options: { cwd: string; name: string }, overrides:
   return { exitCode: 0, message: `job ${options.name} removed` };
 }
 
+/**
+ * Deletes the scheduled task. A task that is already gone (deleted in Task Scheduler, or left by an earlier
+ * remove that failed half way) counts as removed, so its registry entry can always be dropped: the delete is
+ * refused only when the task still exists.
+ */
 function deleteScheduledTask(env: CronEnv, cwd: string, name: string): string | undefined {
-  const remove = env.runner('schtasks', ['/Delete', '/TN', taskName(name, cwd), '/F'], { cwd });
-  return remove.status !== 0 ? `schtasks could not delete the task:\n${remove.stderr.trim().slice(0, 400)}` : undefined;
+  const task = taskName(name, cwd);
+  const remove = env.runner('schtasks', ['/Delete', '/TN', task, '/F'], { cwd });
+  if (remove.status === 0) return undefined;
+  const stillThere = env.runner('schtasks', ['/Query', '/TN', task], { cwd });
+  if (stillThere.status !== 0) return undefined;
+  return `schtasks could not delete the task:\n${remove.stderr.trim().slice(0, 400)}`;
 }
 
 /**

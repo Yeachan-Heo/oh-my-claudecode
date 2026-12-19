@@ -8,10 +8,19 @@ import {
   type PlanMove,
   restorePlan,
 } from '../../features/boulder-state/inventory.js';
+import { getGitTopLevel } from '../../lib/worktree-paths.js';
 
 /** `omc plans` is registered only when OMC_PLANS=1. */
 export function plansCommandEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.OMC_PLANS === '1';
+}
+
+/**
+ * The project the plans belong to, the same for planner and ultragoal plans: the git top level of the working
+ * directory, or the directory itself outside git. Run from a subdirectory, it still names the repository.
+ */
+function planProjectRoot(): string {
+  return getGitTopLevel(process.cwd()) ?? process.cwd();
 }
 
 function parseCount(name: string, raw: string): number {
@@ -68,7 +77,7 @@ export function plansCommand(): Command {
     .action((options: { json?: boolean; limit: string; offset: string; archived?: boolean }) =>
       runPlansAction(async () => {
         const offset = parseCount('offset', options.offset);
-        const inventory = await listPlanInventory(process.cwd(), {
+        const inventory = await listPlanInventory(planProjectRoot(), {
           limit: parseCount('limit', options.limit),
           offset,
           archived: options.archived === true,
@@ -84,7 +93,7 @@ export function plansCommand(): Command {
     .option('--yes', 'perform the move', false)
     .action((id: string, options: { yes?: boolean }) =>
       runPlansAction(async () => {
-        printMove('archive', id, await archivePlan(process.cwd(), id, { yes: options.yes === true }));
+        printMove('archive', id, await archivePlan(planProjectRoot(), id, { yes: options.yes === true }));
       }),
     );
 
@@ -94,7 +103,7 @@ export function plansCommand(): Command {
     .option('--yes', 'perform the move', false)
     .action((id: string, options: { yes?: boolean }) =>
       runPlansAction(async () => {
-        printMove('restore', id, await restorePlan(process.cwd(), id, { yes: options.yes === true }));
+        printMove('restore', id, await restorePlan(planProjectRoot(), id, { yes: options.yes === true }));
       }),
     );
 
@@ -103,7 +112,7 @@ export function plansCommand(): Command {
     .description('Print an assignment template for a worker')
     .action((id: string) =>
       runPlansAction(async () => {
-        console.log(await planHandoff(process.cwd(), id));
+        console.log(await planHandoff(planProjectRoot(), id));
       }),
     );
 

@@ -821,8 +821,10 @@ export async function runGraph(
       }
     }
     let projection = initialRunProjection(stored);
+    // A resumed run keeps the mark while nothing has been dispatched (a human-ask entry waits without
+    // running anything); it is dropped before the first attempt starts (see below).
+    let markHeld = resumesSuspension;
     if (descriptorIsFresh || resumesSuspension) {
-      // Resuming drops the mark: from here on an interrupted first step is refused again.
       await store.save({
         schema_version: 1,
         descriptor_hash: stored.descriptor_hash,
@@ -830,6 +832,7 @@ export async function runGraph(
         revision_id: stored.revision_id,
         epoch,
         saved_at_seq: -1,
+        ...(markHeld ? { suspended_before_first_commit: true as const } : {}),
         projection,
       }, () => fence.assertEpoch(epoch));
     }
@@ -1246,6 +1249,20 @@ export async function runGraph(
       fence.assertEpoch(epoch);
       if (options.signal?.aborted === true) {
         throw new Error("graph run aborted");
+      }
+      if (markHeld && listReadyExecutableActivations(sealed, projection).length > 0) {
+        // The first attempt is about to start. The mark goes first, so from here on an interrupted first
+        // step is refused on a rerun, exactly as for a run that was never suspended.
+        await store.save({
+          schema_version: 1,
+          descriptor_hash: stored.descriptor_hash,
+          run_id: stored.run_id,
+          revision_id: stored.revision_id,
+          epoch,
+          saved_at_seq: -1,
+          projection,
+        }, () => fence.assertEpoch(epoch));
+        markHeld = false;
       }
       while (
         inflight.length < concurrencyLimit &&

@@ -34,7 +34,7 @@ import type {
 } from "../types.js";
 import {
   assertSafeContainedFileName,
-  createOperationFileExclusively,
+  linkOperationFileExclusively,
   readOperationFileNoFollow,
   withContainedSubdirectoryOperations,
   writeOperationFileAtomically,
@@ -65,6 +65,8 @@ export interface PendingApprovalRecord {
   /** Human-ask only: the answer fields and the names of published filepath fields. */
   readonly fields?: readonly GraphHumanAskField[];
   readonly publish?: readonly string[];
+  /** Human-ask only: the runner's project root, whose real path bounds the files an answer may name. */
+  readonly project_root?: string;
 }
 
 /** Decision artifact carrying a human-ask answer (`kind: "answer"`). */
@@ -445,6 +447,7 @@ export function createHumanAskPrompter(options: HumanAskPrompterOptions): HumanA
         deadline_at: new Date(deadlineMs).toISOString(),
         fields: request.fields,
         publish: request.publish,
+        project_root: options.projectRoot,
       };
       withApprovalOperations(runDir, PENDING_COMPONENTS, true, (operations) => {
         writeOperationFileAtomically(
@@ -505,16 +508,22 @@ export function writeHumanAnswer(options: {
   if (pending === null || pending.kind !== "answer" || pending.fields === undefined) {
     throw new Error(`no pending question "${options.activationId}" in run "${options.runId}"`);
   }
+  if (pending.project_root === undefined) {
+    throw new Error(`pending question "${options.activationId}" in run "${options.runId}" has no project root`);
+  }
+  // The same roots `poll` accepts, so an answer that this call records is never refused by the runner:
+  // a relative path is taken from the answerer's directory, then must lie under the runner's project or the run.
+  const roots = [realpathSync(pending.project_root), realpathSync(runDir.path)];
   const checked = checkHumanAnswer(
     pending.fields,
     options.input,
-    sourceFileValue(options.projectRoot, runDir.path),
+    sourceFileValue(options.projectRoot, roots),
   );
   const alreadyAnswered = (): Error =>
     new Error(`question "${options.activationId}" in run "${options.runId}" is already answered`);
   // The first answer stands. Refused before anything is copied, so a second
   // answer never replaces the files the first answer points at.
-  if (hasAnswerDecision(runDir, options.activationId)) throw alreadyAnswered();
+  if (hasDecisionFile(runDir, options.activationId)) throw alreadyAnswered();
   const answer = publishAnswerFiles(runDir, options.activationId, checked, pending.publish ?? []);
   const record: AnswerDecisionRecord = {
     kind: "answer",
@@ -525,13 +534,10 @@ export function writeHumanAnswer(options: {
   try {
     withApprovalOperations(runDir, DECISIONS_COMPONENTS, true, (operations) => {
       const fileName = artifactFileName(options.activationId);
-      // A plain or malformed decision file is not an answer: it is replaced.
-      if (operations.readDir().includes(fileName) && !isAnswerIn(operations, fileName)) {
-        operations.unlink(fileName);
-      }
       try {
-        // Exclusive create: of two racing answers, only one lands.
-        createOperationFileExclusively(operations, fileName, `${JSON.stringify(record, null, 2)}\n`);
+        // Whole-file link: of two racing answers only one name lands, and no reader sees a partial answer.
+        // An existing decision file of any kind is kept, so a second answer is always refused.
+        linkOperationFileExclusively(operations, fileName, `${JSON.stringify(record, null, 2)}\n`);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "EEXIST") throw alreadyAnswered();
         throw error;
@@ -544,21 +550,11 @@ export function writeHumanAnswer(options: {
   return record;
 }
 
-/** True when the question already has an answer decision (a plain decision file does not count). */
-function hasAnswerDecision(runDir: RunDirHandle, activationId: string): boolean {
+/** True when the question already has a decision file of any content: the first one written stands. */
+function hasDecisionFile(runDir: RunDirHandle, activationId: string): boolean {
   return withApprovalOperations(runDir, DECISIONS_COMPONENTS, true, (operations) =>
-    isAnswerIn(operations, artifactFileName(activationId)),
+    operations.readDir().includes(artifactFileName(activationId)),
   ) ?? false;
-}
-
-function isAnswerIn(operations: DirectoryOperations, fileName: string): boolean {
-  if (!operations.readDir().includes(fileName)) return false;
-  try {
-    const parsed = parseDecisionArtifact(readOperationFileNoFollow(operations, fileName));
-    return parsed !== null && isAnswerDecision(parsed);
-  } catch {
-    return false;
-  }
 }
 
 /**

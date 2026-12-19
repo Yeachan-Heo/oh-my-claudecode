@@ -6,7 +6,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 
 import { HumanAnswerInvalidError, isInsideRoot } from "../human-answer.js";
@@ -29,14 +29,40 @@ export const PUBLISH_LIMIT_BYTES = 10 * 1024 * 1024;
 
 const ARTIFACTS_DIR = "artifacts";
 const UNSAFE_NAME_CHARS = /[^A-Za-z0-9._-]/g;
+/** Longest source-name stem kept in a copy's name, so the name and its temp name stay under 255 bytes. */
+const STEM_LIMIT = 100;
+/** Longest activation id kept in a copy's name. */
+const ACTIVATION_LIMIT = 64;
+const HASH_CHUNK_BYTES = 1024 * 1024;
 
 /**
- * Name of a published copy. It never has the temp-file form, so a user file
- * named like `x.tmp.<hex>` is still listed and counted against the cap.
+ * Name of a published copy: the activation, a per-attempt tag, a digest of the field name (so fields `a:b` and
+ * `a_b` never share a copy), and a bounded source stem with no trailing dot, underscore or space. It never has
+ * the temp-file form, so a user file named like `x.tmp.<hex>` is still listed and counted against the cap.
  */
 function publishedFileName(activationId: string, attempt: string, field: string, sourceName: string): string {
-  const name = `${activationId}-${attempt}-${field}-${sourceName}`.replace(UNSAFE_NAME_CHARS, "_");
+  const fieldTag = createHash("sha256").update(field).digest("hex").slice(0, 16);
+  const activation = activationId.slice(0, ACTIVATION_LIMIT).replace(UNSAFE_NAME_CHARS, "_");
+  const stem = sourceName.replace(UNSAFE_NAME_CHARS, "_").slice(0, STEM_LIMIT).replace(/[._]+$/, "") || "file";
+  const name = `${activation}-${attempt}-${fieldTag}-${stem}`;
   return isTemporaryFileName(name) ? `${name}.bin` : name;
+}
+
+/** Digest of a file read in chunks, so a large source is never held whole in memory. */
+function sha256File(path: string): string {
+  const hash = createHash("sha256");
+  const fd = openSync(path, "r");
+  try {
+    const chunk = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+    for (;;) {
+      const read = readSync(fd, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      hash.update(chunk.subarray(0, read));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
 }
 
 /** One published artifact of a run. */
@@ -52,12 +78,13 @@ export function sha256Hex(bytes: Buffer): string {
 }
 
 /**
- * Resolves a typed path from the answer CLI: the real path must be a regular
- * file under the project or the run directory, and its digest is recorded.
+ * Resolves a typed path from the answer CLI: a relative path is taken from `baseDir` (the answerer's
+ * directory), and the real path must be a regular file under one of `roots`, the roots the runner's
+ * poll accepts (its project and the run directory). Its digest is recorded.
  */
 export function sourceFileValue(
-  projectRoot: string,
-  runDirPath: string,
+  baseDir: string,
+  roots: readonly string[],
 ): (field: GraphHumanAskField, raw: unknown) => GraphHumanAnswerFile {
   return (field, raw) => {
     if (typeof raw !== "string" || raw.length === 0) {
@@ -65,11 +92,10 @@ export function sourceFileValue(
     }
     let realPath: string;
     try {
-      realPath = realpathSync(resolve(projectRoot, raw));
+      realPath = realpathSync(resolve(baseDir, raw));
     } catch {
       throw new HumanAnswerInvalidError(`field ${field.name}: file does not exist`);
     }
-    const roots = [realpathSync(projectRoot), realpathSync(runDirPath)];
     if (!roots.some((root) => isInsideRoot(root, realPath))) {
       throw new HumanAnswerInvalidError(
         `field ${field.name} points outside the project and the run directory`,
@@ -78,7 +104,7 @@ export function sourceFileValue(
     if (!statSync(realPath).isFile()) {
       throw new HumanAnswerInvalidError(`field ${field.name} must name a regular file`);
     }
-    return { path: realPath, sha256: sha256Hex(readFileSync(realPath)) };
+    return { path: realPath, sha256: sha256File(realPath) };
   };
 }
 
@@ -116,25 +142,49 @@ export function publishAnswerFiles(
         .readDir()
         .filter((name) => !isTemporaryFileName(name))
         .reduce((sum, name) => sum + operations.lstat(name).size, 0);
-      for (const { field, file } of sources) {
-        const bytes = readFileSync(file.path);
-        if (sha256Hex(bytes) !== file.sha256) {
-          throw new HumanAnswerInvalidError(
-            `field ${field} changed after its digest was recorded; answer again`,
-          );
+      // Names of the copies made so far: an answer that fails part-way leaves none behind, or they
+      // would count against the cap of every later answer.
+      const written: string[] = [];
+      try {
+        for (const { field, file } of sources) {
+          // The size is checked before the bytes are read, so an oversized source is refused unread.
+          const size = statSync(file.path).size;
+          used += size;
+          if (used > PUBLISH_LIMIT_BYTES) {
+            throw new HumanAnswerInvalidError(
+              `published files exceed the ${PUBLISH_LIMIT_BYTES} byte limit of this run`,
+            );
+          }
+          const bytes = readFileSync(file.path);
+          if (bytes.length !== size || sha256Hex(bytes) !== file.sha256) {
+            throw new HumanAnswerInvalidError(
+              `field ${field} changed after its digest was recorded; answer again`,
+            );
+          }
+          const name = publishedFileName(activationId, attempt, field, basename(file.path));
+          try {
+            writeOperationFileAtomically(operations, name, bytes);
+          } catch (error) {
+            if (error instanceof RangeError || (error as NodeJS.ErrnoException).code === "ENAMETOOLONG") {
+              throw new HumanAnswerInvalidError(`field ${field}: the file cannot be published under a name this system accepts`);
+            }
+            throw error;
+          }
+          written.push(name);
+          published[field] = {
+            path: join(artifactsPath, name),
+            sha256: file.sha256,
+          };
         }
-        used += bytes.length;
-        if (used > PUBLISH_LIMIT_BYTES) {
-          throw new HumanAnswerInvalidError(
-            `published files exceed the ${PUBLISH_LIMIT_BYTES} byte limit of this run`,
-          );
+      } catch (error) {
+        for (const name of written) {
+          try {
+            operations.unlink(name);
+          } catch {
+            // Best-effort: the failure that is reported is the one that stopped the publish.
+          }
         }
-        const name = publishedFileName(activationId, attempt, field, basename(file.path));
-        writeOperationFileAtomically(operations, name, bytes);
-        published[field] = {
-          path: join(artifactsPath, name),
-          sha256: file.sha256,
-        };
+        throw error;
       }
     },
     { create: true },

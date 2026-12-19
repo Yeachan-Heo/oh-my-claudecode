@@ -637,12 +637,6 @@ export function validateGraphDescriptor(
 ): GraphDescriptor {
   const issues: string[] = [];
 
-  if (
-    descriptor.nodes.some((node) => node.kind === "human-ask") &&
-    process.env.OMC_GRAPH_WAITS !== "1"
-  ) {
-    issues.push("human-ask nodes require OMC_GRAPH_WAITS=1");
-  }
   for (const node of descriptor.nodes) {
     if (node.kind === "human-ask") validateHumanAskNode(node, issues);
   }
@@ -785,7 +779,24 @@ export function parseGraphDescriptor(input: unknown): GraphDescriptor {
     ]);
   }
   const descriptor = validateGraphDescriptor(parseGraphDescriptorShape(input));
+  requireWaitsSwitch(descriptor);
   return deepFreeze(structuredClone(descriptor));
+}
+
+/**
+ * The switch gates creating a graph with a human-ask node (draft parse and seal). Reading a
+ * stored run does not need it: `omc graph status` and `gc` must classify a suspended run
+ * whatever the shell exports.
+ */
+function requireWaitsSwitch(descriptor: GraphDescriptor): void {
+  if (
+    descriptor.nodes.some((node) => node.kind === "human-ask") &&
+    process.env.OMC_GRAPH_WAITS !== "1"
+  ) {
+    throw new GraphDescriptorValidationError([
+      "human-ask nodes require OMC_GRAPH_WAITS=1",
+    ]);
+  }
 }
 
 /**
@@ -800,6 +811,7 @@ export function sealGraphDescriptor(input: unknown): SealedGraphDescriptor {
     ]);
   }
   const descriptor = validateGraphDescriptor(parseGraphDescriptorShape(input));
+  requireWaitsSwitch(descriptor);
   const sealed: SealedGraphDescriptor = {
     ...structuredClone(descriptor),
     descriptor_hash: computeDescriptorHash(descriptor),
