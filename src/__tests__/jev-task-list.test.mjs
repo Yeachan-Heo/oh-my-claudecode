@@ -967,6 +967,15 @@ describe('task list: masking of quoted credentials and its cost', () => {
     }
   });
 
+  it('leaves a task line alone when a word of its name only contains a credential word; a whole secret name still masks the next line', () => {
+    // the task list reads only a whole name segment (SECRET_SEGMENT), not a keyword inside a word: `Keys:` and `Passed:` name no secret
+    for (const keep of ['Passed:\n26 tests, 0 failed', 'Keys:\n- rotate staging keys', 'Hotkey:\nopen the menu', 'monkey:\nx', 'Tokens:\n5 items']) {
+      expect(mask(keep), keep).toBe(keep);
+    }
+    expect(mask('API_KEY:\\n"plain-secret-value"')).not.toContain('plain-secret-value');
+    expect(mask('TOKEN:\n|plain-secret-value')).not.toContain('plain-secret-value');
+  });
+
   it('costs time linear in the length of the text: shapes that made the name rule square its input', () => {
     const shapes = {
       'a-a-': (n) => 'a-'.repeat(n / 2),
