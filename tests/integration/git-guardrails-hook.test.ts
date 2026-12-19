@@ -1344,6 +1344,19 @@ describe('git-guardrails hook', () => {
       }
     });
 
+    it('a commit before a destructive command does not hide that command from an unattended run', async () => {
+      const dir = await dirWithActiveMode('autopilot', true);
+      for (const [command, label] of [
+        ['git commit -n -m x && git push origin main', 'git push'],
+        ['git commit --no-verify -m x; git reset --hard', 'git reset --hard'],
+        ['echo --no-verify | xargs git commit -m x && git push', 'git push'],
+      ]) {
+        const result = await runHook(command, {}, dir, 'guardrail-test');
+        expect(result.code, command).toBe(2);
+        expect(result.stderr, command).toContain(`blocked "${label}"`);
+      }
+    });
+
     it('an active mode state still allows safe commands', async () => {
       const dir = await dirWithActiveMode('autopilot', true);
       const result = await runHook('git status', {}, dir, 'guardrail-test');
@@ -1513,6 +1526,14 @@ describe('git-guardrails snapshots of a dirty worktree (OMC_PRESERVE_DIRTY)', ()
 
     expect(result.code).toBe(0);
     expect(snapshots(repo)).toEqual([]);
+  });
+
+  it('snapshots the reset that follows git commit -n without the switch', async () => {
+    const repo = dirtyRepo();
+    const result = await runHook('git commit -n -m x && git reset --hard', preserve, repo);
+
+    expect(result.code).toBe(0);
+    expect(snapshots(repo)).toHaveLength(1);
   });
 
   it('keeps the ignored and untracked files that git clean -fdx removes, copied with the same hashes', async () => {
