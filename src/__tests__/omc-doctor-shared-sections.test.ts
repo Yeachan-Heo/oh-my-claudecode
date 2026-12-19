@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { allCommands, bashBlocks, blockOf, codeOf, commands, GUIDE_CALL, GUIDE_GUARD, locateScript, locatorLine, ROOT, runBlock, runCommand, runnable, SCRIPT, scriptSection, scriptText, skillAndGuide, guideSection } from './helpers/omc-doctor-cache-fixture.js';
+import { allCommands, bashBlocks, blockOf, codeOf, commands, GUIDE_CALL, GUIDE_GUARD, SECRET_GATE, locateScript, locatorLine, ROOT, runBlock, runCommand, runnable, SCRIPT, scriptSection, scriptText, skillAndGuide, guideSection } from './helpers/omc-doctor-cache-fixture.js';
 import { copyPluginSyncPayload } from '../installer/index.js';
 import { versionCommand } from './helpers/omc-doctor-step1.js';
 
@@ -21,7 +21,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     // No inline code in a shell block either: a block is a comment, the locator line and calls, or plain shell checks.
     for (const block of bashBlocks().filter((b) => b.includes('node "$S"'))) {
       for (const line of block.split('\n')) {
-        const ok = line.startsWith('#') || line === locatorLine || /^node "\$S" [a-z0-9-]+$/.test(line) || line === GUIDE_CALL || line === GUIDE_GUARD;
+        const ok = line.startsWith('#') || line === locatorLine || /^node "\$S" [a-z0-9-]+$/.test(line) || line === GUIDE_CALL || line === GUIDE_GUARD || line === SECRET_GATE;
         expect({ line: line.slice(0, 60), ok }).toEqual({ line: line.slice(0, 60), ok: true });
       }
     }
