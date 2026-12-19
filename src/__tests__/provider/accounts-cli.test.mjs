@@ -170,7 +170,8 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
   it('status reads failures.jsonl: the last three failures of each account, newest first, with the account the session was on; a torn row is skipped', () => {
     const c = setup();
     const accounts = join(c.dir, 'state', 'accounts');
-    const state = readState(c);
+    mkdirSync(accounts, { recursive: true, mode: 0o700 });
+    const state = { version: 1, sessions: {}, globalPin: null, bench: { accounts: {}, models: {} }, usage: {}, counters: {}, leases: {} };
     state.sessions['f-1'] = { account: 'alpha', lastSeen: 1 };
     state.sessions['f-2'] = { account: 'beta', lastSeen: 1 };
     writeFileSync(c.stateFile, `${JSON.stringify(state)}\n`, { mode: 0o600 });
