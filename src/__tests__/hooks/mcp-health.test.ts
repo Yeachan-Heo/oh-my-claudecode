@@ -6,8 +6,10 @@ import { tmpdir } from 'os';
 import { delimiter, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import {
+  claimMcpHealthRefresh,
   MCP_HEALTH_MAX_AGE_MS,
   MCP_HEALTH_NOTICE_MAX_BYTES,
+  MCP_HEALTH_REFRESH_INTERVAL_MS,
   mcpHealthNotice,
   parseMcpList,
   readMcpHealth,
@@ -139,7 +141,7 @@ describe('refreshMcpHealth', () => {
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
 
     const record = refreshMcpHealth(project, NOW);
-    expect(record?.servers).toHaveLength(8);
+    expect(record?.servers).toHaveLength(7);
     expect(readMcpHealth(project, MCP_HEALTH_MAX_AGE_MS, NOW)).toEqual(record);
   });
 
@@ -163,6 +165,31 @@ describe('refreshMcpHealth', () => {
     mkdirSync(empty, { recursive: true });
     vi.stubEnv('PATH', empty);
     expect(refreshMcpHealth(project, NOW)).toBeNull();
+  });
+});
+
+describe('claimMcpHealthRefresh', () => {
+  let root: string;
+  let project: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-mcp-claim-'));
+    project = join(root, 'project');
+    mkdirSync(project, { recursive: true });
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('XDG_STATE_HOME', join(root, 'state'));
+    vi.stubEnv('OMC_HOME', undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('starts one refresh per interval, counting a failed one too', () => {
+    expect(claimMcpHealthRefresh(project, NOW)).toBe(true);
+    expect(claimMcpHealthRefresh(project, NOW + MCP_HEALTH_REFRESH_INTERVAL_MS - 1)).toBe(false);
+    expect(claimMcpHealthRefresh(project, NOW + MCP_HEALTH_REFRESH_INTERVAL_MS)).toBe(true);
   });
 });
 
@@ -409,8 +436,8 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
     const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1' });
     expect(additionalContext).not.toContain('gh: failed');
     await waitForRefresh(seeded);
-    // The fixture lists eight servers: the refresh replaced the seeded record with the list of claude, not with the seed.
-    expect(storedRecord()?.servers).toHaveLength(8);
+    // The fixture gives seven parsed servers: the refresh replaced the seeded record with the list of claude, not with the seed.
+    expect(storedRecord()?.servers).toHaveLength(7);
     expect(claudeCalls()).toHaveLength(1);
   }, 60_000);
 

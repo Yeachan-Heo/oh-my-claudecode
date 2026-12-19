@@ -277,6 +277,14 @@ The `PostModelSwitch` hook is not in `hooks/hooks.json`. It needs host version 2
 
 Without this registration the overlay still applies from SessionStart, and a model change takes effect at the next SessionStart.
 
+### MCP server health (`scripts/lib/mcp-health.mjs`)
+
+Set `OMC_MCP_HEALTH=1` to add a notice of the MCP servers that are not connected (default: off; without the variable nothing is read, no `claude` call is made, and no notice is added). SessionStart reads the record that `claude mcp list` left for the project and adds a `<system-reminder>` block naming the servers whose status is not connected, with the time of the check. A record older than 24 hours is not shown. The notice never shows commands, URLs or environment values.
+
+Servers listed in `mcp.required` of `.omc-config.json` are always named, as `(required)`, and the notice says not to assume their tools are available; a required server that the list does not name is shown as `not listed`. Other failed servers are named only when tool search is off (`ENABLE_TOOL_SEARCH=false` or `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`), because the host then does not report them to the model.
+
+A record older than an hour, a missing record, and a record that shows a notice each start a refresh in a detached child (`claude mcp list`, 20 s limit), but at most one refresh starts per project per hour: a failed refresh stores nothing, and the start itself is recorded, so the sessions within that hour start none. A refreshed record shows from the next session on. `omc doctor mcp` runs the same check on demand and exits 1 when a required server is not connected.
+
 ### Tool pruning (`scripts/lib/toolprune.mjs`)
 
 Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root (`cwd`) with each session's tool counts in the session statistics file; with it off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.

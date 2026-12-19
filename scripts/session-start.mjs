@@ -30,8 +30,10 @@ import {
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
 import {
+  claimMcpHealthRefresh,
   mcpHealthNotice,
   MCP_HEALTH_MAX_AGE_MS,
+  MCP_HEALTH_REFRESH_INTERVAL_MS,
   readMcpHealth,
   refreshMcpHealth,
   requiredMcpServers,
@@ -1531,9 +1533,11 @@ function checkStarReminderInBackground() {
 }
 
 // MCP health refresh: `claude mcp list` can take seconds, so it runs in a detached child keyed by the project directory.
+// The start is claimed first: at most one refresh per project per interval, failed ones included.
 function checkMcpHealthInBackground(directory) {
   if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   try {
+    if (!claimMcpHealthRefresh(directory)) return;
     const child = spawn(process.execPath, [__filename, REFRESH_MCP_HEALTH_FLAG, directory], {
       cwd: directory,
       detached: true,
@@ -2063,20 +2067,22 @@ async function main() {
       messages.push(MODEL_ROUTING_OVERRIDE_MESSAGE);
     }
 
-    // MCP health (opt-in, OMC_MCP_HEALTH=1): the stored `claude mcp list` result. A missing or day-old result is
-    // refreshed in a detached child, so the notice shows from the next session on.
+    // MCP health (opt-in, OMC_MCP_HEALTH=1): the stored `claude mcp list` result, with its check time in the notice.
+    // A refresh runs in a detached child when the record is missing, older than an hour, or shows a notice, so a
+    // fixed server is re-checked at the next session.
     if (process.env.OMC_MCP_HEALTH === '1') {
       try {
         const health = readMcpHealth(directory, MCP_HEALTH_MAX_AGE_MS);
+        let notice = null;
         if (health) {
-          const notice = mcpHealthNotice(health, {
+          notice = mcpHealthNotice(health, {
             required: requiredMcpServers(readJsonFile(join(configDir, '.omc-config.json'))),
             toolSearchOff: toolSearchDisabled(process.env),
           });
           if (notice) messages.push(notice);
-        } else {
-          checkMcpHealthInBackground(directory);
         }
+        const stale = !health || Date.now() - Date.parse(health.checkedAt) >= MCP_HEALTH_REFRESH_INTERVAL_MS;
+        if (stale || notice) checkMcpHealthInBackground(directory);
       } catch {
         // The MCP notice is advisory and must never affect hook output.
       }

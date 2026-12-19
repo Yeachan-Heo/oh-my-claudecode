@@ -19,9 +19,11 @@ import { childEnv } from './windows-search.mjs';
 
 export const MCP_HEALTH_REFRESH_TIMEOUT_MS = 20_000;
 export const MCP_HEALTH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// A record older than this is refreshed at the next session, and a refresh is started at most once per this interval.
+export const MCP_HEALTH_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 export const MCP_HEALTH_NOTICE_MAX_BYTES = 600;
 
-const KNOWN_STATUSES = new Set(['connected', 'needs-auth', 'failed', 'pending-approval', 'disabled', 'blocked', 'unknown']);
+const KNOWN_STATUSES = new Set(['connected', 'needs-auth', 'failed', 'pending-approval', 'disabled', 'blocked']);
 // The status phrases that `claude mcp list` prints (symbols are not matched, only the words).
 const STATUS_PHRASES = [
   ['connected', /\bConnected\b/],
@@ -33,21 +35,36 @@ const STATUS_PHRASES = [
 ];
 // A row starts with the server name, which ends at the first colon followed by whitespace (plugin names hold colons too).
 const ROW = /^(\S+?):\s+(.*)$/;
+// A row ends with ` - <status>`: the status is read from the text after the last separator only, not from the command or URL.
+const STATUS_SEPARATOR = ' - ';
 const NAME_LIMIT = 100;
 
-function healthPath(cwd) {
-  const digest = createHash('sha1').update(resolve(cwd)).digest('hex');
-  return getGlobalOmcStatePath('mcp-health', `${digest}.json`);
+function digestOf(cwd) {
+  return createHash('sha1').update(resolve(cwd)).digest('hex');
 }
 
-/** Reads `claude mcp list` text into [{name, status}]. A row whose status is not recognised keeps the name and gets `unknown`. */
+function healthPath(cwd) {
+  return getGlobalOmcStatePath('mcp-health', `${digestOf(cwd)}.json`);
+}
+
+function attemptPath(cwd) {
+  return getGlobalOmcStatePath('mcp-health', `${digestOf(cwd)}.attempt`);
+}
+
+/**
+ * Reads `claude mcp list` text into [{name, status}]. A row without a recognised status after its last separator is
+ * skipped: it is not a server row (or its status is unknown to the parser), so it is never named in the notice.
+ */
 export function parseMcpList(text) {
   const servers = [];
   for (const line of String(text ?? '').split(/\r?\n/)) {
     const row = ROW.exec(line.trim());
     if (!row) continue;
-    const status = STATUS_PHRASES.find(([, pattern]) => pattern.test(row[2]))?.[0] ?? 'unknown';
-    servers.push({ name: row[1], status });
+    const cut = row[2].lastIndexOf(STATUS_SEPARATOR);
+    if (cut < 0) continue;
+    const statusText = row[2].slice(cut + STATUS_SEPARATOR.length);
+    const status = STATUS_PHRASES.find(([, pattern]) => pattern.test(statusText))?.[0];
+    if (status) servers.push({ name: row[1], status });
   }
   return servers;
 }
@@ -69,6 +86,24 @@ export function refreshMcpHealth(cwd, nowMs = Date.now()) {
   const record = { checkedAt: new Date(nowMs).toISOString(), servers: parseMcpList(result.stdout) };
   atomicWriteFileSync(healthPath(cwd), `${JSON.stringify(record, null, 2)}\n`);
   return record;
+}
+
+/**
+ * Starts a refresh for cwd: returns true, and records the start, unless the last start is younger than
+ * MCP_HEALTH_REFRESH_INTERVAL_MS. A failed refresh stores nothing, so this start record is what stops the next session
+ * from spawning again; it also stops parallel sessions from starting duplicate refreshes. Call it before spawning the refresh.
+ */
+export function claimMcpHealthRefresh(cwd, nowMs = Date.now()) {
+  let lastMs = NaN;
+  try {
+    lastMs = Date.parse(readFileSync(attemptPath(cwd), 'utf-8').trim());
+  } catch {
+    // No refresh started yet.
+  }
+  const age = nowMs - lastMs;
+  if (age >= 0 && age < MCP_HEALTH_REFRESH_INTERVAL_MS) return false;
+  atomicWriteFileSync(attemptPath(cwd), `${new Date(nowMs).toISOString()}\n`);
+  return true;
 }
 
 /** The stored record for cwd, or null when there is none, it is unreadable, or its check is older than maxAgeMs (or dated in the future). */
@@ -125,7 +160,10 @@ export function mcpHealthNotice(health, { required = [], toolSearchOff = false }
   }
   if (rows.length === 0) return null;
 
-  const lines = ['<system-reminder>', '[OMC] MCP servers not connected at session start (from claude mcp list):'];
+  const lines = [
+    '<system-reminder>',
+    `[OMC] MCP servers not connected when last checked (${plain(health.checkedAt, 40)}, from claude mcp list):`,
+  ];
   for (const row of rows) {
     lines.push(`- ${plain(row.name, NAME_LIMIT)}: ${plain(row.status, 40)}${row.required ? ' (required)' : ''}`);
   }

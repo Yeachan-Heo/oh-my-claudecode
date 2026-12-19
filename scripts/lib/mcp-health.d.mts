@@ -1,4 +1,4 @@
-export type McpStatus = 'connected' | 'needs-auth' | 'failed' | 'pending-approval' | 'disabled' | 'blocked' | 'unknown';
+export type McpStatus = 'connected' | 'needs-auth' | 'failed' | 'pending-approval' | 'disabled' | 'blocked';
 
 export interface McpServerStatus {
   name: string;
@@ -20,9 +20,11 @@ export interface McpNoticeOptions {
 
 export const MCP_HEALTH_REFRESH_TIMEOUT_MS: number;
 export const MCP_HEALTH_MAX_AGE_MS: number;
+export const MCP_HEALTH_REFRESH_INTERVAL_MS: number;
 export const MCP_HEALTH_NOTICE_MAX_BYTES: number;
 
 export function parseMcpList(text: string): McpServerStatus[];
+export function claimMcpHealthRefresh(cwd: string, nowMs?: number): boolean;
 export function refreshMcpHealth(cwd: string, nowMs?: number): McpHealthRecord | null;
 export function readMcpHealth(cwd: string, maxAgeMs?: number, nowMs?: number): McpHealthRecord | null;
 export function requiredMcpServers(omcConfig: unknown): string[];

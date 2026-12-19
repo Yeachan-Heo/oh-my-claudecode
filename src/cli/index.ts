@@ -1474,10 +1474,12 @@ Examples:
 
 doctorCmd
   .command('mcp')
-  .description('List the MCP servers of this project as claude mcp list reports them (exit 1 when a required server is not connected)')
+  .description('List the MCP servers of this project as claude mcp list reports them (exit 1 when a server in mcp.required is not connected)')
   .addHelpText('after', `
 Examples:
-  $ omc doctor mcp                              Show each server's status`)
+  $ omc doctor mcp                              Show each server's status
+
+Servers named in mcp.required of .omc-config.json are marked (required). The exit code is 1 when one of them is not connected or the list cannot be read.`)
   .action(() => {
     process.exit(doctorMcpCommand());
   });
