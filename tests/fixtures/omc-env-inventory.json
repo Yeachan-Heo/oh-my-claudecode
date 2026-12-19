@@ -690,6 +690,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_SKILL_CURATOR",
+      "class": "public"
+    },
+    {
       "name": "OMC_SKIP_HOOKS",
       "class": "public"
     },
