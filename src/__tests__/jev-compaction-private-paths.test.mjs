@@ -856,10 +856,10 @@ describe('the directory a call ran in while private paths are configured', () =>
   });
 
   it.each([
-    ['a worktree entered', call('EnterWorktree', { name: 'w' }), [0, 2]],
-    ['a worktree left', call('ExitWorktree', {}), [0, 2]],
-    ['a shell call', bash('cd /work/app'), [0, 1, 2]],
-  ])('holds a call before and after %s', async (_label, mover, held) => {
+    ['a worktree entered', call('EnterWorktree', { name: 'w' }), [2]],
+    ['a worktree left', call('ExitWorktree', {}), [2]],
+    ['a shell call', bash('cd /work/app'), [1, 2]],
+  ])('judges a call before %s by the start directory and holds one after it', async (_label, mover, held) => {
     await expectHeld([relative, mover, agent], held);
   });
 
