@@ -1710,11 +1710,10 @@ function ensureClientToken(opts) {
 // The pool gets the profile name and the profile file, never a key: the server reads the keys itself.
 function serverArguments(opts, tokenFile) {
   const args = ['_serve', '--upstream', opts.upstream.target, '--state-dir', opts.stateDir];
-  if (opts.profile) args.push('--profile', opts.profile.name);
+  // The server reads the same profile file as the control command, whether or not the pool is on.
+  if (opts.profile) args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
   for (const [name, [flag]] of Object.entries(INT_OPTIONS)) args.push(flag, String(opts[name]));
-  if (opts.pool) {
-    args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
-  } else {
+  if (!opts.pool) {
     if (opts.keySources.command) args.push('--api-key-command', opts.keySources.command);
     if (opts.keySources.file) args.push('--api-key-file', opts.keySources.file);
     if (opts.keySources.env) args.push('--api-key-env', opts.keySources.env);

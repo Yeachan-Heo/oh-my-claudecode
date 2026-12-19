@@ -209,6 +209,10 @@ function toResponsesRequest(body, ids) {
       if (b.type === 'tool_result') {
         if (parts.length > 0) input.push({ role: 'user', content: parts.splice(0) });
         input.push({ type: 'function_call_output', call_id: ids.toProvider(b.tool_use_id), output: resultText(b.content) });
+        // Images of a tool result go to the user message after it, as the chat-completions translation does.
+        for (const image of blocksOf(b.content).filter((x) => x.type === 'image')) {
+          parts.push({ type: 'input_image', image_url: imageUrl(image) });
+        }
       } else if (b.type === 'text' && typeof b.text === 'string') {
         parts.push({ type: 'input_text', text: b.text });
       } else if (b.type === 'image') {
@@ -224,7 +228,8 @@ function toResponsesRequest(body, ids) {
   if (isObject(body.output_config) && typeof body.output_config.effort === 'string') out.reasoning = { effort: body.output_config.effort };
   for (const key of ['temperature', 'top_p']) if (body[key] !== undefined) out[key] = body[key];
   if (Array.isArray(body.tools) && body.tools.length > 0) {
-    out.tools = body.tools.filter(isObject).map((tool) => ({ type: 'function', ...toolDefinition(tool) }));
+    // strict: false keeps the schema as Claude Code wrote it; Responses otherwise normalizes it into strict mode.
+    out.tools = body.tools.filter(isObject).map((tool) => ({ type: 'function', ...toolDefinition(tool), strict: false }));
     const choice = toolChoiceOf(body.tool_choice, (name) => ({ type: 'function', name }));
     if (choice !== undefined) out.tool_choice = choice;
   }
