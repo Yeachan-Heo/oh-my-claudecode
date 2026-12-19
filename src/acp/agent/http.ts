@@ -99,6 +99,8 @@ export async function startServe(options: ServeOptions): Promise<ServeHandle> {
 class ServeApp {
   private readonly runs = new Map<string, Run>();
   private readonly named = new Map<string, AgentSession>();
+  /** Answers of requests with an Idempotency-Key, by scope and key. */
+  private readonly replies = new Map<string, Promise<Json>>();
 
   constructor(
     private readonly token: string,
@@ -246,33 +248,64 @@ class ServeApp {
     send(res, 200, { status: 'cancelling' });
   }
 
-  /** One-shot chat: a fresh session per request. Only read-only tools run; any other tool is denied. */
+  /**
+   * One chat request. X-OMC-Session-Id continues a named session; without it the request gets a fresh one.
+   * Idempotency-Key replays the stored answer of a finished request that used the same key.
+   */
   private async chatCompletion(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await readJson(req);
-    const prompt = chatPrompt(body.messages, false);
+    const sessionName = sessionHeader(req);
+    const prompt = chatPrompt(body.messages, sessionName !== undefined);
     const model = typeof body.model === 'string' ? body.model : MODEL_ID;
     const id = `chatcmpl-${randomUUID()}`;
     const created = Math.floor(Date.now() / 1000);
+    if (body.stream === true) {
+      const progress = body.tool_progress_events !== false;
+      return this.withSession(sessionName, (session) => this.streamChat(res, session, prompt, { id, created, model, progress }));
+    }
+    return this.idempotent(req, res, 'chat', () =>
+      this.withSession(sessionName, async (session) => {
+        let content = '';
+        await this.runPrompt(session, prompt, (event) => {
+          if (event.type === 'text') content += event.text;
+        });
+        return { id, object: 'chat.completion', created, model, choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }] };
+      }),
+    );
+  }
+
+  /** Runs `work` in the named session, or in a fresh session that is closed afterwards. */
+  private async withSession<T>(sessionName: string | undefined, work: (session: AgentSession) => Promise<T>): Promise<T> {
+    if (sessionName !== undefined) {
+      const session = this.namedSession(sessionName);
+      if (session.busy) throw new HttpError(409, 'session_busy', 'the session is running a prompt');
+      return work(session);
+    }
     const session = new AgentSession({ cwd: this.cwd });
     try {
-      if (body.stream === true) {
-        const progress = body.tool_progress_events !== false;
-        return await this.streamChat(res, session, prompt, { id, created, model, progress });
-      }
-      let content = '';
-      await this.runPrompt(session, prompt, (event) => {
-        if (event.type === 'text') content += event.text;
-      });
-      send(res, 200, {
-        id,
-        object: 'chat.completion',
-        created,
-        model,
-        choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
-      });
+      return await work(session);
     } finally {
       session.close();
     }
+  }
+
+  /** Sends the answer of `work`. A key seen before gets the same answer again, and `work` does not run twice. */
+  private async idempotent(req: IncomingMessage, res: ServerResponse, scope: string, work: () => Promise<Json>): Promise<void> {
+    const key = req.headers['idempotency-key'];
+    if (typeof key !== 'string' || key === '') {
+      send(res, 200, await work());
+      return;
+    }
+    const slot = `${scope}:${key}`;
+    let reply = this.replies.get(slot);
+    if (reply === undefined) {
+      reply = work();
+      this.replies.set(slot, reply);
+      void reply.catch(() => {
+        this.replies.delete(slot);
+      });
+    }
+    send(res, 200, await reply);
   }
 
   /**
@@ -383,6 +416,14 @@ function contentText(content: unknown): string | undefined {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return undefined;
   return content.map((part: unknown) => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('\n');
+}
+
+/** The session a request names with X-OMC-Session-Id, or undefined when it names none. */
+function sessionHeader(req: IncomingMessage): string | undefined {
+  const value = req.headers['x-omc-session-id'];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value === '') throw new HttpError(400, 'invalid_session', 'X-OMC-Session-Id must be a non-empty string');
+  return value;
 }
 
 function models(): Json {
