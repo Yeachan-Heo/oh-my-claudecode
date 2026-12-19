@@ -92,6 +92,8 @@ export OMC_JEV_ENDPOINT="https://jev-proxy.example.com/v1/systemone"
 | `OMC_JEV_EXCERPT_CHARS` | `200` | Maximum string length sent in state and shadow log. Recursively bounds all strings in the judgment state; question definitions are static text and are sent whole. Does not apply to the points that have their own default (next row). |
 | `OMC_JEV_EXCERPT_CHARS_<POINT>` | (unset) | The same limit for one point: the point name upper-cased with dashes as underscores, for example `OMC_JEV_EXCERPT_CHARS_MODEL_ROUTING` (the variable name itself must be upper case). Order for a point: its own variable, then the point's default, then `OMC_JEV_EXCERPT_CHARS`. Point defaults: `model-routing` `12000`; `task-size` `4000`; `skill-trigger` and `intent` `1000`; `learner-extraction` and `loop-continuation` `2000` (the length to which `persistent-mode.mjs` cuts the last assistant message it sends for `loop-continuation`). An invalid value is ignored. To send less of one of these points, set its own variable, for example `OMC_JEV_EXCERPT_CHARS_TASK_SIZE=200`, the limit of earlier releases; `OMC_JEV_EXCERPT_CHARS` alone does not reach a point that has its own default. |
 | `OMC_JEV_ENDPOINT` | `https://api.typesafe.ai/v1/systemone` | Address of the Jev API. Any endpoint that implements the same API works, for example a proxy or gateway in front of it, or a stub server in tests. `TYPESAFE_API_KEY` is sent to this address as a bearer token, except when the address is a literal loopback one (`127.0.0.1` or `[::1]`): then no key is sent, and none is needed. |
+| `OMC_JEV_LOCAL_BACKEND` | (absent) | Base URL of the OpenAI-compatible engine that the local Jev server (`scripts/jev-local-server.mjs`) asks, for example `http://127.0.0.1:11434/v1` for Ollama. The server exits without it. Any http(s) URL is accepted, and the question state goes to that URL, so give a local engine. See [Local engine on loopback](#local-engine-on-loopback). |
+| `OMC_JEV_LOCAL_MODEL` | `gemma3:1b` | Model name the local Jev server sends to the engine in each chat completion. Read by the local server only. |
 | `OMC_JEV_MODEL` | `jev-latest` | Model named in the `model` field of every request body (script hooks, the TypeScript resolver and the compaction module alike). Surrounding whitespace is trimmed; unset or empty asks for the default alias. Pin a version (for example `jev-2026.2`) instead of the alias when a threshold is tuned to one version: the alias can move to a newer model and leave the tuning without its ground. |
 | `OMC_JEV_LOG_DIR` | `.omc/state/jev` | Directory of the Jev logs: `shadow.jsonl` and the files the hook scripts write next to it. The default is `state/jev` under the project's state root, so it follows `OMC_STATE_DIR`; set this variable to keep the logs of every project in one place. `scripts/run.cjs` (`OMC_HOOK_TIMING`) does not resolve a state root: its default is `~/.omc/state/jev` in your home directory. |
 | `OMC_JEV_LOG_MAX_MB` | (unset) | Size limit in megabytes (MiB) for each Jev log file. Before a line is appended, a file larger than the limit is renamed and the line starts a new file. Unset, `0`, a value that is not a canonical positive integer (a sign, spaces, a decimal point, an exponent or a leading zero), or a value above `8589934591`: no rotation, the log grows as before. See [Log rotation](#log-rotation). |
@@ -791,6 +793,25 @@ export OMC_JEV="off"  # Master switch
 ```
 
 Or simply omit `TYPESAFE_API_KEY` (with the default endpoint). With a literal loopback `OMC_JEV_ENDPOINT` (`127.0.0.1` or `[::1]`) the key is not needed at all.
+
+### Local engine on loopback
+
+`scripts/jev-local-server.mjs` answers the Jev request from a local OpenAI-compatible engine (for example Ollama), so Jev can use a model on the same machine without a key. Nothing starts it: start it by hand and point `OMC_JEV_ENDPOINT` at it:
+
+```bash
+export OMC_JEV_LOCAL_BACKEND="http://127.0.0.1:11434/v1"   # the engine's base URL
+export OMC_JEV_LOCAL_MODEL="gemma3:1b"                      # optional; this is the default
+node scripts/jev-local-server.mjs --port 8787
+
+export OMC_JEV_ENDPOINT="http://127.0.0.1:8787/v1/systemone"
+export OMC_JEV="model-routing"                              # shadow; use model-routing:active to let Jev decide
+```
+
+| Command | Description |
+|---------|-------------|
+| `node scripts/jev-local-server.mjs --port <N>` | Listens on `http://127.0.0.1:<N>/v1/systemone`. Exits with an error when `OMC_JEV_LOCAL_BACKEND` is not set or the port is not 1-65535. |
+
+The server listens on `127.0.0.1` only. It accepts only a loopback `Host` header (DNS rebinding) and only `POST` requests with `Content-Type: application/json`. Each question has 1500 ms to be answered; after that the server answers HTTP 504 and the hook falls back to its heuristic twin. An engine without logprobs answers from the reply text at confidence 0.5, and the server writes a `no-logprobs` line to stderr for it.
 
 ### Debugging
 
