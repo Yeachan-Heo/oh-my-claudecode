@@ -22,6 +22,8 @@ import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
+import { closeLspDaemonConnection } from '../tools/lsp/daemon/ensure.js';
+import { isLspDaemonEnabled } from '../tools/lsp/daemon/client.js';
 
 hardenWindowsExeSearch();
 
@@ -101,7 +103,12 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
-    await disconnectAllLsp();
+    // With the shared daemon this process owns no language servers; closing its lease is enough.
+    if (isLspDaemonEnabled()) {
+      await closeLspDaemonConnection();
+    } else {
+      await disconnectAllLsp();
+    }
   } catch {
     // Best-effort — do not block exit
   }
