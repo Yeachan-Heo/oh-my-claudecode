@@ -463,7 +463,7 @@ describe('omc mcp add', () => {
     const { buildProgram } = await import('../../index.js');
     const previousExitCode = process.exitCode;
     try {
-      await buildProgram().parseAsync(['node', 'omc', 'mcp', 'add', '@acme/mailer', '--input', 'apiKey=k', '--input', 'timeoutSec=30', '--yes'], { from: 'user' });
+      await buildProgram().parseAsync(['node', 'omc', 'mcp', 'add', '@acme/mailer', '--input', 'apiKey=k', '--input', 'timeoutSec=30', '--yes']);
 
       expect(process.exitCode).toBe(0);
       expect(JSON.parse(readFileSync(registryPath(), 'utf8'))).toEqual({
@@ -484,8 +484,8 @@ describe('omc mcp add', () => {
       throw new Error('process.exit');
     }) as never);
     try {
-      await expect(buildProgram().parseAsync(['node', 'omc', 'mcp', 'add', '@acme/plain', '--scope', 'bogus', '--yes'], { from: 'user' })).rejects.toThrow('process.exit');
-      await expect(buildProgram().parseAsync(['node', 'omc', 'mcp', 'search', 'demo', '--limit', '0'], { from: 'user' })).rejects.toThrow('process.exit');
+      await expect(buildProgram().parseAsync(['node', 'omc', 'mcp', 'add', '@acme/plain', '--scope', 'bogus', '--yes'])).rejects.toThrow('process.exit');
+      await expect(buildProgram().parseAsync(['node', 'omc', 'mcp', 'search', 'demo', '--limit', '0'])).rejects.toThrow('process.exit');
       expect(exit).toHaveBeenCalledWith(1);
     } finally {
       exit.mockRestore();
