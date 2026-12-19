@@ -135,8 +135,8 @@ describe('errorSeriesKey', () => {
       .not.toBe(errorSeriesKey('Bash', { command: 'pytest tests/b' }, banner).key);
     expect(errorSeriesKey('Bash', { command: 'pytest tests/b' }, banner).key)
       .not.toBe(errorSeriesKey('Bash', { command: 'pytest tests/c' }, banner).key);
-    // Known limit (intended): one command rerun after each fix keeps its banner-only signature,
-    // so its reruns share a series; the signature sees the first output line only.
+    // Known limit (current behaviour): one command rerun after each fix keeps its banner-only
+    // signature, so its reruns share a series; the signature sees the first output line only.
     expect(errorSeriesKey('Bash', { command: 'pytest tests/a' }, `${banner}\nFAILED test_one`).key)
       .toBe(errorSeriesKey('Bash', { command: 'pytest tests/a' }, `${banner}\nFAILED test_two`).key);
   });
