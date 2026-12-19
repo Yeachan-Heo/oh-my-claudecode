@@ -492,7 +492,7 @@ const CREDENTIAL_MESSAGE = 'reading credential files and the environment of a pr
 // by their text. The command word is read at its position (the first word of a statement that is no assignment, shell word, shell, wrapper, option or duration),
 // so a word in a message or an argument (git commit -m "set up CI", kubectl set image, grep -r anthropic) is no hit.
 const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the session (env with no command, printenv, export or declare with -p or no name, set with no argument, Env:) or names a token variable (ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY); instead name the one value you need, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), or read a file with the Read and Grep tools';
-const CREDENTIAL_ENV_TEXT = [/\$\{?ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|%ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)/i, /\$\{!/, /\/proc\/[^\s;|&]*[*?[{]/, /(?<![\w./-])Env:/];
+const CREDENTIAL_ENV_TEXT = [/\$\{?ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|%ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|\$env:ANTHROPIC_/i, /\/proc\/[^\s;|&]*[*?[{]/];
 const CREDENTIAL_ENV_PRINTERS = new Set(['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'get-variable', 'getenvironmentvariable', 'getenvironmentvariables']);
 const isAssignment = (w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
 // The printing forms: env prints when no command follows its options and assignments (-u, -C and --unset, --chdir take an argument, which is no command; -S takes
@@ -512,14 +512,94 @@ const printsEnvironment = (name, args) => {
   if (name === 'set') return args.length === 0;
   return true;
 };
-const credentialEnvHit = (text) => {
-  if (CREDENTIAL_ENV_TEXT.some((re) => re.test(text))) return CREDENTIAL_ENV_MESSAGE;
-  for (const statement of text.split(/&&|\|\||[;&|\n()`]/)) {
-    const words = statement.trim().split(/\s+/).filter(Boolean);
-    const at = words.findIndex((w) => !(isAssignment(w) || SHELL_WORDS.has(w) || SHELLS.has(base(w)) || (WRAPPERS.has(base(w)) && base(w) !== 'env') || w.startsWith('-') || /^\d+[smhd]?$/.test(w)));
-    if (at < 0) continue;
-    const name = base(words[at]).toLowerCase();
-    if (CREDENTIAL_ENV_PRINTERS.has(name) && printsEnvironment(name, words.slice(at + 1))) return CREDENTIAL_ENV_MESSAGE;
+// The options that take the next word as their value (sudo -u USER, sudo -g GROUP, xargs -I STR, nice -n N): that word is no command word.
+const OPTIONS_TAKING_VALUE = new Set(['-u', '--user', '-g', '--group', '-C', '--chdir', '-D', '-I', '-n', '-S', '--split-string', '-p']);
+// The command word of a statement: the first word that is no assignment, shell word, number, option (with its value) or wrapper. flock takes a lock file
+// before its command, so the word after flock is skipped too.
+const commandWordAt = (words) => {
+  let lockFile = false;
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i];
+    if (isAssignment(w) || SHELL_WORDS.has(w) || SHELLS.has(base(w)) || /^\d+[smhd]?$/.test(w)) continue;
+    if (w.startsWith('-')) { if (OPTIONS_TAKING_VALUE.has(w)) i += 1; continue; }
+    if (WRAPPERS.has(base(w)) && base(w) !== 'env') { if (base(w) === 'flock') lockFile = true; continue; }
+    if (lockFile) { lockFile = false; continue; }
+    return i;
+  }
+  return -1;
+};
+const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+// A statement prints the environment when its command word is a printer; find prints when the command of its -exec prints.
+const statementPrints = (text) => {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  const at = commandWordAt(words);
+  if (at < 0) return false;
+  const name = base(words[at]).toLowerCase();
+  if (name === 'find') return words.some((w, k) => FIND_EXEC.has(w) && statementPrints(words.slice(k + 1).join(' ')));
+  return CREDENTIAL_ENV_PRINTERS.has(name) && printsEnvironment(name, words.slice(at + 1));
+};
+// A here-document with a quoted delimiter holds no expansion: its body is data, and it is removed before the text is read as commands or as expansions.
+const QUOTED_HEREDOC = /<<-?\s*(['"])(\w+)\1[^\n]*\n[\s\S]*?\n\2(?=\n|$)/g;
+const withoutQuotedHeredocs = (quoted) => quoted.replace(QUOTED_HEREDOC, '');
+// The text the shell takes literally: a single-quoted string holds no expansion either.
+const literalText = (quoted) => withoutQuotedHeredocs(quoted).replace(/'[^']*'/g, "''");
+// The text outside every quoted string: a message, an argument in quotes, a here-document body.
+const unquotedText = (quoted) => literalText(quoted).replace(/"[^"]*"/g, '""');
+// The statements of a command text for the environment rule, read with the quotes: a quoted string is one word and its separators ( ) | & ; and newline
+// do not split it, so `git commit -m "fix(env): x"` is one statement whose command is git. A command substitution inside double quotes ($(...) and backticks)
+// and a backtick outside them still split, because they run commands. A backslash escapes the next character outside single quotes. The quotes and
+// backslashes are dropped from the returned statements; `open` tells whether a quote is still open at the end of the text.
+const commandStatements = (quoted) => {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  let substitutions = 0; // open $( ... ) inside double quotes: each ) closes one
+  for (let i = 0; i < quoted.length; i += 1) {
+    const c = quoted[i];
+    if (c === '\\' && quote !== "'") { cur += quoted[i + 1] ?? ''; i += 1; continue; }
+    if (quote === "'") { if (c === "'") quote = null; else cur += c; continue; }
+    if (quote === '"') {
+      if (c === '"') { quote = null; continue; }
+      if (c === '$' && quoted[i + 1] === '(') { out.push(cur); cur = ''; substitutions += 1; i += 1; continue; }
+      if (c === '`' || (c === ')' && substitutions > 0)) { if (c === ')') substitutions -= 1; out.push(cur); cur = ''; continue; }
+      cur += c;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; continue; }
+    if (/[()|&;\n`]/.test(c)) { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return { statements: out.map((statement) => statement.replace(/["'\\]/g, '')), open: quote !== null };
+};
+// The bodies of shell strings: a quoted argument that follows -c (bash -c '...', sudo sh -c "...", su -c '...') or eval is a command text of its own.
+const SHELL_BODY_COMMANDS = new Set([...SHELLS, 'su', 'sudo', 'xargs', 'script', 'eval', 'env']);
+const shellBodies = (quoted) => {
+  const bodies = [];
+  const re = /'([^']*)'|"((?:[^"\\]|\\.)*)"/g;
+  for (let m = re.exec(quoted); m !== null; m = re.exec(quoted)) {
+    const before = quoted.slice(0, m.index);
+    if (!/(?:^|\s)(?:-[A-Za-z]*c|eval)\s*$/.test(before)) continue;
+    const segment = before.split(/[;&|()\n`]/).pop();
+    if (!segment.trim().split(/\s+/).some((w) => SHELL_BODY_COMMANDS.has(base(w)))) continue;
+    bodies.push(m[1] ?? m[2]);
+  }
+  return bodies;
+};
+const ENV_NESTING_MESSAGE = 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation';
+// The environment rule of the credential scope: `plain` is the text with the quotes removed (the token references and the /proc globs are read there, as the
+// shell expands them), `quoted` is the text with the quotes (the statements and the shell bodies are read there).
+const credentialEnvHit = (plain, quoted, depth = 0) => {
+  if (depth > 4) return ENV_NESTING_MESSAGE; // fail-closed
+  if (CREDENTIAL_ENV_TEXT.some((re) => re.test(plain))) return CREDENTIAL_ENV_MESSAGE;
+  if (/\$\{!/.test(literalText(quoted)) || /(?<![\w./-])env:/i.test(unquotedText(quoted))) return CREDENTIAL_ENV_MESSAGE;
+  const first = commandStatements(withoutQuotedHeredocs(quoted));
+  // An unterminated quote: the rest of the text is judged unquoted as well, so a quote cannot hide a command (fail-closed).
+  const statements = first.open ? [...first.statements, ...commandStatements(withoutQuotedHeredocs(quoted).replace(/["']/g, '')).statements] : first.statements;
+  if (statements.some(statementPrints)) return CREDENTIAL_ENV_MESSAGE;
+  for (const body of shellBodies(quoted)) {
+    const inner = credentialEnvHit(body.replace(/["'\\]/g, ''), body, depth + 1);
+    if (inner !== null) return inner;
   }
   return null;
 };
@@ -529,7 +609,7 @@ function credentialReason(raw, config) {
   if (config.credentials.some((re) => re.test(plain))) return CREDENTIAL_MESSAGE;
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE;
-  return procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain);
+  return procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined));
 }
 
 // Returns the reason of a denial (text) or null.

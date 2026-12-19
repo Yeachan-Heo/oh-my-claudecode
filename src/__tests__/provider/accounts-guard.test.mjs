@@ -121,6 +121,19 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(r.hookSpecificOutput.permissionDecisionReason).toMatch(/longer than 16384 characters/);
   });
 
+  it('reads the command word of a shell string, an escaped quote, an unterminated quote, find -exec, a wrapper with a value and flock in the environment rule', () => {
+    const yes = [
+      "bash -c 'echo ok; printenv'", 'sh -c "cd /tmp && env"', "bash -c 'env | sort'", 'sh -c "set | grep T"', 'echo \\"; env',
+      'find . -maxdepth 0 -exec printenv {} \\;', 'sudo -u root env', 'flock /tmp/l env', "cat <<EOF\ndon't\nEOF\nprintenv", "bash -c 'env -u FOO | grep TOKEN'",
+    ];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+  });
+
+  it('lets through the text that names the environment only inside a message, a single-quoted string or a quoted here-document', () => {
+    const ordinary = ["curl -d '{\"Env\":[\"A=1\"]}' http://localhost:2375/containers/create", 'git commit -m "Env: add staging"', "cat > x.sh <<'EOF'\nfor k in \"${!map[@]}\"\nEOF", 'grep -c printenv file.txt', 'git commit -m "print env"'];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
   it('lets through the executor rules that do not apply to a session the user runs: launching claude, git push, stopping a process, writes outside the task', () => {
     const no = ['claude --version', 'provider-launch --help', 'git push origin main', 'git stash', 'kill 4242', 'ls -la', 'npm test', 'echo hello > /tmp/out.txt'];
     expect(no.filter((c) => denied(bash(c)))).toEqual([]);
@@ -145,6 +158,20 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
       'cat > run.sh <<\'EOF\'\n#!/usr/bin/env node\nset -e\nEOF',
     ];
     expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('quoted text is one word: a commit scope, a regex group or a quoted separator is ordinary work; a substitution or a shell string that prints the environment is refused', () => {
+    const ordinary = [
+      'git commit -m "fix(env): load vars"',
+      'git commit -m "fix(set): x; y"',
+      'grep -E "(env|set)" src/config.ts',
+      "grep -n 'env|set' f",
+      'echo "done (set)"',
+      'echo "(export)"',
+    ];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+    const refused = ['echo $(env)', 'echo "$(env)"', 'echo `env`', 'bash -c "env"', 'x; env', 'git log && printenv'];
+    expect(refused.filter((c) => !denied(bash(c)))).toEqual([]);
   });
 
   it('the denial of the credential scope is addressed to the user, not to a lead', () => {
