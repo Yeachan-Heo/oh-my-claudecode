@@ -140,6 +140,20 @@ describe('omc session import command', () => {
     expect(errors.join('\n')).toContain('Not a file: a-directory');
   });
 
+  it('exits 1 with a one-line message, not a stack trace, when the imports directory cannot be written', async () => {
+    // The state directory is a file, so the imports directory under it cannot be created.
+    const blocker = join(root, 'blocker');
+    writeFileSync(blocker, 'not a directory');
+    process.env.OMC_STATE_DIR = blocker;
+    const source = join(root, 'rollout.jsonl');
+    writeFileSync(source, `${ROLLOUT}\n`);
+
+    const code = await sessionImportCommand(source, { cwd: root });
+
+    expect(code).toBe(1);
+    expect(errors.join('\n')).toMatch(/^Cannot write .*: ENOTDIR$/m);
+  });
+
   it('with --next-session and a pointer that does not fit the startup line, exits 1 and queues nothing, but writes the document', async () => {
     process.env.OMC_STATE_DIR = join(root, 'd'.repeat(200));
     const source = join(root, 'rollout.jsonl');

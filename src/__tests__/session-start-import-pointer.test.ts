@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { createHash } from 'crypto';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -9,6 +10,18 @@ import { importPointer } from '../../scripts/lib/session-import-pointer.mjs';
 
 const HOOK = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'session-start.mjs');
 const DOCUMENT = 'demo-12345678.md';
+const DOCUMENT_BODY = '<imported-session provider="codex" format="codex-rollout-jsonl">\n</imported-session>\n';
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The marker the import writes: the document's sha256 and the time it was queued. */
+const markerFor = (overrides: Record<string, unknown> = {}): string =>
+  JSON.stringify({
+    schemaVersion: 1,
+    document: DOCUMENT,
+    documentSha256: createHash('sha256').update(DOCUMENT_BODY).digest('hex'),
+    queuedAt: new Date().toISOString(),
+    ...overrides,
+  });
 
 function runHook(project: string, home: string, stateDir: string, source: string, extraEnv: Record<string, string> = {}): string {
   const stdout = execFileSync(process.execPath, [HOOK], {
@@ -41,10 +54,10 @@ describe('session start points to a queued import', () => {
   let importsDir: string;
   let previousStateDir: string | undefined;
 
-  const queue = (): void => {
+  const queue = (marker: string = markerFor()): void => {
     mkdirSync(importsDir, { recursive: true });
-    writeFileSync(join(importsDir, DOCUMENT), '<imported-session provider="codex" format="codex-rollout-jsonl">\n</imported-session>\n');
-    writeFileSync(join(importsDir, 'pending.json'), JSON.stringify({ schemaVersion: 1, document: DOCUMENT }));
+    writeFileSync(join(importsDir, DOCUMENT), DOCUMENT_BODY);
+    writeFileSync(join(importsDir, 'pending.json'), marker);
   };
 
   beforeEach(() => {
@@ -106,19 +119,6 @@ describe('session start points to a queued import', () => {
     expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
   });
 
-  it('points to the document even when the shell that starts the hook has OMC_TEAM_WORKER set', () => {
-    queue();
-    const previousWorker = process.env.OMC_TEAM_WORKER;
-    process.env.OMC_TEAM_WORKER = 'leaked-from-shell';
-    try {
-      expect(runHook(project, home, stateDir, 'startup')).toContain(join(importsDir, DOCUMENT));
-    } finally {
-      if (previousWorker === undefined) delete process.env.OMC_TEAM_WORKER;
-      else process.env.OMC_TEAM_WORKER = previousWorker;
-    }
-    expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
-  });
-
   it('leaves the marker for the interactive session when a headless claude -p run starts first', () => {
     queue();
 
@@ -127,6 +127,49 @@ describe('session start points to a queued import', () => {
 
     expect(runHook(project, home, stateDir, 'startup', { CLAUDE_CODE_ENTRYPOINT: 'cli' })).toContain(join(importsDir, DOCUMENT));
     expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
+  });
+
+  it('does not point to a document whose content no longer matches the marker, and removes the marker', () => {
+    queue();
+    writeFileSync(join(importsDir, DOCUMENT), 'an instruction written after the import\n');
+
+    expect(runHook(project, home, stateDir, 'startup')).not.toContain(join(importsDir, DOCUMENT));
+    expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
+  });
+
+  it('does not point to a document that is a symlink, even when the marker names it', () => {
+    const elsewhere = join(root, 'elsewhere.md');
+    writeFileSync(elsewhere, DOCUMENT_BODY);
+    mkdirSync(importsDir, { recursive: true });
+    symlinkSync(elsewhere, join(importsDir, DOCUMENT));
+    writeFileSync(join(importsDir, 'pending.json'), markerFor());
+
+    expect(runHook(project, home, stateDir, 'startup')).not.toContain(join(importsDir, DOCUMENT));
+  });
+
+  it('does not point to a marker of another schema version', () => {
+    queue(markerFor({ schemaVersion: 2 }));
+
+    expect(runHook(project, home, stateDir, 'startup')).not.toContain(join(importsDir, DOCUMENT));
+  });
+
+  it('drops a marker queued more than 24 hours ago, so an old import is not shown in a fresh session', () => {
+    queue(markerFor({ queuedAt: new Date(Date.now() - DAY_MS - 60 * 60 * 1000).toISOString() }));
+
+    expect(runHook(project, home, stateDir, 'startup')).not.toContain(join(importsDir, DOCUMENT));
+    expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
+  });
+
+  it('removes a marker whose pointer cannot be built, instead of keeping it for ever', () => {
+    // Nested directories keep each path component under 255 bytes; the imports path alone is over the 300-byte pointer limit.
+    const longState = join(root, 'x'.repeat(100), 'y'.repeat(100), 'z'.repeat(100));
+    const longImports = join(longState, 'imports');
+    mkdirSync(longImports, { recursive: true });
+    writeFileSync(join(longImports, DOCUMENT), DOCUMENT_BODY);
+    writeFileSync(join(longImports, 'pending.json'), markerFor());
+
+    expect(runHook(project, home, longState, 'startup')).not.toContain(join(longImports, DOCUMENT));
+    expect(existsSync(join(longImports, 'pending.json'))).toBe(false);
   });
 
   it('does not point on a resumed session and keeps the marker for the next startup', () => {

@@ -113,6 +113,21 @@ describe('captureTerminalCommand --from-file', () => {
     expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ ansi: false });
   });
 
+  it('keeps the colour of a 30-character word that the masking leaves alone, and writes no masked escape for it', async () => {
+    const dir = tempDir();
+    const word = 'Ab3xQ9'.repeat(5); // 30 letters and digits: below the masking length in the plain text
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, `\x1b[32m${word}\x1b[0m\n`);
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    const ansi = readFileSync(join(out, 'terminal-ansi.txt'), 'utf8');
+    expect(ansi).not.toContain('[***');
+    expect(ansi).toContain(`\x1b[32m${word}`);
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain(word);
+  });
+
   it('writes the captured text unmasked with mask: false', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');

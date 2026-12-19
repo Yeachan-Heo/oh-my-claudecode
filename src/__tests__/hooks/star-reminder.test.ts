@@ -44,7 +44,7 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
   });
 
   it('reads defaults when no state file exists', () => {
-    expect(readStarReminderState()).toEqual({ checkedAt: null, starred: null, shownAt: null });
+    expect(readStarReminderState()).toEqual({ checkedAt: null, starred: null, shownAt: null, retryAt: null });
   });
 
   it('round-trips the state through an atomic write', () => {
@@ -53,6 +53,7 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
       checkedAt: '2026-12-01T00:00:00.000Z',
       starred: false,
       shownAt: null,
+      retryAt: null,
     });
     expect(existsSync(starReminderStatePath())).toBe(true);
   });
@@ -60,7 +61,7 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
   it('treats a corrupt state file as defaults', () => {
     mkdirSync(join(starReminderStatePath(), '..'), { recursive: true });
     writeFileSync(starReminderStatePath(), '{not json');
-    expect(readStarReminderState()).toEqual({ checkedAt: null, starred: null, shownAt: null });
+    expect(readStarReminderState()).toEqual({ checkedAt: null, starred: null, shownAt: null, retryAt: null });
   });
 
   it('marks the reminder shown and keeps the other fields', () => {
@@ -71,6 +72,7 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
       checkedAt: '2026-12-01T00:00:00.000Z',
       starred: false,
       shownAt: new Date(NOW).toISOString(),
+      retryAt: null,
     });
   });
 
@@ -87,6 +89,12 @@ describe('star reminder state (scripts/lib/star-reminder.mjs)', () => {
     it('does not ask for a check within 30 days', () => {
       const checkedAt = new Date(NOW - 29 * DAY_MS).toISOString();
       expect(starReminderNeedsCheck({ checkedAt, starred: false, shownAt: null }, NOW)).toBe(false);
+    });
+
+    it('waits for the retry time after an unknown result, and asks again once it has passed', () => {
+      const retryAt = new Date(NOW + DAY_MS).toISOString();
+      expect(starReminderNeedsCheck({ checkedAt: null, starred: null, shownAt: null, retryAt }, NOW)).toBe(false);
+      expect(starReminderNeedsCheck({ checkedAt: null, starred: null, shownAt: null, retryAt: new Date(NOW - 1).toISOString() }, NOW)).toBe(true);
     });
 
     it('never asks for a check after the repository was starred', () => {
@@ -190,13 +198,15 @@ describe('star reminder background check (session-start --check-star-reminder)',
     expect(readState().starred).toBeNull();
   });
 
-  it('records unknown when gh is missing and still stamps the check time', () => {
+  it('records unknown when gh is missing, retries in about a day, and does not stamp the 30-day window', () => {
     const empty = join(root, 'empty-path');
     mkdirSync(empty, { recursive: true });
     runCheck(empty);
     const state = readState();
     expect(state.starred).toBeNull();
-    expect(typeof state.checkedAt).toBe('string');
+    expect(state.checkedAt).toBeNull();
+    expect(Date.parse(state.retryAt as string) - Date.now()).toBeGreaterThan(DAY_MS - 60_000);
+    expect(Date.parse(state.retryAt as string) - Date.now()).toBeLessThanOrEqual(DAY_MS);
   });
 
   it('does not call gh once the repository is starred', () => {
@@ -374,7 +384,8 @@ describe('star reminder line at session start (session-start.mjs)', () => {
     await waitFor(() => existsSync(stateFile));
     const state = readState();
     expect(state.starred).toBeNull();
-    expect(typeof state.checkedAt).toBe('string');
+    expect(state.checkedAt).toBeNull();
+    expect(typeof state.retryAt).toBe('string');
   }, 60_000);
 
   it('does not wait for a slow gh: the hook returns before the check ends, and the check lands later', async () => {
@@ -455,6 +466,16 @@ describe('star reminder switch (omc config-star-reminder, setup)', () => {
     const result = runCli(['config-star-reminder', 'maybe']);
     expect(result.status).not.toBe(0);
     expect(readConfig()).toEqual({ silentAutoUpdate: false });
+  }, 180_000);
+
+  it('turning the request on clears the last check, so the next session asks GitHub again', () => {
+    writeFileSync(configFile, JSON.stringify({ silentAutoUpdate: false }));
+    const stateFile = join(home, 'state', 'omc', 'star-reminder.json');
+    mkdirSync(join(home, 'state', 'omc'), { recursive: true });
+    writeFileSync(stateFile, JSON.stringify({ checkedAt: new Date().toISOString(), starred: false, shownAt: null, retryAt: null }));
+
+    expect(runCli(['config-star-reminder', 'on']).status).toBe(0);
+    expect(JSON.parse(readFileSync(stateFile, 'utf-8'))).toMatchObject({ checkedAt: null, starred: false });
   }, 180_000);
 
   it('turns the request on for the setup skill through setup-json', () => {

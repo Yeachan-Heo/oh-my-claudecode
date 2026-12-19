@@ -184,11 +184,33 @@ describe('omc aside', () => {
       ranWhileBlocked: existsSync(ws.marker),
     }).toEqual({ exec: 1, prompt: 1, mcp: 1, ranWhileBlocked: false });
 
-    const account = runOmc(['aside', 'account', 'status'], { home: ws.home, path: '/usr/bin:/bin', env, timeout });
+    const account = runOmc(['aside', 'account', '--json'], { home: ws.home, path: '/usr/bin:/bin', env, timeout });
     expect({ status: account.status, argv: parseArgv(account.stdout) }).toEqual({
       status: 0,
-      argv: ['account', 'status'],
+      argv: ['account', '--json'],
     });
+  }, 120_000);
+
+  it('takes the words after help as a prompt, not as the usage text', () => {
+    writeArgvAside(join(ws.localBin, 'aside'), ws.marker);
+    const result = runOmc(['aside', 'help', 'me', 'refactor'], { home: ws.home, path: '/usr/bin:/bin' });
+
+    expect({ status: result.status, argv: parseArgv(result.stdout) }).toEqual({
+      status: 0,
+      argv: ['exec', 'help me refactor'],
+    });
+  });
+
+  it('takes the words after account as a prompt, so the external LLM gate applies to it', () => {
+    writeArgvAside(join(ws.localBin, 'aside'), ws.marker);
+    const result = runOmc(['aside', 'account', 'for', 'the', 'edge', 'cases'], {
+      home: ws.home,
+      path: '/usr/bin:/bin',
+      env: { OMC_SECURITY: 'strict' },
+      timeout: 60_000,
+    });
+
+    expect({ status: result.status, ranWhileBlocked: existsSync(ws.marker) }).toEqual({ status: 1, ranWhileBlocked: false });
   }, 120_000);
 
   it('prints the binary path with no subcommand', () => {
