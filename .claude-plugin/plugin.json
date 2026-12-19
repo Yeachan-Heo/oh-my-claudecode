@@ -39,6 +39,7 @@
     "./skills/debug/",
     "./skills/deep-interview/",
     "./skills/deepinit/",
+    "./skills/design-audit/",
     "./skills/diagram/",
     "./skills/doc-sync/",
     "./skills/drydock/",
