@@ -422,11 +422,13 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
+Internal library: the speech engine runner. Nothing calls `speak()` yet, so no reply is spoken and `OMC_VOICE_TTS_CMD` has no effect in this release; the speech hook that calls it is added later in the same change set.
+
 ### Variables
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
-| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
+| `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` ; the caller passes the voice (no CLI sets one yet); run without a shell. The engine gets no `OMC_*` variables and no credential-looking names. Default: `say` on macOS, `espeak-ng` on Linux. |
 
 The speech engine runs without `OMC_*` variables and without credential variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`).
 
