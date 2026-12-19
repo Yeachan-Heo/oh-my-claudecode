@@ -14,7 +14,7 @@ import { getOmcRoot } from './worktree-paths.js';
 
 /** The key of the main thread's list (MAIN in the library). */
 const MAIN_KEY = 'main';
-const LIST_ENV_NAMES = ['OMC_TASK_LIST', 'OMC_TASK_LIST_LOG_DIR'] as const;
+const LIST_ENV_NAMES = ['OMC_TASK_LIST', 'OMC_TASK_LIST_LOG_DIR', 'OMC_TASK_JOURNAL'] as const;
 
 // The library is imported only where it is used, so the HUD loads it for users who opted in and nobody else.
 const listLibrary = () => import('../../scripts/lib/jev-task-list.mjs');
@@ -44,10 +44,11 @@ function jsonFileNames(dir: string): string[] {
 }
 
 /**
- * The environment the list library reads. OMC_TASK_LIST and OMC_TASK_LIST_LOG_DIR come from the process environment and,
+ * The environment the list library reads. OMC_TASK_LIST, OMC_TASK_LIST_LOG_DIR and OMC_TASK_JOURNAL come from the process environment and,
  * when that leaves them empty, from the env block of `settings` (default: settings.json of the Claude Code configuration
  * directory; null when there is no settings file). Without a log directory it is the task-list directory of the project's
- * state root, the directory the hooks use (hookEnv). Unlike jevEnvironment this keeps the two list names only.
+ * state root, the directory the hooks use (hookEnv). Unlike jevEnvironment this keeps the list names and the journal switch only;
+ * the journal retention values are read from the process environment.
  */
 export function taskListEnv(
   cwd: string,

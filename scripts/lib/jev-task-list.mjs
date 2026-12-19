@@ -1151,16 +1151,21 @@ const readJournalSeq = (path) => {
 };
 
 // The records after the checkpoint `since` (oldest first, at most `limit`), for the readers of the journal. A checkpoint below the oldest
-// retained record is refused (truncated: true, with the window): a pruned journal is never handed over as if it were whole. `floor` is the
-// oldest number still on disk (0 when none), `head` the highest number ever assigned.
+// retained record is refused (truncated: true, with the window): a pruned journal is never handed over as if it were whole. The record
+// since+1 must be on disk whenever a number above since has been assigned, so a journal with no record left at all is truncated too.
+// `floor` is the oldest number still on disk (0 when none), `head` the highest number ever assigned.
 export function readJournal(since, limit, env = process.env) {
   const dir = journalDir(env);
+  // The seq is read before the listing: a record is linked before the seq that names it is written, so every number up to the head is
+  // listed when the head was read first. A head read after the listing could name a record the listing missed.
+  const head = readJournalSeq(join(dir, 'seq'));
   let names = [];
   try { names = readdirSync(dir).filter((n) => JOURNAL_RECORD.test(n)).sort(); } catch { /* no journal yet */ }
   const numberOf = (name) => Number(name.slice(0, 12));
   const floor = names.length ? numberOf(names[0]) : 0;
-  const head = Math.max(readJournalSeq(join(dir, 'seq')), names.length ? numberOf(names.at(-1)) : 0);
-  if (floor && since + 1 < floor) return { truncated: true, since, floor, head, records: [] };
+  const newest = names.length ? numberOf(names.at(-1)) : 0;
+  const top = Math.max(head, newest);
+  if (since < top && (floor === 0 || since + 1 < floor)) return { truncated: true, since, floor, head: top, records: [] };
   const records = [];
   for (const name of names) {
     if (numberOf(name) <= since) continue;
@@ -1168,7 +1173,7 @@ export function readJournal(since, limit, env = process.env) {
     const { record } = readRecord(join(dir, name));
     if (record) records.push(record);
   }
-  return { truncated: false, since, floor, head, records };
+  return { truncated: false, since, floor, head: top, records };
 }
 
 // Under the lock: fold, write the list, then remove the events that went into `base` (retention: the folder holds the events of the window, and

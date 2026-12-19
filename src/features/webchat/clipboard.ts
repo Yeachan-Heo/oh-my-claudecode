@@ -60,7 +60,10 @@ export function copyClipboardText(text: string, cwd: string, env: NodeJS.Process
   return 'OSC 52';
 }
 
-/** Reads the clipboard text. Throws a WebchatError when no reader exists and no command is set. */
+/**
+ * Reads the clipboard text. Throws a WebchatError when no reader is installed and no command is set. A reader that is installed but exits
+ * non-zero has no text to give (an empty selection, or a clipboard that holds an image), so the text is empty.
+ */
 export function readClipboardText(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
   const custom = env.OMC_WEBCHAT_PASTE_CMD;
   if (custom) {
@@ -68,10 +71,13 @@ export function readClipboardText(cwd: string, env: NodeJS.ProcessEnv = process.
     if (result.status !== 0) throw new WebchatError(`OMC_WEBCHAT_PASTE_CMD failed: ${describeFailure(result)}`);
     return result.stdout;
   }
+  let installedReaderFailed = false;
   for (const tool of PASTE_TOOLS) {
     const result = spawnSync(tool.command, tool.args, { cwd, encoding: 'utf-8', timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (isMissing(result)) continue;
     if (result.status === 0) return result.stdout;
+    installedReaderFailed = true;
   }
+  if (installedReaderFailed) return '';
   throw new WebchatError('no clipboard reader found; set OMC_WEBCHAT_PASTE_CMD or use --from-file');
 }

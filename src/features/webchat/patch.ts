@@ -15,10 +15,12 @@ import { closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicReplaceUserFileSync, atomicWriteFileSync, type UserFileSnapshot } from '../../lib/atomic-write.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
-import { loadAdvisorInput } from './advisor-input.js';
+import { type AdvisorInputLib, loadAdvisorInput } from './advisor-input.js';
 import { WebchatError } from './types.js';
 
 const FENCE = /^(`{3,})/;
+/** The text the package shows in place of a secret (redactPatterns in scripts/provider/lib/advisor-input.cjs). */
+const MASK = '[REDACTED]';
 const PATH_LINE = /^[A-Za-z0-9._@+\-/]+$/;
 const SEARCH_MARKER = '<<<<<<< SEARCH';
 const DIVIDER = '=======';
@@ -213,6 +215,22 @@ interface PlannedFile {
   wholeFile: boolean;
 }
 
+/**
+ * The package shows the secrets of the files masked as `MASK` (pack.ts). Two writes would lose a secret: a whole-file answer over a file that
+ * holds one (its masked lines come back as the placeholder, or are dropped), and the placeholder written into a file that held none. An
+ * edit that names only text the package showed is not affected.
+ */
+function refuseMaskedWrite(file: PlannedFile, lib: AdvisorInputLib): void {
+  if (file.content === null || !file.current.exists) return;
+  const before = file.current.content ?? '';
+  if (file.wholeFile && lib.redactPatterns(before) !== before) {
+    throw refuse(file.path, 'the file holds a secret that the package shows masked; a whole-file answer would lose it, so change it with SEARCH/REPLACE');
+  }
+  if (file.content.includes(MASK) && !before.includes(MASK)) {
+    throw refuse(file.path, `the answer writes the placeholder ${MASK} of a secret into the file`);
+  }
+}
+
 function applyEdit(content: string, edit: WebchatEdit, path: string): string {
   const first = content.indexOf(edit.search);
   if (first < 0) throw new WebchatError(`${path}: the SEARCH text is not in the file`);
@@ -245,6 +263,8 @@ export function applyWebchatBlocks(root: string, blocks: WebchatBlock[], options
       for (const edit of block.edits) file.content = applyEdit(file.content, edit, block.path);
     }
   }
+  const lib = loadAdvisorInput();
+  for (const file of planned.values()) refuseMaskedWrite(file, lib);
   const changes: WebchatChange[] = [];
   for (const file of planned.values()) {
     const action = file.wholeFile ? (file.current.exists ? 'overwrite' : 'create') : 'edit';

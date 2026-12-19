@@ -22,7 +22,8 @@
 const { createHash } = require('node:crypto');
 const { readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
-const { basename, isAbsolute, join, relative } = require('node:path');
+const nodePath = require('node:path');
+const { basename, isAbsolute, join, relative } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { ADVISOR_STATUSES } = require('./vocab.cjs');
 
@@ -63,7 +64,15 @@ function locationRefusal(rel) {
   if (KEY_NAME_PATTERN.test(basename(rel))) return KEY_REFUSAL;
   return null;
 }
-const UNDER_DIRECTORY = (path, directory) => { const s = String(path).replace(/\/+$/, ''); const k = String(directory).replace(/\/+$/, ''); return s === k || s.startsWith(`${k}/`); };
+// The separators of the platform become `/`, so the rules above read one form. Only win32 names compare without case (.GIT and .git are one
+// directory there); on the other platforms the comparison is unchanged.
+const slashed = (p, pathApi) => (pathApi.sep === '/' ? p : p.split(pathApi.sep).join('/'));
+const UNDER_DIRECTORY = (path, directory, pathApi = nodePath) => {
+  const fold = pathApi.sep === '/' ? (x) => x : (x) => x.toLowerCase();
+  const s = fold(slashed(String(path), pathApi).replace(/\/+$/, ''));
+  const k = fold(slashed(String(directory), pathApi).replace(/\/+$/, ''));
+  return s === k || s.startsWith(`${k}/`);
+};
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
 
@@ -71,16 +80,17 @@ const MARKER_RESERVE = 64;
 // which must lie under realpath(the base directory); the components .git/.claude/.omc under the base are refused.
 // Fail-closed: a path that cannot be resolved, is inaccessible or is outside the base is a refusal. Returns { real } or
 // { refusal: reason }.
-function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env } = {}) {
+// pathApi is the path module of the platform (node:path by default; path.win32 in tests of the Windows rules).
+function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env, pathApi = nodePath } = {}) {
   const credential = credentialRefusal(raw, env);
   if (credential) return { refusal: credential };
-  const absolute = isAbsolute(raw) ? raw : join(base, raw);
+  const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
   let real;
   try { real = realpathFn(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
   let baseReal;
   try { baseReal = realpathFn(base); } catch { return { refusal: 'base directory inaccessible' }; }
-  if (!UNDER_DIRECTORY(real, baseReal)) return { refusal: `outside the worktree (${base})` };
-  const location = locationRefusal(relative(baseReal, real));
+  if (!UNDER_DIRECTORY(real, baseReal, pathApi)) return { refusal: `outside the worktree (${base})` };
+  const location = locationRefusal(slashed(pathApi.relative(baseReal, real), pathApi));
   if (location) return { refusal: location };
   return { real };
 }
@@ -355,7 +365,7 @@ function buildInput({ env, question, planSection, context, token }) {
   let totalBytes = 0;
   let embeddedCount = 0;
   for (const { raw, real } of named) {
-    const rel = baseReal ? relative(baseReal, real) : real;
+    const rel = baseReal ? slashed(relative(baseReal, real), nodePath) : real;
     let st = null;
     try { st = statSync(real); } catch { st = null; }
     if (!st || !st.isFile()) return { refused: true, status: ADVISOR_STATUSES.REFUSED_PATH, message: `path ${raw} refused (not a regular file)` };

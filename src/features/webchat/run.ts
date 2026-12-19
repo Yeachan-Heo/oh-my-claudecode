@@ -81,6 +81,8 @@ export async function runWebchatLoop(root: string, io: WebchatRunIo, options: We
   io.log(COPIED_MESSAGE);
   // The first read is the baseline: whatever the clipboard holds then is not offered.
   let seen = io.readClipboard();
+  // The reason of the last failed read; a read that fails again for the same reason is not logged again.
+  let readFailure: string | null = null;
   for (let poll = 0; options.maxPolls === undefined || poll < options.maxPolls; poll++) {
     await io.sleep(interval);
     const current = io.fileSignature();
@@ -96,7 +98,17 @@ export async function runWebchatLoop(root: string, io: WebchatRunIo, options: We
         io.log(`Not copied: ${message(error)}`);
       }
     }
-    const text = io.readClipboard();
+    let text: string;
+    try {
+      text = io.readClipboard();
+    } catch (error) {
+      // A failed read ends this poll only; the next poll reads again.
+      const reason = message(error);
+      if (reason !== readFailure) io.log(`Clipboard not read: ${reason}`);
+      readFailure = reason;
+      continue;
+    }
+    readFailure = null;
     if (text === seen) continue;
     seen = text;
     if (!(await offerAnswer(root, text, io))) return;
