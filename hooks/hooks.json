@@ -41,7 +41,9 @@
             ]
           }
         ]
-      },
+      }
+    ],
+    "Setup": [
       {
         "matcher": "init",
         "hooks": [

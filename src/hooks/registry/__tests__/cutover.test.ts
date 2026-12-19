@@ -78,6 +78,9 @@ describe('hook dispatcher cutover flags (#3708)', () => {
     expect(hookEventForType('permission-request')).toBe('PermissionRequest');
     expect(hookEventForType('post-tool-use')).toBe('PostToolUse');
     expect(hookEventForType('keyword-detector')).toBe('UserPromptSubmit');
+    expect(hookEventForType('session-start')).toBe('SessionStart');
+    expect(hookEventForType('setup-init')).toBe('Setup');
+    expect(hookEventForType('setup-maintenance')).toBe('Setup');
     expect(hookEventForType('persistent-mode')).toBe('Stop');
     expect(hookEventForType('code-simplifier')).toBe('Stop');
     expect(hookEventForType('autopilot')).toBeNull();

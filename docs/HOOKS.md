@@ -131,6 +131,13 @@ Fires when a new session begins.
 | Script | Matcher | Role | Timeout |
 |--------|---------|------|---------|
 | `session-start.mjs` | `*` | Session initialization, state restoration, project memory rescan and summary, wiki index, run advisories | 5s |
+
+### Setup
+
+Run `claude --init-only` to trigger `init` or `claude -p --maintenance` to trigger `maintenance`.
+
+| Script | Matcher | Role | Timeout |
+|--------|---------|------|---------|
 | `setup-init.mjs` | `init` | Initial setup wizard | 30s |
 | `setup-maintenance.mjs` | `maintenance` | Maintenance tasks | 60s |
 
