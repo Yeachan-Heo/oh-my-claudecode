@@ -80,11 +80,18 @@ async function fixture(withCache: boolean, files: Record<string, string> = FILES
   return { root, workspace, stateDir };
 }
 
-function runSessionStart(source: string, { root, workspace, stateDir }: Fixture, env: Record<string, string> = {}): string {
+// `omit` names files of the copied scripts/lib that the run must not have: a plugin copy that lacks them.
+function runSessionStart(
+  source: string,
+  { root, workspace, stateDir }: Fixture,
+  env: Record<string, string> = {},
+  omit: string[] = [],
+): string {
   const scripts = join(root, 'scripts');
   const home = join(root, 'home');
   mkdirSync(home, { recursive: true });
   cpSync(SCRIPTS_DIR, scripts, { recursive: true });
+  for (const name of omit) rmSync(join(scripts, 'lib', name), { force: true });
   const result = spawnSync(process.execPath, [join(scripts, 'session-start.mjs')], {
     cwd: workspace,
     input: JSON.stringify({ hook_event_name: 'SessionStart', source, session_id: 'repo-map-session', cwd: workspace }),
@@ -160,11 +167,8 @@ describe('repo map in the SessionStart context', () => {
 
   it('starts with the switch off even when the block modules are missing from the plugin copy', async () => {
     const built = await fixture(true);
-    for (const name of ['repo-map-start.mjs', 'repo-map-core.mjs']) {
-      rmSync(join(built.root, 'scripts', 'lib', name), { force: true });
-    }
 
-    const context = runSessionStart('startup', built);
+    const context = runSessionStart('startup', built, {}, ['repo-map-start.mjs', 'repo-map-core.mjs']);
 
     expect(context).not.toContain('<repo-map>');
   }, 20_000);

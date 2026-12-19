@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { refreshRepoMapInBackground, repoMapCachePath, repoMapStartBlock } from '../../scripts/lib/repo-map-start.mjs';
+import { getOmcRoot } from '../lib/worktree-paths.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 
 const roots: string[] = [];
@@ -174,14 +175,16 @@ describe('refreshRepoMapInBackground', () => {
 });
 
 describe('repo map block from the cache', () => {
-  // The cache is written by repo_map itself, so the block reads the file the tool writes.
-  async function mapped(files: Record<string, string>): Promise<{ workspace: string; stateDir: string }> {
+  // The cache is written by repo_map itself, so the block reads the file the tool writes. The state root is the one
+  // SessionStart resolves for the folder: getOmcRoot under OMC_STATE_DIR, which adds the project id.
+  async function mapped(files: Record<string, string>): Promise<{ workspace: string; stateRoot: string }> {
     const root = tempRoot();
     const workspace = join(root, 'work');
     const stateDir = join(root, 'omc-state');
     mkdirSync(workspace, { recursive: true });
     execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'ignore' });
     for (const [name, content] of Object.entries(files)) writeFileSync(join(workspace, name), content);
+    const env = { ...process.env, OMC_STATE_DIR: stateDir };
     const previous = process.env.OMC_STATE_DIR;
     process.env.OMC_STATE_DIR = stateDir;
     try {
@@ -190,17 +193,17 @@ describe('repo map block from the cache', () => {
       if (previous === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = previous;
     }
-    return { workspace, stateDir };
+    return { workspace, stateRoot: getOmcRoot(workspace, env, () => {}) };
   }
 
   it('leaves out a cached file whose size changed on disk', async () => {
-    const { workspace, stateDir } = await mapped({
+    const { workspace, stateRoot } = await mapped({
       'kept.ts': 'export function keep(): number {\n  return 1;\n}\n',
       'edited.ts': 'export function edited(): number {\n  return 2;\n}\n',
     });
     writeFileSync(join(workspace, 'edited.ts'), 'export function edited(): number {\n  return 22222222;\n}\n');
 
-    const block = repoMapStartBlock(workspace, stateDir)?.full ?? '';
+    const block = repoMapStartBlock(workspace, stateRoot)?.full ?? '';
 
     expect(block).toContain('kept.ts');
     expect(block).not.toContain('edited.ts');
@@ -208,14 +211,14 @@ describe('repo map block from the cache', () => {
 
   it('lists the file that other files use before one nothing uses', async () => {
     // a_unused.ts sorts first by path, so only the rank puts z_core.ts ahead of it.
-    const { workspace, stateDir } = await mapped({
+    const { workspace, stateRoot } = await mapped({
       'a_unused.ts': 'export function unusedHelper(): number {\n  return 0;\n}\n',
       'z_core.ts': 'export function parse(x: string): number {\n  return x.length;\n}\n',
       'm1.ts': 'import { parse } from "./z_core";\nparse("1");\n',
       'm2.ts': 'import { parse } from "./z_core";\nparse("2");\n',
     });
 
-    const block = repoMapStartBlock(workspace, stateDir)?.full ?? '';
+    const block = repoMapStartBlock(workspace, stateRoot)?.full ?? '';
 
     expect(block.indexOf('z_core.ts')).toBeGreaterThanOrEqual(0);
     expect(block.indexOf('z_core.ts')).toBeLessThan(block.indexOf('a_unused.ts'));
