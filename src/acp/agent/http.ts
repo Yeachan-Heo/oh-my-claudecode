@@ -63,6 +63,15 @@ const MAX_BODY_BYTES = 1024 * 1024;
 
 type RunState = 'running' | 'completed' | 'failed' | 'cancelled';
 
+interface Job {
+  id: string;
+  intervalSeconds: number;
+  prompt: string;
+  handle: unknown;
+  /** Why the last tick could not start its run. Undefined while the ticks start. */
+  lastError?: string;
+}
+
 interface Run {
   id: string;
   state: RunState;
@@ -110,6 +119,7 @@ class ServeApp {
   private readonly replies = new Map<string, Promise<Json>>();
   /** The session that produced each response, so previous_response_id can continue it. */
   private readonly responses = new Map<string, AgentSession>();
+  private readonly jobs = new Map<string, Job>();
 
   constructor(
     private readonly token: string,
@@ -132,6 +142,8 @@ class ServeApp {
       if (method === 'POST' && url.pathname === '/v1/runs') return await this.createRun(req, res);
       if (method === 'POST' && url.pathname === '/v1/chat/completions') return await this.chatCompletion(req, res);
       if (method === 'POST' && url.pathname === '/v1/responses') return await this.responsesCompletion(req, res);
+      if (method === 'POST' && url.pathname === '/api/jobs') return await this.createJob(req, res);
+      if (method === 'GET' && url.pathname === '/api/jobs') return send(res, 200, { jobs: [...this.jobs.values()].map(jobView) });
       if (parts.length === 4 && parts[0] === 'v1' && parts[1] === 'runs') {
         const run = this.runs.get(parts[2]);
         if (run) {
@@ -157,6 +169,7 @@ class ServeApp {
   async close(server: Server): Promise<void> {
     for (const session of this.named.values()) session.close();
     for (const session of this.responses.values()) session.close();
+    for (const job of this.jobs.values()) this.scheduler.clearInterval(job.handle);
     for (const run of this.runs.values()) if (run.ownsSession) run.session.close();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
@@ -282,6 +295,30 @@ class ServeApp {
         return { id, object: 'chat.completion', created, model, choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }] };
       }),
     );
+  }
+
+  /** A job starts one run of its prompt every interval. Jobs live only as long as the server. */
+  private async createJob(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = await readJson(req);
+    const interval = body.interval_seconds;
+    if (typeof interval !== 'number' || !Number.isInteger(interval) || interval < 1) {
+      throw new HttpError(400, 'invalid_body', 'interval_seconds must be a whole number of seconds, at least 1');
+    }
+    const prompt = requireString(body, 'prompt');
+    const job: Job = { id: `job_${randomUUID()}`, intervalSeconds: interval, prompt, handle: undefined };
+    job.handle = this.scheduler.setInterval(() => this.tickJob(job), interval * 1000);
+    this.jobs.set(job.id, job);
+    send(res, 201, { job_id: job.id, interval_seconds: interval });
+  }
+
+  /** One tick starts one run in a fresh session. A tick that cannot start is kept on the job; the next tick tries again. */
+  private tickJob(job: Job): void {
+    try {
+      this.startRun(new AgentSession({ cwd: this.cwd }), job.prompt, true);
+      job.lastError = undefined;
+    } catch (error) {
+      job.lastError = errorMessage(error);
+    }
   }
 
   /**
@@ -518,15 +555,34 @@ function capabilities(): Json {
     kind: 'serve',
     engine: 'claude-agent-sdk',
     endpoints: [
+      'GET /health',
       'GET /v1/capabilities',
+      'GET /v1/models',
       'POST /v1/runs',
       'GET /v1/runs/:id/events',
       'POST /v1/runs/:id/approval',
       'POST /v1/runs/:id/steer',
       'POST /v1/runs/:id/stop',
       'POST /v1/chat/completions',
+      'POST /v1/responses',
+      'POST /api/jobs',
+      'GET /api/jobs',
     ],
-    features: { streaming: true, approvals: true, steer: true, chat_completions: true },
+    features: { streaming: true, approvals: true, steer: true, chat_completions: true, responses: true, jobs: true },
+    settings: {
+      approval_timeout_seconds: APPROVAL_TIMEOUT_MS / 1000,
+      keep_alive_seconds: KEEP_ALIVE_MS / 1000,
+      read_only_tools: [...READ_ONLY_TOOLS],
+      jobs_persist_across_restarts: false,
+    },
+  };
+}
+
+function jobView(job: Job): Json {
+  return {
+    job_id: job.id,
+    interval_seconds: job.intervalSeconds,
+    ...(job.lastError !== undefined ? { last_error: job.lastError } : {}),
   };
 }
 
