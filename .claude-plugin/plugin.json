@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claudecode",
-  "version": "5.17.0",
+  "version": "5.18.0",
   "description": "Multi-agent orchestration system for Claude Code",
   "author": {
     "name": "oh-my-claudecode contributors"
@@ -90,6 +90,7 @@
     "./skills/skillify/",
     "./skills/stacked-delivery/",
     "./skills/statechart/",
+    "./skills/task-list/",
     "./skills/tdd/",
     "./skills/teach/",
     "./skills/team/",
