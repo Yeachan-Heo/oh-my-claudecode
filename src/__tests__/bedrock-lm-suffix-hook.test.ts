@@ -346,3 +346,44 @@ describe('hook integration — force-inherit + [1m] scenarios', () => {
     expect(result.reason).toMatch(/model="sonnet"/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Padded model IDs and non-string model params under forceInherit
+// ---------------------------------------------------------------------------
+describe('hook integration - force-inherit model gate: padded and non-string model', () => {
+  const SUFFIXED = 'anthropic.claude-sonnet-4-6[1m]';
+  const SAFE = 'anthropic.claude-sonnet-4-6';
+  // Blank session vars: the host environment must not decide these cases.
+  const NO_SESSION = { ANTHROPIC_MODEL: '', CLAUDE_MODEL: '' };
+
+  it.each([' ', '\t', '\n'])('denies a [1m] model param with trailing %j', (pad) => {
+    const result = runHook({ model: `${SUFFIXED}${pad}` }, NO_SESSION);
+    expect(result.denied).toBe(true);
+    expect(result.reason).toMatch(/\[1m\]/);
+  });
+
+  it.each([' ', '\t', '\n'])('denies a session model with trailing %j in ANTHROPIC_MODEL or CLAUDE_MODEL', (pad) => {
+    const fromAnthropic = runHook({}, { ...NO_SESSION, ANTHROPIC_MODEL: `${SUFFIXED}${pad}` });
+    expect(fromAnthropic.denied).toBe(true);
+    expect(fromAnthropic.reason).toMatch(/model="sonnet"/);
+    const fromClaude = runHook({}, { ...NO_SESSION, CLAUDE_MODEL: `${SUFFIXED}${pad}` });
+    expect(fromClaude.denied).toBe(true);
+    expect(fromClaude.reason).toMatch(/model="sonnet"/);
+  });
+
+  it.each([1, ['sonnet'], { id: SUFFIXED }])('refuses a model param that is not a string (%j)', (model) => {
+    const result = runHook({ model }, NO_SESSION);
+    expect(result.denied).toBe(true);
+    expect(result.reason).toMatch(/MODEL ROUTING/);
+  });
+
+  it('still refuses a non-Claude model param and a [1m] model param without padding', () => {
+    expect(runHook({ model: 'deepseek-chat' }, NO_SESSION).denied).toBe(true);
+    expect(runHook({ model: SUFFIXED }, NO_SESSION).denied).toBe(true);
+  });
+
+  it('still allows a safe provider model param, with or without trailing whitespace', () => {
+    expect(runHook({ model: SAFE }, NO_SESSION).denied).toBe(false);
+    expect(runHook({ model: `${SAFE}\n` }, NO_SESSION).denied).toBe(false);
+  });
+});
