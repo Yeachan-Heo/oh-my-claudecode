@@ -91,7 +91,7 @@ function attestInChild(fx: Fixture): Promise<void> {
   });
 }
 
-describe('plan attestation: registry and attest command (E05-02, sub-step 1)', () => {
+describe('plan attestation: registry and attest command', () => {
   it('records the full attested hashes in the registry', () => {
     const fx = makeFixture();
     const content = readFileSync(fx.plan, 'utf8');
@@ -140,7 +140,7 @@ describe('plan attestation: registry and attest command (E05-02, sub-step 1)', (
   });
 });
 
-describe('plan attestation: change check (E05-02, sub-step 2)', () => {
+describe('plan attestation: change check', () => {
   it('reports none without an entry, match for the attested text, changed after an edit', () => {
     const fx = makeFixture();
     expect(checkPlanAttestation(fx.plan, fx.project)).toBe('none');
@@ -164,7 +164,7 @@ describe('plan attestation: change check (E05-02, sub-step 2)', () => {
   });
 });
 
-describe('plan attestation guard hook (E05-02, sub-step 3)', () => {
+describe('plan attestation guard hook', () => {
   it('warns once per changed version, stays silent with the switch off, and never writes the registry', () => {
     const fx = makeFixture();
     attestPlan(fx.plan, { root: fx.project });
