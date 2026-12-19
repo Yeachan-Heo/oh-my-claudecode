@@ -57,6 +57,7 @@ import {
 import { resolveTeamMultiplexer } from '../team/tmux-session.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
+import { resolveHeadroomLaunch } from './commands/headroom.js';
 
 // Flag mapping
 const MADMAX_FLAG = '--madmax';
@@ -68,6 +69,7 @@ const TELEGRAM_FLAG = '--telegram';
 const DISCORD_FLAG = '--discord';
 const SLACK_FLAG = '--slack';
 const WEBHOOK_FLAG = '--webhook';
+const HEADROOM_FLAG = '--headroom';
 const OMC_RUNTIME_DIRNAME = '.omc-launch';
 
 function hasOmcMarkers(path: string): boolean {
@@ -660,6 +662,16 @@ export function extractNotifyFlag(args: string[]): { notifyEnabled: boolean; rem
   }
 
   return { notifyEnabled, remainingArgs };
+}
+
+/**
+ * Extract the OMC-specific --headroom flag from launch args (presence-based, like --madmax).
+ * It routes the session through the local Headroom proxy (resolveHeadroomLaunch); the flag
+ * must be stripped before passing args to Claude CLI.
+ */
+export function extractHeadroomFlag(args: string[]): { headroomEnabled: boolean; remainingArgs: string[] } {
+  const remainingArgs = args.filter((arg) => arg !== HEADROOM_FLAG);
+  return { headroomEnabled: remainingArgs.length !== args.length, remainingArgs };
 }
 
 /**
@@ -1621,6 +1633,19 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.OMC_WEBHOOK = '0';
   }
 
+  // Extract OMC-specific --headroom flag: the session goes through the local Headroom proxy.
+  // Nothing is written to settings.json; the variables reach tmux panes via TMUX_ENV_FORWARD.
+  const { headroomEnabled, remainingArgs: argsAfterHeadroom } = extractHeadroomFlag(argsAfterWebhook);
+  if (headroomEnabled) {
+    const headroom = resolveHeadroomLaunch(process.env);
+    if (!headroom.ok) {
+      console.error(`[omc] ${headroom.message}`);
+      process.exit(1);
+    }
+    Object.assign(process.env, headroom.env);
+    console.error(`[omc] ${headroom.notice}`);
+  }
+
   const cwd = process.cwd();
 
   // Pre-flight: check for nested session
@@ -1643,7 +1668,7 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.CLAUDE_CONFIG_DIR = launchConfigDir;
   }
 
-  const normalizedArgs = normalizeClaudeLaunchArgs(argsAfterWebhook);
+  const normalizedArgs = normalizeClaudeLaunchArgs(argsAfterHeadroom);
   const sessionId = `omc-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
 
   // Phase 1: preLaunch
