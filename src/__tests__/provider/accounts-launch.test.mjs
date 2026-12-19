@@ -11,6 +11,7 @@ import { makeTmp, stubProxyProcess } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const ACCOUNTS_LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-accounts-launch.cjs', import.meta.url));
+const PROVIDER_ACCOUNTS = fileURLToPath(new URL('../../../scripts/provider/provider-accounts.cjs', import.meta.url));
 const LAUNCH = fileURLToPath(new URL('../../../scripts/provider/provider-launch.cjs', import.meta.url));
 const { loadProfile, statePath } = require('../../../scripts/provider/lib/profile.cjs');
 const settingsLib = require('../../../scripts/provider/lib/settings.cjs');
@@ -197,6 +198,43 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(everything).not.toContain(TOKEN);
       // the source file is untouched
       expect(JSON.parse(readFileSync(f.original, 'utf8'))).toEqual({ env: { SESSION_ROLE: 'lane' } });
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(5b) a --settings file with a user ANTHROPIC_BASE_URL: the start says on stderr that the gateway replaces it, the copy keeps the user value in the marker, and disable puts it back', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const userUrl = 'https://user-gateway.example/anthropic';
+      const source = join(f.dir, 'user-base.json');
+      writeFileSync(source, json({ env: { SESSION_ROLE: 'lane', ANTHROPIC_BASE_URL: userUrl } }), { mode: 0o600 });
+      const r = f.run(['--bg', '--settings', source, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).toMatch(/ANTHROPIC_BASE_URL of the --settings file is replaced by the account gateway/);
+      expect(r.stderr).not.toContain(userUrl);
+      const copy = r.argv[r.argv.indexOf('--settings') + 1];
+      expect(JSON.parse(readFileSync(copy, 'utf8')).env).toMatchObject({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${PORT}`, OMC_ACCOUNTS_USER_BASE_URL: userUrl });
+      const off = spawnSync(process.execPath, [PROVIDER_ACCOUNTS, 'disable', '--settings', copy], { env: f.env, encoding: 'utf8', timeout: 30000 });
+      expect(off.status, off.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(copy, 'utf8')).env).toEqual({ SESSION_ROLE: 'lane', ANTHROPIC_BASE_URL: userUrl });
+    } finally {
+      await stub.stop();
+    }
+  });
+
+  it('(5c) a --settings file without ANTHROPIC_BASE_URL: no replacement notice, and disable leaves no ANTHROPIC_BASE_URL and no marker in the copy', async () => {
+    const f = fixture();
+    const stub = gateway(f);
+    try {
+      const r = f.run(['--bg', '--settings', f.original, 'prompt']);
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stderr).not.toMatch(/replaced by the account gateway/);
+      const copy = r.argv[r.argv.indexOf('--settings') + 1];
+      const off = spawnSync(process.execPath, [PROVIDER_ACCOUNTS, 'disable', '--settings', copy], { env: f.env, encoding: 'utf8', timeout: 30000 });
+      expect(off.status, off.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(copy, 'utf8')).env).toEqual({ SESSION_ROLE: 'lane' });
     } finally {
       await stub.stop();
     }
