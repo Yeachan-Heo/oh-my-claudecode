@@ -249,10 +249,16 @@ describe('content rules, PreToolUse (pre-tool-enforcer.mjs)', () => {
     expect(contentRows().filter((row) => row.reason === 'dist-missing')).toHaveLength(1);
   });
 
-  it('a dist without the content-rule exports is dist-missing: the other guards of the hook still run', () => {
+  it('a dist without the content-rule exports is dist-missing: the guards after the content rules still run', () => {
     writeRule('.omc/rules/no-force-push.md', FORCE_PUSH_RULE, 'Never force push.');
-    const extra = { CLAUDE_PLUGIN_ROOT: stalePluginRoot, OMC_BASH_INTERCEPT: 'cat' };
-    expect(denyReason(bash('cat src/a.ts', extra))).toMatch(/^\[BASH INTERCEPT\]/);
+    mkdirSync(join(projectDir, 'big'), { recursive: true });
+    writeFileSync(join(projectDir, 'big', 'data.txt'), 'x'.repeat(50000));
+    const result = run(PRE_SCRIPT, {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: join(projectDir, 'big', 'data.txt') },
+    }, { CLAUDE_PLUGIN_ROOT: stalePluginRoot });
+    expect(additionalContext(result)).toContain('[OMC READ BUDGET]');
     expect(contentRows().filter((row) => row.reason === 'dist-missing')).toHaveLength(1);
   });
 
