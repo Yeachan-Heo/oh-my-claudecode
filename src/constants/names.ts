@@ -34,6 +34,7 @@ export const TOOL_CATEGORIES = {
   IMAGE: 'image',
   PATH: 'path',
   GEOIP: 'geoip',
+  ARTIFACT: 'artifact',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

@@ -84,6 +84,7 @@ const BUDGET_BYTES: Record<string, number> = {
   image: 2600,
   path: 3000,
   geoip: 600,
+  artifact: 1800,
 };
 
 let savedHome: string | undefined;

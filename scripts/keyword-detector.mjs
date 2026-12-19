@@ -2194,6 +2194,52 @@ async function attachJevDeliveryGuardMessage(data, omcRoot) {
   } catch { /* the guard never breaks the hook */ }
 }
 
+/**
+ * Plan attestation notice (scripts/lib/plan-attestation-guard.mjs). Off unless OMC_PLAN_ATTEST_GUARD is 1: the check returns before
+ * it loads anything. The notice joins the single JSON this hook prints, as additionalContext, and is printed on its own when the
+ * hook prints nothing else. It counts as told only once printed. Any failure gives no notice.
+ */
+let finishPlanAttestationNotice = null;
+
+async function attachPlanAttestationNotice(data, omcRoot) {
+  if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') return null;
+  try {
+    const { planAttestationNotice } = await import('./lib/plan-attestation-guard.mjs');
+    let pending = planAttestationNotice(data, omcRoot);
+    if (!pending) return null;
+    const print = console.log.bind(console);
+    console.log = (...args) => {
+      let output = null;
+      if (pending && typeof args[0] === 'string') {
+        try { output = JSON.parse(args[0]); } catch { output = null; }
+      }
+      if (pending && output && typeof output === 'object' && !Array.isArray(output)) {
+        const shown = pending;
+        pending = null;
+        output.hookSpecificOutput = {
+          ...output.hookSpecificOutput,
+          hookEventName: 'UserPromptSubmit',
+          additionalContext: [output.hookSpecificOutput?.additionalContext, shown.text].filter(Boolean).join('\n'),
+        };
+        delete output.suppressOutput; // the notice is meant to be seen
+        print(JSON.stringify(output));
+        shown.confirm();
+        return;
+      }
+      print(...args);
+    };
+    return () => {
+      if (!pending) return;
+      const shown = pending;
+      pending = null;
+      print(JSON.stringify(createHookOutput(shown.text)));
+      shown.confirm();
+    };
+  } catch {
+    return null; // the notice never breaks the hook
+  }
+}
+
 // Main
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
@@ -2229,6 +2275,7 @@ async function main() {
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     const omcRoot = await resolveOmcStateRoot(directory);
     await attachJevDeliveryGuardMessage(data, omcRoot);
+    finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
     const prompt = extractPrompt(input);
     if (!prompt) {
@@ -2802,4 +2849,4 @@ async function main() {
   }
 }
 
-main();
+main().then(() => finishPlanAttestationNotice?.());
