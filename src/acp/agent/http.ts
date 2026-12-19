@@ -24,6 +24,9 @@ export interface ServeHandle {
 
 type Json = Record<string, unknown>;
 
+/** The one model this server offers. A request's `model` field is echoed back, not looked up. */
+const MODEL_ID = 'omc';
+
 /** Largest request body accepted, in bytes. */
 const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -80,14 +83,16 @@ class ServeApp {
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const method = req.method ?? 'GET';
+      if (method === 'GET' && url.pathname === '/health') return send(res, 200, { status: 'ok' });
       if (!this.authorized(req)) {
         send(res, 401, { error: { code: 'unauthorized', message: 'a valid bearer token is required' } });
         return;
       }
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-      const method = req.method ?? 'GET';
       const parts = url.pathname.split('/').filter((part) => part !== '');
       if (method === 'GET' && url.pathname === '/v1/capabilities') return send(res, 200, capabilities());
+      if (method === 'GET' && url.pathname === '/v1/models') return send(res, 200, models());
       if (method === 'POST' && url.pathname === '/v1/runs') return await this.createRun(req, res);
       if (method === 'POST' && url.pathname === '/v1/chat/completions') return await this.chatCompletion(req, res);
       if (parts.length === 4 && parts[0] === 'v1' && parts[1] === 'runs') {
@@ -304,6 +309,10 @@ function eventFrame(event: AgentEvent): [string, Json] {
 
 function chunk(id: string, created: number, model: string, delta: Json, finishReason: string | null): Json {
   return { id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta, finish_reason: finishReason }] };
+}
+
+function models(): Json {
+  return { object: 'list', data: [{ id: MODEL_ID, object: 'model', created: 0, owned_by: 'omc' }] };
 }
 
 function capabilities(): Json {
