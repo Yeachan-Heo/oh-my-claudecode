@@ -8,12 +8,12 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -440,6 +440,42 @@ function textOf(result: unknown): string {
   const content = (result as { content?: Array<{ type: string; text?: string }> }).content ?? [];
   return content.map((part) => (part.type === 'text' ? part.text ?? '' : '')).join('\n');
 }
+
+describe('browser launcher repo and install rules', () => {
+  it('the multi-repo path gate passes', () => {
+    const result = spawnSync(process.execPath, [join(REPO, 'scripts', 'ci', 'check-multirepo-paths.mjs')], {
+      cwd: REPO,
+      encoding: 'utf8',
+      timeout: 120_000,
+    });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+  }, 120_000);
+
+  // Plugin installs ship scripts/ without node_modules. Import the launcher modules from a copy of scripts/lib outside the repo tree.
+  function importWithoutPackages(file: string): ReturnType<typeof spawnSync> {
+    const root = mkdtempSync(join(tmpdir(), 'omc-browser-plugin-'));
+    cpSync(join(REPO, 'scripts', 'lib'), join(root, 'lib'), { recursive: true });
+    const url = pathToFileURL(join(root, 'lib', file)).href;
+    return spawnSync(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(url)})`], {
+      cwd: root,
+      env: { PATH: process.env.PATH ?? '' },
+      encoding: 'utf8',
+      timeout: 60_000,
+    });
+  }
+
+  it('the dialog guard fails with a message that names the missing ws package', () => {
+    const result = importWithoutPackages('browser-dialog-guard.mjs');
+    expect(result.status).not.toBe(0);
+    expect(`${result.stdout}${result.stderr}`).toContain('omc-browser: missing npm package "ws"');
+  }, 60_000);
+
+  it('the profile loader fails with a message that names the missing jsonc-parser package', () => {
+    const result = importWithoutPackages('browser-profiles.mjs');
+    expect(result.status).not.toBe(0);
+    expect(`${result.stdout}${result.stderr}`).toContain('omc-browser: missing npm package "jsonc-parser"');
+  }, 60_000);
+});
 
 describe.runIf(Boolean(process.env.CHROME_PATH))('live browser (CHROME_PATH set)', () => {
   it('snapshots a data: page and keeps a second session on its own tab', async () => {
