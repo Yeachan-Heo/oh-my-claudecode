@@ -10,6 +10,7 @@ import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups
 import { binaryTools } from './binary/tools.js';
 import { sqliteTools } from './sqlite-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
+import { githubTools } from './github-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 
@@ -49,6 +50,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.MERMAID, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
