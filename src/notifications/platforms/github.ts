@@ -17,6 +17,11 @@ import { runHeadlessTurn } from "../headless-runner.js";
 const ADAPTER = "github";
 const GH_TIMEOUT_MS = 60_000;
 const SEEN_LIMIT = 5000;
+const ATTEMPTS = 3;
+/** A reply segment, in UTF-8 bytes. 48 KiB is at most 49 152 characters, under GitHub's 65 536-character comment cap. */
+export const REPLY_SEGMENT_BYTES = 48 * 1024;
+/** Posted once for an explicit request that failed on every attempt. */
+export const ERROR_COMMENT = "OMC could not answer this request after three attempts. The channel log has the failure.";
 /** Notification reasons that make a request: a mention in a comment, a review request, an assignment */
 const LANE_REASONS: ReadonlySet<string> = new Set(["review_requested", "assign"]);
 const SUBJECT_URL = /\/repos\/([^/]+\/[^/]+)\/(issues|pulls)\/(\d+)$/;
@@ -86,6 +91,27 @@ interface PollState {
   cursor: string | null;
   /** Keys of the requests already decided, oldest first */
   seen: string[];
+}
+
+/**
+ * Splits text into segments of at most `maxBytes` UTF-8 bytes, never inside a character. Empty text has no segments.
+ */
+export function splitReply(text: string, maxBytes = REPLY_SEGMENT_BYTES): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let bytes = 0;
+  for (const character of text) {
+    const size = Buffer.byteLength(character, "utf8");
+    if (bytes + size > maxBytes) {
+      segments.push(current);
+      current = "";
+      bytes = 0;
+    }
+    current += character;
+    bytes += size;
+  }
+  if (current !== "") segments.push(current);
+  return segments;
 }
 
 /** True when `text` names `login` as `@login`, case-insensitively, not as part of a longer name. */
@@ -176,8 +202,41 @@ function laneRequest(options: GithubChannelOptions, target: Target, thread: Thre
   };
 }
 
+/** The prompt is an argument of the claude command, so it is bounded to one reply segment. */
 function promptFor(request: Request): string {
-  return `${request.routeKey} from @${request.sender}:\n${request.text}`;
+  return splitReply(`${request.routeKey} from @${request.sender}:\n${request.text}`)[0] ?? "";
+}
+
+type Attempted = { ok: true; stdout: string; attempts: number } | { ok: false; attempts: number };
+
+/** Runs the turn up to ATTEMPTS times; the first success answers. */
+async function runWithAttempts(options: GithubChannelOptions, request: Request, sessionsFile: string): Promise<Attempted> {
+  for (let attempt = 1; ; attempt++) {
+    const run = await runHeadlessTurn({
+      routeKey: request.routeKey,
+      prompt: promptFor(request),
+      cwd: options.cwd,
+      sessionsFile,
+      claudeCommand: options.claudeCommand,
+      allowedTools: options.allowedTools,
+    });
+    if (run.ok) return { ok: true, stdout: run.stdout, attempts: attempt };
+    if (attempt === ATTEMPTS) return { ok: false, attempts: attempt };
+  }
+}
+
+/** Posts one comment under a delivery claim: a comment that was started and not confirmed is never posted again. */
+function postOnce(
+  options: GithubChannelOptions,
+  claims: ClaimStore,
+  key: string,
+  request: Request,
+  body: string,
+): "sent" | "already-sent" | "unknown" {
+  const path = `repos/${request.repo}/issues/${request.number}/comments`;
+  return deliver(claims, key, () => {
+    gh(options, ["api", "--method", "POST", path, "--input", "-"], JSON.stringify({ body }));
+  }).outcome;
 }
 
 async function answer(
@@ -186,23 +245,23 @@ async function answer(
   sessionsFile: string,
   request: Request,
 ): Promise<ChannelDecision> {
-  const run = await runHeadlessTurn({
-    routeKey: request.routeKey,
-    prompt: promptFor(request),
-    cwd: options.cwd,
-    sessionsFile,
-    claudeCommand: options.claudeCommand,
-    allowedTools: options.allowedTools,
-  });
+  const run = await runWithAttempts(options, request, sessionsFile);
+  const base = { routeKey: request.routeKey, key: request.key };
   if (!run.ok) {
-    return { routeKey: request.routeKey, key: request.key, outcome: "failed", attempts: 1, errorComment: false };
+    // A request that names the bot, or is an assignment or review request, gets a failure comment. Anything else
+    // fails silently in the log: a comment in an unrelated thread should not get an error reply.
+    const errorComment = request.explicit && postOnce(options, claims, `${request.key}:error`, request, ERROR_COMMENT) !== "unknown";
+    return { ...base, outcome: "failed", attempts: run.attempts, errorComment };
   }
-  const reply = run.stdout;
-  const sent = deliver(claims, `${request.key}:reply`, () => {
-    gh(options, ["api", "--method", "POST", `repos/${request.repo}/issues/${request.number}/comments`, "--input", "-"], JSON.stringify({ body: reply }));
-  });
-  if (sent.outcome === "unknown") return { routeKey: request.routeKey, key: request.key, outcome: "send_unknown" };
-  return { routeKey: request.routeKey, key: request.key, outcome: "answered", segments: 1 };
+
+  const segments = splitReply(run.stdout);
+  for (const [index, segment] of segments.entries()) {
+    // Stops at the first segment whose outcome is unknown: the rest would follow a comment that may not have landed.
+    if (postOnce(options, claims, `${request.key}:reply:${index}`, request, segment) === "unknown") {
+      return { ...base, outcome: "send_unknown" };
+    }
+  }
+  return { ...base, outcome: "answered", segments: segments.length };
 }
 
 /**
