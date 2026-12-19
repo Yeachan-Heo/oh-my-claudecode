@@ -127,6 +127,21 @@ describe('codegraph input checks run before the CLI', () => {
     expect(result.content[0].text).toContain('OMC_CODEGRAPH_BIN');
   });
 
+  it('refuses a .cmd shim as OMC_CODEGRAPH_BIN on Windows, where it cannot be started without a shell', async () => {
+    const shim = join(dir, 'codegraph.cmd');
+    writeFileSync(shim, '@echo off\r\n');
+    process.env.OMC_CODEGRAPH_BIN = shim;
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      const result = await run({ op: 'status' });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('native codegraph.exe');
+    } finally {
+      Object.defineProperty(process, 'platform', platform!);
+    }
+  });
+
   it('refuses an OMC_CODEGRAPH_BIN that is a missing file', async () => {
     process.env.OMC_CODEGRAPH_BIN = join(dir, 'no-such-codegraph');
     const result = await run({ op: 'status' });
