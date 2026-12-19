@@ -1,0 +1,85 @@
+import { execFileSync, spawnSync } from 'child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { POINTER_HEADER, pointerBlockWithin } from '../lib/code-index/pointers.js';
+
+const REPO_ROOT = join(import.meta.dirname, '..', '..');
+const HOOK = join(REPO_ROOT, 'scripts', 'code-pointers.mjs');
+const PROMPT = 'Fix the retry upload backoff in the uploader';
+const GIT_ENV = {
+  GIT_AUTHOR_NAME: 'Fixture',
+  GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+  GIT_COMMITTER_NAME: 'Fixture',
+  GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+};
+
+let repo: string;
+let home: string;
+
+function write(rel: string, content: string): void {
+  mkdirSync(dirname(join(repo, rel)), { recursive: true });
+  writeFileSync(join(repo, rel), content);
+}
+
+function runHook(payload: Record<string, unknown>, env: Record<string, string>): { stdout: string; status: number | null } {
+  const result = spawnSync(process.execPath, [HOOK], {
+    cwd: repo,
+    input: JSON.stringify({ cwd: repo, ...payload }),
+    encoding: 'utf-8',
+    timeout: 20_000,
+    env: { ...process.env, HOME: home, USERPROFILE: home, OMC_CODE_POINTERS: '', OMC_CODE_POINTERS_AGENTS: '', ...env },
+  });
+  return { stdout: result.stdout, status: result.status };
+}
+
+beforeAll(() => {
+  repo = mkdtempSync(join(tmpdir(), 'omc-code-pointers-'));
+  home = mkdtempSync(join(tmpdir(), 'omc-code-pointers-home-'));
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+  write('uploads/retry.ts', 'export async function retryUpload(key: string): Promise<void> {\n  void key;\n}\n');
+  execFileSync('git', ['add', '-A'], { cwd: repo });
+  execFileSync('git', ['commit', '-q', '-m', 'add retry'], { cwd: repo, env: { ...process.env, ...GIT_ENV } });
+});
+
+afterAll(() => {
+  rmSync(repo, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+});
+
+describe('code-pointers hook', () => {
+  it('adds the pointer block to a task prompt when OMC_CODE_POINTERS=1', () => {
+    const { stdout, status } = runHook({ hook_event_name: 'UserPromptSubmit', prompt: PROMPT }, { OMC_CODE_POINTERS: '1' });
+    expect(status).toBe(0);
+    const output = JSON.parse(stdout);
+    expect(output.hookSpecificOutput.hookEventName).toBe('UserPromptSubmit');
+    expect(output.hookSpecificOutput.additionalContext).toContain(POINTER_HEADER);
+    expect(output.hookSpecificOutput.additionalContext).toContain('- uploads/retry.ts:1-3 retryUpload');
+  });
+
+  it('does nothing while the switch is off', () => {
+    const { stdout, status } = runHook({ hook_event_name: 'UserPromptSubmit', prompt: PROMPT }, {});
+    expect(status).toBe(0);
+    expect(JSON.parse(stdout)).toEqual({ continue: true, suppressOutput: true });
+  });
+
+  it('adds the block to the Agent prompt through updatedInput, keeping the other fields, only with OMC_CODE_POINTERS_AGENTS=1', () => {
+    const toolInput = { prompt: PROMPT, subagent_type: 'executor', description: 'fix' };
+    const on = runHook({ hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: toolInput }, { OMC_CODE_POINTERS_AGENTS: '1' });
+    const updated = JSON.parse(on.stdout).hookSpecificOutput.updatedInput;
+    expect(updated.subagent_type).toBe('executor');
+    expect(updated.description).toBe('fix');
+    expect(updated.prompt.startsWith(PROMPT)).toBe(true);
+    expect(updated.prompt).toContain(POINTER_HEADER);
+
+    const off = runHook({ hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: toolInput }, {});
+    expect(JSON.parse(off.stdout).hookSpecificOutput).toBeUndefined();
+  });
+});
+
+describe('pointer deadline', () => {
+  it('gives no block when the work does not finish within the deadline', async () => {
+    expect(await pointerBlockWithin(repo, PROMPT, 1)).toBe('');
+  });
+});

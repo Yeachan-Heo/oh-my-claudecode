@@ -48,6 +48,12 @@ const TASKS: Record<string, Task> = {
   },
   // Reads one page of a document file (see document/read-page.ts). Resolves to the page text.
   document: (payload) => readDocumentPage(payload as DocumentPageRequest),
+  // Parses a batch of code index files (src/lib/code-index/parse.ts). Imported on the first batch, so the bundle loads it lazily.
+  'code-index-parse': async (payload) => {
+    const { root, paths } = payload as { root: string; paths: string[] };
+    const { parseFileBatch } = await import('../../lib/code-index/parse.js');
+    return parseFileBatch(root, paths);
+  },
 };
 
 // Only the child process runs the sqlite task. A worker thread cannot be stopped while native SQLite code runs, so a query

@@ -23,6 +23,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Semantic Index](#semantic-index) — Find code by meaning from a local or remote embedding model (opt-in with `OMC_SEMANTIC_INDEX=1`)
+- [Code Index](#code-index) — Search and structure of the project code, with prompt pointers (opt-in with `OMC_ENABLE_TOOLS=code`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [SQLite](#sqlite) — Read-only SQLite database access (opt-in with `OMC_ENABLE_TOOLS=sqlite`)
@@ -1006,7 +1007,6 @@ archive_read(path="dist/build.zip")
 archive_read(path="dist/build.zip", entry="docs/readme.txt")
 archive_read(path="dist/build.zip", entry="docs/readme.txt", offset=200, limit=50)
 ```
-
 ## GitHub
 
 Opt-in group `github`, see [Enabling Tool Groups](#enabling-tool-groups). It reads GitHub issues, pull requests and pull request diffs through the `gh` CLI, and keeps the views for a while.
@@ -1280,6 +1280,54 @@ Changes GitLab, or a worktree of a merge request. `op` selects the operation:
 
 Text (`body`) goes to glab on stdin, never into an argument list. The result is framed as untrusted data.
 
+## Code Index
+
+Search and structure of the project code, answered from an index at `<omcRoot>/state/code-index/index.sqlite`. Opt-in group `code`: `OMC_ENABLE_TOOLS=code` registers the nine `code_*` tools. Before each answer the index is refreshed: a file whose mtime or size changed is parsed again in the tool worker, in batches of 200. The files are those git lists (tracked and untracked, not ignored), up to 1 MB each; binary files are skipped. Definitions come from the symbol rules of `src/lib/symbol-extract.ts`; any other text file is cut into 40-line windows. Each result has an `epistemic` field: `name-match` when a definition name matches the request or the symbol, `text` when only text does. Call edges match identifiers by name, so `ambiguous: true` means several definitions share the name. Answers are JSON capped to 24 KB and marked as untrusted data.
+
+### Tools
+
+#### `code_search`
+
+Finds definitions and text by the words of a request (`query`, `limit` 1 to 50, `path` prefix). `mode`: `lexical` (default), `semantic` (meaning; needs `OMC_SEMANTIC_INDEX=1` and the embedding settings of `semantic_search`, with results of cosine score 0.4 or more, at most 50), or `hybrid` (both lists fused by reciprocal rank fusion; with the semantic index off it returns the lexical results and a notice). A semantic hit is reported as the definition that covers it.
+
+#### `code_enclosing`
+
+The innermost definition that contains `file` and `line`, or the text window around that line when the file has no symbol rules.
+
+#### `code_callers`
+
+Definitions and files that refer to `symbol`, with `documented_in`: the Markdown sections that write the name in backticks, with the heading above each mention.
+
+#### `code_callees`
+
+Definitions that the body of `symbol` refers to by name.
+
+#### `code_impact`
+
+What a change to `symbol` reaches within `depth` steps (1 to 5, default 2): the callers, the files that refer to them, and `documented_in`.
+
+#### `code_tests_for`
+
+Test files that refer to `symbol` directly or reach it within two steps.
+
+#### `code_test_gate`
+
+Tests to run for `files`, or else for the files changed against `HEAD` and the untracked files. Each test comes with its evidence: `changed_test` (the test file itself changed), `test_map` (a test refers to a changed definition), `static_call` (a test reaches it through callers), `coverage` (covered lines of the definition in `coverage/lcov.info`, when that file exists).
+
+#### `code_history`
+
+Commits that changed the lines of a definition, from `git log -L`. The definition must be in the index.
+
+#### `code_diagram`
+
+Mermaid source (`graph LR`) of a symbol: its callers up to `depth` steps (1 to 3) and the definitions it calls. Pass the text to `render_mermaid`.
+
+### Prompt pointers
+
+With `OMC_CODE_POINTERS=1`, the `UserPromptSubmit` hook adds up to three definitions that a task prompt most likely means, as an `Index pointers for this prompt` block with `path:start-end name` lines. The request is the prompt without `<task>` and `<issue>` wrappers and without sentences about how to work; secrets are written as `[redacted]`. A prompt without an action word, a low-confidence match (a second candidate within one matched word) and a block that is not ready within 2.5 seconds give no block. The block only points; it never asks for an edit.
+
+With `OMC_CODE_POINTERS_AGENTS=1`, the `PreToolUse` hook for `Agent` and `Task` adds the same block to the subagent prompt through `updatedInput`. That hook sets `permissionDecision` to `allow` for the call, so the subagent prompt is not shown for approval.
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -1309,6 +1357,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `x` | `x_read`, and `x_search` when an xAI key is set |
 | `custom` | the tools of the [custom tool directories](#custom-tools) (standalone server only) |
 | `document` | `document_read` |
+| `code` | `code_search`, `code_enclosing`, `code_callers`, `code_callees`, `code_impact`, `code_tests_for`, `code_test_gate`, `code_history`, `code_diagram` |
 
 ### Binary analysis (`binary`)
 

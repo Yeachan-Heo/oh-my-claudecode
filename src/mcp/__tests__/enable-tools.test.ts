@@ -93,6 +93,7 @@ const BUDGET_BYTES: Record<string, number> = {
   // tools are read at start-up and are not part of the fixed budget.
   custom: 450,
   document: 550,
+  code: 4600,
 };
 
 let savedHome: string | undefined;

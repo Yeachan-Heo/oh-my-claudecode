@@ -26,6 +26,7 @@ import { documentTools } from './document-tools.js';
 import { getCustomTools } from './custom/state.js';
 import { customToolsReloadTool } from './custom/reload-tool.js';
 import { xSearchKeyConfigured, xSearchTools } from './x-search-tools.js';
+import { codeIndexTools } from './code-index-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -49,6 +50,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.X]: 'x: x_read reads an X post, profile or search through the xAI API.',
   [TOOL_CATEGORIES.CUSTOM]: 'custom: tools defined by the user in the custom tools directories.',
   [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read reads the text of docx, xlsx, pptx, odt, ods, odp, epub, rtf, doc, xls and ppt files (the last three through LibreOffice).',
+  [TOOL_CATEGORIES.CODE]: 'code: code_* tools find definitions and follow callers, tests and history in the project code.',
 };
 
 /**
@@ -104,6 +106,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(env.OMC_MEDIA_UNDERSTANDING === '1' ? tagCategory([mediaFrameTool], TOOL_CATEGORIES.MEDIA) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.CODE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(codeIndexTools as unknown as ToolDef[], TOOL_CATEGORIES.CODE)
       : []),
   ];
 }

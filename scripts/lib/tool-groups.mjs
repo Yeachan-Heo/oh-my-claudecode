@@ -32,6 +32,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'telegram': 'telegram',
   'codegraph': 'codegraph',
   'semantic': 'semantic',
+  'code': 'code',
   'hindsight': 'hindsight',
   'research': 'research',
   'ssh': 'ssh',
@@ -63,6 +64,7 @@ const OPT_IN_GROUPS = [
   'x',
   'custom',
   'document',
+  'code',
 ];
 
 function parseGroupList(value) {

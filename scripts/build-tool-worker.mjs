@@ -22,6 +22,8 @@ await esbuild.build({
   platform: 'node',
   target: 'node18',
   format: 'cjs',
+  // The native ast-grep runtime is loaded at run time from node_modules, as in bridge/mcp-server.cjs.
+  external: ['@ast-grep/napi'],
   outfile: tempFile,
   metafile: true,
   legalComments: 'eof',
