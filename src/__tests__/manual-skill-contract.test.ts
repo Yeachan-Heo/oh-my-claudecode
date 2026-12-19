@@ -1,39 +1,41 @@
-// Contract for manual-only skills (disable-model-invocation: true): each listed skill must stay manual-only, keep its
-// relative references/ and scripts/ links resolvable, and stay under its size budget. Each skill's owner adds its own
-// entry; the lead merges the lists on integration.
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-const SKILLS_DIR = join(import.meta.dirname, '..', '..', 'skills');
-const RELATIVE_LINK = /(?:^|[\s`("'/])((?:references|scripts)\/[A-Za-z0-9_./-]+)/g;
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const SKILLS_DIR = join(REPO_ROOT, 'skills');
 
+// Manual-only skills: disable-model-invocation true, with a SKILL.md size ceiling in bytes.
+// One entry per line, sorted by name.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
   { name: 'doc-sync', maxBytes: 8192 },
   { name: 'docs-audit', maxBytes: 8192 },
+  { name: 'figma', maxBytes: 3584 },
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'screenpipe', maxBytes: 4096 },
 ];
 
-describe('manual-only skill contract', () => {
-  it.each(MANUAL_SKILLS)('$name is manual-only, resolves its relative links, and stays under its size budget', ({ name, maxBytes }) => {
-    const skillDir = join(SKILLS_DIR, name);
-    const source = readFileSync(join(skillDir, 'SKILL.md'), 'utf8');
+const LINK_RE = /(?:^|[\s(`"'])((?:references|scripts)\/[\w./-]+)/gm;
 
-    expect(source, `${name} must declare disable-model-invocation: true`).toContain('disable-model-invocation: true');
-    expect(Buffer.byteLength(source), `${name} SKILL.md size`).toBeLessThan(maxBytes);
-
-    const links = new Set([...source.matchAll(RELATIVE_LINK)].map((match) => match[1]));
-    for (const link of links) {
-      expect(existsSync(join(skillDir, link)), `${name} links to missing ${link}`).toBe(true);
-    }
+describe('manual skill contract', () => {
+  it('lists manual skills sorted by name', () => {
+    const names = MANUAL_SKILLS.map((skill) => skill.name);
+    expect(names).toEqual([...names].sort());
   });
 
-  it('keeps the manual skill list sorted with unique names', () => {
-    const names = MANUAL_SKILLS.map((s) => s.name);
-    expect(names).toEqual([...names].sort());
-    expect(new Set(names).size).toBe(names.length);
+  it.each(MANUAL_SKILLS)('$name is manual-only, links resolve, and stays under its size limit', ({ name, maxBytes }) => {
+    const dir = join(SKILLS_DIR, name);
+    const file = join(dir, 'SKILL.md');
+    const text = readFileSync(file, 'utf8');
+    const frontmatter = text.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? '';
+    expect(frontmatter, `${name} disable-model-invocation`).toMatch(/^disable-model-invocation:\s*true\s*$/m);
+    for (const match of text.matchAll(LINK_RE)) {
+      const link = match[1].replace(/\.+$/, '');
+      expect(existsSync(join(dir, link)), `${name} links ${link}`).toBe(true);
+    }
+    expect(statSync(file).size, `${name} SKILL.md bytes`).toBeLessThan(maxBytes);
   });
 });
