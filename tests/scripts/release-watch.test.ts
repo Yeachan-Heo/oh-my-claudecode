@@ -332,6 +332,25 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(stored.missed_checks).toBe(out.missed_checks);
   });
 
+  it('a window that missed checks stays open after the next on-time sweep, and the gap count is kept', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ started_at: hoursAgo(30), next_check_at: hoursAgo(28), last_delay_seconds: 7200 });
+
+    const first = runScript(['sweep', TAG]);
+    expect(first.status, first.stderr).toBe(0);
+    const late = JSON.parse(first.stdout) as SweepOutput;
+    expect(late.missed_checks).toBeGreaterThanOrEqual(1);
+    expect(late.done).toBe(false);
+
+    // The next check is not due yet, so this sweep finds no missed check of its own.
+    const second = runScript(['sweep', TAG]);
+    expect(second.status, second.stderr).toBe(0);
+    const onTime = JSON.parse(second.stdout) as SweepOutput;
+    expect(onTime.missed_checks).toBe(late.missed_checks);
+    expect(onTime.done).toBe(false);
+    expect(onTime.next_check_at).not.toBeNull();
+  });
+
   it('an issue opened after the start is a pending finding that returns the cadence to 45 s', () => {
     fakeGh({ runs: GREEN_RUNS, issues: JSON.stringify([{ number: 7, url: 'https://example.invalid/o/r/issues/7' }]) });
     writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
