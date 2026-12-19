@@ -59,12 +59,14 @@ describe("session-idle carries the last assistant reply", () => {
     process.env.HOME = fixtureHome;
     process.env.USERPROFILE = fixtureHome;
     process.env.OMC_NOTIFY_VERBOSITY = "session";
+    process.env.OMC_NOTIFY_LAST_REPLY = "1";
     delete process.env.OMC_REDACT_KEY_SHAPES;
     vi.clearAllMocks();
   });
 
   afterEach(() => {
     delete process.env.OMC_NOTIFY_VERBOSITY;
+    delete process.env.OMC_NOTIFY_LAST_REPLY;
     delete process.env.OMC_REDACT_KEY_SHAPES;
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
@@ -78,6 +80,16 @@ describe("session-idle carries the last assistant reply", () => {
     expect(message).toContain("Gotowe: 3 pliki");
     expect(message).not.toContain("Recent output");
     expect(mockCapturePaneContent).not.toHaveBeenCalled();
+  });
+
+  it("sends no reply and keeps the pane tail when OMC_NOTIFY_LAST_REPLY is unset", async () => {
+    delete process.env.OMC_NOTIFY_LAST_REPLY;
+    const message = await idleMessage({ lastAssistantMessage: "Gotowe: 3 pliki" });
+    expect(message).not.toContain("Gotowe");
+    expect(message).not.toContain("Last reply");
+    expect(message).toContain("**Recent output:**");
+    expect(message).toContain("All tests passed");
+    expect(mockDispatch.mock.calls[0][2].lastAssistantMessage).toBeUndefined();
   });
 
   it("keeps the pane tail when there is no reply", async () => {
