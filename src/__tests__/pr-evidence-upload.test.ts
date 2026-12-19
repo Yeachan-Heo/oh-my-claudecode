@@ -1,0 +1,244 @@
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { probePrEvidence, runPrEvidenceUpload } from '../../scripts/pr-evidence-upload.mjs';
+
+const COOKIE = 'user_session=SESSION-SECRET-VALUE; logged_in=yes';
+const CSRF = 'CSRF-TOKEN-XYZ';
+const REPOSITORY_ID = '4242';
+const ASSET_ID = 'ASSET-1';
+const ASSET_TOKEN = 'ASSET-TOKEN-QQQ';
+const ASSET_URL = 'https://github.com/user-attachments/assets/0f8e1c2a-7b3d-4e5f-9a1b-2c3d4e5f6a7b';
+const TOKEN = 'ghp_aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5';
+const PAGE_WITH_SESSION = `<html><head><meta name="octolytics-dimension-repository_id" content="${REPOSITORY_ID}"></head>` +
+  `<body><form><input type="hidden" name="authenticity_token" value="${CSRF}"></form></body></html>`;
+
+interface Seen { method: string; path: string; cookie: string | undefined; body: string }
+
+let server: Server;
+let base: string;
+let dir: string;
+let project: string;
+let state: string;
+let cookiePath: string;
+let widePath: string;
+let imagePath: string;
+let logPath: string;
+let secretPath: string;
+let dotPath: string;
+let statePath: string;
+let leakPath: string;
+let page: string;
+let seen: Seen[];
+
+function json(res: ServerResponse, status: number, value: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(value));
+}
+
+// A fake of the three web endpoints of a PR asset upload, plus the storage host that receives the bytes.
+function serve(req: IncomingMessage, res: ServerResponse): void {
+  const chunks: Buffer[] = [];
+  req.on('data', (chunk: Buffer) => chunks.push(chunk));
+  req.on('end', () => {
+    const body = Buffer.concat(chunks).toString('utf8');
+    const path = req.url ?? '';
+    seen.push({ method: req.method ?? '', path, cookie: req.headers.cookie, body });
+    if (path === '/s3') {
+      res.writeHead(204).end();
+      return;
+    }
+    if (req.headers.cookie !== COOKIE) {
+      res.writeHead(403).end();
+      return;
+    }
+    if (req.method === 'GET' && path === '/o/r/pull/1') {
+      res.writeHead(200, { 'content-type': 'text/html' }).end(page);
+      return;
+    }
+    if (req.method === 'POST' && path === '/upload/policies/assets') {
+      const form = new URLSearchParams(body);
+      if (form.get('authenticity_token') !== CSRF || form.get('repository_id') !== REPOSITORY_ID) {
+        json(res, 422, {});
+        return;
+      }
+      json(res, 200, {
+        upload_url: `http://${req.headers.host}/s3`,
+        form: { key: 'uploads/evidence', policy: 'POLICY' },
+        asset: { id: ASSET_ID },
+        asset_upload_authenticity_token: ASSET_TOKEN,
+      });
+      return;
+    }
+    if (req.method === 'PUT' && path === `/upload/assets/${ASSET_ID}`) {
+      if (JSON.parse(body).authenticity_token !== ASSET_TOKEN) {
+        json(res, 422, {});
+        return;
+      }
+      json(res, 200, { href: ASSET_URL });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+}
+
+async function run(argv: string[], env: Record<string, string> = {}) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = await runPrEvidenceUpload({
+    argv,
+    env: { OMC_PR_EVIDENCE_UPLOAD: '1', OMC_GH_WEB_COOKIE_FILE: cookiePath, ...env },
+    baseUrl: base,
+    cwd: project,
+    stateRoot: state,
+    stdout: { write: (chunk: string) => out.push(chunk) },
+    stderr: { write: (chunk: string) => err.push(chunk) },
+  });
+  return { code, stdout: out.join(''), stderr: err.join('') };
+}
+
+beforeAll(async () => {
+  server = createServer(serve);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  dir = mkdtempSync(join(tmpdir(), 'pr-evidence-upload-'));
+  project = join(dir, 'project');
+  state = join(dir, 'state');
+  const outside = join(dir, 'outside');
+  mkdirSync(join(project, '.ssh'), { recursive: true });
+  mkdirSync(state);
+  mkdirSync(outside);
+  cookiePath = join(dir, 'cookie.txt');
+  writeFileSync(cookiePath, `${COOKIE}\n`, { mode: 0o600 });
+  chmodSync(cookiePath, 0o600);
+  widePath = join(dir, 'wide-cookie.txt');
+  writeFileSync(widePath, `${COOKIE}\n`);
+  chmodSync(widePath, 0o644);
+  imagePath = join(project, 'a.png');
+  writeFileSync(imagePath, Buffer.alloc(12, 7));
+  logPath = join(project, 'log.txt');
+  writeFileSync(logPath, `build token ${TOKEN}\nCookie: a=b\nplain line\n`);
+  secretPath = join(outside, 'secret.txt');
+  writeFileSync(secretPath, 'OUTSIDE-SECRET-FILE');
+  dotPath = join(project, '.ssh', 'config.txt');
+  writeFileSync(dotPath, 'DOT-DIRECTORY-FILE');
+  statePath = join(state, 'evidence.txt');
+  writeFileSync(statePath, 'STATE-DIRECTORY-FILE');
+  leakPath = join(project, 'leak.txt');
+  symlinkSync(secretPath, leakPath);
+});
+
+afterAll(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  seen = [];
+  page = PAGE_WITH_SESSION;
+});
+
+describe('pr evidence upload', () => {
+  it('uploads a reviewed image and prints one line with the asset URL, name, size and type', async () => {
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+    expect(result).toEqual({ code: 0, stdout: `${ASSET_URL}\ta.png\t12\timage/png\n`, stderr: '' });
+    expect(seen.find((s) => s.path === '/s3')?.cookie).toBeUndefined();
+    expect(seen.find((s) => s.path === `/upload/assets/${ASSET_ID}`)?.body).toContain(ASSET_TOKEN);
+  });
+
+  it('keeps the session cookie, the upload token and the asset token out of stdout and stderr', async () => {
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+    for (const secret of [COOKIE, 'SESSION-SECRET-VALUE', CSRF, ASSET_TOKEN]) {
+      expect(result.stdout).not.toContain(secret);
+      expect(result.stderr).not.toContain(secret);
+    }
+  });
+
+  it('refuses an image that was not reviewed (exit 3) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, imagePath]);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain('--reviewed');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('masks secrets in a text file before it is uploaded', async () => {
+    const result = await run([`${base}/o/r/pull/1`, logPath]);
+    expect(result.code).toBe(0);
+    const uploaded = seen.find((s) => s.path === '/s3')?.body ?? '';
+    expect(uploaded).toContain('plain line');
+    expect(uploaded).not.toContain(TOKEN);
+    expect(uploaded).not.toContain('a=b');
+  });
+
+  it('refuses a file outside the project and the state directory (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, secretPath]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('outside the project');
+    expect(result.stdout).toBe('');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a file under a dot directory of the project (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, dotPath]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('dot directory');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a symlink in the project whose target leaves the project (exit 1) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, leakPath]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('outside the project');
+    expect(result.stdout).toBe('');
+    expect(seen).toHaveLength(0);
+  });
+
+  it('uploads a file inside the OMC state directory', async () => {
+    const result = await run([`${base}/o/r/pull/1`, statePath]);
+    expect(result.code).toBe(0);
+    expect(seen.find((s) => s.path === '/s3')?.body).toContain('STATE-DIRECTORY-FILE');
+  });
+
+  it('refuses a cookie file that is readable by others (exit 4) before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed'], { OMC_GH_WEB_COOKIE_FILE: widePath });
+    expect(result.code).toBe(4);
+    expect(seen).toHaveLength(0);
+  });
+
+  it('exits 2 without the switch, before any request', async () => {
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed'], { OMC_PR_EVIDENCE_UPLOAD: '' });
+    expect(result.code).toBe(2);
+    expect(seen).toHaveLength(0);
+  });
+
+  it('fails with a session message when the PR page shows no login', async () => {
+    page = '<html><body>Sign in</body></html>';
+    const result = await run([`${base}/o/r/pull/1`, imagePath, '--reviewed']);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('web session');
+    expect(result.stderr).not.toContain(COOKIE);
+  });
+
+  it('probe prints key names of the upload policy and no values, and uploads nothing', async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await probePrEvidence({
+      prUrl: `${base}/o/r/pull/1`,
+      env: { OMC_GH_WEB_COOKIE_FILE: cookiePath },
+      baseUrl: base,
+      stdout: { write: (chunk: string) => out.push(chunk) },
+      stderr: { write: (chunk: string) => err.push(chunk) },
+    });
+    const text = out.join('');
+    expect(code).toBe(0);
+    expect(text).toContain('upload_url');
+    expect(text).toContain('asset_upload_authenticity_token');
+    for (const secret of [COOKIE, 'SESSION-SECRET-VALUE', CSRF, ASSET_TOKEN, 'POLICY']) expect(text).not.toContain(secret);
+    expect(err.join('')).toBe('');
+    expect(seen.some((s) => s.path === '/s3' || s.method === 'PUT')).toBe(false);
+  });
+});

@@ -98,6 +98,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CONNECTORS",
+      "class": "public"
+    },
+    {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
     },
@@ -232,6 +236,10 @@
     {
       "name": "OMC_GROUPED_OUTPUT",
       "class": "public"
+    },
+    {
+      "name": "OMC_HERDR_BRIDGE",
+      "class": "internal"
     },
     {
       "name": "OMC_HOME",

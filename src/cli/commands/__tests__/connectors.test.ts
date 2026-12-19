@@ -1,0 +1,312 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import {
+  brief,
+  githubPublicProbe,
+  githubReplyMonitor,
+  installCheck,
+  publishGate,
+  sourceMap,
+} from '../connectors.js';
+
+// Fake `agent-reach` and `gh` binaries on the front of PATH. Each records its argv in
+// argv.log so a test can prove that only read-only calls were made.
+let root: string;
+let bin: string;
+let state: string;
+let env: NodeJS.ProcessEnv;
+let today: string;
+
+const DOCTOR_JSON = {
+  schema_version: '1',
+  ok: true,
+  action: 'doctor',
+  result: {
+    version: '0.0.0-test',
+    channels: [
+      { channel: 'github', level: 'default', status: 'ready', problems: [] },
+      { channel: 'x', level: 'optional', status: 'needs_login', problems: ['needs login for: search'], hint: 'agent-reach login x' },
+    ],
+    tools: [],
+  },
+  error: null,
+};
+
+const REPOS_JSON = {
+  items: [
+    { full_name: 'a/one', html_url: 'https://github.com/a/one', stargazers_count: 1200, description: 'big' },
+    { full_name: 'a/two', html_url: 'https://github.com/a/two', stargazers_count: 120, description: 'mid' },
+    { full_name: 'a/three', html_url: 'https://github.com/a/three', stargazers_count: 12, description: 'small' },
+    { full_name: 'a/four', html_url: 'https://github.com/a/four', stargazers_count: 3, description: 'tiny' },
+  ],
+};
+
+const ISSUE_JSON = {
+  number: 1,
+  title: 'Issue title',
+  state: 'open',
+  comments: 2,
+  updated_at: '2026-12-03T00:00:00Z',
+  html_url: 'https://github.com/o/r/issues/1',
+  body: 'SECRET BODY TEXT',
+  user: { login: 'author' },
+};
+
+const COMMENTS_JSON = [
+  { id: 11, html_url: 'https://github.com/o/r/issues/1#issuecomment-11', created_at: '2026-12-02T00:00:00Z', updated_at: '2026-12-02T00:00:00Z', user: { login: 'a' }, body: 'PRIVATE COMMENT TEXT' },
+  { id: 12, html_url: 'https://github.com/o/r/issues/1#issuecomment-12', created_at: '2026-12-03T00:00:00Z', updated_at: '2026-12-03T00:00:00Z', user: { login: 'b' }, body: 'PRIVATE COMMENT TEXT' },
+];
+
+function fakeBinary(name: string, body: string): void {
+  const path = join(bin, name);
+  writeFileSync(path, `#!/bin/sh\n${body}\n`);
+  chmodSync(path, 0o755);
+}
+
+function writeFixture(name: string, value: unknown): string {
+  const path = join(root, `${name}.json`);
+  writeFileSync(path, JSON.stringify(value));
+  return path;
+}
+
+function installFakes(): void {
+  const doctor = writeFixture('doctor', DOCTOR_JSON);
+  const repos = writeFixture('repos', REPOS_JSON);
+  const issue = writeFixture('issue', ISSUE_JSON);
+  const comments = writeFixture('comments', COMMENTS_JSON);
+  const log = join(root, 'argv.log');
+  fakeBinary('agent-reach', `echo "$*" >> "${log}"\ncat "${doctor}"`);
+  fakeBinary(
+    'gh',
+    [
+      `echo "$*" >> "${log}"`,
+      'case "$*" in',
+      `  *search/repositories*) cat "${repos}" ;;`,
+      `  *"/comments"*) cat "${comments}" ;;`,
+      `  *"/issues/1"*) cat "${issue}" ;;`,
+      '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;',
+      'esac',
+    ].join('\n'),
+  );
+}
+
+function argvLog(): string {
+  const path = join(root, 'argv.log');
+  return existsSync(path) ? readFileSync(path, 'utf8') : '';
+}
+
+/** The connectors directory: OMC_STATE_DIR holds one directory per project, so the path comes from getOmcRoot. */
+function connectorsDir(): string {
+  return join(getOmcRoot(undefined, env), 'connectors');
+}
+
+function cardsPath(): string {
+  return join(connectorsDir(), 'cards', `${today}.jsonl`);
+}
+
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-connectors-')));
+  bin = join(root, 'bin');
+  state = join(root, 'state');
+  mkdirSync(bin);
+  today = new Date().toISOString().slice(0, 10);
+  installFakes();
+  env = { OMC_CONNECTORS: '1', OMC_STATE_DIR: state, PATH: `${bin}:${process.env.PATH ?? ''}` };
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('omc connectors switch', () => {
+  it('exits 2 with the switch name and writes nothing when OMC_CONNECTORS is unset', async () => {
+    const result = await sourceMap({ query: 'agent loop', json: true, env: { ...env, OMC_CONNECTORS: undefined } });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain('OMC_CONNECTORS=1');
+    expect(existsSync(state)).toBe(false);
+    expect(argvLog()).toBe('');
+  });
+});
+
+describe('omc connectors install-check', () => {
+  it('reports github as logged_in_read and x as private_needs_review with a gate', async () => {
+    const result = await installCheck({ json: true, env });
+    expect(result.exitCode).toBe(0);
+    const report = JSON.parse(result.stdout);
+    const github = report.routes.find((route: { channel: string }) => route.channel === 'github');
+    const x = report.routes.find((route: { channel: string }) => route.channel === 'x');
+    expect(github).toEqual(expect.objectContaining({ boundary: 'logged_in_read', ready: true, gate: null }));
+    expect(x).toEqual(expect.objectContaining({ boundary: 'private_needs_review', ready: false }));
+    expect(x.gate).toEqual(expect.any(String));
+    expect(argvLog()).toContain('doctor --json');
+  });
+
+  it('exits 2 with install instructions when agent-reach is not on PATH', async () => {
+    const empty = join(root, 'empty');
+    mkdirSync(empty);
+    const result = await installCheck({ json: false, env: { ...env, PATH: empty } });
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain('agent-reach');
+    expect(result.stderr).toContain('doctor --json');
+  });
+});
+
+describe('evidence card', () => {
+  it('is rejected at exit 1 when operation is external_write, and nothing is written', async () => {
+    mkdirSync(join(connectorsDir(), 'cards'), { recursive: true });
+    const card = {
+      channel: 'github',
+      backend: 'gh CLI',
+      query: 'q',
+      title: 't',
+      url: 'https://github.com/a/one',
+      summary: 's',
+      boundary: 'logged_in_read',
+      operation: 'external_write',
+      observed_at: '2026-12-18T00:00:00Z',
+      confidence: 'source_metadata',
+      maturity_score: 1,
+      maturity_reason: 'r',
+    };
+    const path = join(connectorsDir(), 'cards', `${today}.jsonl`);
+    writeFileSync(path, `${JSON.stringify(card)}\n`);
+    const before = readFileSync(path, 'utf8');
+    const result = await brief({ date: today, env });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('operation');
+    expect(readFileSync(path, 'utf8')).toBe(before);
+  });
+});
+
+describe('omc connectors source-map', () => {
+  it('scores github repos by stars (1200, 120, 12, 3 -> 3, 2, 1, 0) and writes cards for the day', async () => {
+    const result = await sourceMap({ query: 'agent loop', json: true, env });
+    expect(result.exitCode).toBe(0);
+    const cards = readFileSync(cardsPath(), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    expect(cards.map((card: { maturity_score: number }) => card.maturity_score)).toEqual([3, 2, 1, 0]);
+    expect(cards.every((card: { operation: string }) => card.operation === 'read')).toBe(true);
+    const log = argvLog();
+    expect(log).toContain('search/repositories');
+    expect(log).not.toMatch(/-X (POST|PATCH|PUT|DELETE)/);
+  });
+});
+
+describe('omc connectors github-public-probe', () => {
+  it('prints issue metadata and no body text', async () => {
+    const result = await githubPublicProbe({ url: 'https://github.com/o/r/issues/1', json: true, env });
+    expect(result.exitCode).toBe(0);
+    const report = JSON.parse(result.stdout);
+    expect(report).toEqual(expect.objectContaining({ title: 'Issue title', state: 'open', comments: 2 }));
+    expect(result.stdout).not.toContain('SECRET BODY TEXT');
+  });
+
+  it('refuses a URL that is not a GitHub issue or PR', async () => {
+    const result = await githubPublicProbe({ url: 'https://example.com/o/r/issues/1', json: true, env });
+    expect(result.exitCode).toBe(1);
+    expect(argvLog()).toBe('');
+  });
+});
+
+describe('omc connectors github-reply-monitor', () => {
+  it('reports only comments after the cursor and keeps the cursor between runs', async () => {
+    const url = 'https://github.com/o/r/issues/1';
+    const first = await githubReplyMonitor({ issueUrl: url, since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(first.exitCode).toBe(0);
+    expect(JSON.parse(first.stdout).newComments.map((c: { id: number }) => c.id)).toEqual([11, 12]);
+    expect(first.stdout).not.toContain('PRIVATE COMMENT TEXT');
+
+    const second = await githubReplyMonitor({ issueUrl: url, json: true, env });
+    expect(second.exitCode).toBe(0);
+    expect(JSON.parse(second.stdout).newComments).toEqual([]);
+    expect(argvLog()).not.toMatch(/-X (POST|PATCH|PUT|DELETE)/);
+  });
+});
+
+describe('omc connectors brief', () => {
+  it('lists mature and weak signals with source URLs and leaves out private-boundary cards', async () => {
+    mkdirSync(join(connectorsDir(), 'cards'), { recursive: true });
+    const base = {
+      channel: 'github',
+      backend: 'gh CLI',
+      query: 'q',
+      summary: 'public summary',
+      operation: 'read',
+      observed_at: '2026-12-18T00:00:00Z',
+      confidence: 'source_metadata',
+      maturity_reason: 'r',
+    };
+    const rows = [
+      { ...base, title: 'Mature repo', url: 'https://github.com/a/one', boundary: 'logged_in_read', maturity_score: 3 },
+      { ...base, title: 'Weak repo', url: 'https://github.com/a/four', boundary: 'logged_in_read', maturity_score: 0 },
+      { ...base, title: 'Private thread', url: 'https://example.com/private', boundary: 'private_needs_review', maturity_score: 2 },
+    ];
+    writeFileSync(cardsPath(), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+    const result = await brief({ date: today, env });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain('Mature signals');
+    expect(result.stdout).toContain('https://github.com/a/one');
+    expect(result.stdout).toContain('Weak repo');
+    expect(result.stdout).not.toContain('Private thread');
+  });
+});
+
+describe('omc connectors publish-gate', () => {
+  const draft = {
+    body: 'Draft reply body',
+    channel: 'github',
+    account: 'owner-account',
+    sources: ['https://github.com/o/r/issues/1'],
+    stop_conditions: ['account boundary unclear'],
+  };
+  const consent = {
+    approved_by: 'owner',
+    channel: 'github',
+    account: 'owner-account',
+    scope: 'one reply on o/r issue 1',
+    approved_at: '2026-12-17T10:00:00Z',
+  };
+
+  function writeDraft(value: unknown): string {
+    const path = join(root, 'draft.json');
+    writeFileSync(path, JSON.stringify(value));
+    return path;
+  }
+
+  function writeConsent(value: unknown): void {
+    mkdirSync(connectorsDir(), { recursive: true });
+    writeFileSync(join(connectorsDir(), 'consent.json'), JSON.stringify(value));
+  }
+
+  it('refuses without an owner consent file and writes no audit entry', async () => {
+    const result = await publishGate({ draftPath: writeDraft(draft), env });
+    expect(result.exitCode).toBe(1);
+    expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
+  });
+
+  it('refuses when the consent scope names another account', async () => {
+    writeConsent({ ...consent, account: 'someone-else' });
+    const result = await publishGate({ draftPath: writeDraft(draft), env });
+    expect(result.exitCode).toBe(1);
+    expect(existsSync(join(connectorsDir(), 'audit.jsonl'))).toBe(false);
+  });
+
+  it('records the body, account, sources, stop conditions and consent scope with consent', async () => {
+    writeConsent(consent);
+    const result = await publishGate({ draftPath: writeDraft(draft), env });
+    expect(result.exitCode).toBe(0);
+    const entry = JSON.parse(readFileSync(join(connectorsDir(), 'audit.jsonl'), 'utf8').trim());
+    expect(entry).toEqual(
+      expect.objectContaining({
+        body: 'Draft reply body',
+        account: 'owner-account',
+        sources: ['https://github.com/o/r/issues/1'],
+        stop_conditions: ['account boundary unclear'],
+        consent_scope: 'one reply on o/r issue 1',
+      }),
+    );
+    expect(typeof entry.at).toBe('string');
+  });
+});

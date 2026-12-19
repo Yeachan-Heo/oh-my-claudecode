@@ -12,6 +12,7 @@ export async function runSessionEndHook() {
     console.log(JSON.stringify(fallback));
     return;
   }
+  if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionEnd', frame.value), () => {});
   // The wiki capture intent is sealed first. The core bootstrap below starts the one worker, after both intents are durable.
   // An exception in one part does not skip the other. The run.cjs budget ending the process does skip the rest.
   try {

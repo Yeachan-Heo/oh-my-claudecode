@@ -1738,6 +1738,7 @@ async function main() {
     const input = await readStdin();
     let data = {};
     try { data = JSON.parse(input); } catch {}
+    if (process.env.OMC_HERDR_BRIDGE === '1') await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('SessionStart', data), () => {});
 
     const rawDirectory = data.cwd || data.directory || process.cwd();
     const directory = validateCwd(rawDirectory);

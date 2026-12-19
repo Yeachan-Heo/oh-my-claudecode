@@ -1920,7 +1920,11 @@ const wholeTexts = [];
 // With the switch on, every text that a Stop output carries is cleaned and bounded here, at the one place where the hook emits, so
 // that no branch (a delegation to the bridge, a fallback, a tool error notice, a workflow stage prompt) can skip it. With the
 // switch off the output is written as it is.
+// The Herdr bridge reports the Stop state after main ends: working when this output blocks the stop, idle otherwise.
+let herdrStopInput = null;
+let stopBlocking = false;
 function emit(output) {
+  stopBlocking = output?.decision === 'block';
   console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));
 }
 
@@ -2010,6 +2014,7 @@ async function main() {
       return;
     }
     setJevSessionId(data.session_id || data.sessionId, data.agent_id || data.agentId);
+    herdrStopInput = data;
 
     // The stop_hook_active guard runs after the Ralph state read: a forced
     // continuation re-enters here carrying the reviewer's verdict, and that
@@ -2804,6 +2809,9 @@ async function main() {
   }
 }
 
-main().finally(() => {
+main().finally(async () => {
   clearTimeout(safetyTimeout);
+  if (herdrStopInput && process.env.OMC_HERDR_BRIDGE === '1') {
+    await import('./lib/herdr-bridge.mjs').then((m) => m.reportHerdrHook('Stop', { ...herdrStopInput, blocking: stopBlocking }), () => {});
+  }
 });
