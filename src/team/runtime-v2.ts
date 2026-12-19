@@ -94,6 +94,7 @@ import {
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
   getWorkerEnv as getModelWorkerEnv,
+  withPrFlowEnv,
   isPromptModeAgent,
   getPromptModeArgs,
   resolveDefaultWorkerModel,
@@ -1446,40 +1447,56 @@ export interface StartTeamV2Config {
  * Build the initial task instruction for v2 workers.
  * Workers use `omc team api` CLI commands for all lifecycle transitions.
  */
-function buildV2TaskInstruction(
+export function buildV2TaskInstruction(
   teamName: string,
   workerName: string,
   task: { subject: string; description: string },
   taskId: string,
   agentType: CliAgentType,
   cliOutputContract?: string,
+  prFlowBaseBranch?: string,
 ): string {
   const claimTaskCommand = formatOmcCliInvocation(
     `team api claim-task --input '${JSON.stringify({ team_name: teamName, task_id: taskId, worker: workerName })}' --json`,
     {},
   );
+  // Under the team PR flow the API refuses completion without a `PR: <url>` line, so the completion command carries one. The newline
+  // is a real one here: JSON.stringify writes it as the \n escape the worker sends, and the API matches the PR line at its start.
+  const prResultLine = prFlowBaseBranch === undefined ? "" : "\nPR: <url>";
   const completeTaskCommand = formatOmcCliInvocation(
-    `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>", result: "Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session" })}' --json`,
+    `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "completed", claim_token: "<claim_token>", result: `Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}` })}' --json`,
   );
   const failTaskCommand = formatOmcCliInvocation(
     `team api transition-task-status --input '${JSON.stringify({ team_name: teamName, task_id: taskId, from: "in_progress", to: "failed", claim_token: "<claim_token>" })}' --json`,
   );
   const persistentCursor = agentType === "cursor";
   const cursorReviewer = persistentCursor && Boolean(cliOutputContract);
+  // The publication step exists only under the PR flow, and not for a reviewer (a reviewer edits nothing and pushes nothing).
+  const publishLines = prFlowBaseBranch === undefined || cursorReviewer
+    ? []
+    : [
+        `4. Publish the branch as a pull request (team PR flow is on):`,
+        `   - Push: \`git push -u origin HEAD\``,
+        `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${prFlowBaseBranch}\`.`,
+        `   - Never run \`gh pr merge\` and never push to the base branch; the leader merges.`,
+        `   - If \`gh\` fails, send its stderr to leader-fixed and transition the task to failed.`,
+      ];
+  const completionStep = publishLines.length > 0 ? 5 : 4;
   const lifecycleInstructions = cursorReviewer
     ? [
         `4. Write the structured verdict from the trusted reviewer contract below when the review is complete.`,
         `5. ${renderWorkerExitContract(agentType, true)}`,
       ]
     : [
-        `4. On completion (use claim_token from step 1):`,
+        ...publishLines,
+        `${completionStep}. On completion (use claim_token from step 1):`,
         `   ${completeTaskCommand}`,
         `   The result field is required for completion evidence. For broad delegated tasks, include either "Subagent skip reason: <why no nested worker was needed/allowed>" or, only when explicitly allowed by the leader, "Subagent spawn evidence: <child task names/thread ids and integrated findings>".`,
-        `5. On failure (use claim_token from step 1):`,
+        `${completionStep + 1}. On failure (use claim_token from step 1):`,
         `   ${failTaskCommand}`,
         persistentCursor
-          ? `6. ${renderWorkerExitContract(agentType, false)}`
-          : `6. ACK/progress replies are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.`,
+          ? `${completionStep + 2}. ${renderWorkerExitContract(agentType, false)}`
+          : `${completionStep + 2}. ACK/progress replies are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.`,
       ];
   return [
     `## REQUIRED: Task Lifecycle Commands`,
@@ -1531,6 +1548,8 @@ interface SpawnV2WorkerOptions {
   workerCwd?: string;
   worktreePath?: string;
   autoMerge?: boolean;
+  /** Base branch of the team PR flow; the task instruction then carries the publication step. */
+  prFlowBaseBranch?: string;
   /**
    * Canonical role resolved from the task. When set to a reviewer role AND
    * agentType is a non-Claude provider, the CLI-worker output contract (AC-7)
@@ -2208,6 +2227,7 @@ async function spawnV2Worker(
     opts.taskId,
     opts.agentType,
     cliOutputContract,
+    opts.prFlowBaseBranch,
   );
   const startupBaseline = await captureWorkerStartupBaseline(
     opts.teamName,
@@ -2825,8 +2845,14 @@ async function buildRecoveryPaneContext(
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = isPromptModeAgent(agentType);
+  const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
   const providerEnv = {
-    ...getModelWorkerEnv(input.teamName, sagaInput.workerName, agentType),
+    ...getModelWorkerEnv(
+      input.teamName,
+      sagaInput.workerName,
+      agentType,
+      withPrFlowEnv(process.env, recoveryConfig?.pr_flow_base_branch),
+    ),
     OMC_TEAM_STATE_ROOT: teamStateRoot(input.cwd, input.teamName),
     OMC_TEAM_LEADER_CWD: input.cwd,
     ...(worker.worktree_path
@@ -7127,6 +7153,7 @@ export async function startTeamV2(
       external_models_defaults: externalModelsDefaults,
       workspace_mode: workspaceMode,
       worktree_mode: worktreeMode,
+      ...(prFlowBaseBranch !== undefined ? { pr_flow_base_branch: prFlowBaseBranch } : {}),
       lifecycle_state: "starting",
       service_descriptor: config.autoMerge
         ? {
@@ -7195,6 +7222,7 @@ export async function startTeamV2(
       team_state_root: teamConfig.team_state_root,
       workspace_mode: teamConfig.workspace_mode,
       worktree_mode: teamConfig.worktree_mode,
+      ...(teamConfig.pr_flow_base_branch !== undefined ? { pr_flow_base_branch: teamConfig.pr_flow_base_branch } : {}),
       leader_pane_id: leaderPaneId,
       hud_pane_id: null,
       resize_hook_name: null,
@@ -7268,6 +7296,7 @@ export async function startTeamV2(
           workerCwd: workerInfo.working_dir ?? leaderCwd,
           worktreePath: workerInfo.worktree_path,
           autoMerge: Boolean(config.autoMerge),
+          ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
           ...(prepared.role ? { role: prepared.role } : {}),
           ...(prepared.verdictAssignmentId
             ? { verdictAssignmentId: prepared.verdictAssignmentId }

@@ -18,6 +18,7 @@ import {
   buildWorkerArgv,
   clearResolvedPathCache,
   getWorkerEnv as getModelWorkerEnv,
+  withPrFlowEnv,
   resolveDefaultWorkerModel,
   assertHeadlessSupported,
   resolveValidatedBinaryPath,
@@ -92,7 +93,6 @@ import {
   removeWorkerWorktree,
   restoreWorktreeRootAgents,
   type TeamWorktreeMode,
-  resolveLeaderBranch,
 } from "./git-worktree.js";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 import {
@@ -1401,7 +1401,7 @@ export async function scaleUpOwned(
               sanitized,
               workerName,
               workerAgentType,
-              env,
+              withPrFlowEnv(env, config.pr_flow_base_branch),
               canonical && hasExplicitOwnedRole ? canonical : undefined,
             ),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
@@ -1427,8 +1427,8 @@ export async function scaleUpOwned(
                 })),
                 cwd: leaderCwd,
                 instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
-                ...(process.env.OMC_TEAM_PR_FLOW === "1"
-                  ? { prFlowBaseBranch: resolveLeaderBranch(leaderCwd) }
+                ...(config.pr_flow_base_branch !== undefined
+                  ? { prFlowBaseBranch: config.pr_flow_base_branch }
                   : {}),
               };
               const overlayPath = await writeWorkerOverlay(workerOverlayParams);

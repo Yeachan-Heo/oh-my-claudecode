@@ -28,6 +28,9 @@ const PROBE_INTERVAL_MS = 200;
 const READY_SLACK_MS = 1000;
 const TICK_MS = 1000;
 const TERM_WAIT_MS = 5000;
+// A server that ended before it was ready leaves a failure mark in the record for this long. While the mark is fresh, acquire() fails at
+// once, so a server that cannot start is not started again in a loop; after it, a start is tried again.
+const FAILURE_HOLD_MS = 10 * 1000;
 const TAIL_LINES = 5;
 const LOG_LINES = 64;
 const LOG_BYTES = 8 * 1024;
@@ -171,6 +174,12 @@ function startSupervisor(profile, env, dir) {
   writeAtomic(pidFileOf(dir), JSON.stringify({ runner: identity(child.pid), server: null, ready: false, ts: Date.now() }));
 }
 
+// The failure mark of a record that is still fresh, or null.
+function freshFailure(record) {
+  const failed = record?.failed;
+  return failed && Date.now() - failed.ts < FAILURE_HOLD_MS ? failed : null;
+}
+
 // A record is stale when its supervisor is gone, or when it never became ready within readyTimeoutMs of its start. A live service
 // that is ready is never stale here: one failed probe does not make it so, and the supervisor stops a service that stays unreachable.
 function staleRecord(record, service) {
@@ -205,6 +214,10 @@ async function acquire(profile, env) {
     const deadline = Date.now() + service.readyTimeoutMs + READY_SLACK_MS;
     for (;;) {
       if (await probe(service.healthUrl)) return { ok: true };
+      const failed = freshFailure(readJson(pidFileOf(dir)));
+      if (failed) {
+        return { ok: false, reason: `the model service exited before it was ready (${failed.code})`, tail: tailOf(dir) };
+      }
       if (Date.now() >= deadline) {
         return { ok: false, reason: `the model service does not answer at ${service.healthUrl} within ${service.readyTimeoutMs} ms`, tail: tailOf(dir) };
       }
@@ -221,7 +234,8 @@ function release(profile, env) {
   removeLease(dirOf(profile, env));
 }
 
-// The supervisor: starts the server, marks it ready, stops it when idle or signalled, and removes its record when it ends.
+// The supervisor: starts the server, marks it ready, stops it when idle or signalled, and removes its record when it ends. A server that
+// ends before it was ready leaves its failure mark in the record instead (see FAILURE_HOLD_MS).
 function supervise(profile, env) {
   const service = profile.localService;
   const dir = dirOf(profile, env);
@@ -239,14 +253,20 @@ function supervise(profile, env) {
   let stopping = false;
   let timer = null;
   let killTimer = null;
-  const finish = (note) => {
+  // A server that ends before it was ready, and was not stopped by the supervisor, leaves its failure mark in the record (see FAILURE_HOLD_MS).
+  const finish = (note, failedCode) => {
     if (finished) return;
     finished = true;
     clearInterval(timer);
     clearTimeout(killTimer);
     log.line(`service stopped: ${note}`);
     if (readJson(pidFileOf(dir))?.runner?.pid === process.pid) {
-      try { unlinkSync(pidFileOf(dir)); } catch { /* already gone */ }
+      if (failedCode !== undefined && !record.ready && !stopping) {
+        record.failed = { code: failedCode, ts: Date.now() };
+        save();
+      } else {
+        try { unlinkSync(pidFileOf(dir)); } catch { /* already gone */ }
+      }
     }
     process.exit(0);
   };
@@ -260,9 +280,9 @@ function supervise(profile, env) {
   if (server.pid) record.server = identity(server.pid);
   save();
   server.stderr.on('data', (chunk) => log.write(chunk));
-  server.on('error', (e) => finish(`cannot start ${service.command}: ${e.code || e.message}`));
+  server.on('error', (e) => finish(`cannot start ${service.command}: ${e.code || e.message}`, e.code || e.message));
   // close, not exit: the stderr lines that the server wrote last are in the log before the supervisor ends.
-  server.on('close', (code, signal) => finish(`server ended (${code ?? signal})`));
+  server.on('close', (code, signal) => finish(`server ended (${code ?? signal})`, code ?? signal));
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => stopServer(`signal ${signal}`));
 
   // The health URL is probed every tick, one probe at a time. Until the first answer the service is booting (readyTimeoutMs from its

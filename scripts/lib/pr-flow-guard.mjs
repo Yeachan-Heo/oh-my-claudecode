@@ -1,8 +1,8 @@
 // Enforcement of the team worker PR flow (OMC_TEAM_PR_FLOW=1 with OMC_TEAM_WORKER set), used by scripts/git-guardrails.mjs.
 // A worker may push only its own branch omc-team/<team>/<worker> to origin, as `git push <remote> <refspec>` with HEAD or that
 // branch as the refspec. It may not merge a pull request (gh pr merge) and may not push anywhere else. A push that depends on
-// the directory or the repository (git -C, -c, --git-dir, --work-tree, a cd, a GIT_DIR assignment) is refused. Limits: the
-// branch is read from the cwd of the hook call, so a cd in an earlier command is not seen.
+// the directory or the repository (git -C, -c, --git-dir, --work-tree, a cd, a GIT_DIR assignment) is refused, and so is a push
+// in the same command as one that moves HEAD or a branch. Limit: the branch is read once, from the cwd of the hook call.
 
 import { execFileSync } from 'node:child_process';
 import { basename } from 'node:path';
@@ -19,6 +19,8 @@ const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--na
 const GIT_REDIRECT_OPTIONS = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'];
 // A command text with one of these changes the directory or the repository the push runs in, beyond what the hook call sees.
 const REDIRECTING_TEXT = /\b(?:cd|pushd|popd)\b|\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG\w*)\b/;
+// Git subcommands that can move HEAD or a branch. A push in the same command runs after them, so the branch read at the hook is not the one pushed.
+const BRANCH_MOVING = new Set(['checkout', 'switch', 'reset', 'rebase', 'merge', 'pull', 'am', 'cherry-pick', 'revert', 'branch', 'update-ref', 'symbolic-ref', 'worktree']);
 // Push options that take a value in the next word.
 const PUSH_VALUE_OPTIONS = new Set(['--push-option', '-o', '--receive-pack', '--exec']);
 // Push options that can rewrite or delete a remote branch, send more than the worker branch, or name another remote.
@@ -137,13 +139,15 @@ function checkGit(words, ctx, out) {
     out.push(UNREADABLE);
     return;
   }
+  if (BRANCH_MOVING.has(words[j].text)) ctx.scan.branchMoved = true;
   if (words[j].text === 'push') {
     const args = words.slice(j + 1).map((w) => w.text);
     if (repoRedirect || !pushAllowed(args, ctx)) out.push(PUSH);
+    else ctx.scan.allowedPushes += 1;
   }
 }
 
-function checkGh(words, out) {
+function checkGh(words, ctx, out) {
   // The first two words that are not options name the command: a variable there is not known.
   const positional = words.filter((w) => !w.text.startsWith('-')).slice(0, 2);
   if (positional.some((w) => w.unknown)) {
@@ -156,6 +160,7 @@ function checkGh(words, out) {
       out.push(MERGE);
       return;
     }
+    if (texts[k] === 'pr' && texts[k + 1] === 'checkout') ctx.scan.branchMoved = true;
   }
 }
 
@@ -205,7 +210,7 @@ function checkWords(tokens, src, ctx, out, depth) {
   }
   const name = basename(command.text);
   if (name === 'git') checkGit(rest, ctx, out);
-  else if (name === 'gh') checkGh(rest, out);
+  else if (name === 'gh') checkGh(rest, ctx, out);
   else if (name === 'eval') scanText(rest.map((w) => w.text).join(' '), ctx, out, depth + 1);
   else if (SHELLS.has(name)) {
     const option = rest.findIndex((w) => SHELL_TEXT_OPTION.test(w.text));
@@ -213,14 +218,18 @@ function checkWords(tokens, src, ctx, out, depth) {
   }
 }
 
-// Splits a list of tokens into its simple commands (the words between operators).
+// Splits a list of tokens into its simple commands (the words between operators). A redirection is not a word of the command, and
+// its target is the word after it, unless it is a here-document (whose target is in the token and is not a separate word).
 function simpleCommands(tokens) {
   const lists = [];
   let current = [];
-  for (const token of tokens) {
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
     if (token.type === 'op') {
       if (current.length) lists.push(current);
       current = [];
+    } else if (token.type === 'redir') {
+      if (token.target === undefined && tokens[i + 1]?.type === 'word') i += 1;
     } else if (token.type === 'word') {
       current.push(token);
     }
@@ -252,7 +261,10 @@ function scanText(text, ctx, out, depth) {
 // The reason a command is refused under the PR flow, or null when every part of it is allowed.
 export function prFlowViolation(command, ctx) {
   const out = [];
-  scanText(command, { ...ctx, redirected: REDIRECTING_TEXT.test(command) }, out, 0);
+  const scan = { branchMoved: false, allowedPushes: 0 };
+  scanText(command, { ...ctx, redirected: REDIRECTING_TEXT.test(command), scan }, out, 0);
+  // The branch is read once from the hook cwd: a push that runs after a command which moved HEAD or a branch would send another branch.
+  if (scan.branchMoved && scan.allowedPushes > 0) out.push(PUSH);
   return out[0] ?? null;
 }
 

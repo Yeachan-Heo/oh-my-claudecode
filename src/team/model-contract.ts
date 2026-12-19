@@ -534,6 +534,12 @@ const CLAUDE_WORKER_ENV_ALLOWLIST = [
   'CLAUDE_CODE_EFFORT_LEVEL',
 ] as const;
 
+// The env a worker is started with, its PR flow taken from the team's stored decision (pr_flow_base_branch), not from the caller's
+// process environment: a team started with the flow stays on for every worker, and one started without it stays off.
+export function withPrFlowEnv(env: NodeJS.ProcessEnv, prFlowBaseBranch: string | undefined): NodeJS.ProcessEnv {
+  return { ...env, OMC_TEAM_PR_FLOW: prFlowBaseBranch === undefined ? undefined : '1' };
+}
+
 export function getWorkerEnv(
   teamName: string,
   workerName: string,
