@@ -53,6 +53,18 @@ const DERIVED_REFERENCES = [
   ['skills/find-simplifications/references/land.md', 'find-simplifications/references/land.md'],
 ] as const;
 
+describe('NOTICE-qwen-code.md other ported sources', () => {
+  it.each([
+    ['https://github.com/openclaw/openclaw', 'Copyright (c) 2026 OpenClaw Foundation'],
+    ['https://github.com/Yeachan-Heo/oh-my-codex', 'Copyright (c) 2026 Yeachan-Heo'],
+    ['https://github.com/can1357/oh-my-pi', 'Copyright (c) 2026 Stencil Labs, Inc.'],
+  ])('names the repository %s with its MIT licence and copyright line', (repo, copyright) => {
+    expect(NOTICE).toContain(repo);
+    expect(NOTICE).toContain(copyright);
+    expect(NOTICE).toContain('MIT');
+  });
+});
+
 describe('NOTICE-qwen-code.md derived references', () => {
   it.each(DERIVED_REFERENCES)('lists %s with its upstream path', (file, upstream) => {
     expect(ADAPTED).toContainEqual({ file, upstream });

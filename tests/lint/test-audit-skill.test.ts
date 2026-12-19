@@ -44,6 +44,12 @@ describe('test-audit skill', () => {
     expect(steps).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   });
 
+  it('serializes mutations across all agents with one lock taken before the first backup', () => {
+    expect(skillMd).toContain('.omc/test-audit/mutation.lock');
+    expect(skillMd.indexOf('.omc/test-audit/mutation.lock')).toBeLessThan(skillMd.indexOf('Compute the sha256 digest'));
+    expect(campaignMd).toContain('mutation.lock');
+  });
+
   it('forbids deleting a test from a failing baseline', () => {
     expect(skillMd).toContain('failing baseline');
   });

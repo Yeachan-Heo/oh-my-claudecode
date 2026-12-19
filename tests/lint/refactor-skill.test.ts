@@ -38,6 +38,14 @@ describe('refactor skill contract', () => {
     expect(TEAM_MODE).toContain('team-verify');
   });
 
+  it('runs the streams on the shared checkout the default team edits, and has no merge step', () => {
+    expect(TEAM_MODE).toContain('## Stream rules');
+    const rules = TEAM_MODE.slice(TEAM_MODE.indexOf('## Stream rules'), TEAM_MODE.indexOf('## Limits'));
+    expect(TEAM_MODE).toContain('shared checkout');
+    expect(rules).toContain('restores only the files it edited');
+    expect(rules).not.toMatch(/merge/i);
+  });
+
   it('blocks refactoring of untested code', () => {
     expect(SKILL).toMatch(/No tests blocks the refactor/);
     expect(SKILL).toContain('/oh-my-claudecode:tdd');

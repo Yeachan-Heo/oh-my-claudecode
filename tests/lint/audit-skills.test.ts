@@ -21,6 +21,7 @@ const AUDIT_SKILLS = ['tech-debt-audit', 'find-simplifications', 'repo-hygiene']
 type WorkflowStep = {
   name?: string;
   id?: string;
+  if?: string;
   uses?: string;
   run?: string;
   with?: Record<string, unknown>;
@@ -383,6 +384,27 @@ describe('repo-hygiene documents match the workflow', () => {
     const header = read('skills/repo-hygiene/example-workflow.yml').split('\n').slice(0, 6).join('\n');
     expect(header).toContain('claude plugin install');
     expect(header).not.toContain('does not install');
+  });
+
+  it('uploads the fix findings.json even when no patch was exported, and prints it in the job summary', () => {
+    const steps = hygieneWorkflow().jobs.fix.steps;
+    const upload = steps.find((step) => step.uses?.startsWith('actions/upload-artifact') && step.with?.name === 'hygiene-fix-findings');
+    expect(upload, 'findings upload step').toBeDefined();
+    expect(upload?.if).toBe('always()');
+    expect(String(upload?.with?.path)).toContain('findings.json');
+    const summary = steps.find((step) => step.run?.includes('findings.json') && step.run.includes('GITHUB_STEP_SUMMARY'));
+    expect(summary?.if).toBe('always()');
+  });
+
+  it('fails closed in the scan and fix jobs when the installed plugin has no repo-hygiene skill, at the current release tag', () => {
+    const { jobs } = hygieneWorkflow();
+    for (const name of ['scan', 'fix'] as const) {
+      const steps = jobs[name].steps;
+      const install = steps.findIndex((step) => step.run?.includes('claude plugin install oh-my-claudecode@omc'));
+      expect(steps[install].env?.OMC_RELEASE_TAG, `${name} tag`).toBe('v5.22.0');
+      expect(steps[install].run, `${name} checks for the skill`).toContain('skills/repo-hygiene/SKILL.md');
+      expect(steps[install].run, `${name} exits 1 when the skill is absent`).toMatch(/exit 1/);
+    }
   });
 
   it('installs the plugin in the scan and fix jobs before the model runs, at a pinned release tag', () => {

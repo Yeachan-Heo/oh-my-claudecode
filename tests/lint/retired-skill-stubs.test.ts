@@ -37,6 +37,10 @@ describe('retired-name stub skills (5.0.0)', () => {
     expect(bytes).toBeLessThanOrEqual(700);
   });
 
+  it.each(RETIRED_STUBS)('%s stub is hidden from model invocation, so only a typed slash name reaches it', (name) => {
+    expect(readStub(name).metadata['disable-model-invocation'], name).toBe('true');
+  });
+
   it.each(RETIRED_STUBS)('%s stub contains its quality-gate replacement', (name) => {
     const replacement = RETIRED_SKILL_REPLACEMENTS[name];
     expect(replacement, `${name} replacement`).toBeTruthy();
