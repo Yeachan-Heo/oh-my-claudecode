@@ -119,7 +119,7 @@ function detectFrontmatter(lines: readonly string[]): FrontmatterRange | null {
       const capture = expectDefined(m[2], "frontmatter value capture").trim();
       const value =
         capture === "" || BLOCK_SCALAR_HEADER_RE.test(capture)
-          ? (readIndentedValue(frontmatter, offset, BLOCK_SCALAR_HEADER_RE.test(capture)) ?? unquote(capture))
+          ? (readIndentedValue(frontmatter, offset) ?? unquote(capture))
           : unquote(capture);
       entries.push({ key, value, line: offset + 2 });
     }
@@ -129,19 +129,10 @@ function detectFrontmatter(lines: readonly string[]): FrontmatterRange | null {
 
 const BLOCK_SCALAR_HEADER_RE = /^[|>](?:[+-]?\d*|\d*[+-]?)\s*(?:#.*)?$/;
 
-/**
- * The value written on the lines under a key: the indented lines (blank lines included) up to the next line that is neither
- * blank nor indented. A key with an empty value and no indented lines has no value, so it is not parsed.
- */
-function readIndentedValue(lines: readonly string[], keyIndex: number, blockScalar: boolean): string | undefined {
-  let end = keyIndex + 1;
-  while (end < lines.length && (lines[end] === "" || /^\s/.test(lines[end] ?? ""))) {
-    end += 1;
-  }
-  if (end === keyIndex + 1 && !blockScalar) {
-    return undefined;
-  }
-  const tail = lines.slice(keyIndex + 1, end);
+function readIndentedValue(lines: readonly string[], keyIndex: number): string | undefined {
+  const rest = lines.slice(keyIndex + 1);
+  const stop = rest.findIndex((next) => next !== "" && !/^\s/.test(next));
+  const tail = stop === -1 ? rest : rest.slice(0, stop);
   const doc = parseDocument(`${lines[keyIndex]}\n${tail.join("\n")}\n`, { prettyErrors: false });
   const value =
     doc.errors.length === 0 && isMap(doc.contents) ? doc.contents.items[0]?.value : null;
