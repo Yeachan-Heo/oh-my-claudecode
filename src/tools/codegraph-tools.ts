@@ -80,6 +80,9 @@ function codegraphExecutable(): string {
   if (!isAbsolute(configured) || !statSync(configured, { throwIfNoEntry: false })?.isFile()) {
     throw new Error('OMC_CODEGRAPH_BIN must be the absolute path of an existing codegraph executable file.');
   }
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(configured)) {
+    throw new Error('OMC_CODEGRAPH_BIN must be a native codegraph.exe: a .cmd or .bat shim cannot be started without a shell.');
+  }
   return configured;
 }
 
