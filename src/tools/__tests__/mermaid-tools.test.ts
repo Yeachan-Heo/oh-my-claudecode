@@ -44,7 +44,8 @@ describe('render_mermaid registration', () => {
   });
 
   it('is read-only and tagged with the mermaid category', () => {
-    expect(renderTool().annotations?.readOnlyHint).toBe(true);
+    // Every successful render writes an artifact file, so the tool is not read-only.
+    expect(renderTool().annotations?.readOnlyHint).toBe(false);
     expect(renderTool().category).toBe('mermaid');
   });
 
@@ -182,5 +183,10 @@ describe('Mermaid renderer bundles', () => {
     const license = readFileSync(join(PROJECT_ROOT, 'LICENSE'), 'utf8');
     expect(license).toContain('elkjs');
     expect(license).toContain('Eclipse Public License 2.0');
+    // MIT and BSD-2-Clause require the copyright notice and the permission text to travel with the bundle.
+    expect(license).toContain('Copyright (c) 2026 Craft Docs');
+    expect(license).toContain('Permission is hereby granted, free of charge');
+    expect(license).toContain('Copyright (c) Felix Böhm');
+    expect(license).toContain('Redistributions in binary form must reproduce the above copyright notice');
   });
 });
