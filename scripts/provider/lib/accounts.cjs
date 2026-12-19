@@ -5,6 +5,7 @@
 //                     model, last usage, throttle and 403 counters, worker leases
 //   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease, and one row per session
 //                     whose request went to the fallback profile; rotated at journalMaxBytes
+//   failures.jsonl    one row per StopFailure of an account session (scripts/accounts-notice.mjs); rotated at 1 MB; status lists the last failures
 //   agents/<session>/<agent>.json  role of a subagent, written by its start hook (agent-role.cjs), removed with the session
 //   last-quota/<id>.json  status, headers and body of the last quota answer of an account (mode 0600), for the local answer
 //                     that a pool with no free account gives to its clients
@@ -22,6 +23,10 @@ const { ACCOUNT_REASONS } = require('./vocab.cjs');
 
 const STATE_FILE = 'state.json';
 const JOURNAL_FILE = 'journal.jsonl';
+const FAILURES_FILE = 'failures.jsonl';
+// failures.jsonl is rotated (its newest half kept) when a row would pass this size; status shows this many failures per account.
+const FAILURES_MAX_BYTES = 1024 * 1024;
+const FAILURES_SHOWN = 3;
 const LOCK_WAIT_MS = 10_000;
 const DAY_MS = 86_400_000;
 const MINUTE_MS = 60_000;
@@ -112,6 +117,50 @@ function appendJournal(dir, rows, maxBytes) {
   } catch { /* new file */ }
   if (size > 0 && size + bytes > maxBytes) renameSync(file, `${file}.1`);
   appendFileSync(file, data, { mode: 0o600 });
+}
+
+// Appends one StopFailure row to failures.jsonl (scripts/accounts-notice.mjs, under the accounts lock). When the row would pass FAILURES_MAX_BYTES, the
+// newest half of the rows is kept first, so the file stays near that size.
+function appendFailure(dir, row, maxBytes = FAILURES_MAX_BYTES) {
+  const file = join(dir, FAILURES_FILE);
+  const line = `${JSON.stringify(row)}\n`;
+  let size = 0;
+  try {
+    size = statSync(file).size;
+  } catch { /* no failure yet */ }
+  if (size > 0 && size + Buffer.byteLength(line) > maxBytes) {
+    const rows = readFileSync(file, 'utf8').split('\n').filter(Boolean);
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, rows.slice(Math.floor(rows.length / 2)).map((kept) => `${kept}\n`).join(''), { mode: 0o600 });
+    renameSync(tmp, file);
+  }
+  appendFileSync(file, line, { mode: 0o600 });
+}
+
+// The last failures of each account, for status: a failure row names its session, and the account of a failure is the account the session has in the
+// state now (a failure of a session the state no longer holds is not attributed). Newest first, FAILURES_SHOWN per account, the accounts in profile order.
+function recentFailures(dir, state, order) {
+  let text;
+  try {
+    text = readFileSync(join(dir, FAILURES_FILE), 'utf8');
+  } catch {
+    return [];
+  }
+  const byAccount = new Map(order.map((id) => [id, []]));
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue; // a partly written line
+    }
+    const entry = isPlain(row) && typeof row.session_id === 'string' ? own(state.sessions, row.session_id) : undefined;
+    const account = entry && typeof entry.account === 'string' ? entry.account : null;
+    if (account === null || !byAccount.has(account)) continue;
+    byAccount.get(account).push({ account, t: String(row.t), error: String(row.error), session: row.session_id });
+  }
+  return [...byAccount.values()].flatMap((rows) => rows.slice(-FAILURES_SHOWN).reverse());
 }
 
 // Runs fn under the lock of the state directory. The lock is the slot lock: a token owner, a takeover of a dead owner,
@@ -573,7 +622,8 @@ function status(profile, env, { now = Date.now() } = {}) {
     .filter(([, entry]) => entry.pin)
     .map(([session, entry]) => ({ session, account: entry.pin.account, strict: entry.pin.strict === true }));
   const globalPin = state.globalPin ? { account: state.globalPin.account, strict: state.globalPin.strict === true } : null;
-  return { accounts, pins, globalPin, sessions: Object.keys(state.sessions).length };
+  const failures = recentFailures(accountsDir(profile, env), state, accountOrder(profile));
+  return { accounts, pins, globalPin, failures, sessions: Object.keys(state.sessions).length };
 }
 
 // Journal source of a change: the operation's name (markFailure, clearBench, ...), or 'session' when a session runs it.
@@ -691,6 +741,7 @@ function agentRole(profile, env, session, agent) {
 
 module.exports = {
   AccountsError,
+  appendFailure,
   sessionName,
   select,
   next,
