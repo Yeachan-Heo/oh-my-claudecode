@@ -2844,7 +2844,8 @@ let contentRuleContext = null;
 function withContentRuleContext(output) {
   if (!contentRuleContext || !output || typeof output !== 'object') return output;
   const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
-  if (hookOutput.permissionDecision === 'deny') return output;
+  // A refusal in any form (a deny, the `decision: block` of the agent-heavy preflight, a stop) keeps the rules for the next call.
+  if (hookOutput.permissionDecision === 'deny' || output.decision === 'block' || output.continue === false) return output;
   const { text, commit } = contentRuleContext;
   contentRuleContext = null;
   const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext ? `${text}\n\n${hookOutput.additionalContext}` : text;
@@ -3530,6 +3531,33 @@ async function main() {
       emitPreToolUseOutput(roleBashDeny, data);
       return;
     }
+    // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): a rule whose condition matches the tool input denies the call, or
+    // adds its text (remind). Placed before every side effect of this call (the routing records, the question notice, the flow trace,
+    // the Bash rewrite, the read budget), so a denied call leaves none behind. A failure here skips only these rules.
+    let contentDecision = null;
+    try {
+      const contentSession = await openContentRules({
+        directory,
+        sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+        agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
+        stateDir,
+      });
+      if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
+    } catch { /* the content rules are skipped for this call */ }
+    if (contentDecision?.deny) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: denialReasonWithCounter('content-rule', contentDecision.deny, data, stateDir),
+        },
+      }, data);
+      return;
+    }
+    // The remind text is attached to the output of this call, unless the output denies or blocks (withContentRuleContext).
+    contentRuleContext = contentDecision?.remind ?? null;
+
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -3910,34 +3938,6 @@ async function main() {
       }, data);
       return;
     }
-
-    // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): a rule whose condition matches the tool input denies the call, or
-    // adds its text (remind). Placed before the read budget, so a read-budget warning cannot skip a deny rule; before the Bash rewrite,
-    // so a denied call leaves no rewrite behind. A failure here skips only these rules.
-    let contentDecision = null;
-    try {
-      const contentSession = await openContentRules({
-        directory,
-        sessionId: typeof data.session_id === 'string' ? data.session_id : '',
-        agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
-        stateDir,
-      });
-      if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
-    } catch { /* the content rules are skipped for this call */ }
-    const contentReason = contentDecision?.deny ? denialReasonWithCounter('content-rule', contentDecision.deny, data, stateDir) : null;
-    // A null reason is a release by the denial counter: the call passes, and its remind text is still attached.
-    if (contentReason !== null && contentDecision?.deny) {
-      emitPreToolUseOutput({
-        continue: true,
-        hookSpecificOutput: {
-          hookEventName: 'PreToolUse',
-          permissionDecision: 'deny',
-          permissionDecisionReason: contentReason,
-        },
-      }, data);
-      return;
-    }
-    contentRuleContext = contentDecision?.remind ?? null;
 
     // Read budget (issue #4054): enforce the <Context_Budget> rule that has only
     // existed as prose in agents/explore.md. A full-file Read of an oversized file

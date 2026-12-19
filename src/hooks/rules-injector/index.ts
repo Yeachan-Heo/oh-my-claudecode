@@ -10,7 +10,7 @@
 
 import { readFileSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { isAbsolute, join, relative, resolve, sep } from 'path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { findGitRoot, findProjectRoot, findRuleFiles } from './finder.js';
 import {
   createContentHash,
@@ -270,8 +270,9 @@ export function createRulesInjectorHook(workingDirectory: string) {
 /**
  * Rule files that may carry a content condition: the working directory up to the git root (or, outside git, the nearest
  * project marker), and the user rule directories ([$CLAUDE_CONFIG_DIR|~/.claude]/rules and ~/.omc/rules). Content rules are
- * session policy, so the search does not stop at a sub-package's own package.json. The project root of each rule, which its
- * globs are relative to, stays the nearest project marker as for path rules. Single-file rules are not content rules.
+ * session policy, so the search does not stop at a sub-package's own package.json. The project root of a project rule is the
+ * directory that holds its rule folder (the globs of the rule are relative to it, as the path rules' are to the project); a
+ * user-level rule uses the nearest project marker of `cwd`. Single-file rules are not content rules.
  * The search starts at `cwd` (findRuleFiles searches from the directory of the file it is given).
  */
 export function collectContentRuleFiles(cwd: string): ContentRuleFile[] {
@@ -279,6 +280,12 @@ export function collectContentRuleFiles(cwd: string): ContentRuleFile[] {
   const searchRoot = findGitRoot(cwd) ?? projectRoot;
   const hostRuleDir = join(getClaudeConfigDir(), 'rules');
   const displayBase = searchRoot ?? cwd;
+  // findRuleFiles walks up from cwd, so a candidate found `distance` levels up has its rule folder in that ancestor.
+  const ownerDirOf = (distance: number): string => {
+    let dir = cwd;
+    for (let step = 0; step < distance; step++) dir = dirname(dir);
+    return dir;
+  };
   return findRuleFiles(searchRoot, join(cwd, 'content-rule-search'), {
     subdirs: CONTENT_RULE_PROJECT_SUBDIRS,
     userDirs: [hostRuleDir, join(homedir(), '.omc', 'rules')],
@@ -289,7 +296,7 @@ export function collectContentRuleFiles(cwd: string): ContentRuleFile[] {
       path: candidate.path,
       realPath: candidate.realPath,
       relativePath: rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : candidate.path,
-      projectRoot,
+      projectRoot: candidate.isGlobal ? projectRoot : ownerDirOf(candidate.distance),
       // The host loads these directories itself and keeps every file in its context: a condition cannot hold back a file there.
       hostLoaded: /[\\/]\.claude[\\/]rules[\\/]/.test(candidate.path) || candidate.path.startsWith(hostRuleDir + sep),
     };
@@ -338,12 +345,25 @@ export function loadContentRule(
   }
 
   const content = body.trim();
+  // The state key of the rule: its file and everything that decides when it applies, not the body alone (two rule files can
+  // share a body with different conditions, and a disabled condition must not disable the other rule).
+  const stateKey = [
+    file.path,
+    metadata.condition,
+    metadata.conditionFlags ?? 'i',
+    metadata.on ?? 'tool-input',
+    metadata.tools ?? null,
+    metadata.action ?? 'remind',
+    metadata.repeat ?? 'once',
+    metadata.globs ?? null,
+    content,
+  ];
   return {
     rule: {
       path: file.path,
       relativePath: file.relativePath,
       content,
-      contentHash: createContentHash(content),
+      contentHash: createContentHash(JSON.stringify(stateKey)),
       metadata,
       projectRoot: file.projectRoot,
     },

@@ -52,11 +52,11 @@ export interface ContentRule {
   relativePath: string;
   /** Rule file content (without frontmatter) */
   content: string;
-  /** Hash of the content, the key of the rule in the session state */
+  /** Hash of the file path, the metadata that decides a match and the content: the key of the rule in the session state */
   contentHash: string;
   /** Parsed frontmatter metadata, with a condition */
   metadata: RuleMetadata;
-  /** Project root of the rule file, null when there is none */
+  /** Directory the rule's globs are relative to (the one holding its rule folder), null when there is none */
   projectRoot: string | null;
 }
 

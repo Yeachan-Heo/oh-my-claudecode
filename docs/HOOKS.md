@@ -663,9 +663,9 @@ The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that
 
 #### Content Rules (`OMC_CONTENT_RULES`)
 
-Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per session.
+Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per agent and session.
 
-Where the rules are: `.omc/rules/` in the project, `~/.omc/rules/`, `.github/instructions` and `.cursor/rules`. A rule file has a `condition`. A file in `.claude/rules` or `~/.claude/rules` with a `condition` is skipped (the host loads those directories itself; the row says `host-loaded-dir`). Project `.omc/rules/` is ignored by git in repositories that ignore `.omc/`: put a rule that the team must share in `.github/instructions` or `.cursor/rules`.
+Where the rules are: `.omc/rules/` in the project, `~/.omc/rules/`, `.github/instructions` and `.cursor/rules`. A rule file has a `condition`. A file in `.claude/rules`, or in the rules directory of `CLAUDE_CONFIG_DIR` (`~/.claude/rules` by default), with a `condition` is skipped (the host loads those directories itself; the row says `host-loaded-dir`). Project `.omc/rules/` is ignored by git in repositories that ignore `.omc/`: put a rule that the team must share in `.github/instructions` or `.cursor/rules`.
 
 ```markdown
 ---
@@ -679,20 +679,28 @@ Never force push. Ask the user first.
 
 Fields:
 
-- `condition`: a regular expression, matched case-insensitively (`conditionFlags` sets the flags: letters `i`, `m`, `s`; default `i`), or a list of `- pattern` lines (any one matches). A value without quotes or in single quotes is taken literally; in double quotes `\\` is a backslash and `\"` a quote. A pattern is never split on commas.
+- `condition`: a regular expression, matched case-insensitively (`conditionFlags` sets the flags: letters `i`, `m`, `s`; default `i`), or a list of `- pattern` lines (any one matches). A value without quotes or in single quotes is taken literally; in double quotes `\\` is a backslash and `\"` a quote. A pattern is never split on commas. An unquoted value that starts with `[` or `{`, or is a block scalar indicator (`|`, `>`), is not a pattern: the rule is skipped (row `invalid-field`), so such a pattern must be quoted.
 - `on`: `tool-input` (default; the text is every string value of the tool input, nested ones too, such as the `edits` of `MultiEdit` and the `new_source` of `NotebookEdit`, one per line; the JSON of the input when it has no string value), `tool-output` (the tool response, PostToolUse: the `stdout`, `stderr` and `result` fields of an object response, each matched on its own, or the text blocks of a list; key names and flags are not text) or `final-text` (the last assistant message, Stop and SubagentStop).
 - `tools`: tool names the rule applies to (default: all).
-- `globs` or `paths`: optional; the rule applies only when the `file_path` of the call matches.
+- `globs`, `paths` or the Copilot `applyTo`: optional; they filter only a call that names a `file_path`, which must match one of them. A call without a `file_path` (Bash, final-text) is not filtered by them, so such a rule applies to it unless `tools` or `on` leave it out. An empty value is no filter. Use `tools` to scope a rule to a tool.
 - `action`: `deny` refuses the call with `[RULE <path>] <text>` as the reason (`on: tool-input` only); `remind` (default) adds the text to the context of the call and lets it pass.
 - `repeat`: `once` (default) adds a remind text once per session and agent; `always` adds it on every match.
 
 A rule with `on: final-text` blocks the stop with its text, once per session; a turn gets one block with the texts of all matching rules. A stop is never blocked when `stop_hook_active` is set, on a context-limit stop, on a user abort or on an authentication error. A SubagentStop content block is decided before the subagent tracker records the stop: the agent stays running and its completion gate is not counted for that stop.
 
-The Stop content block runs inside `context-guard-stop.mjs`, so `OMC_SKIP_HOOKS=context-guard-stop` also switches off the final-text rules (Stop and SubagentStop), and a Stop content block runs only when the context check lets the stop continue.
+The Stop content block runs inside `context-guard-stop.mjs`: `OMC_SKIP_HOOKS=context-guard-stop` switches off that block only, and it runs only when the context check lets the stop continue. The SubagentStop block runs in `subagent-tracker.mjs`: `OMC_SKIP_HOOKS=subagent-stop` or `OMC_SKIP_HOOKS=subagent-tracker` switches it off, and so does `DISABLE_OMC=1`. When the verdict gate (`OMC_VERDICT_GATE=1`) blocks the same stop, the content block is not decided, so its rule is not used up unseen.
 
-Limits: the text is cut to 65 536 characters before matching. Each condition may take 100 ms and all conditions of one call 500 ms; a rule that runs out of time is disabled for the rest of the session (row `timeout`). `safe-regex` refuses a pattern that can take exponential time when the rule loads (row `unsafe-condition`); a pattern that does not compile is skipped (row `invalid-condition`); an unknown value of a field skips the rule (row `invalid-field`). A rule text is cut to 2 000 bytes, and the remind texts of one call to 4 000 bytes. A rule with `condition` is never a path rule: the path injector does not inject it.
+Limits: the text is cut to 65 536 characters before matching. Each condition may take 100 ms on its own, and all conditions of one call together 500 ms. A condition that runs past its own 100 ms disables its rule for the rest of the agent's session (row `timeout`). A condition cut short by the 500 ms of the call, or a rule not reached before it ran out, is not disabled: the rule is skipped for that call (row `call-budget`). When the text is cut, a rule that does not match the cut text is skipped too (row `text-truncated`). A deny rule that is skipped refuses the call, with a reason that says the rule could not check it (fail closed); a long input to a deny rule is therefore refused, not passed.
 
-The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text.
+The state of the disabled and the fired rules is kept per agent and per session (`content-rules-<agent>.json`), so a timeout disables the rule for that agent only, and each agent logs its own `dist-missing` row once. A rule is identified by its file and its metadata and body, so two files with the same body do not share state.
+
+`safe-regex` refuses a pattern that can take exponential time when the rule loads (row `unsafe-condition`). It is found from the plugin root: without the `safe-regex` package there (for example a plugin install without `node_modules`) only the time limit applies. A pattern that does not compile is skipped (row `invalid-condition`); an unknown value of a field skips the rule (row `invalid-field`). A rule text is cut to 2 000 bytes, and the remind texts of one call to 4 000 bytes.
+
+With `OMC_CONTENT_RULES=1` a rule with `condition` is never a path rule: the path injector does not inject it. With the switch off such a file is a path rule, with its globs and `alwaysApply`, as before the content rules.
+
+The rules are found from the working directory up to the git root (outside git, up to the nearest project marker), and in the user rule directories. A project rule's globs are relative to the directory that holds its rule folder, so a rule in the repository root matches the same files from a sub-package session.
+
+The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text. Reasons: `host-loaded-dir`, `invalid-field`, `invalid-condition`, `unsafe-condition`, `unreadable`, `timeout`, `call-budget`, `text-truncated` and `dist-missing`.
 
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 

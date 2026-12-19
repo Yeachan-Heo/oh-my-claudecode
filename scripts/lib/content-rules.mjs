@@ -213,18 +213,23 @@ export async function openContentRules({ directory, sessionId, agentId = '', sta
   return { ...base, injector, rules: loaded.filter((rule) => !(rule.contentHash in disabled)) };
 }
 
-/** Match the rules of a session against one text. Rules that time out are disabled for the rest of the session and logged. */
+/**
+ * Match the rules of a session against one text. A rule whose own condition timed out is disabled for the rest of the session
+ * and logged (row `timeout`). A rule that was not decided (row `text-truncated` or `call-budget`) is logged and not disabled:
+ * the caller sees it in `skipped`. Returns { matches, skipped }.
+ */
 function matchRules(session, input) {
-  if (!session?.injector || session.rules.length === 0) return [];
-  const { matches, timedOut } = session.injector.matchContentRules(session.rules, input);
-  if (timedOut.length > 0) {
-    for (const rule of timedOut) {
-      session.rules = session.rules.filter((candidate) => candidate !== rule);
-      updateMemory(session.memoryPath, (memory) => { memory.disabled[rule.contentHash] = rule.relativePath; });
-      appendRow(session.stateDir, { rule: rule.relativePath, reason: 'timeout', session_id: session.sessionId, agent_id: session.agentId });
-    }
+  if (!session?.injector || session.rules.length === 0) return { matches: [], skipped: [] };
+  const { matches, timedOut, skipped, truncated } = session.injector.matchContentRules(session.rules, input);
+  for (const rule of timedOut) {
+    session.rules = session.rules.filter((candidate) => candidate !== rule);
+    updateMemory(session.memoryPath, (memory) => { memory.disabled[rule.contentHash] = rule.relativePath; });
+    appendRow(session.stateDir, { rule: rule.relativePath, reason: 'timeout', session_id: session.sessionId, agent_id: session.agentId });
   }
-  return matches;
+  for (const rule of skipped) {
+    appendRow(session.stateDir, { rule: rule.relativePath, reason: truncated ? 'text-truncated' : 'call-budget', session_id: session.sessionId, agent_id: session.agentId });
+  }
+  return { matches, skipped };
 }
 
 function ruleText(rule) {
@@ -262,12 +267,14 @@ function isFired(session, key) {
 }
 
 /**
- * PreToolUse decision: a deny reason when a deny rule matches the call, otherwise the remind text of the matching remind
- * rules (with its commit, which counts the once-rules as fired when the text is attached to the output).
+ * PreToolUse decision: a deny reason when a deny rule matches the call; otherwise the remind text of the matching remind rules
+ * (with its commit, which counts the once-rules as fired when the text is attached to the output).
+ * A deny rule that was not decided (its input was cut, or the call budget ran out) fails closed: the call is refused, since
+ * the rule could not check it. The reason keeps the rule text and says why.
  */
 export function preToolContentDecision(session, { toolName, toolInput }) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  const matches = matchRules(session, {
+  const { matches, skipped } = matchRules(session, {
     on: 'tool-input',
     toolName,
     filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
@@ -275,6 +282,13 @@ export function preToolContentDecision(session, { toolName, toolInput }) {
   });
   const deny = matches.find((rule) => rule.metadata.action === 'deny');
   if (deny) return { deny: ruleText(deny), remind: null };
+  const undecided = skipped.find((rule) => rule.metadata.action === 'deny');
+  if (undecided) {
+    return {
+      deny: `${ruleText(undecided)}\n\nThe call is refused because this rule could not check it: the input is over 65536 characters or the rules ran out of their time budget.`,
+      remind: null,
+    };
+  }
   return { deny: null, remind: remindOf(session, matches.filter((rule) => rule.metadata.action !== 'deny')) };
 }
 
@@ -288,12 +302,13 @@ export function postToolContentDecision(session, { toolName, toolInput, toolResp
   const matched = new Set();
   for (const text of toolResponseTexts) {
     if (!text) continue;
-    for (const rule of matchRules(session, {
+    const { matches } = matchRules(session, {
       on: 'tool-output',
       toolName,
       filePath: typeof input.file_path === 'string' ? input.file_path : undefined,
       text,
-    })) matched.add(rule);
+    });
+    for (const rule of matches) matched.add(rule);
   }
   return remindOf(session, [...matched]);
 }
@@ -303,7 +318,7 @@ export function postToolContentDecision(session, { toolName, toolInput, toolResp
  * Returns the reason of one block (the texts of all matching rules, each cut to CONTENT_RULE_TEXT_BYTES), or null.
  */
 export function stopContentDecision(session, { lastAssistantMessage }) {
-  const matches = matchRules(session, { on: 'final-text', toolName: '', text: lastAssistantMessage });
+  const { matches } = matchRules(session, { on: 'final-text', toolName: '', text: lastAssistantMessage });
   const fresh = matches.filter((rule) => !isFired(session, `stop:${rule.contentHash}`));
   if (fresh.length === 0) return null;
   return {

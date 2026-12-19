@@ -79,8 +79,9 @@ function parseYamlContent(yamlContent: string): RuleMetadata {
       i += consumed;
       continue;
     } else if (key === 'condition') {
-      const { value, consumed } = parseConditionValue(rawValue, lines, i);
+      const { value, consumed, invalid } = parseConditionValue(rawValue, lines, i);
       metadata.condition = value;
+      if (invalid) markInvalid(metadata, key);
       i += consumed;
       continue;
     } else if (key === 'tools') {
@@ -128,13 +129,20 @@ function markInvalid(metadata: RuleMetadata, key: string): void {
  * Value of a `condition` field. A list is written as `- pattern` lines under the key. A pattern is taken literally when it
  * is unquoted or single-quoted; a double-quoted pattern unescapes only \\ and \" (so `"rm\\s+-rf"` is `rm\s+-rf`).
  * A pattern is never split on commas, and a ` #` inside quotes stays part of it.
+ * `invalid` is set for an unquoted value that is a YAML flow collection (`[...]`, `{...}`) or a block scalar indicator (`|`,
+ * `>`): such a value is not a pattern, and the rule is skipped, so the author has to quote the pattern.
  */
 function parseConditionValue(
   rawValue: string,
   lines: string[],
   currentIndex: number
-): { value: string | string[]; consumed: number } {
-  if (rawValue) return { value: parseConditionPattern(rawValue), consumed: 1 };
+): { value: string | string[]; consumed: number; invalid: boolean } {
+  if (rawValue) {
+    const value = rawValue.trim();
+    const quoted = value.startsWith('"') || value.startsWith("'");
+    const invalid = !quoted && (/^[[{]/.test(value) || /^[|>][-+]?$/.test(value));
+    return { value: parseConditionPattern(rawValue), consumed: 1, invalid };
+  }
 
   const items: string[] = [];
   let consumed = 1;
@@ -150,7 +158,7 @@ function parseConditionValue(
       break;
     }
   }
-  return { value: items.length > 0 ? items : '', consumed };
+  return { value: items.length > 0 ? items : '', consumed, invalid: false };
 }
 
 function parseConditionPattern(rawValue: string): string {
