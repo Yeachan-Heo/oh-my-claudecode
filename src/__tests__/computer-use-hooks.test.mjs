@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process';
+import { Buffer } from 'node:buffer';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import process from 'node:process';
 import { describe, expect, it } from 'vitest';
 import {
   TREE_BUDGET_BYTES,
