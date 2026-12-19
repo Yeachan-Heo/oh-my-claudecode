@@ -2,7 +2,7 @@
 // list has open tasks is blocked with the open tasks numbered as task_list numbers them, at most three times per list version. Every
 // scenario runs the hook as a child process, as Claude Code does, and writes the list through the storage library.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -249,7 +249,9 @@ describe('task-list Stop reminder', () => {
     const after = readFileSync(file, 'utf8');
     const env = { ...SWITCHES, OMC_TASK_LIST_LOG_DIR: f.logs, HOME: f.home, CLAUDE_CONFIG_DIR: f.claudeConfigDir, OMC_STATE_DIR: '', OMC_PERSISTENT_MODE_TIMEOUT_MS: '3000' };
     const hookRun = spawnSync(process.execPath, [hook], { cwd: f.project, input: JSON.stringify({ hook_event_name: 'Stop', session_id: sid, cwd: f.project, stop_hook_active: false, last_assistant_message: PARTIAL }), encoding: 'utf8', env: { PATH: process.env.PATH ?? '', ...env }, timeout: 20000 });
-    expect(`FILE=${file}\nBEFORE=${before}\nAFTER=${after}\nRESULT=${JSON.stringify(hookRun.stdout)} ERR=${JSON.stringify(hookRun.stderr).slice(0, 2000)} STATUS=${hookRun.status}`).toBe('DUMP');
+    const readBack = JSON.stringify(L.readList(sid, L.MAIN, { OMC_TASK_LIST_LOG_DIR: f.logs }));
+    const events = JSON.stringify(readdirSync(join(f.logs, 'lists', sid, 'main.events')).sort());
+    expect(`READBACK=${readBack}\nEVENTS=${events}\nRESULT=${JSON.stringify(hookRun.stdout)} ERR=${JSON.stringify(hookRun.stderr).slice(0, 2000)} STATUS=${hookRun.status}`).toBe('DUMP');
   });
 
   it('counts a timer gate whose time has come without a gate check', () => {
