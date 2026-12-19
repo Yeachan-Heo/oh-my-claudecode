@@ -1690,8 +1690,8 @@ export function omitSecretLines(text, privatePaths) {
   return s.split('\n').map((line) => (namesSecretPath(line, privatePaths) ? SECRET_LINE : line)).join('\n');
 }
 
-// The input of a call as sent: every string and every key through omitSecretLines.
-function sentInputJson(input, privatePaths) {
+// The input of a call as sent: every string and every key through omitSecretLines. Exported for the tests of the sent input.
+export function sentInputJson(input, privatePaths) {
   const clean = (v) => {
     if (typeof v === 'string') return omitSecretLines(v, privatePaths);
     if (v && typeof v === 'object' && !Array.isArray(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [omitSecretLines(k, privatePaths), x]));
