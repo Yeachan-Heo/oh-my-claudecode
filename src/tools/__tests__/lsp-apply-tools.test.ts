@@ -285,7 +285,7 @@ function serverCopyClient(file: string) {
   const read = () => readFileSync(file, 'utf-8');
   return {
     rootDirectory: root,
-    openDocument: vi.fn(async () => { if (server === undefined) server = read(); }),
+    openDocument: vi.fn(async (path: string) => { if (path === file && server === undefined) server = read(); }),
     closeDocument: vi.fn(async () => { server = undefined; }),
     reloadOpenDocuments: vi.fn(async () => { if (server !== undefined) server = read(); }),
     getOpenDocumentText: vi.fn(() => server),
