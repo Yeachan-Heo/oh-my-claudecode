@@ -810,23 +810,26 @@ function sendTranslatedError(res, upstreamRes, buffer, secrets) {
 function streamTranslated(res, upstreamRes, translator) {
   return new Promise((done) => {
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-    let last = Date.now();
     let closed = false;
+    // The ping timer is armed on every write, so a ping is due PING_INTERVAL_MS after the last output (a fixed interval
+    // would fire before that whenever the first output comes late in its period).
+    let pingTimer = null;
+    const armPing = () => {
+      clearTimeout(pingTimer);
+      pingTimer = setTimeout(() => write(wire.PING_FRAME), PING_INTERVAL_MS);
+    };
     const write = (text) => {
       if (!text || closed) return;
-      last = Date.now();
+      armPing();
       if (!res.write(text)) {
         upstreamRes.pause();
         res.once('drain', () => upstreamRes.resume());
       }
     };
-    const timer = setInterval(() => {
-      if (Date.now() - last >= PING_INTERVAL_MS) write(wire.PING_FRAME);
-    }, PING_INTERVAL_MS);
     const close = () => {
       if (closed) return;
       closed = true;
-      clearInterval(timer);
+      clearTimeout(pingTimer);
       res.end();
       done();
     };
