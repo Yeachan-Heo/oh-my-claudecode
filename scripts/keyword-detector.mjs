@@ -2128,11 +2128,11 @@ function resolveConflicts(matches) {
   return resolved;
 }
 
-// Start notice of the task list for a prompt with no mode keyword (scripts/lib/task-list-notes.mjs). Off unless OMC_TASK_LIST=1; the library
-// checks OMC_TASK_LIST_EAGER. A failure gives no notice.
+// Start notice of the task list for a prompt with no mode keyword (scripts/lib/task-list-notes.mjs). Off unless OMC_TASK_LIST=1 or
+// OMC_TASK_LIST_EAGER=native; the library checks the rest. A failure gives no notice.
 async function taskListPromptNotes(data, prompt, options) {
   const none = { text: '', commit() {} };
-  if (process.env.OMC_TASK_LIST !== '1') return none;
+  if (process.env.OMC_TASK_LIST !== '1' && process.env.OMC_TASK_LIST_EAGER !== 'native') return none;
   try {
     const notes = await import('./lib/task-list-notes.mjs');
     return await notes.promptNotes(data, prompt, options, process.env);
@@ -2707,7 +2707,7 @@ async function main() {
     // The keywords reach the rest of the hook: now the skill-trigger application counts.
     if (pendingSkillTriggerApplied) recordJevApplied('skill-trigger', pendingSkillTriggerApplied);
 
-    const listNotes = await taskListPromptNotes(data, prompt, { keywords: resolved.length });
+    const listNotes = await taskListPromptNotes(data, prompt, { keywords: resolved.length, omcRoot });
 
     // Nothing left to act on (no keywords, or all opted out) - pass through.
     // Keep this after approved follow-up handling so short post-ralplan
