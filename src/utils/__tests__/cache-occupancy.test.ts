@@ -288,6 +288,43 @@ describe('cache occupancy registry', () => {
       }
     });
 
+  // A foreign record (another place, no place, or a machine whose id nothing names) is never judged by a probe. It is removed 30 days past its
+  // updatedAt, so a record that nothing can judge does not keep its plugin root, or the registry as unavailable, for ever.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ])('removes a foreign record 30 days past its updatedAt and keeps a younger one, for %s', async (_name, path) => {
+    const read = path ? (await import(path)).readOccupiedPluginRoots : readOccupiedPluginRoots;
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    mkdirSync(registry, { recursive: true });
+    const exited = spawnSync(process.execPath, ['-e', '']).pid;
+    const day = 24 * 60 * 60 * 1000;
+    // The root lies outside the cache, so a record that is kept also makes the registry unavailable.
+    const outcome = (ageDays: number, fields: Record<string, unknown>, unknownMachine = false) => {
+      for (const name of readdirSync(registry)) rmSync(join(registry, name));
+      const file = join(registry, `${'a'.repeat(64)}.json`);
+      writeFileSync(file, JSON.stringify({ version: 1, pid: exited, processStartIdentity: 'start', pluginRoot: join(dir, 'checkout'), updatedAt: new Date(Date.now() - ageDays * day).toISOString(), ...fields }));
+      if (unknownMachine) { readFailures.set('/etc/machine-id', 'ENOENT'); readFailures.set('/var/lib/dbus/machine-id', 'ENOENT'); }
+      try {
+        const { unavailable } = read(dir);
+        return { kept: existsSync(file), unavailable };
+      } finally { readFailures.clear(); }
+    };
+    expect({
+      anotherHost40Days: outcome(40, { host: 'another-machine|pid:[4026539999]' }),
+      noHost40Days: outcome(40, {}),
+      unknownMachine40Days: outcome(40, { host: 'another-machine|pid:[4026539999]' }, true),
+      anotherHost29Days: outcome(29, { host: 'another-machine|pid:[4026539999]' }),
+      noHost1Day: outcome(1, {}),
+    }).toEqual({
+      anotherHost40Days: { kept: false, unavailable: false },
+      noHost40Days: { kept: false, unavailable: false },
+      unknownMachine40Days: { kept: false, unavailable: false },
+      anotherHost29Days: { kept: true, unavailable: true },
+      noHost1Day: { kept: true, unavailable: true },
+    });
+  });
+
   // Where no machine id file can be read, Windows and macOS name the machine through one program (MachineGuid, IOPlatformUUID), run once per process;
   // a machine that nothing names is unknown, so every record is foreign to it and none is judged by a local process probe. The network adapters play no part.
   it.each([
