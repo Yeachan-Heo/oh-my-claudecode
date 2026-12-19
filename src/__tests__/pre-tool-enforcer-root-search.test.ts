@@ -167,6 +167,46 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('OMC_ALLOW_ROOT_SEARCH=1 find / -name x && find / -name y'))).toBe('deny');
   });
 
+  it('reads the operands of rg and grep past the values of their options', () => {
+    expect(verdictOf(bash('rg -t py foo', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg foo -g "*.ts"', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('grep -r --include "*.c" foo', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg -t py foo src', { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('judges a Glob by the directory its pattern reads when it has no path field', () => {
+    expect(verdictOf(callTool('Glob', { pattern: `${projectDir}/**/*.ts` }, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(callTool('Glob', { pattern: 'projekty/x/**/*.ts' }, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(callTool('Glob', { pattern: '*.md' }, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(callTool('Glob', { pattern: '**/*.ts' }, { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('does not read the working directory for a piped rg, ag or ack', () => {
+    expect(verdictOf(bash('git log | rg foo', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg foo', { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('allows a search limited to a shallow depth', () => {
+    expect(verdictOf(bash('find / -maxdepth 1 -name x'))).toBe('allow');
+    expect(verdictOf(bash('tree -L 1 ~'))).toBe('allow');
+    expect(verdictOf(bash('du -d 2 ~'))).toBe('allow');
+    expect(verdictOf(bash('find / -maxdepth 9 -name x'))).toBe('deny');
+  });
+
+  it('follows a cd in the same command list to the directory the search runs in', () => {
+    expect(verdictOf(bash('cd / && find . -name "*.log"'))).toBe('deny');
+    expect(verdictOf(bash(`cd ${homeDir} && grep -r foo .`))).toBe('deny');
+    expect(verdictOf(bash(`cd ${projectDir} && find . -name x`, { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('reads the command of a shell -c string, of a control word and of a loop body', () => {
+    expect(verdictOf(bash("bash -c 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("sh -lc 'grep -r foo ~'"))).toBe('deny');
+    expect(verdictOf(bash('if true; then find / -name x; fi'))).toBe('deny');
+    expect(verdictOf(bash('for f in a b; do find / -name "$f"; done'))).toBe('deny');
+    expect(verdictOf(bash("OMC_ALLOW_ROOT_SEARCH=1 bash -c 'find / -name x'"))).toBe('allow');
+  });
+
   it('has no effect without the variable and with DISABLE_OMC=1', () => {
     const off = { OMC_ROOT_SEARCH_GUARD: undefined };
     expect(verdictOf(callTool('Grep', { pattern: 'foo', path: '/' }, { env: off }))).toBe('allow');

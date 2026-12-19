@@ -1,9 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { spawn } from 'child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   adaptersForProgram,
+  findExecutable,
   loadAdapterConfig,
   resolveAdapterForProgram,
   selectAttachAdapter,
@@ -203,11 +205,11 @@ describe('adapter selection by file type', () => {
 });
 
 describe('adapter selection for an attach', () => {
-  it('picks the adapter named for a port when it is installed', () => {
+  it('picks debugpy for a port when another installed adapter comes before it in the table', () => {
     const config: AdapterConfig = {
       adapters: {
-        debugpy: spec(process.execPath),
         plain: spec(process.execPath),
+        debugpy: spec(process.execPath),
       },
       warnings: [],
     };
@@ -236,5 +238,95 @@ describe('adapter selection for an attach', () => {
     expect(() => selectAttachAdapter({ pid: process.pid }, work, config)).toThrow(
       'No debugger adapter is available for attach.',
     );
+  });
+});
+
+describe('adapter selection for an attach by pid', () => {
+  // /proc/<pid>/comm is the name a process was executed under, so a symlink named like a runtime gives its process that name.
+  function withRuntimeProcess(name: string, run: (pid: number) => void): void {
+    const exe = join(work, name);
+    if (!existsSync(exe)) symlinkSync(process.execPath, exe);
+    const child = spawn(exe, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+    try {
+      if (child.pid === undefined) throw new Error(`${name} did not start`);
+      run(child.pid);
+    } finally {
+      child.kill();
+    }
+  }
+
+  it.skipIf(process.platform !== 'linux')('picks debugpy for a python process before an installed adapter listed first', () => {
+    const config: AdapterConfig = {
+      adapters: {
+        plain: spec(process.execPath),
+        debugpy: spec(process.execPath),
+      },
+      warnings: [],
+    };
+
+    withRuntimeProcess('python3.11', (pid) => {
+      expect(selectAttachAdapter({ pid }, work, config).name).toBe('debugpy');
+    });
+  });
+
+  it.skipIf(process.platform !== 'linux')('picks rdbg for a ruby process before an installed adapter listed first', () => {
+    const config: AdapterConfig = {
+      adapters: {
+        plain: spec(process.execPath),
+        rdbg: spec(process.execPath),
+      },
+      warnings: [],
+    };
+
+    withRuntimeProcess('ruby', (pid) => {
+      expect(selectAttachAdapter({ pid }, work, config).name).toBe('rdbg');
+    });
+  });
+});
+
+describe('finding an adapter command', () => {
+  // Switches process.platform for one call. The lookup reads the platform and PATHEXT at call time.
+  function asPlatform<T>(platform: string, run: () => T): T {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: platform });
+    try {
+      return run();
+    } finally {
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  }
+
+  it('finds a Windows command by its PATHEXT extension, on PATH and by an explicit path', () => {
+    const dir = join(work, 'win-bin');
+    mkdirSync(dir, { recursive: true });
+    const exe = join(dir, 'fakegdb.exe');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    const savedPath = process.env.PATH;
+    const savedExt = process.env.PATHEXT;
+    setEnv('PATH', dir);
+    setEnv('PATHEXT', '.EXE;.exe');
+    try {
+      expect(asPlatform('win32', () => findExecutable('fakegdb', work))).toBe(exe);
+      expect(asPlatform('win32', () => findExecutable(join(dir, 'fakegdb'), work))).toBe(exe);
+    } finally {
+      setEnv('PATH', savedPath);
+      setEnv('PATHEXT', savedExt);
+    }
+  });
+
+  it('does not add PATHEXT extensions off Windows', () => {
+    const dir = join(work, 'posix-bin');
+    mkdirSync(dir, { recursive: true });
+    const exe = join(dir, 'fakegdb.exe');
+    writeFileSync(exe, '');
+    chmodSync(exe, 0o755);
+    const savedPath = process.env.PATH;
+    setEnv('PATH', dir);
+    try {
+      expect(findExecutable('fakegdb', work)).toBeNull();
+    } finally {
+      setEnv('PATH', savedPath);
+    }
   });
 });

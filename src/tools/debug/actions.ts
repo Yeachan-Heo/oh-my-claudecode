@@ -32,7 +32,6 @@ const RESULT_BYTES = 16 * 1024;
 const DEFAULT_TIMEOUT_SECONDS = 30;
 const MIN_TIMEOUT_SECONDS = 5;
 const MAX_TIMEOUT_SECONDS = 300;
-const TERMINATE_TIMEOUT_MS = 5_000;
 const STOP_EVENTS = ['stopped', 'terminated'];
 
 /** The text of a thrown error. The adapter's messages carry program-controlled text, so they are framed like the rest of the output. */
@@ -385,16 +384,10 @@ async function evaluate(args: DebugArgs): Promise<string> {
   return adapterText(body?.result ?? '', 'evaluate');
 }
 
+/** Ends the session. Its dispose sends the one disconnect: a launched program ends with it, an attached process keeps running. */
 async function terminate(): Promise<string> {
   const session = requireSession();
-  if (!session.client.isClosed) {
-    // Errors from the adapter while it is being shut down do not matter; the session is closed either way.
-    // A launched program ends with the session; an attached process was not started by the session and keeps running.
-    await session.client
-      .request('disconnect', { terminateDebuggee: session.mode === 'launched' }, TERMINATE_TIMEOUT_MS)
-      .catch(() => undefined);
-  }
-  endSession(session);
+  await endSession(session);
   return `Debug session ${session.id} terminated.`;
 }
 
@@ -404,17 +397,26 @@ function listSessions(): string {
   return `Session ${session.id} adapter=${session.adapter} state=${session.state}`;
 }
 
-async function sendSourceBreakpoints(session: DebugSession, path: string, limit: number): Promise<void> {
+/** Sends the breakpoints of one file. Returns a line per breakpoint the adapter did not verify, with its message. */
+async function sendSourceBreakpoints(session: DebugSession, path: string, limit: number): Promise<string[]> {
   const list = session.sourceBreakpoints.get(path) ?? [];
-  await session.client.request(
+  const body = (await session.client.request(
     'setBreakpoints',
     {
       source: { path },
       breakpoints: list.map((bp) => ({ line: bp.line, ...(bp.condition !== undefined ? { condition: bp.condition } : {}) })),
     },
     limit,
-  );
+  )) as { breakpoints?: Array<{ verified?: boolean; message?: string }> } | undefined;
   if (list.length === 0) session.sourceBreakpoints.delete(path);
+  const notes: string[] = [];
+  (body?.breakpoints ?? []).forEach((reply, index) => {
+    if (reply.verified === false && list[index] !== undefined) {
+      const message = reply.message !== undefined ? ` (${reportText(reply.message)})` : '';
+      notes.push(`line ${list[index].line}: not verified${message}`);
+    }
+  });
+  return notes;
 }
 
 async function sendFunctionBreakpoints(session: DebugSession, limit: number): Promise<void> {
@@ -432,6 +434,9 @@ async function sendFunctionBreakpoints(session: DebugSession, limit: number): Pr
 
 async function setBreakpoint(args: DebugArgs): Promise<string> {
   const session = requireSession();
+  if (args.condition !== undefined) {
+    requireCapability(session, 'supportsConditionalBreakpoints', 'conditional breakpoints');
+  }
   const limit = timeoutMs(args);
   const line = args.line;
   if (args.file !== undefined && line !== undefined) {
@@ -439,8 +444,9 @@ async function setBreakpoint(args: DebugArgs): Promise<string> {
     const list = (session.sourceBreakpoints.get(path) ?? []).filter((bp) => bp.line !== line);
     list.push({ line, ...(args.condition !== undefined ? { condition: args.condition } : {}) });
     session.sourceBreakpoints.set(path, list);
-    await sendSourceBreakpoints(session, path, limit);
-    return `Breakpoints in ${path}: lines ${list.map((bp) => bp.line).join(', ')}`;
+    const notes = await sendSourceBreakpoints(session, path, limit);
+    const summary = `Breakpoints in ${path}: lines ${list.map((bp) => bp.line).join(', ')}`;
+    return notes.length > 0 ? `${summary}\n${notes.join('\n')}` : summary;
   }
   const name = args.function;
   if (name !== undefined) {

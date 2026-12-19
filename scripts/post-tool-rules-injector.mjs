@@ -26,7 +26,6 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { directoryContextFor } from './post-tool-directory-context-injector.mjs';
-import { hashlineForRead } from './lib/hashline-state.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -142,9 +141,16 @@ async function main() {
 
     // Each part fails on its own: an error in one leaves the other part in place. The hashline tag line of a Read comes
     // first (OMC_HASHLINE=1); rules come next and the directory context gets the budget that the rules left.
-    const hashlineText = process.env.OMC_HASHLINE === '1' && toolName === 'Read'
-      ? hashlineForRead({ displayPath: rawPath, filePath })
-      : '';
+    let hashlineText = '';
+    if (process.env.OMC_HASHLINE === '1' && toolName === 'Read') {
+      // Loaded only with the switch on, so a broken library cannot stop the rules and the directory context.
+      try {
+        const { hashlineForRead } = await import('./lib/hashline-state.mjs');
+        hashlineText = hashlineForRead({ displayPath: rawPath, filePath });
+      } catch {
+        hashlineText = '';
+      }
+    }
     const budget = CONTEXT_LIMIT_CHARS - (hashlineText ? hashlineText.length + PART_SEPARATOR.length : 0);
     const rules = await rulesContextFor(args, budget).catch(() => null);
     const rulesText = rules?.text ?? '';
