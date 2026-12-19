@@ -1,0 +1,185 @@
+// Tests of skills/doc-sync/scripts/doc-sync-scan.mjs. The scan command reads git state and markdown files and prints JSON;
+// the pr-section command splices one section between markers in a PR body. Each case builds a throwaway repository and
+// runs the script in a child process, so no network and no GitHub CLI are needed.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+
+const SCRIPT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'doc-sync', 'scripts', 'doc-sync-scan.mjs');
+const START = '<!-- omc-doc-sync:start -->';
+const END = '<!-- omc-doc-sync:end -->';
+
+type ScanDoc = {
+  path: string;
+  dirty: boolean;
+  risky_sections: string[];
+  stale: Array<{ kind: string; old: string; new: string | null }>;
+};
+type ScanResult = { base: string; diff_stat: string; capped: boolean; docs: ScanDoc[] };
+
+const dirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'doc-sync-'));
+  dirs.push(dir);
+  return dir;
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync(
+    'git',
+    ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args],
+    { cwd, encoding: 'utf8' },
+  );
+}
+
+function write(cwd: string, rel: string, text: string): void {
+  mkdirSync(dirname(join(cwd, rel)), { recursive: true });
+  writeFileSync(join(cwd, rel), text);
+}
+
+const README = [
+  '# Demo',
+  '',
+  'Entry point: `src/old.ts`. Current version v1.2.3.',
+  '',
+  '## Security',
+  '',
+  'Report issues privately.',
+  '',
+].join('\n');
+
+// main has the old layout at 1.2.3; the feature branch renames src/old.ts to src/new.ts and bumps the version to 1.3.0.
+function makeRepo(): string {
+  const cwd = tempDir();
+  git(cwd, ['init', '-q', '-b', 'main']);
+  write(cwd, 'README.md', README);
+  write(cwd, 'package.json', `${JSON.stringify({ name: 'demo', version: '1.2.3' }, null, 2)}\n`);
+  write(cwd, 'src/old.ts', 'export const value = 1;\n');
+  git(cwd, ['add', '-A']);
+  git(cwd, ['commit', '-q', '-m', 'base']);
+  git(cwd, ['checkout', '-q', '-b', 'feature']);
+  git(cwd, ['mv', 'src/old.ts', 'src/new.ts']);
+  write(cwd, 'package.json', `${JSON.stringify({ name: 'demo', version: '1.3.0' }, null, 2)}\n`);
+  git(cwd, ['add', '-A']);
+  git(cwd, ['commit', '-q', '-m', 'ship']);
+  return cwd;
+}
+
+function run(cwd: string, args: string[]) {
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd, encoding: 'utf8' });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+function scan(cwd: string, extra: string[] = []): ScanResult {
+  const r = run(cwd, ['scan', ...extra]);
+  expect(r.status, r.stderr).toBe(0);
+  return JSON.parse(r.stdout) as ScanResult;
+}
+
+describe('doc-sync scan', () => {
+  it('reports the stale path and version, the risky Security heading, and a clean README on a feature branch', () => {
+    const result = scan(makeRepo());
+    const readme = result.docs.find((d) => d.path === 'README.md');
+    expect(readme).toBeDefined();
+    expect(readme!.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+    expect(readme!.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.3.0' });
+    expect(readme!.risky_sections).toContain('Security');
+    expect(readme!.dirty).toBe(false);
+    expect(result.capped).toBe(false);
+  });
+
+  it('marks a README with an unstaged edit as dirty', () => {
+    const cwd = makeRepo();
+    appendFileSync(join(cwd, 'README.md'), '\nUnreviewed local note.\n');
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.dirty).toBe(true);
+  });
+
+  it('caps the document list at 30 files and reports capped', () => {
+    const cwd = makeRepo();
+    for (let i = 0; i < 31; i++) write(cwd, `note-${String(i).padStart(2, '0')}.md`, '# Note\n');
+    const result = scan(cwd);
+    expect(result.capped).toBe(true);
+    expect(result.docs).toHaveLength(30);
+  });
+
+  it('uses HEAD~1 as the comparison base when the current branch is main', () => {
+    const cwd = makeRepo();
+    git(cwd, ['checkout', '-q', 'main']);
+    git(cwd, ['merge', '-q', '--ff-only', 'feature']);
+    const result = scan(cwd);
+    expect(result.base).toBe(git(cwd, ['rev-parse', 'HEAD~1']).trim());
+    const readme = result.docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('exits 1 when there is no main, no master, and no remote to compare with', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'trunk']);
+    write(cwd, 'README.md', README);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'only']);
+    const r = run(cwd, ['scan']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('no comparison base');
+  });
+
+  it('exits 1 on an unknown option', () => {
+    const r = run(makeRepo(), ['scan', '--bogus']);
+    expect(r.status).toBe(1);
+  });
+});
+
+describe('doc-sync pr-section', () => {
+  it('gives the same body when run twice and keeps a single marker pair', () => {
+    const cwd = tempDir();
+    write(cwd, 'body.md', '## Summary\n\nChanges the entry point.\n');
+    write(cwd, 'section.md', '## Documentation sync\n\nREADME points to src/new.ts.\n');
+
+    const first = run(cwd, ['pr-section', '--body-file', 'body.md', '--section-file', 'section.md']);
+    expect(first.status, first.stderr).toBe(0);
+    write(cwd, 'body-after-first.md', first.stdout);
+
+    const second = run(cwd, ['pr-section', '--body-file', 'body-after-first.md', '--section-file', 'section.md']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(second.stdout).toBe(first.stdout);
+    expect(first.stdout.split(START)).toHaveLength(2);
+    expect(first.stdout.split(END)).toHaveLength(2);
+    expect(first.stdout).toContain('README points to src/new.ts.');
+  });
+
+  it('replaces the text between an existing marker pair', () => {
+    const cwd = tempDir();
+    write(cwd, 'body.md', `Intro\n\n${START}\nold text\n${END}\n\nOutro\n`);
+    write(cwd, 'section.md', 'new text\n');
+    const r = run(cwd, ['pr-section', '--body-file', 'body.md', '--section-file', 'section.md']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe(`Intro\n\n${START}\nnew text\n${END}\n\nOutro\n`);
+  });
+
+  it('exits 1 when the body has duplicated marker pairs', () => {
+    const cwd = tempDir();
+    write(cwd, 'body.md', `${START}\na\n${END}\n${START}\nb\n${END}\n`);
+    write(cwd, 'section.md', 'text\n');
+    const r = run(cwd, ['pr-section', '--body-file', 'body.md', '--section-file', 'section.md']);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('incomplete or duplicated');
+  });
+
+  it('exits 1 when the section itself carries a marker', () => {
+    const cwd = tempDir();
+    write(cwd, 'body.md', '## Summary\n');
+    write(cwd, 'section.md', `${START}\n`);
+    const r = run(cwd, ['pr-section', '--body-file', 'body.md', '--section-file', 'section.md']);
+    expect(r.status).toBe(1);
+    expect(readFileSync(join(cwd, 'body.md'), 'utf8')).toBe('## Summary\n');
+  });
+});
