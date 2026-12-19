@@ -2,6 +2,24 @@ import { describe, expect, it } from 'vitest';
 
 import { parseRuleFrontmatter } from './parser.js';
 
+// An unquoted condition that is a YAML flow array or a block scalar is not a regex: it is marked invalid, so the rule is skipped.
+describe('parseRuleFrontmatter condition values', () => {
+  it('marks an unquoted flow array as an invalid field', () => {
+    expect(parseRuleFrontmatter('---\ncondition: ["git push --force", "rm -rf"]\n---\nbody').metadata.invalidFields).toEqual(['condition']);
+  });
+
+  it('marks a block scalar indicator (| > |- >-) as an invalid field', () => {
+    for (const indicator of ['|', '>', '|-', '>-']) {
+      expect(parseRuleFrontmatter(`---\ncondition: ${indicator}\n  git push\n---\nbody`).metadata.invalidFields).toEqual(['condition']);
+    }
+  });
+
+  it('takes a quoted pattern that starts with [ or | literally, with no invalid field', () => {
+    expect(parseRuleFrontmatter('---\ncondition: "[ab]"\n---\nbody').metadata).toEqual({ condition: '[ab]' });
+    expect(parseRuleFrontmatter("---\ncondition: '|'\n---\nbody").metadata).toEqual({ condition: '|' });
+  });
+});
+
 // Rule files authored on Windows use CRLF line endings. The frontmatter
 // delimiter regex tolerates `\r`, but the multi-line array branch matches
 // items with `/^\s+-\s*(.*)$/`, and JS `.`/`$` do not span a trailing `\r`.
@@ -172,5 +190,49 @@ describe('parseRuleFrontmatter trailing comments', () => {
     expect(parse('globs:\n  - "docs/ #notes/**" # docs').globs).toEqual([
       'docs/ #notes/**',
     ]);
+  });
+});
+
+describe('parseRuleFrontmatter content conditions', () => {
+  const parse = (yaml: string) => parseRuleFrontmatter(`---\n${yaml}\n---\nbody`).metadata;
+
+  it('takes an unquoted or single-quoted condition literally', () => {
+    expect(parse("condition: 'rm\\s+-rf'").condition).toBe('rm\\s+-rf');
+    expect(parse('condition: rm\\s+-rf').condition).toBe('rm\\s+-rf');
+  });
+
+  it('unescapes only backslash and quote in a double-quoted condition', () => {
+    expect(parse('condition: "rm\\\\s+-rf"').condition).toBe('rm\\s+-rf');
+    expect(parse('condition: "say \\"hi\\""').condition).toBe('say "hi"');
+  });
+
+  it('does not split a condition on commas', () => {
+    expect(parse('condition: "a{1,3}, b"').condition).toBe('a{1,3}, b');
+  });
+
+  it('keeps a " #" inside quotes and drops it outside them', () => {
+    expect(parse('condition: "foo #bar"').condition).toBe('foo #bar');
+    expect(parse('condition: foo #note').condition).toBe('foo');
+  });
+
+  it('reads a list of patterns written as dash lines', () => {
+    expect(parse('condition:\n  - "git push"\n  - rm\\s+-rf').condition).toEqual(['git push', 'rm\\s+-rf']);
+  });
+
+  it('parses on, action, repeat, tools and conditionFlags', () => {
+    const metadata = parse('on: tool-output\naction: deny\nrepeat: always\ntools: [Bash, Write]\nconditionFlags: ms');
+    expect(metadata).toMatchObject({ on: 'tool-output', action: 'deny', repeat: 'always', tools: ['Bash', 'Write'], conditionFlags: 'ms' });
+  });
+
+  it('marks an enum or flag value that is not allowed as invalid, and keeps no value for it', () => {
+    const metadata = parse('on: sometimes\naction: block\nconditionFlags: g');
+    expect(metadata.invalidFields).toEqual(['on', 'action', 'conditionFlags']);
+    expect(metadata.on).toBeUndefined();
+    expect(metadata.action).toBeUndefined();
+    expect(metadata.conditionFlags).toBeUndefined();
+  });
+
+  it('leaves the metadata of a path rule without content keys unchanged', () => {
+    expect(parse('globs: "*.ts"\nalwaysApply: false')).toEqual({ globs: '*.ts', alwaysApply: false });
   });
 });
