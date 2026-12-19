@@ -74,14 +74,22 @@ function parseSource(text: string, options: SessionImportOptions): ParsedImport 
  */
 export function importSessionFile(sourcePath: string, options: SessionImportOptions): SessionImportResult {
   if (!existsSync(sourcePath)) throw new SessionImportError('source_not_found', `No such file: ${basename(sourcePath)}`);
-  const size = statSync(sourcePath).size;
+  const stat = statSync(sourcePath);
+  if (!stat.isFile()) throw new SessionImportError('unreadable_source', `Not a file: ${basename(sourcePath)}`);
+  const size = stat.size;
   if (size > SOURCE_MAX_BYTES) {
     throw new SessionImportError(
       'content_too_large',
       `The source is ${size} bytes; the import limit is ${SOURCE_MAX_BYTES / (1024 * 1024)} MiB. Export a shorter session or trim the file.`,
     );
   }
-  const bytes = readFileSync(sourcePath);
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(sourcePath);
+  } catch (error) {
+    const reason = (error as NodeJS.ErrnoException).code ?? 'read error';
+    throw new SessionImportError('unreadable_source', `Cannot read ${basename(sourcePath)}: ${reason}`);
+  }
   const sourceSha256 = sha256(bytes);
   const parsed = parseSource(bytes.toString('utf8'), options);
   const { conversation } = parsed;
