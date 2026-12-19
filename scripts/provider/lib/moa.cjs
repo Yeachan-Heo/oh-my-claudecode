@@ -11,7 +11,7 @@ const { createHash } = require('node:crypto');
 const PRESET_NAME = /^[a-z0-9-]+$/;
 const FANOUT_EVERY = /^every_n:[1-9][0-9]*$/;
 const SECTION_KEYS = ['presets'];
-const PRESET_KEYS = ['reference_models', 'aggregator', 'fanout', 'reference_temperature', 'aggregator_temperature', 'enabled'];
+const PRESET_KEYS = ['reference_models', 'aggregator', 'fanout', 'reference_temperature', 'reference_max_tokens', 'aggregator_temperature', 'enabled'];
 const SLOT_KEYS = ['model', 'profile'];
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -26,6 +26,13 @@ function unknownKeys(value, allowed, path, fail) {
 function temperature(value, path, fail) {
   if (value === undefined) return null;
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 2) fail(path, 'a number from 0 to 2');
+  return value;
+}
+
+// Output limit of the reference calls. Without it a reference gets the client's max_tokens.
+function maxTokens(value, path, fail) {
+  if (value === undefined) return null;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) fail(path, 'a whole number of 1 or more');
   return value;
 }
 
@@ -65,6 +72,7 @@ function normalizePreset(name, raw, path, fail) {
     aggregator: { model: nonEmpty(raw.aggregator.model) },
     fanout: fanoutOf(raw.fanout),
     reference_temperature: temperature(raw.reference_temperature, `${path}.reference_temperature`, fail),
+    reference_max_tokens: maxTokens(raw.reference_max_tokens, `${path}.reference_max_tokens`, fail),
     aggregator_temperature: temperature(raw.aggregator_temperature, `${path}.aggregator_temperature`, fail),
     enabled: raw.enabled ?? true,
   };
@@ -99,7 +107,7 @@ function describePresets(profile, env = process.env) {
   return {
     enabled,
     presets,
-    warning: 'Each request to a moa preset is billed by the aggregator provider for the whole loop: the reference calls and the aggregator call.',
+    warning: 'Each request to a moa preset is billed by the provider of each model it calls: the aggregator provider for the aggregator call, and the provider of each reference profile for its reference call. Each reference receives the user and assistant text of the conversation.',
   };
 }
 
@@ -162,16 +170,39 @@ function runsReferences(fanout, count, messages) {
   return !lastUserIsToolResult(messages); // user_turn
 }
 
-// Body of a reference call: user and assistant messages reduced to their text, no tools, no system, not streamed.
-function referenceBody(body, reference, temperature) {
+// Longest text kept for one tool call or tool result in a reference message. A longer one is cut and marked.
+const REFERENCE_BLOCK_CAP = 2000;
+
+const capped = (text) => (text.length > REFERENCE_BLOCK_CAP ? `${text.slice(0, REFERENCE_BLOCK_CAP)} [cut]` : text);
+
+// A content block as text for a reference message. A tool call and a tool result keep their name and text, so a reference
+// sees what the turn did and what it found.
+function blockText(block) {
+  if (!block || typeof block !== 'object') return '';
+  if (block.type === 'text' && typeof block.text === 'string') return block.text;
+  if (block.type === 'tool_use') return capped(`[tool call ${block.name}: ${JSON.stringify(block.input ?? {})}]`);
+  if (block.type === 'tool_result') return capped(`[tool result: ${textOf(block.content) || '(no text)'}]`);
+  return '';
+}
+
+// Body of a reference call: user and assistant messages as text (tool calls and results included, capped), no tools, no system,
+// not streamed. Consecutive messages of one role are joined, and the call ends on a user message: a trailing assistant message
+// would be read as a prefill.
+function referenceBody(body, reference, preset) {
   const messages = [];
   for (const message of body.messages ?? []) {
     if (message.role !== 'user' && message.role !== 'assistant') continue;
-    const text = textOf(message.content);
-    if (text !== '') messages.push({ role: message.role, content: text });
+    const blocks = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : Array.isArray(message.content) ? message.content : [];
+    const text = blocks.map(blockText).filter((part) => part !== '').join('\n');
+    if (text === '') continue;
+    const last = messages.at(-1);
+    if (last && last.role === message.role) last.content += `\n\n${text}`;
+    else messages.push({ role: message.role, content: text });
   }
-  const out = { model: reference.model, max_tokens: body.max_tokens, messages, stream: false };
-  if (temperature !== null) out.temperature = temperature;
+  while (messages.length > 0 && messages.at(-1).role !== 'user') messages.pop();
+  while (messages.length > 0 && messages[0].role !== 'user') messages.shift();
+  const out = { model: reference.model, max_tokens: preset.reference_max_tokens ?? body.max_tokens, messages, stream: false };
+  if (preset.reference_temperature !== null) out.temperature = preset.reference_temperature;
   return out;
 }
 

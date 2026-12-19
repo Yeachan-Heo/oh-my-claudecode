@@ -25,18 +25,19 @@ locked, so agents may speak at once. The room is **read-only** in effect: agents
 decide how the merge should go. Nobody commits, merges, or pushes inside the
 room. Real git work happens afterwards, through `ultragoal` or `execute`.
 
-Resolve the script path once and paste the absolute path into every brief:
+Resolve the script and the playbook paths once and paste the absolute paths into every brief:
 
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/standup" "${OMC_PLUGIN_ROOT:-}/skills/standup"; do [ -f "$H/scripts/standup.mjs" ] && break; H=; done; [ -n "$H" ] || exit 1
 echo "$H/scripts/standup.mjs"
+echo "$H/agent-brief.md"
 ```
 
 The first candidate is the skill directory when the host substitutes it. Marketplace
 installs keep this body as a file, where it does not, so the lookup falls back to the
 plugin root.
 
-Spawned agents do not inherit `CLAUDE_SKILL_DIR`, so the absolute path must go
+Spawned agents do not inherit `CLAUDE_SKILL_DIR`, so the absolute paths must go
 into each brief.
 
 ## 1. Fill the room
@@ -60,6 +61,12 @@ Two ways, mixable:
 
 Zero or one candidate is not a standup. Say so, offer to widen the selection,
 and stop. Otherwise echo the roster back to confirm before you start.
+
+Name the base branch once, the integration branch every branch is cut from. Take it
+from `git symbolic-ref refs/remotes/origin/HEAD` (it prints `refs/remotes/origin/<name>`;
+the base is `origin/<name>`), or from the user when that fails. Use it as `<base>` in
+every brief and in the state commands below. A hard-coded `main` would count every
+commit the base has and the branch does not as the branch's own change.
 
 ## 2. Open the room
 
@@ -93,14 +100,15 @@ Each brief must contain:
 - the role: "You are `<branch>` (a PR is `pr-<number>`) in a standup room";
 - the absolute worktree path, to run `cd "<path>"` before any git command;
 - the absolute script path, so the agent can call `read`, `post`, and `agree`;
-- the reference to the playbook: "Read `<skill-dir>/agent-brief.md` and follow it";
+- the base branch `<base>`, which the branch is cut from;
+- the reference to the playbook: "Read `<absolute path of agent-brief.md>` and follow it";
 - one question for this round, and "speak once, then return".
 
 The room needs write access. `post` and `agree` write the room file, so the spawned agent must be allowed to run `node`. The explore subagent's own prompt is read-only, and with the documented opt-in `OMC_ROLE_BASH_GUARD=deny` the default role map gives it the `readonly` profile, which refuses `node`. Under that setting every `post` and `agree` of that agent is refused and the room records nothing from it. After each round, run `read` yourself. For an agent that answered in text without posting, post its answer for it under your own name, quoted and marked as relayed, or re-ask it. Never post as another branch.
 
 **Round 1 (introductions).** Each agent catches up with `read`, gathers its
-state (`git log --oneline origin/main..HEAD`, `git status --short`,
-`git diff --stat origin/main...HEAD`; a PR uses `gh pr view` and `gh pr diff`),
+state (`git log --oneline <base>..HEAD`, `git status --short`,
+`git diff --stat <base>...HEAD`; a PR uses `gh pr view` and `gh pr diff`),
 and posts one turn: its branch, its real state, and how it should fold in.
 
 **Reconcile.** After they return, run `read` and list the open items: overlaps,

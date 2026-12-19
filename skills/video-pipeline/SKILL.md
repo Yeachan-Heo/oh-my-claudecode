@@ -56,9 +56,8 @@ Exit code 1 lists the missing names as `missing env: NAME`, `missing bin: NAME` 
 Start one team for the current phase. Each worker gets one numbered line of the launch text as its whole task, so every line names the worker's role, the brief, the role file and the output files. Every line is numbered, and `N` is the number of lines. Use `--json` so the reply carries the team name:
 
 ```bash
-OMC_TEAM_WORKER_ENV_PASSTHROUGH=NAME1,NAME2 omc team 3:claude:executor --json "1. Renderer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/renderer.md. Produce .omc/video/<slug>/scenes/scene-01/clip.mp4. Write only to .omc/video/<slug>/.
-2. Renderer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/renderer.md. Produce .omc/video/<slug>/scenes/scene-02/clip.mp4. Write only to .omc/video/<slug>/.
-3. Writer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/writer.md. Produce .omc/video/<slug>/script.md. Write only to .omc/video/<slug>/."
+OMC_TEAM_WORKER_ENV_PASSTHROUGH=NAME1,NAME2 omc team 2:claude:executor --json "1. Writer role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/writer.md. Produce .omc/video/<slug>/script.md. Write only to .omc/video/<slug>/.
+2. Storyboarder role. Read .omc/video/<slug>/brief.md and .omc/video/<slug>/roles/storyboarder.md. Produce .omc/video/<slug>/storyboard.md. Write only to .omc/video/<slug>/."
 ```
 
 Do not add `--no-decompose`: it gives every worker the whole launch text instead of its line. The start splits the numbered lines into one scope per worker, and it refuses a count that does not match `N`.
@@ -75,7 +74,7 @@ A worker exits after its task, so a task added to a running team has no worker t
 2. Shut the team down with `omc team shutdown <teamName from step 5>`.
 3. Start the next team with the numbered lines of the next phase (step 5). Its lines read the files the earlier phase wrote.
 
-For example, phase 1 renders the clips, and phase 2 is the editor, whose line reads `.omc/video/<slug>/scenes/*/clip.mp4`. Use the smallest number of phases that still runs in parallel within each one.
+Order the phases as pre-production (writer, storyboarder, visual-designer, music-supervisor), then render and audio, then mix, edit, captions, masterer and reviewer. A renderer needs `script.md` and the storyboard, so it starts in a phase after the writer's. A renderer line lists every scene it owns as output files, so one worker renders several scenes and each scene is still made once. For example, phase 2 renders the clips with one line per renderer, and phase 3 is the editor, whose line reads `.omc/video/<slug>/scenes/*/clip.mp4`. Use the smallest number of phases that still runs in parallel within each one.
 
 If a task fails, or stays `in_progress` after its worker has exited, stop, report it to the user, and do not start the next phase. This phased flow is built from the start path above but has not been run end to end on a live team: check the first phase's task list before starting the second.
 

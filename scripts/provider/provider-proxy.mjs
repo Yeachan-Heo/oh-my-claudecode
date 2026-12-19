@@ -357,6 +357,8 @@ function resolveMoaTargets(profile, env) {
   const targets = new Map();
   if (!profile || env.OMC_MOA !== '1') return targets;
   for (const preset of Object.values(profile.moa.presets)) {
+    // A disabled preset is never asked, so its reference profiles are not read and need no key.
+    if (!preset.enabled) continue;
     for (const slot of preset.reference_models) {
       if (!slot.profile || targets.has(slot.profile)) continue;
       let other;
@@ -1024,7 +1026,7 @@ function startServer(opts, auth, clientToken, onReady) {
   async function referenceAdvice(req, parsed, preset, signal) {
     const calls = preset.reference_models.map((slot) => {
       const target = slot.profile ? opts.moaTargets.get(slot.profile) : { upstream: opts.upstream, key: keyOutsidePool(req) };
-      return askReference(req, moa.referenceBody(parsed, slot, preset.reference_temperature), slot, target, signal);
+      return askReference(req, moa.referenceBody(parsed, slot, preset), slot, target, signal);
     });
     const outcomes = await Promise.all(calls);
     counters.moa_reference_calls += outcomes.length;

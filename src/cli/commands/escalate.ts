@@ -83,7 +83,8 @@ async function create(message: string | undefined, options: CreateOptions): Prom
     delivery = deliveryLine(routePlatforms, await routeEscalation(record));
   }
 
-  if (options.json) return printJson(record);
+  // The JSON carries the same delivery line as the text output; null when nothing was stored or sent.
+  if (options.json) return printJson({ ...record, delivery });
   console.log(`${options.dryRun ? "Would record" : "Recorded"} ${record.id} (${record.severity}): ${record.message}`);
   if (delivery !== null) console.log(delivery);
 }

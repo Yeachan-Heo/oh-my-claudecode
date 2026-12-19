@@ -225,8 +225,7 @@ describe('video-pipeline requirement check', () => {
     const launch = /omc team \d+:claude:executor --json "([^"]*)"/.exec(start);
 
     expect(launch).not.toBeNull();
-    expect(launch![1]).not.toContain('Writer role');
-    expect(launch![1]).not.toContain('Renderer role');
+    expect(launch![1].includes('Writer role') && launch![1].includes('Renderer role')).toBe(false);
   });
 
   it('states the phase order in step 6 and says a renderer line lists every scene it owns', () => {

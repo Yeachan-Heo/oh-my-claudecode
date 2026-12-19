@@ -144,7 +144,7 @@ function sleep(ms) {
 
 // ---------------------------------------------------------------------- lock
 // mkdir is the atomic primitive. A lock directory older than LOCK_STALE_MS is
-// moved aside by rename, so only one racer can claim a given stale lock.
+// removed by the one process that holds the takeover directory (see takeOverStaleLock).
 async function acquireLock(lock) {
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
@@ -161,35 +161,43 @@ async function acquireLock(lock) {
   }
 }
 
-// Returns true when the lock vanished or was moved aside, so acquisition may
-// retry at once. Returns false when the lock is fresh and must be waited for.
-async function takeOverStaleLock(lock) {
-  let ageMs;
+// Milliseconds since the path was last modified, or null when it does not exist.
+async function ageOf(path) {
   try {
-    ageMs = Date.now() - (await stat(lock)).mtimeMs;
+    return Date.now() - (await stat(path)).mtimeMs;
   } catch {
-    return true;
+    return null;
   }
-  if (ageMs < LOCK_STALE_MS) return false;
+}
 
-  const aside = `${lock}.stale-${process.pid}-${randomBytes(4).toString("hex")}`;
+// Returns true when the lock vanished or was removed, so acquisition may retry at once. Returns false when the lock is fresh,
+// or another process is taking a stale lock over, and must be waited for.
+// The takeover runs under a second directory, `<lock>.takeover`, which only one process can create at a time. The holder of
+// it checks the lock's age itself and removes the lock only while it is still stale, so a fresh lock is never moved, and two
+// processes never take the same stale lock. The lock is an empty directory, so rmdir refuses to remove one that is being written.
+async function takeOverStaleLock(lock) {
+  const takeover = `${lock}.takeover`;
   try {
-    await rename(lock, aside);
-  } catch {
-    return true;
-  }
-  // Another writer may have re-created the lock between stat and rename. A
-  // fresh directory was a live lock: put it back if the lock path is still free.
-  const movedMs = await stat(aside).then(
-    (s) => s.mtimeMs,
-    () => 0,
-  );
-  if (Date.now() - movedMs < LOCK_STALE_MS) {
-    await rename(aside, lock).catch(() => rmdir(aside).catch(() => {}));
+    await mkdir(takeover);
+  } catch (err) {
+    if (err.code !== "EEXIST") throw err;
+    // A takeover older than the stale threshold belongs to a process that died inside it: clear it and try again.
+    const takeoverAge = await ageOf(takeover);
+    if (takeoverAge !== null && takeoverAge >= LOCK_STALE_MS) await rmdir(takeover).catch(() => {});
     return false;
   }
-  await rmdir(aside).catch(() => {});
-  return true;
+  try {
+    const ageMs = await ageOf(lock);
+    if (ageMs === null) return true;
+    if (ageMs < LOCK_STALE_MS) return false;
+    await rmdir(lock);
+    return true;
+  } catch (err) {
+    // Gone meanwhile: retry at once. Written to meanwhile (not empty): a live holder, so wait.
+    return err.code === "ENOENT";
+  } finally {
+    await rmdir(takeover).catch(() => {});
+  }
 }
 
 async function withLock(file, fn) {
@@ -353,7 +361,8 @@ function worktreeActivityMs(path) {
   let last = 0;
   const sec = run("git", ["-C", path, "log", "-1", "--format=%ct"]);
   if (sec && sec.trim()) last = Math.max(last, Number(sec.trim()) * 1000);
-  const out = run("git", ["-C", path, "status", "--porcelain"]);
+  // --no-optional-locks: the status refresh would take the worktree's index.lock, which a branch agent's git add or commit needs.
+  const out = run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain"]);
   if (out === null) return last;
   for (const line of out.split("\n")) {
     if (!line.trim()) continue;

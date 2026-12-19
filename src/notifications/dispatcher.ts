@@ -433,6 +433,69 @@ export async function sendDiscordBot(
   }
 }
 
+interface TelegramPost {
+  result: NotificationResult;
+  status?: number;
+  description?: string;
+}
+
+// One sendMessage call. The answer carries the HTTP status and Telegram's error description, for the caller to decide on a retry.
+function postTelegram(botToken: string, message: Record<string, unknown>): Promise<TelegramPost> {
+  const body = JSON.stringify(message);
+  return new Promise<TelegramPost>((resolve) => {
+    const req = httpsRequest(
+      telegramRequestOptions(Buffer.byteLength(body), botToken),
+      (res) => {
+        // Collect response chunks to parse message_id
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf-8");
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            // Parse response to extract message_id
+            let messageId: string | undefined;
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed?.result?.message_id !== undefined) {
+                messageId = String(parsed.result.message_id);
+              }
+            } catch {
+              // Non-fatal: message was sent, we just can't track it
+            }
+            resolve({ result: { platform: "telegram", success: true, messageId } });
+          } else {
+            let description: string | undefined;
+            try {
+              const parsed = JSON.parse(text);
+              if (typeof parsed?.description === "string") description = parsed.description;
+            } catch {
+              // Non-JSON error body: no description
+            }
+            resolve({
+              result: { platform: "telegram", success: false, error: `HTTP ${res.statusCode}` },
+              status: res.statusCode,
+              description,
+            });
+          }
+        });
+      },
+    );
+
+    req.on("error", (e) => {
+      resolve({ result: { platform: "telegram", success: false, error: e.message } });
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({
+        result: { platform: "telegram", success: false, error: "Request timeout" },
+      });
+    });
+
+    req.write(body);
+    req.end();
+  });
+}
+
 /**
  * Send notification via Telegram bot API.
  * Uses native https module with IPv4 to avoid fetch/undici IPv6 connectivity issues.
@@ -454,60 +517,15 @@ export async function sendTelegram(
   }
 
   try {
-    const body = JSON.stringify({
-      chat_id: config.chatId,
-      text: payload.message,
-      parse_mode: config.parseMode || "Markdown",
-    });
-
-    const result = await new Promise<NotificationResult>((resolve) => {
-      const req = httpsRequest(
-        telegramRequestOptions(Buffer.byteLength(body), config.botToken),
-        (res) => {
-          // Collect response chunks to parse message_id
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => chunks.push(chunk));
-          res.on("end", () => {
-            if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-              // Parse response to extract message_id
-              let messageId: string | undefined;
-              try {
-                const body = JSON.parse(Buffer.concat(chunks).toString("utf-8"));
-                if (body?.result?.message_id !== undefined) {
-                  messageId = String(body.result.message_id);
-                }
-              } catch {
-                // Non-fatal: message was sent, we just can't track it
-              }
-              resolve({ platform: "telegram", success: true, messageId });
-            } else {
-              resolve({
-                platform: "telegram",
-                success: false,
-                error: `HTTP ${res.statusCode}`,
-              });
-            }
-          });
-        },
-      );
-
-      req.on("error", (e) => {
-        resolve({ platform: "telegram", success: false, error: e.message });
-      });
-      req.on("timeout", () => {
-        req.destroy();
-        resolve({
-          platform: "telegram",
-          success: false,
-          error: "Request timeout",
-        });
-      });
-
-      req.write(body);
-      req.end();
-    });
-
-    return result;
+    const parseMode = config.parseMode || "Markdown";
+    const message = { chat_id: config.chatId, text: payload.message };
+    let sent = await postTelegram(config.botToken, { ...message, parse_mode: parseMode });
+    // Telegram refuses Markdown it cannot parse (an unpaired _, * or backtick) with HTTP 400. The same text is then sent once
+    // as plain text, so the user still gets the message.
+    if (sent.status === 400 && /can't parse entities/i.test(sent.description ?? "")) {
+      sent = await postTelegram(config.botToken, message);
+    }
+    return sent.result;
   } catch (error) {
     return {
       platform: "telegram",

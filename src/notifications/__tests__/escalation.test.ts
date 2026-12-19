@@ -444,7 +444,8 @@ describe("escalate: stale re-escalation", () => {
         closed_at: null,
       },
     ]);
-    const newer = new Date().toISOString();
+    // Another run raised the entry an hour later than this one: the raise time differs, so the undo must leave it alone.
+    const newer = new Date(Date.now() + HOUR_MS).toISOString();
     fetchMock.mockImplementationOnce(async () => {
       writeStore(file, [{ ...readStore(file)[0], severity: "CRITICAL", reescalation_count: 2, last_escalated_at: newer }]);
       return { ok: false, status: 500 };

@@ -530,16 +530,17 @@ The presets are the `moa` object of a profile in the profile file:
 
 - `presets`: object of presets. A preset name is lower case letters, digits and `-`; the request model id is `claude-moa-<name>`.
 - `default_preset` is not a field of this section: a profile that names it is refused as an unknown field, exit code 2.
-- `reference_models`: non-empty array of `{ model, profile? }`. `profile` names another defined profile; that reference is called with the base URL and key of that profile. The reference profile must exist, or the profile file is refused.
+- `reference_models`: non-empty array of `{ model, profile? }`. `profile` names another defined profile; that reference is called with the base URL and key of that profile. The name is checked when the profile file's selected profile is loaded: a reference naming a profile the file does not define refuses that selected profile, and only that one. A disabled preset's reference profiles are not read, so they need no key; a missing key of an enabled reference profile stops the proxy at start with exit code 2, and the message names the profile.
 - `aggregator`: `{ model }`, the model that writes the answer.
 - `fanout`: `user_turn` (default), `per_iteration` or `every_n:N` with `N` a whole number of 1 or more. Any other value is read as `user_turn`.
 - `reference_temperature`, `aggregator_temperature`: numbers from 0 to 2, optional.
+- `reference_max_tokens`: whole number of 1 or more, optional. The output limit of the reference calls. Without it a reference call gets the client request's `max_tokens`, which Claude Code sets high; set it for a reference whose provider has a lower limit or when short advice is wanted.
 - `enabled`: `true` (default) or `false`. A disabled preset is listed as disabled and is not offered in the model list.
 - An unknown field inside `moa` is an error that names the field, exit code 2. The warning rule for other profile fields does not apply to it.
 
 ### What a request does
 
-- The reference models get the user and assistant messages reduced to their text, with no tools, no system prompt and no streaming. Their answers are joined into one `<moa-advice>` block.
+- The reference models get the user and assistant messages as text, with no tools, no system prompt and no streaming. A tool call is sent as its name and input, and a tool result as its text; each is cut at 2000 characters. Consecutive messages of one role are joined, and a trailing assistant message is dropped, so every reference call ends on a user message. Their answers are joined into one `<moa-advice>` block.
 - The aggregator gets the client's request with its model replaced, its tools and system prompt unchanged, and the advice block appended to the last user message.
 - `user_turn` runs the references on the first request of a user turn, not on the tool-result requests that follow it in that turn. `per_iteration` runs them on every request. `every_n:N` runs them on requests 1, N+1, 2N+1 and so on within a turn.
 - The advice is kept per session (header `x-claude-code-session-id`), per agent (`x-claude-code-agent-id`), per preset and per turn. Two sessions that open with the same text never share advice. A request without a session header shares nothing with other requests, so with `user_turn` its tool-result requests reach the aggregator without advice.
@@ -553,7 +554,7 @@ Without the account pool, the references and the aggregator use the one key of t
 
 ### Billing
 
-Each request to a mixture-of-agents preset is billed by the aggregator provider for the whole loop: the reference calls and the aggregator call. A `per_iteration` preset with several references multiplies that cost by the number of requests of the turn.
+Each request to a mixture-of-agents preset is billed by the provider of each model it calls: the aggregator's provider for the aggregator call, and, for each reference, the provider of that reference's profile (the selected profile when the reference names none). A reference with `profile` is sent to that profile's base URL with its key, so its provider bills it and receives the conversation text. Each reference receives the user and assistant text of the conversation, so a reference profile on another provider is a second recipient of that text. A `per_iteration` preset with several references multiplies that cost by the number of requests of the turn.
 
 ### Listing
 
