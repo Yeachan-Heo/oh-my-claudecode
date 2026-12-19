@@ -330,7 +330,8 @@ async function tailJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promi
       for (const record of batch.records) write(`${JSON.stringify(record)}\n`);
       if (batch.records.length > 0) cursor = batch.records[batch.records.length - 1].seq;
       if (!options.follow || stdinEnded) return { code: 0, stdout: '' };
-      await new Promise((resolve) => setTimeout(resolve, FOLLOW_MS));
+      // A batch that filled the limit may have more behind it: the next read is at once. Only a short batch waits for the next change.
+      if (batch.records.length < limit) await new Promise((resolve) => setTimeout(resolve, FOLLOW_MS));
     }
   } finally {
     if (stdin) {

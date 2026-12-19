@@ -5,7 +5,7 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { readJournal } from '../../scripts/lib/jev-task-list.mjs';
+import { journalHead, readJournal } from '../../scripts/lib/jev-task-list.mjs';
 
 const HOST = '127.0.0.1';
 const LIMIT_DEFAULT = 1000;
@@ -44,10 +44,20 @@ function heartbeatOf(env: NodeJS.ProcessEnv): number {
   return numberIn(env.OMC_TASK_EVENTS_HEARTBEAT_MS ?? null, 1, Number.MAX_SAFE_INTEGER) ?? HEARTBEAT_MS_DEFAULT;
 }
 
+/**
+ * The request must name the server by its loopback address and carry no Origin header: a page in a browser (even one that rebinds its name to
+ * 127.0.0.1) sends a Host of its own name or an Origin, so it is refused. A client that is not a browser sends neither.
+ */
+function localRequest(req: IncomingMessage, port: number): boolean {
+  if (req.headers.origin !== undefined) return false;
+  return req.headers.host === `${HOST}:${port}` || req.headers.host === `localhost:${port}`;
+}
+
 export async function startTaskEventsServer(options: TaskEventsServerOptions): Promise<TaskEventsServer> {
   const { env } = options;
   const heartbeatMs = heartbeatOf(options.env);
   let streams = 0;
+  let boundPort = 0;
 
   const journalOff = (res: ServerResponse): boolean => {
     if (env.OMC_TASK_JOURNAL === '1') return false;
@@ -104,13 +114,20 @@ export async function startTaskEventsServer(options: TaskEventsServerOptions): P
       }
     };
     const beat = setInterval(() => { if (!closed) res.write(': heartbeat\n\n'); }, heartbeatMs);
-    const poll = setInterval(drain, POLL_MS);
+    // Nothing is listed while the journal has no number above the cursor: the head (journal/seq) is one small read.
+    const poll = setInterval(() => { if (journalHead(env) !== cursor) drain(); }, POLL_MS);
     res.on('close', finish);
     drain();
   };
 
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', `http://${HOST}`);
+    if (!localRequest(req, boundPort)) return sendJson(res, 403, { code: req.headers.origin !== undefined ? 'forbidden_origin' : 'forbidden_host' });
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', `http://${HOST}`);
+    } catch {
+      return sendJson(res, 400, { code: 'invalid_url' });
+    }
     if (req.method !== 'GET') return sendJson(res, 405, { code: 'method_not_allowed' });
     if (url.pathname === '/v0/tasks/events') return readPage(url, res);
     if (url.pathname === '/v0/tasks/events:watch') return watch(req, url, res);
@@ -121,9 +138,10 @@ export async function startTaskEventsServer(options: TaskEventsServerOptions): P
     server.once('error', reject);
     server.listen(options.port, HOST, () => resolve());
   });
-  const { port } = server.address() as AddressInfo;
+  const { address, port } = server.address() as AddressInfo;
+  boundPort = port;
   return {
-    host: HOST,
+    host: address,
     port,
     close: () => new Promise<void>((resolve) => {
       server.close(() => resolve());

@@ -11,7 +11,7 @@
  * always, not only under OMC_RESTRICT_TOOL_PATHS.
  */
 
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import { closeSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { atomicReplaceUserFileSync, atomicWriteFileSync, type UserFileSnapshot } from '../../lib/atomic-write.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
@@ -22,6 +22,7 @@ const FENCE = /^(`{3,})/;
 /** The text the package shows in place of a secret (redactPatterns in scripts/provider/lib/advisor-input.cjs). */
 const MASK = '[REDACTED]';
 const PATH_LINE = /^[A-Za-z0-9._@+\-/]+$/;
+const BOM = '\uFEFF';
 const SEARCH_MARKER = '<<<<<<< SEARCH';
 const DIVIDER = '=======';
 const REPLACE_MARKER = '>>>>>>> REPLACE';
@@ -40,11 +41,26 @@ export interface WebchatChange {
   action: 'create' | 'overwrite' | 'edit';
 }
 
-/** The path on the line directly above index, or null when that line is not a bare path. */
-function pathAbove(lines: string[], index: number): string | null {
+/**
+ * A path needs a directory part or an extension (a heading such as `Usage` is not one). A bare name such as `Makefile` is a path only when
+ * that file exists in the repository.
+ */
+function isPathCandidate(candidate: string, root: string | undefined): boolean {
+  if (!PATH_LINE.test(candidate)) return false;
+  if (candidate.includes('/') || candidate.includes('.')) return true;
+  if (root === undefined) return false;
+  try {
+    return statSync(join(root, candidate)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** The path on the line directly above index, or null when that line is not a path. */
+function pathAbove(lines: string[], index: number, root: string | undefined): string | null {
   if (index === 0) return null;
   const candidate = lines[index - 1].trim().replace(/^[`*]+|[`*]+$/g, '');
-  return PATH_LINE.test(candidate) ? candidate : null;
+  return isPathCandidate(candidate, root) ? candidate : null;
 }
 
 function joinSection(lines: string[]): string {
@@ -114,6 +130,22 @@ function unbalancedFence(body: string[]): boolean {
   return openTicks !== 0;
 }
 
+/**
+ * A whole-file block closed at a bare fence line that holds a fence of its own: the lines after the close, up to the next fence, belong to
+ * the file's text rather than to the answer. When the next fence has no path line above it, the block is ambiguous and is refused.
+ */
+function refuseAmbiguousClose(lines: string[], close: number, path: string, root: string | undefined): void {
+  for (let j = close + 1; j < lines.length && lines[j].trim() !== ''; j++) {
+    if (!FENCE.test(lines[j].trim())) continue;
+    if (pathAbove(lines, j, root) === null) {
+      throw new WebchatError(
+        `line ${close + 1}: the block for ${path} is ambiguous: a code fence follows it with no path line (use a longer outer fence for a file that holds fences)`,
+      );
+    }
+    return;
+  }
+}
+
 function blockFromBody(path: string, body: string[], openedAt: number): WebchatBlock {
   if (!body.some((line) => line.trim() === SEARCH_MARKER)) {
     if (unbalancedFence(body)) {
@@ -132,9 +164,11 @@ function blockFromBody(path: string, body: string[], openedAt: number): WebchatB
 /**
  * Reads every block of an answer. A fenced block with no path line above it is prose
  * and is skipped; a block that cannot be read (a fence never closed, a broken section)
- * is a WebchatError, so a cut-off answer changes nothing.
+ * is a WebchatError, so a cut-off answer changes nothing. `root` lets a bare file name
+ * (such as Makefile) count as a path when that file exists.
  */
-export function parseWebchatBlocks(text: string): WebchatBlock[] {
+export function parseWebchatBlocks(text: string, options: { root?: string } = {}): WebchatBlock[] {
+  const { root } = options;
   const lines = text.split(/\r?\n/);
   const blocks: WebchatBlock[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -143,15 +177,17 @@ export function parseWebchatBlocks(text: string): WebchatBlock[] {
     if (fence) {
       const close = closingFence(lines, i + 1, fence[1], i + 1);
       const body = lines.slice(i + 1, close);
-      const path = pathAbove(lines, i);
+      const path = pathAbove(lines, i, root);
       if (path !== null) {
-        blocks.push(blockFromBody(path, body, i + 1));
+        const block = blockFromBody(path, body, i + 1);
+        if (block.kind === 'file') refuseAmbiguousClose(lines, close, path, root);
+        blocks.push(block);
       } else if (body.some((line) => line.trim() === SEARCH_MARKER)) {
         throw new WebchatError(`line ${i + 1}: SEARCH/REPLACE sections without a path line above the fence`);
       }
       i = close;
     } else if (trimmed === SEARCH_MARKER) {
-      const path = pathAbove(lines, i);
+      const path = pathAbove(lines, i, root);
       if (path === null) throw new WebchatError(`line ${i + 1}: SEARCH/REPLACE section without a path line above it`);
       const parsed = parseSections(lines, i);
       blocks.push({ kind: 'edit', path, edits: parsed.edits });
@@ -200,6 +236,9 @@ function checkedTarget(root: string, realRoot: string, path: string): string {
   if (realRel === '..' || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
     throw refuse(path, 'it resolves outside the repository');
   }
+  // The name rules once more, on the path the file really has: a name that differs from its lexical form is checked as well.
+  const realRefusal = loadAdvisorInput().writeRefusal(realRel, realRel.split(sep).join('/'));
+  if (realRefusal !== null) throw refuse(path, realRefusal);
   return absolute;
 }
 
@@ -207,6 +246,8 @@ interface CurrentFile {
   exists: boolean;
   snapshot: UserFileSnapshot | null;
   content: string | null;
+  /** The permission bits of the file as it is now; null for a file that does not exist. */
+  mode: number | null;
 }
 
 function readCurrent(target: string, path: string): CurrentFile {
@@ -214,17 +255,34 @@ function readCurrent(target: string, path: string): CurrentFile {
   try {
     fd = openSync(target, 'r');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { exists: false, snapshot: null, content: null };
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { exists: false, snapshot: null, content: null, mode: null };
     throw new WebchatError(`${path}: ${(error as Error).message}`);
   }
   try {
     const stats = fstatSync(fd, { bigint: true });
     if (!stats.isFile()) throw new WebchatError(`${path} is not a regular file`);
     const snapshot: UserFileSnapshot = { dev: stats.dev, ino: stats.ino, mtimeMs: stats.mtimeMs };
-    return { exists: true, snapshot, content: readFileSync(fd, 'utf-8') };
+    const bytes = readFileSync(fd);
+    if (bytes.includes(0)) throw new WebchatError(`${path} is a binary file (it holds a NUL byte); it is not changed`);
+    // Not UTF-8 means a legacy encoding: writing its decoded text back would replace the bytes that cannot be decoded.
+    let content: string;
+    try {
+      content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      throw new WebchatError(`${path} is not valid UTF-8; it is not changed (a legacy encoding would be rewritten)`);
+    }
+    return { exists: true, snapshot, content, mode: Number(stats.mode) & 0o7777 };
   } finally {
     closeSync(fd);
   }
+}
+
+/** The mode of a file that the answer creates: the one the umask gives a new file. */
+const createdMode = (): number => 0o666 & ~process.umask();
+
+/** Writes content to target atomically, with mode: the temporary file is private (0600) until it is renamed. */
+function writeWithMode(target: string, content: string, mode: number): void {
+  atomicWriteFileSync(target, content, { beforeRename: ({ fd }) => fchmodSync(fd, mode) });
 }
 
 interface PlannedFile {
@@ -278,13 +336,16 @@ function applyEdit(content: string, edit: WebchatEdit, path: string): string {
   return content.slice(0, first) + replace + content.slice(first + search.length);
 }
 
-/** Restores the files already written by a failed run, from the content they had. Returns the paths that could not be restored. */
+/** Restores the files already written by a failed run, from the content and mode they had. Returns the paths that could not be restored. */
 function rollBack(written: PlannedFile[]): string[] {
   const failed: string[] = [];
   for (const file of [...written].reverse()) {
     try {
-      if (file.current.exists && file.current.content !== null) atomicWriteFileSync(file.target, file.current.content);
-      else unlinkSync(file.target);
+      if (file.current.exists && file.current.content !== null && file.current.mode !== null) {
+        writeWithMode(file.target, file.current.content, file.current.mode);
+      } else {
+        unlinkSync(file.target);
+      }
     } catch {
       failed.push(file.path);
     }
@@ -308,8 +369,10 @@ export function applyWebchatBlocks(root: string, blocks: WebchatBlock[], options
       planned.set(target, file);
     }
     if (block.kind === 'file') {
-      // A whole-file answer takes the line endings of the file it replaces (a new file gets LF).
-      file.content = withEol(block.content, eolOf(file.current.content ?? ''));
+      // A whole-file answer takes the line endings of the file it replaces (a new file gets LF), and keeps its byte order mark.
+      const current = file.current.content ?? '';
+      const bom = current.startsWith(BOM) && !block.content.startsWith(BOM) ? BOM : '';
+      file.content = bom + withEol(block.content, eolOf(current));
       file.wholeFile = true;
     } else {
       if (file.content === null) throw new WebchatError(`${block.path} does not exist; SEARCH/REPLACE needs an existing file`);
@@ -331,7 +394,7 @@ export function applyWebchatBlocks(root: string, blocks: WebchatBlock[], options
       if (file.current.exists && file.current.snapshot) {
         atomicReplaceUserFileSync(file.target, file.content, file.current.snapshot);
       } else {
-        atomicWriteFileSync(file.target, file.content);
+        writeWithMode(file.target, file.content, createdMode());
       }
       written.push(file);
     }

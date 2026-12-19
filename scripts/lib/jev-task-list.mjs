@@ -1054,29 +1054,34 @@ export const foldedRecord = (f) => ({ ...f.record, folded: [...f.done, ...f.abso
 export const journalDir = (env = process.env) => join(taskListLogDir(env), 'journal');
 export const journalOn = (env = process.env) => env.OMC_TASK_LIST === '1' && env.OMC_TASK_JOURNAL === '1';
 
-// The operation of the last call a fold took in, from that call: replace, start, done, advance, create, update or complete.
+// The operation of the last call a fold took in, from that call: replace, start, done, drop, advance, create, update or complete.
 function journalOp(tool, input) {
   if (tool === 'TodoWrite' || input?.items !== undefined) return 'replace';
   if (tool === 'TaskCreate') return 'create';
   if (tool === 'TaskUpdate') return input?.status === 'completed' ? 'complete' : 'update';
   if (input?.start !== undefined) return 'start';
   if (input?.done !== undefined) return 'done';
+  if (input?.drop !== undefined) return 'drop';
   if (input?.advance === true) return 'advance';
   if (input?.append !== undefined) return 'create';
   return 'update';
 }
 
-// The number of the next record: one more than the highest number ever assigned. That is the larger of journal/seq and the highest record on
-// disk, so a lost or corrupt seq file never restarts the numbering below a consumer's checkpoint. A seq file that holds no number is ignored
-// (the listing decides). A number whose record already exists is skipped (a record linked before journal/seq was written).
+// The number of the next record: one more than the highest number ever assigned. A valid journal/seq holds that number and is used as it is,
+// without listing the journal. Only a seq file that is missing or holds no number makes the listing decide, so a lost or corrupt seq file never
+// restarts the numbering below a consumer's checkpoint. A number whose record already exists is skipped (a record linked before journal/seq
+// was written). A lost seq write leaves a record unnumbered in the seq file: readers see the head before it until the next append.
 function nextJournalSeq(dir, seqPath) {
-  let highest = 0;
+  let highest = null;
   try {
     const text = readFileSync(seqPath, 'utf8').trim();
     if (/^\d{1,12}$/.test(text)) highest = Number(text);
   } catch { /* no seq file yet */ }
-  for (const name of readdirSync(dir)) {
-    if (JOURNAL_RECORD.test(name)) highest = Math.max(highest, Number(name.slice(0, 12)));
+  if (highest === null) {
+    highest = 0;
+    for (const name of readdirSync(dir)) {
+      if (JOURNAL_RECORD.test(name)) highest = Math.max(highest, Number(name.slice(0, 12)));
+    }
   }
   let seq = highest + 1;
   while (existsSync(join(dir, `${String(seq).padStart(12, '0')}.json`))) seq += 1;
@@ -1160,6 +1165,10 @@ const readJournalSeq = (path) => {
   try { const n = Number(readFileSync(path, 'utf8').trim()); return Number.isInteger(n) ? n : 0; } catch { return 0; }
 };
 
+// The head of the journal: the highest number ever assigned. One small read, no listing: the readers that poll use it to see whether anything
+// is new.
+export const journalHead = (env = process.env) => readJournalSeq(join(journalDir(env), 'seq'));
+
 // The records after the checkpoint `since` (oldest first, at most `limit`), for the readers of the journal. A checkpoint below the oldest
 // retained record is refused (truncated: true, with the window): a pruned journal is never handed over as if it were whole. The record
 // since+1 must be on disk whenever a number above since has been assigned, so a journal with no record left at all is truncated too.
@@ -1175,7 +1184,8 @@ export function readJournal(since, limit, env = process.env) {
   const floor = names.length ? numberOf(names[0]) : 0;
   const newest = names.length ? numberOf(names.at(-1)) : 0;
   const top = Math.max(head, newest);
-  if (since < top && (floor === 0 || since + 1 < floor)) return { truncated: true, since, floor, head: top, records: [] };
+  // A checkpoint above the head is a journal that was wiped or restored: the numbering restarted, so the reader resyncs.
+  if (since > top || (since < top && (floor === 0 || since + 1 < floor))) return { truncated: true, since, floor, head: top, records: [] };
   const records = [];
   for (const name of names) {
     if (numberOf(name) <= since) continue;

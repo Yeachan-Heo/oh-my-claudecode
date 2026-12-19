@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { applyWebchatBlocks, parseWebchatBlocks } from '../patch.js';
 
 const FENCE = '```';
@@ -180,8 +180,8 @@ describe('applyWebchatBlocks', () => {
     expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('alpha\ngamma');
   });
 
-  it('restores the files already written when a later write fails, and writes nothing else', () => {
-    if (process.getuid?.() === 0) return; // root writes into a read-only directory, so the failure cannot be made here
+  // Root writes into a read-only directory, so the failure cannot be made under root: the test is skipped there, and shown as skipped.
+  it.skipIf(isRoot)('restores the files already written when a later write fails, and writes nothing else', () => {
     mkdirSync(join(root, 'locked'));
     writeFileSync(join(root, 'a.txt'), 'one\n');
     writeFileSync(join(root, 'locked', 'b.txt'), 'two\n');

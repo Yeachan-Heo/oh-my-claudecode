@@ -138,7 +138,7 @@ export function webchatCommand(): Command {
       await guarded(() => {
         const root = repositoryRoot(process.cwd());
         const answer = options.fromFile ? readFileSync(options.fromFile, 'utf-8') : readClipboardText(root);
-        const blocks = parseWebchatBlocks(answer);
+        const blocks = parseWebchatBlocks(answer, { root });
         if (blocks.length === 0) throw new WebchatError('no file block or SEARCH/REPLACE section found in the answer');
         const changes = applyWebchatBlocks(root, blocks, { dryRun: options.dryRun === true });
         for (const change of changes) console.log(`${change.action}: ${change.path}`);
@@ -161,9 +161,7 @@ export function webchatCommand(): Command {
           root,
           {
             buildPack: () => buildWebchatPack({ ...packOf(root, instructions, options), env }),
-            copyClipboard: (text) => {
-              copyClipboardText(text, root, env);
-            },
+            copyClipboard: (text) => copyClipboardText(text, root, env),
             readClipboard: () => readClipboardText(root, env),
             fileSignature: () => fileSignature(root, listed),
             nextLine: () => lines.next(),

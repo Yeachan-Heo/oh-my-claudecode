@@ -13,10 +13,15 @@ import { applyWebchatBlocks, parseWebchatBlocks } from './patch.js';
 
 const POLL_INTERVAL_MS = 500;
 export const COPIED_MESSAGE = 'Copied code context to clipboard';
+const OSC52_MESSAGE = 'Sent code context to the terminal clipboard (OSC 52).';
+
+/** The log line for a copy: the method that took the text (copyClipboardText names it). */
+const copiedLine = (method: string): string => (method === 'OSC 52' ? OSC52_MESSAGE : COPIED_MESSAGE);
 
 export interface WebchatRunIo {
   buildPack(): string;
-  copyClipboard(text: string): void;
+  /** Puts the text on the clipboard; returns the method used. */
+  copyClipboard(text: string): string;
   readClipboard(): string;
   /** Identity of the listed files; a change means the package is copied again. */
   fileSignature(): string;
@@ -40,7 +45,7 @@ function message(error: unknown): string {
 async function offerAnswer(root: string, text: string, io: WebchatRunIo): Promise<boolean> {
   let blocks;
   try {
-    blocks = parseWebchatBlocks(text);
+    blocks = parseWebchatBlocks(text, { root });
   } catch (error) {
     io.log(`Not applied: ${message(error)}`);
     return true;
@@ -76,13 +81,18 @@ async function offerAnswer(root: string, text: string, io: WebchatRunIo): Promis
 
 export async function runWebchatLoop(root: string, io: WebchatRunIo, options: WebchatRunOptions = {}): Promise<void> {
   const interval = options.intervalMs ?? POLL_INTERVAL_MS;
-  let signature = io.fileSignature();
-  io.copyClipboard(io.buildPack());
-  io.log(COPIED_MESSAGE);
-  // The first read is the baseline: whatever the clipboard holds then is not offered.
-  let seen = io.readClipboard();
   // The reason of the last failed read; a read that fails again for the same reason is not logged again.
   let readFailure: string | null = null;
+  let signature = io.fileSignature();
+  io.log(copiedLine(io.copyClipboard(io.buildPack())));
+  // The first read is the baseline: whatever the clipboard holds then is not offered. A reader that fails now is logged and read again.
+  let seen: string | null = null;
+  try {
+    seen = io.readClipboard();
+  } catch (error) {
+    readFailure = message(error);
+    io.log(`Clipboard not read: ${readFailure}`);
+  }
   for (let poll = 0; options.maxPolls === undefined || poll < options.maxPolls; poll++) {
     await io.sleep(interval);
     const current = io.fileSignature();
@@ -90,8 +100,7 @@ export async function runWebchatLoop(root: string, io: WebchatRunIo, options: We
       signature = current;
       try {
         const next = io.buildPack();
-        io.copyClipboard(next);
-        io.log(COPIED_MESSAGE);
+        io.log(copiedLine(io.copyClipboard(next)));
         // The clipboard now holds the package; it is not an answer, so it is not offered.
         seen = next;
       } catch (error) {
@@ -109,6 +118,11 @@ export async function runWebchatLoop(root: string, io: WebchatRunIo, options: We
       continue;
     }
     readFailure = null;
+    // No baseline yet (the first read failed): the first text read now is the baseline, so a block already there is not offered.
+    if (seen === null) {
+      seen = text;
+      continue;
+    }
     if (text === seen) continue;
     seen = text;
     if (!(await offerAnswer(root, text, io))) return;

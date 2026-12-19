@@ -12,21 +12,28 @@ interface ClipboardTool {
   args: string[];
 }
 
-const COPY_TOOLS: ClipboardTool[] = [
+// Windows: clip.exe takes the text in the console code page, so it is not used; PowerShell gets UTF-8 on its console streams, as the text may hold
+// non-ASCII letters.
+export const COPY_TOOLS: ClipboardTool[] = [
   { command: 'pbcopy', args: [] },
   { command: 'wl-copy', args: [] },
   { command: 'xclip', args: ['-selection', 'clipboard'] },
   { command: 'xsel', args: ['--clipboard', '--input'] },
-  { command: 'clip.exe', args: [] },
-  { command: 'powershell', args: ['-NoProfile', '-Command', '$input | Set-Clipboard'] },
+  {
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', '[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $input | Set-Clipboard'],
+  },
 ];
 
-const PASTE_TOOLS: ClipboardTool[] = [
+export const PASTE_TOOLS: ClipboardTool[] = [
   { command: 'pbpaste', args: [] },
   { command: 'wl-paste', args: ['--no-newline'] },
   { command: 'xclip', args: ['-selection', 'clipboard', '-o'] },
   { command: 'xsel', args: ['--clipboard', '--output'] },
-  { command: 'powershell', args: ['-NoProfile', '-Command', 'Get-Clipboard -Raw'] },
+  {
+    command: 'powershell',
+    args: ['-NoProfile', '-Command', '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw'],
+  },
 ];
 
 const COMMAND_TIMEOUT_MS = 30_000;
@@ -37,7 +44,7 @@ function isMissing(result: SpawnSyncReturns<string>): boolean {
 
 function describeFailure(result: SpawnSyncReturns<string>): string {
   if (result.error) return result.error.message;
-  return `exit status ${result.status ?? 'unknown'}`;
+  return `exited with status ${result.status ?? 'unknown'}`;
 }
 
 /**
@@ -48,7 +55,7 @@ export function copyClipboardText(text: string, cwd: string, env: NodeJS.Process
   const custom = env.OMC_WEBCHAT_COPY_CMD;
   if (custom) {
     const result = spawnSync(custom, { cwd, shell: true, input: text, encoding: 'utf-8', timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
-    if (result.status !== 0) throw new WebchatError(`OMC_WEBCHAT_COPY_CMD failed: ${describeFailure(result)}`);
+    if (result.status !== 0) throw new WebchatError(`OMC_WEBCHAT_COPY_CMD failed: the command ${describeFailure(result)}`);
     return 'OMC_WEBCHAT_COPY_CMD';
   }
   for (const tool of COPY_TOOLS) {
@@ -61,23 +68,23 @@ export function copyClipboardText(text: string, cwd: string, env: NodeJS.Process
 }
 
 /**
- * Reads the clipboard text. Throws a WebchatError when no reader is installed and no command is set. A reader that is installed but exits
- * non-zero has no text to give (an empty selection, or a clipboard that holds an image), so the text is empty.
+ * Reads the clipboard text. Throws a WebchatError when no reader is installed, and when the installed reader fails: a reader that fails on every
+ * read (no display, no data-control protocol, a clipboard that holds an image) must not look like an empty clipboard.
  */
 export function readClipboardText(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
   const custom = env.OMC_WEBCHAT_PASTE_CMD;
   if (custom) {
     const result = spawnSync(custom, { cwd, shell: true, encoding: 'utf-8', timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
-    if (result.status !== 0) throw new WebchatError(`OMC_WEBCHAT_PASTE_CMD failed: ${describeFailure(result)}`);
+    if (result.status !== 0) throw new WebchatError(`OMC_WEBCHAT_PASTE_CMD failed: the command ${describeFailure(result)}`);
     return result.stdout;
   }
-  let installedReaderFailed = false;
+  let failure: string | null = null;
   for (const tool of PASTE_TOOLS) {
     const result = spawnSync(tool.command, tool.args, { cwd, encoding: 'utf-8', timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (isMissing(result)) continue;
     if (result.status === 0) return result.stdout;
-    installedReaderFailed = true;
+    failure ??= `${tool.command} ${describeFailure(result)}`;
   }
-  if (installedReaderFailed) return '';
+  if (failure !== null) throw new WebchatError(`${failure}; set OMC_WEBCHAT_PASTE_CMD to use another reader`);
   throw new WebchatError('no clipboard reader found; set OMC_WEBCHAT_PASTE_CMD or use --from-file');
 }

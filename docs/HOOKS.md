@@ -250,7 +250,7 @@ With `OMC_TASK_LIST=1` the user can edit the main list of a session from the she
 
 #### Task list journal (`OMC_TASK_JOURNAL=1`)
 
-With `OMC_TASK_LIST=1` and `OMC_TASK_JOURNAL=1` each published fold of a list is one numbered record in the `journal/` folder of the task-list log directory (`OMC_TASK_LIST_LOG_DIR`, default `<state root>/state/task-list`). A record holds the list after the fold and the operation (`op`) of the last call the fold took in; a fold can take several pending calls of one list at once.
+With `OMC_TASK_LIST=1` and `OMC_TASK_JOURNAL=1` each published fold of a list is one numbered record in the `journal/` folder of the task-list log directory (`OMC_TASK_LIST_LOG_DIR`, default `<state root>/state/task-list`). A record holds the list after the fold and the operation (`op`) of the last call the fold took in; a fold can take several pending calls of one list at once. `op` is one of `replace`, `start`, `done`, `drop`, `advance`, `create`, `update` and `complete`. A failed append (the lock not taken, or a write that fails) leaves no record and no number: a change that failed to append is not in the journal, and readers see no gap for it, so a lost append is not visible to them.
 
 Retention keeps a record while one of two floors protects it: the newest `OMC_TASK_JOURNAL_RETAIN_ROWS` records (default 100000) and the records younger than `OMC_TASK_JOURNAL_RETAIN_DAYS` days (default 7). A floor of 0 is off, and with both at 0 nothing is removed. Pruning runs every 1000 records and on `omc tasks events prune`. The retention values, like the switches, are read from the process environment or, when unset there, from the `env` block of settings.json.
 

@@ -49,23 +49,26 @@ function caps(env) {
 // The credential patterns of the Bash guard for file paths (the same function the guard uses; built from the running
 // session configuration in the environment).
 const credentialPatterns = (env = process.env) => guardConfig(env).fileCredentials;
-// Components refused under the worktree (like the file guard), compared case-insensitively: macOS and Windows file systems
+// Components refused under the worktree (like the file guard), compared without case on every platform: macOS and Windows file systems
 // treat .GIT and .git as one directory. Key files: .env and variants (.env, .env.name), certificates and PEM keys (*.pem),
-// OpenSSH keys (id_rsa and id_rsa.name), also case-insensitive for the same reason.
+// OpenSSH keys (id_rsa and id_rsa.name), also without case for the same reason. This widens the refusal of the advisor input on Linux
+// too (a `Root.PEM` or a `.Claude` directory is refused there as well).
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/i;
+// Windows drops the trailing dots and spaces of a name, so `.git.` and `.git ` name the directory `.git`: they are compared without them.
+const plainName = (name) => name.replace(/[. ]+$/, '');
 const CREDENTIAL_REFUSAL = 'credential pattern (login of the host, copies of the session settings, provider key and profile files)';
 const COMPONENT_REFUSAL = 'component .git, .claude or .omc (shared repository state and session configuration)';
 const KEY_REFUSAL = 'key file (.env*, *.pem, id_rsa*)';
 const credentialRefusal = (raw, env) => (credentialPatterns(env).some((re) => re.test(raw)) ? CREDENTIAL_REFUSAL : null);
 // The refusal of a path relative to the worktree (slash-separated) by its components and file name; null when allowed.
 function locationRefusal(rel) {
-  if (rel.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x.toLowerCase()))) return COMPONENT_REFUSAL;
-  if (KEY_NAME_PATTERN.test(basename(rel))) return KEY_REFUSAL;
+  if (rel.split('/').some((x) => FORBIDDEN_COMPONENTS.has(plainName(x).toLowerCase()))) return COMPONENT_REFUSAL;
+  if (KEY_NAME_PATTERN.test(plainName(basename(rel)))) return KEY_REFUSAL;
   return null;
 }
-// The separators of the platform become `/`, so the rules above read one form. Only win32 names compare without case (.GIT and .git are one
-// directory there); on the other platforms the comparison is unchanged.
+// The separators of the platform become `/`, so the rules above read one form. The containment check (UNDER_DIRECTORY) compares without
+// case on win32 only; the component and key-name rules above compare without case everywhere.
 const slashed = (p, pathApi) => (pathApi.sep === '/' ? p : p.split(pathApi.sep).join('/'));
 const UNDER_DIRECTORY = (path, directory, pathApi = nodePath) => {
   const fold = pathApi.sep === '/' ? (x) => x : (x) => x.toLowerCase();

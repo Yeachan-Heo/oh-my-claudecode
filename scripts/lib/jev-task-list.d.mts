@@ -77,7 +77,7 @@ export interface JournalRecord {
   ts: string;
   session_id: string;
   agent: string;
-  op: 'replace' | 'start' | 'done' | 'advance' | 'create' | 'update' | 'complete';
+  op: 'replace' | 'start' | 'done' | 'drop' | 'advance' | 'create' | 'update' | 'complete';
   tool: string;
   items: TaskListItem[];
 }
@@ -97,6 +97,8 @@ export function journalOn(env?: NodeJS.ProcessEnv): boolean;
 export function journalDir(env?: NodeJS.ProcessEnv): string;
 /** The records after a checkpoint, oldest first, at most limit. */
 export function readJournal(since: number, limit: number, env?: NodeJS.ProcessEnv): JournalRead;
+
+export function journalHead(env?: NodeJS.ProcessEnv): number;
 /** Removes the records no retention floor protects; the number removed. */
 export function pruneJournal(env?: NodeJS.ProcessEnv, now?: number): number;
 /** Every this many records, a prune runs. */

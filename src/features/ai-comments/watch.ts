@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { type FSWatcher, mkdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { type Dirent, type FSWatcher, existsSync, mkdirSync, readdirSync, readFileSync, statSync, watch, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { sanitizeReplyInput, sendReplyInjectionSteps } from '../../notifications/reply-listener.js';
 import { type AiComment, buildAiCommentPrompt, detectAiComments } from './detect.js';
 
@@ -48,6 +48,9 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
   const delivered = loadDelivered(statePath);
   const changed = new Set<string>();
   let timer: NodeJS.Timeout | undefined;
+  // One watch per directory, keyed by its absolute path. A recursive watch would also cover node_modules and .git.
+  const watchers = new Map<string, FSWatcher>();
+  let stopped = false;
 
   const flush = () => {
     timer = undefined;
@@ -63,28 +66,78 @@ export function startAiCommentWatch(options: AiCommentWatchOptions): AiCommentWa
     }
   };
 
-  const watcher: FSWatcher = watch(root, { recursive: true }, (_event, name) => {
-    if (!name) return;
-    changed.add(name.toString());
+  const closeAll = () => {
+    for (const watcher of watchers.values()) watcher.close();
+    watchers.clear();
+  };
+  // Out of inotify watches or descriptors: some directories are no longer watched, so AI comments there would be missed without a sign.
+  // The watch stops instead of running on with partial coverage.
+  const stopForLimit = () => {
+    if (stopped) return;
+    stopped = true;
+    console.error('omc watch comments: the watch stops, because it cannot cover every directory of the repository (raise fs.inotify.max_user_watches)');
     if (timer) clearTimeout(timer);
-    timer = setTimeout(flush, debounceMs);
-  });
-  watcher.on('error', (error: NodeJS.ErrnoException) => {
-    console.error(`omc watch comments: ${error.message}`);
-    // Out of inotify watches or descriptors: some directories are no longer watched, so AI comments there would be missed without a sign.
-    // The watch stops instead of running on with partial coverage.
-    if (error.code === 'ENOSPC' || error.code === 'EMFILE') {
-      console.error('omc watch comments: the watch stops, because it cannot cover every directory of the repository (raise fs.inotify.max_user_watches)');
+    closeAll();
+    options.onFatal?.();
+  };
+  const isLimit = (error: NodeJS.ErrnoException) => error.code === 'ENOSPC' || error.code === 'EMFILE';
+  const skipped = (abs: string) => IGNORED_DIRS.has(basename(abs));
+
+  const watchDir = (dir: string, rel: string): void => {
+    if (watchers.has(dir)) return;
+    const watcher = watch(dir, (_event, name) => {
+      if (!name || stopped) return;
+      const childRel = rel === '' ? name.toString() : join(rel, name.toString());
+      changed.add(childRel);
       if (timer) clearTimeout(timer);
-      watcher.close();
-      options.onFatal?.();
+      timer = setTimeout(flush, debounceMs);
+      const child = join(dir, name.toString());
+      if (!existsSync(child)) {
+        // A removed directory: its watch is released.
+        for (const [path, old] of watchers) {
+          if (path === child || path.startsWith(child + sep)) {
+            old.close();
+            watchers.delete(path);
+          }
+        }
+        return;
+      }
+      if (skipped(child) || !isDirectory(child)) return;
+      try {
+        watchDir(child, childRel);
+      } catch (error) {
+        if (!isLimit(error as NodeJS.ErrnoException)) throw error;
+        stopForLimit();
+      }
+    });
+    watcher.on('error', (error: NodeJS.ErrnoException) => {
+      console.error(`omc watch comments: ${error.message}`);
+      if (isLimit(error)) stopForLimit();
+    });
+    watchers.set(dir, watcher);
+    let entries: Dirent[] = [];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      // A directory that cannot be listed (removed or not readable) has no children to watch here.
     }
-  });
+    for (const entry of entries) {
+      const child = join(dir, entry.name);
+      if (entry.isDirectory() && !skipped(child)) watchDir(child, rel === '' ? entry.name : join(rel, entry.name));
+    }
+  };
+  try {
+    watchDir(root, '');
+  } catch (error) {
+    // A limit hit while the directories are walked: the watch cannot start, so it stops with the same exit code as a later limit.
+    if (!isLimit(error as NodeJS.ErrnoException)) throw error;
+    stopForLimit();
+  }
 
   return {
     close() {
       if (timer) clearTimeout(timer);
-      watcher.close();
+      closeAll();
     },
   };
 }
@@ -172,6 +225,14 @@ function readWatchedFile(root: string, rel: string): string | null {
   const bytes = readFileSync(join(root, rel));
   if (bytes.includes(0)) return null; // binary file
   return bytes.toString('utf8');
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false; // removed before it was read
+  }
 }
 
 function isUnder(rel: string, dir: string): boolean {

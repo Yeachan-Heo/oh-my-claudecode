@@ -7,6 +7,10 @@ import { registerStandaloneShutdownHandlers, type ShutdownProcessLike } from './
 
 export const CHANNEL_CONTENT_MAX_BYTES = 2000;
 const POLL_INTERVAL_MS = 1000;
+/** How long a shutdown waits for a send in flight before it ends the server. */
+const SHUTDOWN_WAIT_MS = 2000;
+/** A claim: `<entry>.json.<pid>-<hex>.claim`; the pid is the server that holds it. */
+const CLAIM_NAME = /^(.+\.json)\.(\d+)-[0-9a-f]+\.claim$/;
 
 const CHANNEL_NOTIFICATION = 'notifications/claude/channel';
 const META_KEY = /^[A-Za-z0-9_]+$/;
@@ -42,6 +46,11 @@ export function createChannelServer(): Server {
  * Returns the number of notifications sent.
  */
 export async function deliverChannelInbox(server: Server, inboxDir: string): Promise<number> {
+  try {
+    releaseStrandedClaims(inboxDir, readdirSync(inboxDir));
+  } catch {
+    return 0;
+  }
   let names: string[];
   try {
     names = readdirSync(inboxDir)
@@ -89,6 +98,32 @@ function isNotFound(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
+function isProcessRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process exists under another user.
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Puts back the entries whose claim was left by a server that is no longer running (killed, or it crashed during a send). A claim of a
+ * running server is left alone: that server is sending it.
+ */
+function releaseStrandedClaims(inboxDir: string, names: string[]): void {
+  for (const name of names) {
+    const claim = CLAIM_NAME.exec(name);
+    if (claim === null || isProcessRunning(Number(claim[2]))) continue;
+    try {
+      renameSync(join(inboxDir, name), join(inboxDir, claim[1]));
+    } catch (error) {
+      if (!isNotFound(error)) throw error;
+    }
+  }
+}
+
 export interface RunChannelServerOptions {
   server: Server;
   transport: Parameters<Server['connect']>[0];
@@ -110,10 +145,12 @@ export async function runChannelServer(options: RunChannelServerOptions): Promis
   const stopped = new Promise<string>((resolve) => {
     stop = resolve;
   });
+  let inFlight: Promise<void> = Promise.resolve();
   const timer = setInterval(() => {
     if (running) return;
     running = true;
-    deliverChannelInbox(server, inboxDir)
+    inFlight = deliverChannelInbox(server, inboxDir)
+      .then(() => undefined)
       .catch((error: unknown) => {
         console.error(`[omc-channel] ${error instanceof Error ? error.message : String(error)}`);
       })
@@ -126,7 +163,15 @@ export async function runChannelServer(options: RunChannelServerOptions): Promis
     processRef: options.processRef,
     onShutdown: (reason) => {
       clearInterval(timer);
-      stop(reason);
+      // A send in flight gets a short time to finish: its entry then ends in done/, or back in the inbox when the send fails.
+      let cap: NodeJS.Timeout | undefined;
+      const limit = new Promise<void>((resolve) => {
+        cap = setTimeout(resolve, SHUTDOWN_WAIT_MS);
+      });
+      void Promise.race([inFlight, limit]).then(() => {
+        clearTimeout(cap);
+        stop(reason);
+      });
     },
   });
   await server.connect(options.transport);

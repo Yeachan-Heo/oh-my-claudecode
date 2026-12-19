@@ -2,8 +2,6 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
-import { deliverToChannelInbox } from '../../features/ai-comments/channel-inbox.js';
-import { deliverToTmuxPane, startAiCommentWatch } from '../../features/ai-comments/watch.js';
 import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
 import { getCurrentTmuxPaneId } from '../../notifications/tmux.js';
 
@@ -35,7 +33,7 @@ export function watchCommand(): Command {
   return watch;
 }
 
-function runWatchComments(options: WatchCommentsOptions): void {
+async function runWatchComments(options: WatchCommentsOptions): Promise<void> {
   if (options.printMcpConfig) {
     if (!requireEnv('OMC_CHANNEL', 'omc watch comments --print-mcp-config is off. Set OMC_CHANNEL=1 to enable it.')) {
       return;
@@ -57,6 +55,9 @@ function runWatchComments(options: WatchCommentsOptions): void {
     return;
   }
 
+  // The watcher and its sinks load on this command only: the reply listener they reach is not needed by any other command.
+  const { deliverToChannelInbox } = await import('../../features/ai-comments/channel-inbox.js');
+  const { deliverToTmuxPane, startAiCommentWatch } = await import('../../features/ai-comments/watch.js');
   const root = getGitTopLevel() ?? process.cwd();
   const omcRoot = getOmcRoot(root);
 
