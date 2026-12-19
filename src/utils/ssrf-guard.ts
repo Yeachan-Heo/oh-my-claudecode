@@ -308,6 +308,7 @@ export function validateServiceUrl(urlString: string, options: ServiceUrlOptions
   }
   if (options.allowLoopbackHttp && LOOPBACK_HOSTS.includes(parsed.hostname)) return { allowed: true };
   return { allowed: false, reason: 'must use https:// unless the host is localhost, 127.0.0.1 or ::1' };
+}
 
 /** Resolves a host name to the addresses it currently maps to. */
 export type AddressResolver = (hostname: string) => Promise<string[]>;
