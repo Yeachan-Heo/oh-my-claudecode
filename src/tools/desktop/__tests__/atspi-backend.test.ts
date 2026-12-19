@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createAtspiBackend, parseSnapshot } from '../atspi-backend.js';
@@ -9,9 +9,14 @@ import { DesktopError } from '../types.js';
 
 const HELPER = fileURLToPath(new URL('../../../../scripts/desktop/atspi_dump.py', import.meta.url));
 
-// A stand-in for the PyGObject Atspi module: a desktop with one application, one window and one push button. Like
-// libatspi, its accessibles have no get_path and no get_bus_name.
+// A stand-in for the PyGObject Atspi module: a desktop with one application, one window, one push button and one
+// editable text field ("Log"). The field's behaviour follows OMC_FAKE_FIELD: "" (takes focus and text), "no-focus"
+// (does not take focus) or "rejects-text" (keeps its text when it is set). Like libatspi, its accessibles have no
+// get_path and no get_bus_name.
 const FAKE_ATSPI = `
+import os
+import types
+
 class StateType:
     SHOWING = 1
     FOCUSABLE = 2
@@ -23,23 +28,47 @@ class CoordType:
     SCREEN = 0
 
 class _States:
+    def __init__(self, flags):
+        self._flags = flags
     def contains(self, flag):
-        return False
+        return flag in self._flags
 
 class _Text:
-    def __init__(self, text):
-        self._text = text
+    def __init__(self, acc):
+        self._acc = acc
     def get_character_count(self):
-        return len(self._text)
+        return len(self._acc.text)
     def get_text(self, start, end):
-        return self._text[start:end]
+        return self._acc.text[start:end]
+
+class _Editable:
+    def __init__(self, acc):
+        self._acc = acc
+    def set_text_contents(self, text):
+        if self._acc.accepts_text:
+            self._acc.text = text
+
+class _Component:
+    def __init__(self, acc):
+        self._acc = acc
+    def grab_focus(self):
+        if self._acc.takes_focus:
+            self._acc.focused = True
+        return self._acc.takes_focus
+    def get_extents(self, coord_type):
+        return types.SimpleNamespace(x=10, y=20, width=100, height=40)
 
 class Accessible:
-    def __init__(self, role, name, children=(), text=None):
+    def __init__(self, role, name, children=(), text=None, editable=False, component=False, takes_focus=False, accepts_text=True):
         self._role = role
         self._name = name
         self._children = list(children)
-        self._text = text
+        self.text = text
+        self.editable = editable
+        self.component = component
+        self.takes_focus = takes_focus
+        self.accepts_text = accepts_text
+        self.focused = False
     def get_name(self):
         return self._name
     def get_role_name(self):
@@ -49,15 +78,28 @@ class Accessible:
     def get_child_at_index(self, index):
         return self._children[index]
     def get_state_set(self):
-        return _States()
+        flags = {StateType.SHOWING}
+        if self.focused:
+            flags.add(StateType.FOCUSED)
+        if self.editable:
+            flags.add(StateType.EDITABLE)
+        return _States(flags)
     def get_action_iface(self):
         return None
     def get_text_iface(self):
-        return None if self._text is None else _Text(self._text)
+        return None if self.text is None else _Text(self)
+    def get_editable_text_iface(self):
+        return _Editable(self) if self.editable else None
+    def get_component_iface(self):
+        return _Component(self) if self.component else None
+
+def _field(variant):
+    return Accessible('text', 'Log', [], 'x' * 1500, editable=True, component=True,
+                      takes_focus=variant != 'no-focus', accepts_text=variant != 'rejects-text')
 
 _desktop = Accessible('desktop frame', 'desktop', [
     Accessible('application', 'Notes', [
-        Accessible('frame', 'Notes window', [Accessible('push button', 'Save'), Accessible('text', 'Log', [], 'x' * 1500)]),
+        Accessible('frame', 'Notes window', [Accessible('push button', 'Save'), _field(os.environ.get('OMC_FAKE_FIELD', ''))]),
     ]),
 ])
 
@@ -123,24 +165,40 @@ describe('parseSnapshot', () => {
 
 describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
   let fakeRoot: string;
+  const field = { owner: 'Notes', path: '0/0/1' };
+  const xdotoolLog = (): string => join(fakeRoot, 'xdotool.log');
 
   beforeAll(() => {
     fakeRoot = mkdtempSync(join(tmpdir(), 'omc-atspi-fake-'));
     mkdirSync(join(fakeRoot, 'gi', 'repository'), { recursive: true });
+    mkdirSync(join(fakeRoot, 'bin'));
     writeFileSync(join(fakeRoot, 'gi', '__init__.py'), 'def require_version(name, version):\n    return None\n');
     writeFileSync(join(fakeRoot, 'gi', 'repository', '__init__.py'), '');
     writeFileSync(join(fakeRoot, 'gi', 'repository', 'Atspi.py'), FAKE_ATSPI);
+    // Stands for xdotool: records its arguments, so a test can check what the helper would have sent.
+    writeFileSync(join(fakeRoot, 'bin', 'xdotool'), '#!/bin/sh\necho "$@" >> "$OMC_FAKE_XDOTOOL_LOG"\n', { mode: 0o755 });
   });
 
   afterAll(() => {
     rmSync(fakeRoot, { recursive: true, force: true });
   });
 
-  function runHelper(command: 'dump' | 'act', input: unknown): { status: number | null; body: Record<string, unknown> } {
+  /** Runs the helper; `fieldVariant` picks the behaviour of the text field of the stand-in (see FAKE_ATSPI). */
+  function runHelper(
+    command: 'dump' | 'act',
+    input: unknown,
+    fieldVariant = '',
+  ): { status: number | null; body: Record<string, unknown> } {
     const result = spawnSync('python3', [HELPER, command], {
       input: JSON.stringify(input),
       encoding: 'utf8',
-      env: { ...process.env, PYTHONPATH: fakeRoot },
+      env: {
+        ...process.env,
+        PYTHONPATH: fakeRoot,
+        OMC_FAKE_FIELD: fieldVariant,
+        OMC_FAKE_XDOTOOL_LOG: xdotoolLog(),
+        PATH: `${join(fakeRoot, 'bin')}${delimiter}${process.env.PATH ?? ''}`,
+      },
     });
     return { status: result.status, body: JSON.parse(result.stdout) as Record<string, unknown> };
   }
@@ -177,5 +235,45 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
 
     const gone = runHelper('act', { identity: { owner: 'Notes', path: '0/0/7' }, role: 'push button', name: 'Save', action: { kind: 'invoke' } });
     expect(gone.body).toMatchObject({ error: 'element_stale' });
+  });
+
+  it.skipIf(process.platform === 'win32')('sets the text of a field and reads back the whole text, past the dump limit of 1000 characters', () => {
+    const done = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'set_text', text: 'y'.repeat(1500) } });
+    expect(done.status).toBe(0);
+    expect(done.body).toEqual({ ok: true });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses set_text with write_not_applied when the field does not hold the new text', () => {
+    const refused = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'set_text', text: 'hello' } }, 'rejects-text');
+    expect(refused.status).toBe(1);
+    expect(refused.body).toMatchObject({ error: 'write_not_applied' });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses set_text with no_focused_text_input when the field does not take focus', () => {
+    const refused = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'set_text', text: 'hello' } }, 'no-focus');
+    expect(refused.status).toBe(1);
+    expect(refused.body).toMatchObject({ error: 'no_focused_text_input' });
+  });
+
+  it.skipIf(process.platform === 'win32')('gives a field keyboard focus, and refuses focus when the field does not take it', () => {
+    const focused = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'focus' } });
+    expect(focused.body).toEqual({ ok: true });
+    const refused = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'focus' } }, 'no-focus');
+    expect(refused.body).toMatchObject({ error: 'write_not_applied' });
+  });
+
+  it.skipIf(process.platform === 'win32')('clicks the centre of the element through xdotool', () => {
+    rmSync(xdotoolLog(), { force: true });
+    const clicked = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'click' } });
+    expect(clicked.body).toEqual({ ok: true });
+    // The stand-in's extents are x 10, y 20, 100 by 40: the centre is (60, 40).
+    expect(readFileSync(xdotoolLog(), 'utf8')).toBe('mousemove --sync 60 40 click 1\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('sends keys through xdotool after a separator', () => {
+    rmSync(xdotoolLog(), { force: true });
+    const sent = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'key', keys: 'ctrl+s' } });
+    expect(sent.body).toEqual({ ok: true });
+    expect(readFileSync(xdotoolLog(), 'utf8')).toBe('key -- ctrl+s\n');
   });
 });

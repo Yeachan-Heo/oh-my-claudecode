@@ -155,6 +155,29 @@ describe('DesktopRevisionEngine', () => {
     expect(engine.observe('W', snapshot(tree('Save as')))).toMatchObject({ mode: 'full', reason: 'replay_failed' });
   });
 
+  it('carries a text cut at the helper limit into the observation, and leaves the flag off the other nodes', () => {
+    const engine = new DesktopRevisionEngine();
+    const result = engine.observe(
+      'W',
+      snapshot([node('/n1', 'Save'), node('/n2', 'Body', { role: 'text', text: 'a'.repeat(1000), textTruncated: true })]),
+    );
+    if (result.mode !== 'full') throw new Error('expected full');
+    expect(result.nodes[1]).toMatchObject({ id: 'b2', text: 'a'.repeat(1000), textTruncated: true });
+    expect(result.nodes[0]).not.toHaveProperty('textTruncated');
+  });
+
+  it('sees a change of the cut flag alone, when the first 1000 characters did not change', () => {
+    const engine = new DesktopRevisionEngine();
+    engine.observe('W', snapshot([node('/n1', 'Save'), node('/n2', 'Body', { role: 'text', text: 'a'.repeat(1000) })]));
+    const result = engine.observe(
+      'W',
+      snapshot([node('/n1', 'Save'), node('/n2', 'Body', { role: 'text', text: 'a'.repeat(1000), textTruncated: true })]),
+    );
+    expect(result).toMatchObject({ mode: 'diff', revision: 2, order: ['b1', 'b2'], remove: [] });
+    if (result.mode !== 'diff') throw new Error('expected diff');
+    expect(result.set).toMatchObject([{ id: 'b2', textTruncated: true }]);
+  });
+
   it('rejects a token that was never issued', () => {
     const engine = new DesktopRevisionEngine();
     expect(errorCode(() => engine.resolveToken('not-issued'))).toBe('element_stale');

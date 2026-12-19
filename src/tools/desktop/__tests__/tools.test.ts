@@ -152,6 +152,17 @@ describe('desktop_observe and desktop_act', () => {
     ).rejects.toThrow('bug');
   });
 
+  it('tells the caller that a text was cut at the helper limit, and leaves the flag off a text that was not cut', async () => {
+    const t = setup([
+      node('/n1', 'Save'),
+      node('/n2', 'Body', { role: 'text', states: ['showing', 'focusable', 'editable'], text: 'a'.repeat(1000), textTruncated: true }),
+    ]);
+    const first = t.parse(await t.observe({ window: 'W' }));
+    const byId = (id: string) => first.nodes.find((n: { id: string }) => n.id === id);
+    expect(byId('b2')).toMatchObject({ text: 'a'.repeat(1000), textTruncated: true });
+    expect(byId('b1')).not.toHaveProperty('textTruncated');
+  });
+
   it('keeps each description within 4096 characters and each input schema within 4096 bytes of JSON', () => {
     const [observe, act] = buildDesktopTools({ backend: () => fakeBackend([], []).backend, engine: new DesktopRevisionEngine() });
     for (const tool of [observe, act]) {
