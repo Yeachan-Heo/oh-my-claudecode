@@ -642,6 +642,31 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r)).toContain(join(viaLink, 'real', 'CLAUDE.md')); // as a chain file above the task directory
     expect(carried(r).filter((f) => f === join(viaLink, 'real', 'CLAUDE.md')).length).toBe(1);
   });
+  it('(WI-62b) a chain file above the task directory that is a link to a file outside its directory is not carried; the refusal names the area', () => {
+    const base = work({ 'other.md': 'MARKER-OTHER-wi62b\n', 'proj/.keep': '' });
+    const outside = work({ 'finances-2026.txt': 'MARKER-FINANCE-wi62b\n' });
+    symlinkSync(join(outside, 'finances-2026.txt'), join(base, 'CLAUDE.md'));
+    const r = read(join(base, 'proj'));
+    expect(carried(r)).not.toContain(join(base, 'CLAUDE.md'));
+    expect(r.entries.map((e) => e.text).join('\n')).not.toContain('MARKER-FINANCE-wi62b');
+    expect(r.warnings.some((w) => w.includes(join(base, 'CLAUDE.md')) && w.includes('lies outside the task working directory'))).toBe(true);
+  });
+  it('(WI-62c) a chain file named .claude/CLAUDE.md whose directory is a link to a directory outside the task directory is not carried', () => {
+    const base = work({ 'proj/.keep': '' });
+    const outside = work({ 'docs/CLAUDE.md': 'MARKER-DOCS-wi62c\n' });
+    symlinkSync(join(outside, 'docs'), join(base, '.claude'));
+    const r = read(join(base, 'proj'));
+    expect(carried(r)).not.toContain(join(base, '.claude', 'CLAUDE.md'));
+    expect(r.entries.map((e) => e.text).join('\n')).not.toContain('MARKER-DOCS-wi62c');
+    expect(r.warnings.some((w) => w.includes(join(base, '.claude', 'CLAUDE.md')) && w.includes('lies outside the task working directory'))).toBe(true);
+  });
+  it('(WI-62d) a chain file above the task directory that is a link to a file inside its own directory is still carried', () => {
+    const base = work({ 'other.md': 'MARKER-INSIDE-wi62d\n', 'proj/.keep': '' });
+    symlinkSync(join(base, 'other.md'), join(base, 'CLAUDE.md'));
+    const r = read(join(base, 'proj'));
+    expect(carried(r)).toContain(join(base, 'CLAUDE.md'));
+    expect(r.warnings).toEqual([]);
+  });
   it('(WI-63) a candidate import path is judged once before any disk work: a file that repeats one import hundreds of thousands of times is one candidate, in bounded time, and one beyond the depth limit counts once', () => {
     const imports = (text) => instructions.instructionImports(text, '/d', '/h');
     expect(imports('@x.md\n'.repeat(1000))).toEqual(['/d/x.md']);
