@@ -23,6 +23,9 @@ import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path
 import { pathToFileURL } from 'node:url';
 import { maskSecrets } from './lib/jev-mask.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const SWITCH = 'OMC_PR_EVIDENCE_UPLOAD';
 const COOKIE_FILE = 'OMC_GH_WEB_COOKIE_FILE';

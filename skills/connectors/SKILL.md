@@ -22,7 +22,7 @@ Run every command with `OMC_CONNECTORS=1`.
 
 ## Rules
 
-- Reads only. Every card has `operation: read` (references/evidence-card.md).
+- Reads only. Every card has `operation: read` (references/card-shape.md).
 - Do not use it for credential collection, account setup, private timeline dumps, mass outreach, captcha bypass, trading, paid data, or production actions.
 - A route that needs cookies, platform login, private groups or DMs stops at metadata and opens a gate.
 - No publish record without `publish-gate` and an owner consent that covers the channel and the account.
@@ -30,7 +30,7 @@ Run every command with `OMC_CONNECTORS=1`.
 ## Reference
 
 - references/source-map.md - route boundaries and maturity scale
-- references/evidence-card.md - card shape and storage
+- references/card-shape.md - card shape and storage
 - references/publish-gate.md - consent, draft and audit fields
 
 Source: loopx value-connectors (Apache-2.0), docs/agent-reach-ops-source-map.md.

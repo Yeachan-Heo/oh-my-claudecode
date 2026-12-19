@@ -6,7 +6,10 @@
  *
  *   OMC_GH_WEB_COOKIE_FILE=<cookie file> node scripts/pr-evidence-probe.mjs <pr-url>
  */
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { probePrEvidence } from './pr-evidence-upload.mjs';
+
+hardenWindowsExeSearch();
 
 const [prUrl] = process.argv.slice(2);
 if (!prUrl) {

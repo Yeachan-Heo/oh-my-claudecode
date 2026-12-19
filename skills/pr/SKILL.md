@@ -49,7 +49,7 @@ Show the whole block only when most of it is new, omitted context would hide own
 
 Consume the verify protocol's output — BUILD, TEST, LINT, FUNCTIONALITY evidence, freshness rule inherited. Present before/after pairs: the exact check that failed before and passes after, quoted from the output itself. When the change is visual, prefer a captured screenshot; `qa-tester` can drive the runtime for one. Never re-collect evidence here and never claim evidence the verify pass did not produce.
 
-Attaching evidence files to the PR (uploads, switches, exit codes, blockers): see `evidence-attachments.md` in this directory.
+Attaching evidence files to the PR (uploads, switches, exit codes, blockers): see `attachments.md` in this directory.
 
 ### Reversibility
 
