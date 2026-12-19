@@ -1112,7 +1112,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 
 `omc webchat copy|paste|run` moves code context to a web chat through the clipboard and applies its answer. It is off unless `OMC_WEBCHAT=1`. `OMC_WEBCHAT_COPY_CMD` and `OMC_WEBCHAT_PASTE_CMD` replace the clipboard commands (`OMC_WEBCHAT_PASTE_CMD` is read by `paste` and `run`). `OMC_WEBCHAT_MAP_BYTES` (default 8000) caps the tracked-file list that `--map` adds. A relative `--add` or `--read` path is read from the directory the command runs in.
 
-`omc watch comments --sink tmux|channel` sends the AI comments of the repository to a session. It is off unless `OMC_WATCH=1`, and the channel sink also needs `OMC_CHANNEL=1`. Every comment sent is printed in the terminal. A comment in a file that the user did not change (pulled or checked out) is sent too, so review the watched tree before enabling the sink.
+`omc watch comments --sink tmux|channel` sends the AI comments of the repository to a session. It is off unless `OMC_WATCH=1`, and the channel sink also needs `OMC_CHANNEL=1`. Every comment sent is printed in the terminal. Only comments on lines that differ from HEAD are sent; `--include-committed` also sends comments on lines that a commit brought in (pulled, checked out or merged), and the channel sink then marks them with `origin: committed` in the message meta (`origin: uncommitted` otherwise). A pane that runs a shell is refused by the tmux sink.
 
 ## Slash Commands
 

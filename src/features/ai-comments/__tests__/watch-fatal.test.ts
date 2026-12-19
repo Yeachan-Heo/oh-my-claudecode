@@ -35,7 +35,7 @@ function fakeWatches(fail: (path: string) => NodeJS.ErrnoException | null = () =
     const error = fail(String(path));
     if (error) throw error;
     const watcher = fakeWatcher();
-    made.push({ path: String(path), listener: listener as FakeWatch['listener'], watcher });
+    made.push({ path: String(path), listener: listener as unknown as FakeWatch['listener'], watcher });
     return watcher as unknown as ReturnType<typeof fsWatch>;
   });
   return made;
@@ -140,6 +140,7 @@ describe('startAiCommentWatch when the watch cannot cover the repository', () =>
     execFileSync('git', ['init', '-q'], { cwd: repo });
     writeFileSync(join(repo, '.gitignore'), 'build/\n');
     mkdirSync(join(repo, 'build', 'deep'), { recursive: true });
+    writeFileSync(join(repo, 'build', 'deep', 'out.o'), '');
     mkdirSync(join(repo, 'src'));
     const made = fakeWatches();
     const handle = startAiCommentWatch({ root: repo, omcRoot: join(repo, '.omc'), deliver: () => true });

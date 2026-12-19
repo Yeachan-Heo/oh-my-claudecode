@@ -42,12 +42,13 @@ export interface WebchatChange {
 }
 
 /**
- * A path needs a directory part or an extension (a heading such as `Usage` is not one). A bare name such as `Makefile` is a path only when
- * that file exists in the repository.
+ * A path needs a directory part, an extension or a leading dot (a heading such as `Usage` is not one; a line that ends with a period, such as
+ * `Example.` or `...`, is prose). A bare name such as `Makefile` is a path only when that file exists in the repository.
  */
 function isPathCandidate(candidate: string, root: string | undefined): boolean {
-  if (!PATH_LINE.test(candidate)) return false;
-  if (candidate.includes('/') || candidate.includes('.')) return true;
+  if (!PATH_LINE.test(candidate) || candidate.endsWith('.')) return false;
+  if (candidate.includes('/')) return true;
+  if (/\.[A-Za-z0-9_-]+$/.test(candidate) || /^\.[A-Za-z0-9_-]/.test(candidate)) return true;
   if (root === undefined) return false;
   try {
     return statSync(join(root, candidate)).isFile();

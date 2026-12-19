@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, type SpawnSyncOptions } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,9 +10,9 @@ import { deliverToTmuxPane, startAiCommentWatch } from '../watch.js';
 const spawned = vi.hoisted(() => [] as string[][]);
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
-  const recording = (command: string, args?: readonly string[], options?: object) => {
+  const recording = (command: string, args?: readonly string[], options?: SpawnSyncOptions) => {
     spawned.push([command, ...(args ?? [])]);
-    return actual.spawnSync(command, args as string[], options as object);
+    return actual.spawnSync(command, args ?? [], options ?? {});
   };
   return { ...actual, spawnSync: recording as unknown as typeof actual.spawnSync };
 });

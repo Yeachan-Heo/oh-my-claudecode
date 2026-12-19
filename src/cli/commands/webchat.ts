@@ -79,7 +79,10 @@ function packOf(root: string, instructions: string, options: PackOptions) {
  * Lines of an input: read from the start, handed out one per call; null once the input has ended.
  * On a terminal a line typed before a call is dropped, so a stray Enter cannot answer a prompt the user has not seen yet.
  */
-export function stdinLines(input: Readable, interactive: boolean): { next(): Promise<string | null>; close(): void } {
+export function stdinLines(
+  input: Readable,
+  interactive: boolean,
+): { next(): Promise<string | null>; closed(): boolean; close(): void } {
   const reader = createInterface({ input, terminal: interactive });
   const queued: string[] = [];
   const waiting: Array<(line: string | null) => void> = [];
@@ -100,6 +103,9 @@ export function stdinLines(input: Readable, interactive: boolean): { next(): Pro
       if (ended) return Promise.resolve(null);
       return new Promise((resolve) => waiting.push(resolve));
     },
+    // True once the input has ended, or Ctrl-C on a terminal closed it (readline closes on Ctrl-C when no SIGINT listener is set).
+    // Lines still queued on a pipe are answers the run has not read yet, so the input is closed only once they are used up.
+    closed: () => ended && (interactive || queued.length === 0),
     close: () => reader.close(),
   };
 }
@@ -165,6 +171,7 @@ export function webchatCommand(): Command {
             readClipboard: () => readClipboardText(root, env),
             fileSignature: () => fileSignature(root, listed),
             nextLine: () => lines.next(),
+            closed: () => lines.closed(),
             log: (line) => console.log(line),
             sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
           },

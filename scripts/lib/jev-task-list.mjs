@@ -975,7 +975,10 @@ const isBehind = ({ settledName, lastEvent }, name) => name <= settledName || ev
 // What a file holds that is not the list nor the clock of the fold: if two files have the same, writing the second changes nothing.
 const signature = (record) => JSON.stringify({ ...record, rev: undefined, folded: undefined, last_event_ms: undefined });
 
-// The list the events give: { record, broken, absorbed, changed, done, generation }. `start` is the list file as readRecord gave it ({ record,
+// The part of a list record a reader of the journal sees: the session, the agent, the tool and the items (not the base or the clock).
+const listSignature = (record) => JSON.stringify([record.session_id, record.agent, record.tool, record.items]);
+
+// The list the events give: { record, broken, absorbed, changed, listChanged, done, generation }. `start` is the list file as readRecord gave it ({ record,
 // broken }), `events` the folder as pendingEvents gave it, `now` the clock.
 // The events are replayed in the order of their names on `base`, the list before the window. The ones older than the window (more than
 // LATE_EVENT_MS behind the clock and the newest call seen) are settled: they go into `base` for good (`absorbed`, removed by syncList, their
@@ -1031,11 +1034,13 @@ export function foldEvents(start, events, key, env, now = Date.now()) {
     rev: revOf(snap),
   };
   const changed = !snap || signature(record) !== signature(snap);
+  // The journal gets a record only when what a reader sees changed: a fold that only moves the base (a refused call settles an older one) is not one.
+  const listChanged = !snap || listSignature(record) !== listSignature(snap);
   // A fold that writes the file puts every call it settles in the marks, those that changed nothing too: they are named in `folded` and removed
   // with the write, and an older call that becomes visible after it (a moved tree) is behind them, as it is behind a call that changed the list.
   if (changed && toBase.length) record.base_name = toBase[toBase.length - 1].name;
   if (changed) record.rev += 1;
-  return { record, broken: false, absorbed, changed, done, generation, last };
+  return { record, broken: false, absorbed, changed, listChanged, done, generation, last };
 }
 
 // Folds the events of the folder into a list: what the events give, and what a reader sees.
@@ -1192,10 +1197,11 @@ export function readJournal(since, limit, env = process.env) {
     if (records.length >= limit) break;
     const { record } = readRecord(join(dir, name));
     if (!record) {
-      // A listed record that cannot be read (pruned after the listing, or corrupt) is a hole: the batch never runs past it. The records before it
-      // are returned; a reader whose checkpoint sits before the hole is refused, as a pruned window is, with the hole's successor as the floor.
+      // A listed record that cannot be read (pruned after the listing, or corrupt) is a hole: the batch never runs past it. With no record
+      // before it, a reader whose checkpoint sits before the hole is refused, as a pruned window is, with the hole's successor as the floor.
+      // With records before it, they are returned and `hole` names the unreadable one: a reader that wants the whole journal (export) refuses.
       if (records.length === 0) return { truncated: true, since, floor: numberOf(name) + 1, head: top, records: [] };
-      break;
+      return { truncated: false, since, floor, head: top, records, hole: numberOf(name) };
     }
     records.push(record);
   }
@@ -1234,7 +1240,7 @@ export function syncList(sessionId, key, env = process.env) {
     const next = foldedRecord(f);
     if (!publishJson(path, next, current, env)) return;
     saved = next;
-    if (journalOn(env)) appendJournal(next, f.last, env);
+    if (journalOn(env) && f.listChanged) appendJournal(next, f.last, env);
     remove(f.absorbed);
   }, env, SYNC_STALE_MS);
   return ok ? saved : false;

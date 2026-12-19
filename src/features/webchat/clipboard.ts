@@ -4,7 +4,7 @@
  * search with a shell command (text on stdin for copy, text on stdout for paste).
  */
 
-import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { type SpawnSyncOptions, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { WebchatError } from './types.js';
 
 interface ClipboardTool {
@@ -37,6 +37,9 @@ export const PASTE_TOOLS: ClipboardTool[] = [
 ];
 
 const COMMAND_TIMEOUT_MS = 30_000;
+// A copy tool may fork into the background and keep its output open (xclip and xsel do): its output is not read, so the copy returns when the
+// tool exits, not when that child closes the pipes.
+const COPY_STDIO: SpawnSyncOptions['stdio'] = ['pipe', 'ignore', 'ignore'];
 
 function isMissing(result: SpawnSyncReturns<string>): boolean {
   return (result.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
@@ -54,12 +57,12 @@ function describeFailure(result: SpawnSyncReturns<string>): string {
 export function copyClipboardText(text: string, cwd: string, env: NodeJS.ProcessEnv = process.env): string {
   const custom = env.OMC_WEBCHAT_COPY_CMD;
   if (custom) {
-    const result = spawnSync(custom, { cwd, shell: true, input: text, encoding: 'utf-8', timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
+    const result = spawnSync(custom, { cwd, shell: true, input: text, stdio: COPY_STDIO, timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (result.status !== 0) throw new WebchatError(`OMC_WEBCHAT_COPY_CMD failed: the command ${describeFailure(result)}`);
     return 'OMC_WEBCHAT_COPY_CMD';
   }
   for (const tool of COPY_TOOLS) {
-    const result = spawnSync(tool.command, tool.args, { cwd, input: text, encoding: 'utf-8', timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
+    const result = spawnSync(tool.command, tool.args, { cwd, input: text, stdio: COPY_STDIO, timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (isMissing(result)) continue;
     if (result.status === 0) return tool.command;
   }

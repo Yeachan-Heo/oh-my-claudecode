@@ -27,7 +27,10 @@ export function writeChannelInboxEntry(omcRoot: string, entry: ChannelInboxEntry
   return join(dir, name);
 }
 
-/** Channel sink for `omc watch comments --sink channel`. A failed write throws, so the watcher reports it and keeps the comment unsent. */
+/**
+ * Channel sink for `omc watch comments --sink channel`. The meta says whether the comment is on a line the user changed (`uncommitted`) or on a
+ * line a commit holds (`committed`, sent only with --include-committed). A failed write throws, so the watcher reports it and keeps the comment unsent.
+ */
 export function deliverToChannelInbox(omcRoot: string, delivery: AiCommentDelivery): boolean {
   writeChannelInboxEntry(omcRoot, {
     content: delivery.prompt,
@@ -35,6 +38,7 @@ export function deliverToChannelInbox(omcRoot: string, delivery: AiCommentDelive
       kind: delivery.trigger.kind,
       file: delivery.trigger.file,
       line: delivery.trigger.line,
+      origin: delivery.origin,
     },
   });
   return true;

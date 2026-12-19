@@ -29,20 +29,36 @@ const CONTEXT_LINES = 3;
 /** Prose files: their `#` lines are headings and their `//` lines are text, so they hold no code comment. */
 const PROSE_FILE = /\.(md|mdx|markdown|txt|rst|adoc)$/i;
 
-/** The index of the comment marker that starts a comment on the line, or -1: a marker inside a quoted string does not count. */
-function markerStart(line: string): number {
+function isMarkerAt(line: string, i: number): boolean {
+  const ch = line[i];
+  return ch === '#' || (ch === '/' && line[i + 1] === '/') || (ch === '-' && line[i + 1] === '-');
+}
+
+/**
+ * The index of each comment marker on the line that is outside a quoted string, in order. A quote still open at the end of the line never
+ * closes there (the apostrophe of a lifetime, `'a`, opens one), so the markers after it count too.
+ */
+function markerStarts(line: string): number[] {
+  const starts: number[] = [];
   let quote: string | null = null;
+  let openedAt = -1;
   for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
     if (quote !== null) {
-      if (ch === '\\') i++;
-      else if (ch === quote) quote = null;
+      if (line[i] === '\\') i++;
+      else if (line[i] === quote) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'" || ch === '`') quote = ch;
-    else if (ch === '#' || (ch === '/' && line[i + 1] === '/') || (ch === '-' && line[i + 1] === '-')) return i;
+    if (line[i] === '"' || line[i] === "'" || line[i] === '`') {
+      quote = line[i];
+      openedAt = i;
+    } else if (isMarkerAt(line, i)) {
+      starts.push(i);
+    }
   }
-  return -1;
+  if (quote !== null) {
+    for (let i = openedAt + 1; i < line.length; i++) if (isMarkerAt(line, i)) starts.push(i);
+  }
+  return starts;
 }
 
 export function detectAiComments(file: string, content: string): AiComment[] {
@@ -50,12 +66,15 @@ export function detectAiComments(file: string, content: string): AiComment[] {
   const comments: AiComment[] = [];
   const lines = content.split(/\r?\n/);
   for (let index = 0; index < lines.length; index++) {
-    const start = markerStart(lines[index]);
-    if (start < 0) continue;
-    const text = lines[index].slice(start).replace(/^(#|\/\/|--)/, '').trim();
-    const kind = classify(text);
-    if (kind === null) continue;
-    comments.push({ file, line: index + 1, text, kind });
+    // The first marker whose text is a comment decides: `--flag`, `n--`, `n // 2` or `#fff` before the real `# AI!` is not one.
+    for (const start of markerStarts(lines[index])) {
+      const text = lines[index].slice(start).replace(/^(#|\/\/|--)/, '').trim();
+      const kind = classify(text);
+      if (kind !== null) {
+        comments.push({ file, line: index + 1, text, kind });
+        break;
+      }
+    }
   }
   return comments;
 }

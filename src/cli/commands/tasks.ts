@@ -4,7 +4,8 @@
  * CLAUDE_CODE_SESSION_ID that the host sets in Bash. The list directory comes from taskListEnv, so a value set only in the env block of
  * settings.json is found too.
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ITEMS_MAX, MAIN, PHASE_MAX, listPath, pruneJournal, readJournal, recordListCall, updateRejection } from '../../../scripts/lib/jev-task-list.mjs';
 import { startTaskEventsServer } from '../../lib/task-events-server.js';
@@ -283,7 +284,7 @@ async function eventsCommand(words: string[], cwd: string, env: NodeJS.ProcessEn
   if (env.OMC_TASK_JOURNAL !== '1') return { code: 1, stdout: '', stderr: JSON.stringify({ code: 'events_journal_disabled' }) };
   if (sub === 'serve') return serveJournal(options, env);
   if (sub === 'prune') return { code: 0, stdout: `Pruned ${pruneJournal(env)} records` };
-  if (sub === 'export') return exportJournal(rest.join(' ').trim(), cwd, env);
+  if (sub === 'export') return exportJournal(rest.join(' ').trim(), cwd, env, options.write ?? ((text: string) => { process.stdout.write(text); }));
   return tailJournal(options, env);
 }
 
@@ -341,19 +342,46 @@ async function tailJournal(options: TasksOptions, env: NodeJS.ProcessEnv): Promi
   }
 }
 
-/** The whole journal as JSON lines: to stdout, or to the file named. A journal whose start is pruned is refused, as tail refuses it. */
-async function exportJournal(value: string, cwd: string, env: NodeJS.ProcessEnv): Promise<TasksResult> {
-  const batch = readJournal(0, Number.MAX_SAFE_INTEGER, env);
-  if (batch.truncated) return windowRefused(batch);
-  const text = batch.records.map((record) => `${JSON.stringify(record)}\n`).join('');
-  if (value === '') return { code: 0, stdout: text.trimEnd() };
-  const path = resolve(cwd, value);
+/** Records read per batch by export: the journal is never held whole. */
+const EXPORT_BATCH = 1000;
+
+/**
+ * The whole journal as JSON lines, batch by batch: to stdout (written as it is read), or to the file named, which is written under a temporary
+ * name and renamed once the whole journal is read. A journal whose start is pruned, or that holds a record that cannot be read, is refused as
+ * tail refuses it: nothing is handed over as whole that is not.
+ */
+async function exportJournal(value: string, cwd: string, env: NodeJS.ProcessEnv, write: (text: string) => void): Promise<TasksResult> {
+  const path = value === '' ? null : resolve(cwd, value);
+  const temporary = path === null ? null : `${path}.${randomBytes(6).toString('hex')}.tmp`;
+  const refuse = (result: TasksResult): TasksResult => {
+    if (temporary !== null) rmSync(temporary, { force: true });
+    return result;
+  };
+  let count = 0;
+  let cursor = 0;
   try {
-    writeFileSync(path, text);
-  } catch {
-    return { code: 1, stdout: `Not exported: cannot write ${path}` };
+    if (temporary !== null) writeFileSync(temporary, '');
+    for (;;) {
+      const batch = readJournal(cursor, EXPORT_BATCH, env);
+      if (batch.truncated) return refuse(windowRefused(batch));
+      if (batch.hole !== undefined) return refuse({ code: 2, stdout: '', stderr: JSON.stringify({ code: 'events_journal_hole', seq: batch.hole }) });
+      if (batch.records.length === 0) break;
+      const text = batch.records.map((record) => `${JSON.stringify(record)}\n`).join('');
+      if (temporary !== null) appendFileSync(temporary, text);
+      else write(text);
+      count += batch.records.length;
+      cursor = batch.records[batch.records.length - 1].seq;
+    }
+  } catch (error) {
+    return refuse({ code: 1, stdout: '', stderr: `Not exported: ${error instanceof Error ? error.message : String(error)}` });
   }
-  return { code: 0, stdout: `Exported ${batch.records.length} records to ${path}` };
+  if (path === null || temporary === null) return { code: 0, stdout: '' };
+  try {
+    renameSync(temporary, path);
+  } catch {
+    return refuse({ code: 1, stdout: `Not exported: cannot write ${path}` });
+  }
+  return { code: 0, stdout: `Exported ${count} records to ${path}` };
 }
 
 async function listLists(options: TasksOptions, cwd: string, env: NodeJS.ProcessEnv): Promise<TasksResult> {
