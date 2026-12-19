@@ -814,4 +814,40 @@ describe("runGraph human-ask expiry and suspension", () => {
     expect(resumed.exit_code).toBe(EXIT_CODES.OK);
     expect(executor.calls).toEqual(["deploy", "term"]);
   });
+
+  it("refuses to resume a run whose first step was interrupted: an initial snapshot without the suspension marker has no committed history", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(humanAskDescriptor({ withTimeout: false }));
+    const askPrompter: HumanAskPrompter = {
+      open: () => Date.now() + 600_000,
+      close: () => undefined,
+      poll: () => null,
+    };
+    const suspended = await runGraph(sealed, {
+      runsRoot,
+      executors: [allSucceed()],
+      prompter: { prompt: async () => "approved" },
+      askPrompter,
+      suspendWhenBlocked: true,
+    });
+    expect(suspended.terminal).toBe("suspended");
+
+    // An interrupt before the first commit leaves the initial snapshot without the marker that a suspension adds.
+    const snapshotPath = join(runsRoot, sealed.run_id, "projection.json");
+    const snapshot = JSON.parse(readFileSync(snapshotPath, "utf8")) as Record<string, unknown>;
+    delete snapshot.suspended_before_first_commit;
+    writeFileSync(snapshotPath, JSON.stringify(snapshot));
+
+    const executor = allSucceed();
+    const rerun = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: { prompt: async () => "approved" },
+      askPrompter: { ...askPrompter, poll: () => ({ env: "staging" }) },
+      suspendWhenBlocked: true,
+    });
+    expect(rerun.terminal).toBe("failed");
+    expect(rerun.exit_code).toBe(EXIT_CODES.CORRUPT_JOURNAL);
+    expect(executor.calls).toEqual([]);
+  });
 });

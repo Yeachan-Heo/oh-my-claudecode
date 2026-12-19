@@ -2056,13 +2056,22 @@ describe("human-ask transitions (E12-05 sub-step 3)", () => {
   it("refuses an answer for a node that is not a human-ask", () => {
     try {
       const { sealed, projection } = setup();
-      expect(() =>
-        applyHumanAnswer(sealed, projection, {
-          activation_id: "deploy-act0",
-          transition_id: "x-tx0",
-          answer: {},
-        }),
-      ).toThrow();
+      const answered = applyHumanAnswer(sealed, projection, {
+        activation_id: "ask-act0",
+        transition_id: "ask-act0-tx0",
+        answer: { env: "staging" },
+        identities: { next_activation_ids: { "e-ask-deploy": "deploy-act0" } },
+      });
+      expect(answered.projection.activations["deploy-act0"]).toBeDefined();
+      expectCode(
+        () =>
+          applyHumanAnswer(sealed, answered.projection, {
+            activation_id: "deploy-act0",
+            transition_id: "x-tx0",
+            answer: {},
+          }),
+        "unsupported_node_kind",
+      );
     } finally {
       restore();
     }

@@ -119,9 +119,84 @@ describe('cron registration (crontab)', () => {
     const lines = host.state.table.split('\n');
     expect(lines).toContain('0 0 * * * other-job');
     expect(lines.some((line) => line.endsWith('# omc-intake'))).toBe(true);
-    const entry = lines.find((line) => line.endsWith('# omc-cron:disk'));
-    expect(entry).toBe(`*/5 * * * * /usr/bin/node /opt/omc/bin/omc.js cron run disk --cwd "${cwd}" # omc-cron:disk`);
+    const entry = lines.find((line) => line.includes('cron run disk'));
+    expect(entry).toMatch(/^\*\/5 \* \* \* \* OMC_CRON=1 \/usr\/bin\/node \/opt\/omc\/bin\/omc\.js cron run disk --cwd "[^"]+" # omc-cron:disk:[0-9a-f]{12}$/);
+    expect(entry).toContain(`--cwd "${cwd}"`);
     expect(cron.listCronJobs(cwd).map((job) => job.name)).toEqual(['disk']);
+  });
+
+  it('the crontab line runs the real CLI program when OMC_CRON is not set in the parent environment', async () => {
+    const host = fakeHost('');
+    writeScript('.omc/cron-scripts/quiet.sh', 'true\n');
+    const result = cron.addCronJob(
+      { cwd, name: 'quiet', cron: '*/5 * * * *', script: '.omc/cron-scripts/quiet.sh', deliver: 'local' },
+      { runner: host.runner, platform: 'linux', execPath: '/usr/bin/node', cliPath: '/opt/omc/bin/omc.js' },
+    );
+    expect(result.exitCode).toBe(0);
+
+    // The scheduler runs the command field of the line through a shell: its leading NAME=value words are the job's environment.
+    const entry = host.state.table.split('\n').find((line) => line.includes('cron run quiet')) ?? '';
+    const command = /^\S+ \S+ \S+ \S+ \S+ (.*?) # omc-cron:/.exec(entry)?.[1] ?? '';
+    const words = (command.match(/"[^"]*"|\S+/g) ?? []).map((word) => word.replace(/^"(.*)"$/, '$1'));
+    const lineEnv: Record<string, string> = {};
+    while (words.length > 0 && /^[A-Z_]+=/.test(words[0])) {
+      const [key, ...value] = words.shift()!.split('=');
+      lineEnv[key] = value.join('=');
+    }
+    expect(lineEnv).toEqual({ OMC_CRON: '1' });
+    expect(words.slice(0, 4)).toEqual(['/usr/bin/node', '/opt/omc/bin/omc.js', 'cron', 'run']);
+
+    // The parent environment has no OMC_CRON; only the variables written on the line are set for the job.
+    delete process.env.OMC_CRON;
+    Object.assign(process.env, lineEnv);
+    try {
+      vi.resetModules();
+      vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+      const { buildProgram } = await import('../../index.js');
+      process.exitCode = 0;
+      await buildProgram().parseAsync(['node', 'omc.js', ...words.slice(2)], { from: 'node' });
+      expect(process.exitCode).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+      delete process.env.OMC_CRON;
+      process.exitCode = 0;
+    }
+  });
+
+  it('two projects with a job of the same name keep both crontab lines, and removing one leaves the other', () => {
+    const host = fakeHost('');
+    const env = { runner: host.runner, platform: 'linux' as const, execPath: '/usr/bin/node', cliPath: '/opt/omc/bin/omc.js' };
+    writeScript('.omc/cron-scripts/backup.sh', 'true\n');
+    const otherCwd = mkdtempSync(join(sandbox, 'project-'));
+    mkdirSync(join(otherCwd, '.omc', 'cron-scripts'), { recursive: true });
+    writeFileSync(join(otherCwd, '.omc', 'cron-scripts', 'backup.sh'), 'true\n');
+
+    expect(cron.addCronJob({ cwd, name: 'backup', cron: '0 2 * * *', script: '.omc/cron-scripts/backup.sh' }, env).exitCode).toBe(0);
+    expect(cron.addCronJob({ cwd: otherCwd, name: 'backup', cron: '0 3 * * *', script: '.omc/cron-scripts/backup.sh' }, env).exitCode).toBe(0);
+    const backupLines = () => host.state.table.split('\n').filter((line) => line.includes('cron run backup'));
+    expect(backupLines()).toHaveLength(2);
+
+    expect(cron.removeCronJob({ cwd: otherCwd, name: 'backup' }, env).exitCode).toBe(0);
+    expect(backupLines()).toEqual([expect.stringContaining(`--cwd "${cwd}"`)]);
+  });
+
+  it('a crontab line written with the old marker is removed only by the project it runs', () => {
+    const legacyHere = `0 4 * * * /usr/bin/node /opt/omc/bin/omc.js cron run disk --cwd "${cwd}" # omc-cron:disk`;
+    const legacyElsewhere = '0 4 * * * /usr/bin/node /opt/omc/bin/omc.js cron run disk --cwd "/elsewhere/project" # omc-cron:disk';
+    const host = fakeHost(`${legacyHere}\n${legacyElsewhere}`);
+    mkdirSync(join(cwd, '.omc', 'cron'), { recursive: true });
+    writeFileSync(
+      join(cwd, '.omc', 'cron', 'jobs.json'),
+      JSON.stringify({ jobs: [{ name: 'disk', cron: '0 4 * * *', script: '.omc/cron-scripts/disk.sh', deliver: 'local', platforms: [], timeoutSec: 120 }] }),
+    );
+
+    const result = cron.removeCronJob(
+      { cwd, name: 'disk' },
+      { runner: host.runner, platform: 'linux', execPath: '/usr/bin/node', cliPath: '/opt/omc/bin/omc.js' },
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(host.state.table).toBe(legacyElsewhere);
   });
 
   it('removes only its own line: intake stays and job "diskx" stays when "disk" is removed', () => {
@@ -136,8 +211,8 @@ describe('cron registration (crontab)', () => {
 
     expect(result.exitCode).toBe(0);
     const lines = host.state.table.split('\n');
-    expect(lines.some((line) => line.endsWith('# omc-cron:disk'))).toBe(false);
-    expect(lines.some((line) => line.endsWith('# omc-cron:diskx'))).toBe(true);
+    expect(lines.some((line) => line.includes('# omc-cron:disk:'))).toBe(false);
+    expect(lines.some((line) => line.includes('# omc-cron:diskx:'))).toBe(true);
     expect(lines.some((line) => line.endsWith('# omc-intake'))).toBe(true);
     expect(cron.listCronJobs(cwd).map((job) => job.name)).toEqual(['diskx']);
   });
@@ -182,7 +257,7 @@ describe('cron registration (crontab)', () => {
     const create = host.state.schtasks.find((args) => args[0] === '/Create');
     expect(create).toBeDefined();
     expect(create).toContain('/TN');
-    expect(create![create!.indexOf('/TN') + 1]).toBe('OMC Cron disk');
+    expect(create![create!.indexOf('/TN') + 1]).toMatch(/^OMC Cron disk [0-9a-f]{12}$/);
     expect(host.calls.some((call) => call.cmd === 'crontab')).toBe(false);
   });
 });
@@ -211,19 +286,16 @@ describe('omc cron run', () => {
     expect(process.env.OMC_TELEGRAM).toBeUndefined();
   });
 
-  it('without platforms and deliver notify: exit 1, message, and the output is kept in last.txt', async () => {
-    registerJob('disk', "printf 'disk 91%%\\n'\n");
-    const errors: string[] = [];
-    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
-      errors.push(args.map(String).join(' '));
-    });
-    const code = await runCli(['run', 'disk', '--cwd', cwd]);
-    spy.mockRestore();
+  it('refuses to register deliver notify without a platform, so no run ends in a delivery failure', () => {
+    const host = fakeHost('');
+    writeScript('.omc/cron-scripts/disk.sh', "printf 'disk 91%%\\n'\n");
 
-    expect(code).toBe(1);
-    expect(errors.join('\n')).toContain('no notification platform delivered');
-    expect(dispatchNotifications).not.toHaveBeenCalled();
-    expect(readFileSync(join(cwd, '.omc', 'cron', 'disk.last.txt'), 'utf8')).toContain('disk 91%');
+    const result = cron.addCronJob({ cwd, name: 'disk', cron: '*/5 * * * *', script: '.omc/cron-scripts/disk.sh' }, unixEnv(host.runner));
+
+    expect(result.exitCode).toBe(1);
+    expect(result.message).toContain('no notification platform');
+    expect(host.calls).toEqual([]);
+    expect(cron.listCronJobs(cwd)).toEqual([]);
   });
 
   it('deliver local writes .omc/cron/<name>.last.txt and sends nothing', async () => {

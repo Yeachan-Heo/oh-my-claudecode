@@ -18,9 +18,11 @@ import { graphCommand } from '../../../cli/graph.js';
 
 const mocks = vi.hoisted(() => ({
   runGraph: vi.fn(),
+  notify: vi.fn(async () => null),
 }));
 
 vi.mock('../../runtime/runner.js', () => ({ runGraph: mocks.runGraph }));
+vi.mock('../../../notifications/index.js', () => ({ notify: mocks.notify }));
 
 function commandNode(id: string) {
   return {
@@ -163,6 +165,40 @@ describe('graphCommand run subcommand', () => {
     const stderr = errorSpy.mock.calls.map((args) => args.join(' ')).join('\n');
     expect(stderr).toContain('[crash]');
     expect(stderr).toContain('scheduler contract violated');
+  });
+
+  it('sends a human-ask question as its own human-ask event, with no approval correlation', async () => {
+    // Arrange
+    const runsRoot = join(workDir, '.omc', 'graph-runs');
+    const fixturePath = join(workDir, 'descriptor.json');
+    writeFileSync(fixturePath, JSON.stringify(descriptorInput('run-cli-ask', 'human-ask notify')));
+    const fields = [{ name: 'env', type: 'enum' as const, required: true, values: ['staging', 'prod'] }];
+    mocks.runGraph.mockImplementationOnce(async (sealed: SealedGraphDescriptor, options: RunOptions): Promise<RunResult> => {
+      mkdirSync(join(runsRoot, sealed.run_id), { recursive: true });
+      options.askPrompter?.open(
+        {
+          run_id: sealed.run_id,
+          node_id: 'ask',
+          activation_id: 'ask-act0',
+          prompt_text: 'Deploy now?',
+          fields,
+          publish: [],
+          timeout_ms: 60_000,
+        },
+        Date.now(),
+      );
+      await vi.waitFor(() => expect(mocks.notify).toHaveBeenCalled());
+      return { terminal: 'succeeded', run_id: sealed.run_id, descriptor_hash: sealed.descriptor_hash, epoch: 1, exit_code: EXIT_CODES.OK };
+    });
+
+    // Act
+    await parseCli(['run', fixturePath, '--runs-root', runsRoot]);
+
+    // Assert: a reply to an approval-request is recorded as an approval decision, so a question must not use that event.
+    const [event, payload] = mocks.notify.mock.calls[0] as unknown as [string, Record<string, unknown>];
+    expect(event).toBe('human-ask');
+    expect(payload).toMatchObject({ question: 'Deploy now?' });
+    expect(payload).not.toHaveProperty('approval');
   });
 
   it('reports a clean nonzero failure for a missing descriptor file', async () => {

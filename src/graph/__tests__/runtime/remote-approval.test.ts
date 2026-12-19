@@ -452,6 +452,25 @@ describe("human-ask file protocol (E12-05 sub-steps 4-5)", () => {
     expect(existsSync(join(runsRoot, "run-1", "approvals", "pending", "ask-act0.json"))).toBe(false);
   });
 
+  it("refuses a second answer to the same question and keeps the first", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
+    prompter.open(ASK(), Date.now());
+    writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "staging" }, projectRoot });
+    expect(() =>
+      writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { env: "prod" }, projectRoot }),
+    ).toThrow(/already answered/);
+    expect(prompter.poll(ASK())).toEqual({ env: "staging" });
+  });
+
+  it("accepts a source file whose name starts with two dots", () => {
+    const { projectRoot, runsRoot } = setupProject();
+    createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot }).open(ASK(FILE_FIELDS), Date.now());
+    writeFileSync(join(projectRoot, "..notes.txt"), "notes");
+    const record = writeHumanAnswer({ runsRoot, runId: "run-1", activationId: "ask-act0", input: { report: "..notes.txt" }, projectRoot });
+    expect(record.answer).toMatchObject({ report: { sha256: sha256Hex(Buffer.from("notes")) } });
+  });
+
   it("ignores a decision file that fails validation when polled", () => {
     const { projectRoot, runsRoot, runDir } = setupProject();
     const prompter = createHumanAskPrompter({ runsRoot, runId: "run-1", projectRoot });
