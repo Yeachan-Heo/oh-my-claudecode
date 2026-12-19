@@ -80,8 +80,8 @@ export interface SandboxProvider {
 
 const TIER_RANK: Readonly<Record<FidelityTier, number>> = {
   filesystem_only: 0,
-  filesystem_and_env: 1,
-  process_tree_quiesced: 2,
+  filesystem_and_env: 2,
+  process_tree_quiesced: 1,
   microvm_memory_exact: 3,
 };
 
