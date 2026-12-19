@@ -1824,12 +1824,15 @@ const secretText = (file) => {
 };
 // Whether the repository of root shows a trace of a scanner: null when root is not in a git repository, otherwise true or false.
 const secretScanTrace = (root) => {
-  const result = childProcess.spawnSync('git', ['-C', root, 'rev-parse', '--show-toplevel', '--git-path', 'hooks'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
-  if (result.error || result.status !== 0) return null;
-  // One line per argument: the top of the work tree, then the hooks directory relative to root (git prints it relative to the -C directory).
-  const [top, gitHooks] = result.stdout.split('\n');
+  const topResult = childProcess.spawnSync('git', ['-C', root, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
+  if (topResult.error || topResult.status !== 0) return null;
+  const [top] = topResult.stdout.split('\n');
   if (!top) return null;
-  const hooks = path.resolve(root, gitHooks);
+  // The hooks directory is read by a run from the top, not from root: a relative one is printed against the directory git runs in, and
+  // a run from the top gives the same base whatever that directory is, in every git version.
+  const hooksResult = childProcess.spawnSync('git', ['-C', top, 'rev-parse', '--git-path', 'hooks'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
+  if (hooksResult.error || hooksResult.status !== 0) return null;
+  const hooks = path.resolve(top, hooksResult.stdout.split('\n')[0]);
   const files = [
     ...SECRET_FILES.map((rel) => ({ file: path.join(top, rel), byName: SECRET_BY_NAME.has(rel) })),
     { file: path.join(hooks, 'pre-commit'), byName: false },
