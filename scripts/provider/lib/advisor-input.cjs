@@ -224,8 +224,9 @@ function shownFromPrompt(prompt) {
   const map = Object.create(null); // keyed by file names from the prompt: no prototype, so a file named constructor or __proto__ is an entry of its own
   let current = null;
   for (const line of String(prompt).split('\n')) {
-    const m = /^=== (?:file|diff file) (.+?)(?: \([^)]*\))? ===$/.exec(line);
-    if (m) { current = m[1]; continue; }
+    // Only the suffixes the builder appends are stripped: a file name may end in a parenthetical of its own.
+    const m = /^=== file (.+?)(?: \((?:untracked, )?\d+ lines?\))? ===$|^=== diff file (.+?)(?: \((?:deleted|trimmed to the input budget)\))? ===$/.exec(line);
+    if (m) { current = m[1] ?? m[2]; continue; }
     if (!current) continue;
     const n = /^(\d+)\t/.exec(line);
     if (n) map[current] = [...(map[current] ?? []), Number(n[1])];
