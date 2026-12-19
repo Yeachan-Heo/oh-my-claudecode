@@ -77,6 +77,8 @@ describe('series mask: flags, headers, addresses and token shapes', () => {
     ['a password in an address', 'git clone https://user:plainwordvalue@host/repo', 'git clone https://user:***@host/repo', undefined],
     ['an authorization header', 'curl -H "Authorization: Basic plainwordvalue"', 'curl -H "Authorization: Basic ***"', undefined],
     ['a cookie header', 'curl -H "Cookie: sid=plainwordvalue"', 'curl -H "Cookie: ***"', undefined],
+    ['a quoted authorization name with no colon after the quote', 'Authorization": "Basic plainwordvalue"', 'Authorization": "Basic ***"', undefined],
+    ['a quoted cookie name with no colon after the quote', 'Cookie": "sid=plainwordvalue"', 'Cookie": "***"', undefined],
     ['a bearer value', 'use bearer plainwordvalue here', 'use bearer *** here', undefined],
     ['curl -u', 'curl -u admin:plainwordvalue host', 'curl -u admin:*** host', undefined],
     ['a long password flag', 'tool --client-secret plainwordvalue run', 'tool --client-secret *** run', undefined],

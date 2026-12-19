@@ -86,11 +86,11 @@ export function escalationBlock(file, inboxSeverities = SEVERITY_ORDER) {
   return wrap(render(count));
 }
 
-// Re-escalates the stale entries in a detached child (dist/notifications/escalation.js); a failure changes nothing here.
+// Re-escalates the stale entries in a detached child (dist/notifications/index.js); a failure changes nothing here.
 function reescalateInBackground(file) {
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
   if (!pluginRoot) return;
-  const moduleUrl = pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'escalation.js')).href;
+  const moduleUrl = pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'index.js')).href;
   const childSource = `import(${JSON.stringify(moduleUrl)})\n`
     + `  .then(({ reescalateStale }) => reescalateStale(${JSON.stringify(file)}))\n`
     + `  .catch(() => {});`;

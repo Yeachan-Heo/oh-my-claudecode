@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { getEnabledPlatforms } from '../config.js';
+import { buildConfigFromEnv, getEnabledPlatforms, isEventEnabled } from '../config.js';
 import type { NotificationConfig } from '../types.js';
 
 /**
@@ -158,5 +158,50 @@ describe('platform gating via getEnabledPlatforms', () => {
     expect(platforms).toContain('discord-bot');
     expect(platforms).toContain('slack');
     expect(platforms).toContain('webhook');
+  });
+});
+
+describe('feishu gating for an event with no per-event override', () => {
+  // The zero-config form from skills/configure-notifications: the switch and the credentials, no events block.
+  beforeEach(() => {
+    vi.stubEnv('OMC_FEISHU', '');
+    vi.stubEnv('OMC_FEISHU_APP_ID', 'cli_test');
+    vi.stubEnv('OMC_FEISHU_APP_SECRET', 'secret_test');
+    vi.stubEnv('OMC_FEISHU_CHAT_ID', 'oc_chat1');
+    vi.stubEnv('OMC_FEISHU_AUTHORIZED_OPEN_IDS', 'ou_alice');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('enables the event from an env-only config', () => {
+    vi.stubEnv('OMC_FEISHU', '1');
+    const config = buildConfigFromEnv();
+
+    expect(config).not.toBeNull();
+    expect(config?.events).toBeUndefined();
+    expect(isEventEnabled(config as NotificationConfig, 'session-end')).toBe(true);
+    expect(getEnabledPlatforms(config as NotificationConfig, 'session-end')).toContain('feishu');
+  });
+
+  it('enables the event from a file config whose only platform is a feishu block', () => {
+    vi.stubEnv('OMC_FEISHU', '1');
+    const config: NotificationConfig = {
+      enabled: true,
+      feishu: { enabled: true, appId: 'cli_test', appSecret: 'secret_test', chatId: 'oc_chat1' },
+    };
+
+    expect(isEventEnabled(config, 'session-end')).toBe(true);
+  });
+
+  it('stays disabled without OMC_FEISHU=1, even with the credentials and a feishu block present', () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      feishu: { enabled: true, appId: 'cli_test', appSecret: 'secret_test', chatId: 'oc_chat1' },
+    };
+
+    expect(isEventEnabled(config, 'session-end')).toBe(false);
+    expect(getEnabledPlatforms(config, 'session-end')).not.toContain('feishu');
   });
 });

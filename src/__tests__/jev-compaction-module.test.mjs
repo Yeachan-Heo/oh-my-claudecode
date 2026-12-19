@@ -15,7 +15,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
-import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, mediumThreshold, omitSecretLines, pairingOk, parallelGateOf, failedInRowOf, blockedReasonOf, parseMaxRpm, pointMode, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
+import { boundExcerpts, classifyFailure, readConfig, wellFormedBody, mediumThreshold, omitSecretLines, sentInputJson, pairingOk, parallelGateOf, failedInRowOf, blockedReasonOf, parseMaxRpm, pointMode, register, retryAfterFromBody, retryAfterMs, sharedFailureClass, tailRedacted, pasteMode, pasteTags, ownerMarkerTexts, ownerMarked, replyRuns, replyTrace, directReplyRows } from '../../hooks/jev-compaction.mjs';
 import { breakerSettings, classifyFailure as sharedClassifyFailure, parseMaxRpm as sharedParseMaxRpm, readBreaker, recordFailure, reserveRequest, retryAfterFromBody as sharedRetryAfterFromBody, thresholdFor } from '../../scripts/lib/jev-breaker.mjs';
 import { sweepPastes } from '../../scripts/lib/jev-compaction-state.mjs';
 import { maskSecrets } from '../../scripts/lib/jev-mask.mjs';
@@ -691,6 +691,28 @@ describe('jev-compaction module: active compaction', () => {
     const body = JSON.stringify(run.calls.fetch.map((c) => c.body));
     expect(body).not.toMatch(/ENVLINE/);
     expect(body).toContain('PLAIN-USER-LINE');
+  });
+
+  it('names a relative secret path at the start of a string or after a space, as a Read path or a Bash command', () => {
+    for (const line of ['.aws/credentials', '.config/gh/hosts.yml', '.ssh/deploy_key', 'cat .aws/credentials', 'cat .config/gh/hosts.yml', 'cat .ssh/deploy_key']) {
+      expect(omitSecretLines(`ok\n${line}`, [])).toBe('ok\n[line omitted: secret path]');
+    }
+    expect(sentInputJson({ file_path: '.config/gh/hosts.yml' }, [], 1000)).toBe('{"file_path":"[line omitted: secret path]"}');
+  });
+
+  it('masks a quoted -u or --user value of a Bash command as sent: the value is read before the quotes are escaped', () => {
+    for (const command of ['curl -u "alice:shortsecret" https://host', 'curl --user "alice:shortsecret" https://host']) {
+      const sent = maskSecrets(sentInputJson({ command }, [], 1000));
+      expect(sent).toContain('alice:***');
+      expect(sent).not.toContain('shortsecret');
+    }
+  });
+
+  it('cuts a long input string to the characters the caller keeps before it is masked, so a 2 MB command is sent at a bounded size', () => {
+    const sent = sentInputJson({ command: `curl -u "alice:shortsecret" https://host ${'x '.repeat(1_000_000)}` }, [], 21_200);
+    expect(sent.length).toBeLessThan(60_000);
+    expect(sent).toContain('alice:***');
+    expect(sent).not.toContain('shortsecret');
   });
 
   it('recognizes a renamed copy of a secret file (a prefix or a copy suffix), never a public key or a code identifier', async () => {

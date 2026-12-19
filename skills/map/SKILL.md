@@ -71,6 +71,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 |---|---|
 | Install, diagnose, configure | `omc-setup`; `omc-doctor`; `configure-notifications` |
 | Manage skills themselves | `skill` (local); `skillify` (extract from session) |
+| A change needs its companion files in the same PR | `co-change` |
 | Inspect orchestration state | `trace` (also the tracing lane); `graph` (DAG runtime) |
 | Cancel a mode | `cancel` |
 | CI is red on a PR you own | `fix-ci`; review threads: `get-pr-comments`; conflicts: `fix-merge-conflicts` |
@@ -83,6 +84,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
 | A cross-project personal behavior profile is wanted | `personal-mode`; single facts: `remember` |
+| Several PRs in several repositories need one inventory and change watch | `pr-program` — run `/oh-my-claudecode:pr-program` manually |
 
 ## Rules
 

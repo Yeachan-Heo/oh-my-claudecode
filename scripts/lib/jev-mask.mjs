@@ -29,8 +29,8 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
     // URL credentials, headers, flags and the word rules that need a marker:
     [/(\/\/[^/\s:@]+:)[^/\s@]+(?=@)/g],
-    [/((?:authorization|proxy-authorization)\s*:\s*(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
-    [/((?:set-)?cookie\s*:\s*)[^\r\n"']+/gi],
+    [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
+    [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi],
     [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi],
     [/((?:^|\s)(?:-u|--user)(?:\s+|=)["']?[^\s:"']+:)[^\s"']+/g],
     [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:\s+|=)["']?)[^\s"']+/gi],
@@ -353,8 +353,8 @@ function pairParts(source) {
 // across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
 const HIGH_CONFIDENCE_RULES = [
   [/(\/\/[^/\s:@]+:)[^/\s@]+(?=@)/g],
-  [/((?:authorization|proxy-authorization)[ \t]*:[ \t]*(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
-  [/((?:set-)?cookie[ \t]*:[ \t]*)[^\r\n"']+/gi],
+  [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
+  [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],
   [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],
   [/((?:^|\s)(?:-u|--user)(?:[ \t]+|=)["']?[^\s:"']+:)[^\s"']+/g],
   [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:[ \t]+|=)["']?)[^\s"']+/gi],

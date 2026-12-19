@@ -1,0 +1,22 @@
+{
+  "rules": [
+    {
+      "id": "new-skill",
+      "when": ["skills/*/SKILL.md"],
+      "also": [
+        { "glob": ".claude-plugin/plugin.json", "why": "manifest lists every skill" },
+        { "glob": "docs/REFERENCE.md", "why": "skill count heading, contents line and skill table row" },
+        { "glob": "src/workflow/registry.ts", "why": "every skill needs a workflow registry entry" },
+        { "glob": "src/workflow/__tests__/registry.test.ts", "why": "registry skill count" },
+        { "glob": "src/__tests__/skills.test.ts", "why": "skill counts and expected name list" },
+        { "glob": "skills/map/SKILL.md", "why": "routing row so the map can point to the skill" },
+        { "glob": "docs/CREDITS.md", "why": "credits row when the skill derives from another project" },
+        { "glob": "src/__tests__/manual-skill-contract.test.ts", "why": "entry for a manual skill with its byte limit" }
+      ],
+      "commands": [
+        "npx vitest run src/__tests__/skills.test.ts src/workflow/__tests__/registry.test.ts src/__tests__/plugin-skill-budget.test.ts src/__tests__/manual-skill-contract.test.ts tests/lint/plugin-manifest-parity.test.ts tests/lint/docs-counts.test.ts tests/integration/skill-map-references.test.ts"
+      ],
+      "material": false
+    }
+  ]
+}
