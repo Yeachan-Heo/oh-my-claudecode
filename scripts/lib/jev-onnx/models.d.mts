@@ -18,6 +18,7 @@ export type ModelPreset = {
 export const DEFAULT_MODEL_ID: string;
 export const MODELS: readonly ModelPreset[];
 export function findModel(id: string): ModelPreset | undefined;
+export function exportScriptPathFor(moduleFile: string): string;
 
 export class JevOnnxIntegrityError extends Error {}
 

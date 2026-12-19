@@ -252,7 +252,12 @@ export async function downloadModel(onnxRoot, model, { fetchFn = fetch, signal }
   }
 }
 
-const EXPORT_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'export-gliclass-instruct.py');
+/** Path of the Python export helper for a module file. */
+export function exportScriptPathFor(moduleFile) {
+  return join(dirname(moduleFile), 'export-gliclass-instruct.py');
+}
+
+const EXPORT_SCRIPT = exportScriptPathFor(fileURLToPath(import.meta.url));
 
 /**
  * Export a local GLiClass Instruct checkpoint into the model directory with the bundled Python helper. The helper checks the

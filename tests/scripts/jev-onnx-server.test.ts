@@ -8,6 +8,7 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { scoreOf } from '../../scripts/lib/jev-answers.mjs';
 import { createClassifier, installRuntime, JevOnnxRuntimeError, JevOnnxUnsupportedModelError } from '../../scripts/lib/jev-onnx/classify.mjs';
 import { answerFor, classifiedText, instructionsText, questionLabels, JevOnnxInputError } from '../../scripts/lib/jev-onnx/answers.mjs';
@@ -16,6 +17,7 @@ import {
   MODELS,
   downloadModel,
   exportInstructModel,
+  exportScriptPathFor,
   findModel,
   onnxRootOf,
   verifyModel,
@@ -337,6 +339,23 @@ describe('model files: verify, download and export', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].slice(0, 2)).toEqual(['python3', expect.stringMatching(/export-gliclass-instruct\.py$/)]);
     expect(calls[0].slice(2)).toEqual(['--model', 'edge', '--source', '/checkpoint', '--output', join(onnxRoot, instruct.id)]);
+  });
+});
+
+describe('the Python export helper path', () => {
+  it('resolves next to the model module in the source tree', () => {
+    expect(exportScriptPathFor('/repo/scripts/lib/jev-onnx/models.mjs'))
+      .toBe('/repo/scripts/lib/jev-onnx/export-gliclass-instruct.py');
+  });
+
+  it('resolves to the same shipped helper from the CLI bundle bridge/cli.cjs', () => {
+    expect(exportScriptPathFor('/repo/bridge/cli.cjs'))
+      .toBe('/repo/scripts/lib/jev-onnx/export-gliclass-instruct.py');
+  });
+
+  it('points the bundled CLI at a helper file that exists in the package', () => {
+    const packageRoot = fileURLToPath(new URL('../..', import.meta.url));
+    expect(existsSync(exportScriptPathFor(join(packageRoot, 'bridge', 'cli.cjs')))).toBe(true);
   });
 });
 
