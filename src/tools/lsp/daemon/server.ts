@@ -210,7 +210,10 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   // The pid file is the start gate: it is claimed before anything listens. A second daemon for these paths fails here while the
   // first one runs, and never touches its socket or pid file. Clients see the pid as alive and do not start another daemon.
   const startTime = await getCurrentProcessStartTime();
-  await claimPidFile(options.pidPath, JSON.stringify({ pid: process.pid, startTime, protocol: LSP_DAEMON_PROTOCOL_VERSION }));
+  await claimPidFile(
+    options.pidPath,
+    JSON.stringify({ pid: process.pid, startTime, protocol: LSP_DAEMON_PROTOCOL_VERSION, socketPath: options.socketPath }),
+  );
 
   const server = net.createServer(serveConnection);
   try {

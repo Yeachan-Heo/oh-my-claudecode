@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
+import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 import { LSP_DAEMON_MAX_LINE_LENGTH, LineReader, type LspToolResult } from '../protocol.js';
 import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
@@ -13,6 +14,7 @@ import {
   callLspDaemon,
   closeLspDaemonConnection,
   ensureLspDaemonConnection,
+  newPipeName,
   readLspDaemonStatus,
   resolveDaemonEntry,
   resolveLspDaemonPaths,
@@ -499,6 +501,100 @@ describe('LSP daemon ensure', () => {
     expect(spawns).toBe(1);
     expect(connection.pid).toBe(process.pid);
   });
+
+  it('a pipe name is random on each call and has the Windows pipe form', () => {
+    const first = newPipeName();
+
+    expect(first).toMatch(/^\\\\\.\\pipe\\omc-lsp-daemon-[0-9a-f]{32}$/);
+    expect(newPipeName()).not.toBe(first);
+  });
+
+  it('each daemon start on a pipe records its new name in the pid file, and the start after a stop uses another', async () => {
+    const paths = pathsIn('pipe-fresh');
+    const names: string[] = [];
+    const nextPipeName = (): string => {
+      const name = path.join(paths.dir, `${randomUUID()}.sock`);
+      names.push(name);
+      return name;
+    };
+    const spawnDaemon = (endpoint: string): void => {
+      void serve({ ...paths, socketPath: endpoint }, [hoverTool()]);
+    };
+    const entryPath = fileURLToPath(import.meta.url);
+
+    connections.push(await ensureLspDaemonConnection({ paths, entryPath, nextPipeName, spawnDaemon }));
+    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).socketPath).toBe(names[0]);
+    await servers[0].close();
+
+    connections.push(await ensureLspDaemonConnection({ paths, entryPath, nextPipeName, spawnDaemon }));
+    expect(names).toHaveLength(2);
+    expect(names[1]).not.toBe(names[0]);
+    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).socketPath).toBe(names[1]);
+  }, 20_000);
+
+  it('a client attaches to the pipe named in the pid file and starts nothing', async () => {
+    const paths = pathsIn('pipe-recorded');
+    await serve({ ...paths, socketPath: path.join(paths.dir, 'recorded.sock') }, [hoverTool()]);
+    let spawns = 0;
+
+    const connection = await ensureLspDaemonConnection({
+      paths,
+      entryPath: fileURLToPath(import.meta.url),
+      // The socket path of paths is not where the daemon listens, so only the recorded name can be attached to.
+      nextPipeName: () => path.join(paths.dir, 'unused.sock'),
+      spawnDaemon: () => {
+        spawns += 1;
+      },
+    });
+    connections.push(connection);
+
+    expect(spawns).toBe(0);
+    expect(connection.pid).toBe(process.pid);
+  });
+
+  it('a pipe daemon whose pid file is missing is not attached to, and a new daemon is started', async () => {
+    const paths = pathsIn('pipe-missing');
+    await serve({ ...paths, socketPath: path.join(paths.dir, 'old.sock') }, [hoverTool()]);
+    fs.rmSync(paths.pidPath);
+    let spawns = 0;
+
+    const connection = await ensureLspDaemonConnection({
+      paths,
+      entryPath: fileURLToPath(import.meta.url),
+      nextPipeName: () => path.join(paths.dir, 'new.sock'),
+      spawnDaemon: (endpoint) => {
+        spawns += 1;
+        void serve({ ...paths, socketPath: endpoint }, [hoverTool()]);
+      },
+    });
+    connections.push(connection);
+
+    expect(spawns).toBe(1);
+    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).socketPath).toBe(path.join(paths.dir, 'new.sock'));
+  }, 20_000);
+
+  it('a pipe daemon whose pid file is stale is replaced by a new daemon', async () => {
+    const paths = pathsIn('pipe-stale');
+    fs.writeFileSync(
+      paths.pidPath,
+      JSON.stringify({ pid: 999999999, startTime: 1, protocol: 1, socketPath: path.join(paths.dir, 'gone.sock') }),
+    );
+    let spawns = 0;
+
+    const connection = await ensureLspDaemonConnection({
+      paths,
+      entryPath: fileURLToPath(import.meta.url),
+      nextPipeName: () => path.join(paths.dir, 'fresh.sock'),
+      spawnDaemon: (endpoint) => {
+        spawns += 1;
+        void serve({ ...paths, socketPath: endpoint }, [hoverTool()]);
+      },
+    });
+    connections.push(connection);
+
+    expect(spawns).toBe(1);
+    expect(connection.pid).toBe(process.pid);
+  }, 20_000);
 
   it('a socket owned by another uid is refused', () => {
     const paths = pathsIn('foreign');
