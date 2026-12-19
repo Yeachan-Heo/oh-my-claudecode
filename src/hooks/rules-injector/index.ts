@@ -9,8 +9,9 @@
  */
 
 import { readFileSync, realpathSync } from 'fs';
-import { isAbsolute, relative, resolve } from 'path';
-import { findProjectRoot, findRuleFiles } from './finder.js';
+import { homedir } from 'os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
+import { findGitRoot, findProjectRoot, findRuleFiles } from './finder.js';
 import {
   createContentHash,
   isDuplicateByContentHash,
@@ -25,8 +26,9 @@ import {
   saveInjectedRules,
 } from './storage.js';
 import { isNativeDedupeEnabled, loadInstructionsLoadedRealPaths } from './instructions-loaded.js';
-import { TRACKED_TOOLS } from './constants.js';
-import type { RuleToInject } from './types.js';
+import { CONTENT_RULE_PROJECT_SUBDIRS, TRACKED_TOOLS } from './constants.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import type { ContentRule, ContentRuleFile, RuleToInject } from './types.js';
 
 // Re-export all submodules
 export * from './types.js';
@@ -261,6 +263,109 @@ export function createRulesInjectorHook(workingDirectory: string) {
      */
     isTrackedTool: (toolName: string): boolean => {
       return TRACKED_TOOLS.includes(toolName.toLowerCase());
+    },
+  };
+}
+
+/**
+ * Rule files that may carry a content condition: the working directory up to the git root (or, outside git, the nearest
+ * project marker), and the user rule directories ([$CLAUDE_CONFIG_DIR|~/.claude]/rules and ~/.omc/rules). Content rules are
+ * session policy, so the search does not stop at a sub-package's own package.json. The project root of a project rule is the
+ * directory that holds its rule folder (the globs of the rule are relative to it, as the path rules' are to the project); a
+ * user-level rule uses the nearest project marker of `cwd`. Single-file rules are not content rules.
+ * The search starts at `cwd` (findRuleFiles searches from the directory of the file it is given).
+ */
+export function collectContentRuleFiles(cwd: string): ContentRuleFile[] {
+  const projectRoot = findProjectRoot(cwd);
+  const searchRoot = findGitRoot(cwd) ?? projectRoot;
+  const hostRuleDir = join(getClaudeConfigDir(), 'rules');
+  const displayBase = searchRoot ?? cwd;
+  // findRuleFiles walks up from cwd, so a candidate found `distance` levels up has its rule folder in that ancestor.
+  const ownerDirOf = (distance: number): string => {
+    let dir = cwd;
+    for (let step = 0; step < distance; step++) dir = dirname(dir);
+    return dir;
+  };
+  return findRuleFiles(searchRoot, join(cwd, 'content-rule-search'), {
+    subdirs: CONTENT_RULE_PROJECT_SUBDIRS,
+    userDirs: [hostRuleDir, join(homedir(), '.omc', 'rules')],
+    singleFiles: false,
+  }).map((candidate) => {
+    const rel = relative(displayBase, candidate.path);
+    return {
+      path: candidate.path,
+      realPath: candidate.realPath,
+      relativePath: rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : candidate.path,
+      projectRoot: candidate.isGlobal ? projectRoot : ownerDirOf(candidate.distance),
+      // The host loads these directories itself and keeps every file in its context: a condition cannot hold back a file there.
+      hostLoaded: /[\\/]\.claude[\\/]rules[\\/]/.test(candidate.path) || candidate.path.startsWith(hostRuleDir + sep),
+    };
+  });
+}
+
+/** Why a content rule file is not loaded. */
+export type ContentRuleSkipReason = 'unreadable' | 'host-loaded-dir' | 'invalid-field' | 'invalid-condition' | 'unsafe-condition';
+
+/** Options of loadContentRule: `isSafe` decides whether a condition can take long on a long text (safe-regex in the runtime). */
+export interface ContentRuleLoadOptions {
+  isSafe?: (regex: RegExp) => boolean;
+}
+
+/**
+ * Read one content rule file. Returns null for a file without a `condition` (a path rule), a rule, or the reason the
+ * file is skipped. A condition is checked here: a field with an invalid value, a pattern that does not compile, and a
+ * pattern that `isSafe` refuses all skip the rule.
+ */
+export function loadContentRule(
+  file: ContentRuleFile,
+  options: ContentRuleLoadOptions = {},
+): { rule: ContentRule } | { skip: ContentRuleSkipReason } | null {
+  let raw: string;
+  try {
+    raw = readFileSync(file.path, 'utf-8');
+  } catch {
+    return { skip: 'unreadable' };
+  }
+  const { metadata, body } = parseRuleFrontmatter(raw);
+  if (metadata.condition === undefined) return null;
+  if (file.hostLoaded) return { skip: 'host-loaded-dir' };
+  if (metadata.invalidFields?.length) return { skip: 'invalid-field' };
+
+  const patterns = Array.isArray(metadata.condition) ? metadata.condition : [metadata.condition];
+  const flags = metadata.conditionFlags ?? 'i';
+  if (patterns.length === 0 || patterns.some((pattern) => pattern === '')) return { skip: 'invalid-condition' };
+  for (const pattern of patterns) {
+    let regex: RegExp;
+    try {
+      regex = new RegExp(pattern, flags);
+    } catch {
+      return { skip: 'invalid-condition' };
+    }
+    if (options.isSafe && !options.isSafe(regex)) return { skip: 'unsafe-condition' };
+  }
+
+  const content = body.trim();
+  // The state key of the rule: its file and everything that decides when it applies, not the body alone (two rule files can
+  // share a body with different conditions, and a disabled condition must not disable the other rule).
+  const stateKey = [
+    file.path,
+    metadata.condition,
+    metadata.conditionFlags ?? 'i',
+    metadata.on ?? 'tool-input',
+    metadata.tools ?? null,
+    metadata.action ?? 'remind',
+    metadata.repeat ?? 'once',
+    metadata.globs ?? null,
+    content,
+  ];
+  return {
+    rule: {
+      path: file.path,
+      relativePath: file.relativePath,
+      content,
+      contentHash: createContentHash(JSON.stringify(stateKey)),
+      metadata,
+      projectRoot: file.projectRoot,
     },
   };
 }
