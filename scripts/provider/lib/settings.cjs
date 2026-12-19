@@ -171,7 +171,7 @@ function addProvider(settings, opts) {
 }
 
 // The env keys of an account session: the launcher writes them, the disable of a settings copy removes them.
-const ACCOUNT_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_GUARD'];
+const ACCOUNT_ENV_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ACCOUNT_POOL', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNTS_STATE_DIR', 'OMC_ACCOUNTS_PROFILE', 'OMC_ACCOUNTS_GUARD'];
 // The guard script of this package. A copy written from another install path names the same script, so the entries are matched by its name.
 const GUARD_SCRIPT = 'provider-bash-guard.cjs';
 // True when a PreToolUse entry runs the guard of this package.
@@ -180,8 +180,8 @@ const isGuardEntry = (entry) => Array.isArray(entry?.hooks) && entry.hooks.some(
 // A background start (--bg) without --settings writes `background-<pid>.json` instead: a named copy that is kept, so it is not a session copy here.
 const SESSION_COPY_NAME = /^session-(\d+)\.json$/;
 
-// Adds an account session to a settings object: the env block gets exactly six keys (the gateway address, the client token as a header, the pool
-// marker and its port, the accounts directory, the guard configuration) and the guard hook. No model mapping, provider marker, shim
+// Adds an account session to a settings object: the env block gets exactly seven keys (the gateway address, the client token as a header, the pool
+// marker and its port, the accounts directory, the profile name that the notice hook restarts the gateway with, the guard configuration) and the guard hook. No model mapping, provider marker, shim
 // PATH or apiKeyHelper is set; the env keys that the file already holds stay. The account key never reaches this function. The guard hook is added once:
 // an earlier guard entry of the same command is replaced, so a copy that is written again keeps one.
 function addAccountsSession(settings, opts) {
@@ -194,6 +194,7 @@ function addAccountsSession(settings, opts) {
     OMC_ACCOUNT_POOL: 'anthropic',
     OMC_ALLOW_LOOPBACK_PROXY_PORT: String(port),
     OMC_ACCOUNTS_STATE_DIR: accountsDir,
+    OMC_ACCOUNTS_PROFILE: profile.name,
     OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(proxyDir)),
   };
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
