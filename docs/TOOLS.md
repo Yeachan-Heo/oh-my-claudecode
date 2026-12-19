@@ -811,7 +811,7 @@ Set `OMC_WIKI_GRAPH=1` when the MCP server starts to enable typed relations betw
 wiki_ingest(title="Alice", content="Alice wrote the billing retry logic.", tags=["person"], category="reference", sources=["session-12"], relations=[{"rel": "CONTRIBUTED_TO", "to": "billing", "evidence": "Alice wrote the billing retry logic"}])
 ```
 
-#### `wiki_graph`
+##### `wiki_graph`
 
 Queries the relations. `op` is `neighbors`, `backlinks` (relations and `[[links]]`), `traverse` (`hops` 1 or 2), `path` (up to 2 hops), `timeline` (relations by `since`), `communities` (connected components over relations), or `export` (`format` json, graphml or jsonld). The graph is built from the live pages on each call. A relation whose evidence is gone from its page is hidden unless `includeStale=true`. Results are cut at 4 KB, at a line break, except `export`: `export` writes the whole graph to `.omc/wiki/graph.<format>` (overwriting the previous one) and returns the path and the size.
 
@@ -819,13 +819,13 @@ Queries the relations. `op` is `neighbors`, `backlinks` (relations and `[[links]
 wiki_graph(op="traverse", from="alice", hops=2)
 ```
 
-#### `wiki_relation_audit`
+##### `wiki_relation_audit`
 
 Without `verdicts`, returns a deterministic sample of up to 50 relations with their evidence quotes. Call again with one `{id, correct}` per sampled id; the precision goes to `log.md`, and anything below 90% is marked `below target`.
 
-#### `wiki_merge`
+##### `wiki_merge`
 
-`wiki_merge` lists duplicate candidates with their evidence and a confidence; it changes nothing and takes no arguments besides `workingDirectory`. Merging is not available in this build.
+`op="propose"` lists duplicate candidates with their evidence and a confidence; it changes nothing. `op="apply"` refuses unless the pairs are listed in `approved` and `OMC_WIKI_HISTORY=1` is set. With `OMC_WIKI_HISTORY=1` each approved pair is merged with the same merge as `wiki_lifecycle`: the first page of the pair stays and the second is archived.
 
 ### Memory index (`OMC_MEMORY_INDEX=1`)
 
@@ -847,6 +847,20 @@ Scope comes from `OMC_MEMORY_SCOPE`: `project` (default), `global` (the shared l
 Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0.1` or `[::1]` only), `OMC_EMBED_MODEL`, and `OMC_EMBED_KEY_ENV` (the name of the variable that holds the API key; the key is sent as a bearer token and never printed). The client calls `POST {url}/embeddings` in the OpenAI format; vector and keyword rankings are fused by reciprocal rank. A changed model or dimension pauses vector search (the result says `vector_paused: true`) until `omc memory index --force`. If the endpoint fails, results come from the keyword index, with one warning per process.
 
 If `better-sqlite3` or FTS5 is not available, the index is skipped with one warning and `wiki_query` uses the keyword scan. `omc memory diagnose` says which part is missing.
+
+### History (`OMC_WIKI_HISTORY=1`)
+
+Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a page keeps the replaced bytes in `.omc/wiki/.history/<slug>/<revision>.md`, with a row in `index.jsonl`, and the page carries a `revision` number. At most 50 stored versions are kept per page; older ones fold into one range that reads report as `retention_window`. Without the switch, pages are written as before and no history is kept.
+
+With the switch on:
+
+- `wiki_read`, `wiki_query` and `wiki_list` take `knownAsOf` (the version recorded at or before that instant) and `asOf` (the version that holds at that world time, from `valid_from` and `valid_until`). `wiki_read` also takes `revision`. A read states a `verdict` (`value`, `no_recorded_assertion`, `withdrawn`, `ended` or `not_retained`) and a coverage line that names any gap (`before_retained_history` or `retention_window`). These reads do not use the memory index.
+- `wiki_history` lists the stored versions of a page, newest first.
+- `wiki_lifecycle` runs `correct` (a new page replaces one, which becomes superseded), `withdraw`, `supersede` (one page replaces up to 25), `merge` (the page named by `other` moves to `.omc/wiki/archive/` and its links point to `page`) and `undo` (reverts the request named by `target`). `expectedRevision` must match the page revision, or nothing is written. A repeated `requestId` returns the stored receipt from `.omc/wiki/.receipts/`.
+- `wiki_query` and `wiki_list` leave out superseded and withdrawn pages unless `includeInactive` is true. `index.md` lists active pages only.
+- `wiki_delete` removes a page together with its history.
+- `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]` prints the versions, or the verdict and coverage for a time.
+- `lintWiki` reports `superseded-link` (a link to a superseded page, with its replacement) and `validity-expired` (an active page whose `valid_until` has passed).
 
 ---
 

@@ -1,11 +1,14 @@
 /**
  * Wiki Merge
  *
- * Duplicate-page proposals for graph mode. This only lists likely duplicate pages with their evidence and
- * changes nothing; merging is not part of this module.
+ * Alias merging for graph mode. `propose` lists likely duplicate pages with their evidence;
+ * `apply` merges only pairs the user approved explicitly, and needs OMC_WIKI_HISTORY=1.
+ * Merges are never automatic.
  */
 
+import { randomUUID } from 'crypto';
 import { readGraphSchema } from './relations.js';
+import { runWikiLifecycle } from './lifecycle.js';
 import { readAllPages, resolveStoredLinks } from './storage.js';
 import type { WikiPage } from './types.js';
 
@@ -19,16 +22,28 @@ export interface WikiMergeProposal {
   confidence: 'high' | 'medium' | 'low';
 }
 
-/** List the duplicate-page candidates of a wiki root. Throws with the reason when it cannot run. */
-export function runWikiMerge(root: string): string {
+export interface WikiMergePair {
+  a: string;
+  b: string;
+}
+
+export type WikiMergeInput =
+  | { op: 'propose' }
+  | { op: 'apply'; approved: WikiMergePair[] };
+
+/** Run a merge operation on a wiki root. Throws with the reason when it cannot run. */
+export function runWikiMerge(root: string, input: WikiMergeInput): string {
   if (!readGraphSchema(root)) {
     throw new Error('graph mode off: set OMC_WIKI_GRAPH=1 and add a ## Relations section to .omc/wiki/SCHEMA.md');
   }
-  const proposals = proposeMerges(root);
-  if (proposals.length === 0) return 'no merge candidates';
-  return proposals
-    .map(p => `${p.a} + ${p.b} | confidence: ${p.confidence} | ${p.evidence.join('; ')}`)
-    .join('\n');
+  if (input.op === 'propose') {
+    const proposals = proposeMerges(root);
+    if (proposals.length === 0) return 'no merge candidates';
+    return proposals
+      .map(p => `${p.a} + ${p.b} | confidence: ${p.confidence} | ${p.evidence.join('; ')}`)
+      .join('\n');
+  }
+  return applyApproved(root, input.approved);
 }
 
 /**
@@ -130,4 +145,23 @@ function linkedFilenames(page: WikiPage, byFilename: Map<string, WikiPage>): Set
   const names = new Set<string>(resolveStoredLinks(page, filename => byFilename.get(filename)));
   for (const relation of page.frontmatter.relations ?? []) names.add(relation.to);
   return names;
+}
+
+/**
+ * apply: merges each approved pair with the wiki lifecycle merge. The first page of a pair
+ * survives and the second is archived. Only with OMC_WIKI_HISTORY=1.
+ */
+function applyApproved(root: string, approved: WikiMergePair[]): string {
+  if (approved.length === 0) throw new Error('not approved: list the pairs to merge in approved');
+  if (process.env.OMC_WIKI_HISTORY !== '1') throw new Error('requires OMC_WIKI_HISTORY=1');
+  return approved.map(pair => {
+    const receipt = runWikiLifecycle(root, {
+      action: 'merge',
+      page: pair.a,
+      other: pair.b,
+      requestId: `merge-${randomUUID()}`,
+      reason: 'approved merge',
+    });
+    return `merged ${pair.b} into ${pair.a} (receipt ${receipt.requestId})`;
+  }).join('\n');
 }

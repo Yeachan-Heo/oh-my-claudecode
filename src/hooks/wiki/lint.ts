@@ -16,6 +16,7 @@ import {
 import {
   readAllPages,
   appendLog,
+  isActivePage,
   resolveStoredLinks,
 } from './storage.js';
 import { readGraphSchema, readOntologyRelationTypes, type WikiRelationSchema } from './relations.js';
@@ -96,6 +97,29 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
         severity: 'info',
         type: 'low-confidence',
         message: `"${page.frontmatter.title}" has low confidence — consider verifying or removing`,
+      });
+    }
+
+    // Lifecycle: a link to a superseded page names the page that replaced it
+    for (const link of linksByFilename.get(page.filename)!) {
+      const target = pagesByFilename.get(link);
+      if (target?.frontmatter.lifecycle !== 'superseded') continue;
+      issues.push({
+        page: page.filename,
+        severity: 'warning',
+        type: 'superseded-link',
+        message: `Links to "${target.frontmatter.title}", which is superseded; use "${target.frontmatter.superseded_by ?? 'its replacement'}"`,
+      });
+    }
+
+    // Lifecycle: an active page whose stated validity has ended
+    const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
+    if (isActivePage(page) && !Number.isNaN(validUntil) && validUntil <= now) {
+      issues.push({
+        page: page.filename,
+        severity: 'warning',
+        type: 'validity-expired',
+        message: `"${page.frontmatter.title}" held until ${page.frontmatter.valid_until} and is still active`,
       });
     }
 

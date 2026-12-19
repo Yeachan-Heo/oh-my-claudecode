@@ -18,7 +18,7 @@ import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../li
 import { embedTexts, readEmbedConfig, type EmbedConfig } from '../../lib/embed-client.js';
 import { getNotepadPath, readNotepad } from '../notepad/index.js';
 import { loadProjectMemory } from '../project-memory/storage.js';
-import { getWikiDir, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
+import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import type { WikiPage } from './types.js';
 
 /** Bump when the table layout changes; a stored index with another version is rebuilt. */
@@ -358,7 +358,7 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
 /** Every document the index holds for a project root. */
 export async function collectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   const wikiDir = getWikiDir(root);
-  const wiki = readAllPages(root).map(page => wikiDoc(wikiDir, page, 'project'));
+  const wiki = readAllPages(root).filter(isActivePage).map(page => wikiDoc(wikiDir, page, 'project'));
   return [...wiki, ...globalWikiDocs(), ...(await projectMemoryDocs(root)), ...notepadDoc(root)];
 }
 
