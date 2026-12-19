@@ -3,7 +3,7 @@
  * Every case runs the real state hook (scripts/jev-task-list-state.mjs) in a temporary directory; no network.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
@@ -142,5 +142,34 @@ describe('retention of the event journal', () => {
     L.pruneJournal(environment, Date.now() + 8 * DAY);
 
     expect(recordNames(c)).toEqual([]);
+  }, CASE_MS);
+
+  // Records already on disk with the counter at `last`; the hook writes the next number after them.
+  const seedJournal = (c, last, numbers) => {
+    mkdirSync(journalDir(c), { recursive: true });
+    for (const n of numbers) {
+      writeFileSync(join(journalDir(c), `${String(n).padStart(12, '0')}.json`), JSON.stringify({ v: 1, seq: n, ts: new Date().toISOString() }));
+    }
+    writeFileSync(join(journalDir(c), 'seq'), String(last));
+  };
+
+  it('prunes by itself when the hook writes record 1000, without a call of prune', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1', OMC_TASK_JOURNAL_RETAIN_ROWS: '2', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' });
+    seedJournal(c, 999, [997, 998, 999]);
+
+    await hook(c, listCall('prune-hook', 1, { items: itemsTo(1, 'hook') }), environment);
+
+    expect(recordNames(c)).toEqual(['000000000999.json', '000000001000.json']);
+  }, CASE_MS);
+
+  it('does not prune before the hook has written a multiple of 1000 records', async () => {
+    const c = fresh();
+    const environment = envFor(c, { OMC_TASK_JOURNAL: '1', OMC_TASK_JOURNAL_RETAIN_ROWS: '2', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' });
+    seedJournal(c, 998, [997, 998]);
+
+    await hook(c, listCall('no-prune-hook', 1, { items: itemsTo(1, 'hook') }), environment);
+
+    expect(recordNames(c)).toEqual(['000000000997.json', '000000000998.json', '000000000999.json']);
   }, CASE_MS);
 });

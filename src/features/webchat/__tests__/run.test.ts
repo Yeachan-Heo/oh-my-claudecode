@@ -37,7 +37,7 @@ function fakeIo(overrides: Partial<WebchatRunIo> = {}): WebchatRunIo {
 }
 
 describe('omc webchat run', () => {
-  it('skips the first clipboard read, then applies a block that appears once after an Enter', async () => {
+  it('applies a block that appears after the first read, once an Enter is given', async () => {
     // The paste command answers with plain text on its first call and with a block from the second call on.
     writeFileSync(join(root, 'plain.txt'), 'just a sentence, no block\n');
     writeFileSync(join(root, 'block.txt'), `a.txt\n${FENCE}\n<<<<<<< SEARCH\none\n=======\nONE\n>>>>>>> REPLACE\n${FENCE}\n`);
@@ -53,6 +53,17 @@ describe('omc webchat run', () => {
 
     expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('ONE\n');
     expect(nextLine).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not offer a block already on the clipboard at start, so no stale answer is applied', async () => {
+    const nextLine = vi.fn(async () => '');
+    const io = fakeIo({ readClipboard: () => `a.txt\n${FENCE}\nchanged\n${FENCE}\n`, nextLine });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 3 });
+
+    expect(nextLine).not.toHaveBeenCalled();
+    expect(io.log).not.toHaveBeenCalledWith('Changes found in the clipboard:');
+    expect(readFileSync(join(root, 'a.txt'), 'utf-8')).toBe('one\n');
   });
 
   it('does not apply when the answer at the prompt is not an empty line', async () => {

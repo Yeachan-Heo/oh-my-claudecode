@@ -3,7 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { webchatCommand } from '../commands/webchat.js';
+import { PassThrough } from 'node:stream';
+import { stdinLines, webchatCommand } from '../commands/webchat.js';
 
 const WEBCHAT_ENV = [
   'OMC_WEBCHAT',
@@ -185,5 +186,33 @@ describe('omc webchat paste', () => {
 
     expect(process.exitCode).toBeUndefined();
     expect(readFileSync(join(tempDir, 'new.txt'), 'utf-8')).toBe('');
+  });
+});
+
+describe('omc webchat run input', () => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  it('hands piped lines out in order and then null', async () => {
+    const input = new PassThrough();
+    const lines = stdinLines(input, false);
+    input.end('first\nsecond\n');
+
+    expect(await lines.next()).toBe('first');
+    expect(await lines.next()).toBe('second');
+    expect(await lines.next()).toBeNull();
+    lines.close();
+  });
+
+  it('drops a line typed before the prompt, so a stray Enter does not apply the changes', async () => {
+    const input = new PassThrough();
+    const lines = stdinLines(input, true);
+    input.write('stray\n');
+    await settle();
+
+    const answer = lines.next();
+    input.write('\n');
+
+    expect(await answer).toBe('');
+    lines.close();
   });
 });

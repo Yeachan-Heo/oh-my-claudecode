@@ -1,11 +1,17 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CHANNEL_CONTENT_MAX_BYTES, createChannelServer, deliverChannelInbox } from '../channel-server.js';
+import {
+  CHANNEL_CONTENT_MAX_BYTES,
+  createChannelServer,
+  deliverChannelInbox,
+  runChannelServer,
+} from '../channel-server.js';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -105,5 +111,35 @@ describe('omc-channel server', () => {
     const params = received[0].params as { content: string };
     expect(Buffer.byteLength(params.content)).toBeLessThanOrEqual(CHANNEL_CONTENT_MAX_BYTES);
     expect(params.content.endsWith('\ufffd')).toBe(false);
+  });
+
+  it('stops polling the inbox when stdin ends, so an entry written later is left in the inbox', async () => {
+    const server = createChannelServer();
+    const client = new Client({ name: 'channel-test', version: '1.0.0' });
+    const received: Notification[] = [];
+    client.fallbackNotificationHandler = async (notification) => {
+      received.push(notification);
+    };
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    const stopped = runChannelServer({
+      server,
+      transport: serverTransport,
+      inboxDir: inbox,
+      pollIntervalMs: 10,
+      processRef,
+    });
+    await client.connect(clientTransport);
+
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'first', meta: { kind: 'note' } }));
+    await waitFor(() => received.length === 1);
+
+    processRef.stdin.emit('end');
+    await expect(stopped).resolves.toBe('stdin end');
+
+    writeFileSync(join(inbox, 'b.json'), JSON.stringify({ content: 'second', meta: { kind: 'note' } }));
+    await sleep(50);
+    expect(received).toHaveLength(1);
+    expect(existsSync(join(inbox, 'b.json'))).toBe(true);
   });
 });
