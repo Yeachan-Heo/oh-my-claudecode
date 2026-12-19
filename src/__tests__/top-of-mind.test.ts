@@ -1,0 +1,166 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+// scripts/top-of-mind.mjs runs on every UserPromptSubmit. These tests run it as the host does: a fresh
+// process, the payload on stdin, and only the environment the test sets (HOME points into a temp sandbox).
+
+const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const SCRIPT = join(REPO_ROOT, 'scripts', 'top-of-mind.mjs');
+const PAYLOAD = { hook_event_name: 'UserPromptSubmit', prompt: 'hi' };
+const HOST_LIMIT = 9500;
+const TRUNCATED = '[top-of-mind truncated]';
+
+let sandbox: string;
+let home: string;
+let proj: string;
+
+beforeEach(() => {
+  sandbox = mkdtempSync(join(tmpdir(), 'top-of-mind-'));
+  home = join(sandbox, 'home');
+  proj = join(sandbox, 'proj');
+  mkdirSync(home);
+  mkdirSync(proj);
+  execFileSync('git', ['init', '-q'], { cwd: proj });
+});
+
+afterEach(() => {
+  rmSync(sandbox, { recursive: true, force: true });
+});
+
+function runHook(env: Record<string, string> = {}, payload: Record<string, unknown> = PAYLOAD) {
+  const result = spawnSync(process.execPath, [SCRIPT], {
+    cwd: proj,
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, TMPDIR: sandbox, ...env },
+    input: JSON.stringify({ session_id: 'top-of-mind-test', cwd: proj, ...payload }),
+    encoding: 'utf-8',
+    timeout: 15_000,
+  });
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+function contextOf(stdout: string): string {
+  return JSON.parse(stdout).hookSpecificOutput.additionalContext;
+}
+
+function writeFile(path: string, text: string): string {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, text);
+  return path;
+}
+
+describe('top-of-mind hook (UserPromptSubmit)', () => {
+  it('wraps OMC_TOP_OF_MIND_TEXT in a top-of-mind frame as hook output', () => {
+    const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'Never push to main' });
+
+    expect(run.status).toBe(0);
+    expect(JSON.parse(run.stdout)).toEqual({
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'UserPromptSubmit',
+        additionalContext: '<top-of-mind>\nNever push to main\n</top-of-mind>',
+      },
+    });
+  });
+
+  it('prints nothing and exits 0 when neither source is set', () => {
+    const run = runHook();
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
+  it('prints nothing when DISABLE_OMC=1 even though a source is set', () => {
+    const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'Never push to main', DISABLE_OMC: '1' });
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
+  it('expands ~/ in OMC_TOP_OF_MIND_FILE and places the text before the file', () => {
+    writeFile(join(home, 'tom.md'), 'A');
+    const run = runHook({ OMC_TOP_OF_MIND_TEXT: 'B', OMC_TOP_OF_MIND_FILE: '~/tom.md' });
+
+    const context = contextOf(run.stdout);
+    expect(run.status).toBe(0);
+    expect(context.indexOf('B')).toBeGreaterThanOrEqual(0);
+    expect(context.indexOf('B')).toBeLessThan(context.indexOf('A'));
+    expect(context).toBe('<top-of-mind>\nB\nA\n</top-of-mind>');
+  });
+
+  it('prints nothing and exits 0 when OMC_TOP_OF_MIND_FILE does not exist', () => {
+    const run = runHook({ OMC_TOP_OF_MIND_FILE: join(sandbox, 'missing.md') });
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
+  it('caps the whole context, frame included, at 9500 characters and marks the cut before the closing tag', () => {
+    const file = writeFile(join(sandbox, 'long.md'), 'ą'.repeat(70_000));
+    const run = runHook({ OMC_TOP_OF_MIND_FILE: file, OMC_TOP_OF_MIND_MAX_CHARS: '20000' });
+
+    const context = contextOf(run.stdout);
+    expect(run.status).toBe(0);
+    expect(context.length).toBeLessThanOrEqual(HOST_LIMIT);
+    expect(context.length).toBeGreaterThan(HOST_LIMIT - 10);
+    expect(context.startsWith('<top-of-mind>\n')).toBe(true);
+    expect(context.endsWith(`\n${TRUNCATED}\n</top-of-mind>`)).toBe(true);
+    expect(context).not.toContain('\uFFFD');
+  });
+
+  it('uses 4000 characters when OMC_TOP_OF_MIND_MAX_CHARS is unset', () => {
+    const file = writeFile(join(sandbox, 'long.md'), 'ą'.repeat(70_000));
+    const run = runHook({ OMC_TOP_OF_MIND_FILE: file });
+
+    const context = contextOf(run.stdout);
+    expect(context.length).toBeLessThanOrEqual(4000);
+    expect(context.length).toBeGreaterThan(3990);
+    expect(context.endsWith(`\n${TRUNCATED}\n</top-of-mind>`)).toBe(true);
+  });
+
+  it('never leaves a lone surrogate when the cut falls inside an emoji', () => {
+    const file = writeFile(join(sandbox, 'emoji.md'), '😀'.repeat(200));
+    const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    // Every limit from the smallest accepted value to a few dozen characters above it, so that some cut lands
+    // between the two halves of a pair.
+    for (let limit = 60; limit <= 100; limit += 1) {
+      const run = runHook({ OMC_TOP_OF_MIND_FILE: file, OMC_TOP_OF_MIND_MAX_CHARS: String(limit) });
+      const context = contextOf(run.stdout);
+      expect(context.length, `limit ${limit}`).toBeLessThanOrEqual(limit);
+      expect(lone.test(context), `limit ${limit}`).toBe(false);
+      expect(context, `limit ${limit}`).not.toContain('\uFFFD');
+    }
+  }, 30_000);
+
+  it('adds high-priority project directives only when OMC_TOP_OF_MIND_DIRECTIVES=1', () => {
+    const memory = {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: proj,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [
+        { timestamp: 1, directive: 'Never use rm -rf', context: 'cleanup', source: 'explicit', priority: 'high' },
+        { timestamp: 2, directive: 'Prefer tabs', context: 'style', source: 'explicit', priority: 'normal' },
+      ],
+    };
+    writeFile(join(proj, '.omc', 'project-memory.json'), JSON.stringify(memory));
+
+    const off = runHook();
+    const on = runHook({ OMC_TOP_OF_MIND_DIRECTIVES: '1' });
+
+    expect(off.stdout).toBe('');
+    const context = contextOf(on.stdout);
+    expect(on.status).toBe(0);
+    expect(context).toContain('Never use rm -rf');
+    expect(context).not.toContain('Prefer tabs');
+  });
+});
