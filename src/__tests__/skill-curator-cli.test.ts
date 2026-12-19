@@ -315,6 +315,47 @@ describe('omc skill-curator (sub-step c)', () => {
     expect(run(['bogus'])).toBe(2);
   });
 
+  it('a misspelled or unknown flag exits with code 2 and moves no skill, so run never archives by accident', () => {
+    const { paths } = fixture();
+    const before = snapshotDir(userDir);
+
+    for (const flag of ['--dryrun', '--dry', '--dry_run', '-n']) {
+      err = [];
+      expect(run(['run', flag])).toBe(2);
+      expect(err.join('\n')).toContain(flag);
+    }
+
+    expect(snapshotDir(userDir)).toBe(before);
+    expect(existsSync(paths.A)).toBe(true);
+  });
+
+  it('extra operands and flags a command does not take exit with code 2 and change nothing', () => {
+    const { paths } = fixture();
+    const before = snapshotDir(userDir);
+
+    expect(run(['run', 'A'])).toBe(2);
+    expect(run(['run', '--json'])).toBe(2);
+    expect(run(['status', '--dry-run'])).toBe(2);
+    expect(run(['pin', 'A', 'B'])).toBe(2);
+
+    expect(snapshotDir(userDir)).toBe(before);
+    expect(existsSync(paths.A)).toBe(true);
+  });
+
+  it('status prints the path of each nested learned skill, so SKILL files can be told apart and pinned by path', () => {
+    const a = join(userDir, 'a', 'SKILL.md');
+    const b = join(userDir, 'b', 'SKILL.md');
+    mkdirSync(join(userDir, 'a'), { recursive: true });
+    mkdirSync(join(userDir, 'b'), { recursive: true });
+    writeFileSync(a, skillText('a', 'extracted'));
+    writeFileSync(b, skillText('b', 'extracted'));
+
+    expect(run(['status'])).toBe(0);
+
+    expect(out.some((line) => line.includes(`\t${a}`))).toBe(true);
+    expect(out.some((line) => line.includes(`\t${b}`))).toBe(true);
+  });
+
   it('restore by path brings back the named nested skill, not another skill with the same file name', () => {
     const a = join(userDir, 'a', 'SKILL.md');
     const b = join(userDir, 'b', 'SKILL.md');

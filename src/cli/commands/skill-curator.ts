@@ -52,6 +52,23 @@ const USAGE = [
   '  ledger                   print the ledger as JSON lines',
 ].join('\n');
 
+/** The options and operand count each subcommand takes. Anything else is a usage error, so a typo never runs a command. */
+const SUBCOMMAND_ARGS: ReadonlyMap<string, { flags: readonly string[]; operands: number }> = new Map([
+  ['status', { flags: ['--json'], operands: 0 }],
+  ['run', { flags: ['--dry-run'], operands: 0 }],
+  ['pin', { flags: [], operands: 1 }],
+  ['unpin', { flags: [], operands: 1 }],
+  ['lock', { flags: [], operands: 1 }],
+  ['unlock', { flags: [], operands: 1 }],
+  ['adopt', { flags: [], operands: 1 }],
+  ['archive', { flags: [], operands: 1 }],
+  ['restore', { flags: [], operands: 1 }],
+  ['list-archived', { flags: [], operands: 0 }],
+  ['backup', { flags: [], operands: 0 }],
+  ['purge', { flags: ['--yes'], operands: 1 }],
+  ['ledger', { flags: [], operands: 0 }],
+]);
+
 /** The directories that hold learned skills of the user scope, as the skill finder reads them. */
 function userSkillDirs(): string[] {
   return [...new Set([...getGlobalOmcConfigCandidates('skills'), USER_SKILLS_DIR])];
@@ -110,8 +127,20 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
   const out = io.out ?? ((line: string) => console.log(line));
   const fail = io.err ?? ((line: string) => console.error(line));
   const [command, ...rest] = args;
-  const flags = new Set(rest.filter((arg) => arg.startsWith('--')));
-  const operands = rest.filter((arg) => !arg.startsWith('--'));
+  const spec = command === undefined ? undefined : SUBCOMMAND_ARGS.get(command);
+  if (spec) {
+    const unknown = rest.find((arg) => arg.startsWith('-') && !spec.flags.includes(arg));
+    if (unknown !== undefined) {
+      fail(`unknown option ${unknown} for ${command}\n${USAGE}`);
+      return 2;
+    }
+  }
+  const flags = new Set(rest.filter((arg) => arg.startsWith('-')));
+  const operands = rest.filter((arg) => !arg.startsWith('-'));
+  if (spec && operands.length > spec.operands) {
+    fail(`${command} takes ${spec.operands} operand(s), got ${operands.length}\n${USAGE}`);
+    return 2;
+  }
   const name = operands[0];
 
   const withSkill = (run: (skill: CuratorSkill) => number): number => {
@@ -162,7 +191,7 @@ function dispatchSkillCurator(args: string[], io: SkillCuratorIo): number {
         out(JSON.stringify(rows, null, 2));
       } else {
         for (const row of rows) {
-          out(`${row.decision}\t${row.name}\t${row.scope}\t${row.source ?? 'unknown'}\tinjections=${row.injections}\tidle=${row.idleDays}d`);
+          out(`${row.decision}\t${row.name}\t${row.scope}\t${row.source ?? 'unknown'}\tinjections=${row.injections}\tidle=${row.idleDays}d\t${row.path}`);
         }
       }
       return 0;
