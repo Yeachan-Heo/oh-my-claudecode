@@ -46,6 +46,25 @@ function pathsIn(name: string): LspDaemonPaths {
   return { dir, socketPath: path.join(dir, 'd.sock'), pidPath: path.join(dir, 'd.pid') };
 }
 
+// A raw test server. Its connections are read (a paused socket would never see the client close) and dropped by stop(), so
+// stop() does not wait for a peer that has gone away.
+async function listenWith(socketPath: string, onConnection: (socket: net.Socket) => void): Promise<() => Promise<void>> {
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on('error', () => undefined);
+    socket.on('close', () => sockets.delete(socket));
+    socket.resume();
+    onConnection(socket);
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  return () =>
+    new Promise<void>((resolve) => {
+      for (const socket of sockets) socket.destroy();
+      server.close(() => resolve());
+    });
+}
+
 function hoverTool(onStart?: () => void): LspDaemonTool {
   let started = false;
   return {
@@ -213,7 +232,7 @@ describe('LSP daemon start and attach failures', () => {
     expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
     const connection = await connect(paths);
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover a.ts' }],
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
 
@@ -226,29 +245,27 @@ describe('LSP daemon start and attach failures', () => {
     ).rejects.toThrow('already answers');
     const connection = await connect(paths);
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
-      content: [{ type: 'text', text: 'hover a.ts' }],
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   });
 
   it('an attach to a daemon that accepts the connection and never answers is refused as unavailable', async () => {
     const paths = pathsIn('silent');
-    const silent = net.createServer((socket) => socket.on('error', () => undefined));
-    await new Promise<void>((resolve) => silent.listen(paths.socketPath, resolve));
+    const stop = await listenWith(paths.socketPath, () => undefined);
     try {
       await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     } finally {
-      await new Promise<void>((resolve) => silent.close(() => resolve()));
+      await stop();
     }
   }, 15_000);
 
   it('an attach to a daemon that closes the connection at once is refused as unavailable', async () => {
     const paths = pathsIn('closing');
-    const closing = net.createServer((socket) => socket.end());
-    await new Promise<void>((resolve) => closing.listen(paths.socketPath, resolve));
+    const stop = await listenWith(paths.socketPath, (socket) => socket.end());
     try {
       await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
     } finally {
-      await new Promise<void>((resolve) => closing.close(() => resolve()));
+      await stop();
     }
   });
 

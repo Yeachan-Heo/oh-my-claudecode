@@ -302,7 +302,7 @@ function startChild(command: string, args: string[], cwd: string): ChildProcess 
   const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   // A spawn that fails emits 'error' on the next tick. Until a DapClient takes the child over, nothing else listens, and an
   // unlistened 'error' event is thrown out of the process. connectWithRetry reports the failure from the missing pid.
-  child.once('error', () => {});
+  child.once('error', () => undefined);
   return child;
 }
 

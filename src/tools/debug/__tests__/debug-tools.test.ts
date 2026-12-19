@@ -276,11 +276,13 @@ describe('debug tool session state and modes', () => {
     const attached = await call({ action: 'attach', pid: 4242, adapter: 'fake' });
     expect(attached.isError).toBeFalsy();
     await call({ action: 'terminate' });
-    expect(sentCommands('disconnect').at(-1)).toEqual({ terminateDebuggee: false });
+    const detached = sentCommands('disconnect');
+    expect(detached[detached.length - 1]).toEqual({ terminateDebuggee: false });
     const launched = await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
     expect(launched.isError).toBeFalsy();
     await call({ action: 'terminate' });
-    expect(sentCommands('disconnect').at(-1)).toEqual({ terminateDebuggee: true });
+    const ended = sentCommands('disconnect');
+    expect(ended[ended.length - 1]).toEqual({ terminateDebuggee: true });
   }, 30_000);
 
   it('frames an adapter error as untrusted text: control codes are stripped and the text is capped', async () => {
