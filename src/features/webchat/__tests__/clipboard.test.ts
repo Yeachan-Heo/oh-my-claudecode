@@ -13,7 +13,7 @@ describe('clipboard tools', () => {
     const copy = COPY_TOOLS.find((tool) => tool.command === 'powershell');
     const paste = PASTE_TOOLS.find((tool) => tool.command === 'powershell');
 
-    expect(copy?.args.join(' ')).toContain('new System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)');
+    expect(copy?.args.join(' ')).toContain('New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)');
     expect(paste?.args.join(' ')).toContain('[System.Text.Encoding]::UTF8.GetBytes(');
     expect(paste?.args.join(' ')).toContain('[Console]::OpenStandardOutput()');
   });
