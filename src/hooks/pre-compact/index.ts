@@ -250,13 +250,18 @@ export async function saveModeSummary(
 }
 
 /**
- * The ultragoal mode of a checkpoint: the active story of the plan (activeGoalId) and the plan artifact. The cycle count is the
+ * The ultragoal mode of a checkpoint, for the session that runs the ultragoal: its session ultragoal state must be active, and
+ * then the plan's active story (activeGoalId) and artifact are recorded. The plan itself is project-wide, so without this
+ * session check every session of the project would be checkpointed into a story it never started. The cycle count is the
  * consecutive stop blocks without progress that the session counted (stopProgress.blocks, kept with OMC_JEV_STOP_PROGRESS=1; 0 otherwise).
  */
 async function activeUltragoalMode(
   directory: string,
   sessionId?: string,
 ): Promise<CompactCheckpoint["active_modes"]["ultragoal"] | undefined> {
+  if (!sessionId) return undefined;
+  const state = readModeState<{ active?: boolean; stopProgress?: { blocks?: unknown } }>("ultragoal", directory, sessionId);
+  if (!state?.active) return undefined;
   let plan: Awaited<ReturnType<typeof readUltragoalPlan>>;
   try {
     plan = await readUltragoalPlan(directory, await resolveActivePlanId(directory));
@@ -264,8 +269,7 @@ async function activeUltragoalMode(
     return undefined;
   }
   if (!plan.activeGoalId) return undefined;
-  const state = readModeState<{ stopProgress?: { blocks?: unknown } }>("ultragoal", directory, sessionId);
-  const cycle = typeof state?.stopProgress?.blocks === "number" ? state.stopProgress.blocks : 0;
+  const cycle = typeof state.stopProgress?.blocks === "number" ? state.stopProgress.blocks : 0;
   return { cycle, story: plan.activeGoalId, artifact: plan.goalsPath };
 }
 

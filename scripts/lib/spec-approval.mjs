@@ -1,6 +1,7 @@
 // Spec approval gate for the PreToolUse hook (Skill calls).
-// A spec crystallized by deep-interview is approved by its content: the deep-interview state holds the
-// absolute spec path and the sha256 recorded at approval time. Before an execution skill starts, the hash
+// A spec crystallized by deep-interview is approved by its content: the spec-approval state holds the
+// absolute spec path and the sha256 recorded at approval time. It is its own state file, so the release write of
+// deep-interview state (which replaces that file) cannot erase the approval. Before an execution skill starts, the hash
 // is recomputed from the file on disk; a difference refuses the skill until the spec is approved again.
 import { createHash } from 'crypto';
 import { readFileSync } from 'fs';
@@ -12,11 +13,11 @@ const SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 export const SPEC_CHANGED_REASON = 'spec changed after approval, approve it again';
 export const SPEC_MISSING_REASON = 'approved spec file is missing, approve it again';
 
-function readDeepInterviewState(omcRoot, sessionId) {
+function readApprovalState(omcRoot, sessionId) {
   const stateDir = join(omcRoot, 'state');
   const path = sessionId && SESSION_ID_PATTERN.test(sessionId)
-    ? join(stateDir, 'sessions', sessionId, 'deep-interview-state.json')
-    : join(stateDir, 'deep-interview-state.json');
+    ? join(stateDir, 'sessions', sessionId, 'spec-approval-state.json')
+    : join(stateDir, 'spec-approval-state.json');
   try {
     return JSON.parse(readFileSync(path, 'utf8'));
   } catch {
@@ -34,9 +35,9 @@ export function checkApprovedSpec(omcRoot, sessionId, skillName) {
   const normalized = String(skillName || '').toLowerCase().replace(/^oh-my-claudecode:/, '');
   if (!EXECUTION_SKILLS.has(normalized)) return { allowed: true };
 
-  const state = readDeepInterviewState(omcRoot, sessionId);
-  const approvedPath = state?.approved_spec_path;
-  const approvedSha = state?.approved_spec_sha256;
+  const approval = readApprovalState(omcRoot, sessionId);
+  const approvedPath = approval?.approved_spec_path;
+  const approvedSha = approval?.approved_spec_sha256;
   if (typeof approvedPath !== 'string' || typeof approvedSha !== 'string') return { allowed: true };
 
   if (!isAbsolute(approvedPath)) return { allowed: false, reason: SPEC_MISSING_REASON };

@@ -111,7 +111,7 @@ When `{{ARGUMENTS}}` contains `--crystallize`, write the spec from the conversat
 - Skip Phase 1 through Phase 3: no brownfield exploration, no Round 0, no questions, no ambiguity scoring. Go to Phase 4 with the conversation as the source.
 - The Phase 4 metadata adds `- Source: conversation`. Add an `## Open Assumptions` section: each point the conversation did not settle, with the default you will use.
 - Approval: show the spec path and a short summary, then ask with AskUserQuestion (`Approve spec` / `Revise spec`). Silence or a plain-text "ok" is not approval.
-- Only after Approve: run `sha256sum` on the spec file, then `state_write(mode="deep-interview", session_id=<current_session_id>, state={"approved_spec_path": "<absolute path>", "approved_spec_sha256": "<hex>"})`.
+- Only after Approve: run `sha256sum` on the spec file, then `state_write(mode="spec-approval", session_id=<current_session_id>, state={"approved_spec_path": "<absolute path>", "approved_spec_sha256": "<hex>"})`. The approval has its own state, so the Phase 5 release write below does not erase it.
 - Any later edit to the spec makes the hook refuse autopilot, ralph, team and ultragoal with "spec changed after approval, approve it again". Approve the changed spec again to proceed.
 - Then continue with Phase 5 as usual.
 

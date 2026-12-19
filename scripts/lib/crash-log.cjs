@@ -15,14 +15,17 @@
 const { createHash } = require('crypto');
 const fs = require('fs');
 const { homedir } = require('os');
-const { basename, join } = require('path');
+const { basename, dirname, join } = require('path');
 
 const FILE_NAME = 'crashes.jsonl';
 const ROTATE_BYTES = 2 * 1024 * 1024;
 const TOP_FRAMES = 3;
 const MAX_MESSAGE_CHARS = 500;
 
+const PACKAGE_NAME = 'oh-my-claude-sisyphus';
+
 let cachedVersion;
+let cachedPackageJson;
 
 function crashLogEnabled(env = process.env) {
   return env.OMC_CRASH_LOG === '1';
@@ -32,24 +35,36 @@ function crashLogDir(env = process.env) {
   return env.OMC_CRASH_LOG_DIR || join(homedir(), '.omc', 'state', 'crash');
 }
 
+// The plugin's package.json. This file sits in scripts/lib in the source tree and in bridge/ in the esbuild bundle, so the
+// package root is the nearest ancestor directory whose package.json names the plugin, not a fixed relative path.
+function findPackageJson(start) {
+  for (let dir = start; ;) {
+    try {
+      const candidate = require(join(dir, 'package.json'));
+      if (candidate && candidate.name === PACKAGE_NAME) return candidate;
+    } catch { /* no readable package.json in this directory */ }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
+function packageJson() {
+  if (cachedPackageJson === undefined) cachedPackageJson = findPackageJson(__dirname);
+  return cachedPackageJson;
+}
+
 // owner/repo of the plugin's GitHub repository, from package.json (undefined when it is not a GitHub URL).
 function packageRepository() {
-  try {
-    const url = String(require(join(__dirname, '..', '..', 'package.json')).repository?.url || '');
-    const match = /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(url);
-    return match ? match[1] : undefined;
-  } catch {
-    return undefined;
-  }
+  const url = String(packageJson()?.repository?.url || '');
+  const match = /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?\/?$/.exec(url);
+  return match ? match[1] : undefined;
 }
 
 function packageVersion() {
   if (cachedVersion === undefined) {
-    try {
-      cachedVersion = String(require(join(__dirname, '..', '..', 'package.json')).version);
-    } catch {
-      cachedVersion = 'unknown';
-    }
+    const version = packageJson()?.version;
+    cachedVersion = typeof version === 'string' && version ? version : 'unknown';
   }
   return cachedVersion;
 }
@@ -249,6 +264,8 @@ function installCrashHandlers(component, env = process.env) {
       message: isError ? error.message : String(error),
       stack: isError && error.stack ? error.stack : '',
     }, env);
+    // This handler replaces Node's default report, so the stack goes to stderr here; the journal keeps only the message.
+    try { process.stderr.write(`${isError && error.stack ? error.stack : String(error)}\n`); } catch { /* never changes the exit code */ }
     process.exit(1);
   };
   process.on('uncaughtException', handle);

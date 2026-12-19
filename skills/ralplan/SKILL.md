@@ -36,7 +36,9 @@ Ralplan is a planning module. It may inspect context and draft or update plan/sp
 
 ## Intent stage
 
-Before the first Planner iteration, the Plan skill (which owns the ralplan state) runs an intent stage: the ralplan phase is `intent` until it is written down. The Planner writes these five fields into the plan artifact:
+Opt-in: the intent stage runs only when `OMC_RALPLAN_INTENT=1` is set (check with `printenv OMC_RALPLAN_INTENT`). Without the switch, skip it: the Plan skill runs its normal flow and writes no `intent` phase.
+
+With the switch on, before the first Planner iteration the Plan skill (which owns the ralplan state) runs the stage: the ralplan phase is `intent` until it is written down. The Planner writes these five fields into the plan artifact:
 
 - **User goal**: what the user wants, in the planner's own words.
 - **Out of scope**: what this plan will not change.

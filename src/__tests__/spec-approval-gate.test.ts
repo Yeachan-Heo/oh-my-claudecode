@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
 import { spawnSync } from 'child_process';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { stateWriteTool } from '../tools/state-tools.js';
 // @ts-expect-error Local hook library is a JS module loaded directly by the tests.
 import { checkApprovedSpec, SPEC_CHANGED_REASON } from '../../scripts/lib/spec-approval.mjs';
@@ -26,14 +26,23 @@ function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-function writeDeepInterviewState(fields: Record<string, unknown>): void {
+function writeSessionState(fileName: string, state: Record<string, unknown>): void {
   const sessionDir = join(omcRoot, 'state', 'sessions', SESSION_ID);
   mkdirSync(sessionDir, { recursive: true });
-  writeFileSync(join(sessionDir, 'deep-interview-state.json'), JSON.stringify({ active: false, ...fields }));
+  writeFileSync(join(sessionDir, fileName), JSON.stringify(state));
+}
+
+function writeDeepInterviewState(fields: Record<string, unknown>): void {
+  writeSessionState('deep-interview-state.json', { active: false, ...fields });
+}
+
+// The approval has its own state file (spec-approval-state.json), written by the Crystallize step.
+function writeApprovalState(fields: Record<string, unknown>): void {
+  writeSessionState('spec-approval-state.json', fields);
 }
 
 function approve(): void {
-  writeDeepInterviewState({ approved_spec_path: specPath, approved_spec_sha256: sha256(SPEC_TEXT) });
+  writeApprovalState({ approved_spec_path: specPath, approved_spec_sha256: sha256(SPEC_TEXT) });
 }
 
 beforeAll(async () => {
@@ -56,6 +65,10 @@ afterAll(() => {
 });
 
 describe('checkApprovedSpec (spec approval gate)', () => {
+  beforeEach(() => {
+    rmSync(join(omcRoot, 'state', 'sessions', SESSION_ID), { recursive: true, force: true });
+  });
+
   it('allows an execution skill when the approved spec hash still matches the file on disk', () => {
     approve();
     expect(checkApprovedSpec(omcRoot, SESSION_ID, 'ralph')).toEqual({ allowed: true });
@@ -72,14 +85,14 @@ describe('checkApprovedSpec (spec approval gate)', () => {
   });
 
   it('denies when the approved spec file is missing', () => {
-    writeDeepInterviewState({ approved_spec_path: join(projectDir, '.omc', 'specs', 'missing.md'), approved_spec_sha256: sha256(SPEC_TEXT) });
+    writeApprovalState({ approved_spec_path: join(projectDir, '.omc', 'specs', 'missing.md'), approved_spec_sha256: sha256(SPEC_TEXT) });
     const verdict = checkApprovedSpec(omcRoot, SESSION_ID, 'team');
     expect(verdict.allowed).toBe(false);
     expect(verdict.reason).toMatch(/approved spec file is missing/);
   });
 
   it('denies a relative approved path, because the hook cannot tell which directory it names', () => {
-    writeDeepInterviewState({ approved_spec_path: '.omc/specs/deep-interview-demo.md', approved_spec_sha256: sha256(SPEC_TEXT) });
+    writeApprovalState({ approved_spec_path: '.omc/specs/deep-interview-demo.md', approved_spec_sha256: sha256(SPEC_TEXT) });
     expect(checkApprovedSpec(omcRoot, SESSION_ID, 'ultragoal').allowed).toBe(false);
   });
 
