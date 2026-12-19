@@ -229,6 +229,28 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(sp('Read', { file_path: '/tmp/briefs/lane.md' }).stdout, 'a provider session without executor variables reads a brief').toBe('');
   });
 
+  it('(22e-new) a new file under a symlinked directory is judged where it lands: outside the task directory refused (Write), into the supervision configuration refused (Write and a Bash redirect), a new file in a real subdirectory passes', () => {
+    const wt = join(tmp.dir, 'wt-new-file');
+    const outside = join(tmp.dir, 'outside-new-file');
+    const home = join(tmp.dir, 'home-new-file');
+    mkdirSync(join(wt, 'real'), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(join(home, '.claude', 'plugins'), { recursive: true });
+    symlinkSync(outside, join(wt, 'out-link'));
+    symlinkSync(join(home, '.claude'), join(wt, 'cl'));
+    const sp = (tool, input, env = {}) => run({ tool_name: tool, tool_input: input }, { ...ENV, ...env });
+    const root = { OMC_TEAM_WORKTREE_PATH: wt, HOME: home };
+    const reasonOfRun = (r) => JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason;
+    const outside1 = sp('Write', { file_path: join(wt, 'out-link', 'new', 'x.js') }, root);
+    expect(deniedRun(outside1), 'Write of a new file under a link to outside').toBe(true);
+    expect(reasonOfRun(outside1), 'the reason names the task directory').toMatch(/path outside the task directory/);
+    const config = sp('Write', { file_path: join(wt, 'cl', 'plugins', 'evil', 'hook.js') }, root);
+    expect(deniedRun(config), 'Write of a new file under a link to the configuration directory').toBe(true);
+    expect(reasonOfRun(config), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
+    const redirect = sp('Bash', { command: `echo x > ${join(wt, 'cl', 'settings.json')}` }, root);
+    expect(deniedRun(redirect), 'Bash redirect into a link to the configuration directory').toBe(true);
+    expect(sp('Write', { file_path: join(wt, 'real', 'new.txt') }, root).stdout, 'a new file in a real subdirectory of the task directory passes').toBe('');
+  });
   it('(22f) guard: a protected key directory without a slash and credential globs refused; a write to a .git component through Bash refused (command and redirect), reading .gitignore passes; kill/pkill/killall aimed at the proxy and `provider-proxy stop` refused, kill 12345 passes; git commit -m with a blocked name in the body passes, cat of a binary path passes', () => {
     // relative key directory and globs
     expect(denied(respond('cd /home/user && cat .acme-keys/api.key')), 'relative key directory after cd').toBe(true);
