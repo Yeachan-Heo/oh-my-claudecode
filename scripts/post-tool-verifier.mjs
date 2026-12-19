@@ -29,6 +29,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { toolPruneMode } from './lib/toolprune.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -272,7 +273,7 @@ function saveStats(stats) {
 }
 
 // Update stats for this session
-function updateStats(toolName, sessionId) {
+function updateStats(toolName, sessionId, projectRoot) {
   const stats = loadStats();
 
   if (!Object.hasOwn(stats.sessions, sessionId) || !isRecord(stats.sessions[sessionId])) {
@@ -289,6 +290,7 @@ function updateStats(toolName, sessionId) {
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
+  if (typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
 
   const sessionEntries = Object.entries(stats.sessions);
   if (sessionEntries.length > MAX_SESSION_STATS) {
@@ -1348,8 +1350,21 @@ async function main() {
       } catch { /* best-effort: never breaks the hook */ }
     }
 
-    // Update session statistics
-    const toolCount = updateStats(toolName, sessionId);
+    // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): record the test and temp files this call created. The module loads only when the switch is set.
+    if (process.env.OMC_TEMP_CLEANUP && sessionId !== 'unknown') {
+      try {
+        const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
+        if (temp.tempCleanupMode() !== 'off') {
+          const stateDir = join(await resolveOmcStateRoot(directory), 'state');
+          for (const filePath of temp.tempPathsOfToolCall(toolName, toolInput, data.tool_response)) {
+            temp.trackTempFile({ stateDir, sessionId, filePath, scratchpadDir: data.scratchpad_dir, projectDir: directory });
+          }
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
+    // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
