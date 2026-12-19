@@ -360,7 +360,7 @@ function resolveMoaTargets(profile, env) {
       if (!slot.profile || targets.has(slot.profile)) continue;
       let other;
       try {
-        other = loadProfile(env, { name: slot.profile }).profile;
+        other = loadProfile(env, { name: slot.profile, file: profile.file }).profile;
       } catch (error) {
         if (error instanceof ProfileError) throw new OptionError(error.message);
         throw error;
@@ -1671,8 +1671,8 @@ function serverArguments(opts, tokenFile) {
   if (opts.pool) {
     args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
   } else {
-    // The profile carries the mixture-of-agents section and the reference profiles; the server reads it again.
-    if (opts.profile) args.push('--profile', opts.profile.name);
+    // Without the pool the server reads the profile only for the mixture-of-agents section and its reference profiles.
+    if (opts.profile && opts.moaEnabled) args.push('--profile', opts.profile.name, '--profiles-file', opts.profile.file);
     if (opts.keySources.command) args.push('--api-key-command', opts.keySources.command);
     if (opts.keySources.file) args.push('--api-key-file', opts.keySources.file);
     if (opts.keySources.env) args.push('--api-key-env', opts.keySources.env);

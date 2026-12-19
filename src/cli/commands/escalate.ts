@@ -113,7 +113,7 @@ Examples:
     .command("list")
     .description("List open escalations")
     .option("--unacked", "only entries nobody acknowledged")
-    .option("--stale", "only unacknowledged entries older than the stale threshold")
+    .option("--stale", "only unacknowledged entries not raised within the stale threshold")
     .option("--json", "output as JSON")
     .action((options: { unacked?: boolean; stale?: boolean } & JsonFlag) => {
       const records = listEscalations(escalationStorePath(), { unacked: options.unacked, stale: options.stale });
@@ -124,7 +124,7 @@ Examples:
 
   command
     .command("stale")
-    .description("Raise unacknowledged escalations older than the stale threshold by one level")
+    .description("Raise unacknowledged escalations not raised within the stale threshold by one level")
     .option("--dry-run", "show the planned changes without writing or sending")
     .option("--json", "output as JSON")
     .action(async (options: { dryRun?: boolean } & JsonFlag) => {

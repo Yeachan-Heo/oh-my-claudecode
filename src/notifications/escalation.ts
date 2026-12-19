@@ -37,6 +37,8 @@ export interface EscalationRecord {
   message: string;
   details?: string;
   created_at: string;
+  /** When the entry was last raised: its creation, or the last re-escalation. Stale time is measured from here. */
+  last_escalated_at: string;
   acked_at: string | null;
   ack_note?: string;
   reescalation_count: number;
@@ -103,6 +105,7 @@ function writeEscalations(file: string, escalations: EscalationRecord[]): void {
 
 /** A new open record. Nothing is stored; see appendEscalation. */
 export function buildEscalation(input: EscalationInput, now: Date = new Date()): EscalationRecord {
+  const raisedAt = now.toISOString();
   return {
     id: `esc-${now.getTime().toString(36)}-${randomBytes(3).toString("hex")}`,
     severity: input.severity,
@@ -110,7 +113,8 @@ export function buildEscalation(input: EscalationInput, now: Date = new Date()):
     source: input.source ?? "cli",
     message: input.message,
     ...(input.details !== undefined ? { details: input.details } : {}),
-    created_at: now.toISOString(),
+    created_at: raisedAt,
+    last_escalated_at: raisedAt,
     acked_at: null,
     reescalation_count: 0,
     closed_at: null,
@@ -155,7 +159,7 @@ export function closeEscalation(file: string, id: string, reason: string | undef
 export interface EscalationListOptions {
   /** Only entries nobody acknowledged yet. */
   unacked?: boolean;
-  /** Unacknowledged entries older than the stale threshold. */
+  /** Unacknowledged entries not raised within the stale threshold. */
   stale?: boolean;
 }
 
@@ -165,14 +169,14 @@ export function listEscalations(file: string, options: EscalationListOptions = {
   return readEscalations(file).filter((record) => {
     if (record.closed_at) return false;
     if ((options.unacked || options.stale) && record.acked_at) return false;
-    if (options.stale && !isOlderThan(record, threshold, now)) return false;
+    if (options.stale && !isStale(record, threshold, now)) return false;
     return true;
   });
 }
 
-/** True when the entry was created more than `thresholdMinutes` ago. */
-export function isOlderThan(record: EscalationRecord, thresholdMinutes: number, now: Date): boolean {
-  return now.getTime() - Date.parse(record.created_at) > thresholdMinutes * 60_000;
+/** True when the entry was last raised more than `thresholdMinutes` ago. */
+export function isStale(record: EscalationRecord, thresholdMinutes: number, now: Date): boolean {
+  return now.getTime() - Date.parse(record.last_escalated_at) > thresholdMinutes * 60_000;
 }
 
 /** Notification platforms behind each route; `discord` and `slack` cover both the webhook and the bot form. */
@@ -204,8 +208,9 @@ const NEXT_SEVERITY: Partial<Record<EscalationSeverity, EscalationSeverity>> = {
 };
 
 /**
- * Raises each open, unacknowledged entry older than the stale threshold by one level (MEDIUM to HIGH to CRITICAL),
- * while its re-escalation count is below max_reescalations, and routes it at the new level.
+ * Raises each open, unacknowledged entry that has not been raised for longer than the stale threshold by one level
+ * (MEDIUM to HIGH to CRITICAL), while its re-escalation count is below max_reescalations, and routes it at the new level.
+ * A raise sets last_escalated_at to now, so the next level comes one threshold later.
  * The state is written before anything is sent, so a send that is cut off is not repeated by the next run.
  * With dryRun, nothing is written or sent: the planned changes are returned.
  */
@@ -221,8 +226,13 @@ export async function reescalateStale(
     const to = NEXT_SEVERITY[record.severity];
     if (!to || record.acked_at || record.closed_at) return;
     if (record.reescalation_count >= settings.max_reescalations) return;
-    if (!isOlderThan(record, settings.stale_threshold_minutes, now)) return;
-    const updated: EscalationRecord = { ...record, severity: to, reescalation_count: record.reescalation_count + 1 };
+    if (!isStale(record, settings.stale_threshold_minutes, now)) return;
+    const updated: EscalationRecord = {
+      ...record,
+      severity: to,
+      reescalation_count: record.reescalation_count + 1,
+      last_escalated_at: now.toISOString(),
+    };
     escalations[index] = updated;
     changes.push({ record: updated, from: record.severity, to });
   });

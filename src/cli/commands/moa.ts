@@ -3,7 +3,10 @@
  * The logic lives in scripts/provider/lib (CommonJS); this file only loads it and prints the result.
  */
 
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const MOA_HELP = `omc moa - mixture-of-agents presets of the provider proxy
 
@@ -33,11 +36,28 @@ interface ProviderLibraries {
   describePresets(profile: unknown, env: NodeJS.ProcessEnv): MoaListing;
 }
 
-const require = createRequire(import.meta.url);
-const libraries = {
-  profile: require('../../../scripts/provider/lib/profile.cjs') as Pick<ProviderLibraries, 'loadProfile'>,
-  moa: require('../../../scripts/provider/lib/moa.cjs') as Pick<ProviderLibraries, 'describePresets'>,
-};
+const LIBRARY_DIR = join('scripts', 'provider', 'lib');
+
+// The package root holds scripts/. From source this module sits in src/cli/commands, from the bundle in bridge/, so the
+// root is the first directory above this file that holds the libraries. Resolved when the command runs, not at import.
+function libraryDir(): string {
+  let dir = dirname(fileURLToPath(import.meta.url));
+  for (;;) {
+    if (existsSync(join(dir, LIBRARY_DIR, 'profile.cjs'))) return join(dir, LIBRARY_DIR);
+    const parent = dirname(dir);
+    if (parent === dir) throw new Error('provider libraries (scripts/provider/lib) not found above this module');
+    dir = parent;
+  }
+}
+
+function loadLibraries(): { profile: Pick<ProviderLibraries, 'loadProfile'>; moa: Pick<ProviderLibraries, 'describePresets'> } {
+  const require = createRequire(import.meta.url);
+  const dir = libraryDir();
+  return {
+    profile: require(join(dir, 'profile.cjs')) as Pick<ProviderLibraries, 'loadProfile'>,
+    moa: require(join(dir, 'moa.cjs')) as Pick<ProviderLibraries, 'describePresets'>,
+  };
+}
 
 function formatListing(listing: MoaListing): string {
   const lines = [`OMC_MOA: ${listing.enabled ? 'enabled' : 'disabled (set OMC_MOA=1 on the provider proxy to serve these models)'}`];
@@ -64,6 +84,7 @@ export function moaCommand(args: readonly string[]): void {
   }
   let listing: MoaListing;
   try {
+    const libraries = loadLibraries();
     listing = libraries.moa.describePresets(libraries.profile.loadProfile(process.env).profile, process.env);
   } catch (error) {
     process.stderr.write(`omc moa: ${error instanceof Error ? error.message : String(error)}\n`);

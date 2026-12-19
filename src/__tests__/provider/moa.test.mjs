@@ -127,7 +127,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
 
   // Fake provider: records every request. Chat requests whose model is in `failing` answer 500;
   // `list` is the model list answered to GET (or 'fail' for a 500). `override(req, json)` may answer a chat request
-  // with { status, body } instead.
+  // with { status, body, headers } instead.
   function makeFake() {
     const requests = [];
     const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], url: '', close: null, override: null };
@@ -138,8 +138,8 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
         const text = Buffer.concat(chunks).toString('utf8');
         const json = text ? JSON.parse(text) : null;
         requests.push({ method: req.method, url: req.url, headers: req.headers, body: text, json });
-        const reply = (status, value) => {
-          res.writeHead(status, { 'content-type': 'application/json' });
+        const reply = (status, value, headers = {}) => {
+          res.writeHead(status, { 'content-type': 'application/json', ...headers });
           res.end(JSON.stringify(value));
         };
         if (req.method === 'GET') {
@@ -147,7 +147,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
           return reply(200, { data: fake.list });
         }
         const override = fake.override ? fake.override(req, json) : null;
-        if (override) return reply(override.status, override.body);
+        if (override) return reply(override.status, override.body, override.headers);
         if (fake.failing.has(json.model)) return reply(500, { type: 'error', error: { type: 'overloaded_error' } });
         return reply(200, message(json.model));
       });
@@ -446,12 +446,13 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(bearers).toContain(picked);
     const other = bearers.find((auth) => auth !== picked);
 
-    // A quota answer to the aggregator on the picked account, once: the pool must move the aggregator to the other account.
+    // A quota answer to the aggregator on the picked account, once: a 429 with a retry-after beyond the quota limit (60 s by
+    // default) is a quota answer, so the pool moves the aggregator to the other account. A plain 429 would retry the same account.
     let quota = true;
     main.override = (req, json) => {
       if (!quota || json.model !== 'agg' || req.headers.authorization !== picked) return null;
       quota = false;
-      return { status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: "request would exceed your account's rate limit" } } };
+      return { status: 429, headers: { 'retry-after': '3600' }, body: { type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } } };
     };
     const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
     expect(res.status).toBe(200);
