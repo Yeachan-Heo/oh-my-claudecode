@@ -13,4 +13,9 @@ export interface QuestionLabels {
 export function questionLabels(question: unknown): QuestionLabels;
 export function answerFor(question: unknown, probabilities: number[]): Record<string, unknown>;
 export function instructionsText(instructions: unknown): string;
-export function classifiedText(instructions: unknown, state: unknown, maxChars: number): string;
+export interface ClassifiedInput {
+  instructions: string;
+  state: string;
+}
+
+export function classifiedInput(instructions: unknown, state: unknown, maxChars: number): ClassifiedInput;

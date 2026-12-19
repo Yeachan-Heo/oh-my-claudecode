@@ -22,6 +22,9 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** The labels a noul is scored on when it has no criteria: the question itself is its rubric. */
+const NOUL_LABELS = Object.freeze(['yes', 'no']);
+
 /** Each criterion text must be a non-empty string. */
 function checkTexts(values) {
   for (const value of values) {
@@ -29,6 +32,11 @@ function checkTexts(values) {
       throw new JevOnnxInputError('every criterion must be a non-empty string');
     }
   }
+}
+
+/** The label of one criterion: the string itself, or the `what` of the `{what}` form the compaction hook sends. */
+function criterionText(value) {
+  return isRecord(value) && 'what' in value ? value.what : value;
 }
 
 /** The labels a classifier scores: 2 to 64 non-empty strings, all distinct. */
@@ -45,8 +53,9 @@ function checkLabels(labels) {
 
 /**
  * The labels a question is classified against, in the order the classifier scores them, with the names that answer
- * them. A choice is scored on its criterion names. A score is scored on its ordered descriptions (a list, or a map read
- * in declaration order). A noul is scored on the descriptions of `true` and `false`; its answer is the probability of
+ * them. A choice is scored on its criterion descriptions (the names are its answer keys). A score is scored on its
+ * ordered criteria: a list, or a map read in declaration order, of strings or of `{what}` entries. A noul is scored on
+ * the descriptions of `true` and `false`, or on NOUL_LABELS when it has no criteria; its answer is the probability of
  * `true`.
  *
  * @returns {{ type: string, keys: string[] | null, labels: string[] }}
@@ -56,22 +65,22 @@ export function questionLabels(question) {
   const { type, criteria } = question;
   if (type === 'choice') {
     if (!isRecord(criteria)) throw new JevOnnxInputError('a choice needs a criteria object');
-    const keys = Object.keys(criteria);
-    checkTexts(Object.values(criteria));
-    return { type, keys: checkLabels(keys), labels: keys };
+    return { type, keys: Object.keys(criteria), labels: checkLabels(Object.values(criteria).map(criterionText)) };
   }
   if (type === 'score') {
     if (!Array.isArray(criteria) && !isRecord(criteria)) {
       throw new JevOnnxInputError('a score needs a list or a map of criteria');
     }
     const values = Array.isArray(criteria) ? criteria : Object.values(criteria);
-    return { type, keys: null, labels: checkLabels(values) };
+    return { type, keys: null, labels: checkLabels(values.map(criterionText)) };
   }
   if (type === 'noul') {
+    if (criteria === undefined || (isRecord(criteria) && Object.keys(criteria).length === 0)) {
+      return { type, keys: ['true', 'false'], labels: [...NOUL_LABELS] };
+    }
     const names = isRecord(criteria) ? Object.keys(criteria).sort() : [];
-    if (names.length !== 2 || names[0] !== 'false' || names[1] !== 'true'
-      || typeof criteria.true !== 'string' || typeof criteria.false !== 'string') {
-      throw new JevOnnxInputError('a noul needs exactly the criteria "true" and "false"');
+    if (names.length !== 2 || names[0] !== 'false' || names[1] !== 'true') {
+      throw new JevOnnxInputError('a noul needs no criteria or exactly the criteria "true" and "false"');
     }
     return { type, keys: ['true', 'false'], labels: checkLabels([criteria.true, criteria.false]) };
   }
@@ -144,10 +153,13 @@ export function instructionsText(instructions) {
 }
 
 /**
- * The text a classifier reads for one question: its instructions, then the state, which is cut to maxChars characters
- * (the client already cuts the state; the server keeps its own limit as well).
+ * The input a classifier reads for one question: its instructions as text, and the state as JSON cut to maxChars
+ * characters (the client already cuts the state; the server keeps its own limit as well). The classifier cuts the state
+ * again to the token limit of its model; the instructions and the criteria are never cut.
+ *
+ * @returns {{ instructions: string, state: string }}
  */
-export function classifiedText(instructions, state, maxChars) {
+export function classifiedInput(instructions, state, maxChars) {
   const stateJson = typeof state === 'string' ? state : JSON.stringify(state ?? null);
-  return [instructionsText(instructions), stateJson.slice(0, maxChars)].filter((part) => part !== '').join('\n');
+  return { instructions: instructionsText(instructions), state: stateJson.slice(0, maxChars) };
 }

@@ -5,12 +5,12 @@
  * http://127.0.0.1:<port>/v1/systemone and the judgment points send their requests here: a loopback endpoint takes no
  * key, and a request that fails degrades to the heuristic twin as with any other endpoint.
  *
- * The classifier is injected: classify(text, labels, modelId) resolves to one probability per label, aligned with labels
- * (see lib/jev-onnx/classify.mjs for the ONNX one). The server holds no model and makes no network call of its own.
+ * The classifier is injected: classify({instructions, state}, labels, modelId) resolves to one probability per label, aligned
+ * with labels (see lib/jev-onnx/classify.mjs for the ONNX one). The server holds no model and makes no network call of its own.
  */
 
 import { createServer } from 'node:http';
-import { answerFor, classifiedText, JevOnnxInputError, questionLabels } from './lib/jev-onnx/answers.mjs';
+import { answerFor, classifiedInput, JevOnnxInputError, questionLabels } from './lib/jev-onnx/answers.mjs';
 
 export const JEV_PATH = '/v1/systemone';
 export const MAX_BODY_BYTES = 256 * 1024;
@@ -84,8 +84,8 @@ export async function answerJevRequest(body, { classify, models, maxChars }) {
   for (const name of names) {
     const question = questions[name];
     const { labels } = questionLabels(question);
-    const text = classifiedText(question.instructions, body.state, maxChars);
-    const probabilities = await classify(text, labels, chosen);
+    const input = classifiedInput(question.instructions, body.state, maxChars);
+    const probabilities = await classify(input, labels, chosen);
     answers[name] = answerFor(question, probabilities);
   }
   return { answers, model: chosen };

@@ -15,14 +15,14 @@ export function assertLoopbackHost(host: string): void;
 export function answerJevRequest(
   body: unknown,
   options: {
-    classify: (text: string, labels: string[], modelId: string) => Promise<number[]>;
+    classify: (input: { instructions: string; state: string }, labels: string[], modelId: string) => Promise<number[]>;
     models: string[];
     maxChars: number;
   },
 ): Promise<{ answers: Record<string, unknown>; model: string }>;
 
 export function createJevOnnxServer(options: {
-  classify: (text: string, labels: string[], modelId: string) => Promise<number[]>;
+  classify: (input: { instructions: string; state: string }, labels: string[], modelId: string) => Promise<number[]>;
   models: string[];
   maxChars?: number;
 }): Server;
@@ -30,7 +30,7 @@ export function createJevOnnxServer(options: {
 export function startJevOnnxServer(options?: {
   host?: string;
   port?: number;
-  classify: (text: string, labels: string[], modelId: string) => Promise<number[]>;
+  classify: (input: { instructions: string; state: string }, labels: string[], modelId: string) => Promise<number[]>;
   models: string[];
   maxChars?: number;
 }): Promise<Server>;

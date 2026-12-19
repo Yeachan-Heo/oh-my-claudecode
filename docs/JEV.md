@@ -895,7 +895,7 @@ The server is off unless `OMC_JEV_ONNX=1` is set. It refuses any host other than
 | `OMC_JEV_ONNX` | unset | `1` turns `serve` on. |
 | `OMC_JEV_ONNX_THREADS` | `2` | CPU threads per session, 1-8. |
 | `OMC_JEV_ONNX_MAX_LOADED` | `2` | Sessions kept in memory, 1-5; the least recently used is released. |
-| `OMC_JEV_ONNX_MAX_CHARS` | `8000` | Characters of the state text the classifier reads. |
+| `OMC_JEV_ONNX_MAX_CHARS` | `8000` | Characters of the state read before the classifier cuts it to its model's token limit (512 tokens). The instructions and the criteria are never cut: a question whose instructions and criteria alone exceed the limit gets 422. |
 
 `serve --model <id>` may be repeated; the request's `model` field picks one of the served models, and any other value gets the first. GLiNER models are downloadable but `serve` refuses them: they extract entities rather than classify.
 

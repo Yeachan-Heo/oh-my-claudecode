@@ -162,7 +162,7 @@ export async function jevOnnxProbeCommand(
   try {
     await classifier.warm();
     const result = await runProbe({
-      classify: (value, labels, modelId) => classifier.classify(value, labels, modelId),
+      classify: (input, labels, modelId) => classifier.classify(input, labels, modelId),
       examples,
       modelId: model.id,
     });
@@ -256,7 +256,7 @@ export async function jevOnnxServeCommand(options: JevOnnxServeOptions): Promise
       port: options.port,
       models,
       maxChars,
-      classify: (text, labels, modelId) => classifier.classify(text, labels, modelId),
+      classify: (input, labels, modelId) => classifier.classify(input, labels, modelId),
     });
   } catch (error) {
     io.err(`serve could not listen: ${describeError(error)}`);

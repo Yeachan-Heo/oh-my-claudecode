@@ -14,7 +14,7 @@ export function installRuntime(
     spawnFn?: (
       command: string,
       args: string[],
-      options: { stdio: 'inherit'; shell: boolean },
+      options: { cwd: string; stdio: 'inherit'; shell: boolean },
     ) => { status: number | null; error?: Error };
   },
 ): string;
@@ -22,7 +22,7 @@ export function installRuntime(
 export interface Classifier {
   readonly models: readonly string[];
   warm(): Promise<void>;
-  classify(text: string, labels: string[], modelId?: string): Promise<number[]>;
+  classify(input: { instructions: string; state: string }, labels: string[], modelId?: string): Promise<number[]>;
   close(): Promise<void>;
 }
 

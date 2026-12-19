@@ -54,7 +54,10 @@ export function installRuntime(onnxRoot, { spawnFn = spawnSync } = {}) {
   mkdirSync(runtime, { recursive: true, mode: 0o700 });
   const specs = Object.entries(RUNTIME_PACKAGES).map(([name, version]) => `${name}@${version}`);
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const run = spawnFn(npm, ['install', '--prefix', runtime, '--no-audit', '--no-fund', ...specs], {
+  // The install runs inside the runtime directory, so no path is in the argument list: on Windows npm.cmd runs through
+  // a shell that splits its arguments at spaces and ampersands.
+  const run = spawnFn(npm, ['install', '--prefix', '.', '--no-audit', '--no-fund', ...specs], {
+    cwd: runtime,
     stdio: 'inherit',
     shell: process.platform === 'win32',
   });
@@ -105,6 +108,43 @@ function int64(ort, values, shape) {
   return new ort.Tensor('int64', BigInt64Array.from(values, BigInt), shape);
 }
 
+/** The first `length` characters of a text, not ending inside a surrogate pair. */
+function prefixOf(text, length) {
+  const code = text.charCodeAt(length - 1);
+  const splits = length < text.length && code >= 0xd800 && code <= 0xdbff;
+  return text.slice(0, splits ? length - 1 : length);
+}
+
+/** The instructions and the state of a classifier input as one text, with the state cut to its first `cut` characters. */
+function textOf({ instructions, state }, cut) {
+  return [instructions, prefixOf(state, cut)].filter((part) => part !== '').join('\n');
+}
+
+/**
+ * The longest text the input can make that `fits` accepts: the state is cut to the longest prefix that fits. A token count
+ * grows with the prefix, so a binary search finds it. Returns undefined when the instructions alone do not fit, since the
+ * instructions are never cut.
+ */
+function fittingText(input, fits) {
+  if (!fits(textOf(input, 0))) return undefined;
+  let low = 0;
+  let high = input.state.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(textOf(input, middle))) low = middle;
+    else high = middle - 1;
+  }
+  return textOf(input, low);
+}
+
+/** The reserved GLiClass markers may not appear in the criteria or the text: they would rewrite the rubric. */
+function checkReservedMarkers(input, labels) {
+  const marked = (value) => RESERVED_MARKERS.test(value.normalize('NFKC'));
+  if (labels.some((label) => !label.trim() || marked(label)) || marked(input.instructions) || marked(input.state)) {
+    throw new JevOnnxInputError('the criteria and the text must not contain the reserved GLiClass markers');
+  }
+}
+
 /** GLiClass: the labels and the text are packed in one input; the logits are one per label. */
 function gliclassScorer(ort, tokenizer, session, maxTokens) {
   const labelToken = tokenizer.token_to_id('<<LABEL>>');
@@ -113,16 +153,14 @@ function gliclassScorer(ort, tokenizer, session, maxTokens) {
   if (labelToken === undefined || separatorToken === undefined || labelToken === separatorToken) {
     throw new Error('the GLiClass tokenizer is missing its label and separator tokens');
   }
-  return async (text, labels) => {
-    if (labels.some((label) => !label.trim() || RESERVED_MARKERS.test(label.normalize('NFKC')))
-      || RESERVED_MARKERS.test(text.normalize('NFKC'))) {
-      throw new JevOnnxInputError('the criteria and the text must not contain the reserved GLiClass markers');
+  return async (input, labels) => {
+    checkReservedMarkers(input, labels);
+    const packedOf = (text) => `${labels.map((label) => `<<LABEL>>${label}`).join('')}<<SEP>>${text}`;
+    const text = fittingText(input, (candidate) => encodeModelText(tokenizer, packedOf(candidate)).ids.length <= maxTokens);
+    if (text === undefined) {
+      throw new JevOnnxInputError(`the instructions and the criteria alone exceed the GLiClass ${maxTokens}-token limit`);
     }
-    const packed = `${labels.map((label) => `<<LABEL>>${label}`).join('')}<<SEP>>${text}`;
-    const encoded = encodeModelText(tokenizer, packed);
-    if (encoded.ids.length > maxTokens) {
-      throw new JevOnnxInputError(`the GLiClass input exceeds its ${maxTokens}-token limit; shorten the state or the criteria`);
-    }
+    const encoded = encodeModelText(tokenizer, packedOf(text));
     const labelCount = encoded.ids.filter((token) => token === labelToken).length;
     const separatorCount = encoded.ids.filter((token) => token === separatorToken).length;
     if (labelCount !== labels.length || separatorCount !== 1 || (exampleToken !== undefined && encoded.ids.includes(exampleToken))) {
@@ -146,14 +184,13 @@ function gliclassScorer(ort, tokenizer, session, maxTokens) {
 function debertaScorer(ort, tokenizer, session, maxTokens) {
   const pad = tokenizer.token_to_id('[PAD]');
   if (pad === undefined) throw new Error('the DeBERTa tokenizer is missing its padding token');
-  return async (text, labels) => {
-    const pairs = labels.map((label) => {
-      const pair = encodeModelText(tokenizer, text, { text_pair: `This example is ${label}.`, add_special_tokens: true });
-      if (pair.ids.length > maxTokens) {
-        throw new JevOnnxInputError(`the DeBERTa input exceeds its ${maxTokens}-token limit; shorten the state or the criteria`);
-      }
-      return pair;
-    });
+  return async (input, labels) => {
+    const pairsOf = (text) => labels.map((label) => encodeModelText(tokenizer, text, { text_pair: `This example is ${label}.`, add_special_tokens: true }));
+    const text = fittingText(input, (candidate) => pairsOf(candidate).every((pair) => pair.ids.length <= maxTokens));
+    if (text === undefined) {
+      throw new JevOnnxInputError(`the instructions and the criteria alone exceed the DeBERTa ${maxTokens}-token limit`);
+    }
+    const pairs = pairsOf(text);
     const logits = [];
     for (let offset = 0; offset < pairs.length; offset += DEBERTA_BATCH) {
       const batch = pairs.slice(offset, offset + DEBERTA_BATCH);
@@ -184,7 +221,8 @@ function debertaScorer(ort, tokenizer, session, maxTokens) {
  * A classifier for the given models. `models` lists the model ids the server answers with; the first one is the default.
  * At most `maxLoaded` sessions stay in memory (the least recently used is released). Calls run one at a time.
  *
- * classify(text, labels, modelId) resolves to one probability per label, in the order of labels.
+ * classify({ instructions, state }, labels, modelId) resolves to one probability per label, in the order of labels. The
+ * state is cut to the model's token limit; the instructions and the labels are never cut.
  * warm() loads the runtime and the first `maxLoaded` models, so that a missing runtime or a bad file fails at startup.
  */
 export function createClassifier({
@@ -272,11 +310,11 @@ export function createClassifier({
         for (const id of models.slice(0, maxLoaded)) await acquire(id);
       });
     },
-    classify(text, labels, modelId = models[0]) {
+    classify(input, labels, modelId = models[0]) {
       if (!models.includes(modelId)) throw new JevOnnxUnsupportedModelError(`${modelId} is not served`);
       return serialized(async () => {
         const entry = await acquire(modelId);
-        return softmax(await entry.scorer(text, labels));
+        return softmax(await entry.scorer(input, labels));
       });
     },
     async close() {
