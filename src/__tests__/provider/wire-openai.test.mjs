@@ -741,10 +741,11 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
 
   // Tool shim: a model without native tool calling. The provider gets the tools in its system prompt and no tools field;
   // a call written as <tool_call>{json}</tool_call> in its answer becomes a tool_use block for the client.
+  // A profile translates all of its tiers or none (a mix is a profile error), so haiku gets a translated wireApi too.
   const SHIM_MODELS = {
     opus: { id: 'shim-model', wireApi: 'chat-completions', toolShim: true },
     sonnet: { id: 'resp-model', wireApi: 'responses' },
-    haiku: { id: 'plain-model' },
+    haiku: { id: 'plain-model', wireApi: 'chat-completions' },
   };
   const SHIM_CALL = '<tool_call>{"name":"Read","arguments":{"file_path":"/a"}}</tool_call>';
   const SHIM_TOOLS = [{ name: 'Read', description: 'read a file', input_schema: { type: 'object', properties: { file_path: { type: 'string' } } } }];
@@ -872,7 +873,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
   });
 
   it('tool shim on a model whose wireApi is anthropic is refused with the name of the field', async () => {
-    const c = newCase('shim-anthropic', { models: { ...MODELS, haiku: { id: 'plain-model', toolShim: true } } });
+    const c = newCase('shim-anthropic', { models: { ...PLAIN, haiku: { id: 'plain-model', toolShim: true } } });
     const result = await run(['start', '--profile', 'acme', '--upstream', 'http://127.0.0.1:9', '--state-dir', c.stateDir, '--port', '0'], c.env);
     expect(result.code).toBe(2);
     expect(result.err).toContain('models.haiku.toolShim');
