@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { z } from 'zod';
@@ -149,6 +149,22 @@ describe('repo_map', () => {
     expect(result.content[0].text).toContain(AST_GREP_RECOVERY_GUIDANCE);
     expect('isError' in result).toBe(false);
   });
+
+  it('says when the 1000-file cap leaves files out, and how many of each language it read', async () => {
+    // 1,000 JavaScript files fill the cap alone; the two TypeScript files sort after them in path order.
+    const big = join(dir, 'big');
+    mkdirSync(big);
+    for (let i = 0; i < 1000; i++) {
+      writeFileSync(join(big, `f${String(i).padStart(4, '0')}.js`), `export function fn${i}() { return ${i}; }\n`);
+    }
+    writeFileSync(join(big, 'z0.ts'), 'export function tsOne(): number { return 1; }\n');
+    writeFileSync(join(big, 'z1.ts'), 'export function tsTwo(): number { return 2; }\n');
+
+    const text = await run({ path: big, budget_tokens: 1024 });
+
+    expect(text).toContain('Capped at 1000 source files: 1000 of 1002 read (javascript 998, typescript 2)');
+    expect(text).toContain('round-robin');
+  }, 60_000);
 
   it('rejects a budget above 4096 tokens in its schema', () => {
     expect(z.object(repoMapTool.schema).safeParse({ budget_tokens: 4096 }).success).toBe(true);

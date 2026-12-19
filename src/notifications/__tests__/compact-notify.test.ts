@@ -118,19 +118,21 @@ describe("compaction notification gating", () => {
     );
   });
 
-  it("sends compact-end at verbose verbosity without an explicit switch", async () => {
+  it("sends no compaction notice at verbose verbosity without an explicit switch", async () => {
     mockConfig = { ...baseConfig, verbosity: "verbose" };
-    await notify("compact-end", { sessionId: "s1", compactSummaryChars: 5000 });
-    expect(mockDispatchNotifications).toHaveBeenCalledTimes(1);
+    const result = await notify("compact-start", { sessionId: "s1", compactTrigger: "auto" });
+    expect(result).toBeNull();
+    expect(mockDispatchNotifications).not.toHaveBeenCalled();
   });
 
-  it("sends compaction events at agent verbosity only with OMC_NOTIFY_COMPACTION=1", async () => {
+  it("sends compact-start at any verbosity with OMC_NOTIFY_COMPACTION=1 and nothing without it", async () => {
     mockConfig = { ...baseConfig, verbosity: "agent" };
-    await notify("compact-end", { sessionId: "s1", compactSummaryChars: 5000 });
+    await notify("compact-start", { sessionId: "s1", compactTrigger: "auto" });
     expect(mockDispatchNotifications).not.toHaveBeenCalled();
 
     vi.stubEnv("OMC_NOTIFY_COMPACTION", "1");
-    await notify("compact-end", { sessionId: "s1", compactSummaryChars: 5000 });
+    mockConfig = { ...baseConfig, verbosity: "session" };
+    await notify("compact-start", { sessionId: "s1", compactTrigger: "auto" });
     expect(mockDispatchNotifications).toHaveBeenCalledTimes(1);
   });
 
@@ -148,6 +150,8 @@ describe("PreCompact compact-start dispatch", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.unstubAllEnvs();
+    mockConfig = baseConfig;
     cwd = mkdtempSync(join(tmpdir(), "omc-compact-notify-"));
   });
 
@@ -155,16 +159,24 @@ describe("PreCompact compact-start dispatch", () => {
     rmSync(cwd, { recursive: true, force: true });
   });
 
-  it("dispatches one compact-start in the background", async () => {
-    const input: PreCompactInput = {
-      session_id: "s1",
-      transcript_path: "",
-      cwd,
-      permission_mode: "default",
-      hook_event_name: "PreCompact",
-      trigger: "auto",
-    };
-    await processPreCompact(input);
+  const input = (): PreCompactInput => ({
+    session_id: "s1",
+    transcript_path: "",
+    cwd,
+    permission_mode: "default",
+    hook_event_name: "PreCompact",
+    trigger: "auto",
+  });
+
+  it("spawns no notification child with the switch off, even at verbose verbosity", async () => {
+    mockConfig = { ...baseConfig, verbosity: "verbose" };
+    await processPreCompact(input());
+    expect(mockBackgroundNotify).not.toHaveBeenCalled();
+  });
+
+  it("dispatches one compact-start in the background with OMC_NOTIFY_COMPACTION=1", async () => {
+    vi.stubEnv("OMC_NOTIFY_COMPACTION", "1");
+    await processPreCompact(input());
     expect(mockBackgroundNotify).toHaveBeenCalledTimes(1);
     expect(mockBackgroundNotify).toHaveBeenCalledWith(
       "compact-start",
