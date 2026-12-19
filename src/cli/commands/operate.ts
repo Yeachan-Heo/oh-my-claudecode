@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { statSync } from "node:fs";
-import { loadConfig } from "../../config/loader.js";
+import { readProjectFinalizeSection } from "../../../scripts/lib/finalize-config.mjs";
 import { analyzePaneContent, capturePaneContent, isPaneAlive } from "../../features/rate-limit-wait/tmux-detector.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
 import { runOperate, type FinalizeConfig } from "../../operate/loop.js";
@@ -67,7 +67,7 @@ function exitCodeFor(state: OperateState): number {
 }
 
 function finalizeConfigOf(cwd: string): FinalizeConfig | null {
-  return (loadConfig(cwd).finalize ?? null) as FinalizeConfig | null;
+  return readProjectFinalizeSection(cwd) as FinalizeConfig | null;
 }
 
 function describe(state: OperateState): string {
