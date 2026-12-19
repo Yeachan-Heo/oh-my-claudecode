@@ -89,6 +89,30 @@ const after = snapshotJson([
   ...Array.from({ length: 6 }, () => ({ name: 'Leaky', size: 100 })),
 ]);
 
+// A chain of `hops` strong edges from the GC roots to one Leaky instance.
+function chainSnapshot(hops: number): string {
+  const nodes: FixtureNode[] = [{ ...ROOT_NODE, edges: [{ type: 'internal', name: 'holder', to: 1 }] }];
+  for (let i = 1; i < hops; i++) {
+    nodes.push({ name: `Holder${i}`, edges: [{ type: 'property', name: 'next', to: i + 1 }] });
+  }
+  nodes.push({ name: 'Leaky', size: 100 });
+  return snapshotJson(nodes);
+}
+
+// Leaky has two retainers (M1, M2). F1 holds M1 and has two retainers of its
+// own; F2 holds M2 and has one. Two hops from Leaky, F1 is the node to keep.
+const branching = snapshotJson([
+  ROOT_NODE,
+  { name: 'Leaky', size: 100 },
+  { name: 'M1', edges: [{ type: 'property', name: 'ref', to: 1 }] },
+  { name: 'M2', edges: [{ type: 'property', name: 'ref', to: 1 }] },
+  { name: 'F1', edges: [{ type: 'property', name: 'hold', to: 2 }] },
+  { name: 'F2', edges: [{ type: 'property', name: 'hold', to: 3 }] },
+  { name: 'G1', edges: [{ type: 'property', name: 'hold', to: 4 }] },
+  { name: 'G2', edges: [{ type: 'property', name: 'hold', to: 4 }] },
+  { name: 'G3', edges: [{ type: 'property', name: 'hold', to: 5 }] },
+]);
+
 const root = mkdtempSync(join(tmpdir(), 'omc-perf-heap-'));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
@@ -129,12 +153,25 @@ describe('perf-profile heap: two snapshots', () => {
 });
 
 describe('perf-profile heap: retainers', () => {
-  it('prints a chain from the root through the holding class', () => {
+  it('reports the chain from the GC roots to the instance, root first', () => {
     const b = writeSnapshot(after);
     const result = runCli(['heap', b, '--retainers', 'Leaky', '--json']);
 
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain('Cache');
+    const { samples } = JSON.parse(result.stdout);
+    expect(samples[0]).toEqual({
+      chain: [
+        { name: '(GC roots)', edge: 'internal:cache' },
+        { name: 'Cache', edge: 'property:entry' },
+        { name: 'Leaky' },
+      ],
+      end: 'root',
+    });
+    // The other two sampled Leaky instances have no strong retainer.
+    expect(samples.slice(1)).toEqual([
+      { chain: [{ name: 'Leaky' }], end: 'no_strong_retainer' },
+      { chain: [{ name: 'Leaky' }], end: 'no_strong_retainer' },
+    ]);
   });
 
   it('does not follow weak edges when it looks for the retainer chain', () => {
@@ -147,8 +184,43 @@ describe('perf-profile heap: retainers', () => {
     const result = runCli(['heap', b, '--retainers', 'Leaky', '--json']);
 
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain('Leaky');
-    expect(result.stdout).not.toContain('WeakCache');
+    expect(JSON.parse(result.stdout).samples).toEqual([{ chain: [{ name: 'Leaky' }], end: 'no_strong_retainer' }]);
+  });
+
+  it('stops at six hops by default and reports depth_limit with the partial chain', () => {
+    const b = writeSnapshot(chainSnapshot(8));
+    const result = runCli(['heap', b, '--retainers', 'Leaky', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const [sample] = JSON.parse(result.stdout).samples;
+    expect(sample.end).toBe('depth_limit');
+    expect(sample.chain.map((entry: { name: string }) => entry.name)).toEqual([
+      'Holder2', 'Holder3', 'Holder4', 'Holder5', 'Holder6', 'Holder7', 'Leaky',
+    ]);
+  });
+
+  it('follows a chain longer than six hops to the root when --depth allows it', () => {
+    const b = writeSnapshot(chainSnapshot(8));
+    const result = runCli(['heap', b, '--retainers', 'Leaky', '--depth', '8', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const [sample] = JSON.parse(result.stdout).samples;
+    const holders = Array.from({ length: 7 }, (_, i) => ({ name: `Holder${i + 1}`, edge: 'property:next' }));
+    expect(sample).toEqual({
+      chain: [{ name: '(GC roots)', edge: 'internal:holder' }, ...holders, { name: 'Leaky' }],
+      end: 'root',
+    });
+  });
+
+  it('keeps the depth-limit node with the most retainers as the partial chain end', () => {
+    const b = writeSnapshot(branching);
+    const result = runCli(['heap', b, '--retainers', 'Leaky', '--depth', '2', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).samples[0]).toEqual({
+      chain: [{ name: 'F1', edge: 'property:hold' }, { name: 'M1', edge: 'property:ref' }, { name: 'Leaky' }],
+      end: 'depth_limit',
+    });
   });
 });
 
@@ -200,12 +272,42 @@ describe('perf-profile heap: refusals', () => {
     expect(result.stdout).toBe('');
   });
 
+  it('exits 2 when the snapshots read together exceed --max-mb', () => {
+    const a = writeSnapshot(after);
+    const b = writeSnapshot(after);
+    // Each file fits the limit on its own; the two together do not.
+    const maxMb = (Buffer.byteLength(after) * 1.5) / (1024 * 1024);
+    const result = runCli(['heap', a, b, '--max-mb', String(maxMb)]);
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('exceeds');
+    expect(result.stdout).toBe('');
+  });
+
+  it('reads only the last snapshot for --retainers, so the first one is not budgeted', () => {
+    const size = Buffer.byteLength(after);
+    const maxMb = (size * 1.5) / (1024 * 1024);
+    const first = writeSnapshot(`${after}${' '.repeat(size * 2)}`);
+    const last = writeSnapshot(after);
+    const result = runCli(['heap', first, last, '--retainers', 'Leaky', '--max-mb', String(maxMb), '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('exits 2 when given more than two snapshot files', () => {
     const a = writeSnapshot(after);
     const result = runCli(['heap', a, a, a]);
 
     expect(result.status).toBe(2);
     expect(result.stderr).toMatch(/Usage: perf-profile\.mjs/);
+  });
+
+  it('exits 2 when --depth is not a positive integer', () => {
+    const a = writeSnapshot(after);
+    const result = runCli(['heap', a, '--retainers', 'Leaky', '--depth', '0']);
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('depth must be a positive integer');
   });
 
   it('exits 2 when --top is out of range', () => {
@@ -233,7 +335,9 @@ describe('perf-profile heap: documentation', () => {
     expect(text).toContain('Source: qwen-code');
   });
 
-  it('names the heap reader in the trace forensics playbook', () => {
-    expect(readFileSync(trace, 'utf8')).toContain('perf-profile.mjs heap');
+  it('names the heap reader in the trace forensics playbook, by plugin path, and its owner', () => {
+    const text = readFileSync(trace, 'utf8');
+    expect(text).toContain('node "${CLAUDE_PLUGIN_ROOT}/scripts/perf-profile.mjs" heap');
+    expect(text).toContain('perf-diagnosis');
   });
 });

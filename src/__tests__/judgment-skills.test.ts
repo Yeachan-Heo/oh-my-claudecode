@@ -57,6 +57,10 @@ describe('eval-integrity skill', () => {
     expect(evalIntegrity).toContain('disable-model-invocation: true');
   });
 
+  it('says Bash is not restricted, so the disallowed edit tools are not a read-only sandbox', () => {
+    expect(evalIntegrity).toMatch(/^description:.*Bash is not restricted/m);
+  });
+
   it('states the three verdicts as report first lines', () => {
     for (const verdict of ['PASS', 'FAIL', 'INCONCLUSIVE']) {
       expect(evalIntegrity).toContain(`**Verdict: ${verdict}**`);
@@ -100,8 +104,12 @@ describe('moonshot skill', () => {
     }
   });
 
-  it('uses fast-check for property tests in mode 3', () => {
-    expect(readFileSync(join(skillDir, 'references', 'mode-3-properties.md'), 'utf-8')).toContain('fast-check');
+  it('asks for the project property-test library, with a seeded generator and a replayable counterexample', () => {
+    const text = readFileSync(join(skillDir, 'references', 'mode-3-properties.md'), 'utf-8');
+    expect(text).not.toContain('OMC already ships');
+    expect(text).toContain('seeded generator');
+    expect(text).toContain('seed');
+    expect(text).toContain('shrunk counterexample');
   });
 
   it('names the source of the speed lens in mode 1', () => {
