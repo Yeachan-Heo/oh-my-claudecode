@@ -102,8 +102,13 @@ describe('omc aside', () => {
 
   it('exits 1 with the installer address and never tries to download when no binary exists', () => {
     const curlMarker = join(ws.root, 'curl-ran');
-    writeExecutable(join(ws.root, 'empty-bin', 'curl'), `touch "${curlMarker}"`);
-    writeExecutable(join(ws.root, 'empty-bin', 'bash'), `touch "${curlMarker}"`);
+    // The stubs use the shell builtin `:`, since the PATH here has no `touch`.
+    writeExecutable(join(ws.root, 'empty-bin', 'curl'), `: > "${curlMarker}"`);
+    writeExecutable(join(ws.root, 'empty-bin', 'bash'), `: > "${curlMarker}"`);
+    // Control: a stub that is run leaves its marker, so a missing marker below means the stub did not run.
+    const controlMarker = join(ws.root, 'control-ran');
+    spawnSync(writeExecutable(join(ws.root, 'control', 'curl'), `: > "${controlMarker}"`), [], { encoding: 'utf-8' });
+    expect(existsSync(controlMarker)).toBe(true);
     const result = runOmc(['aside', 'exec', 'x'], {
       home: ws.home,
       path: join(ws.root, 'empty-bin'),
@@ -204,4 +209,22 @@ describe('omc aside', () => {
       process.env.PATH = savedPath;
     }
   }, 15000);
+
+  it('kills an exec that ignores SIGTERM after the grace period and exits 124', async () => {
+    const { asideCommand } = await import('../aside.js');
+    writeExecutable(join(ws.localBin, 'aside'), 'trap "" TERM\nwhile true; do sleep 1; done');
+    const savedHome = process.env.HOME;
+    const savedPath = process.env.PATH;
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    process.env.HOME = ws.home;
+    process.env.PATH = '/usr/bin:/bin';
+    try {
+      const code = await asideCommand(['exec', 'x'], { timeoutMs: 300 });
+      expect(code).toBe(124);
+    } finally {
+      spy.mockRestore();
+      process.env.HOME = savedHome;
+      process.env.PATH = savedPath;
+    }
+  }, 20000);
 });

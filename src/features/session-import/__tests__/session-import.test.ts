@@ -3,7 +3,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { detectSessionFormat } from '../detect.js';
-import { boundDocumentBody } from '../render.js';
+import { boundDocumentBody, renderImportDocument } from '../render.js';
 import { importSessionFile, SessionImportError } from '../service.js';
 
 const KEY = 'sk-a1B2c3D4e5F6g7H8i9J0k1L2';
@@ -174,6 +174,46 @@ describe('session import: Codex rollout', () => {
     expect(assistant).toContain('$ shell git log -1');
     expect(assistant).toContain('→ abc123 last commit');
   });
+
+  it('redacts a key that the 400-character evidence cut would split, before the cut', () => {
+    const source = join(root, 'straddle.jsonl');
+    // The key starts at character 388, so the cut at 399 leaves `sk-` and eight characters: too short for any rule.
+    const token = 'sk-AbCdEfGh1Jk2Lm3Np4Qr5St6Uv7Wx8';
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'show env'),
+        { type: 'response_item', payload: { type: 'function_call_output', output: `${'x'.repeat(387)} ${token}` } },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('sk-***');
+    expect(document).not.toContain('AbCdEfGh');
+  });
+
+  it('does not quarantine the event bookkeeping of a Codex rollout', () => {
+    const source = join(root, 'event-bookkeeping.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        { type: 'event_msg', payload: { type: 'task_started' } },
+        mirror('user_message', 'run it'),
+        { type: 'event_msg', payload: { type: 'exec_command_end', exit_code: 0 } },
+        { type: 'event_msg', payload: { type: 'task_complete' } },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 2, quarantined: 0 });
+  });
 });
 
 describe('session import: Claude', () => {
@@ -228,6 +268,26 @@ describe('session import: Claude', () => {
     );
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it('does not quarantine the bookkeeping records of a Claude Code transcript', () => {
+    const source = join(root, 'bookkeeping.jsonl');
+    writeFileSync(
+      source,
+      [
+        transcriptLine({ type: 'permission-mode', permissionMode: 'default', sessionId: 'cc-2' }),
+        transcriptLine({ type: 'user', sessionId: 'cc-2', cwd: '/work/app', message: { role: 'user', content: 'question' } }),
+        transcriptLine({ type: 'attachment', sessionId: 'cc-2', attachment: { type: 'hook_success' } }),
+        transcriptLine({ type: 'progress', sessionId: 'cc-2', data: {} }),
+        transcriptLine({ type: 'assistant', sessionId: 'cc-2', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } }),
+        transcriptLine({ type: 'ai-title', sessionId: 'cc-2', aiTitle: 'Demo' }),
+        transcriptLine({ type: 'last-prompt', sessionId: 'cc-2', lastPrompt: 'question' }),
+      ].join('\n') + '\n',
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 2, quarantined: 0 });
   });
 
   const exportFile = (root: string): string => {
@@ -302,6 +362,20 @@ describe('session import: Claude', () => {
 });
 
 describe('session import: limits and errors', () => {
+  it('keeps the last 5000 messages of a longer conversation, so the document ends with the final turn', () => {
+    const messages = Array.from({ length: 5001 }, (_, index) => ({
+      role: 'user' as const,
+      text: index === 0 ? 'first-turn-marker' : index === 5000 ? 'last-turn-marker' : `turn ${index}`,
+    }));
+
+    const { text, truncated } = renderImportDocument({ provider: 'claude', format: 'claude-code-jsonl', messages });
+
+    expect(text).toContain('last-turn-marker');
+    expect(text).not.toContain('first-turn-marker');
+    expect(text).toContain('1 earlier message omitted');
+    expect(truncated).toBe(true);
+  });
+
   let root: string;
   let importsDir: string;
 
@@ -332,7 +406,7 @@ describe('session import: limits and errors', () => {
     expect((caught as SessionImportError).message).toContain('64 MiB');
   });
 
-  it('keeps the first 5000 messages of a longer conversation and says in the document that it was cut', () => {
+  it('keeps the last 5000 messages of a longer conversation and says in the document that earlier ones were left out', () => {
     const source = join(root, 'long.jsonl');
     writeFileSync(source, codexEvents(Array.from({ length: 5001 }, (_, index) => `message ${index}`)));
 
@@ -341,9 +415,9 @@ describe('session import: limits and errors', () => {
     expect(result.messages).toBe(5000);
     const document = readFileSync(result.documentPath, 'utf8');
     expect(document.split('### User').length - 1).toBe(5000);
-    expect(document).toContain('message 4999');
-    expect(document).not.toContain('message 5000\n');
-    expect(document).toContain('5000 messages');
+    expect(document).toContain('message 5000');
+    expect(document).not.toContain('message 0\n');
+    expect(document).toContain('1 earlier message omitted');
   });
 
   it('cuts a message above 16000 characters to 16000 characters in the document, with a note', () => {
@@ -393,6 +467,18 @@ describe('session import: limits and errors', () => {
     const body = 'c'.repeat(120000);
 
     expect(boundDocumentBody(body)).toEqual({ text: body, truncated: false });
+  });
+
+  it('stores at most 2048 characters of a quarantined record, with its hash over the whole record', () => {
+    const source = join(root, 'wide-unknown.jsonl');
+    writeFileSync(source, `${JSON.stringify({ type: 'unknown-kind', blob: 'y'.repeat(10000) })}\n`);
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result.quarantined).toBe(1);
+    const quarantined = JSON.parse(readFileSync(result.quarantinePath!, 'utf8').trim()) as { line: string; sha256: string };
+    expect(quarantined.line.length).toBeLessThanOrEqual(2048);
+    expect(quarantined.sha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it('quarantines a corrupt JSONL line with its reason and imports the rest of the conversation', () => {

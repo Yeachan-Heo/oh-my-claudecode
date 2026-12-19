@@ -83,7 +83,7 @@ describe('omc session import command', () => {
 
       expect(code).toBe(0);
       expect(logs.join('\n')).toContain('rollout-here.jsonl');
-      expect(existsSync(join(root, 'state', 'imports'))).toBe(false);
+      expect(existsSync(resolveOmcPath('imports', root))).toBe(false);
     } finally {
       if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = previousCodexHome;

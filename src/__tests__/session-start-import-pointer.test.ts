@@ -91,6 +91,16 @@ describe('session start points to a queued import', () => {
     expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
   });
 
+  it('leaves the marker for the top-level session when a team worker starts first', () => {
+    queue();
+
+    expect(runHook(project, home, stateDir, 'startup', { OMC_TEAM_WORKER: 'worker-1' })).not.toContain(join(importsDir, DOCUMENT));
+    expect(existsSync(join(importsDir, 'pending.json'))).toBe(true);
+
+    expect(runHook(project, home, stateDir, 'startup')).toContain(join(importsDir, DOCUMENT));
+    expect(existsSync(join(importsDir, 'pending.json'))).toBe(false);
+  });
+
   it('does not point on a resumed session and keeps the marker for the next startup', () => {
     queue();
 
