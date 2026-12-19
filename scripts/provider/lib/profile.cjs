@@ -41,6 +41,8 @@ const PROFILE_DEFAULTS = Object.freeze({
   claudeBinary: null,
   stateDir: null,
   models: Object.freeze({ default: 'sonnet' }),
+  extraModels: Object.freeze({}),
+  vision: Object.freeze({ timeoutMs: 30000 }),
   modelIdPrefixes: Object.freeze([]),
   contextWindow: 200000,
   requestTimeoutMs: 3000000,
@@ -130,6 +132,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     module: null,
     virtualModels: Object.freeze([]),
     timeoutMs: 2000,
+    visionModel: false,
   }),
 });
 
@@ -252,11 +255,35 @@ const rule = {
       return checked;
     });
   },
+  // Extra models, keyed by a local name that is not a tier name: the model id the provider knows, its wire format, and whether
+  // the model reads images (vision) and may take a whole image turn as its agent (agent). Used by lib/vision.cjs.
+  extraModels: (v, p) => {
+    if (!isPlain(v)) fail(p, 'an object of extra models keyed by name');
+    const out = {};
+    for (const [name, entry] of Object.entries(v)) {
+      const here = `${p}.${name}`;
+      if (!EXTRA_NAME.test(name) || TIERS.includes(name)) fail(here, 'a name of 1 to 32 letters, digits, _ or - that is not a tier name');
+      if (!isPlain(entry)) fail(here, `an object with the fields ${EXTRA_FIELDS.join(', ')}`);
+      for (const key of Object.keys(entry)) {
+        if (!EXTRA_FIELDS.includes(key)) fail(`${here}.${key}`, `a known extra model field (${EXTRA_FIELDS.join(', ')})`);
+      }
+      if (typeof entry.id !== 'string' || entry.id === '') fail(`${here}.id`, 'a non-empty model id');
+      const checked = { id: entry.id, wireApi: 'anthropic', vision: false, agent: false };
+      if (entry.wireApi !== undefined) checked.wireApi = rule.oneOf('anthropic', 'chat-completions', 'responses')(entry.wireApi, `${here}.wireApi`);
+      if (entry.vision !== undefined) checked.vision = rule.bool(entry.vision, `${here}.vision`);
+      if (entry.agent !== undefined) checked.agent = rule.bool(entry.agent, `${here}.agent`);
+      if (checked.agent && !checked.vision) fail(`${here}.agent`, 'true only together with vision true');
+      out[name] = checked;
+    }
+    return out;
+  },
 };
 
 const ACCOUNT_FIELDS = ['id', 'label', 'type', 'key', 'priority', 'maxUsedPercent', 'roles'];
 const ACCOUNT_TYPES = ['api-key', 'oauth-token'];
 const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const EXTRA_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
+const EXTRA_FIELDS = ['id', 'wireApi', 'vision', 'agent'];
 
 const TIER = {
   id: rule.str,
@@ -264,6 +291,7 @@ const TIER = {
   description: rule.str,
   contextWindow: rule.int(1),
   wireApi: rule.oneOf('anthropic', 'chat-completions', 'responses'),
+  vision: rule.bool,
 };
 const TIERS = Object.freeze(['opus', 'sonnet', 'haiku']);
 
@@ -283,6 +311,10 @@ const SCHEMA = {
     sonnet: TIER,
     haiku: TIER,
     default: rule.oneOf('opus', 'sonnet', 'haiku'),
+  },
+  extraModels: rule.extraModels,
+  vision: {
+    timeoutMs: rule.int(1, 2 ** 31),
   },
   modelIdPrefixes: rule.strs,
   contextWindow: rule.int(1),
@@ -407,6 +439,7 @@ const SCHEMA = {
     module: rule.nullableStr,
     virtualModels: rule.strs,
     timeoutMs: rule.int(1, 2 ** 31),
+    visionModel: rule.bool,
   },
 };
 
@@ -622,6 +655,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   if (keyFile) profile.accounts = [singleAccount({ file: keyFile })];
   if (testUrl) profile.baseUrl = testUrl;
   if (nonEmpty(env.OMC_PROVIDER_ROUTER) === '1') profile.router.enabled = true;
+  if (nonEmpty(env.OMC_PROVIDER_VISION) === '1') profile.router.visionModel = true;
 
   requireFields(profile, chosen);
   checkFallback(profile, chosen, doc.profiles);
@@ -646,6 +680,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   }
   return { name: chosen, file: path, profile, fromFile: true };
 }
+
 
 // The pool of 1 account that a single key source stands for (the old apiKey, or the test-only key file).
 function singleAccount(key) {

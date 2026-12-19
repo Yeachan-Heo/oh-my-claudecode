@@ -32,19 +32,25 @@ class WireError extends Error {
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const count = (value) => (Number.isFinite(value) ? value : 0);
 
-// wireApi of the tier whose id is the requested model (opus, sonnet, haiku order); anthropic when no tier matches.
+// The model entries a request can name: the tiers (opus, sonnet, haiku order), then the extra models in models.extra
+// (keyed by name; the gateway builds it from profile.extraModels).
+function entriesOf(models) {
+  const extra = isObject(models.extra) ? Object.values(models.extra) : [];
+  return [...TIERS.map((tier) => models[tier]), ...extra].filter(isObject);
+}
+
+// wireApi of the entry whose id is the requested model; anthropic when no entry matches.
 function wireApiFor(models, modelId) {
   if (!isObject(models) || typeof modelId !== 'string') return 'anthropic';
-  for (const tier of TIERS) {
-    const entry = models[tier];
-    if (isObject(entry) && entry.id === modelId) return entry.wireApi ?? 'anthropic';
+  for (const entry of entriesOf(models)) {
+    if (entry.id === modelId) return entry.wireApi ?? 'anthropic';
   }
   return 'anthropic';
 }
 
-// True when at least one tier of the profile needs translation.
+// True when at least one model entry of the profile needs translation.
 function usesTranslation(models) {
-  return isObject(models) && TIERS.some((tier) => isObject(models[tier]) && (models[tier].wireApi ?? 'anthropic') !== 'anthropic');
+  return isObject(models) && entriesOf(models).some((entry) => (entry.wireApi ?? 'anthropic') !== 'anthropic');
 }
 
 // Claude Code expects tool ids shaped toolu_...; a provider id is mapped to one and back. The table is
