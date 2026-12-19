@@ -102,6 +102,18 @@ export interface HotPath {
 }
 
 /**
+ * A correction of a directive proposed by the preference tuner. It waits for `omc tune confirm` or `omc tune reject`.
+ */
+export interface DirectiveProvisional {
+  id: string;
+  text: string;
+  /** The later user words that the proposal rests on. */
+  evidence: string;
+  /** Absolute epoch milliseconds of the proposal. */
+  proposedAt: number;
+}
+
+/**
  * User directive that must survive compaction
  */
 export interface UserDirective {
@@ -113,10 +125,14 @@ export interface UserDirective {
   priority: "high" | "normal";
   /** Absolute epoch milliseconds after which the directive no longer applies. */
   expiresAt?: number;
+  /** Correction waiting for review. Used in the start context only while the offline tuner is on. */
+  provisional?: DirectiveProvisional;
 }
 
 export interface ProjectMemoryContext {
   workingDirectory?: string;
   scopeKey?: string;
   now?: number;
+  /** The offline tuner is on: provisional corrections replace the directive text in the summary. */
+  tunerOn?: boolean;
 }

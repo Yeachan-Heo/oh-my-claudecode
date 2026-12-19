@@ -1,0 +1,130 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
+import { formatContextSummary } from '../../../hooks/project-memory/formatter.js';
+import { loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
+import type { ProjectMemory, UserDirective } from '../../../hooks/project-memory/types.js';
+import { confirmCorrection, rejectCorrection, reviewCorrections, tunePreferences } from '../preferences.js';
+import { setTunerMode } from '../state.js';
+import { HOUR, readCalls, sandbox, setAnswer, writeTranscript, type Sandbox } from './helpers.js';
+
+const NOW = Date.parse('2026-12-18T12:00:00.000Z');
+
+let box: Sandbox & { restore: () => void };
+
+beforeEach(() => {
+  box = sandbox();
+});
+
+afterEach(() => {
+  box.restore();
+});
+
+async function memoryWithDirective(text: string, timestamp: number): Promise<void> {
+  const directive: UserDirective = { id: 'dir-tabs', timestamp, directive: text, context: '', source: 'explicit', priority: 'normal' };
+  const memory: ProjectMemory = {
+    version: SCHEMA_VERSION,
+    lastScanned: NOW,
+    projectRoot: box.project,
+    techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+    build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+    conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+    structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+    customNotes: [],
+    directoryMap: {},
+    hotPaths: [],
+    userDirectives: [directive],
+  } as ProjectMemory;
+  await saveProjectMemory(box.project, memory);
+}
+
+async function directives(): Promise<UserDirective[]> {
+  return (await loadProjectMemory(box.project))?.userDirectives ?? [];
+}
+
+// A directive "Use tabs" from earlier, and a later user statement that corrects it.
+async function setUpCorrection(evidence: string): Promise<void> {
+  setTunerMode(box.project, 'on');
+  await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
+  writeTranscript(box, 'sess-later', [
+    { role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() },
+    { role: 'user', text: evidence, ts: new Date(NOW - HOUR / 2).toISOString() },
+  ]);
+  setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence }));
+}
+
+describe('preference tuner', () => {
+  it('proposes a provisional correction with its quote; the start context shows it when the tuner is on', async () => {
+    await setUpCorrection('we use spaces now');
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    const [directive] = await directives();
+    expect(directive.directive).toBe('Use tabs');
+    expect(directive.provisional).toMatchObject({ text: 'Use spaces', evidence: 'we use spaces now', proposedAt: NOW });
+    expect(directive.provisional?.id).toMatch(/^prv-[0-9a-f]{8}$/);
+    expect(readCalls(box)[0].argv).toContain('--no-session-persistence');
+
+    const memory = await loadProjectMemory(box.project);
+    expect(formatContextSummary(memory!, { tunerOn: true, now: NOW })).toContain('Use spaces (provisional)');
+  });
+
+  it('the start context keeps the old text and reports the waiting correction when the tuner is off', async () => {
+    await setUpCorrection('we use spaces now');
+    await tunePreferences({ directory: box.project, now: NOW });
+    setTunerMode(box.project, 'off');
+
+    const memory = await loadProjectMemory(box.project);
+    const summary = formatContextSummary(memory!, { tunerOn: false, now: NOW });
+    expect(summary).toContain('Use tabs');
+    expect(summary).not.toContain('(provisional)');
+    expect(summary).toContain('1 corrections await review');
+    expect((await directives())[0].provisional?.text).toBe('Use spaces');
+  });
+
+  it('review lists the id; confirm makes the new text the directive and drops the proposal', async () => {
+    await setUpCorrection('we use spaces now');
+    await tunePreferences({ directory: box.project, now: NOW });
+    const id = (await directives())[0].provisional!.id;
+
+    const listed = await reviewCorrections({ directory: box.project, cursor: 0 });
+    expect(listed.lines.join('\n')).toContain(id);
+
+    await confirmCorrection({ directory: box.project, id });
+    const [directive] = await directives();
+    expect(directive.directive).toBe('Use spaces');
+    expect(directive.provisional).toBeUndefined();
+  });
+
+  it('reject keeps the old text and drops the proposal', async () => {
+    await setUpCorrection('we use spaces now');
+    await tunePreferences({ directory: box.project, now: NOW });
+    const id = (await directives())[0].provisional!.id;
+
+    await rejectCorrection({ directory: box.project, id });
+
+    const [directive] = await directives();
+    expect(directive.directive).toBe('Use tabs');
+    expect(directive.provisional).toBeUndefined();
+  });
+
+  it('a quote that is not in any later statement is not a proposal', async () => {
+    await setUpCorrection('we never said this');
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'something the user did not write' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+
+    expect((await directives())[0].provisional).toBeUndefined();
+  });
+
+  it('does nothing while the tuner is off, with no model call', async () => {
+    await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
+    writeTranscript(box, 'sess-later', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+
+    const report = await tunePreferences({ directory: box.project, now: NOW });
+
+    expect(report.calls).toBe(0);
+    expect(readCalls(box)).toHaveLength(0);
+    expect((await directives())[0].provisional).toBeUndefined();
+  });
+});
