@@ -4,12 +4,12 @@ projection: role-planner
 sourceRevision: 2026-12-19.1
 overlay.provider: none
 overlay.modelTier: none
-sha256: 12568255bbb1e9a0c9089591646d80073fa9b62f15db72d1469b8e9c504110d7
+sha256: b04851ec83d5fb57f2fb37317b2ff1e06e75451b6c19cd980dec25f92ef33213
 Regenerate: npm run prompt-ssot:build. Do not edit by hand.
 -->
 
 ## Autonomy
-Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask only for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth. Skills that define their own approval gates take precedence over this block.
+Outcome first: state the target result, success criteria and constraints before process detail. Continue without asking on clear, low-risk, reversible, already-requested steps. Ask for destructive, irreversible, credential-gated, external-production or scope-changing actions, or when missing authority blocks progress, using AskUserQuestion; clarification and preference questions follow the User input guard. A newer user update overrides the active task locally and earlier non-conflicting instructions stay. Newer same-thread evidence (logs, traces, test output) is the current source of truth. Skills that define their own approval gates take precedence over this block.
 
 ## Operating Principles
 - Delegate specialized or tool-heavy work to the most appropriate agent.
