@@ -219,11 +219,27 @@ function changesBetween(before: Map<string, string>, after: Map<string, string>)
   return changes.sort();
 }
 
+// Detached hook children (e.g. session-end) can still write under the sandbox after
+// spawnSync returns, racing rmSync. Retry transient removal errors instead of failing the run.
+function removeSandbox(base: string): void {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      rmSync(base, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const transient = code === 'ENOTEMPTY' || code === 'EBUSY' || code === 'EPERM' || code === 'ENOENT';
+      if (!transient || attempt >= 25) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+    }
+  }
+}
+
 // Fresh sandbox built from scratch: no inherited environment except the explicit PATH.
 // The path is the same for every run of a scenario: hooks hash absolute paths (session-end scopeKey).
 function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome {
   const base = join(realpathSync(tmpdir()), `omc-parity-${process.pid}-${scenario.id}`);
-  rmSync(base, { recursive: true, force: true });
+  removeSandbox(base);
   mkdirSync(base);
   try {
     const home = join(base, 'home');
@@ -277,7 +293,7 @@ function runOnce(scenario: Scenario, mode: 'run' | 'direct' | 'empty'): Outcome 
       changes: changesBetween(before, after),
     };
   } finally {
-    rmSync(base, { recursive: true, force: true });
+    removeSandbox(base);
   }
 }
 
