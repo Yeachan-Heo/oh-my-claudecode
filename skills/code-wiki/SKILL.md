@@ -11,7 +11,7 @@ metadata:
     url: "https://github.com/NousResearch/hermes-agent"
 ---
 
-<!-- Ported in approach and wording from hermes-agent optional-skills/software-development/code-wiki/SKILL.md (MIT, Nous Research), adapted to OMC paths, tools and the verifier in scripts/verify-wiki.mjs. -->
+<!-- Ported in approach and wording from hermes-agent optional-skills/software-development/code-wiki/SKILL.md (MIT, Nous Research), adapted to OMC paths, tools and the verifier (scripts/verify-wiki.mjs). -->
 
 # Code Wiki
 
