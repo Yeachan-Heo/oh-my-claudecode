@@ -149,7 +149,7 @@ function defaultBranch(root: string): string | null {
 
 // One state file per repository and branch. The repository's top level and the raw branch name are hashed into the path,
 // so two repositories under one .omc-workspace marker and the branches feat/a and feat_a keep separate rounds.
-export function statePath(root: string, branch: string): string {
+function statePath(root: string, branch: string): string {
   const repo = createHash('sha256').update(root).digest('hex').slice(0, 16);
   const name = createHash('sha256').update(branch).digest('hex').slice(0, 16);
   const readable = branch.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40);
