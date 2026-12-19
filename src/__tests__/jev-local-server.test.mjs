@@ -153,6 +153,45 @@ describe('jev-local-server answers', () => {
   });
 });
 
+describe('jev-local-server renders object-form questions', () => {
+  it('sends the question, compare and focus of object-form instructions and the {what} criteria as text', async () => {
+    engineHandler = (_body, res) => res.end(JSON.stringify(logprobReply([['A', 1]], 'A')));
+    const response = await jevPost({
+      state: { task: 'x' },
+      questions: {
+        route: {
+          type: 'choice',
+          instructions: { question: 'Which model fits the task?', compare: ['`task`'], focus: 'Judge the effort.' },
+          criteria: { haiku: { what: 'simple' }, opus: { what: 'complex' } },
+        },
+      },
+    });
+    expect(response.status).toBe(200);
+    const sent = engineRequests.map((r) => r.body.messages.map((m) => m.content).join('\n')).join('\n');
+    expect(sent).not.toContain('[object Object]');
+    expect(sent).toContain('Which model fits the task?');
+    expect(sent).toContain('Compare: `task`.');
+    expect(sent).toContain('Judge the effort.');
+    expect(sent).toContain('A: simple');
+    expect(sent).toContain('B: complex');
+  });
+
+  it('lists the {what} entries of a score question by index', async () => {
+    engineHandler = (_body, res) => res.end(JSON.stringify(logprobReply([['0', 1]], '0')));
+    const response = await jevPost({
+      state: { task: 'x' },
+      questions: {
+        effort: { type: 'score', instructions: { question: 'How much effort?' }, criteria: [{ what: 'low' }, { what: 'high' }] },
+      },
+    });
+    expect(response.status).toBe(200);
+    const sent = engineRequests.map((r) => r.body.messages.map((m) => m.content).join('\n')).join('\n');
+    expect(sent).not.toContain('[object Object]');
+    expect(sent).toContain('0: low');
+    expect(sent).toContain('1: high');
+  });
+});
+
 describe('jev-local-server refuses', () => {
   it('a Host header that is not the loopback address (DNS rebinding)', async () => {
     const { port } = server.address();
@@ -184,8 +223,28 @@ describe('jev-local-server refuses', () => {
     expect(engineRequests).toHaveLength(0);
   });
 
+  it('a body whose Content-Type is not application/json (a page cannot send that cross-origin without a preflight)', async () => {
+    engineHandler = (_body, res) => res.end(JSON.stringify(logprobReply([['A', 1]], 'A')));
+    const response = await fetch(base, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ state: {}, questions: { route: ROUTE } }),
+    });
+    expect(response.status).toBe(415);
+    expect(engineRequests).toHaveLength(0);
+  });
+
+  it('an instructions or a criterion that is not text, which the server cannot render', async () => {
+    engineHandler = (_body, res) => res.end(JSON.stringify(logprobReply([['A', 1]], 'A')));
+    const badInstructions = await jevPost({ state: {}, questions: { route: { ...ROUTE, instructions: { question: 42 } } } });
+    const badCriterion = await jevPost({ state: {}, questions: { route: { ...ROUTE, criteria: { haiku: { what: 7 }, sonnet: 'standard' } } } });
+    expect(badInstructions.status).toBe(400);
+    expect(badCriterion.status).toBe(400);
+    expect(engineRequests).toHaveLength(0);
+  });
+
   it('a body that is not JSON', async () => {
-    const response = await fetch(base, { method: 'POST', body: 'not json' });
+    const response = await fetch(base, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: 'not json' });
     expect(response.status).toBe(400);
   });
 
