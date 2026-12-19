@@ -156,6 +156,17 @@ export function writeSessionModel(sessionDir, model) {
   writeJson(join(sessionDir, 'session-model.json'), { model, at: new Date().toISOString() });
 }
 
+// The model the session record names; '' when there is none.
+export function readSessionModel(sessionDir) {
+  const record = sessionDir ? readJson(join(sessionDir, 'session-model.json')) : null;
+  return typeof record?.model === 'string' ? record.model : '';
+}
+
+// SessionStart and PostModelSwitch record the session model for the model overlay and for the task-list start notice (native mode).
+export function recordsSessionModel() {
+  return isModelOverlayEnabled() || process.env.OMC_TASK_LIST_EAGER === 'native';
+}
+
 // Model chosen for an Agent call, keyed by the agent type. Read by the subagent start hook within a short window.
 const AGENT_MODELS_FILE = 'agent-models.json';
 
