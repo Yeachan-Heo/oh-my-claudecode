@@ -15,12 +15,33 @@ export interface ServeOptions {
   env?: NodeJS.ProcessEnv;
   /** Working directory of the sessions. Default: the process working directory. */
   cwd?: string;
+  /** Timers for keep-alive comments, jobs and approval timeouts. Default: the process timers. */
+  scheduler?: Scheduler;
 }
 
 export interface ServeHandle {
   port: number;
   close(): Promise<void>;
 }
+
+/** The timers the server uses. Tests replace them with a clock they advance by hand. */
+export interface Scheduler {
+  setInterval(callback: () => void, ms: number): unknown;
+  clearInterval(handle: unknown): void;
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+/** Process timers, unref'd: the listening socket keeps the process alive, the timers must not. */
+const systemScheduler: Scheduler = {
+  setInterval: (callback, ms) => setInterval(callback, ms).unref(),
+  clearInterval: (handle) => clearInterval(handle as NodeJS.Timeout),
+  setTimeout: (callback, ms) => setTimeout(callback, ms).unref(),
+  clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
+};
+
+/** A keep-alive comment every 10 seconds keeps an idle chat stream open through proxies. */
+const KEEP_ALIVE_MS = 10_000;
 
 type Json = Record<string, unknown>;
 
@@ -65,7 +86,7 @@ export async function startServe(options: ServeOptions): Promise<ServeHandle> {
   const token = serveToken(env);
   if (!token) throw new AcpError('ACP_SERVE_TOKEN_MISSING', 'OMC_SERVE_TOKEN must be set: omc serve only runs with a bearer token');
 
-  const app = new ServeApp(token, options.cwd ?? process.cwd());
+  const app = new ServeApp(token, options.cwd ?? process.cwd(), options.scheduler ?? systemScheduler);
   const server = createServer((req, res) => void app.handle(req, res));
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -82,6 +103,7 @@ class ServeApp {
   constructor(
     private readonly token: string,
     private readonly cwd: string,
+    private readonly scheduler: Scheduler,
   ) {}
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -234,14 +256,8 @@ class ServeApp {
     const session = new AgentSession({ cwd: this.cwd });
     try {
       if (body.stream === true) {
-        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
-        await this.runPrompt(session, prompt, (event) => {
-          if (event.type === 'text') res.write(`data: ${JSON.stringify(chunk(id, created, model, { content: event.text }, null))}\n\n`);
-        });
-        res.write(`data: ${JSON.stringify(chunk(id, created, model, {}, 'stop'))}\n\n`);
-        res.write('data: [DONE]\n\n');
-        res.end();
-        return;
+        const progress = body.tool_progress_events !== false;
+        return await this.streamChat(res, session, prompt, { id, created, model, progress });
       }
       let content = '';
       await this.runPrompt(session, prompt, (event) => {
@@ -257,6 +273,34 @@ class ServeApp {
     } finally {
       session.close();
     }
+  }
+
+  /**
+   * Streams a chat turn as chat.completion.chunk frames. With `progress`, each tool use is also sent as an
+   * omc.tool.progress event carrying the tool name, not its input.
+   */
+  private async streamChat(
+    res: ServerResponse,
+    session: AgentSession,
+    prompt: string,
+    out: { id: string; created: number; model: string; progress: boolean },
+  ): Promise<void> {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+    const keepAlive = this.scheduler.setInterval(() => res.write(': keep-alive\n\n'), KEEP_ALIVE_MS);
+    try {
+      await this.runPrompt(session, prompt, (event) => {
+        if (event.type === 'text') {
+          res.write(`data: ${JSON.stringify(chunk(out.id, out.created, out.model, { content: event.text }, null))}\n\n`);
+        } else if (event.type === 'tool_call' && out.progress) {
+          res.write(`event: omc.tool.progress\ndata: ${JSON.stringify({ id: event.id, name: event.name })}\n\n`);
+        }
+      });
+    } finally {
+      this.scheduler.clearInterval(keepAlive);
+    }
+    res.write(`data: ${JSON.stringify(chunk(out.id, out.created, out.model, {}, 'stop'))}\n\n`);
+    res.write('data: [DONE]\n\n');
+    res.end();
   }
 
   /** A chat or responses turn. Read-only tools run; any other tool is denied, as dontAsk would deny it. */
