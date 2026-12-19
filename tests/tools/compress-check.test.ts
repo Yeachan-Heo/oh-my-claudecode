@@ -14,6 +14,7 @@ import { compactPluginSkillPayload } from '../../src/installer/index.js';
 // Tests for skills/compress-file/scripts/compress-check.mjs on temp files only (no network, no home directory).
 const SKILL_DIR = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'compress-file');
 const SCRIPT = join(SKILL_DIR, 'scripts', 'compress-check.mjs');
+const GATE = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'scripts', 'ci', 'check-multirepo-paths.mjs');
 const SKILL_TEXT = readFileSync(join(SKILL_DIR, 'SKILL.md'), 'utf8');
 
 const ORIGINAL = [
@@ -171,6 +172,30 @@ describe('compress-check command line', () => {
 
     expect(run.status).toBe(0);
     expect(run.stdout).toMatch(/saved \d+ bytes \(\d+%\)/);
+  });
+});
+
+describe('compress-check backup location', () => {
+  it('has no raw .omc join that the multirepo path gate flags', () => {
+    const run = spawnSync(process.execPath, [GATE, '--root', join(SKILL_DIR, 'scripts')], { encoding: 'utf8' });
+    expect(run.stderr).toBe('');
+    expect(run.status).toBe(0);
+  });
+
+  it('apply backs up the original under .omc in the working directory', () => {
+    const dir = tempDir();
+    const original = join(dir, 'SKILL.md');
+    const compressed = join(dir, 'SKILL.md.compressed');
+    writeFileSync(original, ORIGINAL);
+    writeFileSync(compressed, SHORTER);
+
+    const run = spawnSync(process.execPath, [SCRIPT, 'apply', original, compressed], { encoding: 'utf8', cwd: dir });
+
+    expect(run.status).toBe(0);
+    const backupDir = join(dir, '.omc', 'compress-backup');
+    const backups = readdirSync(backupDir);
+    expect(backups).toHaveLength(1);
+    expect(readFileSync(join(backupDir, backups[0]), 'utf8')).toBe(ORIGINAL);
   });
 });
 
