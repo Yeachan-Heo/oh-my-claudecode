@@ -17,8 +17,7 @@ export type NotificationEvent =
   | "ask-user-question"
   | "agent-call"
   | "approval-request"
-  | "compact-start"
-  | "compact-end";
+  | "compact-start";
 
 /** Supported notification platforms */
 export type NotificationPlatform =
@@ -168,7 +167,6 @@ export interface NotificationConfig {
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
     "compact-start"?: EventNotificationConfig;
-    "compact-end"?: EventNotificationConfig;
   };
 }
 
@@ -208,8 +206,6 @@ export interface NotificationPayload {
   maxIterations?: number;
   /** Trigger of a compaction (compact-start), as the host reports it */
   compactTrigger?: "manual" | "auto";
-  /** Length in characters of the compaction summary (compact-end); the text itself is never sent */
-  compactSummaryChars?: number;
   /** Approval-gate correlation for approval-request events */
   approval?: {
     /** Absolute runs root holding the run directory */

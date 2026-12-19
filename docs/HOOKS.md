@@ -332,13 +332,10 @@ Fires immediately before context compaction.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `pre-compact.mjs` | Preserves state before compaction | 10s |
-| `post-compact.mjs` | Reports the end of compaction (notification only) | 10s |
 
 Saves the state checkpoint before compaction runs because the context window is full. The checkpoint captures active mode states, TODO counts, background job status, and durable plan anchors (PRD/boulder references). After compaction, the `SessionStart` hook (`source: "compact"`) restores the newest matching checkpoint into context so OMC-owned plan detail survives compaction (issue #3730). `PreCompact` does not send the project memory or wiki index to the compaction summarizer; `SessionStart` injects them from disk on every source, including `compact`.
 
-### PostCompact
-
-Fires after a context compaction. `post-compact.mjs` only reports the end of the compaction with the length of the summary (`compact_summary`); it never sends the summary text and prints nothing to stdout. Both compaction notices are off by default: they are sent only when `events.compact-start` or `events.compact-end` is enabled in the notification config, or at `verbose` verbosity. `OMC_NOTIFY_COMPACTION=1` also enables them at `agent` verbosity. `OMC_NOTIFY=0` turns them off.
+When the compaction start notice is switched on, `PreCompact` also sends a `compact-start` notification through a detached child. The notice is off by default. It is switched on by `OMC_NOTIFY_COMPACTION=1` or by `events.compact-start.enabled` in the notification config, at any verbosity level. With the switch off, `PreCompact` spawns nothing for it. `OMC_NOTIFY=0` turns it off.
 
 ### Stop
 

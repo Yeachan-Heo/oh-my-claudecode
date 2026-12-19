@@ -421,11 +421,8 @@ const SESSION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
   "approval-request",
 ]);
 
-/** Compaction events: off at session verbosity; verbose passes them, agent passes them with OMC_NOTIFY_COMPACTION=1 */
-const COMPACTION_EVENTS: ReadonlySet<NotificationEvent> = new Set([
-  "compact-start",
-  "compact-end",
-]);
+/** Compaction events: switched on by isCompactionEventSwitchedOn, never by a verbosity level */
+const COMPACTION_EVENTS: ReadonlySet<NotificationEvent> = new Set(["compact-start"]);
 
 /**
  * Get the effective verbosity level.
@@ -470,28 +467,39 @@ export function getTmuxTailLines(config: NotificationConfig): number {
  * Level matrix:
  * - minimal: session-start, session-end, session-idle
  * - session: same as minimal (tmux tail handled separately)
- * - agent:   session events + agent-call (+ compaction events with OMC_NOTIFY_COMPACTION=1)
- * - verbose: all events
+ * - agent:   session events + agent-call
+ * - verbose: all events except compaction events
+ * - compaction events at every level: only when isCompactionEventSwitchedOn is true
  */
 export function isEventAllowedByVerbosity(
   verbosity: VerbosityLevel,
   event: NotificationEvent,
 ): boolean {
+  if (COMPACTION_EVENTS.has(event)) return false;
   switch (verbosity) {
     case "verbose":
       return true;
     case "agent":
-      return (
-        SESSION_EVENTS.has(event) ||
-        event === "agent-call" ||
-        (COMPACTION_EVENTS.has(event) && process.env.OMC_NOTIFY_COMPACTION === "1")
-      );
+      return SESSION_EVENTS.has(event) || event === "agent-call";
     case "session":
     case "minimal":
       return SESSION_EVENTS.has(event);
     default:
       return SESSION_EVENTS.has(event);
   }
+}
+
+/**
+ * Whether a compaction notice is switched on: OMC_NOTIFY_COMPACTION=1, or events.<event>.enabled in the
+ * notification config. Off by default. Hooks call this before they spawn the notification child, so with
+ * the switch off nothing is spawned.
+ */
+export function isCompactionEventSwitchedOn(
+  config: NotificationConfig | null,
+  event: NotificationEvent,
+): boolean {
+  if (!COMPACTION_EVENTS.has(event) || !config?.enabled) return false;
+  return process.env.OMC_NOTIFY_COMPACTION === "1" || config.events?.[event]?.enabled === true;
 }
 
 /**

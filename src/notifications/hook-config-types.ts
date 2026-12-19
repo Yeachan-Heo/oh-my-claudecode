@@ -61,7 +61,6 @@ export interface HookNotificationConfig {
     "ask-user-question"?: HookEventConfig;
     "agent-call"?: HookEventConfig;
     "compact-start"?: HookEventConfig;
-    "compact-end"?: HookEventConfig;
   };
   /** Global default template (fallback when event has no template) */
   defaultTemplate?: string;

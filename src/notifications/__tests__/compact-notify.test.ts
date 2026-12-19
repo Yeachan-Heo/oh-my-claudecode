@@ -54,8 +54,6 @@ const baseConfig: NotificationConfig = {
   webhook: { enabled: true, url: "https://example.test/webhook" },
 };
 
-const SUMMARY_TEXT = "SECRET-SUMMARY-BODY";
-
 describe("compaction notification formatting", () => {
   it("names the start of a compaction and its trigger", () => {
     const message = formatNotification({
@@ -67,18 +65,6 @@ describe("compaction notification formatting", () => {
     });
     expect(message).toContain("compaction started");
     expect(message).toContain("auto");
-  });
-
-  it("reports only the length of the compact summary, never its text", () => {
-    const message = formatNotification({
-      event: "compact-end",
-      sessionId: "s1",
-      message: "",
-      timestamp: "2026-12-18T00:00:00.000Z",
-      compactSummaryChars: 5000,
-    });
-    expect(message).toContain("5000 chars");
-    expect(message).not.toContain(SUMMARY_TEXT);
   });
 });
 
@@ -125,15 +111,17 @@ describe("compaction notification gating", () => {
     expect(mockDispatchNotifications).not.toHaveBeenCalled();
   });
 
-  it("sends compact-start at any verbosity with OMC_NOTIFY_COMPACTION=1 and nothing without it", async () => {
+  it("sends compact-start with OMC_NOTIFY_COMPACTION=1 at any verbosity and nothing without it", async () => {
     mockConfig = { ...baseConfig, verbosity: "agent" };
     await notify("compact-start", { sessionId: "s1", compactTrigger: "auto" });
     expect(mockDispatchNotifications).not.toHaveBeenCalled();
 
     vi.stubEnv("OMC_NOTIFY_COMPACTION", "1");
-    mockConfig = { ...baseConfig, verbosity: "session" };
-    await notify("compact-start", { sessionId: "s1", compactTrigger: "auto" });
-    expect(mockDispatchNotifications).toHaveBeenCalledTimes(1);
+    for (const verbosity of ["session", "agent", "verbose"] as const) {
+      mockConfig = { ...baseConfig, verbosity };
+      await notify("compact-start", { sessionId: "s1", compactTrigger: "auto" });
+    }
+    expect(mockDispatchNotifications).toHaveBeenCalledTimes(3);
   });
 
   it("sends nothing when OMC_NOTIFY=0, even with an explicit switch", async () => {

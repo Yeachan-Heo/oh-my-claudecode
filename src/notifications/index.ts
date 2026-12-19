@@ -105,6 +105,7 @@ import {
   getVerbosity,
   getTmuxTailLines,
   isEventAllowedByVerbosity,
+  isCompactionEventSwitchedOn,
   shouldIncludeTmuxTail,
 } from "./config.js";
 import { formatNotification } from "./formatter.js";
@@ -147,13 +148,12 @@ export async function notify(
     const isExplicitAskUserQuestionEvent =
       event === "ask-user-question" &&
       config.events?.["ask-user-question"]?.enabled === true;
-    // Compaction notices are off by default; an explicit event switch is user intent, like ask-user-question.
-    const isExplicitCompactEvent =
-      (event === "compact-start" || event === "compact-end") &&
-      config.events?.[event]?.enabled === true;
+    // Compaction notices are off by default; their switch (OMC_NOTIFY_COMPACTION=1 or an explicit event
+    // enable) is user intent, like ask-user-question, and no verbosity level turns them on.
+    const isSwitchedCompactEvent = isCompactionEventSwitchedOn(config, event);
     if (
       !isExplicitAskUserQuestionEvent &&
-      !isExplicitCompactEvent &&
+      !isSwitchedCompactEvent &&
       !isEventAllowedByVerbosity(verbosity, event)
     ) {
       return null;
@@ -193,7 +193,6 @@ export async function notify(
       replyThread: data.replyThread ?? process.env.OPENCLAW_REPLY_THREAD ?? undefined,
       approval: data.approval,
       compactTrigger: data.compactTrigger,
-      compactSummaryChars: data.compactSummaryChars,
     };
 
     // Capture tmux tail for events that benefit from it

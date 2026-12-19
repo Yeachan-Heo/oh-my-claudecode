@@ -33,6 +33,7 @@ import { maskJevState } from '../../../scripts/lib/jev-state-mask.mjs';
 import { readAgentList } from '../../lib/task-list-read.js';
 import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
 import { dispatchNotificationInBackground } from '../background-notifications.js';
+import { getNotificationConfig, isCompactionEventSwitchedOn } from '../../notifications/config.js';
 
 // ============================================================================
 // Types
@@ -677,13 +678,19 @@ async function doProcessPreCompact(
     }
   }
 
-  // Notify the start of the compaction (off by default; the background child keeps this hook's output empty).
-  dispatchNotificationInBackground("compact-start", {
-    sessionId: input.session_id,
-    projectPath: directory,
-    profileName: process.env.OMC_NOTIFY_PROFILE,
-    compactTrigger: input.trigger,
-  });
+  // Notify the start of the compaction. Off by default: the switch is checked here, so with it off no
+  // child is spawned. The child keeps this hook's output empty.
+  if (
+    process.env.OMC_NOTIFY !== "0" &&
+    isCompactionEventSwitchedOn(getNotificationConfig(), "compact-start")
+  ) {
+    dispatchNotificationInBackground("compact-start", {
+      sessionId: input.session_id,
+      projectPath: directory,
+      profileName: process.env.OMC_NOTIFY_PROFILE,
+      compactTrigger: input.trigger,
+    });
+  }
 
   // Format summary for context injection. The cleaning module is loaded only with OMC_CONTEXT_TEXT_SANITIZE on.
   const summary = formatCompactSummary(checkpoint, await loadContextText());

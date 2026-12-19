@@ -108,13 +108,46 @@ function recentGitFiles(root: string): string[] {
   return [...seen];
 }
 
-function sourceFiles(root: string): string[] {
-  const files: string[] = [];
-  for (const lang of SYMBOL_LANGUAGES) {
-    if (files.length >= MAX_FILES) break;
-    files.push(...getFilesForLanguage(root, lang, MAX_FILES - files.length));
+/**
+ * The source files to map, at most MAX_FILES of them. Files named by `priority` (focus and recently
+ * changed files) come first. The rest are taken round-robin across SYMBOL_LANGUAGES, each language in
+ * path order, so one large language cannot fill the cap by itself.
+ */
+function selectSourceFiles(
+  root: string,
+  priority: Set<string>,
+): { selected: string[]; available: number; counts: [string, number][] } {
+  const perLanguage = SYMBOL_LANGUAGES.map((lang) =>
+    getFilesForLanguage(root, lang, Number.POSITIVE_INFINITY).sort(),
+  );
+  const available = perLanguage.reduce((total, files) => total + files.length, 0);
+
+  const selected = new Set<string>();
+  for (const files of perLanguage) {
+    for (const abs of files) {
+      if (selected.size < MAX_FILES && priority.has(toPosix(relative(root, abs)))) selected.add(abs);
+    }
   }
-  return files.sort();
+  const next = perLanguage.map(() => 0);
+  let took = true;
+  while (took && selected.size < MAX_FILES) {
+    took = false;
+    for (let i = 0; i < perLanguage.length && selected.size < MAX_FILES; i++) {
+      const files = perLanguage[i];
+      while (next[i] < files.length && selected.has(files[next[i]])) next[i] += 1;
+      if (next[i] < files.length) {
+        selected.add(files[next[i]]);
+        next[i] += 1;
+        took = true;
+      }
+    }
+  }
+
+  const counts = SYMBOL_LANGUAGES.map((lang, i) => [
+    lang,
+    perLanguage[i].filter((abs) => selected.has(abs)).length,
+  ] as [string, number]).filter(([, count]) => count > 0);
+  return { selected: [...selected].sort(), available, counts };
 }
 
 /**
@@ -123,9 +156,9 @@ function sourceFiles(root: string): string[] {
  */
 async function scanFolder(
   root: string,
+  paths: string[],
   cache: Record<string, CachedFile>,
 ): Promise<{ scanned: ScannedFile[]; cache: Record<string, CachedFile>; total: number; partial: boolean; changed: boolean }> {
-  const paths = sourceFiles(root);
   const deadline = Date.now() + FIRST_PASS_MS;
   const scanned: ScannedFile[] = [];
   const next: Record<string, CachedFile> = {};
@@ -270,7 +303,7 @@ function renderBody(ranked: ScannedFile[], budgetBytes: number): string[] {
 // Algorithm after aider (Apache-2.0): see the file header.
 export const repoMapTool = {
   name: "repo_map",
-  description: `Ranked map of the definitions in a folder, cut to a token budget. Files whose names other files use rank first. Focus files and recently changed git files pull the ranking toward them. Each definition is printed as its line number and signature. The map is cached per file (path, mtime, size); the first pass over a large tree stops after 20 seconds and says so in its header.`,
+  description: `Ranked map of the definitions in a folder, cut to a token budget. Files whose names other files use rank first. Focus files and recently changed git files pull the ranking toward them. Each definition is printed as its line number and signature. At most ${MAX_FILES} source files are read; when there are more, the header says how many were read per language. The map is cached per file (path, mtime, size); the first pass over a large tree stops after 20 seconds and says so in its header.`,
   schema: {
     focus: z
       .array(z.string())
@@ -307,13 +340,14 @@ export const repoMapTool = {
       }
 
       const cacheFile = cachePath(root);
-      const scan = await scanFolder(root, readCache(cacheFile));
-      if (scan.changed) writeCache(cacheFile, scan.cache);
-
       const personal = new Set<string>([
         ...focus.map((file) => toPosix(relative(root, resolve(root, file)))),
         ...recentGitFiles(root),
       ]);
+      const { selected, available, counts } = selectSourceFiles(root, personal);
+      const scan = await scanFolder(root, selected, readCache(cacheFile));
+      if (scan.changed) writeCache(cacheFile, scan.cache);
+
       const ranks = rankFiles(scan.scanned, personal);
       const ranked = scan.scanned
         .map((file, i) => ({ file, rank: ranks[i] }))
@@ -322,6 +356,13 @@ export const repoMapTool = {
         .map((entry) => entry.file);
 
       const notes = [`# Repo map: ${ranked.length} files with definitions, budget ${budget_tokens} tokens`];
+      if (available > selected.length) {
+        const perLanguage = counts.map(([lang, count]) => `${lang} ${count}`).join(", ");
+        notes.push(
+          `Capped at ${MAX_FILES} source files: ${selected.length} of ${available} read (${perLanguage}). ` +
+            "Files are taken round-robin across languages in path order; focus and recently changed files come first.",
+        );
+      }
       if (scan.partial) {
         notes.push(
           `Partial map: the first pass stopped after ${FIRST_PASS_MS / 1000} s; ${scan.scanned.length} of ${scan.total} files read.`,
@@ -338,5 +379,3 @@ export const repoMapTool = {
     }
   },
 };
-
-export const repoMapTools = [repoMapTool];

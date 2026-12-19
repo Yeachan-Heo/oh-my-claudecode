@@ -435,21 +435,6 @@ export function formatCompactStart(payload: NotificationPayload): string {
 }
 
 /**
- * Format compact-end notification message.
- * Reports only the size of the compaction summary, never its text.
- */
-export function formatCompactEnd(payload: NotificationPayload): string {
-  const lines = ["# Compaction Finished", ""];
-  if (payload.compactSummaryChars !== undefined) {
-    lines.push(`Summary: ${payload.compactSummaryChars} chars`);
-    lines.push("");
-  }
-  lines.push(buildFooter(payload, true));
-
-  return lines.join("\n");
-}
-
-/**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.
  */
@@ -505,8 +490,6 @@ export function formatNotification(payload: NotificationPayload): string {
       return formatApprovalRequest(payload);
     case "compact-start":
       return formatCompactStart(payload);
-    case "compact-end":
-      return formatCompactEnd(payload);
     case "agent-call":
       return formatAgentCall(payload);
     default:
