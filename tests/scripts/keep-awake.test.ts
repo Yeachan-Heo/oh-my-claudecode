@@ -114,7 +114,7 @@ function inhibitorSpawns(spawns: string): number[] {
 }
 
 /** Runs a hook script with the session JSON on stdin; the environment is the test's, with keep-awake switched by the caller. */
-function runHook(script: string, input: Record<string, unknown>): { status: number | null; stderr: string } {
+function runHook(script: string, input: Record<string, unknown>): { status: number | null; stdout: string; stderr: string } {
   const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CONFIG_DIR: configDir };
   delete env.OMC_STATE_DIR;
   const result = spawnSync(process.execPath, [join(ROOT, 'scripts', script)], {
@@ -124,8 +124,15 @@ function runHook(script: string, input: Record<string, unknown>): { status: numb
     env,
     timeout: 30_000,
   });
-  return { status: result.status, stderr: result.stderr };
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
+
+/** The hooks that extend a lease, each with the event fields it reads from stdin. */
+const LEASE_HOOKS: Array<[string, Record<string, unknown>]> = [
+  ['pre-tool-enforcer.mjs', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'echo ok' } }],
+  ['keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt: 'hello' }],
+  ['context-guard-stop.mjs', { hook_event_name: 'Stop' }],
+];
 
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), 'keep-awake-'));
@@ -266,6 +273,20 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     expect(existsSync(join(leaseDir(), 'unavailable.json'))).toBe(true);
   });
 
+  it.each(LEASE_HOOKS)('%s carries the missing-inhibitor notice in its JSON output once', (script, fields) => {
+    const empty = join(base, 'empty');
+    mkdirSync(empty, { recursive: true });
+    process.env.PATH = empty;
+    const input = { ...fields, session_id: `notice-${script}`, cwd: base };
+    const first = runHook(script, input);
+    expect(first.status).toBe(0);
+    expect(JSON.parse(first.stdout).systemMessage).toContain('OMC KEEP AWAKE');
+    expect(JSON.parse(first.stdout).systemMessage).toContain('systemd-inhibit');
+    const second = runHook(script, input);
+    expect(second.status).toBe(0);
+    expect(JSON.parse(second.stdout).systemMessage).toBeUndefined();
+  });
+
   it('repeated touches reuse the live holder and start one inhibitor', async () => {
     const fake = fakeInhibitor();
     expect(touchLease('s1', 900)).toBeNull();
@@ -379,14 +400,9 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     expect(existsSync(join(leaseDir(), 'holder.json'))).toBe(false);
   });
 
-  it('the hooks extend the lease of their session only when OMC_KEEP_AWAKE=1', () => {
+  it('the hooks extend the lease of their session when OMC_KEEP_AWAKE=1', () => {
     fakeInhibitor();
-    const hooks: Array<[string, Record<string, unknown>]> = [
-      ['pre-tool-enforcer.mjs', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'echo ok' } }],
-      ['keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt: 'hello' }],
-      ['context-guard-stop.mjs', { hook_event_name: 'Stop' }],
-    ];
-    for (const [script, fields] of hooks) {
+    for (const [script, fields] of LEASE_HOOKS) {
       const sid = `hook-${script.replace('.mjs', '')}`;
       expect(runHook(script, { ...fields, session_id: sid, cwd: base }).status, script).toBe(0);
       expect(existsSync(join(leaseDir(), `${sid}.json`)), script).toBe(true);
@@ -397,9 +413,22 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
   it('the hooks write no lease and start no holder when OMC_KEEP_AWAKE is unset', () => {
     fakeInhibitor();
     delete process.env.OMC_KEEP_AWAKE;
-    expect(runHook('pre-tool-enforcer.mjs', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'echo ok' }, session_id: 'off-1', cwd: base }).status).toBe(0);
-    expect(runHook('context-guard-stop.mjs', { hook_event_name: 'Stop', session_id: 'off-1', cwd: base }).status).toBe(0);
+    for (const [script, fields] of LEASE_HOOKS) {
+      expect(runHook(script, { ...fields, session_id: 'off-1', cwd: base }).status, script).toBe(0);
+    }
     expect(existsSync(leaseDir())).toBe(false);
+  });
+
+  it('the hooks print no keep-awake notice when OMC_KEEP_AWAKE is unset and no inhibitor is on PATH', () => {
+    delete process.env.OMC_KEEP_AWAKE;
+    const empty = join(base, 'empty');
+    mkdirSync(empty, { recursive: true });
+    process.env.PATH = empty;
+    for (const [script, fields] of LEASE_HOOKS) {
+      const result = runHook(script, { ...fields, session_id: 'off-2', cwd: base });
+      expect(JSON.parse(result.stdout).systemMessage, script).toBeUndefined();
+    }
+    expect(existsSync(join(leaseDir(), 'unavailable.json'))).toBe(false);
   });
 
   it('session-end releases the lease of its session only when OMC_KEEP_AWAKE=1', () => {
