@@ -2979,6 +2979,63 @@ function denialReasonWithCounter(guard, reason, data, stateDir) {
   }
 }
 
+// Opt-in structured result (OMC_AGENT_YIELD=1): an agent_yield call is checked against the declaration of its agent and recorded (see
+// scripts/lib/agent-yield.mjs). The library is imported only for such a call. A call with no agent id or session id is not recorded and
+// passes, as the tool has no agent to answer for. An unsafe id or a busy record refuses the call, so the result is never lost silently.
+async function evaluateAgentYield(toolName, data, omcRoot) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
+  if (!/(?:^|__)agent_yield$/.test(toolName)) return undefined;
+  const agentId = typeof data.agent_id === 'string' ? data.agent_id : '';
+  const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+  const sessionId = hookSessionId(data);
+  if (!agentId || !sessionId) return undefined;
+  const { recordYield } = await import('./lib/agent-yield.mjs');
+  const toolInput = data.tool_input || data.toolInput || {};
+  let outcome;
+  try {
+    outcome = recordYield(omcRoot, sessionId, agentId, toolInput);
+  } catch {
+    outcome = undefined;
+  }
+  if (outcome === undefined) {
+    return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'agent_yield was not recorded: the record of this agent is busy or its id is not a safe file name. Call agent_yield again.' } };
+  }
+  if (outcome.refusal) {
+    return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: outcome.refusal } };
+  }
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'allow',
+      permissionDecisionReason: 'agent_yield recorded',
+      ...(outcome.note ? { additionalContext: outcome.note } : {}),
+    },
+  };
+}
+
+// Opt-in declaration (OMC_AGENT_YIELD=1): the omc-yield, omc-steps and omc-workpool blocks of an Agent prompt are kept pending until the
+// subagent starts (see scripts/lib/agent-yield.mjs), and the prompt the subagent gets is its first step with the items and the schema.
+// Undefined when the prompt has no block (the call passes unchanged).
+async function declareAgentYield(data, omcRoot) {
+  if (process.env.OMC_AGENT_YIELD !== '1') return undefined;
+  const toolInput = data.tool_input || data.toolInput || {};
+  if (typeof toolInput.prompt !== 'string') return undefined;
+  const { parseAgentDeclaration, declarePending, renderPrompt } = await import('./lib/agent-yield.mjs');
+  const parsed = parseAgentDeclaration(toolInput.prompt);
+  if (parsed === undefined) return undefined;
+  if (parsed.refusal) return { refusal: parsed.refusal };
+  const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+  const sessionId = hookSessionId(data);
+  if (!sessionId) return { refusal: 'The declaration blocks need the session id of the call, which this call does not carry.' };
+  try {
+    declarePending(omcRoot, sessionId, toolInput.subagent_type, parsed.declaration);
+  } catch {
+    return { refusal: 'The declaration blocks could not be recorded for the subagent. Retry the Agent call.' };
+  }
+  return { prompt: renderPrompt(parsed.prompt, parsed.declaration) };
+}
+
 function emitPreToolUseOutput(output, input, space = 0) {
   output = settlePoolReservation(output, input);
   output = withHandoffContext(output);
@@ -3491,6 +3548,13 @@ async function main() {
       return;
     }
 
+    // Opt-in structured result (OMC_AGENT_YIELD=1): the agent_yield call is checked against its declaration and recorded.
+    const yieldVerdict = await evaluateAgentYield(toolName, data, omcRoot);
+    if (yieldVerdict) {
+      emitPreToolUseOutput(yieldVerdict, data);
+      return;
+    }
+
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {
@@ -3902,6 +3966,21 @@ async function main() {
     if (BUILT_IN_TASK_LIST_TOOL_NAMES.has(toolName)) {
       emitPreToolUseOutput({ continue: true, suppressOutput: true }, data);
       return;
+    }
+
+    // Opt-in declaration (OMC_AGENT_YIELD=1): the blocks of an Agent prompt are checked and the subagent gets the step that is due.
+    if (toolName === 'Task' || toolName === 'Agent') {
+      const declared = await declareAgentYield(data, omcRoot);
+      if (declared?.refusal) {
+        emitPreToolUseOutput({
+          continue: true,
+          hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: declared.refusal },
+        }, data);
+        return;
+      }
+      if (declared?.prompt !== undefined) {
+        updatedToolInput = { ...(updatedToolInput || data.toolInput || data.tool_input || {}), prompt: declared.prompt };
+      }
     }
 
     if (toolName === 'Task' || toolName === 'Agent') {

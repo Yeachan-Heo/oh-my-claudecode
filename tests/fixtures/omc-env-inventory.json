@@ -18,6 +18,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AGENT_YIELD",
+      "class": "public"
+    },
+    {
       "name": "OMC_ALIAS_NO_WARNING",
       "class": "internal"
     },

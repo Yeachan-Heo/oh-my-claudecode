@@ -165,6 +165,8 @@ export interface SubagentStopInput {
 export interface SubagentStopOptions {
   /** Clock in ms (test seam). Defaults to Date.now. */
   now?: () => number;
+  /** The agent declared a structured result (OMC_AGENT_YIELD=1) that agent_yield has not submitted; read by the completion gate. */
+  yieldPending?: boolean;
 }
 
 export interface HookOutput {
@@ -1123,6 +1125,7 @@ export function processSubagentStop(
           abnormal: isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message }),
           openTasks: [],
           ownedJobs,
+          yieldPending: options.yieldPending === true,
         });
         if (verdict.decision === "remind") {
           gated.stop_gate_attempts = attempts + 1;
@@ -1977,10 +1980,11 @@ export async function handleSubagentStart(
  */
 export async function handleSubagentStop(
   input: SubagentStopInput,
+  options: SubagentStopOptions = {},
 ): Promise<HookOutput> {
   // The list decision comes before processSubagentStop, so a blocked agent is not recorded as completed.
   const blocked = await subagentListBlock(input);
-  return blocked ?? processSubagentStop(input);
+  return blocked ?? processSubagentStop(input, options);
 }
 
 /**

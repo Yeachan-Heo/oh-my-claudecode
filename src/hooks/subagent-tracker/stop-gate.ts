@@ -90,6 +90,11 @@ const EXIT_OPTIONS =
 // Job list in a reminder: each description is cut to JOB_DESCRIPTION_MAX_BYTES, the whole list to JOB_LIST_MAX_BYTES.
 const JOB_DESCRIPTION_MAX_BYTES = 200;
 const JOB_LIST_MAX_BYTES = 400;
+// Reminders of a declared result that agent_yield has not submitted (ported from oh-my-pi (MIT), prompts/system/subagent-yield-reminder.md).
+const YIELD_REMINDER =
+  'Your structured result is not submitted. Submit it with agent_yield: {"data": <your output>} for the result, {"error": "message"} for a failure, or {"key": N, ...} for a workpool item.';
+const YIELD_LAST_REMINDER =
+  'Your structured result is still not submitted. Call agent_yield now, and do not call any other tool.';
 
 export type StopGateVerdict =
   | { decision: "pass" }
@@ -135,7 +140,8 @@ export function reviewVerdictOf(role: string, report: string): string | null {
  * Criteria in order: an abnormal termination passes; a host agent passes; the reminder limit passes;
  * (a) an empty or short report reminds; (b) a role with a contract whose report lacks its section
  * reminds (SUCCESS and FAILED: reports exempt); (c) open tasks remind; (d) background jobs the agent
- * still owns remind (OMC_BG_JOBS_GATE=1, see owned-jobs.ts).
+ * still owns remind (OMC_BG_JOBS_GATE=1, see owned-jobs.ts); (e) a declared structured result that
+ * agent_yield has not submitted reminds (yieldPending, set by the caller from the agent's record).
  */
 export function evaluateStopGate(input: {
   report: string;
@@ -144,6 +150,7 @@ export function evaluateStopGate(input: {
   abnormal: boolean;
   openTasks: readonly string[];
   ownedJobs?: readonly OwnedJob[];
+  yieldPending?: boolean;
 }): StopGateVerdict {
   if (input.abnormal) return PASS;
   const role = roleOfAgentType(input.agentType);
@@ -166,6 +173,12 @@ export function evaluateStopGate(input: {
 
   if (input.ownedJobs !== undefined && input.ownedJobs.length > 0) {
     return remind(ownedJobsReason(input.ownedJobs));
+  }
+
+  if (input.yieldPending === true) {
+    // The last reminder names the call, as the structured result is the one thing still missing.
+    const lastReminder = input.attempts + 1 >= STOP_GATE_MAX_REMINDERS;
+    return remind(lastReminder ? YIELD_LAST_REMINDER : YIELD_REMINDER);
   }
 
   return PASS;
