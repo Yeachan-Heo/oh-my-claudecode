@@ -358,7 +358,8 @@ describe('endpoint shapes and redaction', () => {
   });
 });
 
-describe('launcher run, enable, disable, doctor', () => {
+// Spawns the launcher itself, which refuses below Node.js 22: these suites run where the feature runs.
+describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => {
   it('run starts Chrome with its own data dir and passes the /json/version endpoint to npx', () => {
     const sb = makeSandbox({ chrome: true });
     const result = launcher(sb, ['run'], { FAKE_NPX_ID: 'b' });
@@ -702,7 +703,7 @@ describe('attach endpoints', () => {
     expect(await resolveAttachEndpoint(`ws://127.0.0.1:${free}`)).toBe(`ws://127.0.0.1:${free}/`);
   });
 
-  it('an attach session connects to its cdpUrl and leaves a browser recorded under its profile name running', async () => {
+  it.runIf(NODE_22_OR_NEWER)('an attach session connects to its cdpUrl and leaves a browser recorded under its profile name running', async () => {
     const sb = makeSandbox({ chrome: true });
     const { server, port } = await serveVersion();
     const bystander = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
@@ -734,7 +735,7 @@ describe('attach endpoints', () => {
   }, 60_000);
 });
 
-describe('launcher recovery from stale state', () => {
+describe.runIf(NODE_22_OR_NEWER)('launcher recovery from stale state', () => {
   it('starts Chrome again when the recorded Chrome pid is gone', async () => {
     const sb = makeSandbox({ chrome: true });
     const gone = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
@@ -837,7 +838,7 @@ describe('dialog guard', () => {
   it('must_respond rejects the dialog with accept:false after 300 s without an answer', async () => {
     received = [];
     const clock = timersFake();
-    const guard = await startDialogGuard({ wsUrl, policy: 'must_respond', schedule: clock.schedule });
+    const guard = await startDialogGuard({ wsUrl, policy: 'must_respond', schedule: clock.schedule, WebSocketImpl: WebSocket });
     await waitFor(() => received.some((m) => m.method === 'Page.enable'));
 
     serverSend({ method: 'Page.javascriptDialogOpening', sessionId: 'S1', params: { type: 'alert', message: 'x', url: 'https://a.com' } });
@@ -856,7 +857,7 @@ describe('dialog guard', () => {
   it('must_respond sends nothing when the model answers first', async () => {
     received = [];
     const clock = timersFake();
-    const guard = await startDialogGuard({ wsUrl, policy: 'must_respond', schedule: clock.schedule });
+    const guard = await startDialogGuard({ wsUrl, policy: 'must_respond', schedule: clock.schedule, WebSocketImpl: WebSocket });
     await waitFor(() => received.some((m) => m.method === 'Page.enable'));
 
     serverSend({ method: 'Page.javascriptDialogOpening', sessionId: 'S1', params: { type: 'confirm', message: 'y', url: 'https://a.com' } });
@@ -872,7 +873,7 @@ describe('dialog guard', () => {
   it('auto_dismiss rejects the dialog at once with accept:false and sets no timer', async () => {
     received = [];
     const clock = timersFake();
-    const guard = await startDialogGuard({ wsUrl, policy: 'auto_dismiss', schedule: clock.schedule });
+    const guard = await startDialogGuard({ wsUrl, policy: 'auto_dismiss', schedule: clock.schedule, WebSocketImpl: WebSocket });
     await waitFor(() => received.some((m) => m.method === 'Page.enable'));
 
     serverSend({ method: 'Page.javascriptDialogOpening', sessionId: 'S1', params: { type: 'confirm', message: 'w', url: 'https://a.com' } });
@@ -885,7 +886,7 @@ describe('dialog guard', () => {
   it('auto_accept accepts the dialog at once', async () => {
     received = [];
     const clock = timersFake();
-    const guard = await startDialogGuard({ wsUrl, policy: 'auto_accept', schedule: clock.schedule });
+    const guard = await startDialogGuard({ wsUrl, policy: 'auto_accept', schedule: clock.schedule, WebSocketImpl: WebSocket });
     await waitFor(() => received.some((m) => m.method === 'Page.enable'));
 
     serverSend({ method: 'Page.javascriptDialogOpening', sessionId: 'S1', params: { type: 'alert', message: 'z', url: 'https://a.com' } });
@@ -1323,7 +1324,7 @@ describe('browser skill', () => {
   });
 });
 
-describe.runIf(Boolean(process.env.CHROME_PATH))('live browser (CHROME_PATH set)', () => {
+describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live browser (CHROME_PATH set)', () => {
   it('two sessions of one profile share one Chrome and its tab, as the skill says', async () => {
     const sb = makeSandbox({ chrome: false });
     const env: Record<string, string> = {
