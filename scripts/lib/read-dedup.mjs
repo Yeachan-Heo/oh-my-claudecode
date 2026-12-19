@@ -20,6 +20,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import { dirname, extname, isAbsolute, join, resolve } from 'path';
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, countLines, isAllowlisted } from './read-budget-preflight.mjs';
+import { withStateFileLockSync } from './state-lock.mjs';
 
 const STATE_SUBDIR = 'read-dedup';
 // A state file that no session has written for this long is removed when a new session creates its file.
@@ -106,11 +107,17 @@ function rangeKey(input) {
   return `${offset}:${limit}`;
 }
 
-// A call without a range returns the whole file when the file fits the Read budget, or when the call sets allow_large.
+// A call without a range returns the whole file when the file fits the Read budget (the Read tool has no parameter that lifts it).
 function readsWholeFile(input, real, stats) {
   if (rangeKey(input) !== null) return false;
-  if (input.allow_large === true) return true;
   return stats.size <= DEFAULT_MAX_BYTES && countLines(real, stats.size) <= DEFAULT_MAX_LINES;
+}
+
+// The state file of one session and agent is read, changed and saved under its lock: the hooks of parallel calls run as separate processes.
+// A lock that is not taken fails open (the caller's read goes through), like every other error here.
+function updateRecords(file, update) {
+  mkdirSync(dirname(file), { recursive: true });
+  return withStateFileLockSync(file, () => update(loadRecords(file))).value;
 }
 
 /**
@@ -131,12 +138,12 @@ export function recordReadDedup({ stateDir, sessionId, agentId = '', toolName, t
     const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
     const file = stateFile(stateDir, sessionId, agentId);
     if (WRITE_TOOLS.has(toolName)) {
-      const records = loadRecords(file);
-      const key = recordKey(filePath);
-      if (Object.hasOwn(records, key)) {
+      updateRecords(file, (records) => {
+        const key = recordKey(filePath);
+        if (!Object.hasOwn(records, key)) return;
         delete records[key];
         saveRecords(file, records);
-      }
+      });
       return;
     }
     if (toolName !== 'Read') return;
@@ -144,22 +151,23 @@ export function recordReadDedup({ stateDir, sessionId, agentId = '', toolName, t
     if (!found) return;
     const { real, stats } = found;
     const created = !existsSync(file);
-    const records = loadRecords(file);
-    const previous = sameFile(records[real], stats) ? records[real] : null;
-    const range = rangeKey(input);
-    // Re-inserted at the end, so the record order is the order of the last read.
-    delete records[real];
-    records[real] = {
-      mtimeMs: stats.mtimeMs,
-      size: stats.size,
-      ino: stats.ino,
-      residentFull: readsWholeFile(input, real, stats) || (range !== null && previous?.residentFull === true),
-      residentRange: range,
-      deniedKey: null,
-    };
-    const keys = Object.keys(records);
-    for (const key of keys.slice(0, Math.max(0, keys.length - MAX_RECORDS))) delete records[key];
-    saveRecords(file, records);
+    updateRecords(file, (records) => {
+      const previous = sameFile(records[real], stats) ? records[real] : null;
+      const range = rangeKey(input);
+      // Re-inserted at the end, so the record order is the order of the last read.
+      delete records[real];
+      records[real] = {
+        mtimeMs: stats.mtimeMs,
+        size: stats.size,
+        ino: stats.ino,
+        residentFull: readsWholeFile(input, real, stats) || (range !== null && previous?.residentFull === true),
+        residentRange: range,
+        deniedKey: null,
+      };
+      const keys = Object.keys(records);
+      for (const key of keys.slice(0, Math.max(0, keys.length - MAX_RECORDS))) delete records[key];
+      saveRecords(file, records);
+    });
     if (created) pruneStaleFiles(dirname(file), file);
   } catch {
     // Fail open: a record that could not be written means the next repeat is read again.
@@ -204,29 +212,29 @@ export function readDedupDenial({ stateDir, sessionId, agentId = '', toolInput, 
     if (isAllowlisted(config, real, cwd)) return null;
 
     const file = stateFile(stateDir, sessionId, agentId);
-    const records = loadRecords(file);
-    const record = sameFile(records[real], stats) ? records[real] : null;
-    if (!record) return null;
-
     const range = rangeKey(input);
     const requestKey = range ?? 'full';
-    const held = record.residentFull === true || (range !== null && record.residentRange === range);
-    if (!held) {
-      if (record.deniedKey) {
-        records[real] = { ...record, deniedKey: null };
-        saveRecords(file, records);
+    return updateRecords(file, (records) => {
+      const record = sameFile(records[real], stats) ? records[real] : null;
+      if (!record) return null;
+      const held = record.residentFull === true || (range !== null && record.residentRange === range);
+      if (!held) {
+        if (record.deniedKey) {
+          records[real] = { ...record, deniedKey: null };
+          saveRecords(file, records);
+        }
+        return null;
       }
-      return null;
-    }
-    if (record.deniedKey === requestKey) {
-      // The identical call right after a refusal: the model asked again, so it no longer holds the content.
-      records[real] = { ...record, residentFull: false, residentRange: null, deniedKey: null };
+      if (record.deniedKey === requestKey) {
+        // The identical call right after a refusal: the model asked again, so it no longer holds the content.
+        records[real] = { ...record, residentFull: false, residentRange: null, deniedKey: null };
+        saveRecords(file, records);
+        return null;
+      }
+      records[real] = { ...record, deniedKey: requestKey };
       saveRecords(file, records);
-      return null;
-    }
-    records[real] = { ...record, deniedKey: requestKey };
-    saveRecords(file, records);
-    return denyReason(rawPath, record.residentFull === true);
+      return denyReason(rawPath, record.residentFull === true);
+    }) ?? null;
   } catch {
     return null;
   }

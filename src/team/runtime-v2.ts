@@ -1479,6 +1479,7 @@ export function buildV2TaskInstruction(
     ? []
     : [
         `4. Publish the branch as a pull request (team PR flow is on; a task that changed no files skips this step and completes without a PR line):`,
+        `   - Commit: stage the task's files by path, never AGENTS.md or .claude/ (the leader's overlay), then commit.`,
         `   - Push: \`git push -u origin HEAD\``,
         `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
         `   - Never run \`gh pr merge\` and never push to the base branch; the leader merges.`,
@@ -6644,6 +6645,12 @@ export async function startTeamV2(
     // The PR flow guard allows pushes only to omc-team/<team>/<worker>, so a resumed branch could never publish.
     throw new Error(
       "OMC_TEAM_RESUME_BRANCH cannot be combined with OMC_TEAM_PR_FLOW=1: the worker could not push its branch",
+    );
+  }
+  if (config.autoMerge && process.env.OMC_TEAM_RESUME_BRANCH) {
+    // The merge orchestrator watches omc-team/<team>/<worker>, so a resumed branch would never be merged.
+    throw new Error(
+      "OMC_TEAM_RESUME_BRANCH cannot be combined with auto-merge: the orchestrator merges omc-team/<team>/<worker>, not the resumed branch",
     );
   }
   const prFlowBaseBranch = prFlow ? resolveLeaderBranch(leaderCwd) : undefined;

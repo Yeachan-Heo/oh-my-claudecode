@@ -33,7 +33,12 @@ const BRANCH_CHANGE_OPTIONS = new Set(['-m', '-M', '--move', '-c', '-C', '--copy
 // Subcommands of git remote that change a remote; git config changes one with a write option, or with two words (a key and a value).
 const REMOTE_SUBCOMMANDS = new Set(['set-url', 'add', 'rename', 'remove', 'rm', 'set-head']);
 const CONFIG_WRITE_OPTIONS = new Set(['--unset', '--unset-all', '--add', '--replace-all', '--rename-section', '--remove-section']);
-const REMOTE_CONFIG_KEY = /^(?:remote|url)\./i;
+// A config key that changes a remote, a URL rewrite, an alias (a second name for a command) or a program that git runs: refused as a change.
+const REMOTE_CONFIG_KEY = /^(?:(?:remote|url|alias)\.|core\.(?:sshcommand|hookspath)(?:=|$))/i;
+// A wrapper option that changes the directory the wrapped command runs in: env -C, env --chdir, sudo -D, sudo --chdir.
+const DIRECTORY_WRAPPER_OPTION = /^(?:-[CD]|--chdir(?:=|$))/;
+// gh alias set and gh alias import make a second name for a command, like a git alias.
+const GH_ALIAS = 'a change of a gh alias (gh alias set or import)';
 // Push options that take a value in the next word.
 const PUSH_VALUE_OPTIONS = new Set(['--push-option', '-o', '--receive-pack', '--exec']);
 // Push options that can rewrite or delete a remote branch, send more than the worker branch, or name another remote.
@@ -150,6 +155,8 @@ function checkGit(words, ctx, out, wrapped = false) {
   while (j < words.length && words[j].text.startsWith('-')) {
     const flag = words[j].text;
     if (redirectsRepository(flag)) repoRedirect = true;
+    // A git -c that names a remote, a URL rewrite or an alias changes the command this invocation runs.
+    if (flag === '-c' && REMOTE_CONFIG_KEY.test(words[j + 1]?.text ?? '')) out.push(REMOTE);
     j += GIT_VALUE_OPTIONS.has(flag) ? 2 : 1;
   }
   if (j >= words.length) return;
@@ -181,6 +188,7 @@ function checkGh(words, ctx, out) {
     out.push(UNREADABLE);
     return;
   }
+  if (positional[0]?.text === 'alias' && (positional[1]?.text === 'set' || positional[1]?.text === 'import')) out.push(GH_ALIAS);
   const texts = words.map((w) => w.text);
   // A flag may stand between pr and merge (gh pr -R owner/repo merge), so merge is read anywhere after pr; the API that merges is read by its path or mutation.
   const pr = texts.indexOf('pr');
@@ -245,7 +253,9 @@ function checkWords(tokens, src, ctx, out, depth) {
     out.push(UNREADABLE);
     return;
   }
-  if (name === 'git') checkGit(rest, ctx, out);
+  // A directory option of a wrapper before git (env -C dir git push) runs the push in another repository: the push is refused as a wrapped push.
+  const repoWrapped = words.slice(0, i).some((w) => DIRECTORY_WRAPPER_OPTION.test(w.text));
+  if (name === 'git') checkGit(rest, ctx, out, repoWrapped);
   else if (name === 'gh') checkGh(rest, ctx, out);
   else if (name === 'eval') scanText(rest.map((w) => w.text).join(' '), ctx, out, depth + 1);
   else if (SHELLS.has(name)) {

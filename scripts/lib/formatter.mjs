@@ -305,7 +305,7 @@ function realpathOrNull(path) {
 
 /**
  * Formats one file with the first matching formatter that succeeds. Returns `{ changed, formatter, errors }`: `formatter` is
- * the name that ran successfully (or null), `changed` tells whether its output differs from the file before, and `errors`
+ * the name of the formatter that ran successfully or rewrote the file (or null), `changed` tells whether its output differs from the file before, and `errors`
  * lists one `name: reason` line per formatter that failed. `budgetMs` bounds the probes and the runs of the whole call. A file outside the project, under node_modules, not a regular
  * file, or with no matching formatter is left alone.
  */
@@ -341,8 +341,7 @@ export function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT_BUDGE
       break;
     }
     const run = runFormatter(plan, root, deadline);
-    if (run.ok) outcome.formatter = entry.name;
-    else outcome.errors.push(`${entry.name}: ${run.error}`);
+    if (!run.ok) outcome.errors.push(`${entry.name}: ${run.error}`);
     // An autocorrect tool can rewrite the file and still exit non-zero for an offense it cannot fix: the digest is read after every run.
     try {
       outcome.changed = digest(readRegularFile(file)) !== before;
@@ -350,6 +349,8 @@ export function formatAfterEdit({ filePath, cwd, config, budgetMs = FORMAT_BUDGE
       outcome.errors.push(`${entry.name}: cannot read the formatted file (${error?.code ?? 'error'})`);
       return outcome;
     }
+    // The formatter that ran successfully or rewrote the file is named, also when its exit status is non-zero after the rewrite.
+    if (run.ok || outcome.changed) outcome.formatter = entry.name;
     // A run that succeeded ends the loop, and so does one that rewrote the file: the next formatter must not run on the rewritten file.
     if (run.ok || outcome.changed) return outcome;
   }

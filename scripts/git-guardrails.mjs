@@ -644,8 +644,10 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
-  // plain: no global option (-C, -c, --git-dir, ...) and no xargs input: the words after the subcommand are all of its arguments.
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, plain: index === command.index + 1 && !command.xargs };
+  // plain: no global option (-C, -c, --git-dir, ...), no option of a wrapper before git (env -C dir, sudo --chdir=dir, nice -n 5) and no xargs
+  // input: the words after the subcommand are all of its arguments, and git runs in the directory of the hook.
+  const wrapperOptions = tokens.slice(0, command.index).some((token) => token.startsWith('-'));
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, plain: index === command.index + 1 && !command.xargs && !wrapperOptions };
 }
 
 // The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
@@ -944,6 +946,22 @@ function containsForceFlag(options, valueOptions = []) {
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
+// A simple command's words without its redirections: an operator word (>, 2>, &>) and its target, or an attached target (>/tmp/log). The
+// shell text split of shellCommands keeps them as words, so the push arguments are read without them.
+const REDIRECTION_WORD = /^(?:\d*|&)[<>]/;
+const REDIRECTION_OPERATOR = /^(?:\d*|&)[<>]+&?$/;
+function withoutRedirections(args) {
+  const words = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (!REDIRECTION_WORD.test(args[i])) {
+      words.push(args[i]);
+      continue;
+    }
+    if (REDIRECTION_OPERATOR.test(args[i])) i += 1; // the target is the next word
+  }
+  return words;
+}
+
 // topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
 // can be exempt under the team PR flow: its wrapper and directory were read by scripts/lib/pr-flow-guard.mjs, which refuses the rest.
 function destructiveLabel(tokens, topLevel = false) {
@@ -958,7 +976,7 @@ function destructiveLabel(tokens, topLevel = false) {
 
   if (subcommand === 'push') {
     // Under the team PR flow the worker's own branch is pushed by design; main has already refused every other push.
-    if (activePrFlow && topLevel && plain && pushAllowed(args, activePrFlow)) return null;
+    if (activePrFlow && topLevel && plain && pushAllowed(withoutRedirections(args), activePrFlow)) return null;
     const options = optionsBeforeSeparator(args, [
       '--repo',
       '--push-option',
