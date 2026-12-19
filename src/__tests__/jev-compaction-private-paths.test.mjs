@@ -557,19 +557,30 @@ describe('a user message that quotes a withheld result in the task of a request'
     expect(all).not.toContain(IDENT);
   }, 20000);
 
-  it('past the quotation limit sends an empty task and the identifier in nothing', async () => {
-    // QUOTE_MAX_CHARS: the bulk result of `cat bulk-0.txt` is withheld alone over it (the empty result of the change of directory adds nothing).
-    const over = [{ ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => 'x'.repeat(501000) }];
+  // The conversation of both cases: the bulk result of `cat bulk-0.txt` is withheld alone, and the user messages quote it (IDENT) or not (PLAIN) and reach the task of a request.
+  const quoteConversation = (text) => handled([...conversation([{ ...call('Read', { file_path: '/home/u/vault/bulk-0.txt' }), text: () => text }]).slice(0, -2),
+    Object.freeze({ role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' }),
+    Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' }),
+    ...tail()]);
+
+  it('past the quotation limit no request goes out, so neither the task nor the identifier reaches Jev', async () => {
+    // Beyond the limit every call is held for a copy and nothing is scored, so no request is made at all.
     const s = await host({ score: 1 });
-    const run = await s.compact(handled([...conversation(over).slice(0, -2),
-      Object.freeze({ role: 'user', text: `The number I meant is ${IDENT}. Go on from there.`, toolUses: [], handle: 'quote' }),
-      Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' }),
-      ...tail()]));
+    const run = await s.compact(quoteConversation('x'.repeat(501000)));
     expect(run.record).toMatchObject({ result: 'jev' });
-    // Beyond the limit every call is held for a copy, so nothing is scored: a request that goes out carries no task part (every part counts as quoting one).
+    expect(s.bodies).toEqual([]);
+    expect(run.body).not.toContain(IDENT);
+  }, 30000);
+
+  it('below the quotation limit the same messages send the plain part of the task and never the identifier', async () => {
+    // The control of the case above: the same conversation with the bulk result under the limit does send a request, with the plain message in its task.
+    const s = await host({ score: 1 });
+    const run = await s.compact(quoteConversation(`${'x'.repeat(499000)} ${IDENT}`));
+    expect(run.record).toMatchObject({ result: 'jev' });
     const tasks = s.bodies.map((b) => JSON.parse(b).state?.task).filter((t) => t !== undefined);
-    for (const t of tasks) expect(t, JSON.stringify(t)).toEqual([]);
-    expect(s.bodies.join('\n')).not.toContain(PLAIN);
+    expect(tasks.length).toBeGreaterThan(0);
+    expect(s.bodies.join('\n')).toContain(PLAIN);
+    expect(s.bodies.join('\n')).not.toContain(IDENT);
     expect(run.body).not.toContain(IDENT);
   }, 30000);
 });
