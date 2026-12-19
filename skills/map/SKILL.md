@@ -58,7 +58,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The codebase is getting harder to change | `architecture-survey` |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
-| A draft needs point-and-fix rounds scored against a frozen rubric | `refine` |
+| A draft needs point-and-fix rounds scored per criterion against a rubric profile | `refine` |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |
 | An open question needs grounded answers | `research`; external docs: `external-context` |
 | Knowledge should compound across sessions | `wiki`; durable project memory: `remember` |
