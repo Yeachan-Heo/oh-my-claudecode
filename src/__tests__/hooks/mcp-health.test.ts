@@ -43,12 +43,22 @@ describe('parseMcpList', () => {
       { name: 'off', status: 'disabled' },
       { name: 'managed', status: 'blocked' },
       { name: 'plugin:tools:docs', status: 'connected' },
-      { name: 'odd', status: 'unknown' },
     ]);
   });
 
   it('skips the header line and blank lines', () => {
     expect(parseMcpList('Checking MCP server health...\n\n')).toEqual([]);
+  });
+
+  it('skips a line with no status after the last " - ", and reads the status only from that part', () => {
+    expect(parseMcpList([
+      'Warning: first run takes a while',
+      'ok: npx -y example-server - ✔ Connected',
+      'gh: npx -y Connected-tool - ✘ Failed to connect',
+    ].join('\n'))).toEqual([
+      { name: 'ok', status: 'connected' },
+      { name: 'gh', status: 'failed' },
+    ]);
   });
 });
 
@@ -265,19 +275,31 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
     writeFileSync(join(claudeDir, '.omc-config.json'), JSON.stringify(config));
   }
 
-  function seedHealth(servers: Array<{ name: string; status: string }>, ageMs = 0): void {
+  function seedHealth(servers: Array<{ name: string; status: string }>, ageMs = 0): string {
     const digest = createHash('sha1').update(resolve(project)).digest('hex');
     const dir = join(root, 'state', 'omc', 'mcp-health');
+    const checkedAt = new Date(Date.now() - ageMs).toISOString();
     mkdirSync(dir, { recursive: true });
-    writeFileSync(
-      join(dir, `${digest}.json`),
-      JSON.stringify({ checkedAt: new Date(Date.now() - ageMs).toISOString(), servers }),
-    );
+    writeFileSync(join(dir, `${digest}.json`), JSON.stringify({ checkedAt, servers }));
+    return checkedAt;
   }
 
   function healthFiles(): string[] {
     const dir = join(root, 'state', 'omc', 'mcp-health');
     return existsSync(dir) ? readdirSync(dir) : [];
+  }
+
+  function storedRecord(): { checkedAt: string; servers: unknown[] } | null {
+    const file = healthFiles().find((name) => name.endsWith('.json'));
+    return file ? JSON.parse(readFileSync(join(root, 'state', 'omc', 'mcp-health', file), 'utf-8')) : null;
+  }
+
+  // Waits until the background refresh has written a record other than the one seeded (checkedAt previousCheckedAt).
+  async function waitForRefresh(previousCheckedAt?: string): Promise<void> {
+    await waitFor(() => {
+      const record = storedRecord();
+      return record !== null && record.checkedAt !== previousCheckedAt;
+    });
   }
 
   function claudeCalls(): string[] {
@@ -313,9 +335,9 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
     }
   }
 
-  it('shows a failed required server in a block of at most 600 bytes, without the connected ones', () => {
+  it('shows a failed required server in a block of at most 600 bytes, without the connected ones', async () => {
     setConfig({ mcp: { required: ['gh'] } });
-    seedHealth([{ name: 't', status: 'connected' }, { name: 'gh', status: 'failed' }]);
+    const seeded = seedHealth([{ name: 't', status: 'connected' }, { name: 'gh', status: 'failed' }]);
 
     const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1' });
     const block = /<system-reminder>\n\[OMC\] MCP servers[\s\S]*?<\/system-reminder>/.exec(additionalContext)?.[0] ?? '';
@@ -323,7 +345,38 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
     expect(block).toContain('do not assume its tools are available');
     expect(block).not.toContain('- t:');
     expect(Buffer.byteLength(block)).toBeLessThanOrEqual(600);
-    expect(claudeCalls()).toEqual([]);
+    await waitForRefresh(seeded);
+    expect(claudeCalls()).toHaveLength(1);
+  }, 60_000);
+
+  it('shows a notice from a six-hour-old record with its check time, and refreshes it in the background', async () => {
+    setConfig({ mcp: { required: ['gh'] } });
+    const seeded = seedHealth([{ name: 'gh', status: 'failed' }], 6 * HOUR_MS);
+
+    const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1' });
+    expect(additionalContext).toContain('gh: failed (required)');
+    expect(additionalContext).toContain(seeded);
+    await waitForRefresh(seeded);
+    expect(claudeCalls()).toHaveLength(1);
+  }, 60_000);
+
+  it('does not refresh a record younger than an hour that shows no notice', () => {
+    setConfig({});
+    seedHealth([{ name: 't', status: 'connected' }], HOUR_MS / 2);
+    runStart({ OMC_MCP_HEALTH: '1' });
+    expect(healthFiles().some((file) => file.endsWith('.attempt'))).toBe(false);
+  }, 60_000);
+
+  it('does not start a second refresh within an hour of a failed one', async () => {
+    setConfig({ mcp: { required: ['gh'] } });
+    const failBin = fakeClaude(root, 'bin-fail', `echo "$@" >> "${marker}"\nexit 3`);
+    const env = { OMC_MCP_HEALTH: '1', PATH: [failBin, process.env.PATH ?? ''].join(delimiter) };
+
+    runStart(env);
+    await waitFor(() => claudeCalls().length === 1);
+    runStart(env);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 3_000));
+    expect(claudeCalls()).toHaveLength(1);
   }, 60_000);
 
   it('stays silent for a failed server that is not required while tool search is on', () => {
@@ -332,12 +385,13 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
     expect(runStart({ OMC_MCP_HEALTH: '1' }).additionalContext).not.toContain('gh: failed');
   }, 60_000);
 
-  it('names the failed server when tool search is off, with no required list', () => {
+  it('names the failed server when tool search is off, with no required list', async () => {
     setConfig({});
-    seedHealth([{ name: 't', status: 'connected' }, { name: 'gh', status: 'failed' }]);
+    const seeded = seedHealth([{ name: 't', status: 'connected' }, { name: 'gh', status: 'failed' }]);
     const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1', ENABLE_TOOL_SEARCH: 'false' });
     expect(additionalContext).toContain('gh: failed');
     expect(additionalContext).not.toContain('- t:');
+    await waitForRefresh(seeded);
   }, 60_000);
 
   it('stays silent and runs no claude call without the switch', () => {
@@ -350,11 +404,13 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
 
   it('refreshes a day-old record in the background and shows nothing this session', async () => {
     setConfig({ mcp: { required: ['gh'] } });
-    seedHealth([{ name: 'gh', status: 'failed' }], MCP_HEALTH_MAX_AGE_MS + HOUR_MS);
+    const seeded = seedHealth([{ name: 'gh', status: 'failed' }], MCP_HEALTH_MAX_AGE_MS + HOUR_MS);
 
     const { additionalContext } = runStart({ OMC_MCP_HEALTH: '1' });
     expect(additionalContext).not.toContain('gh: failed');
-    await waitFor(() => healthFiles().some((file) => file.endsWith('.json')) && claudeCalls().length === 1);
+    await waitForRefresh(seeded);
+    // The fixture lists eight servers: the refresh replaced the seeded record with the list of claude, not with the seed.
+    expect(storedRecord()?.servers).toHaveLength(8);
     expect(claudeCalls()).toHaveLength(1);
   }, 60_000);
 
