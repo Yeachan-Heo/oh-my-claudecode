@@ -69,6 +69,7 @@ import {
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
+import { describeActiveModelProfile, runModelProfileCommand } from './model-profile.js';
 import { interopCommand } from './interop.js';
 import { askCommand, ASK_USAGE } from './ask.js';
 import { graphCommand } from './graph.js';
@@ -284,6 +285,8 @@ Examples:
     }
 
     console.log(chalk.blue('Current configuration:\n'));
+    const activeProfile = describeActiveModelProfile(config);
+    if (activeProfile) console.log(chalk.gray(`${activeProfile}\n`));
     console.log(JSON.stringify(config, null, 2));
   });
 
@@ -695,6 +698,32 @@ Examples:
     }
   });
 
+
+/**
+ * Model-profile subcommand - list, show, and activate named model profiles
+ */
+program
+  .command('model-profile [name]')
+  .description('Manage named model profiles for agent roles')
+  .option('--list', 'List profiles; the active one is marked with *')
+  .option('--show', 'Show a profile (default: the active one)')
+  .option('--use', 'Make the named profile active in the user config')
+  .option('--project', 'With --use, write the active profile to the project config')
+  .addHelpText('after', `
+Examples:
+  $ omc model-profile --list
+  $ omc model-profile eco --show
+  $ omc model-profile eco --use
+  $ omc model-profile eco --use --project
+
+  # One launch only (sets the profile and the main model):
+  $ omc launch --model-profile eco`)
+  .action((name: string | undefined, options) => {
+    const result = runModelProfileCommand(name, options);
+    result.stdout.forEach((line) => console.log(line));
+    result.stderr.forEach((line) => console.error(chalk.red(line)));
+    process.exitCode = result.exitCode;
+  });
 
 /**
  * Info command - Show system information
