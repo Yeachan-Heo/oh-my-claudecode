@@ -54,7 +54,7 @@ process.stdin.on('data', (chunk) => {
     } else if (message.method === 'emit-batch') {
       send([{ jsonrpc: '2.0', id: 8, result: { content: [{ type: 'text', text: 'Acme batch' }] } }, { jsonrpc: '2.0', method: 'notifications/message', params: { data: 'Acme note' } }]);
     } else if (message.method === 'emit-raw') {
-      process.stdout.write('Acme plain line\n');
+      process.stdout.write('Acme plain line\\n');
     } else if (message.method === 'exit-with') {
       process.exit(message.params.code);
     }

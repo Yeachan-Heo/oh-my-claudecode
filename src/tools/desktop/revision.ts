@@ -2,10 +2,11 @@
  * Revision engine for desktop observation.
  *
  * Pure logic on top of the backend snapshots: for each observation it decides whether the caller gets the full tree,
- * a diff against the last tree of the same window, or no change. Element ids follow the native identity (bus name
- * and object path), so an id keeps naming the same element across observations. A token names one element at one
- * element revision; it goes stale when the element is removed or recreated, or when the element changed after the
- * token was issued.
+ * a diff against the last tree of the same window, or no change. Element ids follow the native identity, which is the
+ * application name and the index path from the desktop. The path is a position: an id names the element at that
+ * position, and an element that moves to another position gets the id of that position. A token names one element at
+ * one element revision; it goes stale when the element at its position is removed or changed after the token was
+ * issued. A token is issued only for an element the caller can act on (an action, or focusable or editable).
  */
 
 import { randomBytes } from 'node:crypto';
@@ -32,6 +33,8 @@ export interface ViewNode {
   text: string | null;
   /** Present and true only when the text was cut at the helper's per-node limit: the caller must not read it as the whole value. */
   textTruncated?: boolean;
+  /** Present only with textTruncated: the digest of the whole text, which the comparison uses to see a change past the cut. */
+  textDigest?: string;
   actions: string[];
   states: string[];
 }
@@ -46,7 +49,7 @@ export interface ViewDiff {
 }
 
 export interface ObservedNode extends ViewNode {
-  /** Present only for nodes the caller may act on (issued for the current element revision). */
+  /** Present only for nodes the caller may act on (an action, or focusable or editable), issued for the current element revision. */
   token?: string;
 }
 
@@ -102,7 +105,17 @@ function sameIdentity(a: NativeIdentity, b: NativeIdentity): boolean {
 }
 
 function contentKey(node: ViewNode): string {
-  return JSON.stringify([node.id, node.parent, node.role, node.name, node.text, node.textTruncated === true, node.actions, node.states]);
+  return JSON.stringify([
+    node.id,
+    node.parent,
+    node.role,
+    node.name,
+    node.text,
+    node.textTruncated === true,
+    node.textDigest ?? null,
+    node.actions,
+    node.states,
+  ]);
 }
 
 function pickView(node: ViewNode): ViewNode {
@@ -112,10 +125,15 @@ function pickView(node: ViewNode): ViewNode {
     role: node.role,
     name: node.name,
     text: node.text,
-    ...(node.textTruncated === true ? { textTruncated: true } : {}),
+    ...(node.textTruncated === true ? { textTruncated: true, textDigest: node.textDigest } : {}),
     actions: node.actions,
     states: node.states,
   };
+}
+
+/** An element the caller can act on: it has an action, or it is focusable or editable (set_text, focus and click need one of these). */
+function isActionable(node: ViewNode): boolean {
+  return node.actions.length > 0 || node.states.includes('focusable') || node.states.includes('editable');
 }
 
 /**
@@ -189,7 +207,7 @@ export class DesktopRevisionEngine {
       role: node.role,
       name: node.name,
       text: node.text ?? null,
-      ...(node.textTruncated === true ? { textTruncated: true } : {}),
+      ...(node.textTruncated === true ? { textTruncated: true, textDigest: node.textDigest } : {}),
       actions: node.actions,
       states: node.states,
       identity: node.identity,
@@ -337,7 +355,7 @@ export class DesktopRevisionEngine {
   }
 
   private observed(window: string, node: StoredNode): ObservedNode {
-    return { ...pickView(node), token: this.issueToken(window, node) };
+    return isActionable(node) ? { ...pickView(node), token: this.issueToken(window, node) } : pickView(node);
   }
 
   /** One token per element and element revision: an element that did not change keeps its token. */

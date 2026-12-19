@@ -3,7 +3,10 @@
  * structured error codes the tools report back to the caller.
  */
 
-/** Native identity of an accessible object: the unique bus name of its application and its object path. */
+/**
+ * Native identity of an accessible object: the name of its application and its index path from the desktop. The path is
+ * a position in the tree, not an object id: an element keeps its identity only while it stays at that position.
+ */
 export interface NativeIdentity {
   owner: string;
   path: string;
@@ -18,6 +21,8 @@ export interface SnapshotNode {
   text?: string;
   /** True when the helper cut the text to its per-node limit. */
   textTruncated?: boolean;
+  /** Digest of the whole text, sent with a cut text so that a change past the cut is visible. */
+  textDigest?: string;
   actions: string[];
   states: string[];
 }

@@ -96,9 +96,9 @@ describe('omc mcp-filter runs the proxy with the switch and the config file', ()
       out.push(String(chunk));
       return true;
     });
-    vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
-      err.push(String(chunk));
-      return true;
+    // The command reports its own errors and warnings through console.error.
+    vi.spyOn(console, 'error').mockImplementation((...parts: unknown[]) => {
+      err.push(parts.map(String).join(' ') + '\n');
     });
     input.end(stdin);
     const serverArgs = marker === undefined ? [serverPath] : [serverPath, marker];

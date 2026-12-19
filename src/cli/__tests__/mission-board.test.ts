@@ -244,7 +244,6 @@ describe("mission-board CLI", () => {
           agentType: "oh-my-claudecode:executor",
           parentMode: "deploy",
           taskDescription: "Deploy with xoxb-123456789012-abcDEF",
-          at: "2026-10-29T18:05:00.000Z",
         },
         sessionId,
       );

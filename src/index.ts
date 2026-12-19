@@ -369,11 +369,13 @@ export function createOmcSession(options?: OmcOptions): OmcSession {
     allowedTools.push(`mcp__${serverName}__*`);
   }
 
-  // Add OMC custom tools in MCP format (LSP, AST, python_repl)
+  // Add OMC custom tools in MCP format (LSP, AST, python_repl). The desktop tools are left out: desktop_act clicks and types,
+  // so a session does not pre-approve it, even with OMC_DESKTOP=1.
   const omcTools = getOmcToolNames({
     includeLsp: config.features?.lspTools !== false,
     includeAst: config.features?.astTools !== false,
-    includePython: true
+    includePython: true,
+    includeDesktop: false,
   });
   allowedTools.push(...omcTools);
 

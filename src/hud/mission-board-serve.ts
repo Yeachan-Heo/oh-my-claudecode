@@ -177,14 +177,21 @@ export async function startMissionBoardServer(
       send(res, 403, 'text/plain; charset=utf-8', 'forbidden host');
       return;
     }
-    const url = new URL(req.url ?? '/', 'http://localhost');
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      // A target such as `//` or `//[` parses as an authority with no valid host; it must not reach the process as an exception.
+      send(res, 400, 'text/plain; charset=utf-8', 'bad request');
+      return;
+    }
     if (!authorized(req, url)) {
       send(res, 401, 'text/plain; charset=utf-8', 'unauthorized', { 'WWW-Authenticate': 'Bearer' });
       return;
     }
     switch (url.pathname) {
       case '/':
-        send(res, 200, 'text/html; charset=utf-8', renderPage(latest), { 'Content-Security-Policy': PAGE_CSP });
+        send(res, 200, 'text/html; charset=utf-8', renderPage(latest, latestId), { 'Content-Security-Policy': PAGE_CSP });
         return;
       case '/snapshot':
         send(res, 200, 'application/json; charset=utf-8', JSON.stringify(latest));
@@ -197,7 +204,15 @@ export async function startMissionBoardServer(
     }
   };
 
-  const server = createServer(handleRequest);
+  // A fault while answering one request answers 500; it must not end the process that serves the board.
+  const server = createServer((req, res) => {
+    try {
+      handleRequest(req, res);
+    } catch {
+      if (res.headersSent) res.end();
+      else send(res, 500, 'text/plain; charset=utf-8', 'internal error');
+    }
+  });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(options.port ?? 0, host, () => {
@@ -299,8 +314,9 @@ function renderMission(mission: MissionBoardMission): string {
   ].join('\n');
 }
 
-// The page reloads when the stream reports a change. The first snapshot on connect is not a reload.
-function renderPage(state: MissionBoardState): string {
+// The page reloads when the stream reports a change, and when a snapshot carries another id than the page was rendered with:
+// a change between the page and the connect is then shown, not missed.
+function renderPage(state: MissionBoardState, id: number): string {
   const missions = state.missions.length > 0
     ? state.missions.map(renderMission).join('\n')
     : '<p>(no active missions)</p>';
@@ -318,9 +334,9 @@ function renderPage(state: MissionBoardState): string {
     missions,
     '<script>',
     '(function () {',
-    '  var seen = false;',
+    `  var pageId = ${id};`,
     "  var source = new EventSource('events' + location.search);",
-    "  source.addEventListener('snapshot', function () { if (seen) location.reload(); seen = true; });",
+    "  source.addEventListener('snapshot', function (event) { if (event.lastEventId !== String(pageId)) location.reload(); });",
     "  source.addEventListener('change', function () { location.reload(); });",
     '})();',
     '</script>',

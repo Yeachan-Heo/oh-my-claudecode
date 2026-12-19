@@ -10,7 +10,8 @@ import { decodeValue, encodeValue, type TermMatcher } from './codec.js';
  * response, and `params` of a request or notification. Client to server, the same
  * fields are decoded, so a tool name, a schema key, a resource uri or an argument
  * that the client sends back is restored. JSON-RPC ids and methods are never
- * changed. Without a matcher the proxy forwards every line unchanged.
+ * changed. A JSON-RPC batch is filtered message by message. A line that is not JSON is not an MCP message and is
+ * forwarded unchanged, in both directions. Without a matcher the proxy forwards every line unchanged.
  */
 
 export interface McpPayloadFilterProxyOptions {
@@ -26,33 +27,52 @@ const FORWARDED_SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 type Message = Record<string, unknown>;
 
-function parseMessage(line: string): Message | undefined {
-  try {
-    const parsed: unknown = JSON.parse(line);
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Message) : undefined;
-  } catch {
-    return undefined;
-  }
+function isMessage(value: unknown): value is Message {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 /**
  * Applies `transform` to the payload fields of one JSON-RPC line: the params of a
  * request or notification, and the result and error of a response.
  */
-function transformLine(
-  line: string,
+function transformMessage(
+  message: Message,
   matcher: TermMatcher,
   transform: (value: unknown, matcher: TermMatcher) => unknown,
-): string {
-  const message = parseMessage(line);
-  if (message === undefined) return line;
+): void {
   if ('method' in message) {
     if (message.params !== undefined) message.params = transform(message.params, matcher);
   } else {
     if ('result' in message) message.result = transform(message.result, matcher);
     if ('error' in message) message.error = transform(message.error, matcher);
   }
-  return JSON.stringify(message);
+}
+
+/**
+ * Applies `transform` to every message of one line: a single message, or each message of a JSON-RPC batch.
+ * A line that is not JSON, or holds no message, is returned unchanged.
+ */
+function transformLine(
+  line: string,
+  matcher: TermMatcher,
+  transform: (value: unknown, matcher: TermMatcher) => unknown,
+): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return line;
+  }
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) {
+      if (isMessage(item)) transformMessage(item, matcher, transform);
+    }
+  } else if (isMessage(parsed)) {
+    transformMessage(parsed, matcher, transform);
+  } else {
+    return line;
+  }
+  return JSON.stringify(parsed);
 }
 
 function encodeServerLine(line: string, matcher: TermMatcher | null): string {

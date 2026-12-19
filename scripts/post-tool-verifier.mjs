@@ -1224,19 +1224,25 @@ function foregroundNeed(toolName, toolInput, rawResponse) {
 // agents that ended since the last PostToolUse of the main conversation are handed over here; a PostToolUse inside an
 // agent leaves them for the parent.
 async function subagentNeedMessage(toolName, toolInput, rawResponse, data, directory) {
-  const sessionId = data.session_id || data.sessionId;
-  const hasSession = typeof sessionId === 'string' && sessionId !== '';
-  const omcRoot = await resolveOmcStateRoot(directory);
-  const reminders = [];
-  const foreground = foregroundNeed(toolName, toolInput, rawResponse);
-  if (foreground) {
-    if (hasSession) forgetSubagentNeed(omcRoot, sessionId, foreground.agentId);
-    reminders.push(needReminder(foreground));
+  // Best-effort, like the other opt-in steps: a failure here (for example an unresolvable state root) must not drop the
+  // rest of the hook's output, the masked tool output above all.
+  try {
+    const sessionId = data.session_id || data.sessionId;
+    const hasSession = typeof sessionId === 'string' && sessionId !== '';
+    const omcRoot = await resolveOmcStateRoot(directory);
+    const reminders = [];
+    const foreground = foregroundNeed(toolName, toolInput, rawResponse);
+    if (foreground) {
+      if (hasSession) forgetSubagentNeed(omcRoot, sessionId, foreground.agentId);
+      reminders.push(needReminder(foreground));
+    }
+    if (hasSession && !(data.agent_id || data.agentId)) {
+      for (const need of takeSubagentNeeds(omcRoot, sessionId)) reminders.push(needReminder(need));
+    }
+    return reminders.join(' | ');
+  } catch {
+    return '';
   }
-  if (hasSession && !(data.agent_id || data.agentId)) {
-    for (const need of takeSubagentNeeds(omcRoot, sessionId)) reminders.push(needReminder(need));
-  }
-  return reminders.join(' | ');
 }
 
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';

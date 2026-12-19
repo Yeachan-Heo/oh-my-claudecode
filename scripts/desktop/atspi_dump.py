@@ -13,12 +13,14 @@
 # scheme (the application name and the index path from the desktop) has not been run against a desktop. The owner's
 # desktop probe must check both before the tools are relied on.
 
+import hashlib
 import json
 import subprocess
 import sys
 
 MAX_NODES = 2000
 TEXT_LIMIT = 1000
+TEXT_BUDGET = 100000
 STATES = ("showing", "focusable", "focused", "enabled", "editable")
 
 
@@ -94,15 +96,21 @@ def _actions(acc):
     return [action.get_name(index) for index in range(action.get_n_actions())]
 
 
-def _text(acc, node):
-    # Adds "text" (at most TEXT_LIMIT characters) and "text_truncated" to the node. Nodes without a text interface get neither.
+def _text(acc, node, budget):
+    # Adds "text" to the node: at most TEXT_LIMIT characters and at most the budget left in the dump. A cut text gets
+    # "text_truncated" and "text_digest", the digest of the whole text, so a change past the cut is visible. Nodes
+    # without a text interface get no text. Returns the budget left.
     text = acc.get_text_iface()
     if text is None:
-        return
+        return budget
     count = text.get_character_count()
-    node["text"] = text.get_text(0, min(count, TEXT_LIMIT))
-    if count > TEXT_LIMIT:
+    keep = min(count, TEXT_LIMIT, budget)
+    node["text"] = text.get_text(0, keep)
+    if keep < count:
         node["text_truncated"] = True
+        whole = text.get_text(0, count)
+        node["text_digest"] = hashlib.sha256(whole.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return budget - keep
 
 
 def _read_text(acc):
@@ -122,6 +130,7 @@ def dump(request, Atspi):
     root, owner, root_path = matches[0]
     nodes = []
     complete = True
+    budget = TEXT_BUDGET
     # Depth-first walk: a parent is listed before its children, as the revision engine expects.
     stack = [(root, root_path, None)]
     while stack:
@@ -138,7 +147,7 @@ def dump(request, Atspi):
             "actions": _actions(acc),
             "states": _states(acc, Atspi),
         }
-        _text(acc, node)
+        budget = _text(acc, node, budget)
         nodes.append(node)
         children = []
         for index in range(acc.get_child_count()):
@@ -216,6 +225,11 @@ def act(request, Atspi):
     return {"ok": True}
 
 
+def _emit(payload):
+    # UTF-8 with the characters as they are: an escaped non-ASCII character takes six bytes of the stdout limit.
+    sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+
+
 def main():
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
@@ -229,12 +243,12 @@ def main():
         else:
             raise HelperError("backend_unavailable", "Unknown command.")
     except HelperError as error:
-        sys.stdout.write(json.dumps({"error": error.code, "message": str(error)}))
+        _emit({"error": error.code, "message": str(error)})
         return 1
     except Exception as error:  # the helper must answer in JSON whatever breaks
-        sys.stdout.write(json.dumps({"error": "backend_unavailable", "message": type(error).__name__}))
+        _emit({"error": "backend_unavailable", "message": type(error).__name__})
         return 1
-    sys.stdout.write(json.dumps(result))
+    _emit(result)
     return 0
 
 

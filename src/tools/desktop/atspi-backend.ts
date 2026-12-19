@@ -25,6 +25,12 @@ const SNAPSHOT_TIMEOUT_MS = 10_000;
 const ACT_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
+/** Time limits of the helper. Tests pass shorter ones; the tools use the defaults. */
+export interface AtspiBackendOptions {
+  snapshotTimeoutMs?: number;
+  actTimeoutMs?: number;
+}
+
 /**
  * Finds scripts/desktop/atspi_dump.py from src/tools/desktop or dist/tools/desktop (three levels below the package root), and
  * from the bundled bridge/mcp-server.cjs (one level below it). The bundle has __dirname, and its import.meta.url is shimmed.
@@ -62,7 +68,8 @@ function parseNode(value: unknown): SnapshotNode {
     !isStringArray(node.actions) ||
     !isStringArray(node.states) ||
     (node.text !== undefined && typeof node.text !== 'string') ||
-    (node.text_truncated !== undefined && typeof node.text_truncated !== 'boolean')
+    (node.text_truncated !== undefined && typeof node.text_truncated !== 'boolean') ||
+    (node.text_digest !== undefined && typeof node.text_digest !== 'string')
   ) {
     throw new DesktopError('backend_unavailable', 'The AT-SPI helper returned a node of an unexpected shape.');
   }
@@ -73,6 +80,7 @@ function parseNode(value: unknown): SnapshotNode {
     name: node.name,
     ...(node.text !== undefined ? { text: node.text as string } : {}),
     ...(node.text_truncated !== undefined ? { textTruncated: node.text_truncated as boolean } : {}),
+    ...(node.text_digest !== undefined ? { textDigest: node.text_digest as string } : {}),
     actions: node.actions,
     states: node.states,
   };
@@ -106,24 +114,40 @@ interface HelperResult {
   exitCode: number | null;
 }
 
-/** Runs the helper with one command and an optional JSON input on stdin. Resolves with the stdout text. */
+/**
+ * Runs the helper with one command and an optional JSON input on stdin. Resolves with the stdout text. A helper that is
+ * still running at the time limit is killed and reported as too slow, so a window too large for the limit is not mistaken
+ * for a broken installation.
+ */
 function runHelper(command: string, input: unknown, timeoutMs: number): Promise<HelperResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', [dumpScriptPath(), command], { stdio: ['pipe', 'pipe', 'ignore'], timeout: timeoutMs });
+    const child = spawn('python3', [dumpScriptPath(), command], { stdio: ['pipe', 'pipe', 'ignore'] });
     let stdout = '';
     let size = 0;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settle = (action: () => void): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      action();
+    };
+    timer = setTimeout(() => {
+      settle(() => reject(new DesktopError('backend_unavailable', `The AT-SPI helper did not finish in ${timeoutMs / 1000} s; the window may be too large.`)));
+      child.kill('SIGKILL');
+    }, timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => {
       size += Buffer.byteLength(chunk);
       if (size > MAX_OUTPUT_BYTES) {
+        settle(() => reject(new DesktopError('backend_unavailable', 'The AT-SPI helper wrote too much output.')));
         child.kill('SIGKILL');
-        reject(new DesktopError('backend_unavailable', 'The AT-SPI helper wrote too much output.'));
         return;
       }
       stdout += chunk;
     });
-    child.on('error', () => reject(new DesktopError('backend_unavailable', 'python3 is not available.')));
-    child.on('close', (exitCode) => resolve({ stdout, exitCode }));
+    child.on('error', () => settle(() => reject(new DesktopError('backend_unavailable', 'python3 is not available.'))));
+    child.on('close', (exitCode) => settle(() => resolve({ stdout, exitCode })));
     // A process that never started closes its stdin with an error; 'error' on the child reports it, so this one is not left unhandled.
     child.stdin.on('error', () => undefined);
     child.stdin.end(input === undefined ? '' : JSON.stringify(input));
@@ -131,10 +155,12 @@ function runHelper(command: string, input: unknown, timeoutMs: number): Promise<
 }
 
 /** The AT-SPI backend. Each call starts one helper process; nothing is kept between calls. */
-export function createAtspiBackend(): DesktopBackend {
+export function createAtspiBackend(options: AtspiBackendOptions = {}): DesktopBackend {
+  const snapshotTimeoutMs = options.snapshotTimeoutMs ?? SNAPSHOT_TIMEOUT_MS;
+  const actTimeoutMs = options.actTimeoutMs ?? ACT_TIMEOUT_MS;
   return {
     async snapshot(window: string): Promise<WindowSnapshot> {
-      const result = await runHelper('dump', { window }, SNAPSHOT_TIMEOUT_MS);
+      const result = await runHelper('dump', { window }, snapshotTimeoutMs);
       if (result.exitCode !== 0) throw helperError(result.stdout, result.exitCode);
       let parsed: unknown;
       try {
@@ -146,7 +172,7 @@ export function createAtspiBackend(): DesktopBackend {
     },
 
     async act(request: ActRequest): Promise<void> {
-      const result = await runHelper('act', request, ACT_TIMEOUT_MS);
+      const result = await runHelper('act', request, actTimeoutMs);
       if (result.exitCode !== 0) throw helperError(result.stdout, result.exitCode);
     },
   };

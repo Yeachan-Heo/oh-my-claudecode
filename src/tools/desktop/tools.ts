@@ -31,6 +31,9 @@ const actSchema = {
     .describe('Raise the window before acting. Default false: the action runs in the background when the system allows it.'),
 };
 
+/** A tree whose JSON is larger than this is refused before the engine stores it, so one observation stays within a result a client takes. */
+const MAX_SNAPSHOT_BYTES = 512 * 1024;
+
 export interface DesktopToolDeps {
   /** Returns the backend for one call. Throws DesktopError(backend_unavailable) when the system has none. */
   backend: () => DesktopBackend;
@@ -79,13 +82,16 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
   const observe: ToolDefinition<typeof observeSchema> = {
     name: 'desktop_observe',
     description:
-      'Reads the accessibility tree of a desktop window (Linux X11, AT-SPI). The first call, or a call after a change the tree cannot be diffed for, returns mode "full" with a reason. Later calls return mode "diff" with only the changed elements, or mode "no_change". Elements that can be acted on carry a token; pass it to desktop_act. A text longer than the helper limit is cut and its element carries textTruncated: true.',
+      'Reads the accessibility tree of a desktop window (Linux X11, AT-SPI). The first call, or a call after a change the tree cannot be diffed for, returns mode "full" with a reason. Later calls return mode "diff" with only the changed elements, or mode "no_change". Elements with an action, or focusable or editable, carry a token; pass it to desktop_act. A text longer than 1000 characters is cut: its element carries textTruncated: true and textDigest of the whole text. A tree of more than 2000 nodes, or a helper that did not finish, gives complete:false: that tree has no tokens and is no base for a diff. A tree over 512 KiB is refused with error too_large.',
     category: TOOL_CATEGORIES.DESKTOP,
     annotations: { readOnlyHint: true, openWorldHint: false },
     schema: observeSchema,
     handler: async (args) => {
       try {
         const snapshot = await deps.backend().snapshot(args.window);
+        if (Buffer.byteLength(JSON.stringify(snapshot.nodes)) > MAX_SNAPSHOT_BYTES) {
+          return text({ error: 'too_large', message: 'The window has too much accessibility data for one observation.' }, true);
+        }
         return text(deps.engine.observe(args.window, snapshot));
       } catch (error) {
         return errorResult(error);
@@ -96,7 +102,7 @@ export function buildDesktopTools(deps: DesktopToolDeps): [
   const act: ToolDefinition<typeof actSchema> = {
     name: 'desktop_act',
     description:
-      'Acts on one element named by a token from desktop_observe. The token is checked against the last observation of its window: an element that was removed, recreated or changed in that observation is refused with error "element_stale" before anything is sent. The helper checks the role and name of the element again when the action runs. key sends keys to the focused window and is not tied to the token element. Returns a short confirmation, not an observation; call desktop_observe to see the result.',
+      'Acts on one element named by a token from desktop_observe. The token is checked against the last observation of its window: an element that was removed or changed since then is refused with error "element_stale" before anything is sent. An element is identified by its position in the tree, so an element that moves into the position of the observed one, with the same content, is not refused; the helper checks the role and name again when the action runs. key sends keys to the focused window and is not tied to the token element. Returns a short confirmation, not an observation; call desktop_observe to see the result.',
     category: TOOL_CATEGORIES.DESKTOP,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     schema: actSchema,
