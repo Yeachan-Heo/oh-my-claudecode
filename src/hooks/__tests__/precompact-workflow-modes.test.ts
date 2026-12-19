@@ -83,10 +83,10 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
 
     await processPreCompact(makePreCompactInput(project, 'unrelated-session'));
 
-    expect(findLatestCheckpointForRestore(project, 'unrelated-session')).toMatchObject({
-      ok: true,
-      checkpoint: { active_modes: {} },
-    });
+    const found = findLatestCheckpointForRestore(project, 'unrelated-session');
+    if (!found.ok) throw new Error(`no checkpoint: ${found.reason}`);
+    // Exact equality: toMatchObject({}) would also pass with an ultragoal entry present.
+    expect(found.checkpoint.active_modes).toEqual({});
   });
 
   it('checkpoints and restores the ralplan phase', async () => {

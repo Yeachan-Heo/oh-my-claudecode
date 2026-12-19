@@ -13,6 +13,15 @@ import { stateWriteTool } from '../../tools/state-tools.js';
 
 const SESSION_ID = 'ralplan-intent-session';
 
+// state_write accepts only working directories of the current repository, so the temporary repository is made the
+// process working directory for the test.
+let cwdSpy: { mockRestore(): void } | undefined;
+
+function useRepository(directory: string): void {
+  execFileSync('git', ['init'], { cwd: directory, stdio: 'pipe' });
+  cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(directory);
+}
+
 function ralplanStatePath(directory: string): string {
   return join(directory, '.omc', 'state', 'sessions', SESSION_ID, 'ralplan-state.json');
 }
@@ -28,6 +37,8 @@ function writeIntentPhase(directory: string) {
 }
 
 afterEach(() => {
+  cwdSpy?.mockRestore();
+  cwdSpy = undefined;
   vi.unstubAllEnvs();
 });
 
@@ -35,7 +46,7 @@ describe('ralplan intent phase (opt-in with OMC_RALPLAN_INTENT=1)', () => {
   it('state_write refuses the intent phase without the switch and writes no state', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'ralplan-intent-off-'));
     try {
-      execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
+      useRepository(tempDir);
       vi.stubEnv('OMC_RALPLAN_INTENT', undefined);
 
       const result = await writeIntentPhase(tempDir);
@@ -51,7 +62,7 @@ describe('ralplan intent phase (opt-in with OMC_RALPLAN_INTENT=1)', () => {
   it('with the switch on, the intent phase is written, restored after compaction, and blocks a Stop', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'ralplan-intent-on-'));
     try {
-      execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
+      useRepository(tempDir);
       vi.stubEnv('OMC_RALPLAN_INTENT', '1');
 
       const written = await writeIntentPhase(tempDir);

@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { fileURLToPath } from 'url';
 import { spawnSync } from 'child_process';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { stateWriteTool } from '../tools/state-tools.js';
 // @ts-expect-error Local hook library is a JS module loaded directly by the tests.
 import { checkApprovedSpec, SPEC_CHANGED_REASON } from '../../scripts/lib/spec-approval.mjs';
@@ -159,6 +159,50 @@ describe('PreToolUse Skill branch wiring (pre-tool-enforcer.mjs)', () => {
   it('does not deny an execution skill while the approved spec matches', () => {
     approve();
     expect(runSkill('ralph').hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+});
+
+describe('approval survives the deep-interview release (real state_write handler)', () => {
+  it('still denies an execution skill after the spec is edited, once the Phase 5 release write has run', async () => {
+    // A repository of its own: state_write accepts only working directories of the current repository.
+    const repo = mkdtempSync(join(tmpdir(), 'spec-approval-release-'));
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(repo);
+    try {
+      spawnSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+      mkdirSync(join(repo, '.omc', 'specs'), { recursive: true });
+      const repoSpec = join(repo, '.omc', 'specs', 'deep-interview-release.md');
+      writeFileSync(repoSpec, SPEC_TEXT);
+      const repoStateRoot = await resolveOmcStateRoot(repo);
+
+      // The Crystallize step records the approval through its own state mode, as the skill instructs.
+      const approval = await stateWriteTool.handler({
+        mode: 'spec-approval',
+        session_id: SESSION_ID,
+        workingDirectory: repo,
+        state: { approved_spec_path: repoSpec, approved_spec_sha256: sha256(SPEC_TEXT) },
+      });
+      expect(approval.isError).not.toBe(true);
+
+      // Phase 5 releases the interview state on explicit execution selection.
+      const release = await stateWriteTool.handler({
+        mode: 'deep-interview',
+        active: false,
+        current_phase: 'pending_approval',
+        session_id: SESSION_ID,
+        workingDirectory: repo,
+      });
+      expect(release.isError).not.toBe(true);
+
+      writeFileSync(repoSpec, `${SPEC_TEXT}## Edited after approval\n`);
+      expect(checkApprovedSpec(repoStateRoot, SESSION_ID, 'autopilot')).toEqual({ allowed: false, reason: SPEC_CHANGED_REASON });
+    } finally {
+      cwd.mockRestore();
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });
 
