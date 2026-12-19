@@ -1,10 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildAllTools } from '../../../mcp/tool-registry.js';
 import { createBinaryTools, BINARY_OUTPUT_MAX } from '../tools.js';
-import { binaryStateDir } from '../project.js';
+import { binaryStateDir, currentProject } from '../project.js';
 import { GhidraWorker } from '../worker.js';
 
 const FAKE = join(import.meta.dirname, 'fixtures', 'fake-ghidra-worker.py');
@@ -89,6 +89,27 @@ describe('binary_open and the current binary', () => {
     const listed = await call('binary_list', { kind: 'functions' });
     expect(textOf(listed)).toContain('add');
     expect(textOf(listed)).toContain('UNTRUSTED CLI RESPONSE');
+  });
+
+  it('keeps the project of an unchanged binary, and starts a new project when the binary is rebuilt', async () => {
+    await call('binary_open', { path: binary });
+    const first = await currentProject();
+    expect(existsSync(join(first!.projectLocation, `${first!.id}.fake.json`))).toBe(true);
+
+    await call('binary_open', { path: binary });
+    expect((await currentProject())!.id).toBe(first!.id);
+    expect(existsSync(join(first!.projectLocation, `${first!.id}.fake.json`))).toBe(true);
+
+    writeFileSync(binary, 'ELF rebuilt');
+    try {
+      expect((await call('binary_open', { path: binary })).isError).toBeFalsy();
+    } finally {
+      writeFileSync(binary, 'ELF');
+    }
+    const second = await currentProject();
+    expect(second!.id).not.toBe(first!.id);
+    expect(existsSync(join(second!.projectLocation, `${second!.id}.fake.json`))).toBe(true);
+    expect(existsSync(join(first!.projectLocation, `${first!.id}.fake.json`))).toBe(false);
   });
 
   it('refuses a binary that does not exist', async () => {

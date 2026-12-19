@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
@@ -28,8 +28,9 @@ function edit(path: string, range: [number, number, number, number], newText: st
 const noOpenDocuments = () => undefined;
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'omc-lsp-apply-'));
-  outside = mkdtempSync(join(tmpdir(), 'omc-lsp-outside-'));
+  // realpath: on macOS tmpdir() is a link (/var -> /private/var), and the apply compares real paths.
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-lsp-apply-')));
+  outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-lsp-outside-')));
   savedSwitch = process.env.OMC_LSP_APPLY;
   delete process.env.OMC_LSP_APPLY;
 });
@@ -112,6 +113,21 @@ describe('applyWorkspaceEdit', () => {
     const missing = join('/etc', 'omc-lsp-apply-missing-x');
     expect(() => applyWorkspaceEdit(edit(missing, [0, 0, 0, 1], 'x'), { workspaceRoot: root, openText: noOpenDocuments }))
       .toThrow(/refused/);
+  });
+
+  it('applies to a file under a workspace root that is itself a link, with the edit URI under the link', () => {
+    const real = join(root, 'proj');
+    mkdirSync(real);
+    const linkedRoot = join(root, 'proj-link');
+    symlinkSync(real, linkedRoot);
+    const a = join(real, 'a.ts');
+    writeFileSync(a, 'foo\n');
+    const viaLink = join(linkedRoot, 'a.ts');
+
+    const result = applyWorkspaceEdit(edit(viaLink, [0, 0, 0, 3], 'bar'), { workspaceRoot: linkedRoot, openText: noOpenDocuments });
+
+    expect(result.files).toEqual([a]);
+    expect(readFileSync(a, 'utf-8')).toBe('bar\n');
   });
 
   it('refuses a symlink under the root that points outside it', () => {

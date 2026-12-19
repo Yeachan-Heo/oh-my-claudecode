@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
@@ -177,16 +177,44 @@ describe('lsp_replace_symbol', () => {
     expect(mod.lspTools.map((tool) => tool.name)).toContain('lsp_replace_symbol');
   });
 
+  it('replaces a symbol when the workspace root is a link and the file is named through it', async () => {
+    const { lspReplaceSymbolTool } = await import('../lsp-tools.js');
+    const real = join(root, 'proj');
+    mkdirSync(real);
+    const linkRoot = join(root, 'proj-link');
+    symlinkSync(real, linkRoot);
+    const file = join(real, 'math.ts');
+    writeFileSync(file, source);
+    harness.client = {
+      ...fakeClient({
+        symbols: [{ name: 'add', kind: 12, range: range(1, 0, 3, 1), selectionRange: range(1, 9, 1, 12) }],
+      }),
+      rootDirectory: linkRoot,
+    };
+
+    const result = await lspReplaceSymbolTool.handler({ file: join(linkRoot, 'math.ts'), symbol: 'add', new_body: newBody });
+
+    expect(result.isError).toBeUndefined();
+    expect(readFileSync(file, 'utf-8')).toBe(`const x = 1;\n${newBody}\nconst y = 2;\n`);
+  });
+
   it('refuses to run when OMC_LSP_APPLY is unset and leaves the file unchanged', async () => {
     delete process.env.OMC_LSP_APPLY;
     const { lspReplaceSymbolTool } = await import('../lsp-tools.js');
     const file = join(root, 'math.ts');
     writeFileSync(file, source);
-    harness.client = fakeClient({ symbols: [] });
+    // The outline has the symbol, so without the switch the tool would reach the write.
+    const client = fakeClient({
+      symbols: [{ name: 'add', kind: 12, range: range(1, 0, 3, 1), selectionRange: range(1, 9, 1, 12) }],
+    });
+    harness.client = client;
 
     const result = await lspReplaceSymbolTool.handler({ file, symbol: 'add', new_body: newBody });
 
     expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('OMC_LSP_APPLY');
+    expect(client.documentSymbols).not.toHaveBeenCalled();
+    expect(client.reloadOpenDocuments).not.toHaveBeenCalled();
     expect(readFileSync(file, 'utf-8')).toBe(source);
   });
 

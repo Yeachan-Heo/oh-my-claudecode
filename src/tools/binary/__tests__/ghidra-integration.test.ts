@@ -8,7 +8,6 @@ import { join } from 'path';
 import { spawnSync } from 'child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createBinaryTools } from '../tools.js';
-import { binaryStateDir } from '../project.js';
 import { GhidraWorker } from '../worker.js';
 
 const ghidraDir = process.env.GHIDRA_INSTALL_DIR ?? '';
@@ -21,6 +20,7 @@ type Tool = { name: string; handler: (args: unknown) => Promise<Result> };
 describe.skipIf(!runnable)('Ghidra integration (skipped: needs GHIDRA_INSTALL_DIR and cc; CI has no Ghidra)', () => {
   let root = '';
   let tools: Map<string, Tool>;
+  let worker: GhidraWorker | undefined;
   let savedStateDir: string | undefined;
 
   beforeAll(() => {
@@ -31,14 +31,15 @@ describe.skipIf(!runnable)('Ghidra integration (skipped: needs GHIDRA_INSTALL_DI
     expect(built.status).toBe(0);
     savedStateDir = process.env.OMC_STATE_DIR;
     process.env.OMC_STATE_DIR = join(root, 'state');
-    const worker = new GhidraWorker({ env: { ...process.env, GHIDRA_INSTALL_DIR: ghidraDir } });
+    worker = new GhidraWorker({ env: { ...process.env, GHIDRA_INSTALL_DIR: ghidraDir } });
     tools = new Map((createBinaryTools(worker) as unknown as Tool[]).map((tool) => [tool.name, tool]));
   });
 
   afterAll(() => {
+    worker?.stop();
     if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = savedStateDir;
-    rmSync(binaryStateDir(), { recursive: true, force: true });
+    // The state directory is under root, so removing root removes the projects and current.json of this suite only.
     rmSync(root, { recursive: true, force: true });
   });
 
