@@ -1,4 +1,4 @@
-// Variant C of the session audit (D2-14, sub-step 8): the bundle is sent to a fresh `claude` child through the shared
+// Variant C of the session audit: the bundle is sent to a fresh `claude` child through the shared
 // launcher (scripts/provider/lib/claude-child.cjs) and its answer goes through the verdict script. The claude binary is a
 // fake node script (OMC_CLAUDE_CHILD_BIN); the real claude is never started.
 import { spawnSync } from 'node:child_process';

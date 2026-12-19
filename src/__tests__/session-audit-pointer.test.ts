@@ -1,4 +1,4 @@
-// The /clear pointer to the last premise audit (D2-14, sub-step 7): a start with source `clear` shows the verdict once.
+// The /clear pointer to the last premise audit: a start with source `clear` shows the verdict once.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

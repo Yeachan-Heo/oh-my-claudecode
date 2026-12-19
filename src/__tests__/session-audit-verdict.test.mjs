@@ -1,4 +1,4 @@
-// Session audit verdict (D2-14, sub-step 3): the critic's answer is checked against the control token of pending.json and
+// Session audit verdict: the critic's answer is checked against the control token of pending.json and
 // written to verdict.md and latest.json. Fixtures only; no model is called.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';

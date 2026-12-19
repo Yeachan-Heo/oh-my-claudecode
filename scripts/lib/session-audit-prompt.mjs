@@ -1,4 +1,4 @@
-// Instructions of the premise audit for a fresh claude child (variant C of the session-audit skill, D2-14). The child has
+// Instructions of the premise audit for a fresh claude child (variant C of the session-audit skill). The child has
 // no tools, so the bundle goes into its prompt; the answer format and the four verdict words are the ones that
 // session-audit-verdict.mjs checks (advisor-verdict.cjs, profile `audit`).
 

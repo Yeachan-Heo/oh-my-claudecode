@@ -1,4 +1,4 @@
-// The pointer to the last session premise audit (D2-14). scripts/session-audit-verdict.mjs writes
+// The pointer to the last session premise audit. scripts/session-audit-verdict.mjs writes
 // <state root>/audits/latest.json {sessionId, verdictPath, verdict, consumed: false}. A session start after /clear takes
 // the pointer once: the text for the start context is returned and the file is marked consumed, so the next start does
 // not show it again. A start from any other source never calls this function.

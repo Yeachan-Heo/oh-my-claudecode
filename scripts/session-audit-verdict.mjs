@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Verdict of the session premise audit (D2-14): checks the critic's answer and writes the verdict for the next session.
+// Verdict of the session premise audit: checks the critic's answer and writes the verdict for the next session.
 //
 //   node scripts/session-audit-verdict.mjs --session <id> [--cwd <dir>] [--in <file>]   (the answer on stdin without --in)
 //   node scripts/session-audit-verdict.mjs --hook   (SubagentStop payload on stdin; see hooks/hooks.json)
