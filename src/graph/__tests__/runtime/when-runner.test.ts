@@ -434,3 +434,75 @@ describe("when conditions on a node with conditional edges", () => {
     expect(second.calls).toEqual(["alt", "term"]);
   });
 });
+
+/**
+ * a -> b -> term, with an independent entry c -> term, run with two slots so
+ * that c starts before a commits. b reads only its ancestor a.
+ */
+function parallelWhenChain(b: BFields): GraphDescriptorInput {
+  return {
+    descriptor_version: 1,
+    run_id: "run-when-parallel-runner",
+    revision_id: "rev-when-parallel-runner",
+    goal: "when runner parallel entries",
+    nodes: [
+      executableNode("a", "command"),
+      { ...executableNode("b", "command"), ...b },
+      executableNode("c", "command"),
+      executableNode("term", "command"),
+    ],
+    edges: [
+      { id: "e-a-b", kind: "fixed", from: "a", to: "b" },
+      { id: "e-b-term", kind: "fixed", from: "b", to: "term" },
+      { id: "e-c-term", kind: "fixed", from: "c", to: "term" },
+    ],
+    entry_node_ids: ["a", "c"],
+    concurrency_limit: 2,
+    terminal_verification_node_id: "term",
+  };
+}
+
+describe("when conditions with parallel entries", () => {
+  it("skips b on a's real result when a has evidence, with two slots", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(
+      parallelWhenChain({ when: WHEN_A_HAS_NO_EVIDENCE }),
+    );
+    const executor = new ScriptedExecutor(okOutput);
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: noApprovals,
+    });
+
+    expect(result.terminal).toBe("succeeded");
+    expect([...executor.calls].sort()).toEqual(["a", "c", "term"]);
+    const records = await new FileJournal(runsRoot, sealed.run_id).readAll();
+    const skipped = records.find((record) => record.transition.node_id === "b");
+    expect(skipped?.transition).toMatchObject({
+      outcome: "succeeded",
+      output_summary: "skipped: when=0",
+      evidence_refs: [],
+    });
+  });
+
+  it("runs b on a's real result when a has no evidence, with two slots", async () => {
+    const runsRoot = makeRunsRoot();
+    const sealed = sealGraphDescriptor(
+      parallelWhenChain({ when: WHEN_A_HAS_NO_EVIDENCE }),
+    );
+    const executor = new ScriptedExecutor((nodeId) =>
+      nodeId === "a" ? noEvidenceOutput(nodeId) : okOutput(nodeId),
+    );
+
+    const result = await runGraph(sealed, {
+      runsRoot,
+      executors: [executor],
+      prompter: noApprovals,
+    });
+
+    expect(result.terminal).toBe("succeeded");
+    expect([...executor.calls].sort()).toEqual(["a", "b", "c", "term"]);
+  });
+});

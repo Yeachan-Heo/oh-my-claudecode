@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { setJsoncOcPath } from "../../jsonc/edit.js";
+import { parse } from "jsonc-parser";
+import { insertJsoncOcPath, setJsoncOcPath } from "../../jsonc/edit.js";
 import { parseJsonc } from "../../jsonc/parse.js";
 import { parseOcPath } from "../../oc-path.js";
 
@@ -86,5 +87,69 @@ describe("setJsoncOcPath — quoted segments (regression: resolve↔edit symmetr
         },
       },
     });
+  });
+});
+
+describe("insertJsoncOcPath — bytes outside the inserted value are kept", () => {
+  const num = (value: number) => ({ kind: "number" as const, value });
+
+  it("inserts into a minified object without reformatting the line", () => {
+    const ast = parseJsonc('{"x":{"a":1,"b":2}}');
+    const r = insertJsoncOcPath(ast, parseOcPath("oc://config.jsonc/x"), "c", num(3));
+    expect(r.raw.startsWith('{"x":{"a":1,"b":2,')).toBe(true);
+    expect(r.raw.endsWith("}}")).toBe(true);
+    expect(JSON.parse(r.raw)).toEqual({ x: { a: 1, b: 2, c: 3 } });
+  });
+
+  it("keeps tab indentation of the lines around the insertion", () => {
+    const raw = '{\n\t"x": {\n\t\t"a": 1\n\t}\n}';
+    const r = insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/x"), "b", num(2));
+    expect(r.raw).toContain('\t\t"a": 1,');
+    expect(r.raw).toContain("\n\t}\n}");
+    expect(JSON.parse(r.raw)).toEqual({ x: { a: 1, b: 2 } });
+  });
+
+  it("keeps the entries of a line that holds several members", () => {
+    const raw = '{\n  "x": {"a": 1, "b": 2},\n  "y": 0\n}';
+    const r = insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/x"), "c", num(3));
+    expect(r.raw).toContain('"a": 1, "b": 2,');
+    expect(r.raw).toContain('  "y": 0\n}');
+    expect(JSON.parse(r.raw)).toEqual({ x: { a: 1, b: 2, c: 3 }, y: 0 });
+  });
+
+  it("keeps CRLF line endings on every line", () => {
+    const raw = '{\r\n  "x": {\r\n    "a": 1\r\n  }\r\n}';
+    const r = insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/x"), "b", num(2));
+    expect(r.raw.replace(/\r\n/g, "")).not.toContain("\n");
+    expect(r.raw).toContain("\r\n  }\r\n}");
+    expect(JSON.parse(r.raw)).toEqual({ x: { a: 1, b: 2 } });
+  });
+
+  it("keeps the byte order mark", () => {
+    const raw = '\uFEFF{"x":{"a":1}}';
+    const r = insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/x"), "b", num(2));
+    expect(r.raw.startsWith("\uFEFF")).toBe(true);
+    expect(JSON.parse(r.raw.slice(1))).toEqual({ x: { a: 1, b: 2 } });
+  });
+
+  it("keeps a trailing comma after the inserted member", () => {
+    const raw = '{\n  "x": {\n    "a": 1,\n  },\n}';
+    const r = insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/x"), "b", num(2));
+    expect(r.raw).toContain('    "b": 2,\n  },\n}');
+    expect(parse(r.raw, [], { allowTrailingComma: true })).toEqual({ x: { a: 1, b: 2 } });
+  });
+
+  it.each([
+    [-1, [1, 2, 3]],
+    [0, [3, 1, 2]],
+    [1, [1, 3, 2]],
+    [99, [1, 2, 3]],
+  ])("appends or inserts at array index %j", (index, expected) => {
+    const raw = '{"xs": [1, 2]}';
+    const r = insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/xs"), index, {
+      kind: "number",
+      value: 3,
+    });
+    expect(JSON.parse(r.raw)).toEqual({ xs: expected });
   });
 });

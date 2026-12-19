@@ -244,6 +244,48 @@ describe("when conditions in sealed descriptors", () => {
     ).toThrow(/node b when references unknown node zzz/);
   });
 
+  it("rejects a reference to the node itself, naming the node", () => {
+    setSwitch("1");
+    expect(() =>
+      sealGraphDescriptor(chainWith({ when: "products.b.hasEvidence == 0" })),
+    ).toThrow(/node b when references node b, which is not a strict ancestor of b/);
+  });
+
+  it("rejects a reference to a downstream node, naming the node", () => {
+    setSwitch("1");
+    expect(() =>
+      sealGraphDescriptor(chainWith({ when: "products.term.hasEvidence == 0" })),
+    ).toThrow(/node b when references node term, which is not a strict ancestor of b/);
+  });
+
+  it("rejects a reference to a parallel sibling, naming the node", () => {
+    setSwitch("1");
+    const input = chainWith({ when: "products.c.hasEvidence == 0" });
+    expect(() =>
+      sealGraphDescriptor({
+        ...input,
+        nodes: [...input.nodes, executableNode("c", "command")],
+        edges: [...input.edges, { id: "e-c-term", kind: "fixed", from: "c", to: "term" }],
+        entry_node_ids: ["a", "c"],
+        concurrency_limit: 2,
+      }),
+    ).toThrow(/node b when references node c, which is not a strict ancestor of b/);
+  });
+
+  it("accepts a reference to a strict ancestor on a path with a parallel branch", () => {
+    setSwitch("1");
+    const input = chainWith({ when: "products.a.hasEvidence == 0" });
+    expect(() =>
+      sealGraphDescriptor({
+        ...input,
+        nodes: [...input.nodes, executableNode("c", "command")],
+        edges: [...input.edges, { id: "e-c-term", kind: "fixed", from: "c", to: "term" }],
+        entry_node_ids: ["a", "c"],
+        concurrency_limit: 2,
+      }),
+    ).not.toThrow();
+  });
+
   it("rejects an expression that does not parse, naming the node", () => {
     setSwitch("1");
     expect(() =>

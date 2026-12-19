@@ -79,6 +79,20 @@ describe("YAML", () => {
     );
   });
 
+  it.each([
+    ["tags: [a, b, c]\nname: keep\n", "tags/0", "x, y", { tags: ["x, y", "b", "c"], name: "keep" }],
+    ["meta: {a: 1, b: 2}\nname: keep\n", "meta/a", "x: y", { meta: { a: "x: y", b: 2 }, name: "keep" }],
+    ["script: |\n  echo one\n  echo two\nname: keep\n", "script", "run", { script: "run", name: "keep" }],
+    ["note: first\n  second\nname: keep\n", "note", "single", { note: "single", name: "keep" }],
+    ["note: old\nname: keep\n", "note", "one\ntwo", { note: "one\ntwo", name: "keep" }],
+    ["key:\nname: keep\n", "key", "value", { key: "value", name: "keep" }],
+    ["%YAML 1.1\n---\nflag: no\nname: keep\n", "flag", "yes", { flag: "yes", name: "keep" }],
+  ])("sets %s at %s to a value the in-place text would not keep", (raw, address, value, expected) => {
+    const result = setOcPath(parseYaml(raw), path(address), value);
+    expect(parseYaml(result.raw).doc.toJS()).toEqual(expected);
+    expect(result.raw).toContain("name: keep");
+  });
+
   it.each(["x.yaml", "x.yml"])("infers YAML for %s", (file) => {
     expect(inferKind(file)).toBe("yaml");
   });

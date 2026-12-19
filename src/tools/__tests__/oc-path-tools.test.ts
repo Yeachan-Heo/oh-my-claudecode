@@ -166,14 +166,12 @@ describe('oc_path tool', () => {
     expect(readFileSync(join(root, 'note.md'), 'utf8')).toBe(md);
   });
 
-  it('set on a YAML field keeps the comment on the line', async () => {
-    writeFileSync(join(root, 'plan.yaml'), 'steps:\n  - id: a # c\n    cmd: x\n');
-    const result = await call({ action: 'set', address: 'oc://plan.yaml/steps/0/cmd', value: 'y' });
+  it('set on a YAML scalar changes only that value and keeps the rest of a non-default style file byte for byte', async () => {
+    const yaml = 'service:\n    name: old # keep\n    ports:\n    - 80\n    - 443\n';
+    writeFileSync(join(root, 'plan.yaml'), yaml);
+    const result = await call({ action: 'set', address: 'oc://plan.yaml/service/name', value: 'new' });
     expect(result.isError).toBeUndefined();
-    const after = readFileSync(join(root, 'plan.yaml'), 'utf8');
-    expect(after).toContain('# c');
-    expect(after).toContain('cmd: y');
-    expect(after).not.toContain('cmd: x');
+    expect(readFileSync(join(root, 'plan.yaml'), 'utf8')).toBe(yaml.replace('name: old', 'name: new'));
   });
 
   it('validate reports a YAML parse error', async () => {
