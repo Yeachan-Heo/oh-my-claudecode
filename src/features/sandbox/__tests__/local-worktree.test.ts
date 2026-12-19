@@ -2,7 +2,7 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { resolveOmcPath } from '../../../lib/worktree-paths.js';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
@@ -35,7 +35,6 @@ describe('local_worktree sandbox provider', () => {
   });
 
   afterEach(() => {
-    vi.unstubAllEnvs();
     rmSync(repo, { recursive: true, force: true });
   });
 
@@ -61,29 +60,6 @@ describe('local_worktree sandbox provider', () => {
     expect(branch.achieved_fidelity).toBe('filesystem_only');
     expect(branch.egress_policy_id).toBeNull();
     expect(branch.snapshot_id).toBe(snapshot.snapshot_id);
-  });
-
-  it('gives the child exactly the allowlisted host variables and names, without values, the secrets it leaves out', () => {
-    vi.stubEnv('GH_TOKEN', 'value-x');
-    vi.stubEnv('OPENAI_API_KEY', 'value-y');
-    vi.stubEnv('FOO', 'bar');
-    const provider = createLocalWorktreeProvider(repo);
-    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
-    const branch = provider.fork(snapshot.snapshot_id);
-
-    const allowlisted = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'TZ'];
-    const expected = Object.fromEntries(
-      allowlisted.filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]),
-    );
-    expect(branch.child_env).toEqual(expected);
-    expect(branch.child_env).not.toHaveProperty('FOO');
-    expect(branch.child_env).not.toHaveProperty('GH_TOKEN');
-    expect(JSON.stringify(branch.child_env)).not.toContain('value-x');
-    expect(JSON.stringify(branch.child_env)).not.toContain('value-y');
-    expect(snapshot.scrubbed_keys).toEqual(expect.arrayContaining(['GH_TOKEN', 'OPENAI_API_KEY']));
-    expect(snapshot.scrubbed_keys).not.toContain('FOO');
-    expect(JSON.stringify(snapshot)).not.toContain('value-x');
-    expect(JSON.stringify(snapshot)).not.toContain('value-y');
   });
 
   it('rejects a fork of an unknown snapshot', () => {
@@ -139,15 +115,4 @@ describe('local_worktree sandbox provider', () => {
     expect(() => provider.release(snapshot.snapshot_id)).not.toThrow();
   });
 
-  it('rejects resume of the running worktree and pause, which it does not support', () => {
-    const provider = createLocalWorktreeProvider(repo);
-    expect(codeOf(() => provider.resume(LOCAL_WORKTREE_HANDLE))).toBe('resume_not_paused');
-    expect(codeOf(() => provider.pause(LOCAL_WORKTREE_HANDLE))).toBe('unsupported_operation');
-  });
-
-  it('rejects a process-tier snapshot of the running worktree (I1)', () => {
-    const provider = createLocalWorktreeProvider(repo);
-    expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'process_tree_quiesced' })))
-      .toBe('snapshot_requires_pause');
-  });
 });

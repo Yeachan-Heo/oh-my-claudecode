@@ -70,6 +70,8 @@ export interface FleetContext {
   gh: GhRunner;
   settings: FleetSettings;
   now: number;
+  /** How long a registry write waits for the lock. Defaults to 10 s; tests shorten it. */
+  stateLockTimeoutMs?: number;
 }
 
 export interface FleetEntry {
@@ -123,13 +125,13 @@ function writeFleetState(stateDir: string, state: FleetState): void {
  * Read, change and write the registry under one lock, so a write from another `omc fleet` process is not lost. The
  * change must not wait on GitHub: callers do their gh calls outside it.
  */
-function updateFleetState<T>(stateDir: string, update: (state: FleetState) => T): T {
-  return withFileLockSync(lockPathFor(statePath(stateDir)), () => {
-    const state = readFleetState(stateDir);
+function updateFleetState<T>(ctx: FleetContext, update: (state: FleetState) => T): T {
+  return withFileLockSync(lockPathFor(statePath(ctx.stateDir)), () => {
+    const state = readFleetState(ctx.stateDir);
     const result = update(state);
-    writeFleetState(stateDir, state);
+    writeFleetState(ctx.stateDir, state);
     return result;
-  }, { timeoutMs: STATE_LOCK_TIMEOUT_MS });
+  }, { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS });
 }
 
 function iso(ms: number): string {
@@ -210,7 +212,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
     ensureFleetLabels(ctx, input.repo);
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
   }
-  let entry = updateFleetState(ctx.stateDir, (state) => {
+  let entry = updateFleetState(ctx, (state) => {
     const previous: FleetEntry = state.prs[key] ?? {
       repo: input.repo,
       pr: input.pr,
@@ -238,7 +240,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
   if (entry.needsHumanAt === null && stopped) {
     entry = escalate(ctx, entry);
     const escalated = entry;
-    updateFleetState(ctx.stateDir, (state) => {
+    updateFleetState(ctx, (state) => {
       state.prs[key] = escalated;
     });
   }
@@ -360,7 +362,7 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
     run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
 
     const key = prKey(repo, candidate.pr);
-    updateFleetState(ctx.stateDir, (current) => {
+    updateFleetState(ctx, (current) => {
       current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
     });
     released++;
@@ -386,7 +388,7 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
   }
   editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
 
-  return updateFleetState(ctx.stateDir, (state) => {
+  return updateFleetState(ctx, (state) => {
     const rearmed: FleetEntry = {
       ...(state.prs[key] ?? entry),
       rounds: 0,

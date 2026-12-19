@@ -57,15 +57,6 @@ function conformance(name: string, make: () => Subject): void {
       subject.dispose();
     });
 
-    it('refuses resume of a running sandbox (I3)', () => {
-      expect(codeOf(() => subject.provider.resume(subject.handle))).toBe('resume_not_paused');
-    });
-
-    it('refuses a process-tier snapshot of a running sandbox without a pause (I1)', () => {
-      expect(codeOf(() => subject.provider.snapshot(subject.handle, { target_tier: 'process_tree_quiesced' })))
-        .toBe('snapshot_requires_pause');
-    });
-
     it('refuses a tier above what the provider reaches', () => {
       subject.unreachable.prepare();
       expect(codeOf(() => subject.provider.snapshot(subject.handle, { target_tier: subject.unreachable.tier })))

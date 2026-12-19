@@ -21,9 +21,7 @@ import {
 } from './registry.js';
 import {
   SandboxError,
-  assertResumable,
   assertSnapshotRequest,
-  scrubSandboxEnv,
   type SandboxHandle,
   type SandboxProvider,
   type SandboxSnapshotDescriptor,
@@ -39,7 +37,6 @@ const CHECKPOINT_REF_PREFIX = 'refs/omc/checkpoints/';
 export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
   sandbox_id: 'worktree',
   provider_id: 'local_worktree',
-  state: 'running',
 };
 
 /** Whether `path` is strictly below `parent`. */
@@ -91,15 +88,6 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
     id: 'local_worktree',
     peakTier: 'filesystem_only',
 
-    pause(): SandboxHandle {
-      throw new SandboxError('unsupported_operation', 'local_worktree has no pause: it captures files, not processes');
-    },
-
-    resume(handle: SandboxHandle): SandboxHandle {
-      assertResumable(handle);
-      return { ...handle, state: 'running' };
-    },
-
     snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor {
       assertSnapshotRequest(handle, request.target_tier, 'filesystem_only');
       const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`);
@@ -110,7 +98,6 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         parent_sandbox_id: handle.sandbox_id,
         fidelity_tier: 'filesystem_only',
         rootfs_digest: tree,
-        scrubbed_keys: scrubSandboxEnv(process.env).scrubbed_keys,
         byte_size: treeByteSize(root, tree),
       };
       const registry = load();
@@ -134,7 +121,6 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       git(root, ['worktree', 'add', '--detach', location, found.ref]);
 
       const achieved = 'filesystem_only' as const;
-      const child_env = scrubSandboxEnv(process.env).child_env;
       found.record.holders.push(branchHolder(branchIsolationId));
       const snapshot_id = found.record.descriptor.snapshot_id;
       registry.branches[branchIsolationId] = {
@@ -154,7 +140,6 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         location,
         egress_policy_id: null,
         achieved_fidelity: achieved,
-        child_env,
       };
     },
 
