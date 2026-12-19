@@ -525,6 +525,32 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
     }
   });
 
+  it('a local/ prefix is removed from the model of a translated request; the client keeps the profile id; an anthropic model is sent unchanged', async () => {
+    const LOCAL = 'local/Qwen/Qwen2.5-Coder-7B-Instruct';
+    const answer = { id: 'c1', choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } };
+    const fake = await fakeProvider((rec, res) => json(res, 200, answer));
+    const c = newCase('local-prefix', { models: { ...MODELS, opus: { id: LOCAL, wireApi: 'chat-completions' } } });
+    const port = await startProxy(c, fake.url);
+    try {
+      const reply = await post(port, '/v1/messages', { ...chatUser, model: LOCAL });
+      expect(reply.status).toBe(200);
+      expect(JSON.parse(fake.requests[0].body).model).toBe('Qwen/Qwen2.5-Coder-7B-Instruct');
+      expect(reply.json().model).toBe(LOCAL);
+    } finally {
+      await c.stop();
+    }
+    const plain = JSON.stringify({ model: 'local/x', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] });
+    const fakePlain = await fakeProvider((rec, res) => json(res, 200, { id: 'msg_2', type: 'message' }));
+    const cPlain = newCase('local-plain', { models: { ...PLAIN, haiku: { id: 'local/x' } } });
+    const portPlain = await startProxy(cPlain, fakePlain.url);
+    try {
+      await post(portPlain, '/v1/messages', plain);
+      expect(sha256(fakePlain.requests[0].body)).toBe(sha256(plain));
+    } finally {
+      await cPlain.stop();
+    }
+  });
+
   it('count_tokens is not available through a translated profile (404)', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 200, {}));
     const c = newCase('count');
