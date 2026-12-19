@@ -243,7 +243,10 @@ describe('scripts/figma-skills.mjs', () => {
     });
 
     it('an empty --dest is a usage error', () => {
-      const upstream = makeUpstream(root, { 'skills/figma-use/SKILL.md': USE_TEXT });
+      const upstream = makeUpstream(root, {
+        'skills/figma-use/SKILL.md': USE_TEXT,
+        'skills/figma-code-connect/SKILL.md': CONNECT_TEXT,
+      });
       const lockFile = join(root, 'lock.json');
       lockFor(upstream.revision, upstream.repo, lockFile);
       expect(run(['path', 'figma-use', '--dest', '', '--lock', lockFile]).code).toBe(2);
