@@ -73,8 +73,8 @@ export function sandboxCommand(): Command {
     .description('Remove a branch worktree and release its hold on the snapshot')
     .action((branchId: string) => {
       run(() => {
-        createLocalWorktreeProvider(process.cwd()).destroy(branchId);
-        console.log(`Branch ${branchId} destroyed.`);
+        const removed = createLocalWorktreeProvider(process.cwd()).destroy(branchId);
+        console.log(removed ? `Branch ${branchId} destroyed.` : `Branch ${branchId} not found: nothing destroyed.`);
       });
     });
 
@@ -83,8 +83,8 @@ export function sandboxCommand(): Command {
     .description('Release the parent hold on a snapshot; it is removed once no branch holds it')
     .action((snapshotId: string) => {
       run(() => {
-        createLocalWorktreeProvider(process.cwd()).release(snapshotId);
-        console.log(`Snapshot ${snapshotId} released.`);
+        const released = createLocalWorktreeProvider(process.cwd()).release(snapshotId);
+        console.log(released ? `Snapshot ${snapshotId} released.` : `Snapshot ${snapshotId} not found or not held by the parent: nothing released.`);
       });
     });
 

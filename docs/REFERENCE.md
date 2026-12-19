@@ -732,11 +732,11 @@ OMC_SANDBOX=1 omc sandbox destroy <branch-id>
 OMC_SANDBOX=1 omc sandbox release <snapshot-id>
 ```
 
-- `snapshot` is an OMC checkpoint of the working tree (tracked and untracked files); `fork` adds a detached worktree under `.omc/sandboxes/` with those files, and the parent tree is not changed
-- A branch holds its snapshot; `destroy` releases only that hold, so a snapshot another branch still uses stays. `destroy` of a removed branch exits 0. A branch recorded outside `.omc/sandboxes/` is refused with `unsafe_branch_location`
-- `release` drops the parent's hold on a snapshot. The snapshot and its `refs/omc/checkpoints/` ref are removed once no branch holds it. Repeating it is a no-op. Until it is released, a snapshot stays under `refs/omc/checkpoints/`
-- Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/registry.json`
-- An unknown snapshot id fails with `snapshot_not_found` and exit code 1
+- `snapshot` is an OMC checkpoint of the working tree (tracked and untracked files). The sandbox's own files under `.omc/` are left out of it. `fork` adds a detached worktree under `.omc/sandboxes/` with those files; it changes no tracked file of the parent
+- A branch holds its snapshot; `destroy` releases only that hold, so a snapshot another branch still uses stays. `destroy` of a branch that is not there prints that nothing was destroyed and exits 0. A branch recorded outside `.omc/sandboxes/` is refused with `unsafe_branch_location`
+- `release` drops the parent's hold on a snapshot. The snapshot and its `refs/omc/checkpoints/` ref are removed once no branch holds it. A snapshot the parent does not hold prints that nothing was released and exits 0. Until it is released, a snapshot stays under `refs/omc/checkpoints/`
+- Filesystem only: no process state, no network fence. The state is in `.omc/state/sandbox/`, one registry file per repository: sub-repositories that share a workspace `.omc/` each see only their own snapshots and branches
+- `fork` of an unknown snapshot id fails with `snapshot_not_found` and exit code 1
 
 ### `omc lookout`
 
