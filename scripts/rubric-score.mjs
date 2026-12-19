@@ -68,7 +68,6 @@ export function scoreRubric(rubric, scores) {
     const score = scores[index];
     if (score === null) {
       unverifiedCriteria.push(criterion.name);
-      total += criterion.weight;
       return;
     }
     if (typeof score !== 'number' || !Number.isFinite(score) || score < 0 || score > 4) {
