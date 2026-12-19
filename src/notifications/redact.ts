@@ -27,8 +27,10 @@ const SCHEME_RULES: ReadonlyArray<TokenRule> = [
   [/(Bot\s+)\S+/gi, '$1****'],
 ];
 
-// Prose mode: the scheme word is a value only after an Authorization header names it (`Authorization: Bot <token>`).
-// Elsewhere `bot comment` or `robot arm` in text is not a credential.
+// Prose mode: the Bot and Bearer scheme words are a value only after an Authorization header names them
+// (`Authorization: Bot <token>`). Elsewhere `bot comment` or `robot arm` in text is not a credential. The standalone
+// Bearer rule is not run in prose mode; a caller that also runs maskSecrets still has `bearer <8+ chars>` masked anywhere
+// (see features/session-import/redact.ts).
 const PROSE_SCHEME_RULES: ReadonlyArray<TokenRule> = [
   [/(authorization["']?\s*[:=]\s*["']?(?:bearer|bot)\s+)\S+/gi, '$1****'],
 ];

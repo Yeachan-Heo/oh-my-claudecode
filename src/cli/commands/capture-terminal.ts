@@ -2,7 +2,9 @@
  * `omc capture-terminal` - save a terminal pane, or saved ANSI text, as UI and TUI review evidence.
  *
  * `--pane` captures a tmux pane twice: plain text (`capture-pane -p -J`) and ANSI text (`capture-pane -e -p -J`). `-J` joins a
- * line that the pane wrapped, so masking sees a secret as one run. A cmux or
+ * line that tmux wrapped, so masking sees a secret as one run. Text that the application wrapped itself (a line break and
+ * indentation written by the program, as a TUI does) is not joined: masking runs per line, so a secret that the program
+ * breaks across lines can leave its tail unmasked in all four files. A cmux or
  * herdr pane goes through the team pane capture, which returns plain text, so its ANSI file equals the plain file and
  * metadata records `ansi: false`. `--from-file` reads ANSI text that was saved earlier. Every run writes `terminal.txt`,
  * `terminal-ansi.txt`, `terminal.html` and `metadata.json` into the output directory.

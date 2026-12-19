@@ -47,12 +47,13 @@ function parseArgv(stdout: string): string[] {
 
 function runOmc(
   args: readonly string[],
-  options: { home: string; path: string; env?: Record<string, string> },
+  options: { home: string; path: string; env?: Record<string, string>; timeout?: number },
 ) {
   const { CLAUDECODE: _cc, OMC_SECURITY: _sec, ...cleanEnv } = process.env;
   return spawnSync(process.execPath, ['--import', TSX_LOADER, CLI_ENTRY, ...args], {
     cwd: options.home,
     encoding: 'utf-8',
+    timeout: options.timeout,
     env: { ...cleanEnv, HOME: options.home, PATH: options.path, ...options.env },
   });
 }
@@ -170,9 +171,11 @@ describe('omc aside', () => {
   it('blocks exec and prompts when external LLM is disabled, but still runs account', () => {
     writeArgvAside(join(ws.localBin, 'aside'), ws.marker);
     const env = { OMC_SECURITY: 'strict' };
-    const blockedExec = runOmc(['aside', 'exec', 'x'], { home: ws.home, path: '/usr/bin:/bin', env });
-    const blockedPrompt = runOmc(['aside', 'x'], { home: ws.home, path: '/usr/bin:/bin', env });
-    const blockedMcp = runOmc(['aside', 'mcp'], { home: ws.home, path: '/usr/bin:/bin', env });
+    // Each start loads the whole CLI through tsx, so a cold or loaded runner can take several seconds per start.
+    const timeout = 60_000;
+    const blockedExec = runOmc(['aside', 'exec', 'x'], { home: ws.home, path: '/usr/bin:/bin', env, timeout });
+    const blockedPrompt = runOmc(['aside', 'x'], { home: ws.home, path: '/usr/bin:/bin', env, timeout });
+    const blockedMcp = runOmc(['aside', 'mcp'], { home: ws.home, path: '/usr/bin:/bin', env, timeout });
 
     expect({
       exec: blockedExec.status,
@@ -181,12 +184,12 @@ describe('omc aside', () => {
       ranWhileBlocked: existsSync(ws.marker),
     }).toEqual({ exec: 1, prompt: 1, mcp: 1, ranWhileBlocked: false });
 
-    const account = runOmc(['aside', 'account', 'status'], { home: ws.home, path: '/usr/bin:/bin', env });
+    const account = runOmc(['aside', 'account', 'status'], { home: ws.home, path: '/usr/bin:/bin', env, timeout });
     expect({ status: account.status, argv: parseArgv(account.stdout) }).toEqual({
       status: 0,
       argv: ['account', 'status'],
     });
-  });
+  }, 120_000);
 
   it('prints the binary path with no subcommand', () => {
     const bin = writeArgvAside(join(ws.localBin, 'aside'), ws.marker);
