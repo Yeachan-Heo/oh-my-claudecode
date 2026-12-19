@@ -104,6 +104,21 @@ describe("YAML", () => {
     expect(() => set("items:\n  - 1\n", "items/+", "9007199254740995")).toThrow(error("parse-error"));
   });
 
+  it.each([
+    "[9007199254740993, 2]",
+    "[1e999]",
+    '{"n": 9007199254740993}',
+  ])("refuses a number that YAML cannot hold exactly at any depth: %s", (value) => {
+    expect(() => set("items:\n  - 1\n", "items/+", value)).toThrow(error("parse-error"));
+  });
+
+  it("rewrites the whole file with default formatting on a YAML insertion, and keeps the values", () => {
+    // A plain scalar is inserted by re-serialising the document: the 4-space map and the unindented sequence change.
+    expect(set("env:\n    DEBUG_OLD: x\nports:\n- 80\n", "env/+DEBUG", "1").raw).toBe(
+      "env:\n  DEBUG_OLD: x\n  DEBUG: 1\nports:\n  - 80\n",
+    );
+  });
+
   it("fills an empty or null YAML value through the tool", () => {
     expect(parseYaml(set("api_key:\nname: keep\n", "api_key", "abc").raw).doc.toJS()).toEqual({
       api_key: "abc",
@@ -115,11 +130,12 @@ describe("YAML", () => {
     });
   });
 
-  it("edits a scalar in place when the document holds more than 100 aliases", () => {
-    const aliases = Array.from({ length: 101 }, (_, i) => `r${i}: *d`).join("\n");
-    const result = set(`defaults: &d 1\n${aliases}\ntimeout: 5\n`, "timeout", "30");
-    expect(result.raw).toContain("timeout: 30\n");
-    expect(parseYaml(result.raw).doc.get("timeout")).toBe(30);
+  it("does not throw on more than 100 aliases and re-serialises the file to set the value", () => {
+    const aliases = Array.from({ length: 101 }, (_, i) => `    r${i}: *d`).join("\n");
+    const result = set(`defaults: &d 1\nservice:\n    name: old\n${aliases}\n`, "service/name", "new");
+    // The in-place path calls toJS, which refuses more than 100 aliases, so the file is written with default indentation.
+    expect(result.raw).toContain("\n  name: new\n");
+    expect(result.raw).not.toContain("    name: new");
   });
 
   it("keeps the BOM, CRLF and comments of the file when a key is inserted", () => {

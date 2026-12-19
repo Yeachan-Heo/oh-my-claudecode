@@ -37,6 +37,62 @@ describe("setJsoncOcPath — value replacement", () => {
   });
 });
 
+describe("setJsoncOcPath — bytes outside the replaced value are kept", () => {
+  const num = (value: number) => ({ kind: "number" as const, value });
+
+  it("replaces a scalar in a file with a BOM and CRLF line endings and keeps every other byte", () => {
+    const raw = "\uFEFF{\r\n  \"a\": 1,\r\n  \"b\": 2\r\n}\r\n";
+    const r = setJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/b"), num(5));
+    expect(r.raw).toBe(raw.replace('"b": 2', '"b": 5'));
+  });
+
+  it("keeps a trailing comma after the replaced value", () => {
+    const raw = '{\n  "a": 1,\n  "b": 2,\n}\n';
+    const r = setJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/b"), num(9));
+    expect(r.raw).toBe('{\n  "a": 1,\n  "b": 9,\n}\n');
+  });
+
+  it("replaces a value in a minified object without reformatting the line", () => {
+    const r = setJsoncOcPath(parseJsonc('{"a":1,"b":2}'), parseOcPath("oc://config.jsonc/a"), num(2));
+    expect(r.raw).toBe('{"a":2,"b":2}');
+  });
+
+  it("keeps a comment after the replaced value and the tab indentation", () => {
+    const raw = '{\n\t"a": 1, // note\n\t"b": 2\n}\n';
+    const r = setJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/a"), num(3));
+    expect(r.raw).toBe('{\n\t"a": 3, // note\n\t"b": 2\n}\n');
+  });
+
+  it("keeps the bytes around a multi-line object that replaces a scalar in a CRLF file", () => {
+    const raw = '{\r\n  "x": 1,\r\n  "y": 2\r\n}\r\n';
+    const r = setJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/x"), {
+      kind: "object",
+      entries: [{ key: "k", line: 0, value: num(1) }],
+    });
+    expect(r.raw.startsWith('{\r\n  "x": ')).toBe(true);
+    expect(r.raw.endsWith(',\r\n  "y": 2\r\n}\r\n')).toBe(true);
+    expect(JSON.parse(r.raw)).toEqual({ x: { k: 1 }, y: 2 });
+  });
+});
+
+describe("insertJsoncOcPath — duplicated keys", () => {
+  const num = (value: number) => ({ kind: "number" as const, value });
+
+  it("refuses an insertion under an object key that the file repeats", () => {
+    const raw = '{"x":{"a":1},"x":{"b":2}}';
+    expect(() =>
+      insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/x"), "c", num(3)),
+    ).toThrow(expect.objectContaining({ reason: "not-writable" }));
+  });
+
+  it("refuses an array insertion under an array key that the file repeats", () => {
+    const raw = '{"xs":[1],"xs":[2]}';
+    expect(() =>
+      insertJsoncOcPath(parseJsonc(raw), parseOcPath("oc://config.jsonc/xs"), -1, num(3)),
+    ).toThrow(expect.objectContaining({ reason: "not-writable" }));
+  });
+});
+
 describe("setJsoncOcPath — $last positional", () => {
   it("edits the last effective array element via $last", () => {
     const ast = parseJsonc('{ "items": [0], "items": [10, 20, 30] }');

@@ -16,7 +16,7 @@ import {
 import { evaluateWhen, parseWhenExpression } from "../when.js";
 import type { ProductLookup } from "../when.js";
 import type { GraphCommandNode, GraphDescriptorInput } from "../types.js";
-import { executableNode } from "./fixtures.js";
+import { executableNode, forkJoinDescriptor } from "./fixtures.js";
 
 type NodeWhenFields = Partial<
   Pick<GraphCommandNode, "when" | "on_unavailable" | "skip_route">
@@ -270,6 +270,26 @@ describe("when conditions in sealed descriptors", () => {
         concurrency_limit: 2,
       }),
     ).toThrow(/node b when references node c, which is not a strict ancestor of b/);
+  });
+
+  it("rejects a reference to a join node, which never has a product, naming the node", () => {
+    setSwitch("1");
+    const fork = forkJoinDescriptor();
+    const input: GraphDescriptorInput = {
+      ...fork,
+      nodes: [
+        ...fork.nodes,
+        { ...executableNode("c", "command"), when: "products.join.hasEvidence == 1" },
+      ],
+      edges: [
+        ...fork.edges.filter((edge) => edge.id !== "e-join-term"),
+        { id: "e-join-c", kind: "fixed", from: "join", to: "c" },
+        { id: "e-c-term", kind: "fixed", from: "c", to: "term" },
+      ],
+    };
+    expect(() => sealGraphDescriptor(input)).toThrow(
+      /node c when references join node join, which has no product/,
+    );
   });
 
   it("accepts a reference to a strict ancestor on a path with a parallel branch", () => {

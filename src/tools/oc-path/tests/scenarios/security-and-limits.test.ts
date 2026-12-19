@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { findOcPaths } from "../../find.js";
 import { parseJsonc } from "../../jsonc/parse.js";
 import { parseJsonl } from "../../jsonl/parse.js";
+import { parseMdItemKeyValue } from "../../parse.js";
 import { MAX_TRAVERSAL_DEPTH, OcPathError, formatOcPath, parseOcPath } from "../../oc-path.js";
 import { resolveOcPath, setOcPath } from "../../universal.js";
 
@@ -94,6 +95,25 @@ it("jsonl per-line parser flags malformed deeply-nested values", () => {
   const nested = '{"a":'.repeat(depth) + '"x"' + "}".repeat(depth);
   expect(parseJsonl(nested + "\n").lines).toEqual([{ kind: "malformed", line: 1, raw: nested }]);
 });
+it("parseJsonc and parseJsonl report a structure nested beyond the parser stack as not parseable", () => {
+  const depth = 20000;
+  const nested = "[".repeat(depth) + "]".repeat(depth);
+  expect(parseJsonc(nested).root).toBeNull();
+  expect(parseJsonl(`{"ok":1}\n${nested}\n{"ok":2}\n`).lines.map((line) => line.kind)).toEqual([
+    "value",
+    "malformed",
+    "value",
+  ]);
+});
+
+it("parses a Markdown list item with a long run of spaces before its colon in linear time", () => {
+  const item = `a${" ".repeat(50_000)}b`;
+  const started = performance.now();
+  expect(parseMdItemKeyValue(item)).toBeUndefined();
+  expect(parseMdItemKeyValue(`key${" ".repeat(50_000)}: value`)).toEqual({ key: "key", value: "value" });
+  expect(performance.now() - started).toBeLessThan(1000);
+});
+
 it("formatOcPath rejects a struct carrying the redaction sentinel", () => {
   expect(() => formatOcPath({ file: "AGENTS.md", section: "***" })).toThrow(
     /sentinel literal/,

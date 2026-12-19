@@ -130,6 +130,29 @@ describe('oc_path tool', () => {
     expect(text).toMatch(/\d+ more matches omitted \(400 in big\.json\)/);
   });
 
+  it('resolve caps a long value at 16000 bytes and says how many bytes were left out', async () => {
+    writeFileSync(join(root, 'long.json'), JSON.stringify({ text: 'x'.repeat(40000) }));
+    const text = textOf(await call({ action: 'resolve', address: 'oc://long.json/text' }));
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(16100);
+    expect(text).toMatch(/\n\.\.\. \d+ more bytes omitted$/);
+  });
+
+  it('set with dryRun caps a long one-line diff at 16000 bytes and still leaves the file unchanged', async () => {
+    const original = `${JSON.stringify({ a: 'x'.repeat(20000) })}\n`;
+    writeFileSync(join(root, 'long-value.json'), original);
+    const result = await call({
+      action: 'set',
+      address: 'oc://long-value.json/a',
+      value: 'y'.repeat(20000),
+      dryRun: true,
+    });
+    const text = textOf(result);
+    expect(result.isError).toBeUndefined();
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(16100);
+    expect(text).toMatch(/\n\.\.\. \d+ more bytes omitted$/);
+    expect(readFileSync(join(root, 'long-value.json'), 'utf8')).toBe(original);
+  });
+
   it('validate reports an invalid file as an error and leaves it unchanged', async () => {
     writeFileSync(join(root, 'bad.json'), '{ "a": 1,, }\n');
     const result = await call({ action: 'validate', address: 'oc://bad.json' });

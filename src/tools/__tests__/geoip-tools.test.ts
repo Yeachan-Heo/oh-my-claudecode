@@ -3,13 +3,14 @@
  * release of the reader after an idle minute. The fixture database is built here: one IPv4 network, 203.0.113.0/24.
  */
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import * as maxmind from 'maxmind';
 import { buildAllTools } from '../../mcp/tool-registry.js';
 import { createIpLookupTool, type IpLookupToolOptions } from '../geoip-tools.js';
+import { isNonPublicAddress } from '../geoip/address.js';
 import type { FetchLike } from '../geoip/db.js';
 
 // 2026-12-18 12:00 UTC: the current release month is 2026-12, the previous one is 2026-11.
@@ -238,6 +239,70 @@ describe('ip_lookup with OMC_GEOIP_DB', () => {
   });
 });
 
+describe('ip_lookup address rules at the edges of each range', () => {
+  it.each([
+    '0.0.0.0',
+    '0.255.255.255',
+    '10.0.0.0',
+    '10.255.255.255',
+    '100.64.0.0',
+    '100.127.255.255',
+    '127.0.0.1',
+    '127.255.255.254',
+    '169.254.0.0',
+    '169.254.255.255',
+    '172.16.0.0',
+    '172.31.255.255',
+    '192.168.0.0',
+    '192.168.255.255',
+    '224.0.0.0',
+    '255.255.255.255',
+    '::',
+    '::1',
+    'fc00::',
+    'fdff::1',
+    'fe80::',
+    'febf::1',
+    'ff00::1',
+    '::ffff:10.1.2.3',
+    '::ffff:a01:203',
+  ])('treats %s as non-public', (ip) => {
+    expect(isNonPublicAddress(ip)).toBe(true);
+  });
+
+  it.each([
+    '1.0.0.0',
+    '9.255.255.255',
+    '11.0.0.0',
+    '100.63.255.255',
+    '100.128.0.0',
+    '126.255.255.255',
+    '128.0.0.0',
+    '169.253.255.255',
+    '169.255.0.0',
+    '172.15.255.255',
+    '172.32.0.0',
+    '192.167.255.255',
+    '192.169.0.0',
+    '223.255.255.255',
+    '::2',
+    'fbff::1',
+    'fe00::1',
+    'fec0::1',
+    'feff::1',
+    '2001:db8::1',
+    '::ffff:9.255.255.255',
+  ])('treats %s as public, so it reaches the database', (ip) => {
+    expect(isNonPublicAddress(ip)).toBe(false);
+  });
+
+  it('answers public neighbours of the private ranges without reason private', async () => {
+    const ips = ['100.128.0.1', '172.32.0.1', '223.255.255.1'];
+    const payload = payloadOf(await tool().handler({ ips }));
+    expect(payload.results).toEqual(ips.map((ip) => ({ ip, status: 'not-found' })));
+  });
+});
+
 describe('ip_lookup download, cache and refresh', () => {
   beforeEach(() => {
     env = {};
@@ -285,18 +350,75 @@ describe('ip_lookup download, cache and refresh', () => {
     utimesSync(cached, old, old);
     const before = readFileSync(cached);
     const garbage = gzipSync(Buffer.from('not a database'));
-    const payload = payloadOf(
-      await tool({ fetchImpl: fetchStub(() => new Response(garbage)) }).handler({ ips: ['203.0.113.7'] }),
-    );
+    // The lookup parses the cached copy and the refresh parses the download: two parses in all.
+    // Both parse calls resolve at once, so when the second one has run, the refresh has settled.
+    const loadMaxmind = vi.fn(() => Promise.resolve(maxmind));
+    const fetchImpl = fetchStub(() => new Response(garbage));
+    const lookup = tool({ fetchImpl, loadMaxmind });
+    const payload = payloadOf(await lookup.handler({ ips: ['203.0.113.7'] }));
     expect(payload.results[0]).toMatchObject({ status: 'found' });
+    await vi.waitFor(() => expect(loadMaxmind).toHaveBeenCalledTimes(2));
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(readFileSync(cached).equals(before)).toBe(true);
     onlyCachedFile();
+    // A failed refresh is not retried within the hour.
+    await lookup.handler({ ips: ['203.0.113.7'] });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('replaces a stale copy with a successful refresh and answers from the new file', async () => {
+    await tool({ fetchImpl: fetchStub(() => new Response(GZIPPED_FIXTURE)) }).handler({ ips: ['203.0.113.7'] });
+    const cached = onlyCachedFile();
+    const old = (NOW - 31 * DAY_MS) / 1000;
+    utimesSync(cached, old, old);
+    // The download waits until the first lookup has answered from the old copy.
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const refreshed = buildFixtureDatabase({ ...FIXTURE_RECORD, city: { names: { en: 'Second City' } } });
+    const fetchImpl = vi.fn<FetchLike>(async () => {
+      await gate;
+      return new Response(gzipSync(refreshed));
+    });
+    const lookup = tool({ fetchImpl });
+    const first = payloadOf(await lookup.handler({ ips: ['203.0.113.7'] }));
+    expect(first.results[0]).toMatchObject({ status: 'found', city: 'Fixture City' });
+    release();
+    await vi.waitFor(() => expect(readFileSync(cached).equals(refreshed)).toBe(true));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const second = payloadOf(await lookup.handler({ ips: ['203.0.113.7'] }));
+    expect(second.results[0]).toMatchObject({ status: 'found', city: 'Second City' });
+    expect(statSync(cached).mtimeMs).toBeGreaterThan(old * 1000);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    onlyCachedFile();
+  });
+
+  it('accepts a plain MMDB download that is not gzipped', async () => {
+    const plain = buildFixtureDatabase(FIXTURE_RECORD);
+    const payload = payloadOf(await tool({ fetchImpl: fetchStub(() => new Response(plain)) }).handler({ ips: ['203.0.113.7'] }));
+    expect(payload.results[0]).toMatchObject({ status: 'found', city: 'Fixture City' });
+    expect(readFileSync(onlyCachedFile()).equals(plain)).toBe(true);
+  });
+
+  it('says the download failed, with the HTTP status, when the first download answers 500', async () => {
+    const result = await tool({ fetchImpl: fetchStub(() => new Response('', { status: 500 })) }).handler({
+      ips: ['203.0.113.7'],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('unavailable');
+    expect(result.content[0].text).toContain('HTTP 500');
   });
 
   it('answers a new tool instance from the copy on disk without a download', async () => {
     await tool({ fetchImpl: fetchStub(() => new Response(GZIPPED_FIXTURE)) }).handler({ ips: ['203.0.113.7'] });
-    const payload = payloadOf(await tool({ now: () => NOW + 3 * DAY_MS }).handler({ ips: ['203.0.113.7'] }));
+    const cached = onlyCachedFile();
+    // Set the age explicitly: a copy 30 days old or more would be refreshed, and that is what this test must catch.
+    utimesSync(cached, (NOW - DAY_MS) / 1000, (NOW - DAY_MS) / 1000);
+    const fetchImpl = fetchStub(() => new Response(GZIPPED_FIXTURE));
+    const payload = payloadOf(await tool({ fetchImpl, now: () => NOW + 3 * DAY_MS }).handler({ ips: ['203.0.113.7'] }));
     expect(payload.results[0]).toMatchObject({ status: 'found' });
+    expect(fetchImpl).toHaveBeenCalledTimes(0);
     onlyCachedFile();
   });
 

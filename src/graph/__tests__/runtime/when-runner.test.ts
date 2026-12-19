@@ -431,15 +431,26 @@ describe("when conditions on a node with conditional edges", () => {
     // and the replayed route "fail" leads to `alt`.
     delete process.env[SWITCH];
     const second = new ScriptedExecutor(okOutput);
+    const resumedEvents: unknown[] = [];
     const resumed = await runGraph(sealed, {
       runsRoot,
       executors: [second],
       prompter: noApprovals,
+      reporter: { onEvent: (event) => resumedEvents.push(event) },
     });
 
     expect(resumed.terminal).toBe("succeeded");
     expect(first.calls).toEqual(["a"]);
     expect(second.calls).toEqual(["alt", "term"]);
+    // `b` is not decided again: no activation starts for it, and its one journal record keeps route "fail".
+    expect(resumedEvents).not.toContainEqual(
+      expect.objectContaining({ type: "activation_started", node_id: "b" }),
+    );
+    const bRecords = (await new FileJournal(runsRoot, sealed.run_id).readAll()).filter(
+      (record) => record.transition.node_id === "b",
+    );
+    expect(bRecords).toHaveLength(1);
+    expect(bRecords[0]?.transition).toMatchObject({ route: "fail" });
   });
 });
 
