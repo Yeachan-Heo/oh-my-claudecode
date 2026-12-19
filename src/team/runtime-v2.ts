@@ -205,7 +205,6 @@ import {
   extendLeaderBootstrapPrompt,
   appendToLeaderInbox,
 } from "./leader-inbox.js";
-import { execFileSync } from "node:child_process";
 import { isRuntimeV2Enabled } from "./runtime-flags.js";
 import {
   installCommitCadence,
