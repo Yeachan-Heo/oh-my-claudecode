@@ -631,6 +631,68 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
         await stub.stop();
       }
     });
+
+    it('(13) process transport with a foreign ANTHROPIC_BASE_URL in the environment: the child gets no base URL and no gateway header, the account token goes to the default Anthropic address', () => {
+      const f = fixture({ transport: 'process' });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', 'prompt'], {
+        ANTHROPIC_BASE_URL: FOREIGN_TARGET,
+        ANTHROPIC_CUSTOM_HEADERS: 'x-omc-accounts-token: client-token-0123',
+        OMC_ALLOW_LOOPBACK_PROXY_PORT: String(PORT),
+      });
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.called).toBe(true);
+      expect(r.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(KEY);
+      expect(r.env.ANTHROPIC_BASE_URL).toBeUndefined();
+      expect(r.env.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+      expect(r.env.OMC_ALLOW_LOOPBACK_PROXY_PORT).toBeUndefined();
+    });
+
+    it('(14) process transport with a foreign ANTHROPIC_BASE_URL in the env block of the user settings: exit 2, claude not called, nothing pinned', () => {
+      const f = fixture({ transport: 'process' });
+      mkdirSync(join(f.home, '.claude'), { recursive: true });
+      writeFileSync(join(f.home, '.claude', 'settings.json'), json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', 'prompt']);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(15) process transport with ANTHROPIC_AUTH_TOKEN in the environment, or an apiKeyHelper in the user settings: exit 2, claude not called', () => {
+      const f = fixture({ transport: 'process' });
+      const token = f.run(['--resume-on', 'main', '--session', 'sess-1'], { ANTHROPIC_AUTH_TOKEN: 'x-auth' });
+      expect(token.status).toBe(2);
+      expect(token.called).toBe(false);
+      expect(token.stderr).toMatch(/ANTHROPIC_AUTH_TOKEN/);
+      mkdirSync(join(f.home, '.claude'), { recursive: true });
+      writeFileSync(join(f.home, '.claude', 'settings.json'), json({ apiKeyHelper: '/bin/true' }), { mode: 0o600 });
+      const helper = f.run(['--resume-on', 'main', '--session', 'sess-1']);
+      expect(helper.status).toBe(2);
+      expect(helper.called).toBe(false);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(16) a session moved from one account to another: the session and its pin name the new account, and the journal records the move', () => {
+      const mainKey = join(tmp.dir, 'move-main.token');
+      const spareKey = join(tmp.dir, 'move-spare.token');
+      writeFileSync(mainKey, `${KEY}\n`, { mode: 0o600 });
+      writeFileSync(spareKey, 'FAKE-TOKEN-spare-0123456789\n', { mode: 0o600 });
+      const f = fixture({
+        transport: 'process',
+        accounts: [
+          { id: 'main', label: 'main', type: 'oauth-token', key: { file: mainKey } },
+          { id: 'spare', label: 'spare', type: 'oauth-token', key: { file: spareKey } },
+        ],
+      });
+      expect(f.run(['--resume-on', 'main', '--session', 'sess-1', 'prompt']).status).toBe(0);
+      const moved = f.run(['--resume-on', 'spare', '--session', 'sess-1', 'prompt']);
+      expect(moved.status, moved.stderr).toBe(0);
+      expect(moved.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('FAKE-TOKEN-spare-0123456789');
+      const state = JSON.parse(readFileSync(join(f.accountsDir, 'state.json'), 'utf8'));
+      expect(state.sessions['sess-1']).toMatchObject({ account: 'spare', pin: { account: 'spare', strict: false } });
+      const journal = readFileSync(join(f.accountsDir, 'journal.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+      expect(journal.some((row) => row.session === 'sess-1' && row.from === 'main' && row.to === 'spare')).toBe(true);
+    });
   });
 });
 
