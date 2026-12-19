@@ -620,6 +620,8 @@ function gitInvocation(tokens) {
   let index = command.index + 1;
   // The directory options in the order git reads them: -C and --work-tree, each with its value.
   const chdirs = [];
+  // The config settings in the order git reads them: { setting } for -c NAME=VALUE, { env } for --config-env NAME=VAR. aliasValues reads the aliases.
+  const configs = [];
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
     if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
@@ -627,9 +629,12 @@ function gitInvocation(tokens) {
       // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
       if (tokens[index] === '-C' || tokens[index] === '--work-tree') chdirs.push(tokens[index + 1]);
+      if (tokens[index] === '-c') configs.push({ setting: tokens[index + 1] });
+      if (tokens[index] === '--config-env') configs.push({ env: tokens[index + 1] });
       index += 2;
     } else {
       if (tokens[index].startsWith('--work-tree=')) chdirs.push(tokens[index].slice('--work-tree='.length));
+      if (tokens[index].startsWith('--config-env=')) configs.push({ env: tokens[index].slice('--config-env='.length) });
       index += 1;
     }
   }
@@ -638,7 +643,123 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
+  if (tokens[index] === GIT_ALIAS_UNKNOWN) return { label: ALIAS_LABEL };
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, index, configs };
+}
+
+// The git aliases. git reads a subcommand that is not a builtin as an alias when its config defines alias.<subcommand>: a -c NAME=VALUE or a
+// --config-env NAME=VAR option of the command, or the GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n variables the command text assigns (a prefix, an env
+// word, or an export). The alias runs its value in place of the subcommand, with the words after it. A value that starts with '!' is a shell text.
+// A builtin of the same name wins in git, so the words as they stand are read too (expandGitAliases).
+
+// The label of a git alias the guard cannot read: its value is unknown, the shell may expand it, or its chain is longer than GIT_ALIAS_DEPTH.
+const ALIAS_LABEL = 'git alias to inspect';
+// The subcommand that stands in for a refused alias. No git command has this word.
+const GIT_ALIAS_UNKNOWN = '\u0003alias';
+// The most expansions of one alias chain that are read. A longer chain is refused.
+const GIT_ALIAS_DEPTH = 100;
+// The words of an alias value as git splits them (split_cmdline): blanks separate words, and quotes and backslashes group and escape characters.
+const ALIAS_WORD = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s'"\\])+/g;
+const ALIAS_QUOTING = /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])/g;
+// A value the guard reads as it stands. The shell that runs git may expand a $ or a backtick in a value before git reads it, and the guard cannot tell
+// a quoted $ from an unquoted one; an undecoded word is not known either. A value that is not set (null, a --config-env variable the command does not set) is unknown.
+const knownAliasValue = (value) => value !== null && !value.includes(UNDECODED) && !/[$`]/.test(value);
+
+// The words of an alias value, split as git splits them. Null when the value does not split cleanly (an unclosed quote, a trailing backslash) or has no word.
+function splitAliasValue(value) {
+  if (value.replace(ALIAS_WORD, '').trim() !== '') return null;
+  const words = value.match(ALIAS_WORD);
+  if (words === null) return null;
+  return words.map((word) => word.replace(ALIAS_QUOTING, (_, single, double, escaped) => single ?? double?.replace(/\\([\s\S])/g, '$1') ?? escaped));
+}
+
+// The variables a command text assigns: each NAME=value word of its commands (a prefix assignment, an env word, or an export). A name given more than once
+// keeps every value, since the value in effect is not known. The values the text inherits (of the text a shell runs) come first.
+function assignedValues(commands, inherited = new Map()) {
+  const assigned = new Map(inherited);
+  for (const words of commands) {
+    for (const word of words) {
+      if (!isAssignment(word)) continue;
+      const eq = word.indexOf('=');
+      assigned.set(word.slice(0, eq), [...(assigned.get(word.slice(0, eq)) ?? []), word.slice(eq + 1)]);
+    }
+  }
+  return assigned;
+}
+
+// The aliases a git command defines, by lower-case name, each with its values: the -c and --config-env settings of the command, and each GIT_CONFIG_KEY_n
+// with its GIT_CONFIG_VALUE_n that the command text assigns. Git reads an alias name without case, so alias.R defines r.
+function aliasValues(invocation, assigned) {
+  const aliases = new Map();
+  const define = (key, values) => {
+    const match = /^alias\.(.+)$/i.exec(key);
+    if (match === null) return;
+    const name = match[1].toLowerCase();
+    aliases.set(name, [...(aliases.get(name) ?? []), ...values]);
+  };
+  for (const { setting, env } of invocation.configs) {
+    if (setting !== undefined) {
+      const eq = setting.indexOf('=');
+      if (eq !== -1) define(setting.slice(0, eq), [setting.slice(eq + 1)]);
+    } else {
+      const eq = env.indexOf('=');
+      if (eq !== -1) define(env.slice(0, eq), assigned.get(env.slice(eq + 1)) ?? [null]);
+    }
+  }
+  for (const [name, keys] of assigned) {
+    const number = /^GIT_CONFIG_KEY_(\d+)$/.exec(name)?.[1];
+    if (number === undefined) continue;
+    for (const key of keys) for (const value of assigned.get(`GIT_CONFIG_VALUE_${number}`) ?? []) define(key, [value]);
+  }
+  return aliases;
+}
+
+// The commands the words of a git command may run: the words as they stand, then the command each alias of the subcommand expands to. The words
+// as they stand come first, since a builtin of the same name runs in place of the alias.
+function expandGitAliases(tokens, assigned, depth = 0) {
+  const invocation = gitInvocation(tokens);
+  if (!invocation || invocation.subcommand === undefined) return [tokens];
+  const aliases = aliasValues(invocation, assigned);
+  const values = aliases.get(invocation.subcommand.toLowerCase());
+  if (values === undefined) return [tokens];
+  // git reads one value per alias name. Several values, which the command gives in more than one place, are not read: each of them would branch the chain.
+  if (values.length > 1) return [tokens, unknownAlias(tokens, invocation)];
+  return [tokens, ...expandAliasValue(tokens, invocation, values[0], aliases, assigned, depth)];
+}
+
+// The words of a git command with the mark of a refused alias in place of its subcommand (gitInvocation refuses them).
+const unknownAlias = (tokens, invocation) => [...tokens.slice(0, invocation.index), GIT_ALIAS_UNKNOWN, ...tokens.slice(invocation.index + 1)];
+
+// The commands one value of an alias runs. A value git splits into words replaces the subcommand, and the words after it stay. A '!' value is a shell
+// text run with the words after the alias as its arguments: git passes its config on to the commands it runs, so every alias the command defines is
+// exported to that text first.
+function expandAliasValue(tokens, invocation, value, aliases, assigned, depth) {
+  if (invocation.xargs || depth >= GIT_ALIAS_DEPTH || !knownAliasValue(value)) return [unknownAlias(tokens, invocation)];
+  if (value.startsWith('!')) {
+    const defined = [...aliases].flatMap(([name, values]) => values.map((known) => [name, known]));
+    if (!defined.every(([, known]) => knownAliasValue(known))) return [unknownAlias(tokens, invocation)];
+    const exported = defined.map(
+      ([name, known], i) => `GIT_CONFIG_KEY_${i}=${shellWord(`alias.${name}`)} GIT_CONFIG_VALUE_${i}=${shellWord(known)}`,
+    );
+    const text = [value.slice(1), ...invocation.args.map(shellWord)].join(' ');
+    return [['sh', '-c', `export GIT_CONFIG_COUNT=${defined.length} ${exported.join(' ')}; ${text}`]];
+  }
+  const words = splitAliasValue(value);
+  if (words === null) return [unknownAlias(tokens, invocation)];
+  return expandGitAliases([...tokens.slice(0, invocation.index), ...words, ...tokens.slice(invocation.index + 1)], assigned, depth + 1);
+}
+
+// The label of a git command read where a scanning wrapper finds it (scanLabel): the words as they stand, then each alias expansion, and the shell
+// text a '!' alias runs.
+function aliasedLabel(tokens, assigned) {
+  const [original, ...expanded] = expandGitAliases(tokens, assigned);
+  const label = destructiveLabel(original);
+  if (label) return label;
+  for (const words of expanded) {
+    const expandedLabel = destructiveLabel(words) ?? shellLabel(words);
+    if (expandedLabel) return expandedLabel;
+  }
+  return null;
 }
 
 // The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
@@ -670,6 +791,7 @@ function omcInvocation(tokens, command) {
 // The words of a scanned wrapper (find, strace, su, ...): its options are not read, so every word is read where it stands, and every hit is read,
 // not only the first. A git word starts a git command, a shell word starts its text, and any word that holds shell syntax is read as that text.
 function scanLabel(tokens, from) {
+  const assigned = assignedValues([tokens]);
   for (let j = from; j < tokens.length; j += 1) {
     const word = tokens[j];
     if (word.includes(UNDECODED)) return UNDECODED_LABEL;
@@ -677,7 +799,7 @@ function scanLabel(tokens, from) {
     // su, runuser and sg take the command text as --command=TEXT or -cTEXT (one word once the quotes are removed): that text is a shell text.
     const attached = /^--command=/.test(word) ? word.slice('--command='.length) : /^-c./.test(word) ? word.slice(2) : null;
     const label =
-      (name === 'git' || name === 'git.exe' || name === 'npx' || OMC_NAMES.has(name) ? destructiveLabel(tokens.slice(j)) : null) ??
+      (name === 'git' || name === 'git.exe' || name === 'npx' || OMC_NAMES.has(name) ? aliasedLabel(tokens.slice(j), assigned) : null) ??
       (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j)) : null) ??
       parsedDestructiveLabel(word) ??
       (attached === null ? null : textLabel(attached));
@@ -788,10 +910,10 @@ function parallelLabel(tokens, from) {
 }
 
 // The label of a shell text read by a wrapper or a shell: the input decides it, an undecoded word cannot be read again, or it is read.
-function textLabel(text, seen) {
+function textLabel(text, seen, inherited) {
   if (text.includes(INPUT_TEXT)) return INPUT_LABEL;
   if (text.includes(UNDECODED)) return UNDECODED_LABEL;
-  return parsedDestructiveLabel(text, seen);
+  return parsedDestructiveLabel(text, seen, inherited);
 }
 
 function shellLabel(tokens) {
@@ -1033,21 +1155,24 @@ function destructiveLabel(tokens) {
 function destructiveCommandLabel(command, cwd) {
   const commands = shellCommands(command);
   const topLevel = commands.length;
+  // The variables the command assigns: the environment its git commands read their aliases from.
+  const assigned = assignedValues(commands);
   // A cd or pushd before the destructive command moves the directory of the commands after it. Parentheses and pipes run a command in a
   // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
   const grouped = /[()|]/.test(command);
   let location = { dir: cwd, uncertain: false };
   for (let index = 0; index < commands.length; index += 1) {
-    const tokens = commands[index];
-    const nestedCommand = shellCommand(tokens);
-    if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
-    const label = destructiveLabel(tokens);
-    if (label) {
-      return index < topLevel
-        ? destructiveTarget(label, tokens, location)
-        : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+    for (const tokens of expandGitAliases(commands[index], assigned)) {
+      const nestedCommand = shellCommand(tokens);
+      if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
+      const label = destructiveLabel(tokens);
+      if (label) {
+        return index < topLevel
+          ? destructiveTarget(label, tokens, location)
+          : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+      }
     }
-    if (index < topLevel) location = moveLocation(location, tokens, grouped);
+    if (index < topLevel) location = moveLocation(location, commands[index], grouped);
   }
   const label = parsedDestructiveLabel(command);
   return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
@@ -1206,7 +1331,7 @@ function hasUnterminatedHeredoc(tokens, heredocs) {
   return found;
 }
 
-function parsedDestructiveLabel(command, seen = new Set()) {
+function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()) {
   if (seen.has(command)) return null;
   seen.add(command);
   const parsed = tokenizeBash(command);
@@ -1214,13 +1339,17 @@ function parsedDestructiveLabel(command, seen = new Set()) {
   const ambiguous = parsed.errors.find((e) => e.kind === 'ambiguous');
   if (ambiguous) return ambiguous.what === '<<' ? DELIMITER_LABEL : AMBIGUOUS_LABEL;
   if (hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return UNTERMINATED_LABEL;
-  for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
-    const label = destructiveLabel(words);
-    if (label) return label;
-    const nestedCommand = shellCommand(words);
-    if (nestedCommand !== null) {
-      const nestedLabel = textLabel(nestedCommand, seen);
-      if (nestedLabel) return nestedLabel;
+  const subcommands = parsedSubcommands(command, parsed.tokens, parsed.heredocs);
+  const assigned = assignedValues(subcommands, inherited);
+  for (const subcommand of subcommands) {
+    for (const words of expandGitAliases(subcommand, assigned)) {
+      const label = destructiveLabel(words);
+      if (label) return label;
+      const nestedCommand = shellCommand(words);
+      if (nestedCommand !== null) {
+        const nestedLabel = textLabel(nestedCommand, seen, assigned);
+        if (nestedLabel) return nestedLabel;
+      }
     }
   }
   return null;
