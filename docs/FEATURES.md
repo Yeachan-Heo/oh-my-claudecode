@@ -447,6 +447,7 @@ The speech engine runs without `OMC_*` variables and without credential variable
 - Modules: `src/voice/` (`speech-text.ts`, `tts.ts`, `config.ts`, `voices.ts`); CLI: `src/cli/commands/voice.ts`.
 - Hooks: the Stop path of `scripts/persistent-mode.mjs` calls `scripts/lib/voice-speak.mjs`. It adds no hook entry and loads the compiled `dist/voice` modules only while `OMC_VOICE=1`.
 - Speech needs a built `dist/` (`npx tsc -p tsconfig.build.json`).
+- Modules: `src/voice/` (`speech-text.ts`). The model variant runs `claude` with no tools, no settings, no MCP servers, in an empty directory, and kills its whole process group on timeout or on an over-long reply.
 
 ## Jev Task-Size Configuration
 

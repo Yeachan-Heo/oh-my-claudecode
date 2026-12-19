@@ -11,6 +11,10 @@
  */
 
 import { spawn } from "child_process";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { childEnv } from "../utils/windows-search.js";
 
 /** Prompt for the model variant. Text from oh-my-pi speech-rewrite.md (MIT). */
 export const SPEECH_REWRITE_PROMPT = `Rewrite coding-assistant replies as words a person would say aloud. Audience: developer listening while working; written reply remains onscreen. Narrate; NEVER dictate syntax.
@@ -28,6 +32,8 @@ Output ONLY spoken words—no Markdown, quotes, preamble, or stage directions.
 - Pure code, tables, or markup: empty reply.`;
 
 const MODEL_TIMEOUT_MS = 8000;
+/** A reply longer than this is not spoken from the model: the deterministic text is used. */
+const MODEL_OUTPUT_LIMIT = 16_000;
 
 interface Phrases {
   link: string;
@@ -180,29 +186,84 @@ function usesModelRewrite(env: NodeJS.ProcessEnv): boolean {
   return env.OMC_VOICE_REWRITE === "model";
 }
 
-/** Runs `claude -p` with the rewrite prompt. Resolves null on error, non-zero exit or timeout. */
+/**
+ * Runs `claude -p` with the rewrite prompt. Resolves null on error, non-zero exit, timeout or an over-long reply.
+ *
+ * The reply text is untrusted input (it can quote web pages or files), so the call gets the provider advisor's restriction
+ * set: no tools, no project or user settings, no slash commands, no MCP servers, plan permission mode. It runs in an empty
+ * directory, so project settings of the speaking session are not read. On POSIX the call is its own process group, and a
+ * timeout or an over-long reply kills the whole group: `claude` may be a shim whose child keeps the output pipe open.
+ */
 function rewriteWithModel(text: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<string | null> {
   return new Promise((resolve) => {
     let settled = false;
     let output = "";
+    let dir: string;
+    try {
+      dir = mkdtempSync(join(tmpdir(), "omc-speech-"));
+    } catch {
+      resolve(null);
+      return;
+    }
     const child = spawn(
       "claude",
-      ["-p", "--model", "haiku", "--no-session-persistence", "--system-prompt", SPEECH_REWRITE_PROMPT],
-      { env: { ...env, DISABLE_OMC: "1" }, stdio: ["pipe", "pipe", "ignore"] },
+      [
+        "-p",
+        "--model",
+        "haiku",
+        "--tools",
+        "",
+        "--setting-sources",
+        "",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+        "--permission-mode",
+        "plan",
+        "--strict-mcp-config",
+        "--mcp-config",
+        '{"mcpServers":{}}',
+        "--system-prompt",
+        SPEECH_REWRITE_PROMPT,
+      ],
+      {
+        cwd: dir,
+        env: childEnv({ ...env, DISABLE_OMC: "1" }),
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "ignore"],
+        windowsHide: true,
+      },
     );
+    const stop = (): void => {
+      if (process.platform !== "win32" && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          // The group has already ended.
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
+      child.stdout.destroy();
+      child.unref();
+    };
     const timer = setTimeout(() => {
-      child.kill();
+      stop();
       finish(null);
     }, timeoutMs);
     function finish(value: string | null): void {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      rmSync(dir, { recursive: true, force: true });
       resolve(value);
     }
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       output += chunk;
+      if (output.length > MODEL_OUTPUT_LIMIT) {
+        stop();
+        finish(null);
+      }
     });
     child.on("error", () => finish(null));
     child.on("close", (code) => finish(code === 0 ? output.trim() : null));

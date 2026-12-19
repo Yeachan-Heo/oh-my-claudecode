@@ -86,11 +86,22 @@ describe("speechText with OMC_VOICE_REWRITE=model", () => {
     const out = await speechText("Changed `src/a/b/c.ts`.", "en", { env: modelEnv() });
     expect(out).toBe("Spoken reply.");
     const argv = readFileSync(join(dir, "argv"), "utf8").split("\0");
-    expect(argv.slice(0, 7)).toEqual([
+    // The same restriction set as the provider advisor: no tools, no project or user settings, no slash commands, no MCP servers.
+    expect(argv).toEqual([
       "-p",
       "--model",
       "haiku",
+      "--tools",
+      "",
+      "--setting-sources",
+      "",
       "--no-session-persistence",
+      "--disable-slash-commands",
+      "--permission-mode",
+      "plan",
+      "--strict-mcp-config",
+      "--mcp-config",
+      '{"mcpServers":{}}',
       "--system-prompt",
       expect.stringContaining("Output ONLY spoken words"),
       "",
@@ -112,6 +123,40 @@ describe("speechText with OMC_VOICE_REWRITE=model", () => {
       timeoutMs: 200,
     });
     expect(out).toBe("Changed c.ts.");
+  });
+
+  it("runs claude in an empty directory, not in the caller's working directory", async () => {
+    installFakeClaude("pwd > '" + join(dir, "cwd") + "'\nprintf 'Spoken reply.\\n'");
+    await speechText("Changed `src/a/b/c.ts`.", "en", { env: modelEnv() });
+    expect(readFileSync(join(dir, "cwd"), "utf8").trim()).not.toBe(process.cwd());
+  });
+
+  it("falls back to the deterministic text when the model reply is larger than the output limit", async () => {
+    installFakeClaude("head -c 40000 /dev/zero | tr '\\0' a");
+    const out = await speechText("Changed `src/a/b/c.ts`.", "en", { env: modelEnv() });
+    expect(out).toBe("Changed c.ts.");
+  });
+
+  it("kills the whole process group, not only the shell, when claude runs past the timeout", async () => {
+    const grandchild = join(dir, "grandchild");
+    installFakeClaude(`sleep 30 & echo $! > '${grandchild}'\nwait`);
+    const out = await speechText("Changed `src/a/b/c.ts`.", "en", {
+      env: modelEnv(),
+      timeoutMs: 300,
+    });
+    expect(out).toBe("Changed c.ts.");
+    const pid = Number(readFileSync(grandchild, "utf8"));
+    const deadline = Date.now() + 3000;
+    let alive = true;
+    while (alive && Date.now() < deadline) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } catch {
+        alive = false;
+      }
+    }
+    expect(alive).toBe(false);
   });
 
   it("does not call claude by default", async () => {
