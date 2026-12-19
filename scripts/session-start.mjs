@@ -1887,6 +1887,14 @@ async function main() {
     }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
     reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);
+    // Opt-in tool pruning (OMC_TOOLPRUNE=apply): after the project has been quiet, its unused tools go to permissions.deny.
+    if (process.env.OMC_TOOLPRUNE === 'apply') {
+      try {
+        const lib = await import(pathToFileURL(join(__dirname, 'lib', 'toolprune.mjs')).href);
+        const pruneNotice = lib.applyToolPruneAtSessionStart(directory);
+        if (pruneNotice) messages.push(pruneNotice);
+      } catch { /* pruning is best-effort and must not delay SessionStart */ }
+    }
 
     // Check for version drift between components
     const driftInfo = detectVersionDrift();
