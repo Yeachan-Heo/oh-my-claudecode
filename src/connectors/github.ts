@@ -48,6 +48,8 @@ export interface IssueRef {
   owner: string;
   repo: string;
   number: number;
+  /** `pull` for a /pull/<n> URL: its review comments and reviews are read too. */
+  kind: 'issue' | 'pull';
 }
 
 const NAME_PART = /^[A-Za-z0-9_.-]+$/;
@@ -65,7 +67,7 @@ export function parseGithubIssueUrl(url: string): IssueRef | null {
   if (parts.length !== 4 || (parts[2] !== 'issues' && parts[2] !== 'pull')) return null;
   const [owner, repo, , number] = parts;
   if (!NAME_PART.test(owner) || !NAME_PART.test(repo) || !/^\d+$/.test(number)) return null;
-  return { owner, repo, number: Number(number) };
+  return { owner, repo, number: Number(number), kind: parts[2] === 'pull' ? 'pull' : 'issue' };
 }
 
 export interface IssueMetadata {
@@ -98,40 +100,86 @@ export async function issueMetadata(ref: IssueRef, env: NodeJS.ProcessEnv): Prom
   };
 }
 
-export interface ReplyComment {
+/** One item of a reply stream. `at` is its creation time (a review: its submission time). Bodies are not kept. */
+export interface ReplyItem {
+  kind: 'issue_comment' | 'review_comment' | 'review';
   id: number;
   url: string;
   author: string | null;
-  created_at: string;
-  updated_at: string;
+  at: string;
 }
 
-const COMMENT_PAGE_SIZE = 100;
-const COMMENT_MAX_PAGES = 10;
+const LIST_PAGE_SIZE = 100;
+const LIST_MAX_PAGES = 10;
 
-/** Issue comments updated at or after `since`, read page by page with GET. Comment bodies are not kept. */
-export async function commentsSince(ref: IssueRef, since: string, env: NodeJS.ProcessEnv): Promise<ReplyComment[]> {
-  const rows: ReplyComment[] = [];
-  for (let page = 1; page <= COMMENT_MAX_PAGES; page += 1) {
-    const path = `repos/${ref.owner}/${ref.repo}/issues/${ref.number}/comments?since=${encodeURIComponent(since)}&per_page=${COMMENT_PAGE_SIZE}&page=${page}`;
-    const body = await ghApiGet([path], env);
-    if (!Array.isArray(body)) throw new GhError('gh api comments response is not a list', false);
+function loginOf(item: Record<string, unknown>): string | null {
+  const user = item.user as { login?: unknown } | null | undefined;
+  return typeof user?.login === 'string' ? user.login : null;
+}
+
+/** Reads every page of a GET list. `read` maps one item to a row, or returns null to leave it out. */
+async function listPages(
+  pathFor: (page: number) => string,
+  env: NodeJS.ProcessEnv,
+  read: (item: Record<string, unknown>) => ReplyItem | null,
+): Promise<ReplyItem[]> {
+  const rows: ReplyItem[] = [];
+  for (let page = 1; page <= LIST_MAX_PAGES; page += 1) {
+    const body = await ghApiGet([pathFor(page)], env);
+    if (!Array.isArray(body)) throw new GhError('gh api list response is not a list', false);
     for (const item of body as Record<string, unknown>[]) {
-      const user = item.user as { login?: unknown } | null | undefined;
-      if (typeof item.id !== 'number' || typeof item.html_url !== 'string' || typeof item.updated_at !== 'string') {
-        throw new GhError('gh api comment has no id, URL or update time', false);
-      }
-      rows.push({
-        id: item.id,
-        url: item.html_url,
-        author: typeof user?.login === 'string' ? user.login : null,
-        created_at: String(item.created_at ?? ''),
-        updated_at: item.updated_at,
-      });
+      const row = read(item);
+      if (row) rows.push(row);
     }
-    if (body.length < COMMENT_PAGE_SIZE) return rows;
+    if (body.length < LIST_PAGE_SIZE) return rows;
   }
-  throw new GhError(`more than ${COMMENT_MAX_PAGES * COMMENT_PAGE_SIZE} comments since the cursor; move --since forward`, false);
+  throw new GhError(`gh api list has more than ${LIST_MAX_PAGES * LIST_PAGE_SIZE} items; the reply monitor stops rather than skip some`, false);
+}
+
+function readComment(kind: 'issue_comment' | 'review_comment'): (item: Record<string, unknown>) => ReplyItem {
+  return (item) => {
+    if (typeof item.id !== 'number' || typeof item.html_url !== 'string' || typeof item.created_at !== 'string') {
+      throw new GhError('gh api comment has no id, URL or creation time', false);
+    }
+    return { kind, id: item.id, url: item.html_url, author: loginOf(item), at: item.created_at };
+  };
+}
+
+/** A pending review has no submitted_at; only its author can see it, so it is left out. */
+function readReview(item: Record<string, unknown>): ReplyItem | null {
+  if (typeof item.id !== 'number' || typeof item.html_url !== 'string') {
+    throw new GhError('gh api review has no id or URL', false);
+  }
+  if (item.submitted_at === null || item.submitted_at === undefined) return null;
+  if (typeof item.submitted_at !== 'string') throw new GhError('gh api review has no submission time', false);
+  return { kind: 'review', id: item.id, url: item.html_url, author: loginOf(item), at: item.submitted_at };
+}
+
+/**
+ * The reply stream after `since`: the issue comments and, for a pull request, its review comments and reviews. Only items created
+ * after `since` are returned, each once (by kind and id), ordered by creation time. Only GET calls are made.
+ */
+export async function repliesSince(ref: IssueRef, since: string, env: NodeJS.ProcessEnv): Promise<ReplyItem[]> {
+  const repo = `repos/${ref.owner}/${ref.repo}`;
+  // The since filter of the comment lists is on the update time, a superset of the creation time, so no new item is missed.
+  const timed = `since=${encodeURIComponent(since)}&per_page=${LIST_PAGE_SIZE}`;
+  const rows = await listPages((page) => `${repo}/issues/${ref.number}/comments?${timed}&page=${page}`, env, readComment('issue_comment'));
+  if (ref.kind === 'pull') {
+    rows.push(...(await listPages((page) => `${repo}/pulls/${ref.number}/comments?${timed}&page=${page}`, env, readComment('review_comment'))));
+    // The reviews list has no since filter, so it is read whole and filtered by submission time below.
+    rows.push(...(await listPages((page) => `${repo}/pulls/${ref.number}/reviews?per_page=${LIST_PAGE_SIZE}&page=${page}`, env, readReview)));
+  }
+  const start = Date.parse(since);
+  const seen = new Set<string>();
+  return rows
+    .filter((row) => Date.parse(row.at) > start)
+    .filter((row) => {
+      const key = `${row.kind}:${row.id}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.kind.localeCompare(b.kind) || a.id - b.id);
 }
 
 export interface RepoSearchItem {

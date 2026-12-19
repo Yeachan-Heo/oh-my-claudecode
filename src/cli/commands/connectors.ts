@@ -24,7 +24,7 @@ import {
 } from '../../connectors/publish-gate.js';
 import { appendEvidenceCards, readEvidenceCards, type EvidenceCard } from '../../connectors/signal-card.js';
 import {
-  commentsSince,
+  repliesSince,
   GhError,
   issueMetadata,
   parseGithubIssueUrl,
@@ -124,7 +124,7 @@ export async function githubPublicProbe(options: {
   }
 }
 
-/** The cursor of a reply monitor: the newest updated_at it has reported, or null before the first run. */
+/** The cursor of a reply monitor: the newest creation time it has reported (a review: its submission time), or null before the first run. */
 function readCursor(file: string): string | null {
   if (!existsSync(file)) return null;
   let value: unknown;
@@ -141,8 +141,9 @@ function readCursor(file: string): string | null {
 }
 
 /**
- * Conversation comments of an issue (or of a pull request, through its /issues/<n> URL) updated after the cursor. The cursor wins over --since; --since only starts
- * the first run. The cursor moves to the newest reported comment and is saved after every run.
+ * The items created after the cursor: issue comments, and for a pull request also review comments and reviews, as one stream in
+ * creation order. The cursor wins over --since; --since only starts the first run. The cursor moves to the newest reported item
+ * and is saved after every run.
  */
 export async function githubReplyMonitor(options: {
   issueUrl: string;
@@ -154,10 +155,7 @@ export async function githubReplyMonitor(options: {
   const off = switchOffResult(env);
   if (off) return off;
   const ref = parseGithubIssueUrl(options.issueUrl);
-  if (!ref) return fail('monitor needs an https://github.com/<owner>/<repo>/issues/<n> URL');
-  if (new URL(options.issueUrl).pathname.split('/')[3] === 'pull') {
-    return fail('monitor reads issue comments only; pass the /issues/<n> URL of the same number (a pull request has conversation comments there, but its review comments and reviews are not read)');
-  }
+  if (!ref) return fail('monitor needs an https://github.com/<owner>/<repo>/issues/<n> or /pull/<n> URL');
   const cursorFile = join(connectorsRoot(env), 'cursors', `${ref.owner}__${ref.repo}__${ref.number}.json`);
   let since: string | null;
   try {
@@ -169,19 +167,15 @@ export async function githubReplyMonitor(options: {
   if (Number.isNaN(Date.parse(since))) return fail('--since must be an ISO time, for example 2026-12-01T00:00:00Z');
   const start = since;
   try {
-    const comments = await commentsSince(ref, start, env);
-    const newComments = comments.filter((comment) => Date.parse(comment.updated_at) > Date.parse(start));
-    const cursor = newComments.reduce(
-      (latest, comment) => (Date.parse(comment.updated_at) > Date.parse(latest) ? comment.updated_at : latest),
-      start,
-    );
+    const newComments = await repliesSince(ref, start, env);
+    const cursor = newComments.reduce((latest, item) => (Date.parse(item.at) > Date.parse(latest) ? item.at : latest), start);
     atomicWriteFileSync(cursorFile, `${JSON.stringify({ issue: options.issueUrl, since: cursor })}\n`);
     if (options.json) {
       return ok(`${JSON.stringify({ ok: true, issue: options.issueUrl, since: start, cursor, newComments }, null, 2)}\n`);
     }
     const lines = [
       `${newComments.length} new comment(s) since ${start}; cursor ${cursor}`,
-      ...newComments.map((comment) => `${comment.updated_at} ${comment.author ?? 'unknown'} ${comment.url}`),
+      ...newComments.map((item) => `${item.at} ${item.author ?? 'unknown'} ${item.kind} ${item.url}`),
     ];
     return ok(`${lines.join('\n')}\n`);
   } catch (error) {

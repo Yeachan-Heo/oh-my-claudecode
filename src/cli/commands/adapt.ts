@@ -132,10 +132,14 @@ function printValue(value: unknown, json: boolean | undefined): void {
 }
 
 /**
- * Run one `omc adapt` op. Returns the process exit code: 0 for a report, 2 for
- * an unknown target or op. Output goes to stdout as JSON with --json.
+ * Run one `omc adapt` op. Returns the process exit code: 0 for a report, 2 when OMC_ADAPT is not 1 (nothing is read), and
+ * 2 for an unknown target or op. Output goes to stdout as JSON with --json.
  */
 export async function adaptCommand(target: string, op: string, options: AdaptOptions = {}): Promise<number> {
+  if (process.env.OMC_ADAPT !== '1') {
+    console.error('omc adapt is off: set OMC_ADAPT=1 to read the adapter evidence.');
+    return 2;
+  }
   if (!(ADAPT_TARGETS as readonly string[]).includes(target)) {
     console.error(`Unknown adapt target '${target}'. Use one of: ${ADAPT_TARGETS.join(', ')}.`);
     return 2;

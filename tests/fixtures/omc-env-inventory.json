@@ -38,6 +38,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ADAPT",
+      "class": "public"
+    },
+    {
       "name": "OMC_ALLOW_LOOPBACK_PROXY_PORT",
       "class": "public"
     },
