@@ -295,7 +295,8 @@ describe('MCP health notice at session start (session-start.mjs)', () => {
   });
 
   afterEach(() => {
-    rmSync(root, { recursive: true, force: true });
+    // The refresh runs in a detached child that may still be finishing its write: retry while it is busy.
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   function setConfig(config: Record<string, unknown>): void {
