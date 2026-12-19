@@ -1,5 +1,5 @@
 import { createSign, generateKeyPairSync, type KeyObject } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -312,5 +312,71 @@ describe("teams gaps: health, mention switch, approval card", () => {
     const submit = directActivity({ text: undefined, value: { omcDecision: "approve" }, replyToId: "bot-msg-1" });
     const decoded = normalizeTeamsActivity(submit as never, TENANT);
     expect(decoded?.message).toMatchObject({ text: "approve", replyTo: "bot-msg-1" });
+  });
+});
+
+describe("teams attachments", () => {
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+  const PDF = Buffer.from("%PDF-1.7\n%fake\n");
+  const bot = { get: async () => "bot-token" };
+
+  async function withChannelMedia<T>(value: string | undefined, run: () => Promise<T>): Promise<T> {
+    const saved = process.env.OMC_CHANNEL_MEDIA;
+    if (value === undefined) delete process.env.OMC_CHANNEL_MEDIA;
+    else process.env.OMC_CHANNEL_MEDIA = value;
+    try {
+      return await run();
+    } finally {
+      if (saved === undefined) delete process.env.OMC_CHANNEL_MEDIA;
+      else process.env.OMC_CHANNEL_MEDIA = saved;
+    }
+  }
+
+  function attachmentRoute(inbox: string, calls: Array<{ url: string; authorization: string | undefined }>) {
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      calls.push({ url: String(url), authorization: headers.Authorization });
+      return new Response(String(url).endsWith(".pdf") ? PDF : PNG, { status: 200 });
+    }) as typeof fetch;
+    return teamsRoute({
+      appId: APP,
+      tenantId: TENANT,
+      keys: new BotKeys(jwksUrl),
+      store: new TeamsReferenceStore(join(inbox, "refs.json")),
+      attachments: { inboxDir: inbox, botToken: bot, fetchImpl },
+    });
+  }
+
+  it("saves inline images and shared files through the media classifier, with the bot token only for the service host", async () => {
+    const inbox = mkdtempSync(join(dir, "teams-inbox-"));
+    const calls: Array<{ url: string; authorization: string | undefined }> = [];
+    const body = directActivity({
+      attachments: [
+        { contentType: "image/png", contentUrl: `${SERVICE}v3/attachments/1/views/original`, name: "shot.png" },
+        {
+          contentType: "application/vnd.microsoft.teams.file.download.info",
+          name: "notes.pdf",
+          content: { downloadUrl: "https://contoso.sharepoint.example/notes.pdf", fileType: "pdf" },
+        },
+        { contentType: "text/html", content: "<p>not a file</p>" },
+      ],
+    });
+    const messages = await withChannelMedia("1", async () => (await attachmentRoute(inbox, calls).parse(JSON.stringify(body))) as InboundMessage[]);
+    expect(messages.map((message) => message.text)).toEqual([
+      `hello bot [attachment: ${join(inbox, "act-1", "shot.png")}] [attachment: ${join(inbox, "act-1", "notes.pdf")}]`,
+    ]);
+    expect(calls.map((call) => call.authorization)).toEqual(["Bearer bot-token", undefined]);
+    expect(readFileSync(join(inbox, "act-1", "shot.png"))).toEqual(PNG);
+  });
+
+  it("fetches nothing and keeps the plain text when OMC_CHANNEL_MEDIA is off", async () => {
+    const inbox = mkdtempSync(join(dir, "teams-off-"));
+    const calls: Array<{ url: string; authorization: string | undefined }> = [];
+    const body = directActivity({
+      attachments: [{ contentType: "image/png", contentUrl: `${SERVICE}v3/attachments/2/views/original`, name: "off.png" }],
+    });
+    const messages = await withChannelMedia(undefined, async () => (await attachmentRoute(inbox, calls).parse(JSON.stringify(body))) as InboundMessage[]);
+    expect(messages.map((message) => message.text)).toEqual(["hello bot"]);
+    expect(calls).toHaveLength(0);
   });
 });
