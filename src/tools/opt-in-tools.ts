@@ -22,6 +22,9 @@ import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { xReadTools } from './x-read-tools.js';
 import { mediaFrameTool } from './media-tools.js';
+import { documentTools } from './document-tools.js';
+import { getCustomTools } from './custom/state.js';
+import { customToolsReloadTool } from './custom/reload-tool.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -43,6 +46,8 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
   [TOOL_CATEGORIES.X]: 'x: x_read reads an X post, profile or search through the xAI API.',
+  [TOOL_CATEGORIES.CUSTOM]: 'custom: tools defined by the user in the custom tools directories.',
+  [TOOL_CATEGORIES.DOCUMENT]: 'document: document_read reads the text of docx, xlsx and pptx files.',
 };
 
 /**
@@ -93,7 +98,21 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     // The media group is not named in OMC_ENABLE_TOOLS: its tool follows the media switch of the prompt hook.
     ...(env.OMC_MEDIA_UNDERSTANDING === '1' ? tagCategory([mediaFrameTool], TOOL_CATEGORIES.MEDIA) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.DOCUMENT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(documentTools as unknown as ToolDef[], TOOL_CATEGORIES.DOCUMENT)
+      : []),
   ];
+}
+
+/**
+ * Tools of the custom group: custom_tools_reload and the custom tools loaded by the standalone server. The group is served by
+ * the standalone registry only (tool-registry.ts buildAllTools). Only the standalone server configures the custom tool source
+ * (standalone-server.ts main), so the in-process server (omc-tools-server.ts) and the SDK aggregate (tools/index.ts) leave it out.
+ */
+export function buildCustomTools(env: OptInEnv = process.env): ToolDef[] {
+  return isToolGroupEnabled(TOOL_CATEGORIES.CUSTOM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+    ? tagCategory([customToolsReloadTool, ...getCustomTools()], TOOL_CATEGORIES.CUSTOM)
+    : [];
 }
 
 /**

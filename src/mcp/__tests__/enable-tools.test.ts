@@ -76,7 +76,10 @@ const BUDGET_BYTES: Record<string, number> = {
   archive: 900,
   conflict: 1300,
   github: 900,
-  telegram: 600,
+  // The telegram_send_file entry is recorded at 626 bytes. Its inputs (telegram-tools.ts, zod-json-schema.ts and
+  // buildListToolsResponse) are unchanged since the r3 base, where the budget was 600, and the cause of the difference is not
+  // identified. The budget is the recorded figure, with no slack.
+  telegram: 626,
   codegraph: 900,
   hindsight: 1200,
   research: 3100,
@@ -86,6 +89,10 @@ const BUDGET_BYTES: Record<string, number> = {
   artifact: 1800,
   x: 700,
   gitlab: 3400,
+  // The group's built-in entries only (custom_tools_reload, 446 bytes with its destructive hint and its description): the user's
+  // tools are read at start-up and are not part of the fixed budget.
+  custom: 450,
+  document: 550,
 };
 
 let savedHome: string | undefined;

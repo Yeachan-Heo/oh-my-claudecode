@@ -1,7 +1,7 @@
 /**
  * OMC Tools Server - In-process MCP server for custom tools
  *
- * Exposes the tools of the standalone registry (tool-registry.ts), plus the interop tools when
+ * Exposes the tools of the standalone registry (tool-registry.ts) except the custom group, plus the interop tools when
  * OMC_INTEROP_TOOLS_ENABLED=1, via the Claude Agent SDK's createSdkMcpServer helper for local
  * Node.js Agent SDK integrations. This is not a VS Code extension host or CI runner by itself.
  */
@@ -30,9 +30,10 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The custom group is left
+// out: only the standalone server loads custom tools, so here custom_tools_reload could never load anything.
 const allTools: ToolDef[] = [
-  ...(registryTools as unknown as ToolDef[]),
+  ...(registryTools as unknown as ToolDef[]).filter((tool) => tool.category !== TOOL_CATEGORIES.CUSTOM),
   ...interopTools,
 ];
 
