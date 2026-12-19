@@ -28,6 +28,9 @@ import { statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
+import { hardenWindowsExeSearch } from "../../../scripts/lib/windows-search.mjs";
+
+hardenWindowsExeSearch();
 
 const LOCK_WAIT_MS = 10_000;
 const LOCK_RETRY_MS = 80;

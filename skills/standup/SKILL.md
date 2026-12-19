@@ -28,8 +28,13 @@ room. Real git work happens afterwards, through `ultragoal` or `execute`.
 Resolve the script path once and paste the absolute path into every brief:
 
 ```bash
-echo "${CLAUDE_SKILL_DIR}/standup.mjs"
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/standup" "${OMC_PLUGIN_ROOT:-}/skills/standup"; do [ -f "$H/scripts/standup.mjs" ] && break; H=; done
+echo "$H/scripts/standup.mjs"
 ```
+
+The first candidate is the skill directory when the host substitutes it. Marketplace
+installs keep this body as a file, where it does not, so the lookup falls back to the
+plugin root.
 
 Spawned agents do not inherit `CLAUDE_SKILL_DIR`, so the absolute path must go
 into each brief.

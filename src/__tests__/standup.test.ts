@@ -16,8 +16,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const STANDUP = join(REPO_ROOT, 'skills', 'standup', 'standup.mjs');
-const STANDUP_ENTRY = join(REPO_ROOT, 'skills', 'standup', 'scripts', 'standup.mjs');
+const STANDUP = join(REPO_ROOT, 'skills', 'standup', 'scripts', 'standup.mjs');
 const SKILL_MD = join(REPO_ROOT, 'skills', 'standup', 'SKILL.md');
 const AGENT_BRIEF = join(REPO_ROOT, 'skills', 'standup', 'agent-brief.md');
 const posixIt = process.platform === 'win32' ? it.skip : it;
@@ -286,9 +285,9 @@ describe('standup entry point: Windows executable search', () => {
   // The script runs git and gh with the room's working tree as cwd, so it must harden the search
   // before its first spawn. It lives under scripts/ so the repo-wide entry point test covers it.
   it('lives in skills/standup/scripts and hardens the executable search before the first spawn', () => {
-    expect(existsSync(STANDUP_ENTRY)).toBe(true);
-    const source = readFileSync(STANDUP_ENTRY, 'utf8');
-    expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from '\.\.\/\.\.\/\.\.\/scripts\/lib\/windows-search\.mjs';$/m);
+    expect(existsSync(STANDUP)).toBe(true);
+    const source = readFileSync(STANDUP, 'utf8');
+    expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from ["']\.\.\/\.\.\/\.\.\/scripts\/lib\/windows-search\.mjs["'];$/m);
     expect(source).toMatch(/^hardenWindowsExeSearch\(\);$/m);
     expect(source.indexOf('hardenWindowsExeSearch();')).toBeLessThan(source.indexOf('execFileSync('));
   });
