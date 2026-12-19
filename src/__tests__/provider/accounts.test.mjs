@@ -159,6 +159,13 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
     expect(readState(f.dir).globalPin).toBeUndefined();
   });
 
+  it('a strict pin whose account is only avoided after an infra failure (no bench) writes no pinned_exhausted row', () => {
+    const f = fixture(join(tmp.dir, 'strict-avoid'));
+    accounts.pin(f.profile, f.env, { session: 's1', account: 'b', strict: true, now: T0 });
+    expect(accounts.select(f.profile, f.env, { session: 's1', avoid: ['b'], now: T0 })).toEqual({ ok: false, reason: 'pinned_exhausted', resetAt: null, account: 'b' });
+    expect(readJournal(f.dir).filter((r) => r.reason === 'pinned_exhausted')).toEqual([]);
+  });
+
   it('a repeated markFailure with the same reason and reset writes one journal row', () => {
     const f = fixture(join(tmp.dir, 'dedupe'));
     for (let i = 0; i < 13; i += 1) {

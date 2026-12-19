@@ -474,6 +474,9 @@ function checkFallback(profile, name, profiles) {
     throw new ProfileError('bad_field', `provider profile field ${field}: expected the name of another defined profile`);
   }
   const target = profiles[fallback];
+  if (!isPlain(target) || !isPlain(target.accountPool) || target.accountPool.enabled !== true) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile needs accountPool.enabled true`);
+  }
   const other = isPlain(target) && isPlain(target.accountPool) ? target.accountPool.fallbackProfile : undefined;
   if (other !== undefined && other !== null) {
     throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile must not have a fallback of its own`);

@@ -329,7 +329,8 @@ const exhaustedOf = (pick) => ({ ok: false, reason: pick.strict ? 'pinned_exhaus
 // A strict pin with no free account writes one pinned_exhausted row per reset of its account: the repeats of the same reset
 // find the mark on the pin and write nothing, so 13 parallel requests leave one row.
 function strictExhaustion(at, { session, model, pick }) {
-  if (pick.strict !== true || pick.holder.exhausted === pick.resetAt) return [];
+  // No reset means no bench: the pin's account was only avoided after an infra failure, so there is nothing to journal.
+  if (pick.strict !== true || pick.resetAt === null || pick.holder.exhausted === pick.resetAt) return [];
   pick.holder.exhausted = pick.resetAt;
   return [journalRow(at, { session, from: pick.nearest, to: null, model, reason: 'pinned_exhausted', reset: pick.resetAt, source: 'select' })];
 }

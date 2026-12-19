@@ -215,6 +215,11 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     expect(codeOf(() => profile.loadProfile(env))).toMatchObject({ code: 'bad_field', exit: 2 });
   });
 
+  it('a fallbackProfile that names a profile with the account pool off is a bad_field error', () => {
+    const env = withFallback(join(tmp.dir, 'fallback-target-off'), { enabled: true, fallbackProfile: 'backup' }, { enabled: false });
+    expect(codeOf(() => profile.loadProfile(env))).toMatchObject({ code: 'bad_field', exit: 2 });
+  });
+
   it('a fallback profile that has a fallback of its own is a bad_field error (no chains)', () => {
     const env = withFallback(join(tmp.dir, 'fallback-chain'), { enabled: true, fallbackProfile: 'backup' }, { enabled: true, fallbackProfile: 'acme' });
     expect(codeOf(() => profile.loadProfile(env))).toMatchObject({ code: 'bad_field', exit: 2 });
