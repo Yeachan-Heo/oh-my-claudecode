@@ -124,7 +124,7 @@ describe('event journal of the task lists', () => {
     expect(recordNames(c)).toEqual(['000000000001.json']);
     const record = recordOf(c, 1);
     expect(record.op).toBe('done');
-    expect(record.items.map((item) => item.status)).toEqual(['completed', 'pending']);
+    expect(record.items.map((item) => item.status)).toEqual(['completed', 'in_progress']);
   }, CASE_MS);
 
   it('writes nothing while OMC_TASK_JOURNAL is not 1', async () => {
