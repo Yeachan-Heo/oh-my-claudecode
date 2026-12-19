@@ -1,9 +1,10 @@
 import { execFileSync } from 'child_process';
 import { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'fs';
+import { open, type FileHandle } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { deflateRawSync, gzipSync } from 'zlib';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { archiveTools } from '../archive-tools.js';
 
 const REPO_ROOT = join(import.meta.dirname, '../../..');
@@ -225,6 +226,21 @@ function buildTar(specs: TarSpec[]): Buffer {
 async function readTool(args: { path: string; entry?: string; offset?: number; limit?: number }) {
   const result = await archiveRead.handler(args);
   return { text: result.content.map((part) => part.text).join('\n'), isError: result.isError === true };
+}
+
+/** Runs `run` and returns the byte count of each read on a file handle, in call order. */
+async function recordFileReads<T>(path: string, run: () => Promise<T>): Promise<{ result: T; reads: number[] }> {
+  const probe = await open(path, 'r');
+  const handlePrototype = Object.getPrototypeOf(probe) as FileHandle;
+  await probe.close();
+  const spy = vi.spyOn(handlePrototype, 'read');
+  try {
+    const result = await run();
+    const outcomes = await Promise.all(spy.mock.results.map((outcome) => outcome.value as Promise<{ bytesRead: number }>));
+    return { result, reads: outcomes.map((outcome) => outcome.bytesRead) };
+  } finally {
+    spy.mockRestore();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +527,59 @@ describe('archive_read on tar and tar.gz archives', () => {
     expect(listing.text).toContain('kept.txt');
     expect(listing.text).not.toContain('pax_global_header');
   });
+
+  it('refuses a tar whose header is cut short, with the truncated tar error', async () => {
+    const full = buildTar([
+      { name: 'a.txt', data: 'a\n' },
+      { name: 'b.txt', data: 'b\n' },
+    ]);
+    // The second header starts after the first entry's header and data; the file ends 100 bytes into it.
+    const cut = writeArchive('cut-header.tar', full.subarray(0, 1024 + 100));
+    const result = await readTool({ path: cut });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/Truncated tar entry/);
+  });
+
+  it('refuses a tar whose entry body is cut short, with the truncated tar error', async () => {
+    const full = buildTar([{ name: 'a.txt', data: 'x'.repeat(2000) }]);
+    const cut = writeArchive('cut-body.tar', full.subarray(0, 512 + 1000));
+    const result = await readTool({ path: cut });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/Truncated tar entry/);
+  });
+
+  it('reads one entry of a plain tar over 64 MB without reading the bodies of the other entries', async () => {
+    const target = 'target\n';
+    const tar = writeArchive(
+      'large-plain.tar',
+      buildTar([
+        { name: 'filler.bin', data: '\0'.repeat(66 * 1024 * 1024) },
+        { name: 'target.txt', data: target },
+      ]),
+    );
+    const { result, reads } = await recordFileReads(tar, () => readTool({ path: tar, entry: 'target.txt' }));
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('target');
+    // The reads are the 512-byte headers and the entry's own bytes. Nothing of the 66 MB filler is read.
+    expect(reads.reduce((sum, count) => sum + count, 0)).toBeGreaterThanOrEqual(target.length);
+    expect(Math.max(...reads)).toBeLessThanOrEqual(512);
+  }, 60_000);
+
+  it('lists a plain tar over 64 MB and keeps the entry after a large one', async () => {
+    const tar = writeArchive(
+      'large-listed.tar',
+      buildTar([
+        { name: 'filler.bin', data: '\0'.repeat(66 * 1024 * 1024) },
+        { name: 'after.txt', data: 'after\n' },
+      ]),
+    );
+    const listing = await readTool({ path: tar });
+    expect(listing.isError).toBe(false);
+    expect(listing.text).toContain('after.txt');
+    const after = await readTool({ path: tar, entry: 'after.txt' });
+    expect(after.isError).toBe(false);
+    expect(after.text).toContain('after');
+  }, 60_000);
 });
 
 // ---------------------------------------------------------------------------
