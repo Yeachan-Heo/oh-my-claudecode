@@ -35,6 +35,27 @@ describe('detectAiComments', () => {
     expect(detectAiComments('a.py', 'msg = "see #1" # AI!\n')).toEqual([expect.objectContaining({ line: 1, kind: 'action' })]);
   });
 
+  it('finds the comment after a marker that is not its start: a flag, a decrement, a division or a colour before it', () => {
+    expect(detectAiComments('a.sh', 'docker run --rm img  # AI! pin the version')).toEqual([
+      { file: 'a.sh', line: 1, text: 'AI! pin the version', kind: 'action' },
+    ]);
+    expect(detectAiComments('a.js', 'n--; // AI! check underflow')).toEqual([
+      { file: 'a.js', line: 1, text: 'AI! check underflow', kind: 'action' },
+    ]);
+    expect(detectAiComments('a.py', 'half = n // 2  # AI! why floor?')).toEqual([
+      { file: 'a.py', line: 1, text: 'AI! why floor?', kind: 'action' },
+    ]);
+    expect(detectAiComments('a.scss', 'color: #fff; // AI! use token')).toEqual([
+      { file: 'a.scss', line: 1, text: 'AI! use token', kind: 'action' },
+    ]);
+  });
+
+  it('finds the comment after a lifetime that opens a quote that never closes on the line', () => {
+    expect(detectAiComments('a.rs', "fn f<'a>(x: &'a str) -> &'a str { // AI! x")).toEqual([
+      { file: 'a.rs', line: 1, text: 'AI! x', kind: 'action' },
+    ]);
+  });
+
   it('finds no comment in Markdown or plain text, where a heading is not a comment', () => {
     expect(detectAiComments('README.md', '# What is AI?\n')).toEqual([]);
     expect(detectAiComments('notes.txt', '// AI! do x\n')).toEqual([]);

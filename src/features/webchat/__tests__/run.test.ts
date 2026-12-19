@@ -186,6 +186,16 @@ describe('omc webchat run', () => {
     }
   });
 
+  it('stops at the next poll once its input is closed (Ctrl-C on a terminal closes it)', async () => {
+    const readClipboard = vi.fn(() => '');
+    const io = fakeIo({ readClipboard, closed: () => true });
+
+    await runWebchatLoop(root, io, { intervalMs: 1, maxPolls: 3 });
+
+    expect(readClipboard).toHaveBeenCalledTimes(1);
+    expect(io.log).toHaveBeenCalledWith('Input closed; stopped.');
+  });
+
   it('never asks for confirmation for text without a valid block', async () => {
     const nextLine = vi.fn(async () => '');
     const io = fakeIo({ readClipboard: () => 'hello there', nextLine });

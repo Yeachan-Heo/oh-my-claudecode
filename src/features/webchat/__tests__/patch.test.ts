@@ -80,6 +80,11 @@ describe('parseWebchatBlocks', () => {
     expect(parseWebchatBlocks(`**Usage**\n\`\`\`bash\nnpm test\n\`\`\`\n`)).toEqual([]);
   });
 
+  it('does not take a prose line that ends with a period, or an ellipsis, for a file path', () => {
+    expect(parseWebchatBlocks(`Example.\n${FENCE}bash\nnpm test\n${FENCE}\n`)).toEqual([]);
+    expect(parseWebchatBlocks(`...\n${FENCE}bash\nnpm test\n${FENCE}\n`)).toEqual([]);
+  });
+
   it('takes a bare name as a path only when that file exists in the repository', () => {
     const text = `Makefile\n${FENCE}\nall:\n${FENCE}\n`;
 

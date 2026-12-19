@@ -364,6 +364,24 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     const w1 = require('../../../scripts/provider/lib/advisor-input.cjs').verifyPath('.credentials.json', TMP);
     check(w1.refusal && w1.refusal.includes('credential pattern'), js(w1));
   });
+  it('(K11p) verifyPath with the posix path API refuses a key file or a protected component whatever its case, and a name with trailing dots', () => {
+    const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const k11 = join(TMP, 'k11p');
+    mkdirSync(join(k11, 'certs'), { recursive: true });
+    mkdirSync(join(k11, '.Git'));
+    mkdirSync(join(k11, '.git.'));
+    writeFileSync(join(k11, 'certs', 'Root.PEM'), 'x');
+    writeFileSync(join(k11, '.ENV'), 'x');
+    writeFileSync(join(k11, 'ID_RSA'), 'x');
+    writeFileSync(join(k11, '.Git', 'config'), 'x');
+    writeFileSync(join(k11, '.git.', 'config'), 'x');
+    const refusal = (raw) => inputLib.verifyPath(raw, k11).refusal ?? '';
+    check(/key file/.test(refusal('certs/Root.PEM')), js(refusal('certs/Root.PEM')));
+    check(/key file/.test(refusal('.ENV')), js(refusal('.ENV')));
+    check(/key file/.test(refusal('ID_RSA')), js(refusal('ID_RSA')));
+    check(/component/.test(refusal('.Git/config')), js(refusal('.Git/config')));
+    check(/component/.test(refusal('.git./config')), js(refusal('.git./config')));
+  });
   it('(K11w) verifyPath with the Windows separators: a path under the worktree is read; a protected component, a key file or a path outside is refused', () => {
     const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
     const win = require('node:path').win32;

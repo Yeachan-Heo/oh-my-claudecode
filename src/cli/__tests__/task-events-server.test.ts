@@ -122,16 +122,17 @@ describe('omc tasks events serve', () => {
   it('listens on loopback only, on the port it was given', async () => {
     expect(server.port).toBeGreaterThan(0);
     expect(server.host).toBe('127.0.0.1');
-    // The socket itself is checked: a non-loopback address of this machine must refuse the connection.
-    const other = Object.values(networkInterfaces()).flat().find((i) => i?.family === 'IPv4' && !i.internal);
-    if (other) {
-      await expect(
-        new Promise((resolve, reject) => {
-          const probe = connect(server.port, other.address, () => { probe.destroy(); resolve('connected'); });
-          probe.on('error', (error) => reject(error));
-        }),
-      ).rejects.toMatchObject({ code: 'ECONNREFUSED' });
-    }
+    // The socket itself is checked, always: an address this machine has outside loopback is preferred, else 127.0.0.2, which Linux and
+    // Windows route to loopback. Either must refuse the connection; a probe that does not answer within 2 seconds fails the test.
+    const other = Object.values(networkInterfaces()).flat().find((i) => i?.family === 'IPv4' && !i.internal)?.address ?? '127.0.0.2';
+    await expect(
+      new Promise((resolve, reject) => {
+        const probe = connect({ port: server.port, host: other });
+        probe.setTimeout(2000, () => { probe.destroy(); reject(new Error('probe timed out')); });
+        probe.on('connect', () => { probe.destroy(); resolve('connected'); });
+        probe.on('error', (error) => reject(error));
+      }),
+    ).rejects.toMatchObject({ code: 'ECONNREFUSED' });
   });
 
   it('answers an invalid request target with 400, and keeps serving the next request', async () => {

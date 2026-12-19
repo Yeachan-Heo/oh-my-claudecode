@@ -4,10 +4,10 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { Notification } from '@modelcontextprotocol/sdk/types.js';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { join, sep } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CHANNEL_CONTENT_MAX_BYTES,
   createChannelServer,
@@ -15,7 +15,39 @@ import {
   runChannelServer,
 } from '../channel-server.js';
 
+// A rename of the test can be made to fail, as a locked file or a read-only directory would.
+const fault = vi.hoisted(() => ({
+  rename: (_from: string, _to: string): NodeJS.ErrnoException | null => null,
+}));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    renameSync: (from: string, to: string) => {
+      const error = fault.rename(String(from), String(to));
+      if (error) throw error;
+      return actual.renameSync(from, to);
+    },
+  };
+});
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+// A pid no process has (above the largest pid Linux and macOS hand out): its claim is stranded.
+const NO_PROCESS = 99999999;
+
+function errno(code: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`${code}: test`), { code });
+}
+
+/** A server whose send stays pending until the test resolves it; connect succeeds. */
+function pendingServer() {
+  const sent: Array<() => void> = [];
+  const server = {
+    connect: async () => undefined,
+    notification: () => new Promise<void>((resolve) => sent.push(resolve)),
+  } as unknown as Server;
+  return { server, sent };
+}
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -36,6 +68,7 @@ describe('omc-channel server', () => {
   });
 
   afterEach(() => {
+    fault.rename = () => null;
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -202,4 +235,74 @@ describe('omc-channel server', () => {
     expect(received).toHaveLength(1);
     expect(existsSync(join(inbox, 'b.json'))).toBe(true);
   });
+
+  it('keeps delivering the inbox when a stranded claim cannot be put back', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, `bad.json.${NO_PROCESS}-0123456789ab.claim`), JSON.stringify({ content: 'stuck', meta: { kind: 'note' } }));
+    writeFileSync(join(inbox, 'good.json'), JSON.stringify({ content: 'fine', meta: { kind: 'note' } }));
+    fault.rename = (from, to) => (from.includes('.claim') && to.endsWith('bad.json') ? errno('EBUSY') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+    expect((received[0].params as { content: string }).content).toBe('fine');
+  });
+
+  it('releases a claim whose pid is alive when the claim is older than the stale bound', async () => {
+    const { server, received } = await connect();
+    const claim = join(inbox, `old.json.${process.pid}-0123456789ab.claim`);
+    writeFileSync(claim, JSON.stringify({ content: 'left by a recycled pid', meta: { kind: 'note' } }));
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(claim, old, old);
+
+    await deliverChannelInbox(server, inbox);
+    await waitFor(() => received.length === 1);
+
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['old.json']);
+  });
+
+  it('does not send an entry again when it was delivered but its move to done/ fails', async () => {
+    const { server, received } = await connect();
+    writeFileSync(join(inbox, 'd.json'), JSON.stringify({ content: 'once', meta: { kind: 'note' } }));
+    fault.rename = (from, to) => (from.includes('.claim') && to.includes(`${sep}done${sep}`) ? errno('EACCES') : null);
+
+    expect(await deliverChannelInbox(server, inbox)).toBe(1);
+    await waitFor(() => received.length === 1);
+
+    expect(readdirSync(inbox).filter((name) => name.includes('.claim'))).toEqual([]);
+    expect(await deliverChannelInbox(server, inbox)).toBe(0);
+  });
+
+  it('waits for a send in flight to end when shutdown starts, and does not end the server before', async () => {
+    const { server, sent } = pendingServer();
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'in flight', meta: { kind: 'note' } }));
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    await waitFor(() => sent.length === 1);
+
+    processRef.stdin.emit('end');
+    let ended = false;
+    void stopped.then(() => {
+      ended = true;
+    });
+    await sleep(300);
+    expect(ended).toBe(false);
+
+    sent[0]();
+    await expect(stopped).resolves.toBe('stdin end');
+    expect(readdirSync(join(inbox, 'done'))).toEqual(['a.json']);
+  });
+
+  it('ends the server after the 2 second cap when a send in flight never ends', async () => {
+    const { server } = pendingServer();
+    writeFileSync(join(inbox, 'a.json'), JSON.stringify({ content: 'stuck', meta: { kind: 'note' } }));
+    const processRef = Object.assign(new EventEmitter(), { stdin: new EventEmitter() });
+    const stopped = runChannelServer({ server, transport: {} as never, inboxDir: inbox, pollIntervalMs: 10, processRef });
+    await sleep(50);
+
+    const started = Date.now();
+    processRef.stdin.emit('end');
+    await expect(stopped).resolves.toBe('stdin end');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1900);
+    expect(readdirSync(inbox).some((name) => name.includes('.claim'))).toBe(true);
+  }, 10_000);
 });

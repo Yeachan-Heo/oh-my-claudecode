@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -160,6 +160,28 @@ describe('omc tasks events', () => {
     } finally {
       await new Promise<void>((resolve) => blocker.close(() => resolve()));
     }
+  });
+});
+
+describe('omc tasks events export with an unreadable record in the middle of the journal', () => {
+  const holeLogs = () => join(TMP, 'hole-logs');
+
+  beforeAll(() => {
+    for (let n = 1; n <= 3; n += 1) {
+      L.recordListCall(
+        { session_id: 'hole-session', tool_name: LIST_TOOL, tool_input: { items: Array.from({ length: n }, (_, i) => ({ content: `task ${i + 1}`, status: 'pending' })) }, tool_use_id: `hole-${n}` },
+        env({ OMC_TASK_LIST_LOG_DIR: holeLogs(), OMC_TASK_JOURNAL_RETAIN_ROWS: '0', OMC_TASK_JOURNAL_RETAIN_DAYS: '0' }),
+      );
+    }
+    writeFileSync(join(holeLogs(), 'journal', '000000000002.json'), 'not json');
+  });
+
+  it('refuses the export with code 2 and writes no file, so a short journal is never handed over as whole', async () => {
+    const result = await tasksCommand(['events', 'export', 'hole.jsonl'], { cwd: CWD, processEnv: env({ OMC_TASK_LIST_LOG_DIR: holeLogs() }) });
+
+    expect(result.code).toBe(2);
+    expect(JSON.parse(result.stderr ?? '')).toEqual({ code: 'events_journal_hole', seq: 2 });
+    expect(existsSync(join(CWD, 'hole.jsonl'))).toBe(false);
   });
 });
 

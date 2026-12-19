@@ -18,6 +18,7 @@ describe('channel inbox writer', () => {
   it('writes a private entry with the trigger as meta and leaves no temporary file', () => {
     const ok = deliverToChannelInbox(omcRoot, {
       prompt: 'add retry',
+      origin: 'uncommitted',
       trigger: { file: 'a.py', line: 3, text: 'add retry AI!', kind: 'action' },
     });
 
@@ -29,7 +30,7 @@ describe('channel inbox writer', () => {
     expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
     expect(JSON.parse(readFileSync(join(dir, name), 'utf8'))).toEqual({
       content: 'add retry',
-      meta: { kind: 'action', file: 'a.py', line: 3 },
+      meta: { kind: 'action', file: 'a.py', line: 3, origin: 'uncommitted' },
     });
   });
 });

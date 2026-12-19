@@ -2,9 +2,20 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { channelInboxDir, deliverToChannelInbox } from '../channel-inbox.js';
 import { deliverToTmuxPane, startAiCommentWatch } from '../watch.js';
+
+// Every spawnSync of the process is recorded, so a test can count the git processes a file costs.
+const spawned = vi.hoisted(() => [] as string[][]);
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  const recording = (command: string, args?: readonly string[], options?: object) => {
+    spawned.push([command, ...(args ?? [])]);
+    return actual.spawnSync(command, args as string[], options as object);
+  };
+  return { ...actual, spawnSync: recording as unknown as typeof actual.spawnSync };
+});
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -28,7 +39,9 @@ describe('startAiCommentWatch with a tmux sink', () => {
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     tmuxLog = join(dir, 'tmux.log');
-    writeFileSync(join(bin, 'tmux'), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${tmuxLog}"\n`);
+    // display-message answers with the command the pane runs (pane-command); every other call is logged as typed input.
+    writeFileSync(join(bin, 'tmux'), `#!/bin/sh\nif [ "$1" = display-message ]; then cat "${dir}/pane-command"; exit 0; fi\nprintf '%s\\n' "$*" >> "${tmuxLog}"\n`);
+    writeFileSync(join(dir, 'pane-command'), 'node\n');
     chmodSync(join(bin, 'tmux'), 0o755);
     previousPath = process.env.PATH;
     process.env.PATH = `${bin}:${previousPath ?? ''}`;
@@ -128,6 +141,100 @@ describe('startAiCommentWatch with a tmux sink', () => {
     } finally {
       watch.close();
     }
+  });
+
+  const commit = (message: string) => {
+    execFileSync('git', ['add', '-A'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', message], { cwd: repo });
+  };
+  const sentLiterals = () => sentLines().filter((line) => line.includes('send-keys -t %9 -l'));
+
+  it('sends a comment in a file that appears with its directory, even when the file exists before the watch of the directory starts', async () => {
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      // One step: the directory and its file exist before the watcher gets the event for the directory.
+      mkdirSync(join(repo, 'sub'));
+      writeFileSync(join(repo, 'sub', 'a.py'), '# add retry AI!\n');
+      await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
+
+      expect(sentLiterals()[0]).toContain('add retry');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not send a comment on a line that a commit brought in, by default', async () => {
+    writeFileSync(join(repo, 'a.py'), '# AI! pulled\n');
+    commit('pulled');
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      // Same text: the file is written again, but the line is the one HEAD holds.
+      writeFileSync(join(repo, 'a.py'), '# AI! pulled\n');
+      await sleep(400);
+      expect(sentLines()).toEqual([]);
+
+      // A line the user adds is uncommitted: only that comment is sent, and the committed one is not shown as a request.
+      writeFileSync(join(repo, 'a.py'), '# AI! pulled\n# AI! fresh\n');
+      await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
+      expect(sentLiterals()).toHaveLength(1);
+      expect(sentLiterals()[0]).toContain('█# AI! fresh');
+      expect(sentLiterals()[0]).not.toContain('█# AI! pulled');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('sends a comment on a line that a commit brought in when includeCommitted is set', async () => {
+    writeFileSync(join(repo, 'a.py'), '# AI! pulled\n');
+    commit('pulled');
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      includeCommitted: true,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      writeFileSync(join(repo, 'a.py'), '# AI! pulled\n');
+      await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
+      expect(sentLiterals()[0]).toContain('█# AI! pulled');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('runs no git process for a file that holds no comment', async () => {
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      spawned.length = 0;
+      writeFileSync(join(repo, 'notes.py'), 'x = 1\n');
+      await sleep(400);
+      expect(spawned.filter(([command]) => command === 'git')).toEqual([]);
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not type into a pane that runs a shell', () => {
+    writeFileSync(join(dir, 'pane-command'), 'bash\n');
+
+    expect(deliverToTmuxPane('%9', '# AI! x')).toBe(false);
+    expect(sentLines()).toEqual([]);
   });
 });
 
