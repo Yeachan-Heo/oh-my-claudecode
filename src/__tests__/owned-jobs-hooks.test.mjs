@@ -1,3 +1,4 @@
+/* global process */
 /**
  * Background jobs of a subagent (OMC_BG_JOBS_GATE=1), end to end through the hooks as Claude Code runs them: the PreToolUse hook
  * (scripts/pre-tool-enforcer.mjs) records a run_in_background call of the agent, the SubagentStart and SubagentStop hooks
