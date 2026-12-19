@@ -109,6 +109,7 @@ describe("escalate: state and commands", () => {
     expect(entry.closed_at).toBeNull();
     expect(entry.reescalation_count).toBe(0);
     expect(typeof entry.created_at).toBe("string");
+    expect(entry.last_escalated_at).toBe(entry.created_at);
     expect(entry.message).toBe("x");
 
     logged = [];
@@ -177,6 +178,16 @@ describe("escalate: severity routing", () => {
     expect(sent.message).toContain("omc escalate ack");
   });
 
+  it("a route that names only telegram does not send to the configured webhook", async () => {
+    writeConfig({ routes: { high: ["inbox", "telegram"] } });
+    const { esc, cli } = await load();
+
+    expect(await run(cli, ["-s", "high", "y"])).toBe(0);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(readStore(esc.escalationStorePath())[0].severity).toBe("HIGH");
+  });
+
   it("OMC_NOTIFY=0 keeps the entry and sends nothing", async () => {
     writeConfig({ routes: { high: ["inbox", "webhook"] } });
     process.env.OMC_NOTIFY = "0";
@@ -190,7 +201,7 @@ describe("escalate: severity routing", () => {
 });
 
 describe("escalate: stale re-escalation", () => {
-  it("raises an old unacked entry to HIGH, then CRITICAL, and stops at the limit of two", async () => {
+  it("raises an old unacked entry to HIGH, and a second run at once does not raise it again", async () => {
     writeConfig({ routes: { high: ["inbox", "webhook"] } });
     const { esc, cli } = await load();
     const file = esc.escalationStorePath();
@@ -203,6 +214,7 @@ describe("escalate: stale re-escalation", () => {
         source: "test",
         message: "old",
         created_at: aged(5),
+        last_escalated_at: aged(5),
         acked_at: null,
         reescalation_count: 0,
         closed_at: null,
@@ -213,13 +225,45 @@ describe("escalate: stale re-escalation", () => {
     expect(readStore(file)[0]).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    writeStore(file, [{ ...readStore(file)[0], created_at: aged(10) }]);
+    // The raise just happened: the next run measures from it and finds nothing stale.
     expect(await run(cli, ["stale"])).toBe(0);
-    expect(readStore(file)[0]).toMatchObject({ severity: "CRITICAL", reescalation_count: 2, original_severity: "MEDIUM" });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(readStore(file)[0]).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 
-    writeStore(file, [{ ...readStore(file)[0], created_at: aged(15) }]);
-    expect(await run(cli, ["stale"])).toBe(0);
+  it("measures each raise from the previous one, and stops at the limit of two", async () => {
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const start = Date.now() - 5 * HOUR_MS;
+    const at = (hours: number) => new Date(start + hours * HOUR_MS);
+    writeStore(file, [
+      {
+        id: "esc-clock",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "clock",
+        created_at: at(0).toISOString(),
+        last_escalated_at: at(0).toISOString(),
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+
+    // Stale threshold 240 minutes: the first raise comes five hours after the creation.
+    expect(await esc.reescalateStale(file, { now: at(5) })).toHaveLength(1);
+    expect(readStore(file)[0]).toMatchObject({ severity: "HIGH", reescalation_count: 1, last_escalated_at: at(5).toISOString() });
+
+    // Three hours after that raise is not stale yet, although it is eight hours after the creation.
+    expect(await esc.reescalateStale(file, { now: at(8) })).toHaveLength(0);
+    expect(readStore(file)[0]).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
+
+    expect(await esc.reescalateStale(file, { now: at(10) })).toHaveLength(1);
+    expect(readStore(file)[0]).toMatchObject({ severity: "CRITICAL", reescalation_count: 2, original_severity: "MEDIUM" });
+
+    expect(await esc.reescalateStale(file, { now: at(20) })).toHaveLength(0);
     expect(readStore(file)[0]).toMatchObject({ severity: "CRITICAL", reescalation_count: 2 });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -236,6 +280,7 @@ describe("escalate: stale re-escalation", () => {
         source: "test",
         message: "acked",
         created_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
+        last_escalated_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
         acked_at: new Date().toISOString(),
         reescalation_count: 0,
         closed_at: null,
@@ -260,6 +305,7 @@ describe("escalate: stale re-escalation", () => {
         source: "test",
         message: "dry",
         created_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
+        last_escalated_at: new Date(Date.now() - 5 * HOUR_MS).toISOString(),
         acked_at: null,
         reescalation_count: 0,
         closed_at: null,

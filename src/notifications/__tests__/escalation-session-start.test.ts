@@ -87,6 +87,16 @@ describe("SessionStart escalation block", () => {
     expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(BLOCK_LIMIT_BYTES);
   });
 
+  it("leaves out the severities whose routes do not name the inbox", () => {
+    writeFileSync(join(configDir, ".omc-config.json"), JSON.stringify({ escalation: { routes: { medium: ["webhook"] } } }));
+    writeEscalations([entry("esc-medium", "MEDIUM"), entry("esc-high", "HIGH")]);
+
+    const block = escalationBlock(sessionStart({ OMC_ESCALATION: "1" }));
+
+    expect(block).toContain("esc-high");
+    expect(block).not.toContain("esc-medium");
+  });
+
   it("is absent when no escalation is open, and absent without the switch", () => {
     writeEscalations([{ ...entry("esc-acked", "HIGH"), acked_at: new Date().toISOString() }]);
     expect(escalationBlock(sessionStart({ OMC_ESCALATION: "1" }))).toBe("");

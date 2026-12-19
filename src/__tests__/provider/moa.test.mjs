@@ -126,10 +126,11 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
   }
 
   // Fake provider: records every request. Chat requests whose model is in `failing` answer 500;
-  // `list` is the model list answered to GET (or 'fail' for a 500).
+  // `list` is the model list answered to GET (or 'fail' for a 500). `override(req, json)` may answer a chat request
+  // with { status, body } instead.
   function makeFake() {
     const requests = [];
-    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], url: '', close: null };
+    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], url: '', close: null, override: null };
     const server = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
@@ -145,6 +146,8 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
           if (fake.list === 'fail') return reply(500, { type: 'error' });
           return reply(200, { data: fake.list });
         }
+        const override = fake.override ? fake.override(req, json) : null;
+        if (override) return reply(override.status, override.body);
         if (fake.failing.has(json.model)) return reply(500, { type: 'error', error: { type: 'overloaded_error' } });
         return reply(200, message(json.model));
       });
@@ -404,5 +407,115 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(on.presets[0].aggregator).toBe('agg');
     expect(on.warning).toMatch(/aggregator/);
     expect(describePresets(profile, {}).enabled).toBe(false);
+  });
+
+  it('(12) with the account pool, the model list, the references and the aggregator carry the key of the picked account; a quota answer to the aggregator moves it to the other account', async () => {
+    counter++;
+    const dir = join(tmp.dir, `pool-${counter}`);
+    const main = await makeFake();
+    const keys = { alpha: 'FAKE-KEY-ALPHA-0001', beta: 'FAKE-KEY-BETA-0002' };
+    const model = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const accounts = Object.entries(keys).map(([id, key]) => ({ id, label: id, type: 'api-key', key: { file: fakeKeyFile(join(dir, id), key) } }));
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: main.url,
+          accounts,
+          accountPool: { enabled: true },
+          models: model,
+          stateDir: join(dir, 'state'),
+          proxy: { clientToken: 'none' },
+          moa: { default_preset: 'duo', presets: PRESETS },
+        },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: file, OMC_MOA: '1' };
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake: main, stateDir: join(dir, 'state', 'proxy') };
+
+    // The model list comes first: no account is benched yet, so the pool picks the account the references will use too.
+    const listed = await request(c, { method: 'GET', path: '/v1/models?limit=1000' });
+    expect(listed.status).toBe(200);
+    expect(listed.json.data).toContainEqual({ id: 'claude-x' });
+    const bearers = Object.values(keys).map((key) => `Bearer ${key}`);
+    const picked = main.requests.filter((r) => r.method === 'GET').at(-1).headers.authorization;
+    expect(bearers).toContain(picked);
+    const other = bearers.find((auth) => auth !== picked);
+
+    // A quota answer to the aggregator on the picked account, once: the pool must move the aggregator to the other account.
+    let quota = true;
+    main.override = (req, json) => {
+      if (!quota || json.model !== 'agg' || req.headers.authorization !== picked) return null;
+      quota = false;
+      return { status: 429, body: { type: 'error', error: { type: 'rate_limit_error', message: "request would exceed your account's rate limit" } } };
+    };
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    expect(res.json.content[0].text).toBe('answer from agg');
+
+    const chat = main.requests.filter((r) => r.method === 'POST');
+    const refs = chat.filter(isRef);
+    expect(refs).toHaveLength(2);
+    for (const r of refs) expect(r.headers.authorization).toBe(picked);
+    const aggs = chat.filter(isAgg);
+    expect(aggs.map((r) => r.headers.authorization)).toEqual([picked, other]);
+    expect(aggs[1].body).toBe(aggs[0].body);
+    for (const r of aggs) expect(Number(r.headers['content-length'])).toBe(Buffer.byteLength(r.body));
+    expect(JSON.parse(aggs[1].body).messages.at(-1).content.at(-1).text.startsWith('<moa-advice>')).toBe(true);
+    expect(await waitFor(async () => counters(c).rotations === 1)).toBeTruthy();
+  });
+
+  it('(13) --profiles-file alone is enough: without OMC_MOA the server starts from the flag and forwards the request', async () => {
+    counter++;
+    const dir = join(tmp.dir, `flag-${counter}`);
+    const fake = await makeFake();
+    const { file } = writeProfile(dir, { baseUrl: fake.url, proxy: { clientToken: 'none' } });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home') };
+    const started = await run(['start', '--profile', 'acme', '--profiles-file', file, '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake, stateDir: join(dir, 'state', 'proxy') };
+    const res = await request(c, { body: moaBody('sonnet', [user('hello')]) });
+    expect(res.status).toBe(200);
+    expect(fake.requests).toHaveLength(1);
+  });
+
+  it('(14) with OMC_MOA=1 and --profiles-file alone, a reference on another profile is called on that profile', async () => {
+    counter++;
+    const dir = join(tmp.dir, `flag-moa-${counter}`);
+    const main = await makeFake();
+    const other = await makeFake();
+    const mainKey = fakeKeyFile(dir);
+    const otherKey = fakeKeyFile(join(dir, 'other'), 'FAKE-KEY-OTHER-9876543210');
+    const model = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: main.url,
+          apiKey: { file: mainKey },
+          models: model,
+          stateDir: join(dir, 'state'),
+          proxy: { clientToken: 'none' },
+          moa: { default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }], aggregator: { model: 'agg' } } } },
+        },
+        other: { baseUrl: other.url, apiKey: { file: otherKey }, models: model, stateDir: join(dir, 'state-other') },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_MOA: '1' };
+    const started = await run(['start', '--profile', 'acme', '--profiles-file', file, '--port', '0', '--idle-timeout', '120'], { env });
+    expect(started.code, started.err).toBe(0);
+    const c = { fake: main, stateDir: join(dir, 'state', 'proxy') };
+
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    expect(other.requests).toHaveLength(1);
+    expect(other.requests[0].json.model).toBe('ref-b');
+    expect(other.requests[0].headers.authorization).toBe('Bearer FAKE-KEY-OTHER-9876543210');
   });
 });
