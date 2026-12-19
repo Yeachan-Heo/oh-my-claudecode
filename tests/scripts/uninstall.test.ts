@@ -489,7 +489,9 @@ describe.skipIf(process.platform !== 'linux')('scripts/uninstall.sh', () => {
       mkdirSync(join(config, 'hooks/lib'), { recursive: true });
       const hook = join(config, 'hooks/session-end.mjs');
       copyFileSync('templates/hooks/session-end.mjs', hook);
-      copyFileSync('scripts/lib/windows-search.mjs', join(config, 'hooks/lib/windows-search.mjs'));
+      for (const lib of ['stdin.mjs', 'state-root.mjs', 'windows-search.mjs']) {
+        copyFileSync(`scripts/lib/${lib}`, join(config, 'hooks/lib', lib));
+      }
       const file = join(config, 'settings.json');
       const settings = { hooks: { SessionEnd: [{ hooks: [{ type: 'command', command: `node --no-warnings "${hook}"` }] }] } };
       writeFileSync(file, JSON.stringify(settings));
