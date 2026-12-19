@@ -87,8 +87,8 @@ describe('LspClient.withOpenDocument', () => {
   it('does not close a document that was already open before the operation', async () => {
     const client = new LspClient('/tmp', SERVER_CONFIG);
     const hostUri = 'file:///tmp/a.ts';
-    const state = client as unknown as { openDocuments: Set<string>; persistentDocuments: Set<string> };
-    state.openDocuments.add(hostUri);
+    const state = client as unknown as { openDocuments: Map<string, string>; persistentDocuments: Set<string> };
+    state.openDocuments.set(hostUri, hostUri);
     state.persistentDocuments.add(hostUri);
     const closeTransientDocument = vi
       .spyOn(client as unknown as { closeTransientDocument: (file: string) => Promise<void> }, 'closeTransientDocument')
@@ -488,7 +488,7 @@ describe('LspClient.withOpenDocument', () => {
       connectionGeneration: number;
       disconnected: boolean;
       terminalError: Error | null;
-      openDocuments: Set<string>;
+      openDocuments: Map<string, string>;
       persistentDocuments: Set<string>;
       ensureDocumentOpen: (file: string) => Promise<void>;
     };
@@ -508,7 +508,7 @@ describe('LspClient.withOpenDocument', () => {
     state.connectionGeneration++;
     state.disconnected = false;
     state.terminalError = null;
-    state.openDocuments.add('file:///tmp/a.ts');
+    state.openDocuments.set('file:///tmp/a.ts', 'file:///tmp/a.ts');
     state.persistentDocuments.add('file:///tmp/a.ts');
 
     await staleRejection;
