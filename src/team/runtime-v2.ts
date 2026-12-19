@@ -2599,14 +2599,15 @@ function validateRecoveryAttemptSecret(
 const pendingRecoveryPanes = new Map<string, PendingRecoveryPane>();
 
 /**
- * Written before a recovery splits a pane, removed once that pane is dead or
- * carried by the worker row. Until then the pane may be alive and tracked
- * nowhere else, so the owner deadline keeps the recovery active.
+ * Written before a recovery splits a pane, and again with the pane id once the split proved it. Removed once that pane is
+ * dead or carried by the worker row. Until then the pane may be alive and tracked nowhere else, so the owner deadline
+ * keeps the recovery active.
  */
 export async function recordRecoveryPaneSplit(
   input: RecoverDeadWorkerOwnerInput,
   recoveryId: string,
   paneAttemptId: string,
+  paneId?: string,
 ): Promise<void> {
   await writeAtomic(
     recoveryPaneSplitPath(input, recoveryId, paneAttemptId),
@@ -2616,6 +2617,7 @@ export async function recordRecoveryPaneSplit(
       recovery_id: recoveryId,
       worker_name: input.workerName,
       pane_attempt_id: paneAttemptId,
+      pane_id: paneId ?? null,
       recorded_at: new Date().toISOString(),
     }),
   );
@@ -2937,6 +2939,76 @@ async function refuseUnspawnedRecoveryPane(
   if (!stopped) return "worker_cleanup_incomplete";
   pendingRecoveryPanes.delete(recoveryId);
   return recoveryDescriptorError(error);
+}
+
+/**
+ * The split markers of a recovery: each pane attempt id, and the pane id its split proved, or null when the marker
+ * names none. Null when the markers cannot be read, which keeps the caller's failure transient.
+ */
+async function readRecoveryPaneSplits(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+): Promise<Array<{ paneAttemptId: string; paneId: string | null }> | null> {
+  if (!isSafeRecoveryRequestId(recoveryId)) return null;
+  const dir = absPath(
+    input.cwd,
+    TeamPaths.recoveryPaneSplits(input.teamName, recoveryId),
+  );
+  const names = await readdir(dir).then(
+    (entries) => entries,
+    (error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? [] : null),
+  );
+  if (!names) return null;
+  const splits: Array<{ paneAttemptId: string; paneId: string | null }> = [];
+  for (const name of names) {
+    const record: unknown = await readFile(join(dir, name), "utf8").then(
+      (text) => JSON.parse(text) as unknown,
+      () => null,
+    );
+    const paneId =
+      record &&
+      typeof record === "object" &&
+      typeof (record as { pane_id?: unknown }).pane_id === "string" &&
+      (record as { pane_id: string }).pane_id
+        ? (record as { pane_id: string }).pane_id
+        : null;
+    splits.push({
+      paneAttemptId: name.replace(/\.json$/, ""),
+      paneId,
+    });
+  }
+  return splits;
+}
+
+/**
+ * Settles the split panes an earlier attempt of this recovery left behind, once the binary is refused. A marker names its
+ * pane when its split proved it. A marker without one, or a pane that cannot be adopted, or a stop that is not proven,
+ * keeps the refusal transient. With no marker, the refusal is final.
+ */
+async function refuseRecordedRecoveryPanes(
+  instance: TeamInstanceBinding,
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  error: unknown,
+  adopt: (paneId: string) => Promise<WorkerPaneOwnership | null>,
+): Promise<RecoverDeadWorkerV2Error> {
+  const splits = await readRecoveryPaneSplits(input, recoveryId);
+  if (!splits) return "worker_cleanup_incomplete";
+  const refused = recoveryDescriptorError(error);
+  for (const split of splits) {
+    const ownership = split.paneId ? await adopt(split.paneId) : null;
+    if (!ownership) return "worker_cleanup_incomplete";
+    const stopped = await refuseUnspawnedRecoveryPane(
+      instance,
+      input,
+      recoveryId,
+      ownership,
+      split.paneAttemptId,
+      error,
+    );
+    if (stopped !== refused) return stopped;
+  }
+  return refused;
 }
 
 /**
@@ -4886,18 +4958,6 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       }
     }
 
-    // A refused binary ends a recovery that holds no pane, split marker or reservation right here, before the saga
-    // reserves a task. A recovery that holds one keeps the spawn path, which stops that pane first.
-    if (
-      workerBinaryAttestationRefused(launchDescriptor) &&
-      !(await recoveryHoldsPaneOrTasks(input, recoveryId, worker))
-    )
-      return finalizeBoundRecoveryOwnerTerminal(
-        input,
-        recoveryId,
-        recoveryError(input, recoveryId, "worker_binary_attestation_failed"),
-      );
-
     const replacementGeneration =
       existingAttempt &&
       worker.recovery_id === recoveryId &&
@@ -4944,6 +5004,23 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
 
     const deps: RecoverySagaDependencies = {
       cwd: input.cwd,
+      // A refused binary ends a recovery that holds no pane, split marker or reservation, after the liveness decision
+      // and before any task is reserved. A recovery that holds one keeps the spawn path, which stops that pane first.
+      refuseBeforeReservation: async (sagaInput) => {
+        const current = await ensureFence();
+        const currentWorker = current.workers.find(
+          (candidate) => candidate.name === sagaInput.workerName,
+        );
+        if (!currentWorker) return null;
+        return workerBinaryAttestationRefused(launchDescriptor) &&
+          !(await recoveryHoldsPaneOrTasks(
+            input,
+            sagaInput.recoveryId,
+            currentWorker,
+          ))
+          ? "worker_binary_attestation_failed"
+          : null;
+      },
       isCommittedReplacement: async (sagaInput) => {
         const current = await ensureFence();
         const currentWorker = current.workers.find(
@@ -5293,25 +5370,6 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               if (!adopted.ok)
                 return { ok: false, error: "worker_activation_failed" };
               try {
-                assertWorkerBinaryAttested(
-                  launchDescriptor.provider,
-                  launchDescriptor.binary_attestation,
-                );
-              } catch (error) {
-                return {
-                  ok: false,
-                  error: await refuseAdoptedRecoveryPane(
-                    instance,
-                    input,
-                    sagaInput.recoveryId,
-                    launchDescriptor.provider,
-                    adopted.ownership,
-                    committedPane.paneAttemptId,
-                    error,
-                  ),
-                };
-              }
-              try {
                 pending = await buildRecoveryPaneContext(
                   input,
                   sagaInput,
@@ -5327,6 +5385,27 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               } catch {
                 return { ok: false, error: "launch_descriptor_unresolvable" };
               }
+            }
+            // Every adopted pane is checked, including one this owner process already holds: its provider was started by
+            // this recovery under an attestation that the binary may no longer satisfy.
+            try {
+              assertWorkerBinaryAttested(
+                launchDescriptor.provider,
+                launchDescriptor.binary_attestation,
+              );
+            } catch (error) {
+              return {
+                ok: false,
+                error: await refuseAdoptedRecoveryPane(
+                  instance,
+                  input,
+                  sagaInput.recoveryId,
+                  launchDescriptor.provider,
+                  pending.ownership,
+                  pending.paneAttemptId,
+                  error,
+                ),
+              };
             }
             const expected = {
               recovery_id: sagaInput.recoveryId,
@@ -5594,13 +5673,39 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             launchDescriptor.binary_attestation,
           );
         } catch (error) {
-          // A leftover split marker names a pane this recovery has not proven stopped; the retry stays transient until it is.
-          if (
-            isWorkerBinaryAttestationRefusal(error) &&
-            (await recoveryPaneSplitsExist(input, sagaInput.recoveryId))
-          )
-            return { ok: false, error: "worker_cleanup_incomplete" };
-          return { ok: false, error: recoveryDescriptorError(error) };
+          // A split an earlier attempt left behind is stopped through the pane its marker names before the refusal is final.
+          if (!isWorkerBinaryAttestationRefusal(error))
+            return { ok: false, error: recoveryDescriptorError(error) };
+          return {
+            ok: false,
+            error: await refuseRecordedRecoveryPanes(
+              instance,
+              input,
+              sagaInput.recoveryId,
+              error,
+              async (paneId) => {
+                const adopted = await adoptWorkerPaneOwnership({
+                  provider: providerForTeamTarget(owner.config.tmux_session!, paneId),
+                  providerTarget: owner.config.tmux_session!,
+                  paneId,
+                  leaderPaneId,
+                  reservedPaneIds,
+                  ...(tmuxServerIdentityForTarget(
+                    owner.config.tmux_session!,
+                    owner.config.tmux_server_identity,
+                  )
+                    ? {
+                        tmuxServerIdentity: tmuxServerIdentityForTarget(
+                          owner.config.tmux_session!,
+                          owner.config.tmux_server_identity,
+                        ),
+                      }
+                    : {}),
+                });
+                return adopted.ok ? adopted.ownership : null;
+              },
+            ),
+          };
         }
 
         const paneAttemptId = randomUUID();
@@ -5700,6 +5805,17 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             split,
           );
           return { ok: false, error: "worker_activation_failed" };
+        }
+        // The marker names the pane now that the split has proven it, so a retry from any owner can stop it.
+        try {
+          await recordRecoveryPaneSplit(
+            input,
+            sagaInput.recoveryId,
+            paneAttemptId,
+            ownershipResult.ownership.paneId,
+          );
+        } catch {
+          return { ok: false, error: "runtime_owner_unavailable" };
         }
         if (recoveryProvider === "tmux") {
           try {
