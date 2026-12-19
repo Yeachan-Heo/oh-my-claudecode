@@ -28,8 +28,10 @@ function fakeBackend(initial: SnapshotNode[], acts: ActRequest[]) {
   let nodes = initial;
   let root = ROOT;
   let failure: DesktopError | undefined;
+  const depths: Array<number | undefined> = [];
   const backend: DesktopBackend = {
-    async snapshot(): Promise<WindowSnapshot> {
+    async snapshot(_window: string, maxDepth?: number): Promise<WindowSnapshot> {
+      depths.push(maxDepth);
       if (failure) throw failure;
       return { root, complete: true, nodes };
     },
@@ -40,6 +42,7 @@ function fakeBackend(initial: SnapshotNode[], acts: ActRequest[]) {
   };
   return {
     backend,
+    depths,
     setNodes: (next: SnapshotNode[]) => {
       nodes = next;
     },
@@ -263,6 +266,27 @@ describe('desktop_observe size and description', () => {
 
     t.fake.setNodes(tree());
     expect(t.parse(await t.observe({ window: 'W' }))).toMatchObject({ mode: 'full', reason: 'first_observation' });
+  });
+
+  it('passes maxDepth to the backend, and leaves it out when the caller gives none', async () => {
+    const t = setup();
+    await t.observe({ window: 'W', maxDepth: 2 });
+    await t.observe({ window: 'W' });
+    expect(t.fake.depths).toEqual([2, undefined]);
+  });
+
+  it('names maxDepth in the too_large answer as the way to narrow the observation', async () => {
+    const huge = Array.from({ length: 2000 }, (_, index) => node(`/x${index}`, 'N'.repeat(300)));
+    const t = setup(huge);
+    const refused = t.parse(await t.observe({ window: 'W' }));
+    expect(refused).toMatchObject({ error: 'too_large' });
+    expect(refused.message).toContain('maxDepth');
+  });
+
+  it('says in the description what maxDepth counts and that the window is level 1', () => {
+    const [observe] = buildDesktopTools({ backend: () => fakeBackend([], []).backend, engine: new DesktopRevisionEngine() });
+    expect(observe.description).toContain('maxDepth');
+    expect(observe.description).toContain('level 1');
   });
 
   it('says what complete:false means for the caller, and that tokens are for actionable elements', () => {

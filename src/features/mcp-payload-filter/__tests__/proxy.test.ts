@@ -304,13 +304,47 @@ describe('runMcpPayloadFilterProxy process handling', () => {
 describe('startFailureNotice', () => {
   const missing = Object.assign(new Error('spawn npx ENOENT'), { code: 'ENOENT' }) as NodeJS.ErrnoException;
 
-  it('says on Windows how to start a command shim such as npx, which Node does not start without cmd.exe', () => {
-    expect(startFailureNotice('npx', missing, 'win32')).toContain('cmd /c');
-    expect(startFailureNotice('npx', missing, 'win32')).toContain('cannot start npx');
+  let shims: string;
+  let bare: string;
+  beforeAll(() => {
+    shims = mkdtempSync(join(tmpdir(), 'mcp-shim-'));
+    writeFileSync(join(shims, 'npx.cmd'), '@echo off\r\n');
+    writeFileSync(join(shims, 'uvx.bat'), '@echo off\r\n');
+    bare = mkdtempSync(join(tmpdir(), 'mcp-noshim-'));
+  });
+  afterAll(() => {
+    rmSync(shims, { recursive: true, force: true });
+    rmSync(bare, { recursive: true, force: true });
+  });
+
+  it('names the full path of the .cmd shim that a bare command resolves to on Windows', () => {
+    const notice = startFailureNotice('npx', missing, 'win32', { PATH: shims });
+    expect(notice).toContain('cannot start npx');
+    expect(notice).toContain(join(shims, 'npx.cmd'));
+  });
+
+  it('does not suggest cmd /c: every server keeps the full-path requirement', () => {
+    expect(startFailureNotice('npx', missing, 'win32', { PATH: shims })).not.toContain('cmd /c');
+  });
+
+  it('names a .bat shim too', () => {
+    const failure = Object.assign(new Error('spawn uvx ENOENT'), { code: 'ENOENT' }) as NodeJS.ErrnoException;
+    expect(startFailureNotice('uvx', failure, 'win32', { PATH: shims })).toContain(join(shims, 'uvx.bat'));
+  });
+
+  it('names the shim when the command is itself the path of a .cmd file', () => {
+    const failure = Object.assign(new Error('spawn EINVAL'), { code: 'EINVAL' }) as NodeJS.ErrnoException;
+    expect(startFailureNotice(join(shims, 'npx.cmd'), failure, 'win32', {})).toContain(join(shims, 'npx.cmd'));
+  });
+
+  it('gives the plain notice on Windows when no shim is on PATH', () => {
+    expect(startFailureNotice('npx', missing, 'win32', { PATH: bare })).toBe('mcp-filter: cannot start npx: spawn npx ENOENT');
   });
 
   it('gives the plain notice off Windows, and for an executable with an .exe name', () => {
-    expect(startFailureNotice('npx', missing, 'linux')).not.toContain('cmd /c');
-    expect(startFailureNotice('C:\\tools\\server.exe', missing, 'win32')).not.toContain('cmd /c');
+    expect(startFailureNotice('npx', missing, 'linux', { PATH: shims })).toBe('mcp-filter: cannot start npx: spawn npx ENOENT');
+    expect(startFailureNotice('C:\\tools\\server.exe', missing, 'win32', { PATH: shims })).toBe(
+      'mcp-filter: cannot start C:\\tools\\server.exe: spawn npx ENOENT',
+    );
   });
 });

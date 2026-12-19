@@ -145,9 +145,15 @@ def _plain():
     # OMC_FAKE_PLAIN_NODES labels without text, after the rest of the window.
     return [Accessible('label', 'p') for _ in range(int(os.environ.get('OMC_FAKE_PLAIN_NODES', '0') or '0'))]
 
+def _deep():
+    # OMC_FAKE_DEEP: a chain of three groups under the window, the last one holding a label, to test maxDepth.
+    if not os.environ.get('OMC_FAKE_DEEP'):
+        return []
+    return [Accessible('group', 'g1', [Accessible('group', 'g2', [Accessible('group', 'g3', [Accessible('label', 'leaf')])])])]
+
 _FIELD = _field(os.environ.get('OMC_FAKE_FIELD', ''))
 _SAVE = Accessible('push button', 'Save', broken=True)
-_WINDOW = [_SAVE, _FIELD] + _documents() + _plain() + ([None] if os.environ.get('OMC_FAKE_NULL_CHILD') else [])
+_WINDOW = [_SAVE, _FIELD] + _documents() + _plain() + ([None] if os.environ.get('OMC_FAKE_NULL_CHILD') else []) + _deep()
 _desktop = Accessible('desktop frame', 'desktop', [
     Accessible('application', 'Notes', [
         Accessible('frame', 'Notes window', _WINDOW, component=True),
@@ -539,5 +545,20 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     const kept = nodes.reduce((sum, node) => sum + node.name.length + (node.text?.length ?? 0), 0);
     expect(kept).toBeLessThanOrEqual(100_000);
     expect(nodes[nodes.length - 1]).toMatchObject({ name: '', name_truncated: true });
+  });
+
+  it.skipIf(process.platform === 'win32')('reads only maxDepth levels, the window counting as level 1: 2 gives the window and its children', () => {
+    const { status, body } = runHelper('dump', { window: 'Notes window', maxDepth: 2 }, '', { OMC_FAKE_DEEP: '1' });
+    const names = (body.nodes as Array<{ name: string }>).map((node) => node.name);
+    expect(status).toBe(0);
+    expect(names).toContain('g1');
+    expect(names).not.toContain('g2');
+    expect(names).not.toContain('leaf');
+    expect(body.complete).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('reads the whole tree when maxDepth is not given', () => {
+    const { body } = runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_DEEP: '1' });
+    expect((body.nodes as Array<{ name: string }>).map((node) => node.name)).toContain('leaf');
   });
 });
