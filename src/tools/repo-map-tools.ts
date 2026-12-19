@@ -94,7 +94,7 @@ function recentGitFiles(root: string): string[] {
     output = execFileSync(
       "git",
       ["-C", root, "log", "--relative", `-n${RECENT_COMMITS}`, "--name-only", "--format="],
-      { encoding: "utf-8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] },
+      { encoding: "utf-8", timeout: 5_000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] },
     );
   } catch {
     // Not a git repository, or git is not installed: no recent files.
