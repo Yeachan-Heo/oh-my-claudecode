@@ -37,7 +37,7 @@
 // and nested shells were removed: a command that uses them passes unless it names a stop word or an environment word, and the forms that need unusual syntax are named residuals in docs/HOOKS.md.
 const { basename, dirname, isAbsolute, join, resolve } = require('node:path');
 const { homedir } = require('node:os');
-const { lstatSync, readlinkSync } = require('node:fs');
+const { lstatSync, readdirSync, readlinkSync } = require('node:fs');
 const { GUARD_BLOCKED } = require('./lib/profile.cjs');
 const { COMMAND_NAMES } = require('./lib/settings.cjs');
 
@@ -566,14 +566,25 @@ function canonicalPath(path) {
 // A protected file or directory that is itself a link (a dotfiles layout) is matched by its own name in the lexical form and by its target in the real form.
 const formsOf = (path) => [resolve(path), canonicalPath(path)];
 const pathForms = (path, home) => formsOf(String(path).replace(/^~(?=\/|$)/, home).replace(/\$\{?HOME\}?/g, home));
+const isSettingsName = (name) => name.startsWith('settings') && name.endsWith('.json');
+// A settings file of a config directory that is itself a link (a dotfiles layout): the real file it points to is protected too, whatever its directory.
+// A missing config directory has no settings files; any other read error throws (the caller denies).
+function linkedSettingsTargets(configDirs) {
+  return configDirs.flatMap((dir) => {
+    let names;
+    try { names = readdirSync(dir); } catch (error) { if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []; throw error; }
+    return names.filter(isSettingsName).filter((name) => lstatSync(join(dir, name)).isSymbolicLink()).map((name) => canonicalPath(join(dir, name)));
+  });
+}
 function writesSupervision(path, home = homedir()) {
   try {
     const forms = pathForms(path, home);
     const configDirs = [join(home, '.claude')];
     if (process.env.CLAUDE_CONFIG_DIR) configDirs.push(resolve(process.env.CLAUDE_CONFIG_DIR));
     const dirs = configDirs.flatMap(formsOf);
-    const isSettings = (p) => { const name = basename(p); return name.startsWith('settings') && name.endsWith('.json'); };
-    if (forms.some((p) => isSettings(p) && dirs.includes(dirname(p)))) return true;
+    if (forms.some((p) => isSettingsName(basename(p)) && dirs.includes(dirname(p)))) return true;
+    const linkedTargets = linkedSettingsTargets(configDirs);
+    if (forms.some((p) => linkedTargets.includes(p))) return true;
     const protectedDirs = [...configDirs.flatMap((dir) => [join(dir, 'hooks'), join(dir, 'plugins')]), join(homedir(), '.omc', 'state', 'jev')].flatMap(formsOf);
     return forms.some((p) => protectedDirs.some((dir) => p === dir || p.startsWith(`${dir}/`)));
   } catch { return true; } // an unparsable path or a link that cannot be followed: denial (fail-closed)
@@ -660,8 +671,10 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   const root = taskDirectory(env);
   const absolute = isAbsolute(raw) ? raw : root ? `${root}/${raw}` : null; // not join: it would collapse `..` before a link in the path is followed
   if (!absolute) return null;
+  const lexical = resolve(absolute);
   const path = canonicalPath(absolute);
-  if (config.fileCredentials.some((re) => re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
+  // both forms: a credential file that is itself a link is matched by its own name (lexical) and by its target (real)
+  if (config.fileCredentials.some((re) => re.test(lexical) || re.test(path))) return 'reading credential files (the login of the host, copies of the session settings, provider key and profile files, process environments)';
   if (!root) return null; // a session without executor variables: no path restriction (credentials checked above); writes to the supervision and .git are blocked by the write rule in guardResponse
   const realRoot = canonicalPath(root);
   if (!underDirectory(path, realRoot)) return `path outside the task directory (${root})`;
