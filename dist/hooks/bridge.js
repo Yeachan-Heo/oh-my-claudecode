@@ -23,7 +23,7 @@ import { createSwallowedErrorLogger } from "../lib/swallowed-error.js";
 import { dispatchNotificationInBackground } from "./background-notifications.js";
 import { readCanonicalTeamStateCandidate } from "./team-canonical-state.js";
 // Hot-path imports: needed on every/most hook invocations (keyword-detector, pre/post-tool-use)
-import { removeCodeBlocks, getAllKeywordsWithSizeCheck, applyRalplanGate, sanitizeForKeywordDetection, NON_LATIN_SCRIPT_PATTERN, parseExplicitWorkflowSlashInvocation, isRetiredWorkflowSlashInvocation, } from "./keyword-detector/index.js";
+import { removeCodeBlocks, getAllKeywordsWithSizeCheck, applyRalplanGate, sanitizeForRalplanGate, sanitizeForKeywordDetection, NON_LATIN_SCRIPT_PATTERN, parseExplicitWorkflowSlashInvocation, isRetiredWorkflowSlashInvocation, } from "./keyword-detector/index.js";
 import { recordIntentShadow, recordSkillTriggerShadow, } from "./keyword-detector/jev-shadow.js";
 import { recordTaskSizeShadow } from "./task-size-detector/jev-shadow.js";
 import { processOrchestratorPreTool, processOrchestratorPostTool, } from "./omc-orchestrator/index.js";
@@ -1146,7 +1146,7 @@ async function processKeywordDetector(input) {
         ...sizeCheckResult.keywords,
         ...sizeCheckResult.suppressedKeywords,
     ];
-    const gateResult = applyRalplanGate(fullKeywords, cleanedText);
+    const gateResult = applyRalplanGate(fullKeywords, sanitizeForRalplanGate(promptText));
     let keywords;
     if (gateResult.gateApplied) {
         // Gate fired: redirect to ralplan (task-size suppression is moot — we're planning, not executing)
