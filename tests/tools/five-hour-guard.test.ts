@@ -2898,13 +2898,16 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'os.name, os.path, os.sep = "nt", ntpath, ntpath.sep',
       'os.environ["PATH"] = "C:/bin"',
       'scan = guard["command_programs"]',
+      'real_isabs = ntpath.isabs',
       'scan.__globals__["written_files"] = lambda: [("state_file", "C:/guard/audit.exe")]',
-      'try:',
-      '    list(scan("PATH=/tmp/hooks:/usr/bin audit.exe"))',
-      'except guard["UnknownProgram"] as e:',
-      '    assert any(ntpath.basename(p) == "audit.exe" for p in e.paths), e.paths',
-      'else:',
-      '    raise AssertionError("the program may be the state file and is read past")',
+      'for root_absolute in (True, False):',   // the Python versions disagree on whether `/tmp/hooks` is absolute (ntpath.isabs): both answers must give the same refusal
+      '    ntpath.isabs = (lambda p: p.startswith("/") or real_isabs(p)) if root_absolute else (lambda p: real_isabs(p) and not p.startswith("/"))',
+      '    try:',
+      '        list(scan("PATH=/tmp/hooks:/usr/bin audit.exe"))',
+      '    except guard["UnknownProgram"] as e:',
+      '        assert any(ntpath.basename(p) == "audit.exe" for p in e.paths), (root_absolute, e.paths)',
+      '        continue',
+      '    raise AssertionError("the program may be the state file and is read past, root_absolute=%s" % root_absolute)',
     ].join('\n'), [GUARD, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
