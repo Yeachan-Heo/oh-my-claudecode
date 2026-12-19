@@ -25,8 +25,7 @@ describe('curate-skills skill content', () => {
 
   it('documents restore, pinned and locked skills, and the 7-day observation gap', () => {
     expect(text).toContain('skill-curator restore <name>');
-    expect(text).toContain('pinned');
-    expect(text).toContain('locked');
+    expect(text).toContain('Pinned and locked skills');
     expect(text).toContain('7 days');
   });
 
