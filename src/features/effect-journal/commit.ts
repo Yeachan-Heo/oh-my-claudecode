@@ -97,7 +97,7 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
   if (record.binding_sha256 !== locator.bindingSha256) {
     return { ok: false, error: 'binding_conflict', message: `effect ${locator.key} was already recorded with other arguments` };
   }
-  if (record.state === 'intent' && claimIntent(locator)) return dispatchAccept(locator);
+  if (record.state === 'intent' && claimIntent(locator)) return sendAccept(locator);
   if (isTerminalState(record.state)) return outcomeOf(record, true);
   return queryProvider(locator);
 }
@@ -203,6 +203,11 @@ function inputProblem(input: EffectCommitInput): string | undefined {
 
 async function dispatchAccept(locator: Locator): Promise<EffectCommitOutcome> {
   transitionEffect({ stateDir: locator.stateDir, scope: locator.scope, key: locator.key, bindingSha256: locator.bindingSha256, to: 'dispatched' });
+  return sendAccept(locator);
+}
+
+/** Send accept for a record this caller has already moved to dispatched. */
+async function sendAccept(locator: Locator): Promise<EffectCommitOutcome> {
   const call = await callProvider(
     locator.providerCommand,
     { op: 'accept', effect_id: locator.key, binding: locator.binding },
