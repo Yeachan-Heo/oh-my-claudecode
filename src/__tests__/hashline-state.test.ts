@@ -1,13 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { snapshotTag } from '../../scripts/lib/edit-apply.mjs';
-import { hashlineForRead, hashlineTagLine, unseenLines } from '../../scripts/lib/hashline-state.mjs';
+import { hashlineForRead, hashlineTagLine } from '../../scripts/lib/hashline-state.mjs';
 
 const INJECTOR = fileURLToPath(new URL('../../scripts/post-tool-rules-injector.mjs', import.meta.url));
+const CONTEXT_LIMIT_CHARS = 9000;
 
 let root = '';
 
@@ -36,25 +37,22 @@ describe('hashlineForRead', () => {
     writeFileSync(join(root, 'a.txt'), '\uFEFFx\n');
     expect(hashlineForRead({ displayPath: 'a.txt', filePath: join(root, 'a.txt') })).toBe(`[a.txt#${snapshotTag('x\n')}]`);
   });
-});
 
-describe('unseenLines', () => {
-  it('refuses only anchors on lines longer than 2000 characters', () => {
-    const text = `short\n${'x'.repeat(2001)}\n`;
-    expect(unseenLines({ text, lines: [1, 2] })).toEqual([2]);
-  });
-
-  it('does not refuse a short line, which no Read records as seen', () => {
-    expect(unseenLines({ text: '1\n2\n3\n', lines: [3] })).toEqual([]);
+  it('gives no tag for a file over 4 MB, a directory and a missing file', () => {
+    writeFileSync(join(root, 'big.txt'), Buffer.alloc(4 * 1024 * 1024 + 1, 'x'));
+    mkdirSync(join(root, 'dir.txt'));
+    for (const name of ['big.txt', 'dir.txt', 'missing.txt']) {
+      expect(hashlineForRead({ displayPath: name, filePath: join(root, name) }), name).toBe('');
+    }
   });
 });
 
 describe('post-tool-rules-injector with OMC_HASHLINE', () => {
-  const run = (env: Record<string, string | undefined>) => {
-    writeFileSync(join(root, 'a.txt'), '1\n2\n3\n');
+  const run = (env: Record<string, string | undefined>, tool = 'Read', file = 'a.txt') => {
+    if (!existsSync(join(root, 'a.txt'))) writeFileSync(join(root, 'a.txt'), '1\n2\n3\n');
     const input = JSON.stringify({
-      tool_name: 'Read',
-      tool_input: { file_path: 'a.txt', offset: 1, limit: 2 },
+      tool_name: tool,
+      tool_input: { file_path: file, offset: 1, limit: 2 },
       session_id: 's2',
       cwd: root,
     });
@@ -65,15 +63,42 @@ describe('post-tool-rules-injector with OMC_HASHLINE', () => {
     });
     return JSON.parse(result.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
   };
+  const context = (output: ReturnType<typeof run>) => output.hookSpecificOutput?.additionalContext ?? '';
 
-  it('puts the tag line first and records no view of the lines', () => {
-    const output = run({ OMC_HASHLINE: '1' });
-    expect(output.hookSpecificOutput?.additionalContext?.startsWith(`[a.txt#${snapshotTag('1\n2\n3\n')}]`)).toBe(true);
-    expect(existsSync(join(root, '.omc', 'state', 'hashline'))).toBe(false);
+  it('puts the tag line first, and the directory context follows it', () => {
+    mkdirSync(join(root, 'sub'));
+    writeFileSync(join(root, 'sub', 'a.txt'), '1\n2\n3\n');
+    writeFileSync(join(root, 'sub', 'README.md'), 'Directory note for the reader.\n');
+    const text = context(run({ OMC_HASHLINE: '1' }, 'Read', 'sub/a.txt'));
+    const tag = `[sub/a.txt#${snapshotTag('1\n2\n3\n')}]`;
+    expect(text.startsWith(`${tag}\n\n`), text).toBe(true);
+    expect(text.slice(tag.length)).toContain('Directory note for the reader.');
   });
 
-  it('adds no tag line without the switch', () => {
-    const output = run({ OMC_HASHLINE: undefined });
-    expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain('#');
+  it('keeps the whole context within the 9000-character limit, whatever the size of the directory note', () => {
+    mkdirSync(join(root, 'sub'));
+    writeFileSync(join(root, 'sub', 'a.txt'), '1\n2\n3\n');
+    // The note sizes sweep the boundary where the note fits the limit alone but not beside the tag line.
+    for (let size = 8800; size <= 9000; size += 10) {
+      writeFileSync(join(root, 'sub', 'README.md'), `${'n'.repeat(size)}\n`);
+      const text = context(run({ OMC_HASHLINE: '1' }, 'Read', 'sub/a.txt'));
+      expect(text.length, `note of ${size} characters`).toBeLessThanOrEqual(CONTEXT_LIMIT_CHARS);
+      expect(text.startsWith(`[sub/a.txt#${snapshotTag('1\n2\n3\n')}]`), `note of ${size} characters`).toBe(true);
+    }
   });
+
+  it('adds no tag line without the switch, for a Write or an Edit, or for a file that cannot be tagged', () => {
+    expect(context(run({ OMC_HASHLINE: undefined }))).not.toContain('#');
+    expect(context(run({ OMC_HASHLINE: '1' }, 'Write'))).not.toContain('[a.txt#');
+    expect(context(run({ OMC_HASHLINE: '1' }, 'Edit'))).not.toContain('[a.txt#');
+    expect(context(run({ OMC_HASHLINE: '1' }, 'Read', 'missing.txt'))).not.toContain('#');
+    mkdirSync(join(root, 'dir.txt'));
+    expect(context(run({ OMC_HASHLINE: '1' }, 'Read', 'dir.txt'))).not.toContain('[dir.txt#');
+  });
+
+  it.skipIf(process.platform === 'win32')('gives no tag line for a named pipe', () => {
+    spawnSync('mkfifo', [join(root, 'pipe.txt')]);
+    expect(context(run({ OMC_HASHLINE: '1' }, 'Read', 'pipe.txt'))).not.toContain('[pipe.txt#');
+  });
+
 });
