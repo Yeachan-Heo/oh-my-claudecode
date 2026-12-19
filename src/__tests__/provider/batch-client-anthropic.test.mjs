@@ -1,3 +1,4 @@
+/* global setTimeout */
 import { afterAll, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:http';

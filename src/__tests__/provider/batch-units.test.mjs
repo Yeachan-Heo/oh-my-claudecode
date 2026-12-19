@@ -1,3 +1,4 @@
+/* global process */
 // Batch engine units without the network: the plan's target rules and the write of one target when the filesystem has no
 // hard links. The CLI tests in batch-anthropic.test.mjs cover the same engine end to end.
 import { afterEach, describe, expect, it } from 'vitest';
