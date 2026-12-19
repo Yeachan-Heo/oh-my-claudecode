@@ -194,7 +194,7 @@ function addAccountsSession(settings, opts) {
     OMC_ACCOUNT_POOL: 'anthropic',
     OMC_ALLOW_LOOPBACK_PROXY_PORT: String(port),
     OMC_ACCOUNTS_STATE_DIR: accountsDir,
-    OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(proxyDir)),
+    OMC_ACCOUNTS_GUARD: guardEnv(profile, accountGuardPatterns(proxyDir), [proxyDir]),
   };
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
   const command = guardCommand(guardPath);
@@ -624,10 +624,14 @@ function accountGuardPatterns(proxyDir) {
 // the key file, the profiles file and the settings copies directory (matched by name, so `~/...`, `$HOME/...` and a relative name after `cd` are
 // covered too; a key file with a very generic name also blocks commands that merely contain that name), then `extra` (the account session's proxy
 // patterns), then the configured patterns.
-function guardEnv(profile, extra = []) {
+function guardEnv(profile, extra = [], dirs = []) {
   const derived = [];
+  const files = [];
   for (const file of [...accountsOf(profile).map((entry) => entry.key.file), profile.file]) {
-    if (typeof file === 'string' && file) derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
+    if (typeof file === 'string' && file) {
+      derived.push(`(^|[^A-Za-z0-9_])${escapeRegExp(basename(file))}`);
+      files.push(file);
+    }
   }
   derived.push('worker-settings', 'git-baseline'); // the copies of the session settings and the git baselines of the workers (the integrity check reads them)
   return JSON.stringify({
@@ -635,6 +639,8 @@ function guardEnv(profile, extra = []) {
     allowedCommands: profile.guard.allowedCommands,
     extraProtectedPatterns: [...derived, ...extra, ...profile.guard.extraProtectedPatterns],
     extraProtectedPaths: profile.guard.extraProtectedPaths,
+    protectedFiles: files, // an account session: the file tools must not reach these through a parent directory
+    protectedDirs: dirs, // and not through a parent or a child of these directories
   });
 }
 
