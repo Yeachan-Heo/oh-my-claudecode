@@ -319,21 +319,92 @@ describe('omc extragoal review', () => {
     });
   }, REVIEW_TIMEOUT_MS);
 
-  it('refuses with exit 14 a rename to a non-ASCII name that has no hunk, and names the file decoded', () => {
-    withRepo((root, binDir) => {
-      // The rename sits on top of main, so the diff against main holds the rename alone: no hunk and no +++ row names the file.
-      git(root, 'checkout', '-q', 'main');
-      writeRepoFile(root, 'src/plain.txt', 'alpha\nbeta\ngamma\n');
+  // The rename sits on top of main, so the diff against main holds the rename alone.
+  function commitRenameOnFeature(root: string, from: string, to: string, content: string): void {
+    git(root, 'checkout', '-q', 'main');
+    writeRepoFile(root, from, content);
+    git(root, 'add', '-A');
+    git(root, 'commit', '-q', '-m', 'plain file');
+    git(root, 'checkout', '-q', 'feature');
+    git(root, 'merge', '-q', '--no-edit', 'main');
+    git(root, 'mv', from, to);
+    git(root, 'commit', '-q', '-m', 'rename');
+  }
+
+  it('approves a rename with no content change, the file being shown as a deletion and an addition with lines', () => {
+    withRepo((root, binDir, scratch) => {
+      commitRenameOnFeature(root, 'src/plain.txt', 'src/moved.txt', 'alpha\nbeta\ngamma\n');
+      const promptCopy = join(scratch, 'prompt-rename.txt');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy }).status).toBe(0);
+      expect(readFileSync(promptCopy, 'utf8')).toContain('src/moved.txt');
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('shows a rename to a non-ASCII name under its decoded name', () => {
+    withRepo((root, binDir, scratch) => {
+      commitRenameOnFeature(root, 'src/plain.txt', 'src/zażółć.txt', 'alpha\nbeta\ngamma\n');
+      const promptCopy = join(scratch, 'prompt-rename-utf8.txt');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy }).status).toBe(0);
+      expect(readFileSync(promptCopy, 'utf8')).toContain('src/zażółć.txt');
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('refuses with exit 14 a tracked file under .omc/artifacts, names it, and calls no provider', () => {
+    withRepo((root, binDir, scratch) => {
+      writeRepoFile(root, '.omc/artifacts/ask/x.sh', 'echo unreviewed\n');
       git(root, 'add', '-A');
-      git(root, 'commit', '-q', '-m', 'plain file');
+      git(root, 'commit', '-q', '-m', 'tracked artifact');
+      const calls = join(scratch, 'calls-artifact.txt');
+      const result = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_CALLS: calls });
+      expect(result.status).toBe(14);
+      expect(result.stderr).toContain('.omc/artifacts/ask/x.sh');
+      expect(existsSync(calls)).toBe(false);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('numbers the lines after a blank context line correctly when diff.suppressBlankEmpty is set', () => {
+    withRepo((root, binDir, scratch) => {
+      git(root, 'checkout', '-q', 'main');
+      writeRepoFile(root, 'src/blank.txt', 'alpha\n\nbeta\ngamma\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'blank base');
       git(root, 'checkout', '-q', 'feature');
       git(root, 'merge', '-q', '--no-edit', 'main');
-      git(root, 'mv', 'src/plain.txt', 'src/zażółć.txt');
-      git(root, 'commit', '-q', '-m', 'rename to non-ASCII');
-      // A rename with no hunk cannot be cited, so the gate refuses it; the name must come out decoded, not C-quoted.
-      const result = review(root, binDir, [], { FAKE_MODE: 'go' });
+      git(root, 'config', 'diff.suppressBlankEmpty', 'true');
+      writeRepoFile(root, 'src/blank.txt', 'alpha\n\nbeta\nGAMMA\n');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'change after blank');
+      const promptCopy = join(scratch, 'prompt-blank.txt');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy }).status).toBe(0);
+      // GAMMA is line 4 of the new file; a dropped blank context line would number it 3.
+      expect(readFileSync(promptCopy, 'utf8')).toMatch(/^\s*4\b.*GAMMA/m);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('refuses with exit 14, not a configuration error, a branch whose prompt is over 100000 bytes after the input cap', () => {
+    withRepo((root, binDir, scratch) => {
+      // Each file is under the per-file character budget; together they are under the character cap but over 100000 bytes.
+      for (const name of ['one', 'two', 'three']) writeRepoFile(root, `docs/${name}.md`, `${'あ'.repeat(20_000)}\n`);
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'cjk documents');
+      const calls = join(scratch, 'calls-bytes.txt');
+      const result = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_CALLS: calls });
       expect(result.status).toBe(14);
-      expect(result.stderr).toContain('src/zażółć.txt');
+      expect(result.stderr).toMatch(/100000 bytes|100 KB/);
+      expect(existsSync(calls)).toBe(false);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('refuses with exit 14 a committed binary file, names it, and calls no provider', () => {
+    withRepo((root, binDir, scratch) => {
+      writeFileSync(join(root, 'assets.bin'), Buffer.from([0x89, 0x50, 0x00, 0x4e, 0x47]));
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'binary');
+      const calls = join(scratch, 'calls-binary.txt');
+      const result = review(root, binDir, [], { FAKE_MODE: 'go', FAKE_CALLS: calls });
+      expect(result.status).toBe(14);
+      expect(result.stderr).toContain('assets.bin');
+      expect(existsSync(calls)).toBe(false);
     });
   }, REVIEW_TIMEOUT_MS);
 
@@ -415,5 +486,14 @@ describe('extragoal skill', () => {
     const source = readFileSync(skillPath, 'utf8');
     expect(Buffer.byteLength(source)).toBeLessThanOrEqual(6000);
     expect(source).toMatch(/^disable-model-invocation: true$/m);
+  });
+
+  it('tells plugin-only installs how to run the gate, as the ultragoal skill does', () => {
+    expect(readFileSync(skillPath, 'utf8')).toMatch(/CLAUDE_PLUGIN_ROOT/);
+  });
+
+  it('says on the skill and in the help that the gate does not support Windows yet', () => {
+    expect(readFileSync(skillPath, 'utf8')).toMatch(/Windows/);
+    expect(runCli(REPO_ROOT, ['extragoal', 'help']).stdout).toMatch(/Windows/);
   });
 });

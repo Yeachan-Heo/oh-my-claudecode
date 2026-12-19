@@ -71,11 +71,12 @@ async function writeState(sid: string, extra: Record<string, unknown> = {}): Pro
   return root;
 }
 
-// Records the plan the way `omc ultragoal` does, in the ultragoal state of the session (recordSessionPlanId).
+// Records the plan the way `omc ultragoal` does in a Claude Code Bash command: the host sets CLAUDE_CODE_SESSION_ID there and
+// OMC_SESSION_ID is not set (recordSessionPlanId, in the ultragoal state of the session).
 async function recordPlanId(sid: string, planId: string): Promise<void> {
   process.env.OMC_STATE_DIR = STATE_DIR;
-  process.env.OMC_SESSION_ID = sid;
-  try { recordSessionPlanId(PROJECT, planId); } finally { delete process.env.OMC_STATE_DIR; delete process.env.OMC_SESSION_ID; }
+  process.env.CLAUDE_CODE_SESSION_ID = sid;
+  try { recordSessionPlanId(PROJECT, planId); } finally { delete process.env.OMC_STATE_DIR; delete process.env.CLAUDE_CODE_SESSION_ID; }
 }
 
 async function writeToolError(sid: string, toolError: Record<string, unknown>): Promise<void> {
@@ -597,6 +598,43 @@ describe("persistent-mode Stop with a blocker classification", () => {
     const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
     expect(o.decision).toBe("block");
     expect(journalRows(sid)).toEqual([]);
+  });
+
+  // A finished plan under plans/ (resolved: true) is the only plan. Without the switch and without plan_id the Stop judgement
+  // reads the legacy goals.json, which is absent here, so the block stays as before.
+  async function writeFinishedPlan(planIds: string[]): Promise<void> {
+    const root = await stateRoot();
+    fs.rmSync(path.join(root, "ultragoal", "plans"), { recursive: true, force: true });
+    for (const planId of planIds) {
+      const dir = path.join(root, "ultragoal", "plans", planId);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "goals.json"), JSON.stringify({ resolved: true, goals: [{ id: "G001-first", status: "complete" }] }));
+    }
+  }
+
+  it("keeps blocking without the switch when one finished plan is under plans/ and the state names no plan", async () => {
+    const sid = "single-finished-switch-off";
+    await writeState(sid);
+    await writeFinishedPlan(["p1"]);
+    const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
+  });
+
+  it("ends the Stop block with the switch when one finished plan is under plans/ and the state names no plan", async () => {
+    const sid = "single-finished-switch-on";
+    await writeState(sid);
+    await writeFinishedPlan(["p1"]);
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBeUndefined();
+    expect(o.continue).toBe(true);
+  });
+
+  it("blocks with the switch when several finished plans exist and the state names no plan", async () => {
+    const sid = "several-finished-no-plan-id";
+    await writeState(sid);
+    await writeFinishedPlan(["p1", "p2"]);
+    const o = json(runHook(SWITCH, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBe("block");
   });
 
   describe("with a final review round refused at the blocker ceiling", () => {
