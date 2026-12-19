@@ -1,8 +1,9 @@
 /**
  * Wake words. The detector is the user's own process (OMC_VOICE_WAKE_CMD, for
  * example openWakeWord). It receives the trigger list as JSON in
- * OMC_VOICE_WAKE_TRIGGERS and prints one line per detection; each detection
- * starts one voice turn.
+ * OMC_VOICE_WAKE_TRIGGERS and prints one line per detection. A line starts one
+ * voice turn only when it contains a trigger; a line that arrives while a turn
+ * runs is dropped, so one utterance is recorded once.
  */
 
 import { spawn } from "child_process";
@@ -37,12 +38,20 @@ export function normalizeTriggers(words: string[]): string[] {
   return triggers;
 }
 
+/**
+ * The triggers saved by `wake set`, normalized the same way. A hand-edited list that is not an array of strings, that
+ * is empty after normalization, or that breaks the limits of `wake set` gives the default list: an empty trigger would
+ * match every detector line.
+ */
 export function readWakeTriggers(): string[] {
   const wake = readVoiceConfig().wake;
   const configured = typeof wake === "object" && wake !== null ? (wake as Record<string, unknown>).triggers : undefined;
-  return Array.isArray(configured) && configured.every((item) => typeof item === "string") && configured.length > 0
-    ? configured
-    : DEFAULT_WAKE_TRIGGERS;
+  if (!Array.isArray(configured) || !configured.every((item) => typeof item === "string")) return DEFAULT_WAKE_TRIGGERS;
+  try {
+    return normalizeTriggers(configured);
+  } catch {
+    return DEFAULT_WAKE_TRIGGERS;
+  }
 }
 
 export function writeWakeTriggers(triggers: string[]): void {
@@ -59,10 +68,13 @@ export function lineWakes(line: string, triggers: string[]): boolean {
 }
 
 /**
- * Runs the detector and calls onWake for each wake line, one at a time, until
- * the detector exits. A turn that fails goes to onTurnError at once, and the
- * detector keeps running. Rejects when OMC_VOICE_WAKE_CMD is missing or the
- * detector exits non-zero. The detector's stderr goes to this process's stderr.
+ * Runs the detector and calls onWake for each wake line that contains a trigger.
+ * At most one turn runs: a wake line that arrives during a turn is dropped. A
+ * turn that fails goes to onTurnError at once, and the detector keeps running.
+ * Rejects when OMC_VOICE_WAKE_CMD is missing, the detector exits non-zero, or it
+ * is ended by a signal (named in the message). SIGINT, SIGTERM and SIGHUP to this
+ * process end the detector, so it does not keep the microphone after omc stops.
+ * The detector's stderr goes to this process's stderr.
  */
 export async function runWakeDetector(
   env: NodeJS.ProcessEnv,
@@ -78,19 +90,38 @@ export async function runWakeDetector(
   await new Promise<void>((resolve, reject) => {
     const child = spawn(cmd, args, { env: childEnv, stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
     const lines = createInterface({ input: child.stdout });
-    // Turns run one after another; each one ends in onTurnError or in success, so the chain never rejects.
-    let chain: Promise<void> = Promise.resolve();
+    const stopDetector = () => {
+      child.kill("SIGTERM");
+    };
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+    for (const signal of signals) process.on(signal, stopDetector);
+    process.on("exit", stopDetector);
+    const forget = () => {
+      for (const signal of signals) process.off(signal, stopDetector);
+      process.off("exit", stopDetector);
+    };
+    // The turn in flight; a wake line is taken only while it is idle, so the detector cannot queue turns.
+    let turn: Promise<void> | null = null;
     lines.on("line", (line) => {
-      if (!lineWakes(line, triggers)) return;
-      chain = chain
+      if (turn !== null || !lineWakes(line, triggers)) return;
+      turn = Promise.resolve()
         .then(() => onWake())
-        .catch((error: unknown) => onTurnError(error instanceof Error ? error : new Error(String(error))));
+        .catch((error: unknown) => onTurnError(error instanceof Error ? error : new Error(String(error))))
+        .finally(() => {
+          turn = null;
+        });
     });
-    child.on("error", (error) => reject(new Error(`wake detector ${cmd} failed to start: ${error.message}`)));
-    child.on("close", (code) => {
+    child.on("error", (error) => {
+      forget();
       lines.close();
-      void chain.then(() => {
+      reject(new Error(`wake detector ${cmd} failed to start: ${error.message}`));
+    });
+    child.on("close", (code, signal) => {
+      forget();
+      lines.close();
+      void (turn ?? Promise.resolve()).then(() => {
         if (code === 0) resolve();
+        else if (signal !== null) reject(new Error(`wake detector ${cmd} was ended by ${signal}`));
         else reject(new Error(`wake detector ${cmd} ended with exit code ${code}`));
       });
     });

@@ -94,7 +94,9 @@ export function registerVoiceCommand(program: Command): void {
 
   wake
     .command("run")
-    .description("Run OMC_VOICE_WAKE_CMD; each wake line records one utterance into the pane")
+    .description(
+      "Run OMC_VOICE_WAKE_CMD; a line with a trigger records one utterance into the pane. Needs SoX (rec) or OMC_VOICE_REC_CMD: the ffmpeg fallback waits for ENTER, so it is not hands-free.",
+    )
     .option("--pane <id>", "tmux pane id (default: TMUX_PANE); the pane must run Claude Code, the text is typed into it")
     .action((options: { pane?: string }) =>
       runAction(async () => {
