@@ -122,14 +122,12 @@ function addKnownHostLine(line: string): boolean {
   return true;
 }
 
-/** Fetches the host key, shows its fingerprint, and adds it to known_hosts when `confirm` says yes. */
-async function trustHost(entry: SshHostEntry, confirm: ConfirmTrust): Promise<boolean> {
+/** Fetches the host key and shows its fingerprint. Returns the key line when `confirm` says yes, otherwise undefined. */
+async function confirmHostKey(entry: SshHostEntry, confirm: ConfirmTrust): Promise<string | undefined> {
   const line = await fetchHostKey(entry);
   const fingerprint = await fingerprintOf(line);
   const approved = await confirm(`Host key for ${entry.host}:\n${fingerprint}\nAdd it to known_hosts? [y/N] `);
-  if (!approved) return false;
-  addKnownHostLine(line);
-  return true;
+  return approved ? line : undefined;
 }
 
 async function askYesNo(question: string): Promise<boolean> {
@@ -245,22 +243,29 @@ async function addHost(name: string, host: string, options: AddOptions, confirm:
   }
 
   const path = registryPathFor(scope);
-  const entries = readSshHostFileEntries(path);
-  if (entries.some((entry) => isEntryNamed(entry, name))) {
+  const nameTaken = (entries: unknown[]): boolean => entries.some((entry) => isEntryNamed(entry, name));
+  const refuseTaken = (): number => {
     console.error(`"${name}" is already registered in the ${scope} registry; remove it first`);
     return 1;
-  }
+  };
+  if (nameTaken(readSshHostFileEntries(path))) return refuseTaken();
 
+  // The key is confirmed before anything is written. The registry is read again after the prompt, which can wait for
+  // a long time, so an entry added meanwhile is kept. known_hosts changes only after the registry is written.
+  let trustedLine: string | undefined;
   if (options.trustHost === true) {
-    const trusted = await trustHost(check.entry, confirm);
-    if (!trusted) {
+    trustedLine = await confirmHostKey(check.entry, confirm);
+    if (trustedLine === undefined) {
       console.error('host key not trusted; nothing was added');
       return 1;
     }
   }
 
+  const entries = readSshHostFileEntries(path);
+  if (nameTaken(entries)) return refuseTaken();
   entries.push(check.entry);
   atomicWriteJsonSync(path, entries);
+  if (trustedLine !== undefined) addKnownHostLine(trustedLine);
   console.log(`added ${name} to the ${scope} registry`);
   return 0;
 }
