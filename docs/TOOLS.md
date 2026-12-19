@@ -895,7 +895,7 @@ Reads zip, tar and tar.gz archives without unpacking them to disk. Opt-in: regis
 
 #### `archive_read`
 
-Lists and reads a zip, tar, or tar.gz archive. A zip is read from its central directory only, and an entry is inflated when it is read; a tar.gz is inflated once, up to 64 MB. Entry paths that are absolute or climb out with `..` are refused, encrypted entries are refused on read, and binary entries return only their size. Archives over 256 MB are refused, and so are archives with more than 8192 entries.
+Lists and reads a zip, tar, or tar.gz archive. A zip is read from its central directory only, and an entry is inflated when it is read; a tar.gz is inflated up to 64 MB. Each call re-reads the archive (a tar or tar.gz is not cached between calls), so paging through a large archive re-reads it each time. An entry over 16 MB is refused when it is read; the listing and the other entries still work. Entry paths that are absolute or climb out with `..` are refused, encrypted entries are refused on read, and binary entries return only their size. Archives over 256 MB are refused, and so are archives with more than 8192 entries.
 
 A text file or a listing is paged. A page holds at most 32 KB and ends with a line that names the `offset` to continue from. `offset` and `limit` choose the first line or listing index and the most lines returned.
 
