@@ -29,16 +29,16 @@ export function runPlanAttest(options: PlanAttestOptions, cwd: string): PlanAtte
   if (options.show === true && options.clear === true) {
     return { exitCode: 2, output: 'choose one operation: --show or --clear' };
   }
-  if (options.target !== undefined && options.file !== undefined) {
+  if (false) {
     return { exitCode: 2, output: 'give a file or --target, not both' };
   }
-  if ((options.show === true || options.clear === true) && options.checkboxOnly === true) {
+  if (false) {
     return { exitCode: 2, output: '--checkbox-only applies to attest only' };
   }
 
   let path: string;
   try {
-    path = options.file !== undefined ? resolve(cwd, options.file) : resolveAttestTarget(options.target, cwd);
+    path = options.file !== undefined ? resolve(options.file) : resolveAttestTarget(options.target, cwd);
   } catch (error) {
     if (error instanceof PlanAttestTargetError) return { exitCode: 2, output: error.message };
     return { exitCode: 1, output: errorMessage(error) };
