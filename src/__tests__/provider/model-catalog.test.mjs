@@ -147,13 +147,37 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
       expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('100000');
     });
 
-    it('falls back to 200000 when the catalog has no entry or its entry was dropped as conflicting', () => {
+    it('falls back to 200000 when the catalog has no entry or its entry was dropped as conflicting, and sets no model window for that guess', () => {
       const base = fixture('conflict', {
         models: { sonnet: { id: 'fixture-conflict' }, default: 'sonnet' },
         cache: catalog.trimModelsDevCatalog(CONFLICT, new Date().toISOString(), 'fixture'),
       });
       const e = sessionEnv(base);
-      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('200000');
+      expect(e).not.toHaveProperty('CLAUDE_CODE_MAX_CONTEXT_TOKENS');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000');
+    });
+
+    it('takes the prompt window of an entry: the smaller of its context and input limits', () => {
+      const base = fixture('prompt', {
+        models: { sonnet: { id: 'fixture-input' }, default: 'sonnet' },
+        cache: fixtureCache({ 'fixture-input': { context: 400000, input: 272000 } }),
+      });
+      const e = sessionEnv(base);
+      expect(e.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('272000');
+      expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('272000');
+    });
+
+    it('a [1m] id marker is a one-million window unless the tier or the profile sets its own', () => {
+      const marked = fixture('marker', { models: { sonnet: { id: 'fixture-unknown[1m]' }, default: 'sonnet' } });
+      expect(sessionEnv(marked).CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('1000000');
+      const explicit = fixture('marker-explicit', { models: { sonnet: { id: 'fixture-unknown[1m]', contextWindow: 300000 }, default: 'sonnet' } });
+      expect(sessionEnv(explicit).CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('300000');
+    });
+
+    it('a default tier with no window of its own, no catalog entry and no marker sets no model window', () => {
+      const base = fixture('no-window', { models: { sonnet: { id: 'fixture-unlisted' }, default: 'sonnet' } });
+      const e = sessionEnv(base);
+      expect(e).not.toHaveProperty('CLAUDE_CODE_MAX_CONTEXT_TOKENS');
       expect(e.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000');
     });
 
@@ -203,7 +227,47 @@ describe.skipIf(process.platform === 'win32')('model catalog', () => {
     });
   });
 
+  describe('wire API of the tiers', () => {
+    it('a profile whose tiers mix anthropic and a translated wireApi is a profile error that names the tier', () => {
+      const base = fixture('mixed', {
+        models: {
+          opus: { id: 'fixture-opus', wireApi: 'chat-completions' },
+          sonnet: { id: 'fixture-sonnet', wireApi: 'chat-completions' },
+          haiku: { id: 'fixture-haiku', wireApi: 'anthropic' },
+          default: 'opus',
+        },
+      });
+      expect(() => profile.loadProfile(base)).toThrow(/models\.haiku\.wireApi/);
+    });
+
+    it('a profile that translates every tier loads, each tier keeping its own translated wireApi', () => {
+      const base = fixture('all-translated', {
+        models: {
+          opus: { id: 'fixture-opus', wireApi: 'responses' },
+          sonnet: { id: 'fixture-sonnet', wireApi: 'chat-completions' },
+          haiku: { id: 'fixture-haiku', wireApi: 'chat-completions' },
+          default: 'opus',
+        },
+      });
+      const { profile: loaded } = profile.loadProfile(base);
+      expect(loaded.models.opus.wireApi).toBe('responses');
+      expect(loaded.models.haiku.wireApi).toBe('chat-completions');
+    });
+  });
+
   describe('refresh of the cache', () => {
+    it('a partial payload keeps the bundled entries it does not list, and its own entries win', async () => {
+      const dir = join(tmp.dir, 'partial');
+      mkdirSync(dir, { recursive: true });
+      const bundled = catalog.readBundledSnapshot().models;
+      const known = Object.keys(bundled).find((key) => key !== 'glm-5');
+      const partial = { zai: { models: withIds({ 'glm-5': model(1000000, 131072) }) } };
+      expect(await catalog.refreshCatalog({ stateDir: dir, fetchImpl: fakeFetch(ok(partial)).fetchImpl, now: T0 })).toMatchObject({ status: 'updated', models: 1 });
+      const cache = JSON.parse(readFileSync(catalog.cacheFile(dir), 'utf8'));
+      expect(cache.models[known]).toEqual(bundled[known]);
+      expect(cache.models['glm-5']).toEqual({ context: 1000000, output: 131072 });
+    });
+
     it('downloads without a validator, skips the request for 24 h, then revalidates with the ETag and gets 304', async () => {
       const dir = join(tmp.dir, 'refresh');
       mkdirSync(dir, { recursive: true });

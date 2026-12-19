@@ -499,6 +499,18 @@ describe.skipIf(process.platform === 'win32')('provider session launcher', () =>
     }
   });
 
+  it('(N4) with both model catalog switches on, a start goes on (exit 0, claude called, the refresh does not hold the start); a refused start (no key) with them on exits 3 and does not call claude', async () => {
+    const switches = { OMC_PROVIDER_MODEL_CATALOG: '1', OMC_PROVIDER_MODEL_CATALOG_REFRESH: '1' };
+    const f = fixture();
+    const started = await f.run(bg(f, 'p'), switches);
+    expect(started.status, started.stderr).toBe(0);
+    expect(started.called).toBe(true);
+    const refused = fixture({ apiKey: { file: '/nonexistent/provider.key' } });
+    const r = await refused.run(bg(refused, 'p'), switches);
+    expect(r.status).toBe(3);
+    expect(r.called).toBe(false);
+  });
+
   it('(N3) without a profile file the launcher exits with 2 and does not call claude', async () => {
     const f = fixture();
     const r = await f.run(bg(f, 'p'), { OMC_PROVIDER_PROFILES_FILE: join(f.dir, 'missing.jsonc') });
