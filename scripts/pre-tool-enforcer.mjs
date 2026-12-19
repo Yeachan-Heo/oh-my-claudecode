@@ -3166,6 +3166,30 @@ function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
   appendGuardLogRow(data, toolName, stateDir, 'plan-write-guard', row);
 }
 
+// Opt-in review records guard (OMC_ULTRAGOAL_STRICT_GATE=1): review-records.jsonl is written by the SubagentStop hook only,
+// so no file-writing tool may write it, for any agent. Each denial is one row in review-records-guard.jsonl.
+const REVIEW_RECORDS_FILE = 'review-records.jsonl';
+
+function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
+  if (process.env.OMC_ULTRAGOAL_STRICT_GATE !== '1' || !PLAN_WRITE_TOOLS.has(toolName)) return null;
+  const cwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+  const filePaths = [data.tool_input, data.toolInput]
+    .filter((input) => input !== null && typeof input === 'object' && !Array.isArray(input))
+    .flatMap((input) => PLAN_WRITE_PATH_FIELDS.map((field) => input[field]))
+    .filter((value) => typeof value === 'string' && value.trim() !== '');
+  const recordsPath = filePaths.find((candidate) => basename(resolve(cwd, candidate)) === REVIEW_RECORDS_FILE);
+  if (recordsPath === undefined) return null;
+  appendGuardLogRow(data, toolName, stateDir, 'review-records-guard', { decision: 'deny', path: recordsPath.slice(0, 300) });
+  return {
+    continue: true,
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: `[REVIEW RECORDS GUARD] ${REVIEW_RECORDS_FILE} is written only by the SubagentStop hook (denied: "${recordsPath.slice(0, 200)}").`,
+    },
+  };
+}
+
 // The absolute target of a write tool call: the first non-blank path field (PLAN_WRITE_PATH_FIELDS) of tool_input or
 // toolInput, resolved against the call's cwd. Null for any other tool and when no field names a path.
 function writeTargetPath(toolName, data, directory) {
@@ -3420,6 +3444,12 @@ async function main() {
 
     // Opt-in plan write guard (OMC_PLANNER_WRITE_GUARD=1): the planner may write only plan files.
     if (PLAN_WRITE_TOOLS.has(toolName)) {
+      const reviewRecordsDeny = evaluateReviewRecordsGuard(toolName, data, directory, stateDir);
+      if (reviewRecordsDeny) {
+        reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('review-records-guard', reviewRecordsDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+        emitPreToolUseOutput(reviewRecordsDeny, data);
+        return;
+      }
       const planWriteDeny = evaluatePlanWriteGuard(toolName, data, directory, stateDir);
       if (planWriteDeny) {
         planWriteDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('plan-write-guard', planWriteDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
