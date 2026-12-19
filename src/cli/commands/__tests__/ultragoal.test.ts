@@ -96,6 +96,32 @@ describe('omc ultragoal CLI', () => {
     });
   });
 
+  it('record-user-blocker appends the ledger row and leaves the active goal in progress', async () => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--goal', 'Second::second']);
+      await ultragoalCommand(['complete-goals', '--json']);
+      captured.out.length = 0;
+
+      await ultragoalCommand(['record-user-blocker', '--goal-id', 'G001-first', '--evidence', 'the staging deploy key is needed and only the user holds it', '--json']);
+      expect(process.exitCode).toBe(0);
+      const result = JSON.parse(captured.out.join('')) as { blockedGoal: { id: string; status: string } };
+      expect(result.blockedGoal).toMatchObject({ id: 'G001-first', status: 'in_progress' });
+      const ledger = await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8');
+      expect(ledger).toMatch(/"event":"goal_user_blocked"/);
+    });
+  });
+
+  it('record-user-blocker refuses evidence shorter than 20 characters', async () => {
+    await withTempCwd(async (cwd) => {
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first']);
+      const before = await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8');
+      await ultragoalCommand(['record-user-blocker', '--goal-id', 'G001-first', '--evidence', 'x']);
+      expect(process.exitCode).toBe(1);
+      expect(captured.err.join('\n')).toMatch(/at least 20 characters/);
+      expect(await readFile(join(cwd, '.omc/ultragoal/ledger.jsonl'), 'utf-8')).toBe(before);
+    });
+  });
+
   it('complete-goals emits Claude /goal handoff text for the active story', async () => {
     await withTempCwd(async () => {
       await ultragoalCommand([
