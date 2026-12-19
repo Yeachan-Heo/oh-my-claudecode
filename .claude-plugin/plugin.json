@@ -68,6 +68,7 @@
     "./skills/models/",
     "./skills/omc-doctor/",
     "./skills/omc-setup/",
+    "./skills/perf-diagnosis/",
     "./skills/personal-mode/",
     "./skills/plan/",
     "./skills/pr/",
