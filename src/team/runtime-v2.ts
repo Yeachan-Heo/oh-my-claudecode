@@ -2879,6 +2879,7 @@ async function refuseRecoveryPane(
 ): Promise<RecoverDeadWorkerV2Error> {
   if (!isWorkerBinaryAttestationRefusal(error))
     return recoveryDescriptorError(error);
+  return recoveryDescriptorError(error); // MUTATION: never stop the pane
   const stopped = await withTeamInstanceLifecycleLock(
     instance.cwd,
     instance.team_name,
