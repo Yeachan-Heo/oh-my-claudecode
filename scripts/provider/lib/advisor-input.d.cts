@@ -5,5 +5,10 @@ export declare function verifyPath(
   options?: {
     realpathFn?: (path: string) => string;
     env?: Record<string, string | undefined>;
+    pathApi?: {
+      isAbsolute(path: string): boolean;
+      join(...parts: string[]): string;
+      relative(from: string, to: string): string;
+    };
   },
 ): { real: string } | { refusal: string };
