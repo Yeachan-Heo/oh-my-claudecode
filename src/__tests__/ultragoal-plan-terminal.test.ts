@@ -1,6 +1,6 @@
 /**
- * Shared judgement of scripts/lib/ultragoal-plan.mjs, used by the Stop hook and the pre-tool /goal guard.
- * The hooks run the same functions, so these tests cover both copies of the rules.
+ * Unit tests of the shared judgement in scripts/lib/ultragoal-plan.mjs. The Stop hook and the pre-tool /goal guard import these
+ * functions; the wiring of each hook (the switch, a plan_id in the state) is covered by its own hook tests.
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
@@ -13,6 +13,7 @@ import { CLASSIFICATION_STALE_EVENTS } from '../ultragoal/artifacts.js';
 interface PlanModule {
   ultragoalPlanTerminal(plan: unknown, planAware: boolean): boolean;
   currentBlockerClassification(planDir: string, activeGoalId: string): string | null;
+  isCappedReviewRefusalCurrent(planDir: string): boolean;
   STALE_CLASSIFICATION_EVENTS: Set<string>;
 }
 
@@ -59,6 +60,24 @@ describe('ultragoalPlanTerminal', () => {
   it('a missing plan is not terminal', () => {
     expect(planModule.ultragoalPlanTerminal(null, true)).toBe(false);
     expect(planModule.ultragoalPlanTerminal(null, false)).toBe(false);
+  });
+});
+
+describe('isCappedReviewRefusalCurrent', () => {
+  const capped = { event: 'final_review_failed', capped: true, goalId: 'G001-first' };
+
+  it('is current after the capped refusal', () => {
+    expect(planModule.isCappedReviewRefusalCurrent(planDirWithLedger('capped-only', [capped]))).toBe(true);
+  });
+
+  it('a note (steer --kind annotate_ledger) changes no goal and does not resume the work', () => {
+    const dir = planDirWithLedger('capped-note', [capped, { event: 'steering_accepted', steeringKind: 'annotate_ledger', goalId: 'G001-first' }]);
+    expect(planModule.isCappedReviewRefusalCurrent(dir)).toBe(true);
+  });
+
+  it('a steering that changes the plan resumes the work', () => {
+    const dir = planDirWithLedger('capped-steer', [capped, { event: 'steering_accepted', steeringKind: 'add_subgoal', goalId: 'G002-second' }]);
+    expect(planModule.isCappedReviewRefusalCurrent(dir)).toBe(false);
   });
 });
 

@@ -629,6 +629,17 @@ describe("persistent-mode Stop with a blocker classification", () => {
     expect(o.continue).toBe(true);
   });
 
+  it("ends the Stop block without the switch when the state names a finished plan under plans/", async () => {
+    const sid = "plan-id-switch-off";
+    await writeState(sid);
+    await writeFinishedPlan(["p1", "p2"]);
+    await recordPlanId(sid, "p1");
+    expect(readState(await stateRoot(), sid).plan_id).toBe("p1");
+    const o = json(runHook({}, sid, { transcript_path: writeTranscript(sid) }));
+    expect(o.decision).toBeUndefined();
+    expect(o.continue).toBe(true);
+  });
+
   it("blocks with the switch when several finished plans exist and the state names no plan", async () => {
     const sid = "several-finished-no-plan-id";
     await writeState(sid);

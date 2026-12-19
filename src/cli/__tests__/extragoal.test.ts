@@ -78,7 +78,8 @@ function writeFakeProvider(dir: string, provider: string): string {
     '  mode = seq[Math.min(n, seq.length - 1)];',
     "  fs.writeFileSync(env.FAKE_COUNTER, String(n + 1));",
     '}',
-    "if (mode === 'write') fs.writeFileSync(require('path').join(process.cwd(), 'notes.txt'), 'written by reviewer\\n');",
+    "if (mode === 'write') fs.writeFileSync(require('path').join(process.cwd(), 'notes.txt'), 'written by reviewer\n');",
+    "if (mode === 'fail') { process.stderr.write('fake auth error: not logged in'); process.exit(1); }",
     'const token = (prompt.match(/INPUT TOKEN: (\\S+)/) || [])[1] || "missing";',
     "const lines = [];",
     "if (mode === 'garbage') lines.push('Analyzing the diff now.');",
@@ -211,11 +212,15 @@ describe('omc extragoal review', () => {
     });
   }, REVIEW_TIMEOUT_MS);
 
-  it('refuses a provider outside the read-only list without --allow-unverified-provider', () => {
+  it('refuses a provider outside the read-only list, with or without --allow-same-family, and calls no provider', () => {
     withRepo((root, binDir, scratch) => {
       const calls = join(scratch, 'calls.txt');
       const result = runCli(root, ['extragoal', 'review', '--base', 'main', '--provider', 'grok'], reviewEnv(binDir, { FAKE_CALLS: calls }));
       expect(result.status).toBe(2);
+      expect(existsSync(calls)).toBe(false);
+      const withFlag = runCli(root, ['extragoal', 'review', '--base', 'main', '--provider', 'grok', '--allow-same-family'], reviewEnv(binDir, { FAKE_CALLS: calls }));
+      expect(withFlag.status).toBe(2);
+      expect(withFlag.stderr).toMatch(/has no read-only mode/);
       expect(existsSync(calls)).toBe(false);
     });
   }, REVIEW_TIMEOUT_MS);
@@ -395,6 +400,28 @@ describe('omc extragoal review', () => {
     });
   }, REVIEW_TIMEOUT_MS);
 
+  it('shows a mode-only change with its header to the reviewer, and does not refuse it', () => {
+    withRepo((root, binDir, scratch) => {
+      // README.md has no hunk when only its mode changes; src/a.txt, added by the branch, carries the line the verdict cites.
+      git(root, 'update-index', '--chmod=+x', 'README.md');
+      git(root, 'commit', '-q', '-m', 'make the readme executable');
+      const promptCopy = join(scratch, 'prompt-mode.txt');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy }).status).toBe(0);
+      expect(readFileSync(promptCopy, 'utf8')).toMatch(/=== diff file README\.md ===\ndiff --git a\/README\.md b\/README\.md\nold mode 100644\nnew mode 100755/);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('shows an empty new file with its header to the reviewer, and does not refuse it', () => {
+    withRepo((root, binDir, scratch) => {
+      writeRepoFile(root, 'empty.txt', '');
+      git(root, 'add', '-A');
+      git(root, 'commit', '-q', '-m', 'empty file');
+      const promptCopy = join(scratch, 'prompt-empty.txt');
+      expect(review(root, binDir, [], { FAKE_MODE: 'go', FAKE_PROMPT_COPY: promptCopy }).status).toBe(0);
+      expect(readFileSync(promptCopy, 'utf8')).toMatch(/=== diff file empty\.txt ===\ndiff --git a\/empty\.txt b\/empty\.txt\nnew file mode 100644/);
+    });
+  }, REVIEW_TIMEOUT_MS);
+
   it('refuses with exit 14 a committed binary file, names it, and calls no provider', () => {
     withRepo((root, binDir, scratch) => {
       writeFileSync(join(root, 'assets.bin'), Buffer.from([0x89, 0x50, 0x00, 0x4e, 0x47]));
@@ -429,6 +456,9 @@ describe('omc extragoal review', () => {
       const web = makeRepo(join(workspace, 'web'));
       const binDir = writeFakeProvider(scratch, 'codex');
       expect(review(api, binDir, [], { FAKE_MODE: 'stop' }).status).toBe(10);
+      // The marker is in effect: the state lives under the workspace's .omc, and the repository has no .omc of its own.
+      expect(existsSync(join(workspace, '.omc', 'state', 'extragoal'))).toBe(true);
+      expect(existsSync(join(api, '.omc'))).toBe(false);
       expect(review(web, binDir, [], { FAKE_MODE: 'stop' }).status).toBe(10);
       expect(readState(web)).toMatchObject({ round: 1 });
       expect(readState(api)).toMatchObject({ round: 1 });
@@ -436,6 +466,28 @@ describe('omc extragoal review', () => {
       rmSync(workspace, { recursive: true, force: true });
       rmSync(scratch, { recursive: true, force: true });
     }
+  }, REVIEW_TIMEOUT_MS * 2);
+
+  it('explains a failed provider run and prints its stderr, though the advisor wrote an artifact', () => {
+    withRepo((root, binDir) => {
+      const result = review(root, binDir, [], { FAKE_MODE: 'fail' });
+      expect(result.status).toBe(11);
+      expect(result.stderr).toMatch(/provider codex produced no answer \(exit status 1\)/);
+      expect(result.stderr).toContain('fake auth error: not logged in');
+    });
+  }, REVIEW_TIMEOUT_MS);
+
+  it('counts the rounds of one branch whatever spelling --base has', () => {
+    withRepo((root, binDir, scratch) => {
+      const sequence = { FAKE_SEQUENCE: 'stop,go', FAKE_COUNTER: join(scratch, 'counter.txt') };
+      expect(review(root, binDir, [], sequence).status).toBe(10);
+      writeRepoFile(root, 'src/a.txt', 'line one\nline two fixed\nline three\n');
+      git(root, 'add', 'src/a.txt');
+      git(root, 'commit', '-q', '-m', 'address concern');
+      const second = runCli(root, ['extragoal', 'review', '--base', 'refs/heads/main', '--provider', 'codex', '--dispositions', writeDispositions(root)], reviewEnv(binDir, sequence));
+      expect(second.status).toBe(0);
+      expect(readState(root)).toMatchObject({ round: 2 });
+    });
   }, REVIEW_TIMEOUT_MS * 2);
 
   it('prints the state with omc extragoal status', () => {

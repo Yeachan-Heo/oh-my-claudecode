@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ultragoalCommand } from '../ultragoal.js';
 import { readModeState, writeModeState } from '../../../lib/mode-state-io.js';
+import { recordSessionPlanId } from '../../../ultragoal/artifacts.js';
 
 async function withTempCwd<T>(run: (cwd: string) => Promise<T>): Promise<T> {
   const cwd = await mkdtemp(join(tmpdir(), 'omc-ultragoal-cli-'));
@@ -148,7 +149,57 @@ describe('omc ultragoal CLI', () => {
       writeModeState('ultragoal', { active: true, session_id: sessionId, current_phase: 'executing' }, cwd, sessionId);
       await withSessionEnv({ CLAUDE_CODE_SESSION_ID: '../evil' }, () =>
         ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--plan-id', 'alpha']));
+      expect(process.exitCode).toBe(0);
+      expect(await readFile(join(cwd, '.omc/ultragoal/plans/alpha/goals.json'), 'utf-8')).toMatch(/"planId": "alpha"/);
       expect(readModeState('ultragoal', cwd, sessionId)?.plan_id).toBeUndefined();
+    });
+  });
+
+  it('skips an invalid host session variable and records under the valid one', async () => {
+    await withTempCwd(async (cwd) => {
+      const sessionId = 'ultragoal-host-mixed';
+      writeModeState('ultragoal', { active: true, session_id: sessionId, current_phase: 'executing' }, cwd, sessionId);
+      await withSessionEnv({ CLAUDE_SESSION_ID: '../evil', CLAUDE_CODE_SESSION_ID: sessionId }, () =>
+        ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--plan-id', 'alpha']));
+      expect(process.exitCode).toBe(0);
+      expect(readModeState('ultragoal', cwd, sessionId)).toMatchObject({ plan_id: 'alpha' });
+    });
+  });
+
+  it('records plan_id under the host session when OMC_SESSION_ID names a session with no ultragoal state', async () => {
+    await withTempCwd(async (cwd) => {
+      const hostSession = 'ultragoal-host-fallback';
+      writeModeState('ultragoal', { active: true, session_id: hostSession, current_phase: 'executing' }, cwd, hostSession);
+      await withSessionEnv({ OMC_SESSION_ID: 'ultragoal-cli-no-state', CLAUDE_CODE_SESSION_ID: hostSession }, () =>
+        ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'First::first', '--plan-id', 'alpha']));
+      expect(process.exitCode).toBe(0);
+      expect(readModeState('ultragoal', cwd, hostSession)).toMatchObject({ plan_id: 'alpha' });
+    });
+  });
+
+  it('recordSessionPlanId records no plan whose directory does not exist', async () => {
+    await withTempCwd(async (cwd) => {
+      const sessionId = 'ultragoal-missing-plan';
+      writeModeState('ultragoal', { active: true, session_id: sessionId, current_phase: 'executing', plan_id: 'alpha' }, cwd, sessionId);
+      await withSessionEnv({ OMC_SESSION_ID: sessionId }, async () => {
+        recordSessionPlanId(cwd, 'gamma');
+      });
+      expect(readModeState('ultragoal', cwd, sessionId)?.plan_id).toBeUndefined();
+    });
+  });
+
+  it('a refused steer with --plan-id of another plan leaves the session plan_id unchanged', async () => {
+    await withTempCwd(async (cwd) => {
+      const sessionId = 'ultragoal-refused-steer';
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'Alpha::alpha', '--plan-id', 'alpha']);
+      await ultragoalCommand(['create-goals', '--brief', 'brief', '--goal', 'Beta::beta', '--plan-id', 'beta']);
+      writeModeState('ultragoal', { active: true, session_id: sessionId, current_phase: 'executing', plan_id: 'alpha' }, cwd, sessionId);
+      captured.err.length = 0;
+      await withSessionEnv({ OMC_SESSION_ID: sessionId }, () =>
+        ultragoalCommand(['steer', '--kind', 'add_subgoal', '--title', 'Extra', '--plan-id', 'beta', '--evidence', 'the blocker needs a separate story', '--rationale', 'keeps the blocked story honest']));
+      expect(process.exitCode).toBe(1);
+      expect(captured.err.join('\n')).toMatch(/steer rejected/);
+      expect(readModeState('ultragoal', cwd, sessionId)?.plan_id).toBe('alpha');
     });
   });
 

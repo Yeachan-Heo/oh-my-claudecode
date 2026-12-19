@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
@@ -9,6 +9,7 @@ import {
   lastBlockerClassification,
   startNextUltragoal,
   steerUltragoal,
+  ultragoalLedgerPath,
 } from '../artifacts.js';
 
 async function withTempRepo<T>(run: (cwd: string) => Promise<T>): Promise<T> {
@@ -64,6 +65,26 @@ describe('ultragoal blocker classification', () => {
       await steerUltragoal(cwd, { kind: 'annotate_ledger', evidence: 'fixture regenerated', rationale: 'record the fix' });
 
       expect(await lastBlockerClassification(cwd)).toMatchObject({ classification: 'resolvable', valid: false });
+    });
+  });
+
+  it('a classification of a goal other than the active one is reported as not valid', async () => {
+    await withTempRepo(async (cwd) => {
+      await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'First', objective: 'Complete first milestone.' }, { title: 'Second', objective: 'Complete second milestone.' }] });
+      await startNextUltragoal(cwd);
+      await appendFile(ultragoalLedgerPath(cwd), `${JSON.stringify({ ts: new Date().toISOString(), event: 'blocker_classified', goalId: 'G002-second', classification: 'human_blocked', evidence: 'the staging host is unreachable' })}\n`);
+
+      expect(await lastBlockerClassification(cwd)).toMatchObject({ goalId: 'G002-second', valid: false });
+    });
+  });
+
+  it('reports no classification when the plan has no ledger', async () => {
+    await withTempRepo(async (cwd) => {
+      await createUltragoalPlan(cwd, { brief: 'brief', goals: [{ title: 'First', objective: 'Complete first milestone.' }] });
+      await startNextUltragoal(cwd);
+      await rm(ultragoalLedgerPath(cwd));
+
+      expect(await lastBlockerClassification(cwd)).toBeNull();
     });
   });
 
