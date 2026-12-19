@@ -6,7 +6,7 @@
 import type { TodoItem } from "../types.js";
 /**
  * Render todo progress.
- * Returns null if no todos.
+ * Returns null if no todos. Abandoned todos are left out of the count.
  *
  * Format: todos:2/5
  */
