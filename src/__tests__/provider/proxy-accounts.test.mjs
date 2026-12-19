@@ -690,7 +690,12 @@ describe.skipIf(process.platform === 'win32')('gateway account pool', () => {
     const c = newCase(fake, 'translated');
     const file = join(c.dir, 'providers.jsonc');
     const doc = JSON.parse(readFileSync(file, 'utf8'));
-    doc.profiles.acme.models = { opus: { id: 'acme-opus' }, sonnet: { id: 'acme-large', wireApi: 'chat-completions' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    doc.profiles.acme.models = {
+      opus: { id: 'acme-opus', wireApi: 'chat-completions' },
+      sonnet: { id: 'acme-large', wireApi: 'chat-completions' },
+      haiku: { id: 'acme-small', wireApi: 'chat-completions' },
+      default: 'sonnet',
+    };
     writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
     fake.answer = () => ({
       status: 200,
