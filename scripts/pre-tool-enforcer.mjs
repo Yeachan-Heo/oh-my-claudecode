@@ -38,6 +38,7 @@ import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, je
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { recordTurnTool } from './lib/plan-turn-guard.mjs';
 import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
@@ -3475,6 +3476,8 @@ async function main() {
     // Record Skill invocations to flow trace
     data = {};
     try { data = JSON.parse(input); } catch {}
+    // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): the last main-thread tool of a plan-mode turn.
+    await recordTurnTool(data);
     await setJevHookContext(data);
     await resolveJevSessionFiles(data, directory);
 
