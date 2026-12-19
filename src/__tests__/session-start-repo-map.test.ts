@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,21 +19,54 @@ const FILES: Record<string, string> = {
   'c.ts': 'import { parse } from "./a";\n\nparse("2");\n',
 };
 
+// Six files with six definitions each: far more than a 60-token map holds.
+const MANY_FILES: Record<string, string> = Object.fromEntries(
+  Array.from({ length: 6 }, (_, file) => [
+    `m${file}.ts`,
+    Array.from({ length: 6 }, (_, def) => `export function fn${file}x${def}(v: number): number {\n  return v + ${def};\n}\n`).join('\n'),
+  ]),
+);
+
 interface Fixture {
   root: string;
   workspace: string;
   stateDir: string;
 }
 
+async function waitFor(check: () => boolean, ms: number): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error('timed out waiting for the background child');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+// dist/tools/repo-map-tools.js is a stub that writes the directory it maps to `marker`; node_modules holds the two packages
+// the tool imports, so the refresh child finds them as it does in an installed plugin.
+function installRefreshStub(root: string, marker: string): void {
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
+  mkdirSync(join(root, 'dist', 'tools'), { recursive: true });
+  writeFileSync(
+    join(root, 'dist', 'tools', 'repo-map-tools.js'),
+    `import { writeFileSync } from 'node:fs';\n`
+      + `export const repoMapTool = { handler: async ({ path }) => { writeFileSync(${JSON.stringify(marker)}, path); return {}; } };\n`,
+  );
+  for (const name of ['zod', '@ast-grep/napi']) {
+    mkdirSync(join(root, 'node_modules', name), { recursive: true });
+    writeFileSync(join(root, 'node_modules', name, 'package.json'), JSON.stringify({ name, main: 'index.js' }));
+    writeFileSync(join(root, 'node_modules', name, 'index.js'), 'module.exports = {};\n');
+  }
+}
+
 // The cache is written by repo_map itself, so the hook reads the file the tool writes.
-async function fixture(withCache: boolean): Promise<Fixture> {
+async function fixture(withCache: boolean, files: Record<string, string> = FILES): Promise<Fixture> {
   const root = mkdtempSync(join(tmpdir(), 'omc-repo-map-start-'));
   roots.push(root);
   const workspace = join(root, 'work');
   const stateDir = join(root, 'omc-state');
   mkdirSync(workspace, { recursive: true });
   execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'ignore' });
-  for (const [name, content] of Object.entries(FILES)) writeFileSync(join(workspace, name), content);
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(workspace, name), content);
   if (withCache) {
     const previous = process.env.OMC_STATE_DIR;
     process.env.OMC_STATE_DIR = stateDir;
@@ -107,15 +140,54 @@ describe('repo map in the SessionStart context', () => {
     expect(context).not.toContain('<repo-map>');
   }, 20_000);
 
-  it('cuts the map to OMC_REPO_MAP_START_TOKENS', async () => {
-    const built = await fixture(true);
+  it('cuts the map to OMC_REPO_MAP_START_TOKENS, at a whole line', async () => {
+    const built = await fixture(true, MANY_FILES);
 
-    const block = repoMapBlock(runSessionStart('startup', built, {
+    const full = repoMapBlock(runSessionStart('startup', built, { OMC_REPO_MAP_START: '1' }));
+    const cut = repoMapBlock(runSessionStart('startup', built, {
       OMC_REPO_MAP_START: '1',
       OMC_REPO_MAP_START_TOKENS: '60',
     }));
 
-    expect(block).toBeDefined();
-    expect(block!.length).toBeLessThanOrEqual(60 * 4 + 40);
+    const defLines = (block: string) => block.split('\n').filter((line) => /^  L\d+ /.test(line)).length;
+    expect(full).toBeDefined();
+    expect(cut).toBeDefined();
+    expect(cut!.length).toBeLessThanOrEqual(60 * 4 + 40);
+    expect(defLines(cut!)).toBeGreaterThan(0);
+    expect(defLines(cut!)).toBeLessThan(defLines(full!));
+    for (const line of cut!.split('\n').slice(1, -1)) expect(line).toMatch(/^(\S.*:|  L\d+ .+)$/);
+  }, 30_000);
+
+  it('starts with the switch off even when the block modules are missing from the plugin copy', async () => {
+    const built = await fixture(true);
+    for (const name of ['repo-map-start.mjs', 'repo-map-core.mjs']) {
+      rmSync(join(built.root, 'scripts', 'lib', name), { force: true });
+    }
+
+    const context = runSessionStart('startup', built);
+
+    expect(context).not.toContain('<repo-map>');
+  }, 20_000);
+
+  it('refreshes the cache in a detached child when the switch is on', async () => {
+    const built = await fixture(false);
+    const marker = join(built.root, 'refreshed.txt');
+    installRefreshStub(built.root, marker);
+
+    runSessionStart('startup', built, { OMC_REPO_MAP_START: '1', OMC_HOOK_BACKGROUND_CHILD: '' });
+
+    await waitFor(() => existsSync(marker), 20_000);
+    expect(readFileSync(marker, 'utf8')).toBe(built.workspace);
+  }, 30_000);
+
+  it('starts no refresh child when the switch is off', async () => {
+    const built = await fixture(false);
+    const marker = join(built.root, 'refreshed.txt');
+    installRefreshStub(built.root, marker);
+
+    runSessionStart('startup', built, { OMC_HOOK_BACKGROUND_CHILD: '' });
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+
+    expect(existsSync(marker)).toBe(false);
   }, 20_000);
 });
