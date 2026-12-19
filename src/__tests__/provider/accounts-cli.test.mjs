@@ -385,7 +385,7 @@ describe.skipIf(process.platform === 'win32')('account command', () => {
       expect(readFileSync(file, 'utf8')).toBe(before);
     });
 
-    it('opening result: enable adds the six account keys to the copy under the accounts lock, keeps the user keys and never prints the token', async () => {
+    it('opening result: enable adds the six account keys to the copy, keeps the user keys and never prints the token', async () => {
       const c = setup();
       const file = settingsCopy(c);
       const gw = await gateway(c);
