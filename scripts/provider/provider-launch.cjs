@@ -49,6 +49,11 @@ try {
   throw e;
 }
 const profile = loaded.profile;
+// A background session (--bg) outlives this launcher, and the lease of the local service ends with the launcher. An idle stop would
+// then stop the server under a running session, so --bg needs idleStopMs 0 (the service runs until `provider-local-service stop`).
+if (profile.localService && argv.includes('--bg') && profile.localService.idleStopMs > 0) {
+  fail(2, '--bg with localService.idleStopMs above 0 is refused: the background session outlives the launcher and its lease; set idleStopMs to 0 for --bg');
+}
 const helperPath = join(__dirname, 'provider-key-helper.cjs');
 const read = settingsLib.readKey(profile, process.env, helperPath);
 if (read.error) fail(3, read.error);

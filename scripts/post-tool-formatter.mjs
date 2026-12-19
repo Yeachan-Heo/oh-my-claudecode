@@ -1,8 +1,9 @@
 /* global process */
 // OMC Post-Tool-Formatter (PostToolUse for Write, Edit and MultiEdit)
-// Runs the configured formatters on the file the agent has just changed. Opt-in: OMC_FORMATTER=1, or a `formatter`
-// key in .omc/config.json (or the user's .omc-config.json). Adds a short note for the model only when the formatter
-// changed the file. Formatter failures go to <state>/formatter.log.
+// Runs the configured formatters on the file the agent has just changed. Opt-in: OMC_FORMATTER=1 is the only switch. A
+// `formatter` key in the project config (<state root>/config.json) or in the user's .omc-config.json chooses the formatters;
+// it never switches them on, so a cloned project cannot start a command by itself. Adds a short note for the model only when
+// the formatter changed the file. Formatter failures go to <state>/formatter.log.
 //
 // This module is not a hook of its own: post-tool-rules-injector.mjs, the one registered PostToolUse handler for these
 // tools, calls formatterContextFor in-process, so a formatter that is switched off starts no process.
@@ -62,7 +63,9 @@ export async function formatterContextFor({ toolName, filePath, cwd }) {
   if (process.env.OMC_AUTO_CHECK === '1') return null;
   if (!EDIT_TOOLS.has(toolName) || typeof filePath !== 'string' || filePath === '') return null;
 
-  const config = formatterConfigFor(loadFormatterSetting(cwd), process.env);
+  // Without the switch no config file is read and no process starts.
+  if (process.env.OMC_FORMATTER !== '1') return null;
+  const config = formatterConfigFor(await loadFormatterSetting(cwd));
   if (config === false) return null;
 
   const result = formatAfterEdit({ filePath, cwd, config });

@@ -3,8 +3,9 @@
 // lease with acquire() before it starts its child and gives it back with release() when the child ends. The service runs
 // under a supervisor process (`run` of provider-local-service.cjs, started detached): the supervisor starts the model
 // server, marks it ready when its health URL answers, drops the leases of dead processes once a second, and stops the server
-// after idleStopMs without leases (0: only the stop command ends it). A start is serialized: the supervisor is started under
-// the slot lock of the service directory, the other starts wait for its readiness.
+// after idleStopMs without leases (0: only the stop command ends it). It also stops a ready server whose health URL has not answered
+// for readyTimeoutMs; the next start then replaces it. A start is serialized: the supervisor is started under the slot lock of the
+// service directory, the other starts wait for its readiness.
 // Files of the service directory (<state dir>/local-service): service.pid (JSON: supervisor and server identity, the ready
 // flag and the time of the start), service.log (masked tail of the server stderr), leases/<pid>.json (one per lease).
 // A process counts as alive when it exists and is not a zombie; start identities (see slots.cjs) guard against reused pids.
@@ -24,7 +25,6 @@ const DIR = 'local-service';
 const SUPERVISOR = join(__dirname, '..', 'provider-local-service.cjs');
 const PROBE_TIMEOUT_MS = 2000;
 const PROBE_INTERVAL_MS = 200;
-const LOCK_RETRY_MS = 200;
 const READY_SLACK_MS = 1000;
 const TICK_MS = 1000;
 const TERM_WAIT_MS = 5000;
@@ -171,11 +171,19 @@ function startSupervisor(profile, env, dir) {
   writeAtomic(pidFileOf(dir), JSON.stringify({ runner: identity(child.pid), server: null, ready: false, ts: Date.now() }));
 }
 
-// Under the slot lock. A supervisor that is still booting (not ready, within readyTimeoutMs of its start) is waited for; any other
-// record is ended together with its server, and a new supervisor starts. Returns true (undefined from underSlotLock means the lock was busy).
+// A record is stale when its supervisor is gone, or when it never became ready within readyTimeoutMs of its start. A live service
+// that is ready is never stale here: one failed probe does not make it so, and the supervisor stops a service that stays unreachable.
+function staleRecord(record, service) {
+  if (!record || !lives(record.runner)) return true;
+  return !record.ready && Date.now() - record.ts >= service.readyTimeoutMs;
+}
+
+// Under the slot lock. A record that is not stale (a supervisor that is booting, or a ready service) is left alone: the caller polls the
+// health URL. A stale record is ended together with its server, and a new supervisor starts. Returns true (undefined from underSlotLock
+// means the lock was busy).
 function startUnderLock(profile, env, dir) {
   const record = readJson(pidFileOf(dir));
-  if (record && lives(record.runner) && !record.ready && Date.now() - record.ts < profile.localService.readyTimeoutMs) return true;
+  if (record && !staleRecord(record, profile.localService)) return true;
   terminate(record?.runner);
   terminate(record?.server);
   try { unlinkSync(pidFileOf(dir)); } catch { /* none */ }
@@ -184,8 +192,10 @@ function startUnderLock(profile, env, dir) {
 }
 
 // Makes the service answer on its health URL and takes a lease for this process. The lease is taken first, so an idle stop cannot end
-// the service under a start that is still waiting. Returns { ok: true }, or { ok: false, reason, tail } with the last masked stderr lines of
-// the server. The caller gives the lease back with release() whatever the outcome.
+// the service under a start that is still waiting. Each round that finds the URL silent starts a service only when there is none or its
+// record is stale (a busy lock is retried in the next round), so a service that died during the wait is replaced within the deadline.
+// Returns { ok: true }, or { ok: false, reason, tail } with the last masked stderr lines of the server. The caller gives the lease
+// back with release() whatever the outcome.
 async function acquire(profile, env) {
   const service = profile.localService;
   try {
@@ -193,18 +203,14 @@ async function acquire(profile, env) {
     ensureDirs(dir);
     writeLease(dir);
     const deadline = Date.now() + service.readyTimeoutMs + READY_SLACK_MS;
-    if (await probe(service.healthUrl)) return { ok: true };
-    while (underSlotLock(dir, () => startUnderLock(profile, env, dir)) === undefined) {
-      if (Date.now() >= deadline) return { ok: false, reason: 'the start of the model service is held by another start', tail: tailOf(dir) };
-      await sleep(LOCK_RETRY_MS);
-    }
-    while (!(await probe(service.healthUrl))) {
+    for (;;) {
+      if (await probe(service.healthUrl)) return { ok: true };
       if (Date.now() >= deadline) {
         return { ok: false, reason: `the model service does not answer at ${service.healthUrl} within ${service.readyTimeoutMs} ms`, tail: tailOf(dir) };
       }
+      underSlotLock(dir, () => startUnderLock(profile, env, dir));
       await sleep(PROBE_INTERVAL_MS);
     }
-    return { ok: true };
   } catch (e) {
     return { ok: false, reason: `the model service cannot be started (${e.code || e.message})`, tail: '' };
   }
@@ -259,27 +265,35 @@ function supervise(profile, env) {
   server.on('close', (code, signal) => finish(`server ended (${code ?? signal})`));
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => stopServer(`signal ${signal}`));
 
+  // The health URL is probed every tick, one probe at a time. Until the first answer the service is booting (readyTimeoutMs from its
+  // start). After it, a service that has not answered for readyTimeoutMs is stopped, so the next start replaces it: one failed probe
+  // does not stop it.
   let probing = false;
   let idleSince = null;
+  let lastAnswer = Date.now();
   const readyDeadline = ts + service.readyTimeoutMs;
   timer = setInterval(() => {
     if (stopping || finished) return;
     const now = Date.now();
-    if (!record.ready) {
-      if (now >= readyDeadline) {
-        stopServer(`not ready at ${service.healthUrl} within ${service.readyTimeoutMs} ms`);
-        return;
-      }
-      if (!probing) {
-        probing = true;
-        probe(service.healthUrl).then((ok) => {
-          probing = false;
-          if (!ok || record.ready || stopping || finished) return;
-          record.ready = true;
-          idleSince = Date.now();
-          save();
-        });
-      }
+    if (!record.ready && now >= readyDeadline) {
+      stopServer(`not ready at ${service.healthUrl} within ${service.readyTimeoutMs} ms`);
+      return;
+    }
+    if (!probing) {
+      probing = true;
+      probe(service.healthUrl).then((ok) => {
+        probing = false;
+        if (!ok || stopping || finished) return;
+        lastAnswer = Date.now();
+        if (record.ready) return;
+        record.ready = true;
+        idleSince = Date.now();
+        save();
+      });
+    }
+    if (!record.ready) return;
+    if (now - lastAnswer >= service.readyTimeoutMs) {
+      stopServer(`no answer at ${service.healthUrl} for ${service.readyTimeoutMs} ms`);
       return;
     }
     if (liveLeases(dir) > 0) idleSince = now;

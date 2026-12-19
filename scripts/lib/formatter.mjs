@@ -11,6 +11,7 @@ import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep }
 import { fileURLToPath } from 'node:url';
 import { getClaudeConfigDir } from './config-dir.mjs';
 import { readRegularFile } from './regular-file.mjs';
+import { resolveOmcStateRoot } from './state-root.mjs';
 
 const BUILTINS = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'formatters.json'), 'utf8')).formatters;
 const FORMAT_TIMEOUT_MS = 10_000;
@@ -30,11 +31,13 @@ function readJsonOrNull(path) {
 }
 
 /**
- * The `formatter` key of the first config file that has one: the project file `.omc/config.json`, then the user file
- * `.omc-config.json` in the Claude config directory. Undefined when neither file sets it.
+ * The `formatter` key of the first config file that has one: the project file `config.json` in the state root of the project
+ * (resolveOmcStateRoot, so a subdirectory of the project finds it too), then the user file `.omc-config.json` in the Claude
+ * config directory. Undefined when neither file sets it.
  */
-export function loadFormatterSetting(cwd) {
-  for (const path of [join(cwd, '.omc', 'config.json'), join(getClaudeConfigDir(), '.omc-config.json')]) {
+export async function loadFormatterSetting(cwd) {
+  const root = await resolveOmcStateRoot(cwd);
+  for (const path of [join(root, 'config.json'), join(getClaudeConfigDir(), '.omc-config.json')]) {
     const parsed = readJsonOrNull(path);
     if (isPlainObject(parsed) && Object.hasOwn(parsed, 'formatter')) return parsed.formatter;
   }
@@ -42,12 +45,12 @@ export function loadFormatterSetting(cwd) {
 }
 
 /**
- * The effective formatter config: `false` (off), `true` (built-ins), or the object of named entries. The switch is
- * `OMC_FORMATTER=1` when the config has no `formatter` key; a `formatter` key in the config decides on its own.
+ * The effective formatter config: `false` (off), `true` (built-ins), or the object of named entries. A `formatter` key
+ * chooses the entries only; whether any formatter runs is decided by OMC_FORMATTER=1 alone (scripts/post-tool-formatter.mjs).
  */
-export function formatterConfigFor(setting, env) {
-  if (setting === undefined) return env.OMC_FORMATTER === '1';
-  if (setting === true || isPlainObject(setting)) return setting;
+export function formatterConfigFor(setting) {
+  if (setting === undefined || setting === true) return true;
+  if (isPlainObject(setting)) return setting;
   return false;
 }
 

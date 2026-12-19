@@ -1,28 +1,44 @@
 // Enforcement of the team worker PR flow (OMC_TEAM_PR_FLOW=1 with OMC_TEAM_WORKER set), used by scripts/git-guardrails.mjs.
-// A worker may push only its own branch omc-team/<team>/<worker>, with HEAD or that branch as the refspec. It may not
-// merge a pull request (gh pr merge) and may not push to any other branch. Pushes into another repository (git -C,
-// --git-dir, --work-tree) are refused. A command this reader cannot read is refused when it may run push or merge.
+// A worker may push only its own branch omc-team/<team>/<worker> to origin, as `git push <remote> <refspec>` with HEAD or that
+// branch as the refspec. It may not merge a pull request (gh pr merge) and may not push anywhere else. A push that depends on
+// the directory or the repository (git -C, -c, --git-dir, --work-tree, a cd, a GIT_DIR assignment) is refused. Limits: the
+// branch is read from the cwd of the hook call, so a cd in an earlier command is not seen.
 
 import { execFileSync } from 'node:child_process';
 import { basename } from 'node:path';
-import { ansiValue, tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
+import { ansiValue, RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
 
 const UNREADABLE = 'command that cannot be read';
 const MERGE = 'gh pr merge';
 const PUSH = 'git push outside the worker branch';
 const MAX_DEPTH = 8;
+const PUSH_REMOTE = 'origin';
 // Git global options that take a value in the next word (the `=` forms carry it inline).
 const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
-// Git global options that change which repository is pushed: a push with one of them is refused.
-const GIT_REPO_OPTIONS = new Set(['-C', '--git-dir', '--work-tree']);
+// Git global options that change the repository or its configuration: a push with one of them is refused.
+const GIT_REDIRECT_OPTIONS = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'];
+// A command text with one of these changes the directory or the repository the push runs in, beyond what the hook call sees.
+const REDIRECTING_TEXT = /\b(?:cd|pushd|popd)\b|\bGIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR|NAMESPACE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG\w*)\b/;
 // Push options that take a value in the next word.
-const PUSH_VALUE_OPTIONS = new Set(['--repo', '--push-option', '-o', '--receive-pack', '--exec']);
-// Push options that can rewrite or delete a remote branch, or send more than the worker branch.
-const PUSH_REFUSED_OPTIONS = new Set(['--force', '--mirror', '--delete', '--all', '--tags', '--prune']);
-const PUSH_REFUSED_PREFIXES = ['--force-with-lease', '--force-if-includes'];
+const PUSH_VALUE_OPTIONS = new Set(['--push-option', '-o', '--receive-pack', '--exec']);
+// Push options that can rewrite or delete a remote branch, send more than the worker branch, or name another remote.
+const PUSH_REFUSED_OPTIONS = new Set(['--force', '--mirror', '--delete', '--all', '--tags', '--prune', '--repo']);
+const PUSH_REFUSED_PREFIXES = ['--force-with-lease', '--force-if-includes', '--repo='];
 const SHELLS = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
 // Words that may stand before the command without being it.
 const PREFIX_WRAPPERS = new Set(['env', 'command', 'exec', 'nohup', 'time', 'nice', 'timeout', 'sudo', 'xargs']);
+// The options of a prefix wrapper that take their value in the next word: `sudo -u root git ...` runs git, not root.
+const WRAPPER_VALUE_OPTIONS = new Map([
+  ['sudo', new Set(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-T', '-U', '--user', '--group', '--host', '--prompt', '--role', '--type', '--other-user', '--command-timeout', '--chdir'])],
+  ['env', new Set(['-u', '-C', '--unset', '--chdir'])],
+  ['nice', new Set(['-n'])],
+  ['timeout', new Set(['-s', '-k', '--signal', '--kill-after'])],
+  ['xargs', new Set(['-n', '-I', '-L', '-P', '-d', '-E', '-s', '-a', '--max-args', '--max-procs'])],
+  ['time', new Set(['-f', '-o'])],
+  ['exec', new Set(['-a'])],
+]);
+// env -S (--split-string) takes a whole command line: its text is checked as a command.
+const ENV_SPLIT = /^(?:-S|--split-string=?)/;
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const NUMBER = /^\d+(\.\d+)?[smhd]?$/;
 const SHELL_TEXT_OPTION = /^-[A-Za-z]*c[A-Za-z]*$/;
@@ -59,7 +75,8 @@ function refspecTargetsOwn(refspec, own) {
   return srcOk && dstName === own;
 }
 
-// True when a git push with these arguments (the words after `push`) sends only the worker branch from the worker branch.
+// True when a git push with these arguments (the words after `push`) sends only the worker branch from the worker branch to origin.
+// Exactly one refspec is required: without one, `git push origin` follows push.default and may send other branches.
 export function pushAllowed(args, ctx) {
   if (!ctx || !ctx.ownBranch || ctx.current !== ctx.ownBranch) return false;
   const positional = [];
@@ -78,8 +95,7 @@ export function pushAllowed(args, ctx) {
     if (arg.startsWith('-')) continue;
     positional.push(arg);
   }
-  // positional[0] is the remote; the rest are refspecs. No refspec pushes the current branch, which is the worker branch.
-  return positional.slice(1).every((refspec) => refspecTargetsOwn(refspec, ctx.ownBranch));
+  return positional.length === 2 && positional[0] === PUSH_REMOTE && refspecTargetsOwn(positional[1], ctx.ownBranch);
 }
 
 // The text of a word and whether it is known. A $'...' escape that does not decode and an expansion (a variable, a substitution)
@@ -103,12 +119,17 @@ function valueOf(word, src) {
   return { text, unknown };
 }
 
+// True for a git global option that names another repository or configuration (`-C dir`, `-c key=value`, `--git-dir=dir`).
+function redirectsRepository(flag) {
+  return GIT_REDIRECT_OPTIONS.some((option) => flag === option || (option.startsWith('--') && flag.startsWith(`${option}=`)));
+}
+
 function checkGit(words, ctx, out) {
-  let repoRedirect = false;
+  let repoRedirect = ctx.redirected === true;
   let j = 0;
   while (j < words.length && words[j].text.startsWith('-')) {
     const flag = words[j].text;
-    if (GIT_REPO_OPTIONS.has(flag) || flag.startsWith('--git-dir=') || flag.startsWith('--work-tree=')) repoRedirect = true;
+    if (redirectsRepository(flag)) repoRedirect = true;
     j += GIT_VALUE_OPTIONS.has(flag) ? 2 : 1;
   }
   if (j >= words.length) return;
@@ -138,11 +159,43 @@ function checkGh(words, out) {
   }
 }
 
-// Checks one simple command: its words in order. Prefix assignments, options, numbers and wrappers are skipped to reach the command.
+// The command word of a simple command. The words before it are assignments, options, numbers, reserved words and prefix wrappers;
+// the value of an option of a wrapper is skipped too. `env -S` carries a whole command line: it is returned as split.
+function commandStart(words) {
+  let i = 0;
+  let wrapper = null;
+  while (i < words.length) {
+    const text = words[i].text;
+    if (wrapper === 'env' && ENV_SPLIT.test(text)) {
+      const attached = text.replace(ENV_SPLIT, '');
+      if (attached !== '') return { index: words.length, split: { text: attached, unknown: words[i].unknown } };
+      return { index: words.length, split: words[i + 1] ?? null };
+    }
+    if (WRAPPER_VALUE_OPTIONS.get(wrapper)?.has(text)) {
+      i += 2;
+      continue;
+    }
+    if (PREFIX_WRAPPERS.has(basename(text))) {
+      wrapper = basename(text);
+      i += 1;
+    } else if (ASSIGNMENT.test(text) || text.startsWith('-') || NUMBER.test(text) || RESERVED_BEFORE_COMMAND.has(text)) {
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return { index: i, split: null };
+}
+
+// Checks one simple command: its words in order, from the command word (see commandStart).
 function checkWords(tokens, src, ctx, out, depth) {
   const words = tokens.map((token) => valueOf(token, src));
-  let i = 0;
-  while (i < words.length && (ASSIGNMENT.test(words[i].text) || words[i].text.startsWith('-') || NUMBER.test(words[i].text) || PREFIX_WRAPPERS.has(basename(words[i].text)))) i += 1;
+  const { index: i, split } = commandStart(words);
+  if (split) {
+    if (split.unknown) out.push(UNREADABLE);
+    else scanText(split.text, ctx, out, depth + 1);
+    return;
+  }
   if (i >= words.length) return;
   const rest = words.slice(i + 1);
   const command = words[i];
@@ -199,7 +252,7 @@ function scanText(text, ctx, out, depth) {
 // The reason a command is refused under the PR flow, or null when every part of it is allowed.
 export function prFlowViolation(command, ctx) {
   const out = [];
-  scanText(command, ctx, out, 0);
+  scanText(command, { ...ctx, redirected: REDIRECTING_TEXT.test(command) }, out, 0);
   return out[0] ?? null;
 }
 
