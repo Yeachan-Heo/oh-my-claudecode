@@ -690,6 +690,33 @@ describe('git-guardrails hook', () => {
     ["bash -c 'omc undo'", 'omc undo'],
     ['npx -c "omc checkpoint rollback abc123 --force"', 'omc checkpoint rollback --force'],
     ['xargs omc checkpoint rollback abc123', 'omc checkpoint rollback --force'],
+    // A git alias defined on the command line (-c alias.NAME=VALUE, --config-env, GIT_CONFIG_KEY_n and GIT_CONFIG_VALUE_n) runs its value
+    // in place of the subcommand. The alias name is read without case, and an alias chain is followed.
+    ['git -c alias.r="reset --hard" r', 'git reset --hard'],
+    ['git -c alias.r=\'reset --hard\' r', 'git reset --hard'],
+    ['git -c alias.p=\'push --force\' p', 'git push'],
+    ['git -c alias.c=\'clean -fd\' c', 'git clean -f'],
+    ['git -c alias.R=\'reset --hard\' r', 'git reset --hard'],
+    ['git -c alias.a=r -c alias.r=\'reset --hard\' a', 'git reset --hard'],
+    ['git -c alias.r=\'reset --hard\' r HEAD~1', 'git reset --hard'],
+    ['git -c alias.b=\'branch -D\' b feature/x', 'git branch -D'],
+    ['git -c alias.r=\'reset --hard\' -C /tmp r', 'git reset --hard'],
+    ['GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' git r', 'git reset --hard'],
+    ['env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' git r', 'git reset --hard'],
+    ['ZV=\'reset --hard\' git --config-env alias.r=ZV r', 'git reset --hard'],
+    ['ZV=\'reset --hard\' git --config-env=alias.r=ZV r', 'git reset --hard'],
+    ['export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\'; git r', 'git reset --hard'],
+    ['git -c alias.x=\'!git reset --hard\' x', 'git reset --hard'],
+    ['git -c alias.co=\'!git checkout\' co .', 'git checkout . (working-tree discard)'],
+    // A '!' alias runs git, which reads the aliases of the same command: the alias r is defined for the text too.
+    ['git -c alias.r="reset --hard" -c alias.b=\'!git r\' b', 'git reset --hard'],
+    ['sh -c "git -c alias.r=\'reset --hard\' r"', 'git reset --hard'],
+    ['find . -exec git -c alias.r=\'reset --hard\' r \\;', 'git reset --hard'],
+    // An alias whose value the guard cannot read: a value with a $ (the shell that runs git may expand it, and the guard cannot tell a quoted
+    // one), or a --config-env variable the command does not set.
+    ['git -c alias.q=\'!git checkout "$@"\' q .', 'git alias to inspect'],
+    ['git --config-env=alias.r=NOPE r', 'git alias to inspect'],
+    ['git -c alias.r=\'reset $HOME\' r', 'git alias to inspect'],
   ];
 
   it.each(destructive)('blocks %s', async (command, label) => {
@@ -701,6 +728,14 @@ describe('git-guardrails hook', () => {
 
   const allowed = [
     // The contrasts of the wrappers above: the wrapper is skipped and the command behind it is not destructive, or it is not git.
+    // Git config on the command line that defines no destructive alias, or an alias the command does not run.
+    'git -c user.name=x commit',
+    'git reset --soft HEAD~1',
+    'git -c alias.l=\'log --oneline\' l',
+    'git -c alias.r=\'reset --hard\' status',
+    'git -c alias.l=\'!git log --oneline\' l',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.r GIT_CONFIG_VALUE_0=\'reset --hard\' git status',
+    'git -c alias.r=\'reset --hard\' -c alias.s=\'status --short\' s',
     'timeout 5 git status',
     'nice git log',
     'stdbuf -o0 git status',
