@@ -66,16 +66,21 @@ describe('string-review skill', () => {
   });
 
   it('uses Claude for analysis and OMC for execution, never Gemini', () => {
-    expect(source).toContain('Claude');
-    expect(source).toContain('OMC');
+    expect(source).toMatch(/Use "Claude" for analysis and model output\. Use "OMC" for execution by the tool\./);
     expect(source).not.toMatch(/Gemini/);
   });
 
-  it('takes terms from GLOSSARY.md and names the OMC places where user-facing text lives', () => {
-    expect(source).toContain('GLOSSARY.md');
-    expect(source).toContain('scripts/');
-    expect(source).toContain('src/cli/');
-    expect(source).toContain('src/tools/');
+  it('takes terms from GLOSSARY.md only when the reviewed repository has one, and says so when it has none', () => {
+    expect(source).toMatch(/If the reviewed repository has a `GLOSSARY\.md` at its root, take terms from it/);
+    expect(source).toMatch(/If there is no `GLOSSARY\.md`, skip this check and say so/);
+  });
+
+  it('names the OMC places only when reviewing the oh-my-claudecode repository, before the place list', () => {
+    const scope = source.indexOf('When reviewing the oh-my-claudecode repository');
+    expect(scope).toBeGreaterThanOrEqual(0);
+    expect(source.indexOf('`scripts/', scope)).toBeGreaterThan(scope);
+    expect(source.indexOf('`src/cli/`', scope)).toBeGreaterThan(scope);
+    expect(source.indexOf('`src/tools/', scope)).toBeGreaterThan(scope);
   });
 
   it('is manual-only and credits the gemini-cli source file in metadata', () => {

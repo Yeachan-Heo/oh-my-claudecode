@@ -7,7 +7,7 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -71,6 +71,14 @@ describe('skills/refine/references/rubrics.json', () => {
   it('keeps the PRD category weights 25/25/30/20 of the octopus PRD score', () => {
     const prd = profileRubric('prd');
     expect(prd.criteria.map((criterion) => criterion.weight)).toEqual([25, 25, 30, 20]);
+  });
+
+  it('gives each criterion only the fields the script scores: name and weight', () => {
+    for (const [profile, data] of Object.entries(loadRubrics().profiles) as [string, { criteria: object[] }][]) {
+      for (const criterion of data.criteria) {
+        expect(Object.keys(criterion).sort(), `${profile}: ${(criterion as { name: string }).name}`).toEqual(['name', 'weight']);
+      }
+    }
   });
 });
 
@@ -166,11 +174,32 @@ describe('scripts/rubric-score.mjs CLI', () => {
     cliScore('plan', [4, 4, 4]);
     expect(existsSync(join(runDir, 'rubric.lock'))).toBe(false);
   });
+
+  it('runs when the script is reached through a symlink, as when the plugin root is a symlinked cache version', () => {
+    const linkDir = mkdtempSync(join(tmpdir(), 'rubric-score-link-'));
+    try {
+      const link = join(linkDir, 'rubric-score.mjs');
+      symlinkSync(SCRIPT, link);
+      const result = spawnSync(
+        process.execPath,
+        [link, '--run-dir', runDir, '--profile', 'plan', '--scores', '[4,4,4,4,4]'],
+        { encoding: 'utf8' },
+      );
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout).verdict).toBe('pass');
+      expect(existsSync(join(runDir, 'rubric.lock'))).toBe(true);
+    } finally {
+      rmSync(linkDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
   const skill = readFileSync(join(REPO, 'skills', 'refine', 'SKILL.md'), 'utf8');
-  const step0 = skill.slice(skill.indexOf('**0.'), skill.indexOf('**1.'));
+  const stepStart = (n: number) => skill.indexOf(`**${n}.`);
+  const step0 = skill.slice(stepStart(0), stepStart(1));
+  const step2 = skill.slice(stepStart(2), stepStart(3));
+  const step4 = skill.slice(stepStart(4), skill.indexOf('## Stop rules'));
 
   it('documents every non-zero exit code the CLI returns', () => {
     const source = readFileSync(SCRIPT, 'utf8');
@@ -181,7 +210,31 @@ describe('skills/refine/SKILL.md against scripts/rubric-score.mjs', () => {
     }
   });
 
-  it('does not tell the model to add or change criteria, which the script cannot take', () => {
+  it('states in step 0 that the criteria cannot be changed, and step 0 is present', () => {
+    expect(stepStart(0)).toBeGreaterThanOrEqual(0);
+    expect(stepStart(1)).toBeGreaterThan(stepStart(0));
+    expect(step0).toMatch(/cannot take a new, renamed, removed or reordered criterion/);
     expect(step0).not.toMatch(/add a new criterion|criteria may change|match .{0,40}criterion names/i);
+  });
+
+  it('keeps the anchors in anchors.md and passes that file to every critic', () => {
+    expect(skill).toMatch(/`anchors\.md`/);
+    expect(step0).toMatch(/anchors\.md/);
+    expect(step2).toMatch(/anchors\.md/);
+    expect(step4).toMatch(/anchors\.md/);
+  });
+
+  it('tells the model where the ordered criterion names come from before it builds --scores', () => {
+    expect(step2).toMatch(/criterion names[^.]*in order[^.]*references\/rubrics\.json/);
+  });
+
+  it('describes the prd profile as the four PRD categories only', () => {
+    expect(skill).toMatch(/prd[^\n]*four PRD categories/);
+  });
+
+  it('describes the map route row without a frozen rubric', () => {
+    const map = readFileSync(join(REPO, 'skills', 'map', 'SKILL.md'), 'utf8');
+    expect(map).not.toMatch(/frozen rubric/);
+    expect(map).toContain('point-and-fix rounds scored per criterion against a rubric profile');
   });
 });
