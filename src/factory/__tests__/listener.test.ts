@@ -10,10 +10,10 @@ import {
   routeTrackerEvent,
   startListener,
   stopListener,
-  verifySignature,
   type ListenerConfig,
   type TrackerEvent,
 } from '../listener.js';
+import { verifySignature } from '../../lib/hmac-signature.js';
 import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { AFK_INCLUDE_USER_SETTINGS_ENV } from '../../hooks/session-end/spawn-next.js';
