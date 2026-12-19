@@ -325,6 +325,10 @@ When the stop carries `agent_transcript_path`, the hook sums the token usage of 
 
 With `OMC_VERDICT_GATE=1`, `subagent-tracker.mjs stop` also checks the final report of an agent whose type is listed in `OMC_VERDICT_GATE_AGENTS` (comma separated; the namespace prefix and letter case do not count; unset or empty lists nothing). When the last assistant message has no unambiguous `VERDICT` field, the hook returns `decision: "block"` once, with a request for the field. A field is `VERDICT:` at the start of a line, or `**VERDICT:**`, or a `## VERDICT` heading with the text on the next line; it must carry exactly one verdict word (`APPROVE`, `REJECT`, `ITERATE`, `PASS`, `FAIL`, `INCOMPLETE`, `REQUEST_CHANGES` or `REQUEST CHANGES`, `NEEDS_MORE_EVIDENCE`, `COMMENT`), and several fields are accepted only when they carry the same text. The second stop of the same turn (`stop_hook_active`) is released. With the switch unset or any value other than `1`, the gate module is not loaded and the stop output is unchanged.
 
+`subagent-tracker.mjs start` in a provider session (`OMC_PROVIDER_STATE_DIR` set) also writes the role of the subagent to `accounts/agents/<session_id>/<agent_id>.json` in that state directory: the part of `agent_type` after the last colon, so `my-plugin:reviewer` gives `reviewer`. The account pool reads the file for requests of that agent (see `docs/PROVIDER-WORKERS.md`). Outside a provider session nothing is written.
+
+With `OMC_JEV_POOL=1`, `subagent-tracker.mjs stop` also releases the agent-pool reservation of the stopped agent: the alive one that carries its `agent_id`, else the oldest alive one of the session that has no `agent_id` recorded, else the oldest alive one, else the oldest pending one; also when the tracker is skipped.
+
 ### PreCompact
 
 Fires immediately before context compaction.

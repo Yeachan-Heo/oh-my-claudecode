@@ -4,7 +4,7 @@
 //   state.json        session -> account, own pin (soft or strict) and away flag, a global pin, benches per account and per
 //                     model, last usage, throttle and 403 counters, worker leases
 //   journal.jsonl     one row per change of a session's account, of a pin, of a bench or of a lease; rotated at journalMaxBytes
-//   agents/<session>/ per-agent files of a session, removed with the session
+//   agents/<session>/<agent>.json  role of a subagent, written by its start hook (agent-role.cjs), removed with the session
 //   last-quota/<id>.json  status, headers and body of the last quota answer of an account (mode 0600), for the local answer
 //                     that a pool with no free account gives to its clients
 // Every change runs under the slot lock (underSlotLock, slots.cjs): the state is reread under the lock, changed, and written
@@ -15,6 +15,7 @@
 const { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { accountsOf, statePath } = require('./profile.cjs');
+const { readAgentRole } = require('./agent-role.cjs');
 const { POLL_MS, underSlotLock } = require('./slots.cjs');
 const { ACCOUNT_REASONS } = require('./vocab.cjs');
 
@@ -201,9 +202,10 @@ function blockOf(state, id, model, now) {
 }
 
 // The benched account whose bench ends first: { account, until }, or null when no account is benched.
-function nearestReset(profile, state, model, now) {
+function nearestReset(profile, state, model, now, only = null) {
   let nearest = null;
   for (const id of accountOrder(profile)) {
+    if (only !== null && !only.includes(id)) continue;
     const block = blockOf(state, id, model, now);
     if (block && (nearest === null || block.until < nearest.until)) nearest = { account: id, until: block.until };
   }
@@ -216,8 +218,9 @@ function nearestReset(profile, state, model, now) {
 // account is benched the choice is exhausted, with that account's reset and the flag strict on the result. Without a pin
 // the session keeps its account while it is free (sticky); a session with no account, or with a benched one, takes the
 // first free account. Accounts in `avoid` count as not free for this choice only (the caller saw them fail without a bench).
-function choose(profile, state, { session, model, now, avoid = [] }) {
-  const order = accountOrder(profile);
+// `only` limits the choice to the listed accounts (a role pick, which has no session and no pin).
+function choose(profile, state, { session, model, now, avoid = [], only = null }) {
+  const order = accountOrder(profile).filter((id) => only === null || only.includes(id));
   const entry = session === null ? undefined : own(state.sessions, session);
   const current = entry?.account ?? null;
   const holder = entry?.pin ?? state.globalPin ?? null;
@@ -246,7 +249,7 @@ function choose(profile, state, { session, model, now, avoid = [] }) {
     reason = current === null ? 'first' : 'benched';
   }
   if (account !== null) return { account, reason };
-  const nearest = nearestReset(profile, state, model, now);
+  const nearest = nearestReset(profile, state, model, now, only);
   return { account: null, resetAt: nearest ? nearest.until : null, nearest: nearest ? nearest.account : null };
 }
 
@@ -330,15 +333,31 @@ function strictExhaustion(at, { session, model, pick }) {
   return [journalRow(at, { session, from: pick.nearest, to: null, model, reason: 'pinned_exhausted', reset: pick.resetAt, source: 'select' })];
 }
 
+// The account of a role pick: the first free account that declares the role. Nothing is written. A session with a pin of its
+// own, or a global pin, keeps the pin for its subagents too, so there the answer is { ok: false, reason: 'pinned' }.
+function pickByRole(profile, env, { session, model, skip, now, role }) {
+  if (typeof role !== 'string' || role === '') throw new AccountsError('bad_argument', 'role must be a non-empty name');
+  const state = readState(accountsDir(profile, env));
+  const entry = session === null ? undefined : own(state.sessions, session);
+  if ((entry?.pin ?? state.globalPin ?? null) !== null) return { ok: false, reason: 'pinned' };
+  const only = accountsOf(profile).filter((account) => Array.isArray(account.roles) && account.roles.includes(role)).map((account) => account.id);
+  const pick = choose(profile, state, { session: null, model, now, avoid: skip, only });
+  return pick.account === null ? exhaustedOf(pick) : { ok: true, account: pick.account, reason: pick.reason };
+}
+
 // The account for a session. { ok: true, account, reason } or { ok: false, reason: 'exhausted', resetAt, account } where
 // account is the one whose bench ends first; a strict pin gives reason pinned_exhausted and its own account. A null session
 // asks for the first free account and writes no session entry. `avoid` lists accounts that the caller has just seen fail
 // without a bench; they are skipped for this choice only.
-function select(profile, env, { session = null, model = null, avoid = [], now = Date.now() } = {}) {
+// A role pick (`role` set) takes the first free account that declares the role (accounts[].roles) and writes nothing. A
+// pinned session (its own pin, or the global one) is not role-picked: the answer is { ok: false, reason: 'pinned' } and the
+// caller picks for the session instead. ok: false otherwise means no account of the role is free.
+function select(profile, env, { session = null, model = null, avoid = [], now = Date.now(), role = null } = {}) {
   const name = session === null ? null : checkName(session, 'session');
   checkModel(model);
   checkNow(now);
   const skip = avoid.map((id) => checkAccount(profile, id));
+  if (role !== null) return pickByRole(profile, env, { session: name, model, skip, now, role });
   return transact(profile, env, now, (state, at) => {
     const pick = choose(profile, state, { session: name, model, now: at, avoid: skip });
     if (pick.account === null) return { result: exhaustedOf(pick), rows: strictExhaustion(at, { session: name, model, pick }) };
@@ -652,11 +671,17 @@ function releaseLease(profile, env, { owner, now = Date.now() } = {}) {
   });
 }
 
+// The role of a subagent of a session, from the file its start hook wrote; null when there is none.
+function agentRole(profile, env, session, agent) {
+  return readAgentRole(accountsDir(profile, env), session, agent);
+}
+
 module.exports = {
   AccountsError,
   sessionName,
   select,
   next,
+  agentRole,
   markFailure,
   refuse,
   bodyPatternHits,
