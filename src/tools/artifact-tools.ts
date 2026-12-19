@@ -19,7 +19,7 @@ export interface ArtifactToolDeps {
 }
 
 const publishShape = {
-  dir: z.string().describe('Folder to publish, relative to the project root or absolute. Markdown is refused.'),
+  dir: z.string().describe('Folder to publish, relative to the project root or absolute. A Markdown file as dir is refused.'),
   provider: z.string().describe('Provider: s3, vercel or cloudflare, as configured.'),
   id: z.string().optional().describe('Artifact ID (lowercase letters, digits, hyphens). Reuse it to update.'),
   confirm_public: z.boolean().optional().describe('Must be true: anyone with the link can open the files.'),

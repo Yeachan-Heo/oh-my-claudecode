@@ -259,6 +259,19 @@ async function blobStores(
   return stores;
 }
 
+/**
+ * Creates the project, or adopts the one an earlier, failed publish created under the same name, so that a retry with the
+ * same ID does not fail on a project that is already there.
+ */
+async function createProject(call: Call, name: string): Promise<string> {
+  try {
+    return (await call<{ id: string }>('POST', '/v11/projects', { body: { name, framework: null, ssoProtection: null } })).id;
+  } catch (error) {
+    if (!(error instanceof VercelApiError && error.status === 409)) throw error;
+    return (await call<{ id: string }>('GET', `/v9/projects/${name}`)).id;
+  }
+}
+
 async function publishVercel(call: Call, request: ArtifactPublishRequest): Promise<ArtifactPublishResult> {
   const unrouted = request.manifest.crons.find((cron) => cron.path === undefined);
   if (unrouted !== undefined) {
@@ -266,9 +279,7 @@ async function publishVercel(call: Call, request: ArtifactPublishRequest): Promi
   }
   const previous = stateSchema.safeParse(request.previous?.state);
   const name = projectName(request.id);
-  const projectId = previous.success
-    ? previous.data.projectId
-    : (await call<{ id: string }>('POST', '/v11/projects', { body: { name, framework: null, ssoProtection: null } })).id;
+  const projectId = previous.success ? previous.data.projectId : await createProject(call, name);
   const stores = await blobStores(call, projectId, name, request, previous.success ? (previous.data.stores ?? {}) : {});
 
   const hadCron = previous.success && previous.data.cron === true;

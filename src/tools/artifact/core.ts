@@ -31,13 +31,18 @@ function isSafeRelative(value: string): boolean {
   return normalized !== '..' && !normalized.startsWith('../') && !normalized.startsWith('/');
 }
 
+/** The one spelling of a relative path: no `./`, no doubled slashes, no trailing slash. */
+const canonicalRelative = (value: string): string => posix.normalize(value).replace(/\/+$/, '');
+
 const relativePath = z.string().refine(isSafeRelative, 'must be a path inside the folder');
 
 const bindingSchema = z
   .object({
     name: z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/, 'must be a valid variable name'),
     kind: z.enum(['sqlite', 'kv', 'blob']),
-    migrations: z.array(relativePath).optional(),
+    migrations: z
+      .array(relativePath.refine((folder) => canonicalRelative(folder) !== '.', 'must name a folder, not the artifact itself'))
+      .optional(),
   })
   .strict();
 
@@ -83,16 +88,19 @@ export function parseArtifactManifest(json: unknown): ArtifactManifest {
       `artifact.json: ${parsed.error.issues.map((issue) => `${issue.path.join('.') || '(root)'} ${issue.message}`).join('; ')}`,
     );
   }
-  const bindings = parsed.data.bindings ?? [];
+  const bindings = (parsed.data.bindings ?? []).map((binding) => ({
+    ...binding,
+    migrations: binding.migrations?.map(canonicalRelative),
+  }));
   const names = new Set<string>();
   for (const binding of bindings) {
     if (names.has(binding.name)) throw new Error(`artifact.json: binding ${binding.name} is listed twice`);
     names.add(binding.name);
   }
   return {
-    assets: parsed.data.assets,
+    assets: parsed.data.assets === undefined ? undefined : canonicalRelative(parsed.data.assets),
     spa: parsed.data.spa ?? false,
-    server: parsed.data.server,
+    server: parsed.data.server === undefined ? undefined : canonicalRelative(parsed.data.server),
     bindings,
     crons: parsed.data.crons ?? [],
   };
@@ -133,7 +141,10 @@ const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 
 /** Names of files that hold secrets by convention. They are refused wherever they sit in the folder. */
-const SECRET_NAME = /^(\.env(\..+)?|id_rsa.*|.*\.pem)$/;
+const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/;
+
+/** Folders of version history, tool state and keys. They are refused wherever they sit in the folder. */
+const REFUSED_FOLDER = new Set(['.git', '.omc', '.ssh']);
 
 /** Refuses a text file in which the key-shape redaction would change anything. The message never shows the token. */
 function refuseCredentialText(path: string, bytes: Buffer): void {
@@ -159,12 +170,13 @@ export function collectArtifactFiles(root: string): ArtifactFile[] {
       const full = join(dir, entry.name);
       if (entry.isSymbolicLink()) throw new Error(`${path} is a symbolic link; symbolic links are not published.`);
       if (entry.isDirectory()) {
+        if (REFUSED_FOLDER.has(entry.name)) throw new Error(`${path} is a ${entry.name} folder and is not published.`);
         walk(full, path);
         continue;
       }
       if (!entry.isFile()) throw new Error(`${path} is not a regular file.`);
       if (SECRET_NAME.test(entry.name)) {
-        throw new Error(`${path} looks like a secret file (.env, *.pem or id_rsa*) and is not published.`);
+        throw new Error(`${path} looks like a secret file (.env, .npmrc, *.pem or an SSH key) and is not published.`);
       }
       const size = lstatSync(full).size;
       if (size > MAX_FILE_BYTES) throw new Error(`${path} is ${size} bytes; the limit is 25 MiB per file.`);
@@ -250,12 +262,17 @@ export interface ArtifactPublishArgs {
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
+/** Refuses an ID that is not a plain name: it becomes a path segment of the receipt and of the provider's names. */
+function assertArtifactId(id: string): void {
+  if (!ID_PATTERN.test(id)) {
+    throw new Error('id must be 1 to 48 characters: lowercase letters, digits and hyphens, starting with a letter or digit.');
+  }
+}
+
 /** The artifact ID: the given one, checked, or a slug of the folder name with random digits. */
 export function resolveArtifactId(given: string | undefined, dir: string): string {
   if (given !== undefined) {
-    if (!ID_PATTERN.test(given)) {
-      throw new Error('id must be 1 to 48 characters: lowercase letters, digits and hyphens, starting with a letter or digit.');
-    }
+    assertArtifactId(given);
     return given;
   }
   const slug = posix
@@ -284,6 +301,15 @@ function readReceipt(root: string, id: string): ArtifactReceipt | undefined {
   return parsed.data;
 }
 
+/** The receipt of `id`, or undefined when its file does not parse, so one bad file does not hide the others. */
+function tryReadReceipt(root: string, id: string): ArtifactReceipt | undefined {
+  try {
+    return readReceipt(root, id);
+  } catch {
+    return undefined;
+  }
+}
+
 function writeReceipt(root: string, receipt: ArtifactReceipt): void {
   ensureDirSync(receiptDir(root));
   atomicWriteJsonSync(receiptPath(root, receipt.id), receipt);
@@ -306,13 +332,13 @@ function splitFiles(
   all: readonly ArtifactFile[],
   manifest: ArtifactManifest,
 ): { served: ArtifactFile[]; serverFiles: Record<string, Buffer> } {
-  const migrationFolders = manifest.bindings.flatMap((binding) => binding.migrations ?? []).map((folder) => posix.normalize(folder));
+  const migrationFolders = manifest.bindings.flatMap((binding) => binding.migrations ?? []);
   const isServerSide = (path: string): boolean =>
     path === manifest.server || migrationFolders.some((folder) => path.startsWith(`${folder}/`));
   if (manifest.server !== undefined && !all.some((file) => file.path === manifest.server)) {
     throw new Error(`The server file ${manifest.server} is not in the folder.`);
   }
-  const assets = manifest.assets === undefined || posix.normalize(manifest.assets) === '.' ? '' : posix.normalize(manifest.assets);
+  const assets = manifest.assets === undefined || manifest.assets === '.' ? '' : manifest.assets;
   const served = all
     .filter((file) => file.path !== 'artifact.json' && !isServerSide(file.path))
     .filter((file) => assets === '' || file.path.startsWith(`${assets}/`))
@@ -392,7 +418,7 @@ export function listArtifacts(deps: ArtifactDeps): string {
   const names = readdirSync(dir).filter((name) => name.endsWith('.json')).sort();
   const lines = names.map((name) => {
     const id = name.slice(0, -'.json'.length);
-    const receipt = readReceipt(deps.root, id);
+    const receipt = tryReadReceipt(deps.root, id);
     return receipt
       ? `${id}\t${receipt.provider}\t${receipt.url}\t${receipt.objects.length} object(s)\t${receipt.updated}`
       : `${id}\tunreadable receipt`;
@@ -402,6 +428,7 @@ export function listArtifacts(deps: ArtifactDeps): string {
 
 /** Deletes what the receipt lists, then the receipt. */
 export async function deleteArtifact(id: string, deps: ArtifactDeps): Promise<string> {
+  assertArtifactId(id);
   const receipt = readReceipt(deps.root, id);
   if (receipt === undefined) throw new Error(`No artifact ${id} is recorded under .omc/artifacts.`);
   const provider = deps.providers[receipt.provider];

@@ -27,7 +27,12 @@ interface S3Config {
 }
 
 function httpUrl(value: string, name: string): URL {
-  const url = new URL(value);
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${name} must be an http or https URL.`);
+  }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`${name} must be an http or https URL.`);
   return url;
 }
@@ -38,10 +43,15 @@ interface S3Credentials {
   readonly sessionToken?: string;
 }
 
-export function s3Config(env: NodeJS.ProcessEnv): S3Config | undefined {
+/** The provider is registered when the bucket and the public base URL are both set. */
+function s3Configured(env: NodeJS.ProcessEnv): boolean {
+  return (env.OMC_ARTIFACT_S3_BUCKET?.trim() ?? '') !== '' && (env.OMC_ARTIFACT_S3_PUBLIC_BASE_URL?.trim() ?? '') !== '';
+}
+
+/** The S3 settings. Throws on an invalid value; the publish reports it, so the tool list still builds. */
+export function s3Config(env: NodeJS.ProcessEnv): S3Config {
   const bucket = env.OMC_ARTIFACT_S3_BUCKET?.trim() ?? '';
   const publicBaseUrl = env.OMC_ARTIFACT_S3_PUBLIC_BASE_URL?.trim() ?? '';
-  if (bucket === '' || publicBaseUrl === '') return undefined;
   if (bucket.includes('/')) throw new Error('OMC_ARTIFACT_S3_BUCKET is a bucket name, without slashes.');
   const region = env.OMC_ARTIFACT_S3_REGION?.trim() || env.AWS_REGION || env.AWS_DEFAULT_REGION || 'us-east-1';
   const endpoint = (env.OMC_ARTIFACT_S3_ENDPOINT?.trim() || `https://s3.${region}.amazonaws.com`).replace(/\/+$/, '');
@@ -179,23 +189,27 @@ async function s3Request(
  * endpoint host, bucket and prefix, so a receipt written against one bucket is refused against another.
  */
 export function s3Provider(env: NodeJS.ProcessEnv): ArtifactProvider | undefined {
-  const config = s3Config(env);
-  if (config === undefined) return undefined;
-  const objectKey = (artifactId: string, path: string): string =>
+  if (!s3Configured(env)) return undefined;
+  // The settings are read at each use, so an invalid value fails the publish or delete that needs it.
+  const objectKey = (config: S3Config, artifactId: string, path: string): string =>
     [config.prefix, artifactId, path].filter((part) => part !== '').join('/');
   return {
     id: 's3',
     name: 'S3',
     capabilities: ['static'],
-    target: async () => `s3:${config.endpointHost}/${config.bucket}/${config.prefix}`,
+    target: async () => {
+      const config = s3Config(env);
+      return `s3:${config.endpointHost}/${config.bucket}/${config.prefix}`;
+    },
     publish: async (request: ArtifactPublishRequest): Promise<ArtifactPublishResult> => {
+      const config = s3Config(env);
       const credentials = readS3Credentials(env);
       for (const file of request.files) {
-        await s3Request(config, credentials, 'PUT', objectKey(request.id, file.path), file.bytes, file.contentType);
+        await s3Request(config, credentials, 'PUT', objectKey(config, request.id, file.path), file.bytes, file.contentType);
       }
       const kept = new Set(request.files.map((file) => file.path));
       for (const old of request.previous?.objects ?? []) {
-        if (!kept.has(old)) await s3Request(config, credentials, 'DELETE', objectKey(request.id, old));
+        if (!kept.has(old)) await s3Request(config, credentials, 'DELETE', objectKey(config, request.id, old));
       }
       return {
         url: `${config.publicBaseUrl}/${urlPath(config.prefix, request.id, request.entry)}`,
@@ -204,9 +218,10 @@ export function s3Provider(env: NodeJS.ProcessEnv): ArtifactProvider | undefined
       };
     },
     remove: async (receipt) => {
+      const config = s3Config(env);
       const credentials = readS3Credentials(env);
       for (const object of receipt.objects) {
-        await s3Request(config, credentials, 'DELETE', objectKey(receipt.id, object));
+        await s3Request(config, credentials, 'DELETE', objectKey(config, receipt.id, object));
       }
     },
   };
