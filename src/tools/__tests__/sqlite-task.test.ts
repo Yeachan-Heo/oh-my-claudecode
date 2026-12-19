@@ -5,12 +5,36 @@ import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { isEngineAvailable, openSqliteDatabase, runSqliteOperation, SQLITE_ENGINES, type SqliteEngine } from '../worker/sqlite-task.js';
 
-// node:sqlite is skipped where Node has no built-in SQLite. better-sqlite3 is a dependency: it must load, so it never skips.
+// node:sqlite is skipped where it does not load (Node before 22.16 has no StatementSync.columns()). better-sqlite3 is a
+// dependency: it must load, so it never skips.
 const engineTest = (engine: SqliteEngine) => (engine === 'node:sqlite' && !isEngineAvailable(engine) ? it.skip : it);
 
 let dir: string;
 let usersDb: string;
 let wideDb: string;
+
+/** Creates a database file in the test directory with `setup`, and returns its path. */
+function fixture(name: string, setup: (db: Database.Database) => void): string {
+  const path = join(dir, name);
+  const db = new Database(path);
+  try {
+    setup(db);
+  } finally {
+    db.close();
+  }
+  return path;
+}
+
+function withEnv(name: string, value: string, run: () => void): void {
+  const saved = process.env[name];
+  process.env[name] = value;
+  try {
+    run();
+  } finally {
+    if (saved === undefined) delete process.env[name];
+    else process.env[name] = saved;
+  }
+}
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'omc-sqlite-task-'));
@@ -69,6 +93,101 @@ describe.each(SQLITE_ENGINES)('sqlite task edge cases on %s', (engine) => {
       kind: 'row',
       columns: ['id', 'v'],
       row: ['2', 'two'],
+    });
+  });
+
+  run('lists a table whose row count fails as a null count, and keeps the other tables', () => {
+    // A virtual table whose module is missing stays in sqlite_master, and SELECT COUNT(*) on it fails.
+    const path = fixture(`ghost-${engine}.db`, (db) => {
+      db.exec('CREATE TABLE ok (id INTEGER PRIMARY KEY); INSERT INTO ok VALUES (1), (2);');
+      db.pragma('writable_schema = ON');
+      db.exec(
+        "INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ('table', 'ghost', 'ghost', 0, 'CREATE VIRTUAL TABLE ghost USING nosuchmodule(x)')",
+      );
+      db.pragma('writable_schema = OFF');
+    });
+    expect(runSqliteOperation({ op: 'list', path }, engines)).toEqual({
+      kind: 'list',
+      tables: [
+        { name: 'ghost', rowCount: null },
+        { name: 'ok', rowCount: 2 },
+      ],
+    });
+  });
+
+  run('shows long text cut to 200 characters, and a BLOB as its size', () => {
+    const path = fixture(`values-${engine}.db`, (db) => {
+      db.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, data BLOB, body TEXT);');
+      db.prepare('INSERT INTO blobs (id, data, body) VALUES (1, ?, ?)').run(Buffer.from([1, 2, 3]), 'y'.repeat(250));
+    });
+    expect(runSqliteOperation({ op: 'query', path, sql: 'SELECT body, data FROM blobs', maxRows: 10 }, engines)).toEqual({
+      kind: 'query',
+      columns: ['body', 'data'],
+      rows: [['y'.repeat(200) + '…', '<BLOB 3 bytes>']],
+      truncated: false,
+    });
+  });
+
+  run('filters, orders and pages a table read, and counts the filtered rows', () => {
+    const filtered = runSqliteOperation(
+      { op: 'table', path: usersDb, table: 'users', where: "name <> 'bob'", order: 'name:desc', limit: 1, offset: 0 },
+      engines,
+    );
+    expect(filtered).toMatchObject({ kind: 'table', columns: ['id', 'name'], rows: [['3', 'cy']], totalCount: 2 });
+    const paged = runSqliteOperation({ op: 'table', path: usersDb, table: 'users', order: 'id', limit: 20, offset: 2 }, engines);
+    expect(paged).toMatchObject({ kind: 'table', rows: [['3', 'cy']], totalCount: 3 });
+  });
+
+  run('refuses an order column that the table does not have', () => {
+    expect(() =>
+      runSqliteOperation({ op: 'table', path: usersDb, table: 'users', order: 'nope', limit: 20, offset: 0 }, engines),
+    ).toThrow(/order column 'nope' not found/);
+  });
+
+  run('reports a table that does not exist, and returns null for a key with no row', () => {
+    expect(() => runSqliteOperation({ op: 'table', path: usersDb, table: 'nope', limit: 20, offset: 0 }, engines)).toThrow(
+      /table 'nope' not found/,
+    );
+    expect(runSqliteOperation({ op: 'row', path: usersDb, table: 'users', key: '99' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['id', 'name'],
+      row: null,
+    });
+  });
+
+  run('refuses a row lookup on a composite primary key', () => {
+    const path = fixture(`pk2-${engine}.db`, (db) => {
+      db.exec('CREATE TABLE pk2 (a INTEGER, b INTEGER, PRIMARY KEY (a, b)); INSERT INTO pk2 VALUES (1, 2);');
+    });
+    expect(() => runSqliteOperation({ op: 'row', path, table: 'pk2', key: '1' }, engines)).toThrow(
+      /composite primary key/,
+    );
+  });
+
+  run('reads a row of a table with no primary key by its rowid', () => {
+    const path = fixture(`nopk-${engine}.db`, (db) => {
+      db.exec("CREATE TABLE nopk (v TEXT); INSERT INTO nopk VALUES ('x'), ('y');");
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'nopk', key: '2' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['v'],
+      row: ['y'],
+    });
+  });
+
+  run('reads a WITHOUT ROWID table by its text primary key, and returns null for a missing key', () => {
+    const path = fixture(`wr-${engine}.db`, (db) => {
+      db.exec("CREATE TABLE wr (code TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO wr VALUES ('A1', 'alpha');");
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'wr', key: 'A1' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['code', 'v'],
+      row: ['A1', 'alpha'],
+    });
+    expect(runSqliteOperation({ op: 'row', path, table: 'wr', key: 'ZZ' }, engines)).toEqual({
+      kind: 'row',
+      columns: ['code', 'v'],
+      row: null,
     });
   });
 });
@@ -134,6 +253,9 @@ describe.each(SQLITE_ENGINES)('sqlite task on %s', (engine) => {
       expect(() => db.exec('DELETE FROM users')).toThrow();
       expect(() => db.exec("INSERT INTO users (name) VALUES ('dee')")).toThrow();
       expect(Number(db.prepare('PRAGMA query_only').get()?.query_only)).toBe(1);
+      // With query_only off, only the read-only open flag refuses the write.
+      db.exec('PRAGMA query_only = OFF');
+      expect(() => db.exec("INSERT INTO users (name) VALUES ('eve')")).toThrow();
     } finally {
       db.close();
     }
@@ -146,13 +268,30 @@ describe('sqlite engine choice', () => {
   const itWithoutNodeSqlite = isEngineAvailable('node:sqlite') ? it.skip : it;
 
   itWithoutNodeSqlite('reports both engines unavailable with the install advice when better-sqlite3 is forced to fail', () => {
-    const saved = process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE;
-    process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE = '1';
-    try {
+    withEnv('OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', '1', () => {
       expect(() => runSqliteOperation({ op: 'list', path: usersDb })).toThrow(/npm rebuild better-sqlite3/);
-    } finally {
-      if (saved === undefined) delete process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE;
-      else process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE = saved;
-    }
+    });
+  });
+
+  it('reads with the next engine when the first one does not load', () => {
+    withEnv('OMC_TEST_NODE_SQLITE_LOAD_FAILURE', '1', () => {
+      expect(runSqliteOperation({ op: 'list', path: usersDb }, ['node:sqlite', 'better-sqlite3'])).toEqual({
+        kind: 'list',
+        tables: [{ name: 'users', rowCount: 3 }],
+      });
+    });
+  });
+
+  it('stops at a file that cannot be opened, and does not try the next engine', () => {
+    withEnv('OMC_TEST_NODE_SQLITE_LOAD_FAILURE', '1', () => {
+      let message = '';
+      try {
+        openSqliteDatabase(join(dir, 'missing', 'none.db'), ['better-sqlite3', 'node:sqlite']);
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      }
+      expect(message).not.toBe('');
+      expect(message).not.toMatch(/No SQLite engine/);
+    });
   });
 });
