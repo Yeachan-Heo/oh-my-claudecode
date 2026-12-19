@@ -3758,7 +3758,8 @@ async function main() {
             ? anthropicModel
             : claudeModel || anthropicModel;
 
-        if (requestedModel) {
+        // A non-empty model param is always checked, even when it is only whitespace (which denies as before).
+        if (toolModel) {
           // Allow tier aliases (sonnet/opus/haiku) when a subagent-safe model can be
           // resolved for that tier. Resolution chain: OMC_SUBAGENT_MODEL (global override)
           // → CLAUDE_CODE_BEDROCK_*_MODEL → ANTHROPIC_DEFAULT_*_MODEL.
@@ -3807,7 +3808,7 @@ async function main() {
         // fallen through safely). Claude Code reads the agent definition's `model:` field
         // AFTER this hook and injects it — if that's a bare Anthropic ID, Bedrock rejects
         // with 400. Detect it here and deny with guidance to retry with an explicit tier alias.
-        if (!requestedModel && toolInput.subagent_type) {
+        if (!toolModel && toolInput.subagent_type) {
           const agentDefModel = readAgentDefinitionModel(toolInput.subagent_type);
           // Only deny when a safe routing target exists for the derived tier alias.
           // Without a routing target the tier-alias escape hatch doesn't exist, so blocking
