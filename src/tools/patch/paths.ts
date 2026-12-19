@@ -5,7 +5,7 @@
  * boundary for patches.
  */
 
-import { lstatSync, realpathSync } from 'fs';
+import { lstatSync, realpathSync, type Stats } from 'fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { resolveToolFile } from '../tool-output.js';
@@ -49,7 +49,7 @@ function checkInside(file: string, root: string, abs: string): void {
   }
 }
 
-function lstatOrNull(path: string): ReturnType<typeof lstatSync> | null {
+function lstatOrNull(path: string): Stats | null {
   try {
     return lstatSync(path);
   } catch {
