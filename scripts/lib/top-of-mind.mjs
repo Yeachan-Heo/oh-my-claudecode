@@ -19,6 +19,7 @@ import { closeSync, openSync, readSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { loadContextText } from './context-text-loader.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -117,9 +118,13 @@ export async function topOfMindContext(payload, reservedChars = 0) {
   const file = (process.env.OMC_TOP_OF_MIND_FILE || '').trim();
   if (file) parts.push(readOptionalFile(expandHome(file)).trim());
   if (process.env.OMC_TOP_OF_MIND_DIRECTIVES === '1') {
-    // A broken project memory loses its directives only; the text and the file still apply.
+    // A broken project memory loses its directives only; the text and the file still apply. Directives are read from the
+    // project memory, which a repository can ship, so with the text cleaning on (OMC_CONTEXT_TEXT_SANITIZE) each one is
+    // cleaned. The text and the file are the user's own configuration and are written as they are.
     try {
-      parts.push(...await readHighPriorityDirectives(projectRoot));
+      const writers = await loadContextText();
+      const directives = await readHighPriorityDirectives(projectRoot);
+      parts.push(...directives.map(directive => (writers ? writers.cleanTextBlock(directive) : directive)));
     } catch (error) {
       console.error(`[omc top-of-mind] cannot read the project directives: ${error instanceof Error ? error.message : String(error)}`);
     }

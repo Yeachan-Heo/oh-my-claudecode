@@ -139,7 +139,7 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
   const content = match[2];
 
   try {
-    const fm = parseSimpleYaml(yamlBlock);
+    const fm = parseSimpleYaml(knownFrontmatterLines(yamlBlock));
     const relations = parseRelations(fm.relations);
     const aliases = parseYamlArray(fm.aliases);
     const mergedFrom = parseYamlArray(fm.merged_from);
@@ -191,6 +191,25 @@ function isWikiRelation(value: unknown): value is WikiRelation {
   if (typeof value !== 'object' || value === null) return false;
   const record = value as Record<string, unknown>;
   return ['rel', 'to', 'source', 'evidence'].every(key => typeof record[key] === 'string');
+}
+
+/**
+ * The lines parseSimpleYaml reads as known keys. Nested lines under an unknown key are kept as raw text in `extra`,
+ * and nested lines under `relations` are never read as keys either, so a nested `title:` cannot override the real one.
+ */
+function knownFrontmatterLines(yamlBlock: string): string {
+  const lines: string[] = [];
+  let owner: string | undefined;
+  for (const line of yamlBlock.split('\n')) {
+    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
+    if (key !== undefined) {
+      owner = key;
+      if (KNOWN_FRONTMATTER_KEYS.has(key)) lines.push(line);
+    } else if (owner === undefined || (KNOWN_FRONTMATTER_KEYS.has(owner) && owner !== 'relations')) {
+      lines.push(line);
+    }
+  }
+  return lines.join('\n');
 }
 
 /** Raw lines of the frontmatter keys that are not in `claimed`, in file order. */

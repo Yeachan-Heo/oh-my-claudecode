@@ -8,6 +8,7 @@ import { resolve } from 'node:path';
 import { hardenWindowsExeSearch } from '../../scripts/lib/windows-search.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { atomicWriteFileSync } from '../../scripts/lib/atomic-write.mjs';
+import { withStateFileLockSync } from '../../scripts/lib/state-lock.mjs';
 import {
   categoryPatterns,
   currentPhase,
@@ -79,9 +80,21 @@ function checkId(id) {
   return id;
 }
 
-function saveRegister(omcRoot, register) {
+// Read, change and write the register under one lock, so two writers cannot both build on the same old contents.
+function updateRegister(omcRoot, change) {
   mkdirSync(omcRoot, { recursive: true });
-  atomicWriteFileSync(issuesPath(omcRoot), renderIssues(register));
+  const locked = withStateFileLockSync(issuesPath(omcRoot), () => {
+    const register = readIssues(omcRoot);
+    const result = change(register);
+    atomicWriteFileSync(issuesPath(omcRoot), renderIssues(register));
+    return result;
+  });
+  if (!locked.acquired) {
+    throw new Error(locked.callbackRan
+      ? 'ISSUES.md lock was not released cleanly; the change was written, check the register'
+      : 'ISSUES.md is locked by another write; try again');
+  }
+  return locked.value;
 }
 
 async function commandAdd(options) {
@@ -91,19 +104,20 @@ async function commandAdd(options) {
   if (!ISSUE_CATEGORY.test(category)) throw new Error('--category must be 1 to 40 characters: lowercase letters, digits, "-" or "_"');
   const description = checkText('--desc', options.desc);
   const omcRoot = await omcRootFor(options);
-  const register = readIssues(omcRoot);
-  const { stamp, created } = localTimestamp(new Date());
-  const id = nextIssueId(register, stamp.slice(0, 8));
-  if (!ISSUE_ID.test(id)) throw new Error('too many issues today: the day has 999 IDs');
-  register.open.push({
-    id,
-    added: created.slice(0, 10),
-    severity,
-    category,
-    phase: currentPhase(omcRoot),
-    description,
+  const id = updateRegister(omcRoot, (register) => {
+    const { stamp, created } = localTimestamp(new Date());
+    const newId = nextIssueId(register, stamp.slice(0, 8));
+    if (!ISSUE_ID.test(newId)) throw new Error('too many issues today: the day has 999 IDs');
+    register.open.push({
+      id: newId,
+      added: created.slice(0, 10),
+      severity,
+      category,
+      phase: currentPhase(omcRoot),
+      description,
+    });
+    return newId;
   });
-  saveRegister(omcRoot, register);
   process.stdout.write(`${id}\n`);
   return 0;
 }
@@ -112,12 +126,12 @@ async function commandResolve(options, id) {
   checkId(id);
   const note = checkText('--note', options.note);
   const omcRoot = await omcRootFor(options);
-  const register = readIssues(omcRoot);
-  const index = register.open.findIndex((issue) => issue.id === id);
-  if (index === -1) throw new Error(`No open issue ${id}`);
-  const [issue] = register.open.splice(index, 1);
-  register.resolved.push({ ...issue, resolved: localTimestamp(new Date()).created.slice(0, 10), note });
-  saveRegister(omcRoot, register);
+  updateRegister(omcRoot, (register) => {
+    const index = register.open.findIndex((issue) => issue.id === id);
+    if (index === -1) throw new Error(`No open issue ${id}`);
+    const [issue] = register.open.splice(index, 1);
+    register.resolved.push({ ...issue, resolved: localTimestamp(new Date()).created.slice(0, 10), note });
+  });
   process.stdout.write(`Resolved ${id}\n`);
   return 0;
 }
