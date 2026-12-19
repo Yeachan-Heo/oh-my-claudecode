@@ -106,7 +106,7 @@ async function serve(store: TeamsReferenceStore): Promise<{ port: number; receiv
 function post(port: number, body: unknown, token: string | null): Promise<Response> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (token !== null) headers.Authorization = `Bearer ${token}`;
-  return fetch(`http://127.0.0.1:${port}/teams-webhook`, { method: "POST", headers, body: JSON.stringify(body) });
+  return fetch(`http://127.0.0.1:${port}/api/messages`, { method: "POST", headers, body: JSON.stringify(body) });
 }
 
 describe("teams inbound", () => {
@@ -261,5 +261,53 @@ describe("teams registration", () => {
     expect(platformAdapter("teams")?.durableInbound).toBe(true);
     expect(isAdapterActivated("teams", { OMC_TEAMS: "1" })).toBe(true);
     expect(isAdapterActivated("teams", {})).toBe(false);
+  });
+});
+
+describe("teams gaps: health, mention switch, approval card", () => {
+  it("answers GET /health with 200 ok", async () => {
+    const harness = await serve(new TeamsReferenceStore(join(dir, "health.json")));
+    const response = await fetch(`http://127.0.0.1:${harness.port}/health`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("ok");
+  });
+
+  it("accepts a channel message without a mention only when OMC_TEAMS_REQUIRE_MENTION is off", () => {
+    const channel = directActivity({ conversation: { id: "19:chan@thread.tacv2", conversationType: "channel", tenantId: TENANT } });
+    expect(normalizeTeamsActivity(channel as never, TENANT)).toBeNull();
+    expect(normalizeTeamsActivity(channel as never, TENANT, false)?.message.text).toBe("hello bot");
+  });
+
+  it("sends an approval request as an Adaptive Card with approve and deny actions and returns the activity id", async () => {
+    const store = new TeamsReferenceStore(join(dir, "card-1.json"));
+    store.remember("a:dm-1", { serviceUrl: SERVICE, conversationId: "a:dm-1", activityId: "act-1" });
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const base = fakeFetch(calls);
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).includes("/v3/conversations/")) return new Response(JSON.stringify({ id: "bot-msg-1" }), { status: 201 });
+      return base(url, init);
+    }) as typeof fetch;
+    const result = await sendTeams(
+      {
+        event: "approval-request",
+        sessionId: "s",
+        message: "Run run-1 wants to continue",
+        approval: { runsRoot: "/runs", runId: "run-1", activationId: "act-1" },
+      } as never,
+      teamsEnv,
+      fetchImpl,
+      store,
+    );
+    expect(result).toEqual({ platform: "teams", success: true, messageId: "bot-msg-1" });
+    const sent = JSON.parse(String(calls[0].init.body)) as { attachments: Array<{ contentType: string; content: { actions: Array<{ type: string; data: unknown }> } }> };
+    expect(sent.attachments[0].contentType).toBe("application/vnd.microsoft.card.adaptive");
+    expect(sent.attachments[0].content.actions.map((action) => action.type)).toEqual(["Action.Submit", "Action.Submit"]);
+    expect(sent.attachments[0].content.actions.map((action) => action.data)).toEqual([{ omcDecision: "approve" }, { omcDecision: "deny" }]);
+  });
+
+  it("turns a card submit into the decision word, replying to the card's activity", () => {
+    const submit = directActivity({ text: undefined, value: { omcDecision: "approve" }, replyToId: "bot-msg-1" });
+    const decoded = normalizeTeamsActivity(submit as never, TENANT);
+    expect(decoded?.message).toMatchObject({ text: "approve", replyTo: "bot-msg-1" });
   });
 });
