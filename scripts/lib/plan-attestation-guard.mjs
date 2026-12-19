@@ -1,32 +1,28 @@
-#!/usr/bin/env node
-/* global process, console */
-
 /**
- * Plan attestation guard (UserPromptSubmit, opt-in: OMC_PLAN_ATTEST_GUARD=1).
+ * Plan attestation notice, read by keyword-detector.mjs when OMC_PLAN_ATTEST_GUARD=1.
  *
  * Compares every attested plan of the project with its current text and tells the model when a plan
  * differs from the version the user attested. The registry (state/plan-attest.json) is only read here;
- * the hook writes nothing but its once-per-session marker. A hash is a local record, not a human approval.
+ * the only write is the once-per-session marker, which confirm() writes after the notice is printed.
+ * A hash is a local record, not a human approval.
  * Idea from planning-with-files docs/attestation-locking.md (MIT); implementation is our own.
  */
 
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { readStdin } from './lib/stdin.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
-import { atomicWriteFileSync } from './lib/atomic-write.mjs';
+import { atomicWriteFileSync } from './atomic-write.mjs';
 
 const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const CHECKBOX_PATTERN = /^([ \t]*[-*][ \t]*)\[[xX]\]/gm;
-const SILENT = { continue: true, suppressOutput: true };
 
 function sha256(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-function normalizedSha256(content) {
-  return sha256(content.replace(CHECKBOX_PATTERN, '$1[ ]'));
+// Same text as normalizePlanCheckboxes in src/planning/attest.ts; a test keeps the two equal.
+export function normalizePlanCheckboxes(content) {
+  return content.replace(CHECKBOX_PATTERN, '$1[ ]');
 }
 
 function readJson(file) {
@@ -51,7 +47,7 @@ function changedPlans(omcRoot) {
       changed.push({ path, attested: entry.sha256, current: 'missing' });
       continue;
     }
-    const current = entry.mode === 'checkbox-only' ? normalizedSha256(content) : sha256(content);
+    const current = entry.mode === 'checkbox-only' ? sha256(normalizePlanCheckboxes(content)) : sha256(content);
     const attested = entry.mode === 'checkbox-only' ? entry.normalizedSha256 : entry.sha256;
     if (current !== attested) changed.push({ path, attested, current });
   }
@@ -75,24 +71,13 @@ function message(plan) {
   ].join(' ');
 }
 
-async function main() {
-  if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') {
-    console.log(JSON.stringify(SILENT));
-    return;
-  }
-  let data = {};
-  try {
-    data = JSON.parse(await readStdin());
-  } catch {
-    // An unreadable payload still gets the check against the current directory.
-  }
-  const directory = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : process.cwd();
-  const omcRoot = await resolveOmcStateRoot(directory);
+/**
+ * The notice for the changed plans this session has not been told about yet, or null.
+ * `text` is the model-facing message; `confirm()` records it as told, once it has been printed.
+ */
+export function planAttestationNotice(data, omcRoot) {
   const changed = changedPlans(omcRoot);
-  if (changed.length === 0) {
-    console.log(JSON.stringify(SILENT));
-    return;
-  }
+  if (changed.length === 0) return null;
 
   // Once per changed version in a session: the marker keys each (path, current hash) pair the session has already been told.
   const sessionId = data.session_id || data.sessionId || '';
@@ -104,28 +89,17 @@ async function main() {
     notified = readNotified(marker);
   }
   const fresh = keyed.filter(({ key }) => !notified.has(key));
-  if (fresh.length === 0) {
-    console.log(JSON.stringify(SILENT));
-    return;
-  }
-  if (marker !== null) {
-    for (const { key } of fresh) notified.add(key);
-    try {
-      atomicWriteFileSync(marker, `${JSON.stringify([...notified], null, 2)}\n`);
-    } catch {
-      // Without the marker the warning may repeat next turn; it is still shown now.
-    }
-  }
-  console.log(JSON.stringify({
-    continue: true,
-    hookSpecificOutput: {
-      hookEventName: 'UserPromptSubmit',
-      additionalContext: fresh.map(({ plan }) => message(plan)).join('\n'),
+  if (fresh.length === 0) return null;
+  return {
+    text: fresh.map(({ plan }) => message(plan)).join('\n'),
+    confirm() {
+      if (marker === null) return;
+      for (const { key } of fresh) notified.add(key);
+      try {
+        atomicWriteFileSync(marker, `${JSON.stringify([...notified], null, 2)}\n`);
+      } catch {
+        // Without the marker the warning may repeat next turn; it is still shown now.
+      }
     },
-  }));
+  };
 }
-
-main().catch(() => {
-  // A guard that fails must not block the prompt.
-  console.log(JSON.stringify(SILENT));
-});

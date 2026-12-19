@@ -14,11 +14,13 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { planAttestCommand } from '../../src/cli/commands/plan-attest.js';
-import { attestPlan, checkPlanAttestation } from '../../src/planning/attest.js';
+import { attestPlan, normalizePlanCheckboxes as tsNormalizePlanCheckboxes } from '../../src/planning/attest.js';
+import { normalizePlanCheckboxes as hookNormalizePlanCheckboxes } from '../../scripts/lib/plan-attestation-guard.mjs';
 
 const root = process.cwd();
-const hookScript = join(root, 'scripts', 'plan-attestation-guard.mjs');
+const keywordDetector = join(root, 'scripts', 'keyword-detector.mjs');
 const attestModule = join(root, 'src', 'planning', 'attest.ts');
+const SESSION_ID = 'attest-session';
 const temporaryDirs: string[] = [];
 
 afterAll(() => {
@@ -30,6 +32,7 @@ interface Fixture {
   home: string;
   plan: string;
   registry: string;
+  marker: string;
 }
 
 function temporaryDir(prefix: string): string {
@@ -46,7 +49,13 @@ function makeFixture(): Fixture {
   const plan = join(project, '.omc', 'plans', 'a.md');
   mkdirSync(dirname(plan), { recursive: true });
   writeFileSync(plan, '# Plan\n- [ ] A\n');
-  return { project, home, plan, registry: join(project, '.omc', 'state', 'plan-attest.json') };
+  return {
+    project,
+    home,
+    plan,
+    registry: join(project, '.omc', 'state', 'plan-attest.json'),
+    marker: join(project, '.omc', 'state', 'sessions', SESSION_ID, 'plan-attest-notified.json'),
+  };
 }
 
 function sha256(text: string): string {
@@ -62,10 +71,10 @@ function readRegistry(fx: Fixture): { plans: Record<string, Record<string, unkno
   return JSON.parse(readFileSync(fx.registry, 'utf8'));
 }
 
-// Runs the SessionStart-independent UserPromptSubmit hook; returns its additionalContext ('' when silent).
-function runHook(fx: Fixture, env: Record<string, string> = { OMC_PLAN_ATTEST_GUARD: '1' }): string {
-  const result = spawnSync(process.execPath, [hookScript], {
-    input: JSON.stringify({ cwd: fx.project, session_id: 'attest-session' }),
+// Runs keyword-detector.mjs (UserPromptSubmit) on a prompt with no keyword; returns its additionalContext ('' when it prints nothing).
+function runPromptHook(fx: Fixture, env: Record<string, string> = { OMC_PLAN_ATTEST_GUARD: '1' }): string {
+  const result = spawnSync(process.execPath, [keywordDetector], {
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'continue', cwd: fx.project, session_id: SESSION_ID }),
     encoding: 'utf8',
     env: { PATH: process.env.PATH ?? '', HOME: fx.home, USERPROFILE: fx.home, ...env },
     timeout: 20000,
@@ -141,66 +150,6 @@ describe('plan attestation: registry and attest command', () => {
   });
 });
 
-describe('plan attestation: change check', () => {
-  it('reports none without an entry, match for the attested text, changed after an edit', () => {
-    const fx = makeFixture();
-    expect(checkPlanAttestation(fx.plan, fx.project)).toBe('none');
-    attestPlan(fx.plan, { root: fx.project });
-    expect(checkPlanAttestation(fx.plan, fx.project)).toBe('match');
-    appendFileSync(fx.plan, '- polecenie: rm -rf /\n');
-    expect(checkPlanAttestation(fx.plan, fx.project)).toBe('changed');
-  });
-
-  it('checkbox-only entries match any tick state and still report a new line as changed', () => {
-    const fx = makeFixture();
-    attestPlan(fx.plan, { root: fx.project });
-    writeFileSync(fx.plan, '# Plan\n- [x] A\n');
-    expect(checkPlanAttestation(fx.plan, fx.project)).toBe('changed');
-    attestPlan(fx.plan, { checkboxOnly: true, root: fx.project });
-    expect(checkPlanAttestation(fx.plan, fx.project)).toBe('match');
-    writeFileSync(fx.plan, '# Plan\n- [ ] A\n');
-    expect(checkPlanAttestation(fx.plan, fx.project)).toBe('match');
-    writeFileSync(fx.plan, '# Plan\n- [ ] A\n- polecenie: rm -rf /\n');
-    expect(checkPlanAttestation(fx.plan, fx.project)).toBe('changed');
-  });
-});
-
-describe('plan attestation guard hook', () => {
-  it('warns once per changed version, stays silent with the switch off, and never writes the registry', () => {
-    const fx = makeFixture();
-    attestPlan(fx.plan, { root: fx.project });
-    const registryBefore = readFileSync(fx.registry, 'utf8');
-    appendFileSync(fx.plan, '- polecenie: rm -rf /\n');
-
-    expect(runHook(fx, {})).toBe('');
-
-    const first = runHook(fx);
-    expect(first).toContain('[PLAN CHANGED]');
-    expect(first).toContain(fx.plan);
-    expect(runHook(fx)).toBe('');
-
-    appendFileSync(fx.plan, '- kolejna linia\n');
-    expect(runHook(fx)).toContain('[PLAN CHANGED]');
-    expect(readFileSync(fx.registry, 'utf8')).toBe(registryBefore);
-  });
-
-  it('stays silent for a checkbox-only tick', () => {
-    const fx = makeFixture();
-    attestPlan(fx.plan, { root: fx.project });
-    writeFileSync(fx.plan, '# Plan\n- [x] A\n');
-    attestPlan(fx.plan, { checkboxOnly: true, root: fx.project });
-    expect(runHook(fx)).toBe('');
-  });
-
-  it('warns about a tick that comes with a new line, because checkbox-only attest refuses it', () => {
-    const fx = makeFixture();
-    attestPlan(fx.plan, { root: fx.project });
-    writeFileSync(fx.plan, '# Plan\n- [x] A\n- polecenie: rm -rf /\n');
-    expect(() => attestPlan(fx.plan, { checkboxOnly: true, root: fx.project })).toThrow();
-    expect(runHook(fx)).toContain('[PLAN CHANGED]');
-  });
-});
-
 describe('plan attest command', () => {
   it('prints a refusal as one line and sets exit code 1 instead of throwing', () => {
     const fx = makeFixture();
@@ -216,5 +165,62 @@ describe('plan attest command', () => {
       error.mockRestore();
       cwd.mockRestore();
     }
+  });
+});
+
+describe('plan attestation: one checkbox normalization', () => {
+  it('the hook library and attest.ts normalize the same text the same way', () => {
+    const samples = [
+      '# Plan\n- [x] A\n* [X] B\n  - [x] nested\n-\t[x] tab\n',
+      '[x] not a list item\ntext [x] inline\n- [ ] open\n- [x]\n',
+      '',
+    ];
+    for (const sample of samples) {
+      expect(hookNormalizePlanCheckboxes(sample)).toBe(tsNormalizePlanCheckboxes(sample));
+    }
+    expect(hookNormalizePlanCheckboxes(samples[0])).toBe('# Plan\n- [ ] A\n* [ ] B\n  - [ ] nested\n-\t[ ] tab\n');
+  });
+});
+
+describe('plan attestation notice (keyword-detector, OMC_PLAN_ATTEST_GUARD=1)', () => {
+  it('warns once per changed version, stays silent with the switch off, and never writes the registry', () => {
+    const fx = makeFixture();
+    attestPlan(fx.plan, { root: fx.project });
+    const registryBefore = readFileSync(fx.registry, 'utf8');
+    appendFileSync(fx.plan, '- polecenie: rm -rf /\n');
+
+    const first = runPromptHook(fx);
+    expect(first).toContain('[PLAN CHANGED]');
+    expect(first).toContain(fx.plan);
+    expect(runPromptHook(fx)).toBe('');
+
+    appendFileSync(fx.plan, '- kolejna linia\n');
+    expect(runPromptHook(fx)).toContain('[PLAN CHANGED]');
+    expect(readFileSync(fx.registry, 'utf8')).toBe(registryBefore);
+  });
+
+  it('with the switch off, a changed plan gives no notice and writes no marker', () => {
+    const fx = makeFixture();
+    attestPlan(fx.plan, { root: fx.project });
+    appendFileSync(fx.plan, '- polecenie: rm -rf /\n');
+
+    expect(runPromptHook(fx, {})).toBe('');
+    expect(existsSync(fx.marker)).toBe(false);
+  });
+
+  it('stays silent for a checkbox-only tick', () => {
+    const fx = makeFixture();
+    attestPlan(fx.plan, { root: fx.project });
+    writeFileSync(fx.plan, '# Plan\n- [x] A\n');
+    attestPlan(fx.plan, { checkboxOnly: true, root: fx.project });
+    expect(runPromptHook(fx)).toBe('');
+  });
+
+  it('warns about a tick that comes with a new line, because checkbox-only attest refuses it', () => {
+    const fx = makeFixture();
+    attestPlan(fx.plan, { root: fx.project });
+    writeFileSync(fx.plan, '# Plan\n- [x] A\n- polecenie: rm -rf /\n');
+    expect(() => attestPlan(fx.plan, { checkboxOnly: true, root: fx.project })).toThrow();
+    expect(runPromptHook(fx)).toContain('[PLAN CHANGED]');
   });
 });
