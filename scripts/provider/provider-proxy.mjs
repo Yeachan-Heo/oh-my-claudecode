@@ -1096,7 +1096,8 @@ function startServer(opts, auth, clientToken, onReady) {
       recordAnswer(options.recordHeadersFile, secretsOf(), logger, req.headers, code, upstreamRes.headers);
     }
     if (code >= 200 && code < 400) {
-      accountsLib.markSuccess(pool.view(), env, { session, account, now: Date.now() });
+      const usage = accountsLib.usageFromHeaders(upstreamRes.headers);
+      accountsLib.markSuccess(pool.view(), env, { session, account, usedPercent: usage.usedPercent, resetAt: usage.resetAt, now: Date.now() });
       await forward(res, upstreamRes, [], false);
       return { kind: 'success', status: code };
     }
