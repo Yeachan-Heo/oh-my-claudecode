@@ -968,7 +968,6 @@ export async function runSessionEndOpenClaw(directory: string, sessionId: string
  * (scripts/lib/temp-tracker.mjs). Best-effort: a failure here never fails the session end.
  */
 function cleanupTrackedTempFiles(directory: string, sessionId: string): { deleted: number } | null {
-  if (process.env.OMC_TEMP_CLEANUP !== 'clean') return null;
   try {
     const result = sweepTempCleanup({ stateDir: path.join(getOmcRoot(directory), 'state'), endingSessionId: sessionId });
     return { deleted: result.deleted.length };
@@ -983,8 +982,9 @@ export async function runForegroundSessionEndCleanup(directory: string, sessionI
   cleanupModeStates(directory, sessionId);
   cleanupMissionState(directory, sessionId);
   cleanupSessionStartedMarker(directory, sessionId);
-  const tempCleanup = cleanupTrackedTempFiles(directory, sessionId);
-  const outcome = { removedTransientFiles: removed, tempCleanup, completedAt: new Date().toISOString() };
+  const outcome: Record<string, unknown> = { removedTransientFiles: removed, completedAt: new Date().toISOString() };
+  // Only mode clean adds the key: with the switch off the outcome keeps the shape it had before temp tracking.
+  if (process.env.OMC_TEMP_CLEANUP === 'clean') outcome.tempCleanup = cleanupTrackedTempFiles(directory, sessionId);
   if (persistResult) {
     const completed = completeForegroundCleanup(directory, sessionId, outcome);
     if (!completed) throw new Error('foreground-cleanup-result-not-durable');

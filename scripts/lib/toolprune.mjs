@@ -1,8 +1,10 @@
 /* global process */
 /**
  * Tool pruning (OMC_TOOLPRUNE=off|propose|apply). A candidate tool that no recent session of the project used is proposed
- * for a permissions.deny rule, which removes it from the model's context. Thresholds and the idea follow the TokenEconomizer
- * README (MIT licence): ten calls per session, a window of five sessions, a minimum of two sessions per tool.
+ * for a permissions.deny rule, which removes it from the model's context. The idea follows the TokenEconomizer README (MIT
+ * licence); the defaults are a window of five sessions (OMC_TOOLPRUNE_SESSIONS) and twenty calls per session
+ * (OMC_TOOLPRUNE_MIN_CALLS). A tool that the skills or AGENTS.md name is never a candidate: the guidance tells the model
+ * to call it, and a mode may need it in a session that does not use it often.
  *
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
@@ -13,20 +15,28 @@ import { getClaudeConfigDir } from './config-dir.mjs';
 
 export const TOOLPRUNE_MCP_PREFIX = 'mcp__plugin_oh-my-claudecode_t__';
 
-// Built-in tools that may be pruned. Read, Edit, Write, Bash, Grep, Glob, Agent, Task, AskUserQuestion and TodoWrite are never pruned.
-const BUILTIN_CANDIDATES = ['NotebookEdit', 'WebSearch', 'WebFetch'];
+// Built-in tool candidates. Read, Edit, Write, Bash, Grep, Glob, Agent, Task, AskUserQuestion, TodoWrite and the web tools
+// (named by skills/external-context) are never pruned; see TOOLPRUNE_NEVER_PRUNED.
+const BUILTIN_CANDIDATES = ['NotebookEdit'];
 
-// MCP tools of the OMC server (src/mcp/tool-registry.ts). The task list tool is never pruned; a parity test checks this list.
+// MCP tools of the OMC server (src/mcp/tool-registry.ts) that no skill or AGENTS.md names. A parity test checks that every
+// registry tool is either a candidate or in MCP_NEVER_PRUNED.
 const MCP_CANDIDATES = [
-  'lsp_hover', 'lsp_goto_definition', 'lsp_find_references', 'lsp_document_symbols', 'lsp_workspace_symbols',
-  'lsp_diagnostics', 'lsp_diagnostics_directory', 'lsp_servers', 'lsp_prepare_rename', 'lsp_rename',
-  'lsp_code_actions', 'lsp_code_action_resolve', 'ast_grep_search', 'ast_grep_replace', 'python_repl',
+  'lsp_goto_definition', 'lsp_prepare_rename', 'lsp_rename', 'lsp_code_actions', 'lsp_code_action_resolve',
+  'python_repl', 'session_search',
+  'shared_memory_write', 'shared_memory_read', 'shared_memory_list', 'shared_memory_delete', 'shared_memory_cleanup',
+  'deepinit_manifest',
+];
+
+// MCP tools that are never pruned: the ones the skills and AGENTS.md name (the guidance tells the model to call them), and the
+// state, notepad, project-memory and skill-loader tools that mode lifecycles depend on. The task list tool is never pruned too.
+const MCP_NEVER_PRUNED = [
+  'lsp_hover', 'lsp_find_references', 'lsp_document_symbols', 'lsp_workspace_symbols', 'lsp_diagnostics',
+  'lsp_diagnostics_directory', 'lsp_servers', 'ast_grep_search', 'ast_grep_replace',
   'state_read', 'state_write', 'state_clear', 'state_list_active', 'state_get_status', 'state_migrate_non_git',
   'notepad_read', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'notepad_stats',
   'project_memory_read', 'project_memory_write', 'project_memory_add_note', 'project_memory_add_directive',
-  'trace_timeline', 'trace_summary', 'session_search',
-  'shared_memory_write', 'shared_memory_read', 'shared_memory_list', 'shared_memory_delete', 'shared_memory_cleanup',
-  'deepinit_manifest',
+  'trace_timeline', 'trace_summary',
   'wiki_ingest', 'wiki_query', 'wiki_lint', 'wiki_add', 'wiki_list', 'wiki_read', 'wiki_delete',
   'load_omc_skills_local', 'load_omc_skills_global', 'list_omc_skills',
 ];
@@ -36,11 +46,17 @@ export const TOOLPRUNE_CANDIDATES = [
   ...MCP_CANDIDATES.map((name) => `${TOOLPRUNE_MCP_PREFIX}${name}`),
 ];
 
-const NEVER_PRUNED = new Set([
+export const TOOLPRUNE_NEVER_PRUNED = [
   'Read', 'Edit', 'Write', 'Bash', 'Grep', 'Glob', 'Agent', 'Task', 'AskUserQuestion', 'TodoWrite',
-  'TaskCreate', 'TaskUpdate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop',
+  'TaskCreate', 'TaskUpdate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop', 'WebSearch', 'WebFetch',
+  ...MCP_NEVER_PRUNED.map((name) => `${TOOLPRUNE_MCP_PREFIX}${name}`),
   `${TOOLPRUNE_MCP_PREFIX}task_list`,
-]);
+];
+
+// A call made under the plain server name (mcp__t__, an install without the plugin prefix) is a call of the same tool.
+function canonicalToolName(name) {
+  return name.startsWith('mcp__t__') ? `${TOOLPRUNE_MCP_PREFIX}${name.slice('mcp__t__'.length)}` : name;
+}
 
 const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
 const STATE_RELATIVE = join('.omc', 'state', 'toolprune.json');
@@ -102,10 +118,10 @@ export function proposeTools(stats, project, { sessions, minCalls }) {
   const used = new Set();
   for (const session of qualifying) {
     for (const [name, count] of Object.entries(session.tool_counts ?? {})) {
-      if (Number(count) > 0) used.add(name);
+      if (Number(count) > 0) used.add(canonicalToolName(name));
     }
   }
-  return TOOLPRUNE_CANDIDATES.filter((name) => !NEVER_PRUNED.has(name) && !used.has(name));
+  return TOOLPRUNE_CANDIDATES.filter((name) => !used.has(name));
 }
 
 /** Refuses while a session of the project was active less than `quietMinutes` ago. */

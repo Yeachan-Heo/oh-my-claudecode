@@ -2,8 +2,9 @@
  * Tracking and cleanup of temporary files created by tool calls (opt-in: OMC_TEMP_CLEANUP=track|clean, default off).
  *
  * Idea and category rules from hermes-agent's disk-cleanup plugin (MIT, plugins/disk-cleanup/disk_cleanup.py):
- * a file a call created and that matches a test or temp name is tracked; test files go when their session ends,
- * temp files after seven days. Scope here is os.tmpdir() only; project trees are never tracked.
+ * a file a Write call created (its response is of type create) and that matches a test or temp name is tracked; test files
+ * go when their session ends, temp files after seven days. Scope is os.tmpdir() only, and never a project: the project
+ * directory, a directory with a .git entry, the scratchpad and claude-* trees are excluded.
  *
  * State per session: <stateDir>/sessions/<sessionId>/temp-tracked.json (with a .bak copy of the previous state).
  * Decisions are appended to <stateDir>/temp-cleanup.log.
@@ -63,11 +64,12 @@ function realpathOr(path) {
 
 /**
  * Classifies a file a tool call touched. Returns null unless it is a regular file (not a symlink) whose real path lies
- * under the temp root, outside any claude-* directory and outside the scratchpad, and whose name is a test or temp name.
+ * under the temp root, outside any claude-* directory, the scratchpad, the project directory and any git project, and whose
+ * name is a test or temp name.
  *
  * @returns {{ category: 'test' | 'temp', path: string, inode: number, size: number } | null}
  */
-export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir } = {}) {
+export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, projectDir } = {}) {
   if (typeof filePath !== 'string' || filePath === '') return null;
   const category = categoryOf(basename(filePath));
   if (!category) return null;
@@ -79,22 +81,31 @@ export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir }
     if (!isInside(root, path)) return null;
     if (relative(root, path).split(sep).some((segment) => segment.startsWith('claude-'))) return null;
     if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return null;
+    if (projectDir && isInside(realpathOr(projectDir), path)) return null;
+    if (inGitTree(root, path)) return null;
     return { category, path, inode: stat.ino, size: stat.size };
   } catch {
     return null;
   }
 }
 
+// True when a directory from the file's own directory up to the temp root (exclusive) holds a .git entry.
+function inGitTree(root, path) {
+  for (let dir = dirname(path); isInside(root, dir); dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return true;
+  }
+  return false;
+}
+
 /**
- * Paths a PostToolUse payload names as created files: Write, NotebookEdit, and a Bash call that starts with mktemp
- * (the first line of its output is the path).
+ * Paths a PostToolUse payload names as created files: a Write whose response is of type create (an overwrite is of type
+ * update and is not tracked), and a Bash call that starts with mktemp (the first line of its output is the path).
  *
  * @returns {string[]}
  */
 export function tempPathsOfToolCall(toolName, toolInput, toolResponse) {
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
-  if (toolName === 'Write' && typeof input.file_path === 'string') return [input.file_path];
-  if (toolName === 'NotebookEdit' && typeof input.notebook_path === 'string') return [input.notebook_path];
+  if (toolName === 'Write' && typeof input.file_path === 'string' && toolResponse?.type === 'create') return [input.file_path];
   if (toolName === 'Bash' && typeof input.command === 'string' && /^\s*mktemp\b/.test(input.command)) {
     const output = typeof toolResponse === 'string' ? toolResponse : toolResponse?.stdout;
     const first = typeof output === 'string' ? output.split('\n')[0].trim() : '';
@@ -153,9 +164,9 @@ export function writeTempTracked(file, data) {
  * Tracks a file a tool call created. Returns true when a new row was written.
  * @returns {boolean}
  */
-export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, now = new Date() }) {
+export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchpadDir, projectDir, now = new Date() }) {
   if (typeof sessionId !== 'string' || !SESSION_ID_ALLOWLIST.test(sessionId)) return false;
-  const hit = classifyTempFile(filePath, { tmpRoot, scratchpadDir });
+  const hit = classifyTempFile(filePath, { tmpRoot, scratchpadDir, projectDir });
   if (!hit) return false;
   const file = sessionFile(stateDir, sessionId);
   const data = readTempTracked(file);
@@ -168,7 +179,8 @@ export function trackTempFile({ stateDir, sessionId, filePath, tmpRoot, scratchp
     trackedAt: now.toISOString(),
     sessionId,
   });
-  writeTempTracked(file, data);
+  // A session that tracks a file is live: an ended mark left by an earlier sweep no longer applies to it.
+  writeTempTracked(file, { endedAt: null, entries: data.entries });
   return true;
 }
 
@@ -196,6 +208,17 @@ function isDue(entry, { endingNow, endedAt, now }) {
   if (entry.category === 'test') return endingNow || endedAt !== null;
   if (entry.category === 'temp') return now.getTime() - Date.parse(entry.trackedAt) > TEMP_MAX_AGE_DAYS * DAY_MS;
   return false;
+}
+
+// Removes a session's tracking state and its .bak copy.
+function removeTempTrackedFiles(file) {
+  for (const path of [file, `${file}.bak`]) {
+    try {
+      unlinkSync(path);
+    } catch {
+      // Already gone.
+    }
+  }
 }
 
 function appendLog(stateDir, now, action, path, reason) {
@@ -265,8 +288,13 @@ export function sweepTempCleanup({ stateDir, endingSessionId, now = new Date(), 
       appendLog(stateDir, now, 'DROPPED', entry.path, reason);
       changed = true;
     }
-    const markEnded = !dryRun && endingNow && data.endedAt === null && keep.length > 0;
-    if (!dryRun && (changed || markEnded)) {
+    if (dryRun) continue;
+    if (keep.length === 0) {
+      removeTempTrackedFiles(file);
+      continue;
+    }
+    const markEnded = endingNow && data.endedAt === null;
+    if (changed || markEnded) {
       writeTempTracked(file, { endedAt: markEnded ? now.toISOString() : data.endedAt, entries: keep });
     }
   }
@@ -285,7 +313,8 @@ export function forgetTempPath({ stateDir, filePath }) {
     const entries = data.entries.filter((entry) => entry.path !== path);
     if (entries.length === data.entries.length) continue;
     removed += data.entries.length - entries.length;
-    writeTempTracked(file, { endedAt: data.endedAt, entries });
+    if (entries.length === 0) removeTempTrackedFiles(file);
+    else writeTempTracked(file, { endedAt: data.endedAt, entries });
   }
   return removed;
 }

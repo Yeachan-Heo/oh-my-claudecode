@@ -12,6 +12,7 @@ import { fileURLToPath } from 'url';
 import {
   TOOLPRUNE_CANDIDATES,
   TOOLPRUNE_MCP_PREFIX,
+  TOOLPRUNE_NEVER_PRUNED,
   applyTools,
   proposeTools,
   quietCheck,
@@ -82,19 +83,18 @@ describe('toolPruneMode and thresholds', () => {
 });
 
 describe('candidates', () => {
-  it('are the built-in web and notebook tools and every MCP tool of the registry except the task list', () => {
+  it('are NotebookEdit and the MCP tools of the registry that are not never-pruned; the registry tools are split between the two lists', () => {
     const registryMcp = buildAllTools({ OMC_TASK_LIST: '1' })
       .map((tool) => tool.name)
       .filter((name) => name !== 'task_list')
       .map((name) => `${TOOLPRUNE_MCP_PREFIX}${name}`)
       .sort();
-    const mcp = TOOLPRUNE_CANDIDATES.filter((name) => name.startsWith(TOOLPRUNE_MCP_PREFIX)).sort();
-    expect(mcp).toEqual(registryMcp);
-    expect(TOOLPRUNE_CANDIDATES.filter((name) => !name.startsWith(TOOLPRUNE_MCP_PREFIX))).toEqual([
-      'NotebookEdit',
-      'WebSearch',
-      'WebFetch',
-    ]);
+    const mcpCandidates = TOOLPRUNE_CANDIDATES.filter((name) => name.startsWith(TOOLPRUNE_MCP_PREFIX));
+    const mcpNeverPruned = TOOLPRUNE_NEVER_PRUNED.filter(
+      (name) => name.startsWith(TOOLPRUNE_MCP_PREFIX) && name !== `${TOOLPRUNE_MCP_PREFIX}task_list`,
+    );
+    expect([...mcpCandidates, ...mcpNeverPruned].sort()).toEqual(registryMcp);
+    expect(TOOLPRUNE_CANDIDATES.filter((name) => !name.startsWith(TOOLPRUNE_MCP_PREFIX))).toEqual(['NotebookEdit']);
   });
 
   it('never include the tools that are never pruned', () => {

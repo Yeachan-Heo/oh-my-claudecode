@@ -21,8 +21,11 @@ export type ToolPruneResult = { ok: true; added: string[] } | { ok: false; messa
 
 export type ToolPruneRestore = { ok: true; removed: string[] } | { ok: false; message: string };
 
-/** Every candidate tool: the built-in web and notebook tools, then the MCP tools with their full names. */
+/** Every candidate tool: NotebookEdit, then the MCP candidates with their full names. */
 export const TOOLPRUNE_CANDIDATES: readonly string[];
+
+/** Tools never pruned, with full names: the built-in core and web tools, the guidance-named and mode-critical MCP tools, the task list. */
+export const TOOLPRUNE_NEVER_PRUNED: readonly string[];
 
 export const TOOLPRUNE_MCP_PREFIX: string;
 
