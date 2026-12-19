@@ -80,4 +80,11 @@ describe('guidance contract', () => {
   it('keeps the docs/CLAUDE.md autonomy block free of ALWAYS, NEVER and MUST', () => {
     expect(docsBlock('autonomy')).not.toMatch(/\b(ALWAYS|NEVER|MUST)\b/);
   });
+
+  it('keeps the autonomy block from excluding clarification and preference questions', () => {
+    const autonomy = docsBlock('autonomy');
+    expect(autonomy).not.toMatch(/\bAsk only\b/);
+    expect(autonomy).toContain('clarification and preference questions follow the User input guard');
+    expect(docsBlock('failure_mode_guards')).toContain('when clarification, preference, or approval is required');
+  });
 });

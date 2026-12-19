@@ -3,16 +3,21 @@
 // missing inhibitor is reported once. The inhibitor is a fake `systemd-inhibit` on PATH that records its argv and runs its last
 // argument, so nothing touches the real power state. The process tests run on Linux only.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
+  deliverSystemMessage,
   ensureHolder,
   graceLease,
   inhibitorCommand,
   releaseLease,
   touchLease,
 } from '../../scripts/lib/keep-awake.mjs';
+
+const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
 const LINUX = process.platform === 'linux';
 const ORIGINAL_PATH = process.env.PATH ?? '';
@@ -73,22 +78,43 @@ async function until(check: () => boolean, ms: number): Promise<boolean> {
   return check();
 }
 
-/** Puts a fake `systemd-inhibit` first on PATH; it records its argv and pid, then runs its last argument. */
-function fakeInhibitor(): { log: string; pidFile: string } {
+/** Puts a fake `systemd-inhibit` first on PATH; it records its argv and pid (and appends each pid to `spawns`), then runs its last argument. */
+function fakeInhibitor(): { log: string; pidFile: string; spawns: string } {
   const log = join(base, 'inhibit-argv.txt');
   const pidFile = join(base, 'inhibit-pid.txt');
+  const spawns = join(base, 'inhibit-spawns.txt');
   const path = join(binDir, 'systemd-inhibit');
   writeFileSync(path, [
     '#!/bin/sh',
     `printf '%s\\n' "$@" > "${log}"`,
     `echo $$ > "${pidFile}"`,
+    `echo $$ >> "${spawns}"`,
     'for last in "$@"; do :; done',
     'exec sh -c "$last"',
     '',
   ].join('\n'));
   chmodSync(path, 0o755);
   process.env.PATH = `${binDir}${delimiter}${ORIGINAL_PATH}`;
-  return { log, pidFile };
+  return { log, pidFile, spawns };
+}
+
+/** Pids of the inhibitors started so far, one per holder that ran one. */
+function inhibitorSpawns(spawns: string): number[] {
+  return existsSync(spawns) ? readFileSync(spawns, 'utf8').trim().split('\n').map(Number) : [];
+}
+
+/** Runs a hook script with the session JSON on stdin; the environment is the test's, with keep-awake switched by the caller. */
+function runHook(script: string, input: Record<string, unknown>): { status: number | null; stderr: string } {
+  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CONFIG_DIR: configDir };
+  delete env.OMC_STATE_DIR;
+  const result = spawnSync(process.execPath, [join(ROOT, 'scripts', script)], {
+    input: JSON.stringify(input),
+    cwd: base,
+    encoding: 'utf8',
+    env,
+    timeout: 30_000,
+  });
+  return { status: result.status, stderr: result.stderr };
 }
 
 beforeEach(() => {
@@ -228,5 +254,147 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     expect(touchLease('s1', 900)).toBeNull();
     expect(existsSync(join(leaseDir(), 'holder.json'))).toBe(false);
     expect(existsSync(join(leaseDir(), 'unavailable.json'))).toBe(true);
+  });
+
+  it('repeated touches reuse the live holder and start one inhibitor', async () => {
+    const fake = fakeInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(await until(() => inhibitorSpawns(fake.spawns).length === 1, 5000)).toBe(true);
+    const pid = holderPid();
+    expect(pid).toBeGreaterThan(0);
+    expect(JSON.parse(readFileSync(join(leaseDir(), 'holder.json'), 'utf8')).start).toEqual(expect.any(String));
+    await sleep(300);
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(touchLease('s2', 900)).toBeNull();
+    expect(ensureHolder()).toBeNull();
+    expect(holderPid()).toBe(pid);
+    await sleep(300);
+    expect(inhibitorSpawns(fake.spawns)).toHaveLength(1);
+  });
+
+  it('a killed holder is replaced by a new live holder on the next touch', async () => {
+    const fake = fakeInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(await until(() => inhibitorSpawns(fake.spawns).length === 1, 5000)).toBe(true);
+    const old = holderPid();
+    process.kill(old, 'SIGKILL');
+    expect(await until(() => !alive(old), 5000)).toBe(true);
+    expect(touchLease('s1', 900)).toBeNull();
+    const fresh = holderPid();
+    expect(fresh).not.toBe(old);
+    expect(alive(fresh)).toBe(true);
+    expect(await until(() => inhibitorSpawns(fake.spawns).length === 2, 5000)).toBe(true);
+  });
+
+  it('a holder record whose pid belongs to an unrelated live process is replaced', async () => {
+    fakeInhibitor();
+    const unrelated = spawn('sleep', ['30']);
+    try {
+      const unrelatedPid = unrelated.pid ?? 0;
+      expect(alive(unrelatedPid)).toBe(true);
+      mkdirSync(leaseDir(), { recursive: true });
+      writeFileSync(join(leaseDir(), 'holder.json'), JSON.stringify({ pid: unrelatedPid, start: 'not-its-start' }));
+      expect(touchLease('s1', 900)).toBeNull();
+      const pid = holderPid();
+      expect(pid).not.toBe(unrelatedPid);
+      expect(alive(pid)).toBe(true);
+      expect(alive(unrelatedPid)).toBe(true);
+    } finally {
+      unrelated.kill('SIGKILL');
+    }
+  });
+
+  it('a signalled holder removes its record and ends with its inhibitor', async () => {
+    const fake = fakeInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(await until(() => inhibitorSpawns(fake.spawns).length === 1, 5000)).toBe(true);
+    const pid = holderPid();
+    const [inhibitorPid] = inhibitorSpawns(fake.spawns);
+    process.kill(pid, 'SIGTERM');
+    expect(await until(() => !alive(pid) && !alive(inhibitorPid), 5000)).toBe(true);
+    expect(existsSync(join(leaseDir(), 'holder.json'))).toBe(false);
+  });
+
+  it('the hooks extend the lease of their session only when OMC_KEEP_AWAKE=1', () => {
+    fakeInhibitor();
+    const hooks: Array<[string, Record<string, unknown>]> = [
+      ['pre-tool-enforcer.mjs', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'echo ok' } }],
+      ['keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt: 'hello' }],
+      ['context-guard-stop.mjs', { hook_event_name: 'Stop' }],
+    ];
+    for (const [script, fields] of hooks) {
+      const sid = `hook-${script}`;
+      expect(runHook(script, { ...fields, session_id: sid, cwd: base }).status, script).toBe(0);
+      expect(existsSync(join(leaseDir(), `${sid}.json`)), script).toBe(true);
+      expect(readUntil(sid) - Date.now(), script).toBeGreaterThan(60_000);
+    }
+  });
+
+  it('the hooks write no lease and start no holder when OMC_KEEP_AWAKE is unset', () => {
+    fakeInhibitor();
+    delete process.env.OMC_KEEP_AWAKE;
+    expect(runHook('pre-tool-enforcer.mjs', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'echo ok' }, session_id: 'off-1', cwd: base }).status).toBe(0);
+    expect(runHook('context-guard-stop.mjs', { hook_event_name: 'Stop', session_id: 'off-1', cwd: base }).status).toBe(0);
+    expect(existsSync(leaseDir())).toBe(false);
+  });
+
+  it('session-end releases the lease of its session only when OMC_KEEP_AWAKE=1', () => {
+    fakeInhibitor();
+    writeLease('end-1', Date.now() + 900_000);
+    delete process.env.OMC_KEEP_AWAKE;
+    runHook('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 'end-1', cwd: base });
+    expect(existsSync(join(leaseDir(), 'end-1.json'))).toBe(true);
+    process.env.OMC_KEEP_AWAKE = '1';
+    runHook('session-end.mjs', { hook_event_name: 'SessionEnd', session_id: 'end-1', cwd: base });
+    expect(existsSync(join(leaseDir(), 'end-1.json'))).toBe(false);
+  });
+});
+
+describe('deliverSystemMessage', () => {
+  const print = console.log;
+  afterEach(() => {
+    console.log = print;
+  });
+
+  /** Replaces console.log with a recorder before the notice is armed, since deliverSystemMessage wraps whatever is there. */
+  function recorder(): string[] {
+    const out: string[] = [];
+    console.log = (...args: unknown[]) => {
+      out.push(String(args[0]));
+    };
+    return out;
+  }
+
+  it('merges the notice into the first JSON object and drops suppressOutput', () => {
+    const out = recorder();
+    deliverSystemMessage('NOTE');
+    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    expect(JSON.parse(out[0])).toEqual({ continue: true, systemMessage: 'NOTE' });
+  });
+
+  it('appends the notice to an existing systemMessage', () => {
+    const out = recorder();
+    deliverSystemMessage('NOTE');
+    console.log(JSON.stringify({ continue: true, systemMessage: 'HOOK' }));
+    expect(JSON.parse(out[0]).systemMessage).toBe('HOOK\nNOTE');
+  });
+
+  it('delivers the notice once and leaves later output untouched', () => {
+    const out = recorder();
+    deliverSystemMessage('NOTE');
+    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+    expect(JSON.parse(out[1])).toEqual({ continue: true, suppressOutput: true });
+  });
+
+  it('passes non-JSON and array output through and keeps the notice for the next JSON object', () => {
+    const out = recorder();
+    deliverSystemMessage('NOTE');
+    console.log('plain text');
+    console.log(JSON.stringify([1, 2]));
+    console.log(JSON.stringify({ continue: true }));
+    expect(out[0]).toBe('plain text');
+    expect(out[1]).toBe('[1,2]');
+    expect(JSON.parse(out[2])).toEqual({ continue: true, systemMessage: 'NOTE' });
   });
 });
