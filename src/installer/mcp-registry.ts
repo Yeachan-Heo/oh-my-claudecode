@@ -256,6 +256,21 @@ function loadRegistryFromDisk(path: string): UnifiedMcpRegistry {
   }
 }
 
+/** Reads the registry file as written, failing when it is not a JSON object, so a write never replaces it with less. */
+function readRawRegistryFileStrict(path: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf-8'));
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new Error(`MCP registry ${path} is not valid JSON (${reason}); fix or remove it. Nothing was written.`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`MCP registry ${path} must hold a JSON object; fix or remove it. Nothing was written.`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
 function ensureParentDir(path: string): void {
   const parent = dirname(path);
   if (!existsSync(parent)) {
@@ -1270,7 +1285,12 @@ export function addUnifiedMcpRegistryEntry(
 ): UnifiedMcpRegistrySyncResult {
   const currentClaudeConfig = readJsonObject(getClaudeMcpConfigPath());
   const hasClaudeServers = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig)).length > 0;
-  const { registry } = loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {});
+  const existingPath = getUnifiedMcpRegistryPathCandidates().find((candidate) => existsSync(candidate));
+  // An existing registry is written back as parsed, never normalized: normalizing would drop entries the sync
+  // cannot use and this write would then erase them. A file that is not a JSON object is an error, not an empty registry.
+  const registry = existingPath
+    ? readRawRegistryFileStrict(existingPath)
+    : loadOrBootstrapRegistry(hasClaudeServers ? currentClaudeConfig : {}).registry;
 
   const registryPath = getUnifiedMcpRegistryPath();
   ensureParentDir(registryPath);

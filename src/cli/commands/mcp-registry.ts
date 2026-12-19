@@ -174,12 +174,7 @@ function askConfirm(question: string): Promise<boolean> {
   });
 }
 
-/** Replaces every sensitive value in text, so a host or CLI message cannot echo a secret. */
-function redactSecrets(text: string, secrets: readonly string[]): string {
-  return secrets.filter((secret) => secret.length > 0).reduce((out, secret) => out.split(secret).join('<redacted>'), text);
-}
-
-async function addToClaudeProjectScope(name: string, config: SmitheryServerConfig, secrets: readonly string[]): Promise<void> {
+async function addToClaudeProjectScope(name: string, config: SmitheryServerConfig): Promise<void> {
   try {
     await execFileAsync('claude', ['mcp', 'add-json', '--scope', 'project', name, JSON.stringify(config)]);
   } catch (error) {
@@ -187,7 +182,7 @@ async function addToClaudeProjectScope(name: string, config: SmitheryServerConfi
     if (failure.code === 'ENOENT') {
       throw new McpCommandError('claude CLI was not found on PATH; nothing was added.');
     }
-    const stderr = redactSecrets((failure.stderr ?? '').trim(), secrets);
+    const stderr = (failure.stderr ?? '').trim();
     throw new McpCommandError(`claude mcp add-json failed${stderr ? `: ${stderr}` : '.'}`);
   }
 }
@@ -211,9 +206,12 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
 
     const values = collectInputValues(server, options.input ?? []);
     const sensitiveKeys = new Set(server.requiredInputs.filter((input) => input.sensitive).map((input) => input.key));
-    const secrets = Object.entries(values)
-      .filter(([key, value]) => sensitiveKeys.has(key) && typeof value === 'string')
-      .map(([, value]) => String(value));
+    const sensitiveGiven = Object.keys(values).filter((key) => sensitiveKeys.has(key));
+    // claude mcp add-json takes the whole config as an argument and writes project scope to the repo's .mcp.json,
+    // so a secret there would be in ps output and in a file meant to be committed. Refused before anything is printed.
+    if (scope === 'project' && sensitiveGiven.length > 0) {
+      throw new McpCommandError(`Sensitive input ${sensitiveGiven.join(', ')} cannot be used with --scope project: it would be written to the repository's .mcp.json and onto the claude command line. Use --scope user; nothing was added.`);
+    }
     const config = server.requiredInputs.length === 0
       ? server.config
       : buildSmitheryStdioConfig(server.name, values);
@@ -239,7 +237,7 @@ export async function runMcpAdd(qualifiedName: string, options: McpAddOptions, i
     }
 
     if (scope === 'project') {
-      await addToClaudeProjectScope(name, config, secrets);
+      await addToClaudeProjectScope(name, config);
       console.log(`Added ${name} to the Claude Code project scope.`);
     } else {
       const sync = addUnifiedMcpRegistryEntry(name, config);

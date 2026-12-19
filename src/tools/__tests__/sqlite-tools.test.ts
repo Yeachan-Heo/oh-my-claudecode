@@ -182,8 +182,10 @@ describe.each(SQLITE_ENGINES)('sqlite_read refusals on the %s engine', (engine) 
 });
 
 describe('sqlite_read limits and bad input', () => {
-  it('stops a query that runs past the time limit, and the next call still answers', async () => {
-    // The query starts with SELECT, as the check requires, and runs a long recursive count.
+  it('returns a timed-out error for a query past the time limit, and the next call still answers', async () => {
+    // This checks only that the call returns on time. The worker is not interrupted: worker.terminate() cannot stop a
+    // thread inside a synchronous sqlite step, so the statement can keep running in the background. Stopping it needs
+    // an engine interrupt or a child process (see the PR text). The query starts with SELECT, as the check requires.
     const slow =
       'SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 50000000) SELECT x FROM c)';
     const result = await sqliteRead({ path: usersDb, query: slow }, { timeoutMs: 300 });

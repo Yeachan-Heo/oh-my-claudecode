@@ -182,7 +182,7 @@ export async function sqliteRead(args: unknown, options: SqliteReadOptions = {})
 
 export const sqliteReadTool: ToolDefinition<typeof sqliteReadSchema> = {
   name: 'sqlite_read',
-  description: 'Read-only SQLite access: list tables, read rows by table, where, order, limit and offset, read one row by key, or run one SELECT.',
+  description: 'Read-only SQLite access: list tables, read rows by table, where, order, limit and offset, read one row by key, or run one SELECT. A query past the time limit returns a timed-out error, but the statement may keep running in the background until it finishes.',
   annotations: { readOnlyHint: true },
   schema: sqliteReadSchema,
   handler: (args) => sqliteRead(args),

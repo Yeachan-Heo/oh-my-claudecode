@@ -462,7 +462,8 @@ export async function searchSmitheryRegistry(
   if (!query) return [];
 
   const limit = clampLimit(options?.limit);
-  const pageSize = Math.max(limit * 2, 20);
+  // Smithery documents pageSize as 1 to 100; a larger value could be rejected for the whole search.
+  const pageSize = Math.min(100, Math.max(limit * 2, 20));
   const apiKey = options?.apiKey;
 
   const allEntries: SmitherySearchEntry[] = [];

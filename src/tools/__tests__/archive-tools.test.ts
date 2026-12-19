@@ -437,7 +437,8 @@ describe('archive_read on zip archives: ZIP64 records and local headers', () => 
   }, 60_000);
 
   it('refuses a tar regular entry whose size header is over the per-entry limit', async () => {
-    const big = writeArchive('header-over-limit.tar', buildTar([{ name: 'big.bin', size: 17 * 1024 * 1024 }]));
+    // The data is really present: the reader checks truncation before the per-entry limit.
+    const big = writeArchive('header-over-limit.tar', buildTar([{ name: 'big.bin', data: '\0'.repeat(17 * 1024 * 1024) }]));
     const result = await readTool({ path: big });
     expect(result.isError).toBe(true);
     expect(result.text).toMatch(/per-entry limit/);

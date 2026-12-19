@@ -762,12 +762,12 @@ omc mcp add @owner/server --scope project --yes             # Claude Code projec
 ```
 
 - `--scope user` (default) adds the entry to the OMC MCP registry and syncs Claude and Codex config from it
-- `--scope project` runs `claude mcp add-json --scope project <name> <json>`
+- `--scope project` runs `claude mcp add-json --scope project <name> <json>`; it refuses any sensitive input, because the value would go into the repository's `.mcp.json` (meant to be committed) and onto the `claude` command line (visible in `ps`). Use `--scope user` for such a server
 - The name is the server name in lowercase with dashes (`@Owner/My Server` becomes `owner-my-server`)
 - A server with inputs always runs over stdio; its input values are passed as the `--config` JSON of the Smithery CLI
 - `--input key=value` is repeatable. A missing required input, an unknown key, or a value that does not match its type (number, true/false) stops the command before anything is written
-- Sensitive input values are never printed; they are removed from error output of `claude`
-- A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry, the Claude config and the Codex `config.toml` are written with mode `0600`, and a directory created for them with mode `0700`
+- Sensitive input values are never printed
+- A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry, the Claude config and the Codex `config.toml` are written with mode `0600`, and a directory created for them with mode `0700`, so other local users cannot read the value from those files
 - Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
 - Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
 
