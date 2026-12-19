@@ -1,4 +1,4 @@
-/* global process */
+/* global process, URL */
 // ClawRouter as a provider: the budget read through quota.adapter "clawrouter-usage" (the gate and the printed quota),
 // the catalog import of provider-models.cjs, the --raw recording of provider-quota.cjs, and the identity headers the
 // proxy sends upstream. The usage and catalog shapes are assumed until the recording (provider-quota --raw) is on record.
