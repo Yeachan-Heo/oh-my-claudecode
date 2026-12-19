@@ -2398,7 +2398,7 @@ async function processHookImpl(hookType, rawInput) {
                 if (!validateHookInput(input, requiredKeysForHook("subagent-stop"), "subagent-stop")) {
                     return { continue: true };
                 }
-                const { processSubagentStop } = await import("./subagent-tracker/index.js");
+                const { handleSubagentStop } = await import("./subagent-tracker/index.js");
                 // Reconstruct snake_case fields from normalized camelCase input.
                 // Same normalization mismatch as subagent-start: cwd→directory, session_id→sessionId.
                 const normalizedStop = input;
@@ -2414,12 +2414,12 @@ async function processHookImpl(hookType, rawInput) {
                     hook_event_name: "SubagentStop",
                     output: normalizedStop.output,
                     success: normalizedStop.success,
-                    last_assistant_message: normalizedStop.last_assistant_message,
                     stop_hook_active: normalizedStop.stop_hook_active,
+                    last_assistant_message: normalizedStop.last_assistant_message,
                 };
                 // recordAgentStop is already called inside processSubagentStop,
                 // so we don't call it here to avoid duplicate session replay entries.
-                return processSubagentStop(stopInput);
+                return handleSubagentStop(stopInput);
             }
             case "pre-compact": {
                 if (!validateHookInput(input, requiredKeysForHook("pre-compact"), "pre-compact")) {
