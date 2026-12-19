@@ -28,6 +28,8 @@ function writePayloadTree(root: string, version = '9.9.9-test'): void {
   writeFile(join(root, '.mcp.json'), '{}\n');
   writeFile(join(root, 'README.md'), '# readme\n');
   writeFile(join(root, 'LICENSE'), 'MIT\n');
+  writeFile(join(root, 'NOTICE-qwen-code.md'), '# Notice\n');
+  writeFile(join(root, 'LICENSES', 'Apache-2.0.txt'), 'Apache License\n');
   writeFile(join(root, 'package.json'), JSON.stringify({ name: 'oh-my-claude-sisyphus', version }, null, 2));
 }
 
@@ -43,9 +45,7 @@ describe('copyPluginSyncPayload license files', () => {
     const sourceRoot = mkdtempSync(join(tmpdir(), 'omc-sync-license-src-'));
     const targetRoot = mkdtempSync(join(tmpdir(), 'omc-sync-license-dst-'));
     try {
-      writeFile(join(sourceRoot, 'package.json'), '{"name":"x","version":"1.0.0"}\n');
-      writeFile(join(sourceRoot, 'NOTICE-qwen-code.md'), '# Notice\n');
-      writeFile(join(sourceRoot, 'LICENSES', 'Apache-2.0.txt'), 'Apache License\n');
+      writePayloadTree(sourceRoot);
       const result = copyPluginSyncPayload(sourceRoot, [targetRoot]);
       expect(result.errors).toEqual([]);
       expect(existsSync(join(targetRoot, 'NOTICE-qwen-code.md'))).toBe(true);

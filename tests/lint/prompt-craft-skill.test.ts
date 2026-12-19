@@ -44,12 +44,12 @@ function fakeOmcAsk(answer: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'prompt-craft-ask-'));
   tmpDirs.push(dir);
   const answerPath = join(dir, 'answer.txt');
-  const artifactPath = join(dir, 'artifact.md');
   const bin = join(dir, 'omc');
   writeFileSync(answerPath, answer);
   writeFileSync(bin, [
     '#!/bin/sh',
-    `artifact=${shellQuote(artifactPath)}`,
+    // $$ makes the artifact unique per process: the samples of one provider run at the same time.
+    `artifact=${shellQuote(dir)}/artifact.$$.md`,
     '{',
     "  printf '%s\\n' '# claude advisor artifact' '' '## Final prompt' '' 'prompt' '' '## Raw output' '' '```text'",
     `  cat ${shellQuote(answerPath)}`,
@@ -75,11 +75,11 @@ function fakeOmcByCall(first: string, rest: string): string {
   writeFileSync(restPath, rest);
   writeFileSync(bin, [
     '#!/bin/sh',
-    `n=$(cat ${shellQuote(counter)} 2>/dev/null || echo 0)`,
-    'n=$((n + 1))',
+    // The first process to create the counter file is the first call; noclobber makes the creation atomic.
+    `if ( set -C; : > ${shellQuote(counter)} ) 2>/dev/null; then n=1; else n=2; fi`,
     `echo "$n" > ${shellQuote(counter)}`,
     `if [ "$n" -eq 1 ]; then answer=${shellQuote(firstPath)}; else answer=${shellQuote(restPath)}; fi`,
-    `artifact=${shellQuote(join(dir, 'artifact'))}."$n".md`,
+    `artifact=${shellQuote(join(dir, 'artifact'))}.$$.md`,
     '{',
     "  printf '%s\\n' '# claude advisor artifact' '' '## Final prompt' '' 'prompt' '' '## Raw output' '' '```text'",
     '  cat "$answer"',
@@ -199,21 +199,26 @@ describe('tool-prompt-probe sandbox', () => {
     // Records the working directory and its entries, then answers as fakeOmcAsk does.
     writeFileSync(bin, [
       '#!/bin/sh',
-      `printf '%s\\n' "$PWD" > ${shellQuote(record)}`,
-      `printf '%s\\n' "$(ls -A)" >> ${shellQuote(record)}`,
-      `{ printf '%s\\n' '# claude advisor artifact' '' '## Raw output' '' '\`\`\`text'; cat ${shellQuote(answer)}; printf '%s\\n' '\`\`\`' '' '## Concise summary' '' 'summary'; } > ${shellQuote(artifact)}`,
-      `printf '%s\\n' ${shellQuote(artifact)}`,
+      `printf '%s\\n' "$PWD" > ${shellQuote(record)}.$$`,
+      `printf '%s\\n' "$(ls -A)" >> ${shellQuote(record)}.$$`,
+      `{ printf '%s\\n' '# claude advisor artifact' '' '## Raw output' '' '\`\`\`text'; cat ${shellQuote(answer)}; printf '%s\\n' '\`\`\`' '' '## Concise summary' '' 'summary'; } > ${shellQuote(dir)}/artifact.$$.md`,
+      `printf '%s\\n' ${shellQuote(dir)}/artifact.$$.md`,
       '',
     ].join('\n'));
     chmodSync(bin, 0o755);
 
     const result = runProbe(['--schema', SCHEMA, '--template', TEMPLATE, '--name', 'demo', '--ask-bin', bin]);
     expect(result.status, result.stderr).toBe(0);
-    const [cwd, entries] = readFileSync(record, 'utf8').trim().split('\n');
+    // Each sample writes its own record, so the samples of one run do not overwrite each other.
+    const records = readdirSync(dir).filter((name) => name.startsWith('cwd.txt.'));
+    expect(records).toHaveLength(3);
+    for (const name of records) {
+      const [cwd, entries] = readFileSync(join(dir, name), 'utf8').trim().split('\n');
     expect(cwd).not.toBe(REPO_ROOT);
     // codex exec refuses to run outside a git repository, so the sample directory holds only .git.
     expect(entries).toBe('.git');
-    expect(existsSync(cwd)).toBe(false);
+      expect(existsSync(cwd)).toBe(false);
+    }
   });
 
   it('runs each sample in a git repository, because codex exec refuses to run outside one', () => {
