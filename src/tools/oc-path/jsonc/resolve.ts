@@ -1,0 +1,28 @@
+/** Ported from openclaw extensions/oc-path/src/oc-path/jsonc/resolve.ts (MIT License). */
+
+import type { OcPath } from "../oc-path.js";
+import { splitOcPathSlots } from "../oc-path.js";
+import type { JsoncAst, JsoncEntry, JsoncValue } from "./ast.js";
+import { resolveJsoncValueOcPath } from "./resolve-value.js";
+
+export type JsoncOcPathMatch =
+  | { readonly kind: "root"; readonly node: JsoncAst }
+  | { readonly kind: "value"; readonly node: JsoncValue }
+  | {
+      readonly kind: "object-entry";
+      readonly node: JsoncEntry;
+    };
+
+export function resolveJsoncOcPath(ast: JsoncAst, path: OcPath): JsoncOcPathMatch | null {
+  if (ast.root === null) {
+    return null;
+  }
+
+  const segments = splitOcPathSlots(path.section, path.item, path.field);
+
+  if (segments.length === 0) {
+    return { kind: "root", node: ast };
+  }
+
+  return resolveJsoncValueOcPath(ast.root, segments);
+}

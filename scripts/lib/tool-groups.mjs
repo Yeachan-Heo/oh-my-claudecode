@@ -33,6 +33,8 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'research': 'research',
   'ssh': 'ssh',
   'image': 'image',
+  'path': 'path',
+  'geoip': 'geoip',
   'artifact': 'artifact',
 };
 
@@ -49,6 +51,8 @@ const OPT_IN_GROUPS = [
   'research',
   'ssh',
   'image',
+  'path',
+  'geoip',
   'artifact',
 ];
 

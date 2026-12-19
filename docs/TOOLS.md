@@ -22,6 +22,8 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
+- [Path Tools](#path-tools-opt-in) — Resolve, find, set and validate one value in a JSON, JSONC, JSONL, YAML or Markdown file (opt-in with `OMC_ENABLE_TOOLS=path`)
+- [IP Lookup](#ip-lookup) — City, region and country of IP addresses from a local database (opt-in with `OMC_ENABLE_TOOLS=geoip`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -886,6 +888,35 @@ Used internally by the `deepinit` skill (`/oh-my-claudecode:deepinit`) to enable
 
 ---
 
+## Path Tools (opt-in)
+
+Registered only when `OMC_ENABLE_TOOLS` names the `path` group (see [Enabling Tool Groups](#enabling-tool-groups)).
+
+#### `oc_path`
+
+Reads or edits one value in a `.json`, `.jsonc`, `.jsonl`, `.yaml`, `.yml` or `.md` file by its `oc://` address. The file kind comes from the extension. A file that is not valid UTF-8 is refused and left unchanged. The tool works only inside the project root when tool paths are restricted.
+
+Addresses are `oc://FILE/section/item/field`:
+
+- JSON, JSONC and YAML: `section` and `item` are keys or array indexes; `$first` and `$last` select the first and last entry.
+- JSONL: `section` is the line, `L3` for line 3. A predicate such as `[event=tool_call]` selects lines. `oc://FILE/+` appends a line.
+- Markdown: `oc://FILE/[frontmatter]/key` is a frontmatter key. `oc://FILE/section/item/field` is a list item `key: value` field under a `##` heading, where `section` and `item` are heading and item slugs. When two sections (or two items in one section) share a slug, or a slug is empty, the address uses `#N`, the zero-based position, and `find` reports that form.
+
+Actions:
+
+- `resolve`: the value at the address.
+- `find`: every match of a pattern. Patterns accept `*`, `**`, `{a,b}`, `[key=value]` predicates and `$first`/`$last`. The output is capped at 4000 bytes; the rest is counted.
+- `set`: replaces the value. The new value is coerced to the type of the existing value. A value that carries the masking marker `***` is refused, and so is a key that carries it. With `dryRun: true` the tool returns the unified diff and leaves the file unchanged. Comments, trailing commas, the BOM and line endings outside the edited value are kept. In YAML, a scalar value is replaced in its own source text and the rest of the file is kept; a collection value, multi-line text, or a scalar edit that does not re-parse to the same document rewrites the whole file with the `yaml` library's default formatting. A `+` insertion into YAML also rewrites the whole file that way. In JSON and JSONC, an inserted member or element is formatted on its own; the bytes around it are kept.
+- `validate`: the file parses (JSON, JSONC, YAML) with nothing after a JSON or JSONC root value, every JSONL line is exactly one JSON value, or the Markdown file is read.
+
+```
+oc_path(action="set", address="oc://config.jsonc/plugins/github/enabled", value="true", dryRun=true)
+oc_path(action="find", address="oc://session.jsonl/[event=tool_call]/name")
+oc_path(action="set", address="oc://note.md/[frontmatter]/title", value="Plan")
+```
+
+---
+
 ## Artifacts
 
 Publishes a folder of files to a public URL through a provider. Opt-in group `artifact`: register it with `OMC_ENABLE_TOOLS=artifact`. Every artifact is public: anyone with the link can open it, so `artifact_publish` needs `confirm_public: true`.
@@ -942,6 +973,34 @@ artifact_delete(id="demo")
 
 ---
 
+## IP Lookup
+
+Opt-in group `geoip` (see [Enabling Tool Groups](#enabling-tool-groups)). The tool reads a local DB-IP City Lite database; a lookup sends no address to a lookup service.
+
+### Tool
+
+#### `ip_lookup`
+
+Looks up up to 200 IP addresses. For each address it returns `found` with `city`, `region`, `country` and `countryCode` when the database has them, `not-found` (with `reason: "private"` for private, loopback, link-local, shared, multicast and reserved addresses), or `error` for a value that is not an IP address. Every answer carries the `attribution` text and link of the database.
+
+```
+ip_lookup(ips=["203.0.113.7", "198.51.100.1"])
+```
+
+### Database
+
+With `OMC_GEOIP_DB` set, the tool reads that MMDB file as it is: it is never downloaded or refreshed. Without it, the first lookup downloads the monthly DB-IP City Lite release to the `geoip` directory of the OMC config root. The URL template in `OMC_GEOIP_DB_URL` is tried for the current UTC month, then the previous one. A copy older than 30 days is refreshed on a lookup; when the refresh fails, the cached copy keeps answering. A download that is not an MMDB file is rejected and the cached copy stays. The database reader is released a minute after the last lookup and reopened on the next one. A lookup returns `isError` with `unavailable` when no database can be used.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GEOIP_DB` | (unset) | Path to an MMDB database you provide. Used as it is: no download, no refresh. |
+| `OMC_GEOIP_DB_URL` | `https://download.db-ip.com/free/dbip-city-lite-{yyyy}-{mm}.mmdb.gz` | Download URL template; `{yyyy}` and `{mm}` are the UTC year and month. Gzip and plain files are both accepted. |
+| `OMC_GEOIP_DOWNLOAD` | (unset) | Set to `0` to turn downloads off. |
+| `OMC_GEOIP_ATTRIBUTION_TEXT` | `IP Geolocation by DB-IP` | Attribution text returned with every answer. |
+| `OMC_GEOIP_ATTRIBUTION_URL` | `https://db-ip.com` | Attribution link returned with every answer. |
+
+The DB-IP City Lite data is licensed under CC BY 4.0. Keep the attribution when you show results.
+
 ## Enabling Tool Groups
 
 Set `OMC_ENABLE_TOOLS` to a comma-separated list of opt-in group names to register their tools on the standalone MCP server and the in-process server when the server starts. Opt-in groups are off by default, so the default tool list does not change. Names are case-insensitive. An unknown name is reported once on stderr and ignored. A group named in both `OMC_ENABLE_TOOLS` and `OMC_DISABLE_TOOLS` stays hidden.
@@ -965,6 +1024,8 @@ While a group is enabled, the server sends one instructions line for it.
 | `research` | `research_start`, `research_ledger`, `research_exec`, `research_complete` |
 | `ssh` | `ssh_exec` |
 | `image` | `generate_image` |
+| `path` | `oc_path` |
+| `geoip` | `ip_lookup` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 
 ## Disabling Tool Groups

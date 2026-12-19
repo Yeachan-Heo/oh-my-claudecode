@@ -226,6 +226,26 @@
       "class": "public"
     },
     {
+      "name": "OMC_GEOIP_ATTRIBUTION_TEXT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_ATTRIBUTION_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DB",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DB_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GEOIP_DOWNLOAD",
+      "class": "public"
+    },
+    {
       "name": "OMC_GRAPH_GC",
       "class": "public"
     },
@@ -247,6 +267,10 @@
     },
     {
       "name": "OMC_GRAPH_SIGNAL_CLEANUP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_WHEN",
       "class": "public"
     },
     {

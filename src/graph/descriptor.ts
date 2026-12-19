@@ -17,7 +17,10 @@
 import { createHash } from "node:crypto";
 
 import { isValidStableId, parseGraphDescriptorShape } from "./schema.js";
+import { parseWhenExpression, productNodeIds } from "./when.js";
 import type {
+  GraphAgentNode,
+  GraphCommandNode,
   GraphDescriptor,
   GraphDescriptorInput,
   GraphEdge,
@@ -363,6 +366,106 @@ function validateOutgoingContracts(
   }
 }
 
+function isWhenExecutable(
+  node: GraphNode,
+): node is GraphAgentNode | GraphCommandNode {
+  return node.kind === "agent" || node.kind === "command";
+}
+
+/**
+ * `when`, `on_unavailable` and `skip_route` are product-presence conditions.
+ * Only new input needs OMC_GRAPH_WHEN=1: `sealGraphDescriptor` and
+ * `parseGraphDescriptor` call this before validating. Persisted descriptors are
+ * read without the switch, so status, gc and the runtime replay keep working after it is unset.
+ */
+function assertWhenSwitchForNewInput(descriptor: GraphDescriptor): void {
+  const withWhenFields = descriptor.nodes
+    .filter(isWhenExecutable)
+    .filter(
+      (node) =>
+        node.when !== undefined ||
+        node.on_unavailable !== undefined ||
+        node.skip_route !== undefined,
+    );
+  if (withWhenFields.length === 0) return;
+  if (process.env.OMC_GRAPH_WHEN !== "1") {
+    throw new GraphDescriptorValidationError([
+      `when, on_unavailable and skip_route need OMC_GRAPH_WHEN=1 (nodes: ${withWhenFields.map((node) => node.id).join(", ")})`,
+    ]);
+  }
+}
+
+/**
+ * Structural checks of `when` fields: the expression parses and names known
+ * strict ancestors (reached by forward edges, never the node itself), the
+ * terminal node has none, and a node with conditional edges names a declared
+ * route as its skip_route. A referenced ancestor always settles before the node
+ * is activated; a sibling or downstream node may not have a product yet.
+ */
+function validateWhenConditions(
+  descriptor: GraphDescriptor,
+  nodes: ReadonlyMap<string, GraphNode>,
+  outgoing: ReadonlyMap<string, readonly GraphEdge[]>,
+  forwardAdjacency: ReadonlyMap<string, readonly string[]>,
+  issues: string[],
+): void {
+  for (const node of descriptor.nodes.filter(isWhenExecutable)) {
+    if (node.when === undefined) {
+      if (node.on_unavailable !== undefined || node.skip_route !== undefined) {
+        issues.push(
+          `node ${node.id} sets on_unavailable or skip_route without when`,
+        );
+      }
+      continue;
+    }
+    if (node.id === descriptor.terminal_verification_node_id) {
+      issues.push(`terminal verification node ${node.id} must not have when`);
+    }
+    let references: string[] = [];
+    try {
+      references = productNodeIds(parseWhenExpression(node.when));
+    } catch (error) {
+      issues.push(
+        `node ${node.id} has ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    for (const referenced of references) {
+      if (!nodes.has(referenced)) {
+        issues.push(
+          `node ${node.id} when references unknown node ${referenced}`,
+        );
+      } else if (
+        referenced === node.id ||
+        !isReachable(referenced, node.id, forwardAdjacency)
+      ) {
+        issues.push(
+          `node ${node.id} when references node ${referenced}, which is not a strict ancestor of ${node.id}`,
+        );
+      }
+    }
+    const routes = (outgoing.get(node.id) ?? []).flatMap((edge) =>
+      edge.kind === "conditional" || edge.kind === "back_edge"
+        ? [edge.route]
+        : [],
+    );
+    if (routes.length > 0) {
+      if (node.skip_route === undefined) {
+        issues.push(
+          `node ${node.id} has conditional edges and a when condition, so it needs skip_route`,
+        );
+      } else if (!routes.includes(node.skip_route)) {
+        issues.push(
+          `node ${node.id} skip_route ${node.skip_route} is not a declared route`,
+        );
+      }
+    } else if (node.skip_route !== undefined) {
+      issues.push(
+        `node ${node.id} sets skip_route but declares no conditional edges`,
+      );
+    }
+  }
+}
+
 function validateForkRegions(
   descriptor: GraphDescriptor,
   nodes: ReadonlyMap<string, GraphNode>,
@@ -640,7 +743,9 @@ export function validateGraphDescriptor(
     descriptor.nodes.map((node) => [node.id, node] as const),
   );
   const outgoing = groupByFrom(descriptor.edges);
+  const forwardAdjacency = adjacencyFor(descriptor.edges, false);
   validateOutgoingContracts(descriptor, nodes, outgoing, issues);
+  validateWhenConditions(descriptor, nodes, outgoing, forwardAdjacency, issues);
 
   for (const entry of descriptor.entry_node_ids) {
     if (!nodes.has(entry)) issues.push(`entry node ${entry} does not exist`);
@@ -657,7 +762,6 @@ export function validateGraphDescriptor(
   }
 
   const allAdjacency = adjacencyFor(descriptor.edges, true);
-  const forwardAdjacency = adjacencyFor(descriptor.edges, false);
   const reachable = reachableSet(descriptor.entry_node_ids, allAdjacency);
   const unreachable = descriptor.nodes
     .map((node) => node.id)
@@ -724,7 +828,9 @@ export function parseGraphDescriptor(input: unknown): GraphDescriptor {
       "sealed input must use `parseSealedGraphDescriptor`",
     ]);
   }
-  const descriptor = validateGraphDescriptor(parseGraphDescriptorShape(input));
+  const shaped = parseGraphDescriptorShape(input);
+  assertWhenSwitchForNewInput(shaped);
+  const descriptor = validateGraphDescriptor(shaped);
   return deepFreeze(structuredClone(descriptor));
 }
 
@@ -739,7 +845,9 @@ export function sealGraphDescriptor(input: unknown): SealedGraphDescriptor {
       "use `parseSealedGraphDescriptor` for persisted sealed input",
     ]);
   }
-  const descriptor = validateGraphDescriptor(parseGraphDescriptorShape(input));
+  const shaped = parseGraphDescriptorShape(input);
+  assertWhenSwitchForNewInput(shaped);
+  const descriptor = validateGraphDescriptor(shaped);
   const sealed: SealedGraphDescriptor = {
     ...structuredClone(descriptor),
     descriptor_hash: computeDescriptorHash(descriptor),

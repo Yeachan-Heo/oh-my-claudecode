@@ -8,11 +8,16 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { existsSync, lstatSync, mkdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { sealGraphDescriptor } from "../../descriptor.js";
+import { CommandNodeExecutor } from "../../runtime/executors/command.js";
 import { DEFAULT_RETENTION_DAYS, isSwitchOn, parseRetentionDays, runGc } from "../../runtime/run-gc.js";
+import { runGraph } from "../../runtime/runner.js";
 import { DAY, FRESH, NOW, OLD, ageTree, deadPid, decisionOf, gc, makeFinishedRun, makeRoot, makeRun, removeTempBases, runCli, snapshot, withBase, withBaseAsync } from "./run-gc-fixtures.js";
 
 // Symbolic links need privileges on Windows and the no-follow guarantee is POSIX-only.
 const itSymlink = process.platform === "win32" ? it.skip : it;
+// runGraph refuses platforms without the contained directory-FD primitive (win32, see runner.ts).
+const itRuns = process.platform === "win32" ? it.skip : it;
 
 afterEach(() => {
   removeTempBases();
@@ -85,6 +90,46 @@ describe("omc graph gc: switch, configuration and retention", () => {
       expect(existsSync(join(root, "run-fresh", "journal.jsonl"))).toBe(true);
       expect(result.summary.deleted).toBe(1);
       expect(result.summary.failed).toBe(0);
+    });
+  });
+
+  itRuns("an expired final run whose descriptor uses when is removed with the switch unset", async () => {
+    await withBaseAsync(async (base) => {
+      const root = makeRoot(base);
+      const saved = process.env.OMC_GRAPH_WHEN;
+      process.env.OMC_GRAPH_WHEN = "1";
+      try {
+        await runGraph(
+          sealGraphDescriptor({
+            descriptor_version: 1,
+            run_id: "run-when-old",
+            revision_id: "rev-run-when-old",
+            goal: "gc with when",
+            nodes: [
+              { id: "a", kind: "command", title: "a", timeout_ms: 60_000, max_attempts: 1, effect_policy: { policy: "side_effect_free" }, command: 'node -e "process.exit(0)"' },
+              { id: "b", kind: "command", title: "b", timeout_ms: 60_000, max_attempts: 1, effect_policy: { policy: "side_effect_free" }, command: 'node -e "process.exit(0)"', when: "products.a.hasEvidence == 1" },
+              { id: "term", kind: "command", title: "term", timeout_ms: 60_000, max_attempts: 1, effect_policy: { policy: "side_effect_free" }, command: 'node -e "process.exit(0)"' },
+            ],
+            edges: [
+              { id: "e-a-b", kind: "fixed", from: "a", to: "b" },
+              { id: "e-b-term", kind: "fixed", from: "b", to: "term" },
+            ],
+            entry_node_ids: ["a"],
+            concurrency_limit: 1,
+            terminal_verification_node_id: "term",
+          }),
+          { runsRoot: root, executors: [new CommandNodeExecutor()], prompter: { prompt: async () => "approved" } },
+        );
+      } finally {
+        if (saved === undefined) delete process.env.OMC_GRAPH_WHEN;
+        else process.env.OMC_GRAPH_WHEN = saved;
+      }
+      ageTree(join(root, "run-when-old"), OLD);
+
+      const result = gc(root);
+      expect(decisionOf(result, "run-when-old").state).toBe("final-succeeded");
+      expect(decisionOf(result, "run-when-old").action).toBe("deleted");
+      expect(existsSync(join(root, "run-when-old"))).toBe(false);
     });
   });
 
