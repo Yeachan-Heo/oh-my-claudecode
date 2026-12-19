@@ -60,6 +60,19 @@ const COMMENTS_JSON = [
   { id: 12, html_url: 'https://github.com/o/r/issues/1#issuecomment-12', created_at: '2026-12-03T00:00:00Z', updated_at: '2026-12-03T00:00:00Z', user: { login: 'b' }, body: 'PRIVATE COMMENT TEXT' },
 ];
 
+// A pull request's reviews and review comments. Review comment 21 appears twice (dedupe). Review 34 is pending, so it has no
+// submitted_at and must be left out.
+const REVIEWS_JSON = [
+  { id: 31, html_url: 'https://github.com/o/r/pull/1#pullrequestreview-31', submitted_at: '2026-12-02T06:00:00Z', user: { login: 'c' }, body: 'PRIVATE REVIEW TEXT', state: 'COMMENTED' },
+  { id: 34, html_url: 'https://github.com/o/r/pull/1#pullrequestreview-34', submitted_at: null, user: { login: 'e' }, body: 'PENDING REVIEW TEXT', state: 'PENDING' },
+];
+
+const REVIEW_COMMENTS_JSON = [
+  { id: 21, html_url: 'https://github.com/o/r/pull/1#discussion_r21', created_at: '2026-12-02T12:00:00Z', updated_at: '2026-12-02T12:00:00Z', user: { login: 'd' }, body: 'PRIVATE REVIEW COMMENT' },
+  { id: 21, html_url: 'https://github.com/o/r/pull/1#discussion_r21', created_at: '2026-12-02T12:00:00Z', updated_at: '2026-12-02T12:00:00Z', user: { login: 'd' }, body: 'PRIVATE REVIEW COMMENT' },
+  { id: 22, html_url: 'https://github.com/o/r/pull/1#discussion_r22', created_at: '2026-12-04T00:00:00Z', updated_at: '2026-12-04T00:00:00Z', user: { login: 'd' }, body: 'PRIVATE REVIEW COMMENT' },
+];
+
 function fakeBinary(name: string, body: string): void {
   const path = join(bin, name);
   writeFileSync(path, `#!/bin/sh\n${body}\n`);
@@ -77,6 +90,8 @@ function installFakes(): void {
   const repos = writeFixture('repos', REPOS_JSON);
   const issue = writeFixture('issue', ISSUE_JSON);
   const comments = writeFixture('comments', COMMENTS_JSON);
+  const reviews = writeFixture('reviews', REVIEWS_JSON);
+  const reviewComments = writeFixture('review-comments', REVIEW_COMMENTS_JSON);
   const log = join(root, 'argv.log');
   fakeBinary('agent-reach', `echo "$*" >> "${log}"\ncat "${doctor}"`);
   fakeBinary(
@@ -89,6 +104,8 @@ function installFakes(): void {
       'esac',
       'case "$*" in',
       `  *search/repositories*) cat "${repos}" ;;`,
+      `  *"pulls/1/comments"*) cat "${reviewComments}" ;;`,
+      `  *"pulls/1/reviews"*) cat "${reviews}" ;;`,
       `  *"/comments"*) cat "${comments}" ;;`,
       `  *"/issues/1"*) cat "${issue}" ;;`,
       '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;',
@@ -256,11 +273,43 @@ describe('omc connectors github-reply-monitor', () => {
     expectGetOnly();
   });
 
-  it('refuses a /pull/<n> URL without any call: its review comments and reviews are not read', async () => {
-    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/pull/1', since: '2026-12-01T00:00:00Z', json: true, env });
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain('/issues/<n>');
-    expect(argvLog()).toBe('');
+  it('reads a pull request as one stream of issue comments, reviews and review comments, ordered by creation time', async () => {
+    const url = 'https://github.com/o/r/pull/1';
+    const first = await githubReplyMonitor({ issueUrl: url, since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(first.exitCode).toBe(0);
+    const report = JSON.parse(first.stdout);
+    expect(report.newComments.map((c: { kind: string; id: number }) => `${c.kind}:${c.id}`)).toEqual([
+      'issue_comment:11',
+      'review:31',
+      'review_comment:21',
+      'issue_comment:12',
+      'review_comment:22',
+    ]);
+    expect(report.cursor).toBe('2026-12-04T00:00:00Z');
+    expect(first.stdout).not.toMatch(/PRIVATE|PENDING/);
+    expect(argvLog()).toContain('repos/o/r/pulls/1/reviews');
+    expectGetOnly();
+    const second = await githubReplyMonitor({ issueUrl: url, json: true, env });
+    expect(JSON.parse(second.stdout).newComments).toEqual([]);
+  });
+
+  it('resumes from a cursor in the middle of the stream without repeating what was reported', async () => {
+    mkdirSync(join(connectorsDir(), 'cursors'), { recursive: true });
+    writeFileSync(
+      join(connectorsDir(), 'cursors', 'o__r__1.json'),
+      JSON.stringify({ issue: 'https://github.com/o/r/pull/1', since: '2026-12-02T12:00:00Z' }),
+    );
+    const result = await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/pull/1', json: true, env });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout).newComments.map((c: { kind: string; id: number }) => `${c.kind}:${c.id}`)).toEqual([
+      'issue_comment:12',
+      'review_comment:22',
+    ]);
+  });
+
+  it('an issue URL reads issue comments only, not the pull request endpoints', async () => {
+    await githubReplyMonitor({ issueUrl: 'https://github.com/o/r/issues/1', since: '2026-12-01T00:00:00Z', json: true, env });
+    expect(argvLog()).not.toContain('/pulls/');
   });
 });
 

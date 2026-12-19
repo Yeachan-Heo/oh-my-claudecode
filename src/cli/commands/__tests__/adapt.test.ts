@@ -6,7 +6,7 @@ import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { adaptCommand } from '../adapt.js';
 
 const OWNERS = ['omc-owned', 'shared-contract', 'target-observed'];
-const ENV_KEYS = ['OMC_STATE_DIR', 'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'HERDR_BIN_PATH', 'OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG'];
+const ENV_KEYS = ['OMC_STATE_DIR', 'OMC_ADAPT', 'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'HERDR_BIN_PATH', 'OMC_OPENCLAW', 'OMC_OPENCLAW_CONFIG'];
 
 let tmp: string;
 let cwd: string;
@@ -37,6 +37,7 @@ beforeEach(() => {
   saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   for (const key of ENV_KEYS) delete process.env[key];
   process.env.OMC_STATE_DIR = join(tmp, 'central');
+  process.env.OMC_ADAPT = '1';
   stateRoot = getOmcRoot(cwd);
   mkdirSync(join(stateRoot, 'state'), { recursive: true });
   writeFileSync(join(stateRoot, 'state', 'ralph-state.json'), '{"active":false}\n');
@@ -54,6 +55,27 @@ afterEach(() => {
     else process.env[key] = saved[key];
   }
   rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('omc adapt switch', () => {
+  it('without OMC_ADAPT=1 exits 2, names the switch, and reads or writes nothing', async () => {
+    delete process.env.OMC_ADAPT;
+    process.env.HERDR_ENV = '1';
+    process.env.HERDR_PANE_ID = 'w1:p1';
+    const before = contents(stateRoot);
+    expect(await adaptCommand('herdr', 'status', { json: true, cwd })).toBe(2);
+    expect(await adaptCommand('openclaw', 'probe', { json: true, cwd })).toBe(2);
+    expect(await adaptCommand('herdr', 'doctor', { json: true, cwd })).toBe(2);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('OMC_ADAPT=1'));
+    expect(logged).toEqual([]);
+    expect(contents(stateRoot)).toEqual(before);
+  });
+
+  it('any value other than 1 is refused too', async () => {
+    process.env.OMC_ADAPT = 'true';
+    expect(await adaptCommand('herdr', 'status', { json: true, cwd })).toBe(2);
+    expect(logged).toEqual([]);
+  });
 });
 
 describe('omc adapt herdr', () => {
