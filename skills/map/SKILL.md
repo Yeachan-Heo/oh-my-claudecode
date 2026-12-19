@@ -60,6 +60,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | Docs went stale after a change shipped | `doc-sync` |
 | Open issues or PRs pile up on one defect and need plan masters | `plan-clusters` |
 | Features need a function-level map and duplicated concerns found before a refactor | `pathfinder` |
+| Docs may disagree with the code | `docs-audit` |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
 | A measured number needs vetting before it is reported or acted on | `benchmark-checklist` |
 | A delegated brief needs cross-cutting judgment guardrails | `principles` |

@@ -1,7 +1,7 @@
 ---
 name: doc-sync
 description: "Post-ship documentation sync. Reconciles README and project docs with the shipped diff: stale paths, versions, and counts, plus a report of narrative sections that need the user's decision."
-argument-hint: "[--base REF]"
+argument-hint: "[--base REF] [--worktree]"
 disable-model-invocation: true
 ---
 
@@ -16,6 +16,16 @@ Run this after a change ships to bring the project's markdown back in line with 
 - Never edit a `risky_sections` heading or the prose under it. Ask the user.
 - CHANGELOG entries are append-only. Never delete or rewrite an existing entry.
 - No commit and no `gh pr edit` unless the user approves in this session.
+
+## Mode: `--worktree`
+
+Use this mode when the change is not committed yet. The start point is the uncommitted work, not the base branch.
+
+1. Read the change: `git status --short`, then `git diff --stat`, then `git diff` for the files that matter. A new untracked file is part of the change; read it directly.
+2. Derive the documentation impact from the diff: new or renamed commands and flags, `OMC_*` keys, default values, hooks, skills and agents. Map each one to its page with [references/surface-impact.md](references/surface-impact.md).
+3. A doc that `git status --short` already lists as modified before this run belongs to someone else. Name it in the report and do not edit it. Apply Step 2 to the other mapped pages.
+4. Do not use the scanner in this mode. Its `stale` list compares committed history with the base, so it cannot see uncommitted changes.
+5. Steps 3 to 6 apply unchanged. Step 7 applies unchanged: commit only with approval.
 
 ## Step 1: Scan
 

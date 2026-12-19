@@ -11,6 +11,8 @@ const RELATIVE_LINK = /(?:^|[\s`("'/])((?:references|scripts)\/[A-Za-z0-9_./-]+)
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
+  { name: 'doc-sync', maxBytes: 8192 },
+  { name: 'docs-audit', maxBytes: 8192 },
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'screenpipe', maxBytes: 4096 },
 ];
@@ -27,5 +29,11 @@ describe('manual-only skill contract', () => {
     for (const link of links) {
       expect(existsSync(join(skillDir, link)), `${name} links to missing ${link}`).toBe(true);
     }
+  });
+
+  it('keeps the manual skill list sorted with unique names', () => {
+    const names = MANUAL_SKILLS.map((s) => s.name);
+    expect(names).toEqual([...names].sort());
+    expect(new Set(names).size).toBe(names.length);
   });
 });

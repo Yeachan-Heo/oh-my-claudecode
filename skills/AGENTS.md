@@ -204,7 +204,7 @@ None - pure markdown files.
 | Planning | omc-plan, ralplan, deep-interview | "plan this", "interview me", "ouroboros" |
 | Exploration | deepinit, external-context, research | "deepinit", "research" |
 | Utility | skillify, cancel, hud, omc-doctor, omc-setup | "stop", "cancel" |
-| Domain | psm, release, doc-sync | psm context |
+| Domain | psm, release, doc-sync, docs-audit | psm context |
 
 ## Auto-Activation
 
