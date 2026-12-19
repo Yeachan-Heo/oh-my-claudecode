@@ -16,7 +16,7 @@ Treat every `file:line` you see in notes as a lead whose line number may be wron
    ```
 
    `.omc/` is gitignored. Run every search below against the worktree paths (`$root/.omc/audit/survey`), never from inside it. `$root` is the main checkout, where the ledger lives: `$root/.omc/audit/ledger.md`. Fetch updates only the ref; the worktree is what gets read. A stale base invents dead surface someone already deleted.
-2. Read the ledger (SKILL.md, Ledger) at `$root/.omc/audit/ledger.md`. Collect every `declined` id. A missing file counts as an empty ledger: create it with `mkdir -p "$root/.omc/audit"` before the first append. If the file exists and cannot be read, stop.
+2. Read the ledger (SKILL.md, Ledger) at `$root/.omc/audit/ledger.md`. Collect every `declined` id; a missing file counts as an empty ledger: create it with `mkdir -p "$root/.omc/audit"` before the first append. If the file exists and cannot be read, stop.
 3. Pick the slice from the territory table in SKILL.md and note it.
 4. Calibrate. Search for a symbol you know exists and confirm a hit.
 
