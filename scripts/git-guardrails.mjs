@@ -606,13 +606,31 @@ const GIT_GLOBAL_VALUE_OPTIONS = new Set([
   '--shallow-file',
 ]);
 
-function gitInvocation(tokens) {
+// The commands git runs as builtins (git --list-cmds=builtins, git 2.47). git runs a builtin in place of an alias of the same name, and matches the name
+// exactly. A subcommand that is not one of them may be an alias that a setting the guard cannot read defines (unreadableConfig). A name missing here is
+// refused, never allowed, so the list only has to name the builtins that the guard may let through.
+const GIT_BUILTINS = new Set(
+  `add am annotate apply archive bisect blame branch bugreport bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout
+  checkout--worker checkout-index cherry cherry-pick clean clone column commit commit-graph commit-tree config count-objects credential credential-cache
+  credential-cache--daemon credential-store describe diagnose diff diff-files diff-index diff-tree difftool fast-export fast-import fetch fetch-pack
+  fmt-merge-msg for-each-ref for-each-repo format-patch fsck fsck-objects fsmonitor--daemon gc get-tar-commit-id grep hash-object help hook index-pack
+  init init-db interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-ours
+  merge-recursive merge-recursive-ours merge-recursive-theirs merge-subtree merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects
+  pack-redundant pack-refs patch-id pickaxe prune prune-packed pull push range-diff read-tree rebase receive-pack reflog refs remote remote-ext remote-fd
+  repack replace replay rerere reset restore rev-list rev-parse revert rm send-pack shortlog show show-branch show-index show-ref sparse-checkout stage
+  stash status stripspace submodule--helper switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info upload-archive
+  upload-archive--writer upload-pack var verify-commit verify-pack verify-tag version whatchanged worktree write-tree`.split(/\s+/),
+);
+
+// inherited: the variables the text that holds this command assigns (the assignments of its other commands, an export before it). The alias lookup of a
+// command that a scanning wrapper runs reads them too.
+function gitInvocation(tokens, inherited = new Map()) {
   const command = commandStart(tokens);
   if (!command) return null;
   if (command.executable === UNDECODED) return { label: UNDECODED_LABEL };
   if (command.label) return { label: command.label };
   if (command.executable === SCANNED || command.executable === PARALLEL) {
-    const label = command.executable === SCANNED ? scanLabel(tokens, command.index) : parallelLabel(tokens, command.index);
+    const label = command.executable === SCANNED ? scanLabel(tokens, command.index, inherited) : parallelLabel(tokens, command.index);
     return label ? { label } : null;
   }
   if (command.executable === 'omc') return omcInvocation(tokens, command);
@@ -711,14 +729,56 @@ function aliasValues(invocation, assigned) {
     if (number === undefined) continue;
     for (const key of keys) for (const value of assigned.get(`GIT_CONFIG_VALUE_${number}`) ?? []) define(key, [value]);
   }
+  // GIT_CONFIG_PARAMETERS is the list of -c settings that git exports to the commands it runs (configParameterItems).
+  for (const value of assigned.get('GIT_CONFIG_PARAMETERS') ?? []) {
+    for (const item of configParameterItems(value) ?? []) {
+      const eq = item.indexOf('=');
+      if (eq !== -1) define(item.slice(0, eq), [item.slice(eq + 1)]);
+    }
+  }
   return aliases;
+}
+
+// The entries of GIT_CONFIG_PARAMETERS, as git writes them: each entry is a single-quoted key=value, a quote inside it is written '\'', and the entries
+// are separated by blanks. Null when the text is not that form.
+const GIT_PARAMETER = /'((?:[^']|'\\'')*)'/g;
+function configParameterItems(text) {
+  if (text.replace(GIT_PARAMETER, '').trim() !== '') return null;
+  return [...text.matchAll(GIT_PARAMETER)].map(([, item]) => item.replaceAll("'\\''", "'"));
+}
+
+// A name a shell may change before git reads it: a $ or a backtick, or an undecoded word. The guard does not expand a name, so it cannot read it.
+const unreadableName = (name) => name.includes(UNDECODED) || /[$`]/.test(name);
+
+// Whether a setting that may define an alias cannot be read: a -c setting or a --config-env setting without '=' or with a name that unreadableName
+// refuses; a GIT_CONFIG_KEY_n with such a name, or with no GIT_CONFIG_VALUE_n in the text (its value comes from outside the command); a GIT_CONFIG_PARAMETERS
+// the guard cannot split into key=value entries, or with an entry that has no '=' or such a name.
+function unreadableConfig(invocation, assigned) {
+  for (const { setting, env } of invocation.configs) {
+    const text = setting ?? env;
+    const eq = text.indexOf('=');
+    if (eq === -1 || unreadableName(text.slice(0, eq))) return true;
+  }
+  for (const [name, keys] of assigned) {
+    const number = /^GIT_CONFIG_KEY_(\d+)$/.exec(name)?.[1];
+    if (number === undefined) continue;
+    if (keys.some(unreadableName) || !assigned.has(`GIT_CONFIG_VALUE_${number}`)) return true;
+  }
+  for (const value of assigned.get('GIT_CONFIG_PARAMETERS') ?? []) {
+    const items = configParameterItems(value);
+    if (items === null) return true;
+    if (items.some((item) => item.indexOf('=') === -1 || unreadableName(item.slice(0, item.indexOf('='))))) return true;
+  }
+  return false;
 }
 
 // The commands the words of a git command may run: the words as they stand, then the command each alias of the subcommand expands to. The words
 // as they stand come first, since a builtin of the same name runs in place of the alias.
 function expandGitAliases(tokens, assigned, depth = 0) {
-  const invocation = gitInvocation(tokens);
+  const invocation = gitInvocation(tokens, assigned);
   if (!invocation || invocation.subcommand === undefined) return [tokens];
+  // A setting this guard cannot read may define the subcommand as an alias. A builtin runs in place of an alias, so only the other subcommands are refused.
+  if (!GIT_BUILTINS.has(invocation.subcommand) && unreadableConfig(invocation, assigned)) return [tokens, unknownAlias(tokens, invocation)];
   const aliases = aliasValues(invocation, assigned);
   const values = aliases.get(invocation.subcommand.toLowerCase());
   if (values === undefined) return [tokens];
@@ -753,10 +813,10 @@ function expandAliasValue(tokens, invocation, value, aliases, assigned, depth) {
 // text a '!' alias runs.
 function aliasedLabel(tokens, assigned) {
   const [original, ...expanded] = expandGitAliases(tokens, assigned);
-  const label = destructiveLabel(original);
+  const label = destructiveLabel(original, assigned);
   if (label) return label;
   for (const words of expanded) {
-    const expandedLabel = destructiveLabel(words) ?? shellLabel(words);
+    const expandedLabel = destructiveLabel(words, assigned) ?? shellLabel(words);
     if (expandedLabel) return expandedLabel;
   }
   return null;
@@ -790,8 +850,9 @@ function omcInvocation(tokens, command) {
 
 // The words of a scanned wrapper (find, strace, su, ...): its options are not read, so every word is read where it stands, and every hit is read,
 // not only the first. A git word starts a git command, a shell word starts its text, and any word that holds shell syntax is read as that text.
-function scanLabel(tokens, from) {
-  const assigned = assignedValues([tokens]);
+function scanLabel(tokens, from, inherited = new Map()) {
+  // The assignments of the text (inherited) and of the scanning command itself: a git command the wrapper runs reads the aliases they define.
+  const assigned = assignedValues([tokens], inherited);
   for (let j = from; j < tokens.length; j += 1) {
     const word = tokens[j];
     if (word.includes(UNDECODED)) return UNDECODED_LABEL;
@@ -800,9 +861,9 @@ function scanLabel(tokens, from) {
     const attached = /^--command=/.test(word) ? word.slice('--command='.length) : /^-c./.test(word) ? word.slice(2) : null;
     const label =
       (name === 'git' || name === 'git.exe' || name === 'npx' || OMC_NAMES.has(name) ? aliasedLabel(tokens.slice(j), assigned) : null) ??
-      (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j)) : null) ??
-      parsedDestructiveLabel(word) ??
-      (attached === null ? null : textLabel(attached));
+      (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j), assigned) : null) ??
+      parsedDestructiveLabel(word, undefined, assigned) ??
+      (attached === null ? null : textLabel(attached, undefined, assigned));
     if (label) return label;
   }
   return null;
@@ -916,9 +977,9 @@ function textLabel(text, seen, inherited) {
   return parsedDestructiveLabel(text, seen, inherited);
 }
 
-function shellLabel(tokens) {
+function shellLabel(tokens, inherited = new Map()) {
   const text = shellCommand(tokens);
-  return text === null ? null : textLabel(text);
+  return text === null ? null : textLabel(text, undefined, inherited);
 }
 
 // The script of a shell's -c (the word after the option), or the text of its --command=TEXT: INPUT_TEXT when the input decides it. Under xargs, a
@@ -1059,8 +1120,8 @@ function containsForceFlag(options, valueOptions = []) {
 // The subcommands whose flags and pathspecs decide the verdict: an undecoded argument of one of them may be such a flag or pathspec.
 const DESTRUCTIVE_SUBCOMMANDS = new Set(['reset', 'clean', 'branch', 'checkout', 'restore']);
 
-function destructiveLabel(tokens) {
-  const invocation = gitInvocation(tokens);
+function destructiveLabel(tokens, inherited = new Map()) {
+  const invocation = gitInvocation(tokens, inherited);
   if (!invocation) return null;
   if (invocation.label) return invocation.label;
 
@@ -1165,7 +1226,7 @@ function destructiveCommandLabel(command, cwd) {
     for (const tokens of expandGitAliases(commands[index], assigned)) {
       const nestedCommand = shellCommand(tokens);
       if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
-      const label = destructiveLabel(tokens);
+      const label = destructiveLabel(tokens, assigned);
       if (label) {
         return index < topLevel
           ? destructiveTarget(label, tokens, location)
@@ -1282,7 +1343,7 @@ function parsedSubcommands(source, tokens, heredocs = []) {
   return subs;
 }
 
-// Each text is checked once per call. A text that appears twice (a bash -c string nested in a substitution) returns
+// Each text is checked once per call and set of inherited assignments. A text that appears twice (a bash -c string nested in a substitution) returns
 // null the second time, as it did the first time: a label would have ended the call. Without this, nested bash -c
 // strings double the work at every level.
 // A text nested deeper than the tokenizer goes (too-deep) is not read to its end, so this guard cannot tell whether a git command
@@ -1332,8 +1393,10 @@ function hasUnterminatedHeredoc(tokens, heredocs) {
 }
 
 function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()) {
-  if (seen.has(command)) return null;
-  seen.add(command);
+  // A text is read once for each set of inherited assignments: under other assignments the same text may run another alias.
+  const key = JSON.stringify([command, [...inherited]]);
+  if (seen.has(key)) return null;
+  seen.add(key);
   const parsed = tokenizeBash(command);
   if (parsed.errors.some((e) => e.kind === 'too-deep')) return TOO_DEEP_LABEL;
   const ambiguous = parsed.errors.find((e) => e.kind === 'ambiguous');
@@ -1343,7 +1406,7 @@ function parsedDestructiveLabel(command, seen = new Set(), inherited = new Map()
   const assigned = assignedValues(subcommands, inherited);
   for (const subcommand of subcommands) {
     for (const words of expandGitAliases(subcommand, assigned)) {
-      const label = destructiveLabel(words);
+      const label = destructiveLabel(words, assigned);
       if (label) return label;
       const nestedCommand = shellCommand(words);
       if (nestedCommand !== null) {
