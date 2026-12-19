@@ -37,6 +37,7 @@ import { isJevLogContextEnabled, isJevRowTelemetryEnabled, JEV_ROW_NO_ANSWER, je
 import { denialMarker, denialStateFileName, isDenialSwitchOn, registerDenial } from './lib/jev-denial-counter.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 
@@ -2347,7 +2348,6 @@ function evaluateUltragoalPreToolEnforcement(stateDir, directory, sessionId, dat
 }
 
 const ULTRAGOAL_ASK_GUARD_MARK = 'ultragoal-ask-guard.json';
-const ULTRAGOAL_ASK_GUARD_JOURNAL = 'ultragoal-ask-guard.jsonl';
 
 // Opt-in (OMC_ULTRAGOAL_ASK_GUARD=1): during an active ultragoal run the main session does not ask the user. A question passes when
 // the state awaits confirmation (activeUltragoalState gives no state then), or when a recorded blocker admits it: the
@@ -2378,7 +2378,7 @@ function evaluateUltragoalAskGuard(stateDir, directory, sessionId, data) {
 
 function ultragoalAskGuardRefusal(stateDir, data, code, text) {
   if (isDenialSwitchOn('OMC_JEV_STOP_PROGRESS')) return text;
-  appendGuardJournalRow(ULTRAGOAL_ASK_GUARD_JOURNAL, 'ultragoal-ask-guard', data, 'AskUserQuestion', stateDir, { decision: 'would-deny', reason: code });
+  appendGuardLogRow(data, 'AskUserQuestion', stateDir, 'ultragoal-ask-guard', { decision: 'would-deny', reason: code });
   return null;
 }
 
@@ -3151,12 +3151,12 @@ function planWritePathAllowed(filePath, cwd) {
     && planEntryAllowed(walkKernelPath(target, cwd, false), nativePlansDir);
 }
 
-// One row of a guard's journal in the Jev log directory (OMC_JEV_LOG_DIR, default <state>/jev). Logging never breaks the hook.
-function appendGuardJournalRow(file, point, data, toolName, stateDir, row) {
+// One row of a guard's log: <point>.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev.
+function appendGuardLogRow(data, toolName, stateDir, point, row) {
   try {
     const logDir = process.env.OMC_JEV_LOG_DIR || join(stateDir, 'jev');
     mkdirSync(logDir, { recursive: true });
-    const logPath = join(logDir, file);
+    const logPath = join(logDir, `${point}.jsonl`);
     rotateJevLog(logPath, resolveJevLogMaxBytes(process.env));
     appendRegularFile(logPath, JSON.stringify({
       ts: new Date().toISOString(),
@@ -3169,7 +3169,7 @@ function appendGuardJournalRow(file, point, data, toolName, stateDir, row) {
 }
 
 function appendPlanWriteGuardRow(data, toolName, stateDir, row) {
-  appendGuardJournalRow('plan-write-guard.jsonl', 'plan-write-guard', data, toolName, stateDir, row);
+  appendGuardLogRow(data, toolName, stateDir, 'plan-write-guard', row);
 }
 
 // The absolute target of a write tool call: the first non-blank path field (PLAN_WRITE_PATH_FIELDS) of tool_input or
@@ -3249,6 +3249,40 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
       },
     };
   } catch { return null; }
+}
+
+// Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
+// role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
+// which refuses the call). Tools the profile does not judge, and calls without a listed agent_type, add no row.
+function evaluateRoleBashGuard(toolName, data, stateDir) {
+  const mode = roleBashGuardMode();
+  if (mode === 'off') return null;
+  const agentType = typeof data?.agent_type === 'string' ? data.agent_type.trim() : '';
+  const profile = agentType ? roleBashGuardRoles().get(agentType) : undefined;
+  if (profile === undefined || !roleGuardsTool(profile, toolName)) return null;
+  const base = { agent_type: agentType.slice(0, 200), profile };
+  try {
+    const verdict = evaluateRoleToolCall(profile, toolName, data.tool_input ?? data.toolInput);
+    if (verdict.ok) {
+      appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'allow' });
+      return null;
+    }
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: mode === 'deny' ? 'deny' : 'would-deny', reason: verdict.reason.slice(0, 300) });
+    if (mode !== 'deny') return null;
+    const shell = profile === 'readonly' ? 'a read-only shell' : 'a restricted shell';
+    return {
+      continue: true,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: `[ROLE BASH] ${agentType} runs with ${shell}: ${verdict.reason}. Allowed: ${roleBashAllowedSummary(profile)}.`,
+      },
+    };
+  } catch (error) {
+    // a failure of the guard passes the call, and the row says so
+    appendGuardLogRow(data, toolName, stateDir, 'role-bash-guard', { ...base, decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
+    return null;
+  }
 }
 
 // Opt-in plan phase write guard (OMC_PLAN_PHASE_WRITE_GUARD=1). While ralplan, or deep-interview in its deep-interview phase,
@@ -3417,6 +3451,14 @@ async function main() {
         emitPreToolUseOutput(planPhaseDeny, data);
         return;
       }
+    }
+
+    // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD): the read-only and verify profiles for the roles in OMC_ROLE_BASH_GUARD_ROLES.
+    const roleBashDeny = evaluateRoleBashGuard(toolName, data, stateDir);
+    if (roleBashDeny) {
+      roleBashDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('role-bash-guard', roleBashDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(roleBashDeny, data);
+      return;
     }
 
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
