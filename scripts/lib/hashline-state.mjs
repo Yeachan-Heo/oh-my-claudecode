@@ -1,10 +1,12 @@
 /**
- * The hashline tag of the edit_file tool (OMC_HASHLINE=1): the [PATH#TAG] line that a Read adds to its result. edit_file
- * checks the tag against the file on disk (stale_tag) and refuses an anchor on a line longer than 2000 characters, because
- * a Read cuts such a line and the model cannot have seen it whole (unseen_lines).
+ * The hashline tag of the edit_file tool (OMC_HASHLINE=1): the [PATH#TAG] line that the Read hook puts at the start of its
+ * context, after the Read result. This module only builds that line; no code reads it in this PR. The edit_file tool that
+ * checks the tag arrives in p3/w0-e17-s5 and is planned to check it against the file on disk (stale_tag) and to refuse an
+ * anchor on a line longer than 2000 characters, because a Read cuts such a line and the model cannot have seen it whole
+ * (unseen_lines).
  *
  * A Read records no view of its lines. The Read hook and the MCP server share no session id, so a view recorded by the hook
- * could never reach the edit tool; an anchor on a short line the model did not read is not refused.
+ * could never reach the edit tool, so the planned edit tool does not refuse an anchor on a short line the model did not read.
  */
 
 import { statSync } from 'node:fs';
