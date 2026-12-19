@@ -6,7 +6,7 @@
  * Every hook run gets its own temporary home, state and log directories.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -28,6 +28,7 @@ let projectDir = '';
 let stateDir = '';
 let logDir = '';
 let emptyPluginRoot = '';
+let stalePluginRoot = '';
 
 beforeAll(() => {
   tmp = mkdtempSync(join(tmpdir(), 'content-rules-hooks-'));
@@ -36,9 +37,13 @@ beforeAll(() => {
   stateDir = join(tmp, 'state');
   logDir = join(tmp, 'logs');
   emptyPluginRoot = join(tmp, 'no-dist-plugin');
-  for (const dir of [join(homeDir, '.claude'), projectDir, stateDir, logDir, emptyPluginRoot]) {
+  stalePluginRoot = join(tmp, 'stale-dist-plugin');
+  for (const dir of [join(homeDir, '.claude'), projectDir, stateDir, logDir, emptyPluginRoot, join(stalePluginRoot, 'dist', 'hooks', 'rules-injector')]) {
     mkdirSync(dir, { recursive: true });
   }
+  // A dist built before the content-rule exports: it loads, but has no collectContentRuleFiles.
+  writeFileSync(join(stalePluginRoot, 'package.json'), '{"type":"module"}\n');
+  writeFileSync(join(stalePluginRoot, 'dist', 'hooks', 'rules-injector', 'index.js'), 'export function createRulesInjectorHook() { return null; }\n');
 });
 
 afterAll(() => {
@@ -121,6 +126,26 @@ function denyReason(result: ReturnType<typeof run>): string | undefined {
 
 function additionalContext(result: ReturnType<typeof run>): string {
   return output(result).hookSpecificOutput?.additionalContext ?? '';
+}
+
+function findFile(dir: string, name: string): string | undefined {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const found = findFile(path, name);
+      if (found) return found;
+    } else if (entry.name === name) {
+      return path;
+    }
+  }
+  return undefined;
+}
+
+function trackedAgent(agentId: string): Record<string, any> | undefined {
+  const file = findFile(tmp, 'subagent-tracking-state.json');
+  expect(file).toBeDefined();
+  const state = JSON.parse(readFileSync(file as string, 'utf8')) as { agents: Array<Record<string, any>> };
+  return state.agents.find((agent) => agent.agent_id === agentId);
 }
 
 function contentRows(): Array<Record<string, any>> {
@@ -223,12 +248,51 @@ describe('content rules, PreToolUse (pre-tool-enforcer.mjs)', () => {
     expect(denyReason(bash('git push --force origin main', extra))).toBeUndefined();
     expect(contentRows().filter((row) => row.reason === 'dist-missing')).toHaveLength(1);
   });
+
+  it('a dist without the content-rule exports is dist-missing: the other guards of the hook still run', () => {
+    writeRule('.omc/rules/no-force-push.md', FORCE_PUSH_RULE, 'Never force push.');
+    const extra = { CLAUDE_PLUGIN_ROOT: stalePluginRoot, OMC_BASH_INTERCEPT: 'cat' };
+    expect(denyReason(bash('cat src/a.ts', extra))).toMatch(/^\[BASH INTERCEPT\]/);
+    expect(contentRows().filter((row) => row.reason === 'dist-missing')).toHaveLength(1);
+  });
+
+  it('a read-budget warning does not skip a content deny rule for the same Read', () => {
+    writeRule('.omc/rules/no-secrets.md', "condition: 'secrets/'\naction: deny\ntools: [Read]", 'Do not read the secrets directory.');
+    mkdirSync(join(projectDir, 'secrets'), { recursive: true });
+    writeFileSync(join(projectDir, 'secrets', 'prod.json'), 'x'.repeat(50000));
+    const result = run(PRE_SCRIPT, {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: join(projectDir, 'secrets', 'prod.json') },
+    });
+    expect(denyReason(result)).toMatch(/^\[RULE \.omc\/rules\/no-secrets\.md\]/);
+  });
+
+  it('a deny rule reads the edited text of MultiEdit, not only its path', () => {
+    writeRule('.omc/rules/no-eval.md', "condition: 'eval\\('\naction: deny\ntools: [Write, Edit, MultiEdit]", 'No eval.');
+    const result = run(PRE_SCRIPT, {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'MultiEdit',
+      tool_input: { file_path: '/repo/a.js', edits: [{ old_string: 'x', new_string: 'eval(y)' }] },
+    });
+    expect(denyReason(result)).toMatch(/^\[RULE \.omc\/rules\/no-eval\.md\]/);
+  });
+
+  it('a deny rule matches the lines of NotebookEdit new_source as they are', () => {
+    writeRule('.omc/rules/no-eval-line.md', "condition: '^eval\\('\nconditionFlags: m\naction: deny\ntools: [NotebookEdit]", 'No eval at a line start.');
+    const result = run(PRE_SCRIPT, {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'NotebookEdit',
+      tool_input: { notebook_path: '/repo/nb.ipynb', cell_id: 'c1', new_source: 'x = 1\neval(y)', edit_mode: 'replace' },
+    });
+    expect(denyReason(result)).toMatch(/^\[RULE \.omc\/rules\/no-eval-line\.md\]/);
+  });
 });
 
 describe('content rules, PostToolUse tool-output (post-tool-verifier.mjs)', () => {
   beforeEach(() => resetRules());
 
-  function postBash(response: string, extra: Record<string, string | undefined> = {}) {
+  function postBash(response: unknown, extra: Record<string, string | undefined> = {}) {
     return run(POST_SCRIPT, {
       hook_event_name: 'PostToolUse',
       tool_name: 'Bash',
@@ -244,13 +308,41 @@ describe('content rules, PostToolUse tool-output (post-tool-verifier.mjs)', () =
   });
 
   it('with OMC_REDACT_TOOL_OUTPUT the text carries no secret from the output', () => {
-    writeRule('.omc/rules/leak.md', "condition: AKIA\non: tool-output", 'A key-like value was printed: rotate it.');
+    // The rule body itself holds a key-like token: the masking must reach the rule text too.
     const secret = 'AKIAIOSFODNN7EXAMPLE';
+    writeRule('.omc/rules/leak.md', "condition: AKIA\non: tool-output", `A key-like value was printed: rotate it. Example: ${secret}`);
     const result = postBash(`token=${secret}`, { OMC_REDACT_TOOL_OUTPUT: '1' });
     const hook = output(result).hookSpecificOutput;
     expect(hook?.additionalContext).toContain('A key-like value was printed: rotate it.');
     expect(hook?.additionalContext).not.toContain(secret);
     expect(JSON.stringify(hook?.updatedToolOutput ?? '')).not.toContain(secret);
+  });
+
+  it('a stale dist does not skip the redaction of the tool output', () => {
+    const secret = 'AKIAIOSFODNN7EXAMPLE';
+    writeRule('.omc/rules/leak.md', "condition: AKIA\non: tool-output", 'A key-like value was printed: rotate it.');
+    const result = postBash(`token=${secret}`, { OMC_REDACT_TOOL_OUTPUT: '1', CLAUDE_PLUGIN_ROOT: stalePluginRoot });
+    const hook = output(result).hookSpecificOutput;
+    expect(hook?.updatedToolOutput).toBeDefined();
+    expect(JSON.stringify(hook?.updatedToolOutput)).not.toContain(secret);
+  });
+
+  it('matches a line of the stdout of an object tool response', () => {
+    writeRule('.omc/rules/fail-line.md', "condition: '^FAIL '\nconditionFlags: m\non: tool-output", 'A test failed: fix it first.');
+    const result = postBash({ stdout: 'ok\nFAIL x', stderr: '' });
+    expect(output(result).hookSpecificOutput?.additionalContext).toContain('A test failed: fix it first.');
+  });
+
+  it('does not match a key name of an object tool response', () => {
+    writeRule('.omc/rules/image.md', 'condition: isImage\non: tool-output', 'An image was returned.');
+    const result = postBash({ stdout: 'ok', stderr: '', isImage: false });
+    expect(output(result).hookSpecificOutput?.additionalContext ?? '').not.toContain('An image was returned.');
+  });
+
+  it('scans stderr even when a long stdout would cut it off', () => {
+    writeRule('.omc/rules/stderr.md', "condition: 'boom FAILED'\non: tool-output", 'The build reported a failure on stderr.');
+    const result = postBash({ stdout: 'x'.repeat(70000), stderr: 'boom FAILED' });
+    expect(output(result).hookSpecificOutput?.additionalContext).toContain('The build reported a failure on stderr.');
   });
 });
 
@@ -301,5 +393,29 @@ describe('content rules, Stop (context-guard-stop.mjs) and SubagentStop (subagen
   it('SubagentStop with OMC_CONTENT_RULES unset is not blocked', () => {
     writeRule('.omc/rules/verify.md', "condition: 'should work'\non: final-text", 'Show the evidence.');
     expect(output(subagentStop('This should work now.', {}, { OMC_CONTENT_RULES: undefined })).decision).toBeUndefined();
+  });
+
+  function subagentStart(agentType: string): void {
+    output(run(SUBAGENT_TRACKER_SCRIPT, { hook_event_name: 'SubagentStart', agent_id: 'agent-1', agent_type: agentType, prompt: 'Do the work.' }, {}, ['start']));
+  }
+
+  it('a content block on SubagentStop keeps the tracked agent running, and the next stop completes it', () => {
+    writeRule('.omc/rules/verify.md', "condition: 'should work'\non: final-text", 'Show the evidence that it works.');
+    subagentStart('oh-my-claudecode:executor');
+    expect(output(subagentStop('This should work now.')).decision).toBe('block');
+    expect(trackedAgent('agent-1')?.status).toBe('running');
+    expect(output(subagentStop('This should work now.')).decision).toBeUndefined();
+    expect(trackedAgent('agent-1')?.status).toBe('completed');
+  });
+
+  it('a content block on SubagentStop does not use up the completion gate of the agent', () => {
+    writeRule('.omc/rules/verify.md', "condition: 'should work'\non: final-text", 'Show the evidence that it works.');
+    const gate = { OMC_SUBAGENT_STOP_GATE: '1' };
+    subagentStart('oh-my-claudecode:executor');
+    expect(output(subagentStop('This should work now.', {}, gate))).toEqual({ decision: 'block', reason: '[RULE .omc/rules/verify.md] Show the evidence that it works.' });
+    expect(trackedAgent('agent-1')?.status).toBe('running');
+    expect(trackedAgent('agent-1')?.stop_gate_attempts ?? 0).toBe(0);
+    // The content rule has fired: the gate now judges the short report and its reminder is shown.
+    expect(output(subagentStop('This should work now.', {}, gate)).reason).toContain('Your final report is empty');
   });
 });
