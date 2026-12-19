@@ -4,7 +4,7 @@
 // argument, so nothing touches the real power state. The process tests run on Linux only.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,6 +96,16 @@ function fakeInhibitor(): { log: string; pidFile: string; spawns: string } {
   chmodSync(path, 0o755);
   process.env.PATH = `${binDir}${delimiter}${ORIGINAL_PATH}`;
   return { log, pidFile, spawns };
+}
+
+/** Puts a fake `systemd-inhibit` first on PATH that records its pid and exits at once with a failure. */
+function failingInhibitor(): { spawns: string } {
+  const spawns = join(base, 'inhibit-spawns.txt');
+  const path = join(binDir, 'systemd-inhibit');
+  writeFileSync(path, ['#!/bin/sh', `echo $$ >> "${spawns}"`, 'exit 1', ''].join('\n'));
+  chmodSync(path, 0o755);
+  process.env.PATH = `${binDir}${delimiter}${ORIGINAL_PATH}`;
+  return { spawns };
 }
 
 /** Pids of the inhibitors started so far, one per holder that ran one. */
@@ -293,7 +303,11 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
       const unrelatedPid = unrelated.pid ?? 0;
       expect(alive(unrelatedPid)).toBe(true);
       mkdirSync(leaseDir(), { recursive: true });
-      writeFileSync(join(leaseDir(), 'holder.json'), JSON.stringify({ pid: unrelatedPid, start: 'not-its-start' }));
+      const record = join(leaseDir(), 'holder.json');
+      writeFileSync(record, JSON.stringify({ pid: unrelatedPid, start: 'not-its-start' }));
+      // A record that has not been refreshed for a while (as after a reboot) is probed, not trusted.
+      const aged = new Date(Date.now() - 60_000);
+      utimesSync(record, aged, aged);
       expect(touchLease('s1', 900)).toBeNull();
       const pid = holderPid();
       expect(pid).not.toBe(unrelatedPid);
@@ -302,6 +316,56 @@ describe.skipIf(!LINUX)('keep-awake holder (Linux, fake systemd-inhibit)', () =>
     } finally {
       unrelated.kill('SIGKILL');
     }
+  });
+
+  it('a fresh holder record keeps the live holder without re-reading its start identity', async () => {
+    const fake = fakeInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(await until(() => inhibitorSpawns(fake.spawns).length === 1, 5000)).toBe(true);
+    const pid = holderPid();
+    // The holder beats this record on every poll, so a fresh record with a live pid is trusted on the hot path.
+    writeFileSync(join(leaseDir(), 'holder.json'), JSON.stringify({ pid, start: 'not-its-start' }));
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(touchLease('s2', 900)).toBeNull();
+    expect(holderPid()).toBe(pid);
+    expect(inhibitorSpawns(fake.spawns)).toHaveLength(1);
+  });
+
+  it('a fresh holder record of a dead process is replaced at once', async () => {
+    const fake = fakeInhibitor();
+    const dead = spawnSync(process.execPath, ['-e', '']).pid ?? 0;
+    expect(dead).toBeGreaterThan(0);
+    mkdirSync(leaseDir(), { recursive: true });
+    writeFileSync(join(leaseDir(), 'holder.json'), JSON.stringify({ pid: dead, start: null }));
+    expect(touchLease('s1', 900)).toBeNull();
+    const pid = holderPid();
+    expect(pid).not.toBe(dead);
+    expect(alive(pid)).toBe(true);
+    expect(await until(() => inhibitorSpawns(fake.spawns).length === 1, 5000)).toBe(true);
+  });
+
+  it('an inhibitor that exits at once ends its holder, is reported once and is not retried before the back-off', async () => {
+    const fake = failingInhibitor();
+    expect(touchLease('s1', 900)).toBeNull();
+    const pid = holderPid();
+    expect(pid).toBeGreaterThan(0);
+    expect(await until(() => !alive(pid), 5000)).toBe(true);
+    expect(existsSync(join(leaseDir(), 'holder.json'))).toBe(false);
+    expect(existsSync(join(leaseDir(), 'failed.json'))).toBe(true);
+    const notice = touchLease('s1', 900);
+    expect(notice).toContain('OMC KEEP AWAKE');
+    expect(notice).toContain('systemd-inhibit');
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(inhibitorSpawns(fake.spawns)).toHaveLength(1);
+  });
+
+  it('a failed inhibitor is tried again once its back-off has passed', async () => {
+    const fake = failingInhibitor();
+    mkdirSync(leaseDir(), { recursive: true });
+    writeFileSync(join(leaseDir(), 'failed.json'), JSON.stringify({ command: 'systemd-inhibit', at: Date.now() - 11 * 60_000, notified: true }));
+    expect(touchLease('s1', 900)).toBeNull();
+    expect(await until(() => inhibitorSpawns(fake.spawns).length === 1, 5000)).toBe(true);
+    expect(await until(() => existsSync(join(leaseDir(), 'failed.json')) && JSON.parse(readFileSync(join(leaseDir(), 'failed.json'), 'utf8')).at > Date.now() - 60_000, 5000)).toBe(true);
   });
 
   it('a signalled holder removes its record and ends with its inhibitor', async () => {
