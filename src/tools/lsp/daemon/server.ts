@@ -6,6 +6,7 @@
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
+import type { OutputContext } from '../../grouped-file-output.js';
 import { getCurrentProcessStartTime, isProcessAlive } from '../../python-repl/session-lock.js';
 import {
   LSP_DAEMON_PROTOCOL_VERSION,
@@ -21,7 +22,8 @@ export const LSP_DAEMON_IDLE_MS = 30 * 60 * 1000;
 
 export interface LspDaemonTool {
   name: string;
-  handler: (args: Record<string, unknown>) => Promise<LspToolResult>;
+  /** Runs one call. context is the output settings of that call, not of the daemon process. */
+  handler: (args: Record<string, unknown>, context: OutputContext) => Promise<LspToolResult>;
 }
 
 export interface LspDaemonServerOptions {
@@ -178,7 +180,7 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       }
       inFlight.add(request.id);
       Promise.resolve()
-        .then(() => tool.handler(request.args))
+        .then(() => tool.handler(request.args, request.context))
         .then(
           (result) => finish(request.id, { result }),
           (error: unknown) => finish(request.id, { error: errorMessage(error) }),

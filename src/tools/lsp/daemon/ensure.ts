@@ -8,6 +8,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
+import type { OutputContext } from '../../grouped-file-output.js';
 import { getRuntimeDir } from '../../python-repl/paths.js';
 import { SessionLock, isProcessAlive } from '../../python-repl/session-lock.js';
 import { LspDaemonConnection, LspDaemonUnavailableError, isLspDaemonEnabled } from './client.js';
@@ -290,9 +291,14 @@ export class SharedLspDaemon {
   }
 
   /** Runs one LSP tool on the daemon. Throws LspDaemonUnavailableError when the daemon cannot be used. */
-  async call(tool: string, args: Record<string, unknown>, cwd: string, timeoutMs?: number): Promise<LspToolResult> {
+  async call(
+    tool: string,
+    args: Record<string, unknown>,
+    context: OutputContext,
+    timeoutMs?: number,
+  ): Promise<LspToolResult> {
     const connection = await this.connect();
-    return connection.call(tool, args, { cwd, timeoutMs });
+    return connection.call(tool, args, { context, timeoutMs });
   }
 
   /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
@@ -318,13 +324,13 @@ const sharedDaemon = new SharedLspDaemon(() => ({ paths: resolveLspDaemonPaths()
 export function callLspDaemon(
   tool: string,
   args: Record<string, unknown>,
-  cwd: string,
+  context: OutputContext,
   timeoutMs?: number,
 ): Promise<LspToolResult> {
   if (!isLspDaemonEnabled()) {
     return Promise.reject(new LspDaemonUnavailableError('the shared LSP daemon is off: OMC_LSP_DAEMON is not 1'));
   }
-  return sharedDaemon.call(tool, args, cwd, timeoutMs);
+  return sharedDaemon.call(tool, args, context, timeoutMs);
 }
 
 /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */

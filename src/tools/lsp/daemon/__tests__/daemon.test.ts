@@ -281,15 +281,15 @@ describe('LSP daemon server and client', () => {
     raw.send({ id: 'attach-1', method: 'attach' });
     expect((await raw.next()).id).toBe('attach-1');
 
-    raw.send({ id: 'slow-1', method: 'call', tool: 'lsp_slow', args: {} });
+    raw.send({ id: 'slow-1', method: 'call', tool: 'lsp_slow', args: {}, context: CALLER });
     await until(() => held.release !== undefined);
     raw.send({ id: 'slow-1', method: 'cancel' });
     // The daemon reads its input in order, so this reply proves the cancel was handled before the slow tool finishes.
-    raw.send({ id: 'hover-0', method: 'call', tool: 'lsp_hover', args: { file: '/work/a.ts' } });
+    raw.send({ id: 'hover-0', method: 'call', tool: 'lsp_hover', args: { file: '/work/a.ts' }, context: CALLER });
     expect((await raw.next()).id).toBe('hover-0');
 
     held.release?.({ content: [{ type: 'text', text: 'late' }] });
-    raw.send({ id: 'hover-1', method: 'call', tool: 'lsp_hover', args: { file: '/work/a.ts' } });
+    raw.send({ id: 'hover-1', method: 'call', tool: 'lsp_hover', args: { file: '/work/a.ts' }, context: CALLER });
 
     // A delivered late result would arrive before this reply.
     expect(await raw.next()).toEqual({
@@ -358,7 +358,7 @@ describe('LSP daemon server and client', () => {
     ]);
     const raw = await rawConnect(paths.socketPath);
 
-    raw.send({ id: 'call-1', method: 'call', tool: 'lsp_hover', args: {} });
+    raw.send({ id: 'call-1', method: 'call', tool: 'lsp_hover', args: {}, context: CALLER });
 
     expect(await raw.next()).toEqual({ id: 'call-1', error: 'attach before calling a tool' });
     expect(ran).toBe(false);
