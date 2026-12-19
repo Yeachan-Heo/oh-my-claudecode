@@ -1,0 +1,904 @@
+/**
+ * Tests for the typed wiki graph (OMC_WIKI_GRAPH=1).
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fsp from 'fs/promises';
+import path from 'path';
+import os from 'os';
+import { ingestKnowledge } from '../ingest.js';
+import { parseRelationSchema, readOntologyRelationTypes, readRelationSchema } from '../relations.js';
+import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
+import { parseFrontmatter, readPage, serializePage, writePage } from '../storage.js';
+import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter, type WikiRelation } from '../types.js';
+import { lintWiki } from '../lint.js';
+import { runWikiGraph } from '../graph.js';
+import { deletePage, readLog } from '../storage.js';
+import { runWikiRelationAudit } from '../audit.js';
+import { runWikiMerge } from '../merge.js';
+import { getBuiltinSkill } from '../../../features/builtin-skills/skills.js';
+
+const FRONTMATTER_BASE = {
+  title: 'Alice',
+  tags: ['person'],
+  created: '2026-01-01T00:00:00.000Z',
+  updated: '2026-01-01T00:00:00.000Z',
+  sources: [],
+  links: [],
+  category: 'reference' as const,
+  confidence: 'medium' as const,
+  schemaVersion: WIKI_SCHEMA_VERSION,
+};
+
+describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', () => {
+  it('keeps an unknown frontmatter line in extra and writes it back unchanged', () => {
+    const raw = [
+      '---',
+      'title: "Alice"',
+      'tags: ["person"]',
+      'created: 2026-01-01T00:00:00.000Z',
+      'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []',
+      'links: []',
+      'category: reference',
+      'confidence: medium',
+      'schemaVersion: 1',
+      'foo: bar',
+      '---',
+      '',
+      '# Alice',
+      '',
+    ].join('\n');
+
+    const parsed = parseFrontmatter(raw);
+
+    expect(parsed?.frontmatter.extra).toEqual(['foo: bar']);
+    expect(serializePage({ filename: 'alice.md', frontmatter: parsed!.frontmatter, content: parsed!.content })).toBe(raw);
+  });
+
+  it('round-trips relations, aliases and merged_from', () => {
+    const relation: WikiRelation = {
+      rel: 'CONTRIBUTED_TO',
+      to: 'billing.md',
+      source: 'raw/retry.md',
+      evidence: 'Alice wrote the "billing" retry logic',
+      since: '2026-02-01',
+      confidence: 'high',
+    };
+    const page: WikiPage = {
+      filename: 'alice.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        aliases: ['Alice A.'],
+        merged_from: ['seu.md'],
+        relations: [relation],
+      },
+      content: '\n# Alice\n',
+    };
+
+    const parsed = parseFrontmatter(serializePage(page));
+
+    expect(parsed?.frontmatter.relations).toEqual([relation]);
+    expect(parsed?.frontmatter.aliases).toEqual(['Alice A.']);
+    expect(parsed?.frontmatter.merged_from).toEqual(['seu.md']);
+  });
+
+  it('keeps a malformed relations line as an unknown line instead of dropping it', () => {
+    const raw = [
+      '---',
+      'title: "Alice"',
+      'tags: ["person"]',
+      'created: 2026-01-01T00:00:00.000Z',
+      'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []',
+      'links: []',
+      'category: reference',
+      'confidence: medium',
+      'schemaVersion: 1',
+      'relations: [not json',
+      '---',
+      '',
+      '# Alice',
+      '',
+    ].join('\n');
+
+    const parsed = parseFrontmatter(raw);
+
+    expect(parsed?.frontmatter.relations).toBeUndefined();
+    expect(parsed?.frontmatter.extra).toEqual(['relations: [not json']);
+  });
+});
+
+describe('wiki page writes keep graph fields and unknown keys', () => {
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-test-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+  });
+
+  it('keeps relations, aliases and an unknown key through a later ingest, with the graph switch off', () => {
+    writePage(tempDir, {
+      filename: 'alice.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        aliases: ['Alice A.'],
+        relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'raw/retry.md', evidence: 'Alice wrote it' }],
+        extra: ['foo: bar'],
+      },
+      content: '\n# Alice\n',
+    });
+
+    ingestKnowledge(tempDir, {
+      title: 'Alice',
+      content: 'Later note.',
+      tags: ['person'],
+      category: 'reference',
+      sources: ['session-2'],
+    });
+
+    const page = readPage(tempDir, 'alice.md');
+    expect(page?.frontmatter.aliases).toEqual(['Alice A.']);
+    expect(page?.frontmatter.relations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'raw/retry.md', evidence: 'Alice wrote it' },
+    ]);
+    expect(page?.frontmatter.extra).toEqual(['foo: bar']);
+  });
+});
+
+describe('SCHEMA.md Relations section (sub-step b)', () => {
+  const SCHEMA = [
+    '# Wiki Schema',
+    '',
+    '## Relations',
+    '<!-- Graph mode. -->',
+    'Competency questions:',
+    '- Which engineers contributed to services?',
+    '',
+    '| Relation | From (tag) | To (tag) | Notes |',
+    '|---|---|---|---|',
+    '| CONTRIBUTED_TO | person | service | |',
+    '| AFFECTED | incident | service | attrs: severity |',
+    '| RELATED_TO | person | person | |',
+    '| owns | person | service | |',
+    '',
+    'Candidate relations:',
+    '- MENTORS',
+    '',
+    '## Taxonomy',
+    '',
+    '| Relation | From | To |',
+    '|---|---|---|',
+    '| NOT_THIS | a | b |',
+    '',
+  ].join('\n');
+
+  it('keeps only uppercase table rows other than RELATED_TO, with domain and range tags', () => {
+    const schema = parseRelationSchema(SCHEMA);
+
+    expect(schema?.relations).toEqual([
+      { rel: 'CONTRIBUTED_TO', from: 'person', to: 'service', notes: '' },
+      { rel: 'AFFECTED', from: 'incident', to: 'service', notes: 'attrs: severity' },
+    ]);
+  });
+
+  it('reads competency questions and candidates without turning candidates into relations', () => {
+    const schema = parseRelationSchema(SCHEMA);
+
+    expect(schema?.competencyQuestions).toEqual(['Which engineers contributed to services?']);
+    expect(schema?.candidates).toEqual(['MENTORS']);
+    expect(schema?.relations.map(r => r.rel)).not.toContain('MENTORS');
+  });
+
+  it('returns null when the file has no Relations section', () => {
+    expect(parseRelationSchema('# Wiki Schema\n\n## Taxonomy\n\n| Relation |\n|---|\n| X |\n')).toBeNull();
+  });
+
+  describe('files on disk', () => {
+    let tempDir: string;
+    let previousHome: string | undefined;
+    let previousUserProfile: string | undefined;
+
+    beforeEach(async () => {
+      tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-schema-'));
+      previousHome = process.env.HOME;
+      previousUserProfile = process.env.USERPROFILE;
+      process.env.HOME = tempDir;
+      process.env.USERPROFILE = tempDir;
+    });
+
+    afterEach(async () => {
+      await fsp.rm(tempDir, { recursive: true, force: true });
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = previousUserProfile;
+    });
+
+    it('reads .omc/wiki/SCHEMA.md and reports no schema when the file is missing', async () => {
+      expect(readRelationSchema(tempDir)).toBeNull();
+
+      await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+      await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA);
+
+      expect(readRelationSchema(tempDir)?.relations.map(r => r.rel)).toEqual(['CONTRIBUTED_TO', 'AFFECTED']);
+    });
+
+    it('reads relation_types from ontology.json when it exists, and nothing otherwise', async () => {
+      expect(readOntologyRelationTypes(tempDir)).toBeNull();
+
+      await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+      await fsp.writeFile(
+        path.join(tempDir, '.omc', 'wiki', 'ontology.json'),
+        JSON.stringify({ relation_types: ['OWNS'] }),
+      );
+
+      expect(readOntologyRelationTypes(tempDir)).toEqual(['OWNS']);
+    });
+  });
+});
+
+describe('wiki_ingest relations are validated on write (sub-step c)', () => {
+  const SCHEMA_TEXT = [
+    '# Wiki Schema',
+    '',
+    '## Relations',
+    '',
+    '| Relation | From (tag) | To (tag) | Notes |',
+    '|---|---|---|---|',
+    '| CONTRIBUTED_TO | person | service | |',
+    '',
+  ].join('\n');
+  const EVIDENCE = 'Alice wrote the billing retry logic';
+
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-ingest-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA_TEXT);
+    ingestKnowledge(tempDir, { title: 'Billing', content: 'Billing service.', tags: ['service'], category: 'reference' });
+    ingestKnowledge(tempDir, { title: 'Cache', content: 'Cache layer.', tags: ['concept'], category: 'reference' });
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+  });
+
+  function ingestAlice(relations: Array<{ rel: string; to: string; evidence: string }>, sources: string[] = ['session-1']) {
+    return ingestKnowledge(tempDir, {
+      title: 'Alice',
+      content: `${EVIDENCE}.`,
+      tags: ['person'],
+      category: 'reference',
+      sources,
+      relations,
+    });
+  }
+
+  it('stores a relation whose type, tags, target and evidence all check out', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }]);
+
+    expect(result.rejectedRelations).toEqual([]);
+    expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'session-1', evidence: EVIDENCE },
+    ]);
+  });
+
+  it('rejects a target whose tags lack the To tag, and still saves the page', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Cache', evidence: EVIDENCE }]);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'Cache', reason: expect.stringContaining('range') },
+    ]);
+    expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toBeUndefined();
+  });
+
+  it('rejects evidence that is not in the ingested content or the page', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: 'Alice ran the cache warmup' }]);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'Billing', reason: 'evidence not found' },
+    ]);
+  });
+
+  it('rejects a relation type that is not in the schema table', () => {
+    const result = ingestAlice([{ rel: 'OWNS', to: 'Billing', evidence: EVIDENCE }]);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'OWNS', to: 'Billing', reason: expect.stringContaining('OWNS') },
+    ]);
+  });
+
+  it('rejects a relation with no source, when the ingest has no sources either', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }], []);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'Billing', reason: 'missing evidence or source' },
+    ]);
+  });
+
+  it('rejects a subject page whose tags lack the From tag', () => {
+    const result = ingestKnowledge(tempDir, {
+      title: 'Dave',
+      content: `${EVIDENCE}.`,
+      tags: ['tool'],
+      category: 'reference',
+      sources: ['session-1'],
+      relations: [{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }],
+    });
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'Billing', reason: expect.stringContaining('domain') },
+    ]);
+  });
+
+  it('rejects a target page that does not exist', () => {
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Ghost', evidence: EVIDENCE }]);
+
+    expect(result.rejectedRelations).toEqual([
+      { rel: 'CONTRIBUTED_TO', to: 'Ghost', reason: 'target page not found' },
+    ]);
+  });
+
+  it('ignores relations with a graph mode notice when the wiki has no Relations section', async () => {
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), '# Wiki Schema\n');
+
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }]);
+
+    expect(result.notice).toBe('graph mode off');
+    expect(result.rejectedRelations).toBeUndefined();
+    expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toBeUndefined();
+  });
+
+  it('ignores relations with a graph mode notice when the switch is off', () => {
+    delete process.env.OMC_WIKI_GRAPH;
+
+    const result = ingestAlice([{ rel: 'CONTRIBUTED_TO', to: 'Billing', evidence: EVIDENCE }]);
+
+    expect(result.notice).toBe('graph mode off');
+    expect(readPage(tempDir, 'alice.md')?.frontmatter.relations).toBeUndefined();
+  });
+});
+
+describe('graph-mode tool surface (OMC_WIKI_GRAPH)', () => {
+  it('lists wiki_ingest without relations when the switch is off, and with relations when on', () => {
+    const off = buildListToolsResponse(undefined, buildAllTools({}));
+    const on = buildListToolsResponse(undefined, buildAllTools({ OMC_WIKI_GRAPH: '1' }));
+
+    const ingestOff = off.tools.find(tool => tool.name === 'wiki_ingest');
+    const ingestOn = on.tools.find(tool => tool.name === 'wiki_ingest');
+    expect(Object.keys(ingestOff!.inputSchema.properties)).not.toContain('relations');
+    expect(Object.keys(ingestOn!.inputSchema.properties)).toContain('relations');
+  });
+});
+
+describe('graph lint checks (sub-step d)', () => {
+  const SCHEMA_TEXT = [
+    '# Wiki Schema',
+    '',
+    '## Relations',
+    '',
+    '| Relation | From (tag) | To (tag) | Notes |',
+    '|---|---|---|---|',
+    '| CONTRIBUTED_TO | person | service | |',
+    '| AFFECTED | incident | service | |',
+    '',
+  ].join('\n');
+  const EVIDENCE = 'Alice wrote the billing retry logic';
+
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-lint-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA_TEXT);
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+  });
+
+  /** Write a page directly, bypassing ingest validation, so lint sees the stored state. */
+  function writeGraphPage(filename: string, tags: string[], content: string, extra: Partial<WikiPageFrontmatter> = {}): void {
+    writePage(tempDir, {
+      filename,
+      frontmatter: {
+        title: filename.replace(/\.md$/, ''),
+        tags,
+        created: '2026-01-01T00:00:00.000Z',
+        updated: '2026-01-01T00:00:00.000Z',
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+        ...extra,
+      },
+      content,
+    });
+  }
+
+  function graphIssues(types: string[]) {
+    return lintWiki(tempDir).issues.filter(issue => types.includes(issue.type));
+  }
+
+  it('reports a relation whose type is not in the schema as relation-invalid', () => {
+    writeGraphPage('alice.md', ['person'], `\n# Alice\n\n${EVIDENCE}.\n`, {
+      relations: [{ rel: 'OWNS', to: 'billing.md', source: 'raw/x.md', evidence: EVIDENCE }],
+    });
+    writeGraphPage('billing.md', ['service'], '\n# Billing\n');
+
+    const issues = graphIssues(['relation-invalid']);
+
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatchObject({ page: 'alice.md', severity: 'error' });
+    expect(issues[0].message).toContain('OWNS');
+  });
+
+  it('reports a relation whose evidence has left the source page as relation-dead', () => {
+    writeGraphPage('alice.md', ['person'], '\n# Alice\n\nAlice reviews the cache.\n', {
+      relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'raw/x.md', evidence: EVIDENCE }],
+    });
+    writeGraphPage('billing.md', ['service'], '\n# Billing\n');
+
+    expect(graphIssues(['relation-dead']).map(issue => issue.page)).toEqual(['alice.md']);
+    expect(graphIssues(['relation-invalid'])).toEqual([]);
+  });
+
+  it('reports two pages that share an alias as alias-shared, without merging them', () => {
+    writeGraphPage('seu.md', ['org'], '\n# SEU\n', { aliases: ['SEU'] });
+    writeGraphPage('seu-lab.md', ['org'], '\n# SEU lab\n', { aliases: ['seu'] });
+
+    const issues = graphIssues(['alias-shared']);
+
+    expect(issues).toHaveLength(1);
+    expect(issues[0].message).toContain('seu.md');
+    expect(issues[0].message).toContain('seu-lab.md');
+    expect(readPage(tempDir, 'seu.md')).not.toBeNull();
+    expect(readPage(tempDir, 'seu-lab.md')).not.toBeNull();
+  });
+
+  it('reports a difference between ontology.json relation_types and the schema table as relation-vocab-drift', async () => {
+    await fsp.writeFile(
+      path.join(tempDir, '.omc', 'wiki', 'ontology.json'),
+      JSON.stringify({ relation_types: ['OWNS'] }),
+    );
+
+    const issues = graphIssues(['relation-vocab-drift']);
+
+    expect(issues).toHaveLength(1);
+    expect(issues[0].message).toContain('OWNS');
+    expect(issues[0].message).toContain('CONTRIBUTED_TO');
+  });
+
+  it('runs no graph checks when the switch is off', () => {
+    delete process.env.OMC_WIKI_GRAPH;
+    writeGraphPage('alice.md', ['person'], '\n# Alice\n\nAlice reviews the cache.\n', {
+      relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'raw/x.md', evidence: EVIDENCE }],
+      aliases: ['SEU'],
+    });
+    writeGraphPage('seu.md', ['org'], '\n# SEU\n', { aliases: ['SEU'] });
+
+    expect(graphIssues(['relation-dead', 'relation-invalid', 'alias-shared', 'relation-vocab-drift'])).toEqual([]);
+  });
+});
+
+describe('wiki_graph queries (sub-step e)', () => {
+  const SCHEMA_TEXT = [
+    '# Wiki Schema',
+    '',
+    '## Relations',
+    '',
+    '| Relation | From (tag) | To (tag) | Notes |',
+    '|---|---|---|---|',
+    '| CONTRIBUTED_TO | person | service | |',
+    '| DEPENDS_ON | service | service | |',
+    '',
+  ].join('\n');
+
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-query-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA_TEXT);
+
+    // Graph: alice -> billing -> db, and a separate cache -> redis pair.
+    ingestKnowledge(tempDir, { title: 'db', content: 'Database.', tags: ['service'], category: 'reference' });
+    ingestKnowledge(tempDir, { title: 'redis', content: 'Redis.', tags: ['service'], category: 'reference' });
+    ingestKnowledge(tempDir, {
+      title: 'billing',
+      content: 'Billing calls the db for every retry.',
+      tags: ['service'],
+      category: 'reference',
+      sources: ['raw/billing.md'],
+      relations: [{ rel: 'DEPENDS_ON', to: 'db', evidence: 'Billing calls the db for every retry', since: '2026-02-01' }],
+    });
+    ingestKnowledge(tempDir, {
+      title: 'alice',
+      content: 'Alice wrote the billing retry logic.',
+      tags: ['person'],
+      category: 'reference',
+      sources: ['session-1'],
+      relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing', evidence: 'Alice wrote the billing retry logic', since: '2026-03-01' }],
+    });
+    ingestKnowledge(tempDir, {
+      title: 'cache',
+      content: 'Cache reads from redis.',
+      tags: ['service'],
+      category: 'reference',
+      sources: ['raw/cache.md'],
+      relations: [{ rel: 'DEPENDS_ON', to: 'redis', evidence: 'Cache reads from redis', since: '2026-04-01' }],
+    });
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+  });
+
+  it('traverses two hops and cites the evidence of each hop', () => {
+    const text = runWikiGraph(tempDir, { op: 'traverse', from: 'alice', hops: 2 });
+
+    expect(text).toContain('alice.md -[CONTRIBUTED_TO]-> billing.md');
+    expect(text).toContain('Alice wrote the billing retry logic');
+    expect(text).toContain('billing.md -[DEPENDS_ON]-> db.md');
+    expect(text).toContain('Billing calls the db for every retry');
+  });
+
+  it('rejects more than two hops, with the reason', () => {
+    expect(() => runWikiGraph(tempDir, { op: 'traverse', from: 'alice', hops: 3 })).toThrow(/hops must be 1 or 2/);
+  });
+
+  it('returns the path between two pages', () => {
+    const text = runWikiGraph(tempDir, { op: 'path', from: 'alice', to: 'db' });
+
+    expect(text).toContain('alice.md -[CONTRIBUTED_TO]-> billing.md');
+    expect(text).toContain('billing.md -[DEPENDS_ON]-> db.md');
+  });
+
+  it('lists the pages that point at billing, including through a relation', () => {
+    expect(runWikiGraph(tempDir, { op: 'backlinks', node: 'billing' })).toContain('alice.md');
+  });
+
+  it('drops the edges of a deleted page', () => {
+    deletePage(tempDir, 'alice.md');
+
+    expect(runWikiGraph(tempDir, { op: 'backlinks', node: 'billing' })).not.toContain('alice.md');
+  });
+
+  it('hides a relation whose evidence sentence was removed, unless includeStale is set', () => {
+    const alice = readPage(tempDir, 'alice.md')!;
+    writePage(tempDir, { ...alice, content: '\n# Alice\n\nAlice reviews the cache.\n' });
+
+    expect(runWikiGraph(tempDir, { op: 'traverse', from: 'alice', hops: 1 })).not.toContain('billing.md');
+    expect(runWikiGraph(tempDir, { op: 'traverse', from: 'alice', hops: 1, includeStale: true })).toContain('billing.md');
+  });
+
+  it('lists relations by since, ascending', () => {
+    const text = runWikiGraph(tempDir, { op: 'timeline' });
+    const order = ['billing.md -[DEPENDS_ON]-> db.md', 'alice.md -[CONTRIBUTED_TO]-> billing.md', 'cache.md -[DEPENDS_ON]-> redis.md']
+      .map(line => text.indexOf(line));
+
+    expect(order.every(index => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it('reports two connected components for two disjoint pairs of relations', () => {
+    const text = runWikiGraph(tempDir, { op: 'communities' });
+
+    expect(text.split('\n').filter(line => line.startsWith('community '))).toHaveLength(2);
+  });
+
+  it('exports GraphML with one node per page and one edge per relation', () => {
+    const text = runWikiGraph(tempDir, { op: 'export', format: 'graphml' });
+
+    expect(text.startsWith('<?xml')).toBe(true);
+    expect(text.match(/<node /g)).toHaveLength(5);
+    expect(text.match(/<edge /g)).toHaveLength(3);
+  });
+
+  it('cuts the result at 4 KB', () => {
+    for (let i = 0; i < 40; i++) {
+      ingestKnowledge(tempDir, {
+        title: `Filler page ${i} ${'x'.repeat(120)}`,
+        content: `Filler page number ${i}.`,
+        tags: ['concept'],
+        category: 'reference',
+      });
+    }
+
+    const text = runWikiGraph(tempDir, { op: 'export', format: 'json' });
+
+    expect(Buffer.byteLength(text, 'utf-8')).toBeLessThanOrEqual(4096 + 64);
+    expect(text).toContain('truncated');
+  }, 120_000);
+});
+
+describe('wiki_graph tool registration', () => {
+  it('lists wiki_graph only when OMC_WIKI_GRAPH=1', () => {
+    const names = (env: Record<string, string>) =>
+      buildListToolsResponse(undefined, buildAllTools(env)).tools.map(tool => tool.name);
+
+    expect(names({})).not.toContain('wiki_graph');
+    expect(names({ OMC_WIKI_GRAPH: '1' })).toContain('wiki_graph');
+  });
+});
+
+describe('wiki_relation_audit (sub-step f)', () => {
+  const SCHEMA_TEXT = [
+    '# Wiki Schema',
+    '',
+    '## Relations',
+    '',
+    '| Relation | From (tag) | To (tag) | Notes |',
+    '|---|---|---|---|',
+    '| CONTRIBUTED_TO | person | service | |',
+    '',
+  ].join('\n');
+
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-audit-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA_TEXT);
+
+    // 60 relations from one page to one target, each with its own evidence sentence.
+    const sentences = Array.from({ length: 60 }, (_, i) => `Alice fact ${i} about billing`);
+    writePage(tempDir, {
+      filename: 'billing.md',
+      frontmatter: frontmatter('Billing', ['service']),
+      content: '\n# Billing\n',
+    });
+    writePage(tempDir, {
+      filename: 'alice.md',
+      frontmatter: {
+        ...frontmatter('Alice', ['person']),
+        relations: sentences.map(sentence => ({
+          rel: 'CONTRIBUTED_TO',
+          to: 'billing.md',
+          source: 'raw/facts.md',
+          evidence: sentence,
+        })),
+      },
+      content: `\n# Alice\n\n${sentences.map(s => `${s}.`).join('\n')}\n`,
+    });
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+  });
+
+  function frontmatter(title: string, tags: string[]) {
+    return {
+      title,
+      tags,
+      created: '2026-01-01T00:00:00.000Z',
+      updated: '2026-01-01T00:00:00.000Z',
+      sources: [],
+      links: [],
+      category: 'reference' as const,
+      confidence: 'medium' as const,
+      schemaVersion: WIKI_SCHEMA_VERSION,
+    };
+  }
+
+  /** Sample ids in the order the audit printed them. */
+  function sampleIds(text: string): string[] {
+    return text.split('\n').filter(line => /^[0-9a-f]{12} /.test(line)).map(line => line.split(' ')[0]);
+  }
+
+  function verdictsWith(ids: string[], correctCount: number) {
+    return ids.map((id, i) => ({ id, correct: i < correctCount }));
+  }
+
+  it('samples 50 of the 60 relations, the same way every time', () => {
+    const first = runWikiRelationAudit(tempDir, {});
+    const second = runWikiRelationAudit(tempDir, {});
+
+    expect(sampleIds(first)).toHaveLength(50);
+    expect(new Set(sampleIds(first)).size).toBe(50);
+    expect(sampleIds(second)).toEqual(sampleIds(first));
+  });
+
+  it('records a passing audit (92%) in log.md without a warning', () => {
+    const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
+
+    const text = runWikiRelationAudit(tempDir, { verdicts: verdictsWith(ids, 46) });
+
+    expect(text).toContain('46/50 correct (92%)');
+    expect(text).not.toContain('below target');
+    expect(readLog(tempDir)).toContain('46/50 correct (92%)');
+  });
+
+  it('warns below target at 88% and records it in log.md', () => {
+    const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
+
+    const text = runWikiRelationAudit(tempDir, { verdicts: verdictsWith(ids, 44) });
+
+    expect(text).toContain('44/50 correct (88%)');
+    expect(text).toContain('below target');
+    expect(readLog(tempDir)).toContain('44/50 correct (88%)');
+  });
+
+  it('refuses a verdict for a relation that is not in the sample', () => {
+    const ids = sampleIds(runWikiRelationAudit(tempDir, {}));
+    const verdicts = verdictsWith(ids, 50);
+    verdicts[0] = { id: 'not-a-sample', correct: true };
+
+    expect(() => runWikiRelationAudit(tempDir, { verdicts })).toThrow(/not in the sample/);
+  });
+});
+
+describe('wiki_merge propose and approval gate (sub-step g)', () => {
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+  let previousHistory: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-merge-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    previousHistory = process.env.OMC_WIKI_HISTORY;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    delete process.env.OMC_WIKI_HISTORY;
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), [
+      '# Wiki Schema', '', '## Relations', '', '| Relation | From (tag) | To (tag) | Notes |', '|---|---|---|---|', '| AFFILIATED_WITH | org | org | |', '',
+    ].join('\n'));
+
+    // seu and southeast-university share neighbours ana and ben; acme-a and acme-b share a name but no neighbours.
+    const page = (filename: string, title: string, tags: string[], links: string[], aliases?: string[]) =>
+      writePage(tempDir, {
+        filename,
+        frontmatter: {
+          title, tags, created: '2026-01-01T00:00:00.000Z', updated: '2026-01-01T00:00:00.000Z',
+          sources: [], links, category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+          ...(aliases ? { aliases } : {}),
+        },
+        content: `\n# ${title}\n`,
+      });
+    page('ana.md', 'Ana', ['person'], []);
+    page('ben.md', 'Ben', ['person'], []);
+    page('seu.md', 'seu', ['org'], ['ana.md', 'ben.md'], ['SEU']);
+    page('southeast-university.md', 'southeast-university', ['org'], ['ana.md', 'ben.md']);
+    page('acme-a.md', 'Acme', ['org'], ['ana.md']);
+    page('acme-b.md', 'Acme', ['org'], ['ben.md']);
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+    if (previousHistory === undefined) delete process.env.OMC_WIKI_HISTORY;
+    else process.env.OMC_WIKI_HISTORY = previousHistory;
+  });
+
+  it('proposes the SEU pair with its evidence and a confidence', () => {
+    const text = runWikiMerge(tempDir, { op: 'propose' });
+
+    expect(text).toContain('seu.md');
+    expect(text).toContain('southeast-university.md');
+    expect(text).toContain('alias SEU is a subsequence');
+    expect(text).toContain('shared neighbours: ana.md, ben.md');
+    expect(text).toContain('confidence: medium');
+  });
+
+  it('drops a same-name pair whose neighbours are disjoint', () => {
+    const text = runWikiMerge(tempDir, { op: 'propose' });
+
+    expect(text).not.toContain('acme-a.md');
+  });
+
+  it('refuses apply without an explicit approval', () => {
+    expect(() => runWikiMerge(tempDir, { op: 'apply', approved: [] })).toThrow(/not approved/);
+  });
+
+  it('refuses apply of an approved pair without OMC_WIKI_HISTORY', () => {
+    expect(() => runWikiMerge(tempDir, {
+      op: 'apply',
+      approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
+    })).toThrow(/requires OMC_WIKI_HISTORY/);
+  });
+
+  it('reports that apply needs the wiki_lifecycle merge when OMC_WIKI_HISTORY is set', () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+
+    expect(() => runWikiMerge(tempDir, {
+      op: 'apply',
+      approved: [{ a: 'seu.md', b: 'southeast-university.md' }],
+    })).toThrow(/wiki_lifecycle merge/);
+  });
+});
+
+describe('wiki skill graph reference (sub-step h)', () => {
+  it('surfaces graph.md as a bundled resource of the wiki skill, with a rule to read it only on request', () => {
+    const template = getBuiltinSkill('wiki')?.template ?? '';
+
+    expect(template).toContain('graph.md');
+    expect(template).toMatch(/only when the user asks for (a )?graph/i);
+  });
+});
