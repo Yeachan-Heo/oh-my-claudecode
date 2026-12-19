@@ -1086,6 +1086,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_INSPECT",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_MAX_CANDIDATES",
       "class": "internal"
     },
