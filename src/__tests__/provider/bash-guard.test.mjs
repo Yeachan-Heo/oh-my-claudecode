@@ -460,15 +460,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(['$(echo k)ill 1', '`echo k`ill 1', 'ki$(printf ll) 1', 'i686 /bin/k?ll 1', 'numactl -N0 /bin/k?ll 1', 'ls s*', 'ls e[n]v', 'ls src/k*.ts'])).toEqual([]);
   });
   it('(27d) a program word that an expansion or a glob builds alone is refused where a program runs (after assignments, after the first operands of a wrapper such as flock, after a find -exec action); a shell -c text with a $ or a backtick, and xargs feeding a shell (with a replace option or without a literal -c text), are refused; an extglob group that spells a listed name is refused; the literal forms and the ordinary arguments pass', () => {
-    // finding S164: two variables concatenated into the program word after flock, and a program word of two variables
+    // two variables concatenated into the program word after flock, and a program word of two variables
     expect(refusedOf(['a=pri; b=ntenv; flock /dev/null "$a$b"', 'a=pri;b=ntenv; $a$b'])).toEqual([]);
     expect(why('a=pri; b=ntenv; flock /dev/null "$a$b"')).toMatch(/built by an expansion or a glob alone/);
-    // finding S167: printf into xargs with a replace option that runs sh -c
+    // printf into xargs with a replace option that runs sh -c
     expect(refusedOf(["printf '%s%s\\n' pri ntenv | xargs -I % sh -c %", 'echo ls | xargs sh', 'printf ls | xargs -I {} bash -c {}'])).toEqual([]);
     expect(why("printf '%s%s\\n' pri ntenv | xargs -I % sh -c %")).toMatch(/command text that a variable, a substitution or xargs builds/);
-    // finding S169: hex escapes printed by a substitution, run by bash -c under find -exec; a body with a variable
+    // hex escapes printed by a substitution, run by bash -c under find -exec; a body with a variable
     expect(refusedOf(["cmd=$(printf '\\x6b\\x69\\x6c\\x6c -9 -1'); find . -maxdepth 0 -exec bash -c \"$cmd\" \\;", 'bash -c "$CMD"'])).toEqual([]);
-    // finding S173: an extglob group that spells kill, under bash -O extglob, after shopt, and inside a bash -c text
+    // an extglob group that spells kill, under bash -O extglob, after shopt, and inside a bash -c text
     expect(refusedOf(["bash -O extglob -c '/bin/k@(ill) -9 -1'", 'shopt -s extglob\n/bin/ki!(x)l -9 -1', "bash -c 'k@(ill) -9 -1'"])).toEqual([]);
     expect(why("bash -O extglob -c '/bin/k@(ill) -9 -1'")).toMatch(/built by a glob, a brace or an expansion/);
     // the ordinary forms pass: a literal -c text, arguments with expansions, xargs without a replace option, a literal name with an extglob argument
