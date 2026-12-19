@@ -227,6 +227,7 @@ const SKILL_ENTRIES: readonly WorkflowEntry[] = [
   entry({ name: 'recall', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in artifact-first context recovery (idea credit: pstack); complements native session state.' }),
   entry({ name: 'ketchup', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in session catch-up summary (idea credit: pstack).' }),
   entry({ name: 'ketchup-video', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in session catch-up as a short subtitled slide video on ketchup content (idea credit: pstack); read-only outside its scratch render.' }),
+  entry({ name: 'km', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Manual Knowledge Work context mode (dev, knowledge, auto) that runs omc km; writes only the mode file.' }),
   entry({ name: 'what-did-i-get-done', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in authored-commit summary grouped by theme (idea credit: pstack).' }),
   entry({ name: 'fix-ci', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in CI failure triage: real/flaky/environmental before any fix (idea credit: pstack).' }),
   entry({ name: 'fix-merge-conflicts', kind: 'skill', decision: 'keep', riskClass: 'advisory', owner: REGISTRY_OWNER, notes: 'Opt-in both-intent-preserving conflict resolution (idea credit: pstack); no force-push to shared branches.' }),
