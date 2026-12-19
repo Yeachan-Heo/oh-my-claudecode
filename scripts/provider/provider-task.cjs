@@ -968,6 +968,17 @@ const savedReport = (text) => {
   return { result_saved: chars.slice(0, SAVED_REPORT_CHARS).join(''), result_saved_truncated: true };
 };
 
+// The result line is written to fd 1 synchronously and the process ends after it: process.exit right after a large console.log to a pipe cuts the line short
+// (219264 characters on Linux), and a cut result line is not JSON. A full pipe (EAGAIN) is waited out.
+const PIPE_WAIT = new Int32Array(new SharedArrayBuffer(4));
+const exitWithLine = (value) => {
+  const buf = Buffer.from(`${JSON.stringify(value)}\n`);
+  for (let off = 0; off < buf.length;) {
+    try { off += writeSync(1, buf, off, buf.length - off); } catch (err) { if (err.code !== 'EAGAIN') break; Atomics.wait(PIPE_WAIT, 0, 0, 2); } // a reader that is gone ends the write
+  }
+  process.exit(EXIT.OK);
+};
+
 // Printing of the saved verdict (the saved one wins: a second result call after a parallel one does not evaluate again).
 // result_raw comes from the OMC task while it exists, else from the report kept in the task file; header from the task journal; killed after the verdict wins in the output.
 function printSavedVerdict(z, id, e) {
@@ -979,9 +990,8 @@ function printSavedVerdict(z, id, e) {
   if (live === null && z.result_saved_truncated) out.result_saved_truncated = true;
   humanOutput(out, z, z.verdict);
   if (header) out.header = header;
-  console.log(JSON.stringify(out));
   fireOpportunisticSweep(e);
-  process.exit(EXIT.OK);
+  exitWithLine(out);
 }
 
 // A saved verdict is final, with one exception: an integrity failure of the worker that became known only after the verdict was written (the worker posts its
@@ -1029,9 +1039,8 @@ function resultCommand(rest) {
       const out = { id, team: z.team, ...verdict, result_raw: null };
       const header = taskHeader(id, env); // the header AFTER the write: the status of the verdict of this call
       if (header) out.header = header;
-      console.log(JSON.stringify(out));
       fireOpportunisticSweep(env);
-      process.exit(EXIT.OK);
+      exitWithLine(out);
     }
     if (error) {
       console.error(`provider-task: ${error}; evaluation deferred, state in_progress`);
@@ -1048,9 +1057,8 @@ function resultCommand(rest) {
       const out = { id, team: z.team, ...verdict, result_raw: null };
       const header = taskHeader(id, env);
       if (header) out.header = header;
-      console.log(JSON.stringify(out));
       fireOpportunisticSweep(env);
-      process.exit(EXIT.OK);
+      exitWithLine(out);
     }
     console.log(JSON.stringify({ id, team: z.team, status: STATUSES.IN_PROGRESS, cause: null, handoff: false, errors: [] }));
     process.exit(EXIT.OK);
@@ -1080,9 +1088,8 @@ function resultCommand(rest) {
   if (written !== null) humanOutput(out, written, evaluated); // a kill or reject after the evaluation wins in the output (a fresh object from under the lock), see humanOutput
   const header = taskHeader(id, env); // the header AFTER the write (with in_progress without a write the status in the file is still absent: `?`)
   if (header) out.header = header;
-  console.log(JSON.stringify(out));
   fireOpportunisticSweep(env);
-  process.exit(EXIT.OK);
+  exitWithLine(out);
 }
 
 // ===== kill =====
