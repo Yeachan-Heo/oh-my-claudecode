@@ -147,7 +147,7 @@ older than `--max-age` (`cache-stale`), has no `fiveHourPercent` (`cache-no-perc
   grammars; they were run and tested with Python 3.14 only.
 - The hook entry is a shell command line (`[ -f ... ] && ... || exit 0; exec python3 ...`). Claude Code runs it with
   `sh -c` on Linux and macOS and with Git Bash on Windows, and with PowerShell when Git Bash is not installed (its hooks
-  documentation, read on 2026-11-21). The entry needs a POSIX `sh`; how it behaves under PowerShell was not checked.
+  documentation, read on 2026-11-21). The entry needs a POSIX `sh`; how it behaves under PowerShell was not checked. `add` also runs the entry through `sh` as a probe, so `sh` has to be on the PATH of the process that runs `add`: run it from Git Bash, or put the `usr\bin` directory of Git for Windows on that PATH.
 - Tested on Linux and macOS (the tool tests run in CI on both; on macOS they run with Bash 5 from Homebrew, and the Bash 3.2 that macOS ships as `/bin/bash` and zsh are not tested). On Windows the job `.github/workflows/five-hour-guard-windows.yml` runs the tests. It is informational: it is not a required check, and it ends as success even when a test fails (`continue-on-error`), so its result is read from the log of the run, not from its check mark. No green run is claimed for it until one has been seen. The guard and the hook send no signals
   to other processes. The renewal of the pause file and the replacing of the state file use an exchange of two paths in one
   step (Linux `renameat2` with `RENAME_EXCHANGE`, so that the path is never empty and a file that came in late is never
@@ -170,18 +170,18 @@ reason is in the test's skip line or in the comment above it.
 The counts below are lines of the source at this commit; they change with the tests. To count them again, run
 `git grep -c "skipIf(IS_WINDOWS)"`, `git grep -c "skipIf(!IS_WINDOWS)"`, `git grep -c "if (!IS_WINDOWS)"` and `git grep -c "process.platform === 'win32'" -- tests/tools/five-hour-guard.test.ts`, which counts the lines of that file (other test files of `tests/tools` use the same expression for other purposes).
 
-- `five-hour-guard.test.ts`: 60 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each of its 2 rows),
+- `five-hour-guard.test.ts`: 61 `it.skipIf(IS_WINDOWS)` lines, one `(IS_WINDOWS ? it.skip : it).each` (a test for each of its 2 rows),
   9 `it.skipIf(process.platform === 'win32')` tests (listed below), 15 `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and 3 `if (!IS_WINDOWS)` blocks inside tests that run on Windows.
-- `five-hour-guard-settings.test.ts`: 8 `it.skipIf(IS_WINDOWS)` lines, one `it.skipIf(!IS_WINDOWS)` test that runs only on Windows, and
+- `five-hour-guard-settings.test.ts`: 7 `it.skipIf(IS_WINDOWS)` lines, two `it.skipIf(!IS_WINDOWS)` tests that run only on Windows, and
   3 `if (!IS_WINDOWS)` assertions inside tests that run on Windows.
 
-The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need (the groups sum to 60; the `.each` is not one of the 60):
+The 61 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need (the groups sum to 61; the `.each` is not one of the 61):
 
 - **Stop by SIGTERM** (6 lines): the stop helper `stopGuard` sends SIGTERM, which Windows does not deliver to another process. The tests
   check the removal of the pause file at a stop, and their titles start: "an orderly stop releases the sessions", "SIGTERM removes the pause
   file", "a stop whose unpaused state cannot be written", "an early stop of a test pause retries", "a stop whose first removal of the pause
   file fails", and "a stop while the removal of the pause file is still pending". The `.each` ("a stop during %s reports the removal") is one
-  test for each row of its table and is not one of the 62 lines.
+  test for each row of its table and is not one of these lines.
 - **Signals to a pause command** (2 lines): a pause command that ends with a guard that is stopped or killed (SIGKILL is not sent on
   Windows), and a pause command that ends with a status of -9.
 - **Locks** (7 lines): the test whose driver removes `fcntl` to exercise `msvcrt.locking`, the three tests where no lock is available
@@ -196,7 +196,7 @@ The 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, by what they need (the g
 - **Two paths exchanged in one step** (2 lines): the renewal tests whose second foreign file or failed exchange back is the case under test. The exchange is `renameat2` of the Linux C library, which Windows does not have, so the replace after one more look is the only path there.
 - **A shell that is not on Windows** (1 line): the length of a parameter runs `/bin/sh` with a PATH of its own, which does not exist on Windows.
 - **A file the test removes while it holds it open** (1 line): the driver of the reservation test removes the destination while its own descriptor is open; Windows does not remove an open file.
-- **The words of a command of another hook** (33 lines, the largest group; among them the test of a launcher given by its bare name): the
+- **The words of a command of another hook** (34 lines, the largest group; among them the test of a launcher given by its bare name and the test of a `BASHOPTS` value): the
   rules that decide which file a word of the command runs, where its PATH is written in the text of the command, a wrapper, a brace, a
   parameter, a redirection or a split word. Their fixtures put a PATH with a directory of the test in front of a program, and that PATH
   also names `/usr/bin` or other POSIX directories with no meaning on Windows; those fixtures are not rewritten for Windows yet, which is a
@@ -221,13 +221,13 @@ Not skipped, with a Windows behavior of its own: the variable test of a command 
   known there and the command is not read to its end. The start then does not refuse a log file beside it, and the log refuses the appends
   at run time, with a notice on stdout. A state file and a pause file are refused at the start, as beside any command that is not read to
   its end.
-By source, the tests that are skipped on Windows at this commit are 79: 60 `it.skipIf(IS_WINDOWS)` lines of the guard file, the 2 rows of its `.each`, the 8 of the settings file and the 9 `it.skipIf(process.platform === 'win32')` tests.
+By source, the tests that are skipped on Windows at this commit are 79: 61 `it.skipIf(IS_WINDOWS)` lines of the guard file, the 2 rows of its `.each`, the 7 of the settings file and the 9 `it.skipIf(process.platform === 'win32')` tests.
 Totals of one past CI run 49142711118 (a temporary copy of the job in the CI workflow, which runs the three test files, with the code of this change before the fixes of review round 4): Windows, 496 tests, 416 passed, 80 skipped, 0 failed. Those totals are not the counts of this commit.
 
-The 8 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
+The 7 `it.skipIf(IS_WINDOWS)` lines of the settings file: five test POSIX modes and links (the hook that cannot be read, `chmod 000`;
 an interpreter that is another name for the one that runs the tool; a settings file that is a symbolic link; a settings file whose mode
 another program changes; the temporary file and the backup created with the mode of the original under two umasks). The sixth runs the
-registration probe with a shell script named `sh` placed first on the PATH, which Windows cannot run as the shell. The seventh and the eighth are the two tests of the default settings path (`CLAUDE_CONFIG_DIR` blank or with a `~`, and the order of the sources of the path): they compare the path that the tool prints with a path written with forward slashes, which is not the form the tool prints on Windows; they are not rewritten for Windows yet.
+registration probe with a shell script named `sh` placed first on the PATH, which Windows cannot run as the shell. The seventh is the test that `add` names the `sh` it needs when the process has no `sh` on its PATH (it sets an empty PATH, which only a POSIX lookup reads). The two tests of the default settings path (`CLAUDE_CONFIG_DIR` blank or with a `~`, and the order of the sources of the path) run on Windows too: the paths they compare are written in the form the tool prints there.
 
 The other assertions that are skipped inside tests that run on Windows, each with its test:
 
@@ -244,7 +244,7 @@ The other assertions that are skipped inside tests that run on Windows, each wit
 
 On Windows the execute bit is not a rule: an interpreter or a `pause_command` program is accepted when its file has the suffix
 `.exe` or `.com`, the programs that the system starts, and refused otherwise (`is not executable`). A drive letter at the start of a
-word, or of a PATH entry after a colon, is no separator there (`C:/dir`, `C:$X/audit`). A parameter written right after a drive (`C:$X/audit`) is refused as a file of the guard when the rest of the word names one (`/audit` here; a bare `C:$X` is refused too), as a parameter in any other path is. A colon right after a parameter (`$X:/dir/audit`) is refused unless what follows it is a plain path (no quote, backslash, parameter, pattern, `..` or further drive colon) that names no file of the guard (`$X:/usr/bin` is no refusal; the PATH that holds it is unknown instead, see below), and a colon after a letter that is no drive (`a:b$X`) is refused whatever follows it, because on Windows the colon cannot be told from a separator there. The forms of the ANSI-C test with a parameter in front of a quoted drive path (`\$'C:/...'`, `$FHG_NOBODY'C:/...'`) are refused as well (status 2): an over-refusal, the safe side, which the test expects on Windows. A name relative to the working directory of a drive (`C:audit`, `C:sub/audit`, `C:sub\audit`, `C:..\hooks\sub\audit`) is refused as a file of the guard when its last parts name one; a `..` in front of such a name is dropped before the comparison, so `C:..\inny\audit` names no file of a guard that is `hooks\audit`. Every form with a backslash (`C:sub\audit`, `C:..\hooks\audit`, and the extended-length and device prefixes `\\?\C:\dir`, `\\.\C:\dir`) is read as written only when the word is quoted in the command (`'C:sub\audit'`): unquoted, the shell takes each backslash as an escape and the word names another file.
+word, or of a PATH entry after a colon, is no separator there (`C:/dir`, `C:$X/audit`). A parameter written right after a drive (`C:$X/audit`) is refused as a file of the guard when the rest of the word names one (`/audit` here; a bare `C:$X` is refused too), as a parameter in any other path is. A colon right after a parameter (`$X:/dir/audit`) is refused unless what follows it is a plain path (no quote, backslash, parameter, pattern, `..` or further drive colon) that names no file of the guard (`$X:/usr/bin` is no refusal; the PATH that holds it is unknown instead, see below), and a colon after a letter that is no drive (`a:b$X`) is refused whatever follows it, because on Windows the colon cannot be told from a separator there. With no known cd, a relative first part before a colon is refused whatever it is, because the hook may run in another directory: on Windows a command such as `node x.js --at 12:30` is therefore not read to its end (the cost is a `hook-unread` warning, and the start refuses state and pause files that already hold foreign content). The forms of the ANSI-C test with a parameter in front of a quoted drive path (`\$'C:/...'`, `$FHG_NOBODY'C:/...'`) are refused as well (status 2): an over-refusal, the safe side, which the test expects on Windows. A name relative to the working directory of a drive (`C:audit`, `C:sub/audit`, `C:sub\audit`, `C:..\hooks\sub\audit`) is refused as a file of the guard when its last parts name one; a `..` in front of such a name is dropped before the comparison, so `C:..\inny\audit` names no file of a guard that is `hooks\audit`. Every form with a backslash (`C:sub\audit`, `C:..\hooks\audit`, and the extended-length and device prefixes `\\?\C:\dir`, `\\.\C:\dir`) is read as written only when the word is quoted in the command (`'C:sub\audit'`): unquoted, the shell takes each backslash as an escape and the word names another file.
 
 A PATH that settings.json gives (its `env`) is split at `;`, the form the system writes it in, and each drive entry is read as the
 drive, so `C:\Windows;C:\bin` gives two directories. An entry with a drive but no separator after it (`C:`, `C:bin`) names the working directory of that drive, which only the session knows: it is written with a backslash in front, and the PATH is then unknown (the same refusal as an entry that starts with a backslash). On Windows the key of that `env` is read under every spelling of PATH (`Path`, `path`): MSYS maps such a key to PATH when a process starts, so it is the PATH of the hook too. A `Path=` or `PATH=` word in a command is read as the variable it names, since Bash keeps `Path` and `PATH` apart. A PATH in the text of a command is split at `:`, as the shell splits it on every
@@ -614,7 +614,7 @@ A line the guard keeps when it loads the state is one the pause it names backs: 
 - The weekly modules are off by default; on, they act only on what the cache shows. The hook reads the model of the
   session from the tail of the transcript: a transcript the session has not written (or has written somewhere the hook
   cannot read) is held by no bucket pause.
-- The unit file is Linux only. The scripts' tests run on Linux and macOS (CI; on macOS with Bash 5 from Homebrew, the Bash 3.2 of `/bin/bash` and zsh are not tested); Windows is not tested.
+- The unit file is Linux only. The scripts' tests run on Linux and macOS (CI; on macOS with Bash 5 from Homebrew, the Bash 3.2 of `/bin/bash` and zsh are not tested); the Windows job is informational, see Requirements and platforms.
 - A bare program name that a command runs with a relative PATH it sets after a `cd` into a directory that does not exist is decided by the
   directories of the guard, not by those of the command. When that name is also a system program (such as `audit` on macOS), the guard can
   let such a command through (fail-open). This is a known limit of the tool, not fixed here.
@@ -710,6 +710,8 @@ the tests fail when `python3` is missing.
 The macOS tests run in their own workflow, `.github/workflows/five-hour-guard-macos.yml`, on pull requests and on pushes
 to `dev` and `main` only when the tool, its test files, the provider slot scripts the tests run, the test runner
 configuration, the lockfile or that workflow change, and on manual dispatch once the workflow is on the default branch.
+
+The Windows tests run in `.github/workflows/five-hour-guard-windows.yml` on pull requests to `dev`. Its paths filter is the macOS filter without `package-lock.json`, which is dropped on purpose. The job is informational: it is not a required check and ends as success even when a test fails (`continue-on-error`), so its result is read from the log of the run.
 
 The weekly limit and the model buckets are tested on real data from `tests/tools/five-hour-guard-golden/`: the usage
 cache of one morning of an account that had hit its weekly limit (with the field that identifies the credentials

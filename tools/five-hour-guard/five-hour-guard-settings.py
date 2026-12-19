@@ -114,6 +114,10 @@ class Changed(Exception):
     """settings.json is not what this run read."""
 
 
+class Busy(Exception):
+    """settings.json could not be replaced: another program holds it open (Windows replaces no open file)."""
+
+
 def load_entry_module():
     """five_hour_guard_entry.py next to this script: the one definition of the hook entry, shared with the guard."""
     import importlib.util
@@ -140,6 +144,18 @@ def command():
     return ENTRY.entry_command(PAUSE_FILE, A.hook, A.python, HOOK_LOG)
 
 
+def remove_pause(path):
+    """Remove the pause file of the probe. Windows does not delete a file that is open, and the hook opens the pause file on every poll, so
+    the removal is retried for a short time before the probe gives up."""
+    for _ in range(20):
+        try:
+            os.unlink(path)
+            return
+        except PermissionError:
+            time.sleep(0.1)
+    fail('the pause file of the probe is in use by another program, so the hook entry cannot be checked: nothing was written')
+
+
 def probe_hook(with_log=True):
     """Run the entry that `add` is about to write, through the shell as Claude Code runs it, against a pause that this tool writes in a
     private directory: a valid pause must make it hold (the hook logs hold-start and keeps running for a moment) and the removal of
@@ -158,7 +174,7 @@ def probe_hook(with_log=True):
         try:
             p = subprocess.Popen(['sh', '-c', probe_command], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         except OSError as e:
-            fail(f'the hook entry cannot be run through the shell: {e!r}')
+            fail(f'the hook entry cannot be run through the shell: {e!r}; `add` needs a POSIX sh on the PATH of the process that runs it (run it from Git Bash, or put the usr\bin directory of Git for Windows on PATH)')
         try:
             try:
                 p.stdin.write(b'{"session_id": "probe0001", "tool_name": "Bash"}')
@@ -181,7 +197,7 @@ def probe_hook(with_log=True):
             time.sleep(1.5)   # a hook that lets go by itself while the pause is in force protects nothing: it must still be holding
             if p.poll() is not None:
                 fail(f'the hook {A.hook!r} ended with status {p.returncode} while the pause was still in force: it does not hold, so the entry would protect nothing')
-            os.unlink(pause)
+            remove_pause(pause)
             try:
                 p.wait(timeout=30)
             except subprocess.TimeoutExpired:
@@ -249,7 +265,10 @@ def store(raw, snapshot, mode, out):
         # the comparison comes last, right before the replace: a write that lands while the backup is made is seen too
         if read_settings()[1] != snapshot:
             raise Changed()
-        os.replace(tmp, target)
+        try:
+            os.replace(tmp, target)
+        except PermissionError:
+            raise Busy()
     except BaseException:
         for path in [tmp] + made:
             try:
@@ -381,6 +400,8 @@ for attempt in (1, 2):
     try:
         run_once()
         break
+    except Busy:
+        fail(f'{SETTINGS} is in use by another program and could not be replaced: nothing was written')
     except Changed:
         if attempt == 2:
             fail(f'{SETTINGS} changed again while it was being updated: nothing was written, run the command again')

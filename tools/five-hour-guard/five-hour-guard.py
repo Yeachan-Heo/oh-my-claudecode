@@ -685,7 +685,9 @@ def names_guard_file(text, written, named=()):
 def stream_colon(text, written, named=()):
     """Whether a colon of the word `text` that is no drive colon follows a part that may name a file the guard writes (names_guard_file): on Windows that
     colon starts a stream of the file, and a command that writes to it may overwrite the file. A colon right after a parameter and in front of a separator,
-    a parameter or the end is read as the drive colon that the parameter gives, as session_dependent reads it."""
+    a parameter or the end is read as the drive colon that the parameter gives, as session_dependent reads it. With no known cd, a relative first part
+    before a colon is refused whatever it is (the hook may run in another directory, so the part may name a file of the guard there): on Windows
+    `node x.js --at 12:30` is therefore not read to its end."""
     drives = {m.end() - 1 for m in WINDOWS_DRIVE.finditer(text)}
     # Parameter operators and drive prefixes in their words are not streams.
     # Keep checking every other colon, including ones after the expansion.
@@ -733,7 +735,7 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     `env A=x cmd` give A to `cmd` alone, and `unset A` takes it away): it is refused when what follows it in the word is empty or ends the path of a file the
     guard writes (`"$AUDIT"`, `$DIR/audit`); a word with something else after it is read as before. A piece that holds blanks is a quoted command
     (read as one), one that still holds a `$` has a parameter that is not decided here. On Windows a colon that is no drive colon in a piece that is not the value of a `PATH=` word (`path_word`)
-    follows a part that may be a file of the guard or a directory that holds one: it starts an NTFS stream of that file and not a PATH separator (stream_colon), so the piece is refused."""
+    follows a part that may be a file of the guard or a directory that holds one: it starts an NTFS stream of that file and not a PATH separator (stream_colon), so the piece is refused. With no known cd, any relative part before such a colon counts too, since the hook may run elsewhere (the cost: a word such as `12:30` makes the command unread on Windows)."""
     path = msys_drive(os.path.expanduser(os.path.expandvars(piece)))   # (a Git Bash drive is the drive it names: msys_drive, as in word_files)
     # Git Bash mounts the session's temporary directory at /tmp. The guard's TEMP need not be the hook's, so the directory is not known here, and the path
     # match whole components against both the file and its ancestors: a PATH entry or cd can name a directory containing an absent output.
