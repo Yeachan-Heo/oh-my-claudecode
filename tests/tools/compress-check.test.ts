@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -238,9 +238,8 @@ describe.skipIf(process.platform === 'win32')('compress-file in a compacted plug
   function compactedInstall(): string {
     const root = tempDir();
     cpSync(SKILL_DIR, join(root, 'skills', 'compress-file'), { recursive: true });
-    // The plugin payload ships scripts/lib next to skills/, and the checker imports state-root.mjs from there.
-    mkdirSync(join(root, 'scripts', 'lib'), { recursive: true });
-    cpSync(join(REPO_SCRIPTS, 'lib', 'state-root.mjs'), join(root, 'scripts', 'lib', 'state-root.mjs'));
+    // The plugin payload ships scripts/lib next to skills/, and the checker imports state-root.mjs and windows-search.mjs from there.
+    cpSync(join(REPO_SCRIPTS, 'lib'), join(root, 'scripts', 'lib'), { recursive: true });
     expect(compactPluginSkillPayload(root).errors).toEqual([]);
     return root;
   }
