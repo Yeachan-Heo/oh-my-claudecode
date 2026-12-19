@@ -252,9 +252,14 @@ export async function downloadModel(onnxRoot, model, { fetchFn = fetch, signal }
   }
 }
 
-/** Path of the Python export helper for a module file. */
+/**
+ * Path of the Python export helper for a module file. The CLI bundle (bridge/cli.cjs) inlines this module, and
+ * scripts/build-cli.mjs defines import.meta.url as that bundle, so from bridge/ the helper sits in the package's scripts/.
+ */
 export function exportScriptPathFor(moduleFile) {
-  return join(dirname(moduleFile), 'export-gliclass-instruct.py');
+  const dir = dirname(moduleFile);
+  const libDir = basename(dir) === 'bridge' ? join(dir, '..', 'scripts', 'lib', 'jev-onnx') : dir;
+  return join(libDir, 'export-gliclass-instruct.py');
 }
 
 const EXPORT_SCRIPT = exportScriptPathFor(fileURLToPath(import.meta.url));
