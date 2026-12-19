@@ -6,7 +6,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { basename } from 'node:path';
-import { ansiValue, RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
+import { ansiValue, RESERVED_BEFORE_COMMAND, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 
 const UNREADABLE = 'command that cannot be read';
 const MERGE = 'gh pr merge';
@@ -302,12 +302,15 @@ function scanText(text, ctx, out, depth) {
     return;
   }
   for (const list of simpleCommands(parsed.tokens)) checkWords(list, text, ctx, out, depth);
-  // Substitutions and process substitutions run their own commands; each of their command lists is checked once here.
-  walkBashParts(parsed.tokens, (part) => {
+  // Substitutions and process substitutions run their own commands; each of their command lists is checked once here. An unquoted
+  // here-document body is expanded, so its substitutions run too.
+  const visit = (part) => {
     if ((part.kind === 'cmdsub' || part.kind === 'backtick' || part.kind === 'procsub') && part.tokens) {
       for (const list of simpleCommands(part.tokens)) checkWords(list, text, ctx, out, depth);
     }
-  });
+  };
+  walkBashParts(parsed.tokens, visit);
+  for (const doc of parsed.heredocs) if (!doc.quoted && doc.parts) walkParts(doc.parts, visit);
 }
 
 // The reason a command is refused under the PR flow, or null when every part of it is allowed.

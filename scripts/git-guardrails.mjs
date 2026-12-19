@@ -1060,7 +1060,7 @@ function destructiveCommandLabel(command, cwd) {
     }
     if (index < topLevel) location = moveLocation(location, tokens, grouped);
   }
-  const label = parsedDestructiveLabel(command);
+  const label = parsedDestructiveLabel(command, new Set(), true);
   return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
 }
 
@@ -1217,7 +1217,8 @@ function hasUnterminatedHeredoc(tokens, heredocs) {
   return found;
 }
 
-function parsedDestructiveLabel(command, seen = new Set()) {
+// topLevel: the command is the command line itself (see destructiveLabel): its pushes may be exempt under the team PR flow.
+function parsedDestructiveLabel(command, seen = new Set(), topLevel = false) {
   if (seen.has(command)) return null;
   seen.add(command);
   const parsed = tokenizeBash(command);
@@ -1226,7 +1227,7 @@ function parsedDestructiveLabel(command, seen = new Set()) {
   if (ambiguous) return ambiguous.what === '<<' ? DELIMITER_LABEL : AMBIGUOUS_LABEL;
   if (hasUnterminatedHeredoc(parsed.tokens, parsed.heredocs)) return UNTERMINATED_LABEL;
   for (const words of parsedSubcommands(command, parsed.tokens, parsed.heredocs)) {
-    const label = destructiveLabel(words);
+    const label = destructiveLabel(words, topLevel);
     if (label) return label;
     const nestedCommand = shellCommand(words);
     if (nestedCommand !== null) {

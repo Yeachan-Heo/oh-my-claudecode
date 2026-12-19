@@ -283,10 +283,9 @@ describe('post-tool-formatter (PostToolUse via post-tool-rules-injector.mjs, opt
   // uv format runs ruff with its defaults, so the uv entry runs only where the project configures ruff, as the ruff entry does.
   // latexindent is not built in: its -w writes numbered backup files next to the source.
   it('gates the uv entry on the project ruff configuration, and has no latexindent entry', () => {
-    const builtins = JSON.parse(readFileSync(resolve(__dirname, '..', '..', 'scripts', 'lib', 'formatters.json'), 'utf8')) as Array<{
-      name: string;
-      requires?: unknown[];
-    }>;
+    const builtins = (JSON.parse(readFileSync(resolve(__dirname, '..', '..', 'scripts', 'lib', 'formatters.json'), 'utf8')) as {
+      formatters: Array<{ name: string; requires?: unknown[] }>;
+    }).formatters;
     const entry = (name: string) => builtins.find((builtin) => builtin.name === name);
     const ruffGate = entry('ruff')?.requires?.find((requirement) => 'anyOf' in (requirement as object));
     expect(ruffGate).toBeDefined();
