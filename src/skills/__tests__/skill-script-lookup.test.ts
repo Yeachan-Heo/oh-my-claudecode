@@ -8,7 +8,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 // Skills whose SKILL.md runs a script from its own directory. Marketplace and plugin installs
 // keep the body as a file the model reads, where ${CLAUDE_SKILL_DIR} is not substituted, so the
-// script is located with the same fallbacks as omc-doctor.
+// script is located through the plugin root. When no candidate has it, the lookup exits 1 instead
+// of printing a path without a directory.
 const SKILLS = [
   { name: 'standup', file: 'scripts/standup.mjs' },
   { name: 'video-pipeline', file: 'scripts/check-requirements.mjs' },
@@ -50,6 +51,17 @@ describe.each(SKILLS)('$name skill: script lookup', ({ name, file }) => {
     expect(result.status).toBe(0);
     expect(result.stdout).toBe(skillDir);
     expect(readFileSync(join(result.stdout, file), 'utf8').length).toBeGreaterThan(0);
+  });
+
+  it('exits non-zero and prints no path when no candidate has the script', () => {
+    const result = resolveSkillDir(lookupLine(name), {
+      CLAUDE_SKILL_DIR: undefined,
+      CLAUDE_PLUGIN_ROOT: undefined,
+      OMC_PLUGIN_ROOT: undefined,
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe('');
   });
 
   it('finds the script through CLAUDE_SKILL_DIR when the host substitutes it', () => {

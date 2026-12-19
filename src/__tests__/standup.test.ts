@@ -269,6 +269,50 @@ describe('standup skill: room protocol', () => {
     expect(archived).toHaveLength(1);
     expect(readFileSync(join(dir, archived[0]), 'utf8')).toContain('FIRST-GOAL');
   });
+
+  it('--force keeps every earlier room, including two rotations in the same second, and never replaces an archive', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo, 'FIRST-GOAL', 'P');
+    const force = ['open', '--agent', 'facilitator', '--prompt', 'P', '--force'];
+    expect(standup(repo, [...force, '--goal', 'SECOND-GOAL']).status).toBe(0);
+    expect(standup(repo, [...force, '--goal', 'THIRD-GOAL']).status).toBe(0);
+
+    const dir = dirname(roomPath(repo));
+    const archived = readdirSync(dir).filter((name) => name !== 'STANDUP.md' && name.startsWith('STANDUP-'));
+    expect(archived).toHaveLength(2);
+    const kept = archived.map((name) => readFileSync(join(dir, name), 'utf8')).join('\n');
+    expect(kept).toContain('FIRST-GOAL');
+    expect(kept).toContain('SECOND-GOAL');
+    expect(readFileSync(roomPath(repo), 'utf8')).toContain('THIRD-GOAL');
+  });
+
+  it('--force on a room whose file name has no .md extension archives the old room instead of overwriting it', () => {
+    const { repo } = makeWorktreeRepo();
+    const file = join(repo, '.git', 'omc-standup', 'room.txt');
+    const env = { OMC_STANDUP_FILE: file };
+    const open = (goal: string, extra: string[] = []) =>
+      standup(repo, ['open', '--agent', 'facilitator', '--goal', goal, '--prompt', 'P', ...extra], env);
+    expect(open('FIRST-GOAL').status).toBe(0);
+    const forced = open('SECOND-GOAL', ['--force']);
+    expect(forced.status, forced.stderr).toBe(0);
+    expect(forced.stderr).not.toContain(`to ${file}`);
+
+    const dir = dirname(file);
+    const archived = readdirSync(dir).filter((name) => name.startsWith('room.txt-'));
+    expect(archived).toHaveLength(1);
+    expect(readFileSync(join(dir, archived[0]), 'utf8')).toContain('FIRST-GOAL');
+    expect(readFileSync(file, 'utf8')).toContain('SECOND-GOAL');
+  });
+
+  it('writes the room in one step: no temp file is left beside it and the new turn is in place', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo, 'G', 'P');
+    expect(standup(repo, ['post', '--agent', 'feat-a', '--message', 'hello from a']).status).toBe(0);
+
+    const dir = dirname(roomPath(repo));
+    expect(readdirSync(dir).filter((name) => name.includes('.tmp-'))).toEqual([]);
+    expect(readFileSync(roomPath(repo), 'utf8')).toContain('hello from a');
+  });
 });
 
 describe('standup skill: bundled files', () => {

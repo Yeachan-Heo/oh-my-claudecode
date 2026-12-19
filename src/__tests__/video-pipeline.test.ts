@@ -74,14 +74,31 @@ describe('video-pipeline requirement check', () => {
     expect(result.stdout).not.toContain('ffmpeg');
   });
 
-  it('exits 0 when the env variable is set and the binary is on PATH', () => {
-    const result = runChecker(binDirWithStub(), { ELEVENLABS_API_KEY: 'x' });
+  it('exits 0 when the env variable is set, listed for the workers, and the binary is on PATH', () => {
+    const result = runChecker(binDirWithStub(), { ELEVENLABS_API_KEY: 'x', OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'ELEVENLABS_API_KEY' });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('requirements ok');
+  });
+
+  it('exits 1 and names the missing passthrough when the env variable is set but not listed in OMC_TEAM_WORKER_ENV_PASSTHROUGH', () => {
+    const secret = 'secret-value-must-not-appear-passthrough-9d1c';
+    const result = runChecker(binDirWithStub(), { ELEVENLABS_API_KEY: secret, OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'OTHER_VAR' });
+
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain('missing passthrough: ELEVENLABS_API_KEY');
+    expect(result.stdout).not.toContain('missing env');
+    expect(result.stdout).not.toContain(secret);
+  });
+
+  it('accepts the passthrough list with spaces around the names', () => {
+    const result = runChecker(binDirWithStub(), { ELEVENLABS_API_KEY: 'x', OMC_TEAM_WORKER_ENV_PASSTHROUGH: ' OTHER_VAR , ELEVENLABS_API_KEY ' });
 
     expect(result.status).toBe(0);
   });
 
-  it('names a missing binary and exits 1 even when the env variable is set', () => {
-    const result = runChecker(emptyBinDir(), { ELEVENLABS_API_KEY: 'x' });
+  it('names a missing binary and exits 1 even when the env variable is set and listed', () => {
+    const result = runChecker(emptyBinDir(), { ELEVENLABS_API_KEY: 'x', OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'ELEVENLABS_API_KEY' });
 
     expect(result.status).toBe(1);
     expect(result.stdout).toContain('ffmpeg');
@@ -96,6 +113,37 @@ describe('video-pipeline requirement check', () => {
     expect(result.stdout).toContain('ffmpeg');
     expect(result.stdout).not.toContain(secret);
     expect(result.stderr).not.toContain(secret);
+  });
+
+  it('exits 2 and names the missing block when the brief has no requires: header at column 0', () => {
+    writeFileSync(join(work, 'indented.md'), BRIEF.replace('\nrequires:\n', '\n  requires:\n'));
+    const result = spawnSync(process.execPath, [CHECKER, join(work, 'indented.md')], {
+      encoding: 'utf8',
+      env: { PATH: binDirWithStub(), ELEVENLABS_API_KEY: 'x', OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'ELEVENLABS_API_KEY' },
+    });
+
+    expect(result.status).toBe(2);
+    expect(result.stdout).not.toContain('requirements ok');
+    expect(result.stderr).toContain('no requires: block');
+  });
+
+  it('reads a requires: header with a trailing comment', () => {
+    writeFileSync(join(work, 'commented.md'), BRIEF.replace('requires:', 'requires:   # names only'));
+    const result = spawnSync(process.execPath, [CHECKER, join(work, 'commented.md')], {
+      encoding: 'utf8',
+      env: { PATH: binDirWithStub(), ELEVENLABS_API_KEY: 'x', OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'ELEVENLABS_API_KEY' },
+    });
+
+    expect(result.status).toBe(0);
+  });
+
+  it('tells the director to pass the same passthrough names to the check and to the team start', () => {
+    const text = readSkillFile('SKILL.md');
+    const check = /OMC_TEAM_WORKER_ENV_PASSTHROUGH=NAME1,NAME2 node /.test(text);
+    const start = /OMC_TEAM_WORKER_ENV_PASSTHROUGH=NAME1,NAME2 omc team \d+:claude:executor --json/.test(text);
+
+    expect(check).toBe(true);
+    expect(start).toBe(true);
   });
 
   it('describes the role library with director, renderer and editor and the team and anti-pattern sections', () => {

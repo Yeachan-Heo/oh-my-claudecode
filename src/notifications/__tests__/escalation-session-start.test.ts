@@ -23,13 +23,15 @@ let configDir: string;
 let pluginRoot: string;
 
 function entry(id: string, severity: string, minutesAgo = 1): Record<string, unknown> {
+  const raisedAt = new Date(Date.now() - minutesAgo * 60_000).toISOString();
   return {
     id,
     severity,
     original_severity: severity,
     source: "test",
     message: `${severity} message for ${id}`,
-    created_at: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
+    created_at: raisedAt,
+    last_escalated_at: raisedAt,
     acked_at: null,
     reescalation_count: 0,
     closed_at: null,
@@ -167,6 +169,17 @@ describe("SessionStart re-escalation of stale entries", () => {
 
     expect(await waitFor(() => existsSync(marker))).toBe(true);
     expect(readFileSync(marker, "utf8")).toMatch(/[\\/]\.omc[\\/]state[\\/]escalations\.json$/);
+  });
+
+  it("starts no child when no entry is stale, so a fresh store costs no background process", async () => {
+    writeStubDist();
+    writeEscalations([entry("esc-fresh", "HIGH", 1), entry("esc-critical", "CRITICAL", 300)]);
+    const marker = join(project, "reescalated.txt");
+
+    sessionStart({ OMC_ESCALATION: "1", OMC_TEST_REESCALATE_MARKER: marker }, pluginRoot);
+
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(existsSync(marker)).toBe(false);
   });
 
   it("starts no child without OMC_ESCALATION", async () => {

@@ -166,7 +166,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
   }
 
   // A proxy started with --profile acme. `moaSwitch` puts OMC_MOA=1 into the server environment.
-  async function startMoa(name, { moa = { default_preset: 'duo', presets: PRESETS }, moaSwitch = true } = {}) {
+  async function startMoa(name, { moa = { presets: PRESETS }, moaSwitch = true } = {}) {
     counter++;
     const dir = join(tmp.dir, `${name}-${counter}`);
     const fake = await makeFake();
@@ -207,6 +207,14 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
       req.on('error', reject);
       req.end(payload);
     });
+  }
+
+  // Reference answers name the conversation they were asked for, so an aggregator request shows which advice it got.
+  function tagAnswers(fake, tagOf) {
+    fake.override = (req, json) => {
+      if (!['ref-a', 'ref-b'].includes(json.model)) return null;
+      return { status: 200, body: { ...message(json.model), content: [{ type: 'text', text: `answer from ${json.model} for ${tagOf(req)}` }] } };
+    };
   }
 
   it('(1) a preset calls the reference models without tools or system, then the aggregator gets the advice in its last user message', async () => {
@@ -251,12 +259,15 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(JSON.stringify(agg.content.at(-1))).toBe(JSON.stringify(first));
   });
 
-  it('(3) a new user message starts a new turn: two new reference calls', async () => {
+  it('(3) a new user message starts a new turn: its first request runs the references even where the old turn count would not', async () => {
+    // trio runs the references on requests 1, 4 and 7 of a turn. Keyed by session alone, the new message would be request 3 of
+    // the old turn, which runs nothing. Keyed by turn, it is request 1 of a new turn and runs them.
     const c = await startMoa('m3');
-    await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    await request(c, { headers: SESSION, body: moaBody('claude-moa-trio', [user('plan X')]) });
+    await request(c, { headers: SESSION, body: moaBody('claude-moa-trio', [user('plan X'), toolUse('t1'), toolResult('t1')]) });
     const before = c.fake.requests.length;
     const messages = [user('plan X'), toolUse('t1'), toolResult('t1'), { role: 'assistant', content: [{ type: 'text', text: 'done' }] }, user('second question')];
-    const res = await request(c, { body: moaBody('claude-moa-duo', messages) });
+    const res = await request(c, { headers: SESSION, body: moaBody('claude-moa-trio', messages) });
     expect(res.status).toBe(200);
     expect(c.fake.requests.slice(before).filter(isRef)).toHaveLength(2);
     expect(c.fake.requests.length - before).toBe(3);
@@ -339,7 +350,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(listed.json).toEqual({ data: [{ id: 'claude-x' }] });
   });
 
-  it('(9) the moa section is validated: a preset needs a reference and an aggregator, names are [a-z0-9-], default_preset must name a preset, references must name a defined profile; an unknown fanout means user_turn', () => {
+  it('(9) the moa section is validated: a preset needs a reference and an aggregator, names are [a-z0-9-], references must name a defined profile, and a field the section does not know (default_preset) is refused; an unknown fanout means user_turn', () => {
     counter++;
     const load = (moa) => loadProfile(writeProfile(join(tmp.dir, `schema-${counter}-${Math.random().toString(36).slice(2)}`), { moa }).env).profile;
     const single = (extra) => ({ presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' }, ...extra } } });
@@ -348,14 +359,13 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(sometimes.moa.presets.duo.fanout).toBe('user_turn');
     expect(sometimes.moa.presets.duo.enabled).toBe(true);
     expect(load(single({ fanout: 'every_n:4' })).moa.presets.duo.fanout).toBe('every_n:4');
-    expect(load({ default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a', profile: 'acme' }], aggregator: { model: 'agg' } } } }).moa.default_preset).toBe('duo');
+    expect(() => load({ default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } })).toThrow(/moa/);
     expect(load(undefined).moa.presets).toEqual({});
 
     const bad = [
       { presets: { duo: { reference_models: [], aggregator: { model: 'agg' } } } },
       { presets: { duo: { reference_models: [{ model: 'ref-a' }] } } },
       { presets: { 'Duo!': { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } },
-      { default_preset: 'nope', presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } },
       { presets: { duo: { reference_models: [{ model: 'ref-a', profile: 'ghost' }], aggregator: { model: 'agg' } } } },
     ];
     for (const moa of bad) expect(() => load(moa), JSON.stringify(moa)).toThrow(/moa|ghost/);
@@ -379,7 +389,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
           models: model,
           stateDir: join(dir, 'state'),
           proxy: { clientToken: 'none' },
-          moa: { default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }], aggregator: { model: 'agg' } } } },
+          moa: { presets: { duo: { reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }], aggregator: { model: 'agg' } } } },
         },
         other: { baseUrl: other.url, apiKey: { file: otherKey }, models: model, stateDir: join(dir, 'state-other') },
       },
@@ -402,7 +412,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
 
   it('(11) omc moa list data: every preset with its enabled flag, the default marked, OMC_MOA shown, and the billing warning', () => {
     counter++;
-    const { env } = writeProfile(join(tmp.dir, `list-${counter}`), { moa: { default_preset: 'duo', presets: PRESETS } });
+    const { env } = writeProfile(join(tmp.dir, `list-${counter}`), { moa: { presets: PRESETS } });
     const { profile } = loadProfile(env);
     const on = describePresets(profile, { OMC_MOA: '1' });
     expect(on.enabled).toBe(true);
@@ -431,7 +441,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
           models: model,
           stateDir: join(dir, 'state'),
           proxy: { clientToken: 'none' },
-          moa: { default_preset: 'duo', presets: PRESETS },
+          moa: { presets: PRESETS },
         },
       },
     };
@@ -506,7 +516,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
           models: model,
           stateDir: join(dir, 'state'),
           proxy: { clientToken: 'none' },
-          moa: { default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }], aggregator: { model: 'agg' } } } },
+          moa: { presets: { duo: { reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }], aggregator: { model: 'agg' } } } },
         },
         other: { baseUrl: other.url, apiKey: { file: otherKey }, models: model, stateDir: join(dir, 'state-other') },
       },
@@ -548,11 +558,64 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(advice).not.toContain('session-b');
   });
 
-  it('(16) without a session header nothing is shared: two requests with the same opening text each run their references', async () => {
+  it('(15b) one session, a subagent and its parent: each gets the advice of its own agent id, and the parent never reads the subagent advice', async () => {
+    const c = await startMoa('m15b');
+    let tag = 'parent';
+    tagAnswers(c.fake, () => tag);
+    const parent = { 'x-claude-code-session-id': 'session-a' };
+    const subagent = { ...parent, 'x-claude-code-agent-id': 'subagent-7' };
+    await request(c, { headers: parent, body: moaBody('claude-moa-duo', [user('continue')]) });
+    tag = 'subagent';
+    await request(c, { headers: subagent, body: moaBody('claude-moa-duo', [user('continue')]) });
+
+    const toolRound = [user('continue'), toolUse('t1'), toolResult('t1')];
+    await request(c, { headers: parent, body: moaBody('claude-moa-duo', toolRound) });
+    const parentAdvice = c.fake.requests.at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(parentAdvice).toContain('answer from ref-a for parent');
+    expect(parentAdvice).not.toContain('for subagent');
+
+    await request(c, { headers: subagent, body: moaBody('claude-moa-duo', toolRound) });
+    const subagentAdvice = c.fake.requests.at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(subagentAdvice).toContain('answer from ref-a for subagent');
+    expect(subagentAdvice).not.toContain('for parent');
+  });
+
+  it('(15c) one session, two presets with the same opening text: each preset tool_result request gets the advice of its own preset', async () => {
+    const c = await startMoa('m15c');
+    let tag = 'duo';
+    tagAnswers(c.fake, () => tag);
+    await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', [user('continue')]) });
+    tag = 'trio';
+    await request(c, { headers: SESSION, body: moaBody('claude-moa-trio', [user('continue')]) });
+
+    const toolRound = [user('continue'), toolUse('t1'), toolResult('t1')];
+    await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', toolRound) });
+    const duoAdvice = c.fake.requests.at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(duoAdvice).toContain('for duo');
+    expect(duoAdvice).not.toContain('for trio');
+
+    await request(c, { headers: SESSION, body: moaBody('claude-moa-trio', toolRound) });
+    const trioAdvice = c.fake.requests.at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(trioAdvice).toContain('for trio');
+    expect(trioAdvice).not.toContain('for duo');
+  });
+
+  it('(16) without a session header nothing is shared: a tool_result request does not read the advice of another conversation with the same opening text', async () => {
     const c = await startMoa('m16');
+    let conversation = 'A';
+    tagAnswers(c.fake, () => `conversation ${conversation}`);
     await request(c, { body: moaBody('claude-moa-duo', [user('continue')]) });
+    conversation = 'B';
     await request(c, { body: moaBody('claude-moa-duo', [user('continue')]) });
     expect(c.fake.requests.filter(isRef)).toHaveLength(4);
+
+    const before = c.fake.requests.length;
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('continue'), toolUse('t1'), toolResult('t1')]) });
+    expect(res.status).toBe(200);
+    expect(c.fake.requests.length - before).toBe(1);
+    const agg = c.fake.requests.at(-1).json;
+    expect(JSON.stringify(agg.messages)).not.toContain('<moa-advice>');
+    expect(JSON.stringify(agg.messages)).not.toContain('conversation B');
   });
 
   it('(17) the docs name the switch, the claude-moa- ids, the preset fields and omc moa list', () => {

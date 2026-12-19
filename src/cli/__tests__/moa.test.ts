@@ -24,7 +24,7 @@ describe('omc moa list', () => {
       apiKey: { file: join(dir, 'key') },
       models: { opus: { id: 'opus-model' }, sonnet: { id: 'sonnet-model' } },
       stateDir: join(dir, 'state'),
-      moa: { default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } },
+      moa: { presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } },
     };
     writeFileSync(file, JSON.stringify({ defaultProfile: 'acme', profiles: { acme: profile } }));
     savedProfiles = process.env.OMC_PROVIDER_PROFILES_FILE;
@@ -45,11 +45,11 @@ describe('omc moa list', () => {
     process.exitCode = undefined;
   });
 
-  it('lists the presets with their references, aggregator and default, and says OMC_MOA is off', () => {
+  it('lists the presets with their references, aggregator and fanout, and says OMC_MOA is off', () => {
     moaCommand(['list']);
     const text = written.join('');
     expect(text).toContain('OMC_MOA: disabled');
-    expect(text).toContain('claude-moa-duo (default)  references: ref-a  aggregator: agg  fanout: user_turn');
+    expect(text).toContain('claude-moa-duo  references: ref-a  aggregator: agg  fanout: user_turn');
     expect(text).toContain('warning: Each request to a moa preset is billed by the aggregator provider');
   });
 
@@ -58,7 +58,7 @@ describe('omc moa list', () => {
     const listing = JSON.parse(written.join(''));
     expect(listing.enabled).toBe(false);
     expect(listing.presets).toEqual([
-      { name: 'duo', enabled: true, default: true, references: ['ref-a'], aggregator: 'agg', fanout: 'user_turn' },
+      { name: 'duo', enabled: true, references: ['ref-a'], aggregator: 'agg', fanout: 'user_turn' },
     ]);
   });
 
@@ -110,7 +110,7 @@ describe('omc moa list in a bundle', () => {
           apiKey: { file: join(dir, 'key') },
           models: { opus: { id: 'opus-model' }, sonnet: { id: 'sonnet-model' } },
           stateDir: join(dir, 'state'),
-          moa: { default_preset: 'duo', presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } },
+          moa: { presets: { duo: { reference_models: [{ model: 'ref-a' }], aggregator: { model: 'agg' } } } },
         },
       },
     }));
@@ -121,6 +121,6 @@ describe('omc moa list in a bundle', () => {
       timeout: 20_000,
     });
 
-    expect(output).toContain('claude-moa-duo (default)');
+    expect(output).toContain('claude-moa-duo  references: ref-a');
   });
 });

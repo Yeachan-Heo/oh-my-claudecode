@@ -268,6 +268,58 @@ describe("escalate: stale re-escalation", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("a stale raise that reaches no platform is undone: the entry keeps its severity and count, and a later run raises it again", async () => {
+    delete process.env.OMC_WEBHOOK;
+    writeConfig({ routes: { high: ["inbox", "webhook"] } });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const raisedAt = new Date(Date.now() - 5 * HOUR_MS).toISOString();
+    writeStore(file, [
+      {
+        id: "esc-quiet",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "quiet",
+        created_at: raisedAt,
+        last_escalated_at: raisedAt,
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+
+    const changes = await esc.reescalateStale(file);
+
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ from: "MEDIUM", to: "HIGH", delivered: false });
+    expect(readStore(file)[0]).toMatchObject({ severity: "MEDIUM", reescalation_count: 0, last_escalated_at: raisedAt });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    process.env.OMC_WEBHOOK = "1";
+    expect(await esc.reescalateStale(file)).toMatchObject([{ from: "MEDIUM", to: "HIGH", delivered: true }]);
+    expect(readStore(file)[0]).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("omc escalate says whether the notification was sent, not sent, or has no platform in its route", async () => {
+    writeConfig({ routes: { critical: ["inbox", "webhook"], medium: ["inbox"] } });
+    const { cli } = await load();
+
+    expect(await run(cli, ["-s", "critical", "build red"])).toBe(0);
+    expect(logged.join("\n")).toContain("Sent to webhook.");
+
+    logged = [];
+    delete process.env.OMC_WEBHOOK;
+    expect(await run(cli, ["-s", "critical", "build red again"])).toBe(0);
+    expect(logged.join("\n")).toContain("Not sent");
+    expect(logged.join("\n")).not.toContain("Sent to");
+
+    logged = [];
+    expect(await run(cli, ["-s", "medium", "inbox only"])).toBe(0);
+    expect(logged.join("\n")).toContain("the route has no platform");
+  });
+
   it("an acknowledged old entry is left alone and sends nothing", async () => {
     writeConfig({ routes: { high: ["inbox", "webhook"] } });
     const { esc, cli } = await load();

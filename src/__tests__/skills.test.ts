@@ -283,6 +283,8 @@ describe('Builtin Skills', () => {
       const body = readBody();
       expect(body).not.toContain('octo:');
       expect(body).not.toContain('OCTOPUS_');
+      // claude-octopus workflow names; neither is a skill, command or agent in this tree.
+      expect(body).not.toMatch(/`(debate|council)`/);
     });
   });
 
