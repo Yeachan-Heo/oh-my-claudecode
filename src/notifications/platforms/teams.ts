@@ -7,14 +7,25 @@
  * OMC_TEAMS_REQUIRE_MENTION (default 1: group messages count only when the bot is mentioned).
  * A conversation reference (service URL, conversation id, last activity id) is kept in a local file when a message
  * arrives, so a notification can be sent to that conversation. An approval request is an Adaptive Card whose submit
- * actions come back as the decision words. GET /health answers ok.
+ * actions come back as the decision words. GET /health answers ok. With OMC_CHANNEL_MEDIA=1 the attachments of an
+ * activity are saved and classified the same way as WhatsApp Cloud media (inbound-media.ts).
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
+import {
+  ATTACHMENT_DOWNLOAD_TIMEOUT_MS,
+  AttachmentTooLargeError,
+  channelMediaEnabled,
+  INBOUND_MAX_FILES,
+  mediaLimitBytes,
+  messageText,
+  renderInboundParts,
+  type InboundFile,
+} from "../inbound-media.js";
 import { BOT_FRAMEWORK_KEYS_URL, BotKeys, verifyBotToken } from "./teams-auth.js";
 import { serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
 import type { PlatformAdapter } from "./registry.js";
@@ -101,6 +112,7 @@ export interface TeamsActivity {
   replyToId?: unknown;
   /** The data of an Adaptive Card submit action. */
   value?: { omcDecision?: unknown };
+  attachments?: Array<{ contentType?: unknown; contentUrl?: unknown; name?: unknown; content?: unknown }>;
 }
 
 function requireString(value: unknown, what: string): string {
@@ -113,15 +125,22 @@ function decisionWord(value: unknown): "approve" | "deny" | null {
   return value === "approve" || value === "deny" ? value : null;
 }
 
+/** Files of an activity that were saved: their count, and the part each one left in the text (see inbound-media.ts). */
+export interface TeamsAttachmentResult {
+  fileCount: number;
+  parts: readonly string[];
+}
+
 /**
  * The inbound message of one verified activity, or null when the activity is not for the bot (other types, the bot's
- * own messages, group messages without a mention, messages without text). Throws when the activity is malformed or
- * belongs to another tenant.
+ * own messages, group messages without a mention, messages with neither text nor saved attachments). Throws when the
+ * activity is malformed or belongs to another tenant.
  */
 export function normalizeTeamsActivity(
   activity: TeamsActivity,
   tenantId: string,
   requireMention = true,
+  attachments: TeamsAttachmentResult = { fileCount: 0, parts: [] },
 ): { message: InboundMessage; reference: TeamsReference } | null {
   if (activity.type !== "message") return null;
   const tenant = activity.channelData?.tenant?.id ?? activity.conversation?.tenantId;
@@ -141,7 +160,8 @@ export function normalizeTeamsActivity(
     );
     if (!mentioned) return null;
   }
-  const text = decision ?? (typeof activity.text === "string" ? activity.text.replace(/<at>[^<]*<\/at>/g, "").trim() : "");
+  const typed = decision ?? (typeof activity.text === "string" ? activity.text.replace(/<at>[^<]*<\/at>/g, "").trim() : "");
+  const text = messageText(typed, attachments.fileCount, attachments.parts);
   if (text === "") return null;
   const replyTo = typeof activity.replyToId === "string" && activity.replyToId !== "" ? activity.replyToId : undefined;
   const aadObjectId = typeof activity.from?.aadObjectId === "string" && activity.from.aadObjectId !== "" ? activity.from.aadObjectId : fromId;
@@ -161,6 +181,77 @@ export function normalizeTeamsActivity(
   };
 }
 
+/**
+ * Where the attachments of an activity are saved. The bot token is sent only to the service URL's host, never to a link
+ * that the activity names elsewhere.
+ */
+export interface TeamsAttachmentOptions {
+  inboxDir: string;
+  botToken?: { get(): Promise<string> };
+  fetchImpl?: typeof fetch;
+}
+
+const FILE_DOWNLOAD_INFO = "application/vnd.microsoft.teams.file.download.info";
+
+/** The URL when it is an https URL, or null: attachments are fetched over https only. */
+function httpsUrl(value: unknown): URL | null {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Inline images, PDFs and audio are saved; other content types (cards, HTML) are not files. */
+function isSavedContentType(contentType: string): boolean {
+  return contentType.startsWith("image/") || contentType.startsWith("audio/") || contentType === "application/pdf";
+}
+
+/** The inbox folder of one activity: its id with every character outside letters, digits, dash and underscore replaced. */
+function teamsFolderName(activity: TeamsActivity): string {
+  return typeof activity.id === "string" && activity.id !== "" ? activity.id.replace(/[^A-Za-z0-9_-]/g, "_") : "activity";
+}
+
+/**
+ * The files of an activity: shared files (download info, no token) and inline images, PDFs and audio. The bot token is
+ * sent with a download only when its link is on the activity's service host.
+ */
+function teamsInboundFiles(activity: TeamsActivity, options: TeamsAttachmentOptions): InboundFile[] {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const service = httpsUrl(activity.serviceUrl);
+  const files: InboundFile[] = [];
+  for (const attachment of activity.attachments ?? []) {
+    if (files.length === INBOUND_MAX_FILES) break;
+    const contentType = typeof attachment.contentType === "string" ? attachment.contentType : "";
+    const name = typeof attachment.name === "string" && attachment.name !== "" ? attachment.name : "attachment";
+    let source: URL | null = null;
+    if (contentType === FILE_DOWNLOAD_INFO) {
+      source = httpsUrl((attachment.content as { downloadUrl?: unknown } | undefined)?.downloadUrl);
+    } else if (isSavedContentType(contentType)) {
+      source = httpsUrl(attachment.contentUrl);
+    }
+    if (source === null) continue;
+    const url = source;
+    const withToken = contentType !== FILE_DOWNLOAD_INFO && service !== null && url.host === service.host;
+    files.push({
+      name,
+      mime: contentType === FILE_DOWNLOAD_INFO ? undefined : contentType,
+      async download(dest, maxBytes) {
+        const headers: Record<string, string> = {};
+        if (withToken && options.botToken) headers.Authorization = `Bearer ${await options.botToken.get()}`;
+        const response = await fetchImpl(url.href, { headers, signal: AbortSignal.timeout(ATTACHMENT_DOWNLOAD_TIMEOUT_MS) });
+        if (!response.ok) throw new Error(`attachment download failed: HTTP ${response.status}`);
+        const bytes = Buffer.from(await response.arrayBuffer());
+        if (bytes.length > maxBytes) throw new AttachmentTooLargeError();
+        writeFileSync(dest, bytes, { mode: 0o600 });
+      },
+    });
+  }
+  return files;
+}
+
 export interface TeamsRouteOptions {
   appId: string;
   tenantId: string;
@@ -168,6 +259,8 @@ export interface TeamsRouteOptions {
   store: TeamsReferenceStore;
   now?: () => number;
   requireMention?: boolean;
+  /** Saves attachments when OMC_CHANNEL_MEDIA=1; without it, an activity's attachments are ignored. */
+  attachments?: TeamsAttachmentOptions;
 }
 
 /**
@@ -175,7 +268,7 @@ export interface TeamsRouteOptions {
  * activity's service URL. The conversation reference is stored before the message is handed on.
  */
 export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
-  const { appId, tenantId, keys, store, now, requireMention = true } = options;
+  const { appId, tenantId, keys, store, now, requireMention = true, attachments } = options;
   return {
     path: TEAMS_PATH,
     health: true,
@@ -190,8 +283,20 @@ export function teamsRoute(options: TeamsRouteOptions): WebhookRoute {
         return false;
       }
     },
-    parse(body) {
-      const inbound = normalizeTeamsActivity(JSON.parse(body) as TeamsActivity, tenantId, requireMention);
+    async parse(body) {
+      const activity = JSON.parse(body) as TeamsActivity;
+      const files = attachments && channelMediaEnabled() ? teamsInboundFiles(activity, attachments) : [];
+      // The activity is checked before any file is fetched: a message that is not for the bot fetches nothing.
+      if (normalizeTeamsActivity(activity, tenantId, requireMention, { fileCount: files.length, parts: [] }) === null) return [];
+      const parts =
+        attachments && files.length > 0
+          ? await renderInboundParts(files, {
+              inboxDir: join(attachments.inboxDir, teamsFolderName(activity)),
+              maxBytes: mediaLimitBytes(undefined),
+              transcribe: async (audioPath) => (await import("../channel-audio.js")).transcribeChannelAudio(audioPath),
+            })
+          : [];
+      const inbound = normalizeTeamsActivity(activity, tenantId, requireMention, { fileCount: files.length, parts });
       if (!inbound) return [];
       store.remember(inbound.message.chat, inbound.reference);
       return [inbound.message];
@@ -367,6 +472,7 @@ export const teamsAdapter: PlatformAdapter = {
           keys: new BotKeys(BOT_FRAMEWORK_KEYS_URL),
           store: teamsReferenceStore(),
           requireMention: settings.requireMention,
+          attachments: { inboxDir: getGlobalOmcStatePath("notify", "teams-inbox"), botToken: botTokenFor(settings, fetch) ?? undefined },
         }),
         host: settings.host,
         port: settings.port,
