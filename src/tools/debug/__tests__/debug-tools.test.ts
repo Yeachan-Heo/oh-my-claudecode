@@ -6,9 +6,9 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { debugTool } from '../tool.js';
-import { shutdownDebugSessions } from '../session.js';
+import { currentSession, shutdownDebugSessions } from '../session.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
 import { FAKE_ADAPTER } from './fake-dap-adapter.js';
 
@@ -48,6 +48,21 @@ function sentCommands(command: string): Array<Record<string, unknown> | null> {
   return requests()
     .filter((entry) => entry.command === command)
     .map((entry) => entry.arguments);
+}
+
+/** The pid of the adapter of the current session; -1 when there is none. */
+function adapterPid(): number {
+  const client = currentSession()?.client as unknown as { child: { pid?: number } } | undefined;
+  return client?.child.pid ?? -1;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 beforeAll(() => {
@@ -153,11 +168,37 @@ describe('debug tool lifecycle', () => {
     await call({ action: 'terminate' });
   }, 30_000);
 
-  it('shuts the adapter down when the server stops', async () => {
+  it('shuts the adapter process down when the server stops', async () => {
     await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const pid = adapterPid();
+    expect(pid).toBeGreaterThan(0);
     await shutdownDebugSessions();
+    await vi.waitFor(() => expect(processAlive(pid)).toBe(false));
     const listed = await call({ action: 'sessions' });
     expect(text(listed)).toContain('No debug sessions.');
+  }, 30_000);
+
+  it('says to launch first when no session is active', async () => {
+    const result = await call({ action: 'threads' });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('Launch first.');
+  });
+
+  it('reports a breakpoint the adapter did not verify, with its message', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 99 });
+    expect(set.isError).toBeFalsy();
+    expect(text(set)).toContain('line 99: not verified (no code at line)');
+    await call({ action: 'remove_breakpoint', file: 'prog.py', line: 99 });
+    await call({ action: 'terminate' });
+  }, 30_000);
+
+  it('refuses a breakpoint condition when the adapter does not support conditional breakpoints', async () => {
+    await call({ action: 'launch', program: 'prog.py', cwd: project, adapter: 'fake' });
+    const set = await call({ action: 'set_breakpoint', file: 'prog.py', line: 3, condition: 'x > 1' });
+    expect(set.isError).toBe(true);
+    expect(text(set)).toContain('supportsConditionalBreakpoints');
+    await call({ action: 'terminate' });
   }, 30_000);
 });
 

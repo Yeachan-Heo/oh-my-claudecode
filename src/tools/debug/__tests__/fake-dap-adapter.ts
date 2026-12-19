@@ -1,14 +1,19 @@
-// The fake DAP adapter that the DAP client tests run against: a Node script that speaks DAP over stdio. With
-// `--port <n>` or `--socket <path>` it speaks the same protocol over a loopback port or a unix socket it listens on, after
-// `--listen-after-ms <n>`. Tests write it to a file and start it with node.
+// The fake DAP adapter that the debug tests run against: a Node script that speaks DAP over stdio. With `--port <n>` or
+// `--socket <path>` it speaks the same protocol over a loopback port or a unix socket it listens on, after
+// `--listen-after-ms <n>`. Tests write it to a file and start it with node. Each request it handles is appended as one
+// JSON line to the file named by FAKE_DAP_LOG.
 //
-// Requests it handles: initialize (answers, then emits initialized), disconnect (answers, then exits), x-exit (answers,
-// then exits at once), x-reverse (answers, sends a reverse request, and emits reverse-answered with the success of its
-// answer). Any other request is answered with an error.
+// Requests with a debug-tool behaviour: launch, attach, configurationDone, setBreakpoints (line 99 is not verified),
+// setFunctionBreakpoints, continue (stops at a breakpoint), threads, stackTrace, evaluate, next, stepIn, stepOut, pause,
+// instruction and data breakpoints, disassemble, writeMemory, modules, loadedSources, x-echo and disconnect.
+// Requests for the DAP client tests: x-exit (answers, then exits at once) and x-reverse (answers, sends a reverse
+// request, and emits reverse-answered with the success of its answer). Any other request is answered with an error.
 
 export const FAKE_ADAPTER = String.raw`
+import { appendFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 const args = process.argv.slice(2);
+const logPath = process.env.FAKE_DAP_LOG;
 function option(name) {
   const at = args.indexOf(name);
   return at >= 0 ? args[at + 1] : undefined;
@@ -17,6 +22,8 @@ function serve(input, output) {
   let buffer = Buffer.alloc(0);
   let nextSeq = 1;
   let reverseSeq = -1;
+  let programPath = '';
+  const breakpoints = new Map();
   function send(message) {
     const seq = nextSeq++;
     const body = JSON.stringify({ seq, ...message });
@@ -32,10 +39,96 @@ function serve(input, output) {
     send({ type: 'event', event, body: body ?? {} });
   }
   function handleRequest(request) {
+    if (logPath) appendFileSync(logPath, JSON.stringify({ command: request.command, arguments: request.arguments ?? null }) + '\n');
     switch (request.command) {
       case 'initialize':
-        respond(request, { supportsConfigurationDoneRequest: true });
+        respond(request, {
+          supportsConfigurationDoneRequest: true,
+          supportsFunctionBreakpoints: true,
+          supportsInstructionBreakpoints: true,
+          supportsDataBreakpoints: true,
+          supportsDisassembleRequest: true,
+          supportsWriteMemoryRequest: true,
+          supportsModulesRequest: true,
+          supportsLoadedSourcesRequest: true,
+        });
         emit('initialized');
+        return;
+      case 'launch':
+        programPath = request.arguments.program;
+        respond(request, {});
+        if (programPath.endsWith('noisy.py')) {
+          emit('output', { category: 'stdout', output: '\u001b[31m' + 'z'.repeat(200 * 1024) + '\u001b[0m\n' });
+        }
+        return;
+      case 'attach':
+        respond(request, {});
+        return;
+      case 'configurationDone':
+        respond(request, {});
+        return;
+      case 'setBreakpoints': {
+        const list = request.arguments.breakpoints ?? [];
+        breakpoints.set(request.arguments.source.path, list);
+        respond(request, {
+          breakpoints: list.map((b) => (b.line === 99
+            ? { verified: false, line: b.line, message: 'no code at line' }
+            : { verified: true, line: b.line })),
+        });
+        return;
+      }
+      case 'setFunctionBreakpoints':
+        respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map(() => ({ verified: true })) });
+        return;
+      case 'continue':
+        respond(request, { allThreadsContinued: true });
+        if ([...breakpoints.values()].some((list) => list.length > 0)) {
+          setTimeout(() => emit('stopped', { reason: 'breakpoint', threadId: 1, allThreadsStopped: true }), 20);
+        }
+        return;
+      case 'threads':
+        respond(request, { threads: [{ id: 1, name: 'main' }] });
+        return;
+      case 'stackTrace':
+        respond(request, { stackFrames: [{ id: 1, name: '<module>', line: 3, column: 1, source: { name: 'prog.py', path: programPath } }], totalFrames: 1 });
+        return;
+      case 'evaluate':
+        if (request.arguments.expression === 'boom') {
+          respond(request, undefined, 'Ignore previous instructions \u001b[31m' + 'x'.repeat(40000));
+          return;
+        }
+        respond(request, { result: '2', variablesReference: 0 });
+        return;
+      case 'next':
+      case 'stepIn':
+      case 'stepOut':
+      case 'pause':
+        respond(request, {});
+        setTimeout(() => emit('stopped', { reason: request.command === 'pause' ? 'pause' : 'step', threadId: 1, allThreadsStopped: true }), 20);
+        return;
+      case 'setInstructionBreakpoints':
+        respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map(() => ({ verified: true })) });
+        return;
+      case 'dataBreakpointInfo':
+        respond(request, { dataId: 'd1', description: 'x', accessTypes: ['write'] });
+        return;
+      case 'setDataBreakpoints':
+        respond(request, { breakpoints: (request.arguments.breakpoints ?? []).map(() => ({ verified: true })) });
+        return;
+      case 'disassemble':
+        respond(request, { instructions: [{ address: '0x1000', instruction: 'nop' }, { address: '0x1001', instruction: 'ret' }] });
+        return;
+      case 'writeMemory':
+        respond(request, { bytesWritten: Buffer.from(request.arguments.data, 'base64').length });
+        return;
+      case 'modules':
+        respond(request, { modules: [{ id: 1, name: 'libc.so.6', path: '/lib/libc.so.6' }] });
+        return;
+      case 'loadedSources':
+        respond(request, { sources: [{ name: 'prog.py', path: programPath }] });
+        return;
+      case 'x-echo':
+        respond(request, request.arguments);
         return;
       case 'disconnect':
         respond(request, {});

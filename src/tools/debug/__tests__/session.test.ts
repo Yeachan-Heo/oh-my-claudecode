@@ -176,6 +176,15 @@ describe('debug session', () => {
     expect(session.client.isClosed).toBe(true);
   });
 
+  it('closes the adapter when the process exits, for a server with no shutdown hook', async () => {
+    const before = new Set(process.listeners('exit'));
+    const session = await DebugSession.open(spec);
+    const added = process.listeners('exit').filter((listener) => !before.has(listener));
+    expect(added).toHaveLength(1);
+    (added[0] as (code: number) => void)(0);
+    await vi.waitFor(() => expect(session.client.isClosed).toBe(true));
+  });
+
   it('shutdown closes the adapter of the live session', async () => {
     const session = await DebugSession.open(spec);
     setActiveSession(session);
