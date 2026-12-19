@@ -356,11 +356,12 @@ class UnknownProgram(ScanIncomplete):
     may then be a file of the guard in any directory of that PATH, so the files of the guard that do not exist yet there are refused (SHADOWED,
     absent_in), and the rest of the command is not read to its end (UNSCANNED)."""
 
-    def __init__(self, message, search, paths=(), name=None):
+    def __init__(self, message, search, paths=(), name=None, cwd=()):
         super().__init__(message)
         self.search = search
         self.paths = list(paths)   # the files of the guard that do not exist yet, which the name or the path of the word may be (named_by_path)
         self.name = name   # the name of the program when the word is only a name (bare_name): the files of the guard that do not exist yet are shadowed only when one of them has that name (unknown_entries)
+        self.cwd = list(cwd)   # the directories that a cd of the command names: a bare word that the shell runs there or reads as an operand is a file in one of them (windows_literal_entries)
 
 
 class FdWord(str):
@@ -1627,7 +1628,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled, path_assignment):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
-                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece))
+                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece), cwd=named)
                 if cwd_hits and any(c in piece for c in '*?['):   # a glob that `source` or `.` runs is expanded in the working directory of the shell before the PATH is searched: a file of the guard that it matches there is refused as a bare glob is
                     raise UnknownProgram('command sources a glob that the shell expands in its working directory, and a file of the guard that it matches may be there', search_dirs, cwd_hits, name=bare_name(piece))
                 for path in word_files(piece, directories, named):
@@ -1697,8 +1698,9 @@ def literal_parameter_variants(piece, assigned):
         return [piece]
 
 
-def windows_literal_entries(command, env, recovered, search=()):
-    """Keep literal candidates outside the word that interrupted the scan."""
+def windows_literal_entries(command, env, recovered, search=(), cwd=()):
+    """Keep literal candidates outside the word that interrupted the scan. `cwd`: the directories that a cd of the command names, where a bare word
+    is looked up as a file too (an operand of a program, `python audit.py` after `cd DIR`)."""
     tokens = []
 
     def collect(text, depth):
@@ -1760,6 +1762,7 @@ def windows_literal_entries(command, env, recovered, search=()):
     for value in ([path_values] if isinstance(path_values, str) else path_values if isinstance(path_values, (list, tuple)) else []):
         if isinstance(value, str):
             directories.update(dict.fromkeys(d for d in path_entries(value) if os.path.isabs(d)))
+    directories.update(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
     # Check output joins directly: unrelated arguments can consume the entire
     # budget before the script name is reached in the Cartesian product.
     bare = {os.path.normcase(w) for w in words if w and not os.path.dirname(w) and not is_operator(w)}
@@ -1771,6 +1774,10 @@ def windows_literal_entries(command, env, recovered, search=()):
             yield OTHER_PROGRAM, path
             if len(recovered) >= MAX_COMMAND_PROGRAMS:
                 return
+    # Every bare word joined with every PATH directory is yielded whether or not a file of that name exists: a file of the guard that does not exist
+    # yet is refused as a collision after an incomplete scan (the Windows hook collision tests), so its name must stay in the result. The cost is
+    # bounded by the PATH directories times the words and by MAX_COMMAND_PROGRAMS; each name costs one same_file call per guard file on every check
+    # that refuse_program_overwrite makes while the command is unread (log_is_program does not cache that look).
     for word in words:
         if word and not os.path.dirname(word) and not is_operator(word):
             for directory in directories:
@@ -1850,7 +1857,7 @@ def registered_runtime_files():
                 if os.name == 'nt':
                     # An ambiguous stream (e.g. Python -W ignore::Category)
                     # does not make literal script paths elsewhere unknown.
-                    found.extend(windows_literal_entries(scan_text, env, recovered, e.search))
+                    found.extend(windows_literal_entries(scan_text, env, recovered, e.search, e.cwd))
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
                 if os.name == 'nt':
