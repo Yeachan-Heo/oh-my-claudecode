@@ -325,31 +325,26 @@ export async function resolveActivePlanId(cwd: string, explicitPlanId?: string):
 }
 
 /**
- * Record the plan as `plan_id` in the active ultragoal mode state of the session. The Stop hook reads that field to find
- * the plan when several exist (scripts/lib/ultragoal-plan.mjs). Nothing is written without a session id or without an
- * active ultragoal state of that session. The session is OMC_SESSION_ID, else the session of the Claude Code host that runs
- * the Bash command (CLAUDE_CODE_SESSION_ID and its aliases), the id the hooks read from their payload.
+ * Record the plan as `plan_id` in the active ultragoal mode state of a session. The Stop hook reads that field to find the plan
+ * when several exist (scripts/lib/ultragoal-plan.mjs). The sessions are tried in turn: OMC_SESSION_ID, then the session of the
+ * Claude Code host that runs the Bash command (CLAUDE_CODE_SESSION_ID and its aliases, the id the hooks read from their
+ * payload); the first one with an active ultragoal state is recorded. Nothing is written when neither has one. The commands
+ * call it after they succeeded, so a refused command leaves the session's plan_id unchanged.
  */
 export function recordSessionPlanId(cwd: string, planId: string | undefined): void {
-  const sessionId = resolveSessionId({ context: 'cli' }) ?? resolveHostBashSessionId();
-  if (!sessionId) return;
-  const state = readModeState('ultragoal', cwd, sessionId);
-  if (!state?.active) return;
-  // Only a plan directory that exists is recorded. The legacy plan (no id) clears the field, so the Stop hook never reads a
-  // plan that is no longer the one the command worked on.
-  const recorded = planId && existsSync(join(getOmcRoot(cwd), 'ultragoal', 'plans', planId)) ? planId : undefined;
-  if (state.plan_id === recorded) return;
-  writeModeState('ultragoal', { ...state, plan_id: recorded }, cwd, sessionId);
-}
-
-/**
- * resolveActivePlanId that also records the resolved plan in the session's state (see recordSessionPlanId). Only the commands
- * that start or change a plan call it; read-only commands (status, list-plans) call resolveActivePlanId.
- */
-export async function resolveSessionPlanId(cwd: string, explicitPlanId?: string): Promise<string | undefined> {
-  const planId = await resolveActivePlanId(cwd, explicitPlanId);
-  recordSessionPlanId(cwd, planId);
-  return planId;
+  for (const sessionId of [resolveSessionId({ context: 'cli' }), resolveHostBashSessionId()]) {
+    if (!sessionId) continue;
+    const state = readModeState('ultragoal', cwd, sessionId);
+    if (!state?.active) continue;
+    // Only a plan directory that exists is recorded. The legacy plan (no id) clears the field, so the Stop hook never reads a
+    // plan that is no longer the one the command worked on.
+    const recorded = planId && existsSync(join(getOmcRoot(cwd), 'ultragoal', 'plans', planId)) ? planId : undefined;
+    if (state.plan_id === recorded) return;
+    if (!writeModeState('ultragoal', { ...state, plan_id: recorded }, cwd, sessionId)) {
+      console.warn(`[ultragoal] could not record plan_id ${recorded ?? '(none)'} in the state of session ${sessionId}; the Stop hook keeps the previous plan.`);
+    }
+    return;
+  }
 }
 
 function makePlanId(brief: string, now: Date): string {

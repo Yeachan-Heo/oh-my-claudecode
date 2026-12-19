@@ -28,6 +28,8 @@ export const EXTRAGOAL_EXIT = Object.freeze({
 const MAX_ROUNDS = 3;
 // The whole prompt (role and input) passed to the provider as one argument; Linux limits one argument to 131 072 bytes.
 const PROMPT_BYTES = 100_000;
+// The end of the provider's stderr printed when its run fails: enough for the reason, not a whole log.
+const PROVIDER_STDERR_TAIL = 2_000;
 const SAME_FAMILY_PROVIDER = 'claude';
 // Providers whose read-only mode is wired in run-provider-advisor.js.
 const READONLY_PROVIDERS: readonly string[] = ['codex', 'gemini'];
@@ -263,13 +265,24 @@ function judge(parsed: ParsedAnswer, validation: CitationValidation, stale: bool
   return { status: 'ok', code: EXTRAGOAL_EXIT.APPROVED, concerns };
 }
 
-function readProviderAnswer(artifact: string | null): string {
-  if (!artifact) return '';
+// The provider's own run, from the sidecar the advisor script writes next to the artifact for the gate (OMC_ASK_ARTIFACT_JSON=1).
+interface ProviderRun {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+}
+
+function readProviderRun(artifact: string | null): ProviderRun | null {
+  if (!artifact) return null;
   try {
-    const sidecar = JSON.parse(readFileSync(artifact.replace(/\.md$/, '.json'), 'utf8')) as { stdout?: unknown };
-    return typeof sidecar.stdout === 'string' ? sidecar.stdout : '';
+    const sidecar = JSON.parse(readFileSync(artifact.replace(/\.md$/, '.json'), 'utf8')) as { stdout?: unknown; stderr?: unknown; exitCode?: unknown };
+    return {
+      stdout: typeof sidecar.stdout === 'string' ? sidecar.stdout : '',
+      stderr: typeof sidecar.stderr === 'string' ? sidecar.stderr : '',
+      exitCode: typeof sidecar.exitCode === 'number' ? sidecar.exitCode : null,
+    };
   } catch {
-    return '';
+    return null;
   }
 }
 
@@ -379,12 +392,15 @@ function runReview(args: readonly string[]): number {
     { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, env: { ...process.env, OMC_ASK_ARTIFACT_JSON: '1' }, timeout: ASK_TIMEOUT_MS },
   );
   const artifact = (ask.stdout ?? '').split('\n').map((line) => line.trim()).filter((line) => line.endsWith('.md')).at(-1) ?? null;
-  if (!artifact) {
-    // The reason the provider gave is on its stderr; without it a config problem and a bad answer look the same.
-    const reason = ask.error ? ask.error.message : `exit status ${ask.status ?? ask.signal}`;
-    process.stderr.write(`[extragoal] provider ${provider} produced no answer (${reason}).\n${ask.stderr ?? ''}`);
+  const run = readProviderRun(artifact);
+  // A failed run is explained even when the advisor wrote an artifact (auth, quota or model errors): the reason the provider
+  // gave is on its stderr; without it a config problem and a bad answer look the same.
+  if (!run || ask.status !== 0 || run.exitCode !== 0 || run.stdout.trim() === '') {
+    const reason = ask.error ? ask.error.message : `exit status ${run?.exitCode ?? ask.status ?? ask.signal}`;
+    const providerStderr = (run?.stderr ?? '').slice(-PROVIDER_STDERR_TAIL);
+    process.stderr.write(`[extragoal] provider ${provider} produced no answer (${reason}).\n${ask.stderr ?? ''}${providerStderr}`);
   }
-  const answer = readProviderAnswer(artifact);
+  const answer = run?.stdout ?? '';
 
   // Any change of the diff while the reviewer ran (a file written by the reviewer, a new commit) makes the verdict stale.
   const stale = advisorInput.compareDiffHash({ base: root, diffBase: mergeBase, startHash, startHead: built.meta.head });

@@ -120,14 +120,17 @@ ceiling is opt-in: unset means no ceiling, and so does `0`.
   latest review event of the plan and no later row resumed the work
   (`goal_started`, `goal_resumed`, `goal_retried`, `goal_completed`,
   `goal_added`, `goal_review_blocked`, `aggregate_completed`,
-  `steering_accepted`). `goal_failed` and `goal_blocked` do not end the release.
+  `steering_accepted` other than `annotate_ledger`). `goal_failed` and `goal_blocked` do not end the release; a note
+  (`steer --kind annotate_ledger`) changes no goal, so it does not either.
   The release needs `OMC_JEV_STOP_PROGRESS=1`, like the other progress releases;
   without it the Stop block is unchanged.
 - **Several plans**: the hook reads the plan named by `plan_id` in the session
-  state. The CLI records it under `OMC_SESSION_ID`, or else under
-  `CLAUDE_CODE_SESSION_ID`, the session id Claude Code sets in Bash commands. Without
-  either, the hook reads the legacy directory, which holds no plan, so these
-  releases do not apply; pass `--plan-id` to keep the plans apart. The plan's own
+  state. The CLI records it in the first of `OMC_SESSION_ID` and
+  `CLAUDE_CODE_SESSION_ID` (the session id Claude Code sets in Bash commands) that
+  has an active ultragoal state, after a command succeeded; a refused command leaves
+  `plan_id` unchanged. Without either, the hook reads the legacy directory, which
+  holds no plan, so these releases do not apply; pass `--plan-id` to keep the plans
+  apart. The plan's own
   `resolved` verdict and the superseded-goal filter of the Stop judgement apply
   with `OMC_JEV_STOP_PROGRESS=1` or when the state names a plan.
 

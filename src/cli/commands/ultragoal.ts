@@ -19,7 +19,6 @@ import {
   resolveActivePlanId,
   recordSessionPlanId,
   recordUserBlocker,
-  resolveSessionPlanId,
   startNextUltragoal,
   steerUltragoal,
   summarizeUltragoalPlan,
@@ -278,8 +277,9 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       const objective = readValue(rest, '--objective');
       if (!title?.trim()) throw new UltragoalError('Missing --title.');
       if (!objective?.trim()) throw new UltragoalError('Missing --objective.');
-      const planId = await resolveSessionPlanId(cwd, readValue(rest, '--plan-id'));
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const result = await addUltragoalGoal(cwd, { title, objective, evidence: readValue(rest, '--evidence'), planId });
+      recordSessionPlanId(cwd, planId);
       if (json) printJson({ ok: true, plan: result.plan, addedGoal: result.goal, summary: summarizeUltragoalPlan(result.plan) });
       else {
         console.log(`ultragoal added goal: ${result.goal.id}`);
@@ -298,8 +298,9 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       if (!objective?.trim()) throw new UltragoalError('Missing --objective.');
       if (!evidence?.trim()) throw new UltragoalError('Missing --evidence.');
       const claudeGoal = await parseClaudeGoalJson(readValue(rest, '--claude-goal-json'));
-      const planId = await resolveSessionPlanId(cwd, readValue(rest, '--plan-id'));
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const result = await recordFinalReviewBlockers(cwd, { goalId, title, objective, evidence, claudeGoal, planId });
+      recordSessionPlanId(cwd, planId);
       if (json) printJson({ ok: true, plan: result.plan, blockedGoal: result.blockedGoal, addedGoal: result.addedGoal, summary: summarizeUltragoalPlan(result.plan) });
       else {
         console.log(`ultragoal final review blockers recorded: ${result.blockedGoal.id} -> review_blocked; added ${result.addedGoal.id}`);
@@ -313,8 +314,9 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       const evidence = readValue(rest, '--evidence');
       if (!goalId) throw new UltragoalError('Missing --goal-id.');
       if (!evidence?.trim()) throw new UltragoalError('Missing --evidence.');
-      const planId = await resolveSessionPlanId(cwd, readValue(rest, '--plan-id'));
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const result = await recordUserBlocker(cwd, { goalId, evidence, planId });
+      recordSessionPlanId(cwd, planId);
       if (json) printJson({ ok: true, plan: result.plan, blockedGoal: result.goal, summary: summarizeUltragoalPlan(result.plan) });
       else {
         console.log(`ultragoal user blocker recorded: ${result.goal.id} stays ${result.goal.status}`);
@@ -326,8 +328,9 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
     if (command === 'classify-blocker') {
       const classification = readValue(rest, '--classification') ?? '';
       const evidence = readValue(rest, '--evidence');
-      const planId = await resolveSessionPlanId(cwd, readValue(rest, '--plan-id'));
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const result = await classifyBlocker(cwd, { classification, evidence, planId });
+      recordSessionPlanId(cwd, planId);
       if (json) printJson({ ok: true, goal: result.goal, classification, summary: summarizeUltragoalPlan(result.plan) });
       else {
         console.log(`ultragoal blocker classified: ${result.goal.id} ${classification}`);
@@ -340,7 +343,7 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
     }
 
     if (command === 'steer') {
-      const planId = await resolveSessionPlanId(cwd, readValue(rest, '--plan-id'));
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const kind = readValue(rest, '--kind') ?? '';
       const orderValue = readValue(rest, '--order');
       const result = await steerUltragoal(cwd, {
@@ -354,6 +357,8 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
         rationale: readValue(rest, '--rationale'),
         planId,
       });
+      // A refused steer changes nothing, so it does not change the plan the session works on.
+      if (result.accepted) recordSessionPlanId(cwd, planId);
       if (json) printJson({ ok: result.accepted, accepted: result.accepted, reasons: result.reasons, addedGoal: result.goal, plan: result.plan, summary: summarizeUltragoalPlan(result.plan) });
       else if (result.accepted) {
         console.log(`ultragoal steer accepted: ${kind}${result.goal ? ` -> ${result.goal.id}` : ''}`);
@@ -366,10 +371,11 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
     }
 
     if (command === 'complete' || command === 'complete-goals' || command === 'next' || command === 'start-next') {
-      const planId = await resolveSessionPlanId(cwd, readValue(rest, '--plan-id'));
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const goalId = positionalText(rest);
       if (goalId.split(/\s+/).filter(Boolean).length > 1) throw new UltragoalError('Expected at most one positional ultragoal id.');
       const result = await startNextUltragoal(cwd, { retryFailed: hasFlag(rest, '--retry-failed'), goalId: goalId || undefined, planId });
+      recordSessionPlanId(cwd, planId);
       if (!result.goal) {
         if (json) printJson({ ok: true, done: result.done, summary: summarizeUltragoalPlan(result.plan) });
         else console.log(result.done ? 'ultragoal: all goals complete' : 'ultragoal: no pending goals (use --retry-failed to retry failed goals)');
@@ -389,9 +395,10 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       const evidence = readValue(rest, '--evidence');
       const claudeGoal = await parseClaudeGoalJson(readValue(rest, '--claude-goal-json'));
       const qualityGate = await readJsonInput(readValue(rest, '--quality-gate-json'));
-      const planId = await resolveSessionPlanId(cwd, readValue(rest, '--plan-id'));
+      const planId = await resolveActivePlanId(cwd, readValue(rest, '--plan-id'));
       const strict = hasFlag(rest, '--strict');
       const plan = await checkpointUltragoal(cwd, { goalId, status, evidence, claudeGoal, qualityGate, planId, strict });
+      recordSessionPlanId(cwd, planId);
       if (json) printJson({ ok: true, plan, summary: summarizeUltragoalPlan(plan) });
       else {
         const goal = plan.goals.find((candidate: UltragoalItem) => candidate.id === goalId);

@@ -23,7 +23,8 @@ export const STALE_CLASSIFICATION_EVENTS = new Set([
 ]);
 
 // Ledger events after which a review round refused at the blocker ceiling no longer closes the turn: the work resumes.
-// goal_failed and goal_blocked do not end it; they are the checkpoints the refusal names.
+// goal_failed and goal_blocked do not end it; they are the checkpoints the refusal names. A steering_accepted row of the kind
+// annotate_ledger is a note and resumes nothing (the same rule as countLedgerGoalStateChanges in persistent-mode.mjs).
 const RESUMING_AFTER_CAPPED_REFUSAL = new Set([
   "goal_started",
   "goal_resumed",
@@ -94,6 +95,7 @@ export function isCappedReviewRefusalCurrent(planDir) {
     }
     if (!entry || typeof entry !== "object") continue;
     if (entry.event === "final_review_failed") capped = entry.capped === true;
+    else if (entry.event === "steering_accepted" && entry.steeringKind === "annotate_ledger") continue;
     else if (RESUMING_AFTER_CAPPED_REFUSAL.has(entry.event)) capped = false;
   }
   return capped;

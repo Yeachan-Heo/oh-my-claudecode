@@ -58,8 +58,12 @@ const MARKER_RESERVE = 64;
 // OMC state under the worktree is never part of a task's diff: the gate writes its round records under .omc/state and the
 // provider answers under .omc/artifacts while a review is running, and those writes must not make the diff hash stale or
 // enter the reviewed input. Other .omc paths (committed project skills under .omc/skills) stay in the diff.
+// The diff covers the whole repository, as `git diff` always has, whatever directory the base is: the pathspecs are anchored
+// at the top (`:/`, `:(top)`), so a base in a subdirectory neither narrows the diff nor misses the repository's own .omc/state.
+// The untracked files stay limited to the base directory (`.`), with the exclusions relative to it.
 const OMC_STATE_EXCLUDE = [':(exclude).omc/state', ':(exclude).omc/artifacts'];
-const OMC_STATE_PATHS = ['.omc/state', '.omc/artifacts'];
+const DIFF_PATHSPEC = [':/', ':(top,exclude).omc/state', ':(top,exclude).omc/artifacts'];
+const OMC_STATE_PATHS = [':(top).omc/state', ':(top).omc/artifacts'];
 // The diff text is parsed by prefix, so it must not depend on the user's git configuration (external diff tools, colour,
 // textconv, mnemonicPrefix or noprefix). Every `git diff` of the review passes these flags.
 // A rename is shown as a deletion and an addition with their lines (--no-renames), so a file moved without a change is reviewed.
@@ -176,7 +180,9 @@ function diffHeaderName(line) {
   return header ? gitPathName(header[2]).replace(/^b\//, '') : '';
 }
 
-// Parsing the output of `git diff <base>`: returns [{ file, deleted, binary, hunks: [{ header, newStart, lines: [{sign, text}] }] }].
+// Parsing the output of `git diff <base>`: returns [{ file, deleted, binary, header, hunks: [{ header, newStart, lines: [{sign, text}] }] }].
+// `header` holds the rows before the first hunk (the `diff --git` row and the mode, new file and index rows): the whole content of a
+// file without hunks, such as a mode-only change or an empty file.
 // The `+++` headers are recognised only outside a hunk (a diff row `+++ ...` as the content of an added line does not
 // replace the file name and does not vanish from the hunk), and lines starting with `\` (the no-newline marker) are
 // skipped entirely: no number, no entry in shown.
@@ -187,12 +193,13 @@ function parseDiff(text) {
   for (const line of String(text).split('\n')) {
     // The header names the file too, so a deletion (`+++ /dev/null`) and a rename without hunks keep their name.
     if (line.startsWith('diff --git ')) {
-      current = { file: diffHeaderName(line), deleted: false, binary: false, hunks: [] };
+      current = { file: diffHeaderName(line), deleted: false, binary: false, header: [line], hunks: [] };
       files.push(current);
       hunk = null;
       continue;
     }
     if (!current) continue;
+    if (hunk === null && !line.startsWith('@@ ')) current.header.push(line);
     // A quoted name carries its a/ or b/ prefix inside the quotes, so the prefix is removed after the unquoting.
     if (hunk === null && line.startsWith('--- ') && line !== '--- /dev/null' && !current.file) { current.file = gitPathName(line.slice(4)).replace(/^a\//, ''); continue; }
     if (hunk === null && line.startsWith('+++ b/')) { current.file = gitPathName(line.slice(6)); continue; }
@@ -308,8 +315,8 @@ function buildInput({ env, question, planSection, context, token }) {
   const git = (args) => spawnSync('git', ['-C', base, ...args], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   const gitOk = (result) => result && result.status === 0 ? String(result.stdout || '') : null;
   const head = base ? gitOk(git(['rev-parse', 'HEAD']))?.trim() || null : null;
-  const statText = base ? gitOk(git([...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--stat', '--', '.', ...OMC_STATE_EXCLUDE])) : null;
-  const diffText = base ? gitOk(git([...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', '.', ...OMC_STATE_EXCLUDE])) : null;
+  const statText = base ? gitOk(git([...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--stat', '--', ...DIFF_PATHSPEC])) : null;
+  const diffText = base ? gitOk(git([...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', ...DIFF_PATHSPEC])) : null;
   const untracked = base ? (gitOk(git(['ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE])) || '').split('\n').filter(Boolean) : [];
   // Fixed sections: context, plan, question (fields; materials trimmed to head plus tail).
   const sections = [];
@@ -358,10 +365,9 @@ function buildInput({ env, question, planSection, context, token }) {
     }
     for (const wp of parseDiff(diffText)) {
       if (wp.binary) { skippedDiff.push(`${wp.file} (binary)`); continue; }
-      // A file without hunks (mode-only change, pure rename, empty new file) has no lines the reviewer can cite; its header
-      // rows are not embedded, so it is reported as omitted and the gate refuses.
-      if (wp.hunks.length === 0) { skippedDiff.push(`${wp.file} (no hunks: a mode-only change or an empty file; header not embedded)`); continue; }
-      const embedded = embedDiffFile(wp, Infinity);
+      // A file without hunks (a mode-only change or an empty file) has no numbered lines; its header rows are embedded as they are,
+      // so the reviewer sees the change and the gate does not refuse it.
+      const embedded = wp.hunks.length === 0 ? { lines: wp.header, shownNumbers: [], trimmed: false } : embedDiffFile(wp, Infinity);
       const block = embedded.lines.join('\n');
       if (wp.deleted) {
         if (block.length + 48 > left) { skippedDiff.push(`${wp.file} (input budget exhausted)`); continue; }
@@ -517,7 +523,7 @@ function redactPatterns(text) {
 // worktree or on a git failure.
 function collectTaskDiff(base, diffBase = 'HEAD') {
   if (!base) return { ok: false, text: '' };
-  const g = spawnSync('git', ['-C', base, ...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
+  const g = spawnSync('git', ['-C', base, ...GIT_DIFF_CONFIG, 'diff', ...GIT_DIFF_FORMAT, diffBase, '--', ...DIFF_PATHSPEC], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });
   if (!g || g.status !== 0) return { ok: false, text: '' };
   let text = String(g.stdout || '');
   const ls = spawnSync('git', ['-C', base, 'ls-files', '--others', '--exclude-standard', '--', '.', ...OMC_STATE_EXCLUDE], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 });

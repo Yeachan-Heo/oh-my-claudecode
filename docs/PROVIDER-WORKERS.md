@@ -360,7 +360,9 @@ Exit codes: 0 delivered, 1 error of `claude` or an answer without the JSON resul
 
 `omc extragoal review --base <branch> --provider <codex|gemini>` judges a finished branch against its merge-base. A reviewer from another model family runs in a fresh read-only session (`omc ask <provider> --read-only`). The command builds the input itself, with the `final` profile of the advisor (`GO` or `STOP`, the control token, and `file:line` citations that must point at shown lines). The verdict is read from the captured stdout of the provider, not from the Markdown artifact.
 
-Rounds: round 1 plus at most two re-sign rounds. Rounds 2 and 3 need `--dispositions <file.json>` with a `fixed` commit or a `rebutted` text for every earlier concern. The state is kept under `.omc/state/extragoal/<branch>.json`; `omc extragoal status` prints it.
+Rounds: round 1 plus at most two re-sign rounds. Rounds 2 and 3 need `--dispositions <file.json>` with a `fixed` commit or a `rebutted` text for every earlier concern. The state is kept under `.omc/state/extragoal/<repo hash>/<branch>-<name>.json`, one file per repository and branch; `omc extragoal status` prints it.
+
+The gate runs `omc ask` with `OMC_ASK_ARTIFACT_JSON=1`. The advisor script then writes the provider's own run next to the Markdown artifact, as `<same name>.json` with `provider`, `exitCode`, `stdout` and `stderr`; the gate reads the verdict from its `stdout` and prints the end of its `stderr` when the run fails. A plain `omc ask` writes no such file.
 
 | Exit | Meaning |
 |---|---|
