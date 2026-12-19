@@ -32,6 +32,7 @@ import { renderThinking } from "./elements/thinking.js";
 import { renderSession } from "./elements/session.js";
 import { renderTokenUsage } from "./elements/token-usage.js";
 import { renderEnterpriseCost } from "./elements/enterprise-cost.js";
+import { renderCostForecast } from "./elements/cost-forecast.js";
 import { renderPromptTime } from "./elements/prompt-time.js";
 import { renderAutopilot } from "./elements/autopilot.js";
 import { renderCwd } from "./elements/cwd.js";
@@ -454,6 +455,11 @@ export async function render(
       hudLabels,
     );
     if (tokenUsage) rendered.set("tokens", tokenUsage);
+  }
+
+  if (context.costForecast) {
+    const costForecast = renderCostForecast(context.costForecast);
+    if (costForecast) rendered.set("costForecast", costForecast);
   }
 
   if (enabledElements.ralph && context.ralph) {
