@@ -171,6 +171,16 @@ describe("recordUtterance without OMC_VOICE_REC_CMD", () => {
     );
   });
 
+  it("caps the ffmpeg fallback at the same 30 seconds as rec", async () => {
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    writeExe("ffmpeg", `printf '%s\\n' "$@" > "${join(dir, "ffmpeg-argv")}"`);
+
+    await recordUtterance(join(dir, "a.wav"), { env: { PATH: bin }, platform: "linux" });
+
+    const args = readFileSync(join(dir, "ffmpeg-argv"), "utf8").split("\n");
+    expect(args).toEqual(expect.arrayContaining(["-t", "30"]));
+  });
+
   it("names the missing recorder on a platform without a default one", async () => {
     await expect(recordUtterance(join(dir, "a.wav"), { env: { PATH: bin }, platform: "win32" })).rejects.toThrow(
       "no recorder on win32",
