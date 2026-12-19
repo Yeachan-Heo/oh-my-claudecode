@@ -216,6 +216,7 @@ describe('secret-scan-hint command', () => {
   it('finds the trace files at the top of the repository when the directory is a subdirectory', () => {
     const dir = gitRepo();
     write(dir, '.pre-commit-config.yaml', 'repo: https://github.com/gitleaks/gitleaks\n');
+    write(dir, 'packages/app/.keep', '');
     const run = runHint(join(dir, 'packages', 'app'), ON);
     expect(run.status).toBe(0);
     expect(run.stdout).toBe('');
