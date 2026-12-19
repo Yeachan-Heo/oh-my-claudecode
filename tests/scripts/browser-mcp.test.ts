@@ -6,7 +6,7 @@
  * ~/.claude are never read or written. The live test runs only when CHROME_PATH
  * names a real Chrome or Chromium binary.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
@@ -35,10 +35,13 @@ import {
   startTimeOf,
 } from '../../scripts/lib/browser-session.mjs';
 import { startDialogGuard } from '../../scripts/lib/browser-dialog-guard.mjs';
+import { main as launcherMain, nodeProblem } from '../../scripts/browser-mcp.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT = join(REPO, 'scripts', 'browser-mcp.mjs');
 const NODE_SHEBANG = `#!${process.execPath}\n`;
+// The launcher refuses Node.js below 22 (no npm package, global WebSocket). Tests on older runners check the refusal instead.
+const NODE_22_OR_NEWER = Number.parseInt(process.versions.node, 10) >= 22;
 
 interface Sandbox {
   root: string;
@@ -966,25 +969,22 @@ describe('browser launcher repo and install rules', () => {
       encoding: 'utf8',
       timeout: 60_000,
     });
-    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    const output = `${result.stdout}${result.stderr}`;
+    // Below Node.js 22 enable refuses and registers nothing; see the Node.js below 22 cases.
+    expect(result.status, output).toBe(NODE_22_OR_NEWER ? 0 : 1);
     const calls: string[][] = readLines(join(sb.root, 'claude-calls.log')).map((line) => JSON.parse(line));
     const add = calls.find((call) => call[1] === 'add');
+    if (!NODE_22_OR_NEWER) {
+      expect(add).toBeUndefined();
+      expect(output).toContain('Node.js 22');
+      return;
+    }
     expect(add?.slice(0, 7)).toEqual(['mcp', 'add', '--scope', 'user', 'omc-browser', '--', 'node']);
     expect(add?.[8]).toBe('run');
-    // Node.js 22 has a global WebSocket, so the guard needs no package there; below 22 it needs ws and enable says so.
-    const notice = `${result.stdout}${result.stderr}`;
-    if (typeof globalThis.WebSocket === 'function') expect(notice).not.toContain('is not installed here');
-    else expect(notice).toContain('npm package ws is not installed here');
+    expect(output).not.toContain('npm package');
   }, 60_000);
 
-  it('enable prints no package notice when the launcher runs from a checkout where ws resolves', () => {
-    const sb = makeSandbox({ chrome: true });
-    const result = launcher(sb, ['enable']);
-    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
-    expect(`${result.stdout}${result.stderr}`).not.toContain('is not installed here');
-  });
-
-  it('the dialog guard imports without packages and names the missing ws package when it starts', () => {
+  it('the dialog guard imports without packages and names Node.js 22 when the global WebSocket is missing', () => {
     const imported = runWithoutPackages('browser-dialog-guard.mjs', '');
     expect(imported.status, `${imported.stdout}${imported.stderr}`).toBe(0);
     const result = runWithoutPackages(
@@ -992,7 +992,7 @@ describe('browser launcher repo and install rules', () => {
       'Object.defineProperty(globalThis, "WebSocket", { value: undefined, configurable: true });\nawait m.startDialogGuard({ wsUrl: "ws://127.0.0.1:1/devtools/browser/x" });',
     );
     expect(result.status).not.toBe(0);
-    expect(`${result.stdout}${result.stderr}`).toContain('omc-browser: missing npm package "ws"');
+    expect(`${result.stdout}${result.stderr}`).toContain('WebSocket is not available: the dialog guard needs Node.js 22 or newer');
   }, 60_000);
 
   it('reads a browser profile without any npm package', () => {
@@ -1244,6 +1244,69 @@ setInterval(() => {}, 1000);
   });
 });
 
+// The launcher's Node.js version check, injected through main()'s nodeVersion option. Nothing starts when it refuses.
+describe('browser launcher on Node.js below 22', () => {
+  // Runs `body` with console.error captured; returns its result and the captured text.
+  async function capturingErrors<T>(body: () => Promise<T>): Promise<{ result: T; errors: string }> {
+    const lines: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(' '));
+    });
+    try {
+      return { result: await body(), errors: lines.join('\n') };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it('nodeProblem names Node.js 22 for 20 and 21 and passes 22 and later', () => {
+    expect(nodeProblem('20.11.0')).toContain('Node.js 22');
+    expect(nodeProblem('21.7.3')).toContain('Node.js 22');
+    expect(nodeProblem('22.0.0')).toBeNull();
+    expect(nodeProblem('24.1.0')).toBeNull();
+  });
+
+  it('enable refuses and registers no server', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const { result, errors } = await capturingErrors(() =>
+      launcherMain(['enable'], { env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0' }));
+    expect(result).toBe(1);
+    expect(errors).toContain('Node.js 22');
+    expect(readLines(join(sb.root, 'claude-calls.log'))).toHaveLength(0);
+  });
+
+  it('run refuses before it starts Chrome or npx', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const { result, errors } = await capturingErrors(() =>
+      launcherMain(['run'], { env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0' }));
+    expect(result).toBe(1);
+    expect(errors).toContain('Node.js 22');
+    expect(existsSync(join(sb.root, 'chrome-starts.log'))).toBe(false);
+    expect(readdirSync(sb.root).some((name) => name.startsWith('npx-'))).toBe(false);
+  });
+
+  it('doctor reports the Node.js version as a failure', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const lines: string[] = [];
+    const code = await launcherMain(['doctor'], {
+      env: sandboxEnv(sb),
+      cwd: sb.root,
+      nodeVersion: '20.11.0',
+      out: (line: string) => lines.push(line),
+    });
+    expect(code).toBe(1);
+    expect(lines.some((line) => line.startsWith('fail node:') && line.includes('Node.js 22'))).toBe(true);
+  });
+
+  it('disable still runs, so a server registered before the upgrade can be removed', async () => {
+    const sb = makeSandbox({ chrome: true });
+    writeFileSync(join(sb.root, 'claude-registry.json'), JSON.stringify(['omc-browser']));
+    const code = await launcherMain(['disable'], { env: sandboxEnv(sb), cwd: sb.root, nodeVersion: '20.11.0' });
+    expect(code).toBe(0);
+    expect(readLines(join(sb.root, 'claude-calls.log'))).toEqual([JSON.stringify(['mcp', 'remove', '--scope', 'user', 'omc-browser'])]);
+  });
+});
+
 describe('browser skill', () => {
   it('runs the launcher through CLAUDE_PLUGIN_ROOT, as the other plugin skills do', () => {
     const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
@@ -1254,8 +1317,9 @@ describe('browser skill', () => {
 
   it('needs no npm package on Node.js 22 and does not ask a plugin user to install ws', () => {
     const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
+    expect(skill).toContain('Node.js 22 or newer');
+    expect(skill).not.toMatch(/`ws`/);
     expect(skill).not.toMatch(/Install `ws`/);
-    expect(skill).toMatch(/Node\.js 22/);
   });
 });
 
