@@ -241,6 +241,96 @@ describe('archive_read on a zip archive', () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// ZIP64 records and the agreement of local headers with the central directory.
+// ---------------------------------------------------------------------------
+
+describe('archive_read on zip archives: ZIP64 records and local headers', () => {
+  it('lists an archive whose end record is ZIP64', async () => {
+    const zip64 = writeArchive(
+      'zip64-end.zip',
+      buildZip(
+        [
+          { name: 'a.txt', data: 'alpha\n' },
+          { name: 'dir/b.txt', data: 'gamma\n', method: 8 },
+        ],
+        { zip64: true },
+      ),
+    );
+    const listing = await readTool({ path: zip64 });
+    expect(listing.isError).toBe(false);
+    expect(listing.text).toContain('a.txt');
+    expect(listing.text).toContain('dir/');
+    const content = await readTool({ path: zip64, entry: 'dir/b.txt' });
+    expect(content.isError).toBe(false);
+    expect(content.text).toContain('gamma');
+  });
+
+  it('reads an entry whose sizes sit in its ZIP64 extra field', async () => {
+    const extra = writeArchive(
+      'zip64-extra.zip',
+      buildZip([{ name: 'big-ish.txt', data: 'sizes in extra\n', method: 8, zip64Sizes: true }]),
+    );
+    const result = await readTool({ path: extra, entry: 'big-ish.txt' });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain('sizes in extra');
+  });
+
+  it('refuses an entry whose central method differs from its local header', async () => {
+    const mismatch = writeArchive(
+      'method-mismatch.zip',
+      buildZip([{ name: 'x.txt', data: 'plain text here', method: 0, centralMethod: 8 }]),
+    );
+    const result = await readTool({ path: mismatch, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match/);
+  });
+
+  it('refuses an entry whose local name differs from the central directory', async () => {
+    const renamed = writeArchive('name-mismatch.zip', buildZip([{ name: 'x.txt', localName: 'y.txt', data: 'z\n' }]));
+    const result = await readTool({ path: renamed, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match/);
+  });
+
+  it('refuses a zip entry whose central size is over the per-entry limit', async () => {
+    const claimed = writeArchive('claimed-over-limit.zip', buildZip([{ name: 'x.txt', data: 'x', centralSize: 17 * 1024 * 1024 }]));
+    const result = await readTool({ path: claimed, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/per-entry limit/);
+  });
+
+  it('stops a deflated zip entry that expands past the per-entry limit when both headers claim a small size', async () => {
+    const bomb = writeArchive('deflate-bomb.zip', buildZip([
+      { name: 'x.txt', data: '\0'.repeat(17 * 1024 * 1024), method: 8, centralSize: 1024, localSize: 1024 },
+    ]));
+    const result = await readTool({ path: bomb, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/per-entry limit/);
+  }, 60_000);
+
+  it('refuses an entry whose local CRC differs from the central directory', async () => {
+    const crcBad = writeArchive('crc-mismatch.zip', buildZip([{ name: 'x.txt', data: 'z\n', localCrc: 0x12345678 }]));
+    const result = await readTool({ path: crcBad, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match/);
+  });
+
+  it('refuses an entry whose central uncompressed size is false', async () => {
+    const fake = writeArchive('fake-size.zip', buildZip([{ name: 'x.txt', data: 'hello world', centralSize: 99 }]));
+    const result = await readTool({ path: fake, entry: 'x.txt' });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/does not match/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Paging: offset and limit page through text lines and listing entries; a page ends at 32 KB and names the offset to
+// continue from.
+// ---------------------------------------------------------------------------
+
+const pad = (n: number): string => String(n).padStart(4, '0');
+
 describe('archive_read arguments', () => {
   const zip = writeArchive('arguments.zip', buildZip([{ name: 'a.txt', data: 'a\n' }]));
 
@@ -251,5 +341,69 @@ describe('archive_read arguments', () => {
     const path = await archiveRead.handler({ path: 42 } as never);
     expect(path.isError).toBe(true);
     expect(path.content[0].text).toMatch(/Invalid arguments/);
+  });
+});
+
+describe('archive_read paging', () => {
+  const longLines = Array.from({ length: 1200 }, (_, index) => `line ${pad(index + 1)} ${'x'.repeat(90)}`).join('\n');
+  const longText = writeArchive('paged-text.zip', buildZip([{ name: 'long.txt', data: `${longLines}\n`, method: 8 }]));
+
+  it('returns at most 32 KB of a 100 KB text file and the offset to continue from', async () => {
+    expect(Buffer.byteLength(longLines)).toBeGreaterThan(100 * 1024);
+    const result = await readTool({ path: longText, entry: 'long.txt' });
+    expect(result.isError).toBe(false);
+    expect(Buffer.byteLength(result.text)).toBeLessThanOrEqual(32 * 1024);
+    expect(result.text).toContain(`line ${pad(1)} `);
+    expect(result.text).not.toContain(`line ${pad(1200)} `);
+    expect(result.text).toMatch(/next offset \d+/);
+  });
+
+  it('continues from the offset without repeating a line', async () => {
+    const first = await readTool({ path: longText, entry: 'long.txt' });
+    const next = Number(/next offset (\d+)/.exec(first.text)?.[1]);
+    expect(next).toBeGreaterThan(0);
+    const second = await readTool({ path: longText, entry: 'long.txt', offset: next });
+    expect(second.isError).toBe(false);
+    expect(second.text).toContain(`line ${pad(next + 1)} `);
+    expect(second.text).not.toContain(`line ${pad(next)} `);
+  });
+
+  it('returns exactly limit lines when limit is given', async () => {
+    const result = await readTool({ path: longText, entry: 'long.txt', limit: 3, offset: 10 });
+    expect(result.text).toContain(`line ${pad(11)} `);
+    expect(result.text).toContain(`line ${pad(13)} `);
+    expect(result.text).not.toContain(`line ${pad(14)} `);
+    expect(result.text).toContain('next offset 13');
+  });
+
+  it('cuts one line longer than a page and continues from the line after it', async () => {
+    const wide = writeArchive(
+      'paged-wide-line.zip',
+      buildZip([{ name: 'wide.txt', data: `${'y'.repeat(100 * 1024)}\nsecond line\n` }]),
+    );
+    const first = await readTool({ path: wide, entry: 'wide.txt' });
+    expect(Buffer.byteLength(first.text)).toBeLessThanOrEqual(32 * 1024);
+    expect(first.text).toMatch(/bytes cut/);
+    const second = await readTool({ path: wide, entry: 'wide.txt', offset: 1 });
+    expect(second.text).toContain('second line');
+    expect(second.text).not.toContain('yyyy');
+  });
+
+  it('pages a long directory listing with limit and offset', async () => {
+    const names = Array.from({ length: 3000 }, (_, index) => ({
+      name: `entry-${pad(index)}-${'n'.repeat(50)}.txt`,
+    }));
+    const wide = writeArchive('paged-listing.zip', buildZip(names));
+    const first = await readTool({ path: wide });
+    expect(Buffer.byteLength(first.text)).toBeLessThanOrEqual(32 * 1024);
+    const next = Number(/next offset (\d+)/.exec(first.text)?.[1]);
+    expect(next).toBeGreaterThan(0);
+    const second = await readTool({ path: wide, offset: next });
+    expect(second.text).toContain(`entry-${pad(next)}-`);
+    expect(second.text).not.toContain(`entry-${pad(next - 1)}-`);
+
+    const limited = await readTool({ path: wide, limit: 5 });
+    expect(limited.text.split('\n').filter((line) => line.includes('entry-'))).toHaveLength(5);
+    expect(limited.text).toContain('next offset 5');
   });
 });
