@@ -454,17 +454,20 @@ function skipWrapper(tokens, at, name, spec) {
   return { index: i + (spec.skip ?? 0), replace };
 }
 
+// The assignments (NAME=v) and the keywords (if, then, do, !...) that stand before a command word. They repeat: `! A=1 git` is read as `A=1 git`.
+function skipPrefix(tokens, index) {
+  let start;
+  do {
+    start = index;
+    while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] ?? '')) index += 1;
+    while (['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(tokens[index])) index += 1;
+  } while (index !== start);
+  return index;
+}
+
 // The default {} is always a replace string: under xargs, a word with it is the input.
 function commandStart(tokens) {
-  let index = 0;
-  while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] ?? '')) index += 1;
-  while (
-    ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'].includes(
-      tokens[index],
-    )
-  ) {
-    index += 1;
-  }
+  let index = skipPrefix(tokens, 0);
 
   let xargs = false;
   let wrapped = false; // a wrapper ran before the command: under xargs its operands can be the input, so the command it runs is not known
@@ -478,9 +481,9 @@ function commandStart(tokens) {
     if (executable === 'git' || executable === 'git.exe')
       return { executable: 'git', index, xargs, text, replace };
 
-    // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`.
+    // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`, `{ A=1 git push; }`.
     if (executable === '{') {
-      index += 1;
+      index = skipPrefix(tokens, index + 1);
       continue;
     }
 
