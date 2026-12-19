@@ -11,12 +11,8 @@ import { findLatestCheckpointForRestore, restorePreCompactCheckpoint } from '../
 import { preparePreCompactCheckpointRestore } from '../../../scripts/lib/precompact-restore.mjs';
 import * as contextTextWriters from '../../../scripts/lib/context-text-sanitize.mjs';
 
-// Counts each load of the ultragoal module: the module must not be loaded on a PreCompact with OMC_PRECOMPACT_MODES off.
+// Counts each load of the ultragoal module (see the last test).
 const artifactsLoads = vi.hoisted(() => vi.fn());
-vi.mock('../../ultragoal/artifacts.js', async (importOriginal) => {
-  artifactsLoads();
-  return importOriginal();
-});
 
 function makePreCompactInput(project: string, sessionId: string): PreCompactInput {
   return {
@@ -173,12 +169,19 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
   it('does not load the ultragoal module on a PreCompact with OMC_PRECOMPACT_MODES unset', async () => {
     vi.stubEnv('OMC_PRECOMPACT_MODES', undefined);
     artifactsLoads.mockClear();
-    // A fresh copy of the hook module: its imports run again, so a static import of the ultragoal module shows up as a load.
+    // A fresh copy of the hook module, and a counting mock of the ultragoal module for this import only: a static import of
+    // the ultragoal module in the hook runs the counting factory when the hook is imported, so the count shows it.
     vi.resetModules();
-    const hook = await import('../pre-compact/index.js');
-
-    await hook.processPreCompact(makePreCompactInput(project, 'lazy-load-session'));
-
-    expect(artifactsLoads).not.toHaveBeenCalled();
+    vi.doMock('../../ultragoal/artifacts.js', async (importOriginal) => {
+      artifactsLoads();
+      return importOriginal();
+    });
+    try {
+      const hook = await import('../pre-compact/index.js');
+      await hook.processPreCompact(makePreCompactInput(project, 'lazy-load-session'));
+      expect(artifactsLoads).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('../../ultragoal/artifacts.js');
+    }
   });
 });
