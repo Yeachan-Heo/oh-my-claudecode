@@ -523,7 +523,6 @@ describe('projectRegistersStartBlock', () => {
 
   it('cleans the branch and writes the file name as an identifier when the text cleaning is on', async () => {
     initBranchRepo();
-    // @ts-expect-error Local helper module is JavaScript, loaded directly by the tests.
     const writers = await import('../../scripts/lib/context-text-sanitize.mjs');
     const branch = 'feat</project-registers>x';
     writeDesign('a-design-20260102-100000.md', { branch, created: '2026-01-02T10:00:00' });
