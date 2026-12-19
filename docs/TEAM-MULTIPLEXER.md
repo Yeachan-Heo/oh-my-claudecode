@@ -1,20 +1,64 @@
-# Team Multiplexer Backend (tmux / Herdr)
+# Team Multiplexer Backend (tmux / Herdr / herdr-core)
 
 Team multiplexer selection is the opt-in path for running `omc team` workers on
-[Herdr](https://herdr.dev) — the agent-aware terminal multiplexer — instead of
-tmux. It targets `runtime-v2` team sessions and follows the same provider
+[Herdr](https://herdr.dev) — the agent-aware terminal multiplexer — or the
+headless `herdr-core` backend instead of tmux. It targets `runtime-v2` team sessions and follows the same provider
 model as cmux: one persisted session marker, per-operation provider branches,
 no schema fork.
 
 ## Availability
 
 - **Opt-in / config-gated.** Unset means tmux; there is no behavior change
-  unless `herdr` is selected.
+  unless `herdr` or `herdr-core` is selected.
 - Setting: `team.ops.multiplexer` in the OMC plugin config
   (`~/.config/claude-omc/config.jsonc`), or env `OMC_TEAM_MULTIPLEXER`.
-  Allowed values: `tmux`, `herdr`.
+  Allowed values: `tmux`, `herdr`, `herdr-core`.
 - Herdr binary required for the herdr backend (v0.9.x verified); the headless
   server is auto-started on demand.
+- The `herdr-core` backend requires Bash and the `hc` CLI on `PATH`; it is distinct
+  from the `herdr` CLI used by the Herdr backend.
+
+## Selecting herdr-core
+
+Set the backend in the plugin config:
+
+```json
+{
+  "team": {
+    "ops": {
+      "multiplexer": "herdr-core"
+    }
+  }
+}
+```
+
+Or select it for the current shell before running `omc team`:
+
+```sh
+export OMC_TEAM_MULTIPLEXER=herdr-core
+```
+
+`OMC_TEAM_MULTIPLEXER` overrides the plugin config selection; an explicit
+backend passed by an internal caller takes precedence over the environment.
+With neither set, the default remains `tmux`.
+
+### Headless visibility
+
+`herdr-core` workers run headlessly: starting a team does not open a terminal
+window or automatically attach a user interface. Inspect the running inventory
+with the core CLI:
+
+```sh
+hc ls
+```
+
+Each launch gets a unique `omc.team` label. Workers also carry `omc.worker`.
+OMC does not set the app-specific `herdr.space` or `herdr.tab` labels.
+Use the identifiers returned by `hc ls` when inspecting workers. A missing
+visible window does not by itself mean a worker failed to start; use the CLI
+inventory and `omc team` status to check the team. The Herdr workspace/tab
+mapping and TUI-specific behavior below describe the `herdr` backend, not
+headless `herdr-core` visibility.
 
 ## Mapping
 
