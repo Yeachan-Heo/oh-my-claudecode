@@ -12,7 +12,8 @@
  * Prints the change list on stdout (path, before -> after). Values whose key
  * looks secret-like or whose JSON form is longer than 200 characters are
  * printed as <redacted>. The template takes the OMC_* env keys that are not in
- * its machineEnv list, except secret-named ones (same pattern as the redaction).
+ * its machineEnv list, except secret-named ones (SECRET_ENV_NAME); the skipped
+ * names are printed on stdout.
  *
  * Usage:
  *   node scripts/settings-merge.mjs --settings <file> --output <file> \
@@ -43,8 +44,11 @@ const readJsonFile = (file) => {
 
 const isPlainObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x);
 
-// Names of settings that carry a credential or a webhook URL. Used for stdout redaction and to keep such keys out of the template.
+// Names of settings that may carry a credential or a webhook URL. Used for stdout redaction only; deliberately broad.
 const SECRET_KEY = /key|token|secret|pass|auth|credential|webhook/i;
+// Env names kept out of the template: the name ends in a secret word. Whole-word suffixes only, so
+// OMC_RUN_BUDGET_TOKENS or OMC_REDACT_KEY_SHAPES still reach the template.
+const SECRET_ENV_NAME = /(^|_)(token|key|secret|pass|password|auth|credentials?|webhook(_url)?)$/i;
 
 const hasSecretKey = (value) => {
   if (Array.isArray(value)) return value.some(hasSecretKey);
@@ -138,8 +142,11 @@ if (args.templateOut) {
   const template = readJsonFile(args.template);
   const machineEnv = new Set(template.machineEnv || []);
   const env = {};
+  const skipped = [];
   for (const [key, value] of Object.entries(result.env || {})) {
-    if (/^OMC_/.test(key) && !machineEnv.has(key) && !SECRET_KEY.test(key) && typeof value === 'string') env[key] = value;
+    if (!/^OMC_/.test(key) || machineEnv.has(key) || typeof value !== 'string') continue;
+    if (SECRET_ENV_NAME.test(key)) skipped.push(key);
+    else env[key] = value;
   }
   const modelSettings = {};
   for (const [model, config] of Object.entries(result.modelSettings || {})) {
@@ -149,5 +156,6 @@ if (args.templateOut) {
   if (result.autoCompactWindow !== undefined) next.autoCompactWindow = result.autoCompactWindow;
   else delete next.autoCompactWindow;
   writeAtomically(args.templateOut, JSON.stringify(next, null, 2) + '\n', 0o644);
+  if (skipped.length) console.log(`template: skipped secret-named OMC_* keys: ${skipped.join(', ')}`);
   console.log(`template: ${args.templateOut} (${Object.keys(env).length} OMC_* keys)`);
 }
