@@ -169,11 +169,13 @@ const RAW_OUTPUT_OPEN = '\n## Raw output\n\n```text\n';
 const RAW_OUTPUT_CLOSE = '\n```\n\n## Concise summary\n';
 const EMPTY_RAW_OUTPUT = '(no output)';
 
-// Each sample runs in an empty directory, so the sampled agent cannot read the repository the schema came from.
-// The directory is removed after the answer is read.
+// Each sample runs in a fresh empty git repository, so the sampled agent cannot read the repository the schema
+// came from. codex exec refuses to run outside a git repository, so the sandbox is one. It is removed after the
+// answer is read.
 async function askOnce(askBin, provider, prompt) {
   const sandbox = mkdtempSync(join(tmpdir(), 'tool-prompt-probe-'));
   try {
+    await execFileAsync('git', ['init', '-q'], { cwd: sandbox });
     let stdout;
     try {
       ({ stdout } = await execFileAsync(

@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -96,12 +97,12 @@ SENSITIVE_PATH_PARTS = {
 # CLAUDE_CODE_MAX_OUTPUT_TOKENS. Singular names such as refresh_token still match.
 SENSITIVE_KEY_PATTERN = (
     r"[A-Za-z0-9_.-]*(?:api[_-]?key|authorization|cookie|password|secret|"
-    r"token(?!s\b)|credential|access[_-]?token|refresh[_-]?token|"
+    r"token(?!s)|credential|access[_-]?token|refresh[_-]?token|"
     r"client[_-]?secret)[A-Za-z0-9_.-]*"
 )
 # A sensitive flag in an argument list: `--api-key sk-...`, `--token=...`, or TOML `["--token", "..."]`.
 SENSITIVE_FLAG_VALUE_RE = re.compile(
-    r"(?i)(--[A-Za-z0-9_-]*(?:api[-_]?key|token(?!s\b)|secret|password|credential|cookie)[A-Za-z0-9_-]*)"
+    r"(?i)(--[A-Za-z0-9_-]*(?:api[-_]?key|token(?!s)|secret|password|credential|cookie)[A-Za-z0-9_-]*)"
     r"(=|[\"']?\s*,\s*[\"']?|\s+)([^\"'\s,\]]+)"
 )
 QUOTED_KEY_QUOTED_VALUE_RE = re.compile(
@@ -142,6 +143,11 @@ def resolve_root(agent: str, root: Path | None) -> Path:
         config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "")
         if config_dir:
             return Path(config_dir).expanduser().resolve()
+    if agent == "codex":
+        # Codex reads CODEX_HOME before it falls back to ~/.codex.
+        codex_home = os.environ.get("CODEX_HOME", "")
+        if codex_home:
+            return Path(codex_home).expanduser().resolve()
     return (Path.home() / AGENT_ROOTS[agent]).resolve()
 
 
@@ -321,6 +327,9 @@ def hash_status(sensitive: bool, digest: str | None) -> str:
 
 def write_snapshot(args: argparse.Namespace) -> int:
     root = resolve_root(args.agent, args.root)
+    if not root.exists():
+        # An empty snapshot of a missing root diffs as no change, which would read as "the scenario touched no state".
+        print(f"capture_state: state root {root} does not exist; the snapshot holds no files.", file=sys.stderr)
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -568,6 +577,9 @@ def markdown_for_diff(diff: dict[str, Any]) -> str:
 def write_diff(args: argparse.Namespace) -> int:
     before = load_manifest(args.before)
     after = load_manifest(args.after)
+    for label, manifest in (("before", before), ("after", after)):
+        if manifest.get("root_exists") is False:
+            print(f"capture_state: the {label} snapshot's root {manifest.get('root')} did not exist; the diff shows no state.", file=sys.stderr)
     diff = build_diff(before, after, args.max_diff_lines)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)

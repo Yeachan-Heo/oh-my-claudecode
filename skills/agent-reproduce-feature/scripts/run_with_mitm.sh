@@ -107,6 +107,7 @@ redacted_command="$(
   # `API_KEY=…`, `Secret=…`, etc. would not be redacted on macOS. Use
   # explicit per-letter character classes for the case-insensitive
   # token-name matches; both BSD and GNU sed accept them.
+  # printf %q escapes a space inside a value as "\ ", so a value is a run of non-space characters or escapes.
   printf '%q ' "$@" |
     sed -E \
       -e 's/sk-[A-Za-z0-9_-]{12,}/sk-<redacted>/g' \
@@ -114,7 +115,9 @@ redacted_command="$(
       -e 's/AIza[0-9A-Za-z_-]{20,}/AIza<redacted>/g' \
       -e 's/(ghp|gho|ghu|ghs)_[A-Za-z0-9_]{20,}/gh_<redacted>/g' \
       -e 's/github_pat_[A-Za-z0-9_]{20,}/github_pat_<redacted>/g' \
-      -e 's/([A-Za-z0-9_.-]*([Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll])[A-Za-z0-9_.-]*=)[^[:space:]]+/\1<redacted>/g'
+      -e 's/(--?[A-Za-z0-9_-]*([Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd])[A-Za-z0-9_-]*) +([^[:space:]\\]|\\.)+/\1 <redacted>/g' \
+      -e 's/([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]:\\ ([Bb][Ee][Aa][Rr][Ee][Rr]\\ |[Bb][Aa][Ss][Ii][Cc]\\ |[Tt][Oo][Kk][Ee][Nn]\\ )?)([^[:space:]\\]|\\.)+/\1<redacted>/g' \
+      -e 's/([A-Za-z0-9_.-]*([Aa][Pp][Ii][-_]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll])[A-Za-z0-9_.-]*=)([^[:space:]\\]|\\.)+/\1<redacted>/g'
 )"
 
 {

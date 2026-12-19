@@ -24,7 +24,7 @@ Read one phase document before acting: `references/survey.md` to find and file c
 
 The deliverable of a run is a ledger entry, not a pull request: survey, file candidates, a maintainer approves one, land that one as one PR.
 
-The ledger is a comment on one tracking issue titled `[find-simplifications] candidate ledger` when `gh` is authenticated. Otherwise it is the file `.omc/audit/ledger.md`, which only gets appended to. A maintainer asking for the PR in this session counts as approval; record it first.
+The ledger is a comment on one tracking issue titled `[find-simplifications] candidate ledger` when `gh` is authenticated. Otherwise it is `$root/.omc/audit/ledger.md` (`$root` is `git rev-parse --show-toplevel`). A maintainer asking for the PR in this session counts as approval; record it first as `approved`.
 
 ## Surface boundaries
 
@@ -39,12 +39,12 @@ Some code is reachable without an import from this repository. That surface is r
 
 Run these checks in order and stop at the first failure. The candidate dies there.
 
-1. Calibrate. Search for a symbol you know exists. Zero hits for everything means the search is broken, not that the repository is clean.
+1. Calibrate: search for a known symbol. Zero hits everywhere means a broken search, not a clean repo.
 2. Name every consumer in `src/`, `skills/**/*.md`, `docs/**/*.md`, `src/workflow/registry.ts`, `.claude-plugin/plugin.json`, `hooks/hooks.json`, `tests/` (integration tests included), `tests/fixtures/omc-env-inventory.json`, and `bridge/`. Give each consumer's kind: production, test, docs, registry, or none. A test counts as a consumer.
 3. Own file. If the declaring file still uses the symbol, the fix is at most dropping the `export` keyword. File that only if it matters.
-4. Recency. Run `git log -S '<symbol>' --format='%ad %h %s' --date=short`. A symbol that first appeared less than about 90 days ago is a feature being wired. Drop it silently. An empty result means the pattern matched nothing; do not file a symbol whose age you cannot establish.
+4. Recency. Run `git log -S '<symbol>' --format='%ad %h %s' --date=short`. A symbol younger than about 90 days is a feature being wired: record `dropped-recency`. An empty result means the age is unknown: record `dropped-recency` too.
 5. Wiring. If the symbol was wired once and the wiring disappeared in an unrelated refactor, that is a regression. Hand it to `debug` and file nothing here.
-6. Design docs. Search `docs/` for the symbol. A document that argues for the surface beats your grep.
+6. Design docs: a `docs/` page that argues for the surface beats your grep.
 
 ## Classes that count
 
@@ -58,7 +58,7 @@ Not counted: comments and JSDoc, which this repository keeps; dependency bumps; 
 
 ## Territory and rotation
 
-Survey one slice per run, chosen from the month number modulo 4. If the ledger shows that slice was surveyed in the last three runs, use the lowest-numbered slice that was not.
+Survey one slice per run (month number mod 4). If the ledger shows it surveyed in the last three runs, use the lowest-numbered slice that was not.
 
 | Slice | Territory |
 |---|---|
@@ -71,12 +71,12 @@ A candidate in a directory the team edits every week loses the merge race: file 
 
 ## Ledger
 
-One line per candidate: `id — territory — status — date`. Statuses are `filed`, `landed`, `declined`, `dropped-recency`, and `dropped-consumers`. The id is `slug` of the primary symbol or path, such as `enum-selector`; never derive it from prose.
+One line per candidate: `id — territory — status — date`. Statuses: `filed`, `approved`, `landed`, `declined`, `dropped-own-file`, `dropped-consumers`, `dropped-recency`, `dropped-wiring`, `dropped-design-doc`, `dropped-hidden-consumers`. The id is `slug` of the symbol or path, such as `enum-selector`.
 
 - Append only. Never rewrite, reorder, or prune the ledger. A maintainer removing a line is the only retraction.
-- A `declined` id is a permanent tombstone. Never re-propose it, however good the new evidence looks.
+- The last line for an id is its current status. `declined` is a permanent tombstone whenever it appears: never re-propose it, however good the new evidence looks.
 - Record rejections with the step that killed them. Without that record the next run re-derives the same rejects.
-- If the ledger cannot be read, stop and say so. Surveying without the tombstones can re-propose a declined id.
+- If the ledger cannot be read, stop and say so; without the tombstones a declined id gets re-proposed.
 
 ## Stopping and stop-loss
 

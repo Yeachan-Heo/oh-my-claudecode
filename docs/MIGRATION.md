@@ -273,7 +273,7 @@ locations and descendants of system temp/OS roots are never used as roots.
 
 ### TL;DR
 
-17 workflow names were **removed outright**, not kept as aliases. The public
+17 workflow names were **retired**, not kept as aliases; eleven of them keep a manual stub and the rest are removed. The public
 surface is now four canonical workflows — `plan` → `execute` → `review` →
 `verify` — plus a small set of independent workflows and utilities.
 
@@ -341,7 +341,10 @@ Claude Code native commands:
 
 1. Update any scripts, docs, or prompts that invoke a removed name.
 2. Run `omc setup` (or `/oh-my-claudecode:omc-setup`). The installer prunes the
-   retired skill directories automatically — no manual cleanup needed.
+   retired skill directories that have no stub: `ultrapilot`, `swarm`, `pipeline`,
+   `setup` and `local-build-reminder`. The eleven retired names with a stub are
+   installed again as manual-only stubs. A manual removal of one of them is undone
+   by the next setup run.
 3. If you pinned a removed skill in `.claude/settings.json` or a project
    `CLAUDE.md`, replace it using the table above.
 

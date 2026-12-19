@@ -43,6 +43,7 @@ function mitmproxyStub(): string {
 const REDACT_PROBE = `import json
 import sys
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import llm_dump
 
@@ -77,6 +78,7 @@ print(json.dumps({
 const CAPTURE_PROBE = `import json
 import sys
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import llm_dump
 
@@ -391,6 +393,7 @@ describe("run_with_mitm.sh", () => {
 const KEY_RULES_PROBE = `import json
 import sys
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import capture_state
 import llm_dump
@@ -644,6 +647,7 @@ describe("provider session guard", () => {
 const LLM_REDACT_PROBE = `import json
 import sys
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import llm_dump
 
@@ -671,6 +675,7 @@ print(json.dumps({"url": url, "body": decoded}))
 // capture_state text redaction: credential names are replaced, count settings keep their values.
 const CAPTURE_STATE_REDACT_PROBE = `import sys
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import capture_state
 

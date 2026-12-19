@@ -63,17 +63,19 @@ For a tool description, read [tool-prompts.md](references/tool-prompts.md) first
 node scripts/tool-prompt-probe.mjs --tool <name> --show
 ```
 
-The `--schema` form needs no `dist/`. It runs from the plugin root, so resolve the script through the skill directory, not your project's cwd:
+The `--schema` form needs no `dist/`. Resolve the script, not your cwd. A compacted plugin install leaves `${CLAUDE_SKILL_DIR}` unsubstituted, so the loop also tries the plugin root:
 
 ```bash
-node "${CLAUDE_SKILL_DIR}/../../scripts/tool-prompt-probe.mjs" --schema <file|json> --template <file|text> --name <tool>
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/prompt-craft" "${OMC_PLUGIN_ROOT:-}/skills/prompt-craft"; do [ -f "$H/../../scripts/tool-prompt-probe.mjs" ] && break; H=; done
+node "$H/../../scripts/tool-prompt-probe.mjs" --schema <file|json> --template <file|text> --name <tool>
 ```
 
 - `--tool <name>` reads the live schema and description of a registered tool.
 - `--schema` and `--template` take a file path or inline text. `--template` is the real prompt: the probe keeps its tags and blanks its prose.
 - `--show` prints the schema and the outline and calls no model. Run it before you spend tokens.
 - `--provider <a,b>` names the providers to ask (default `claude`); `omc ask --read-only` accepts only `claude`, `codex` and `gemini`. `--samples <N>` sets the samples per provider (default 3). `--ask-bin <path>` replaces `omc` for the calls.
-- Each sample runs `omc ask <provider> --read-only --prompt` in an empty temporary directory, which is removed afterwards. `omc ask` prints the path of an artifact in `.omc/artifacts/ask/`; the probe reads the answer from that file's `## Raw output` block.
+- Each sample runs `omc ask <provider> --read-only --prompt` in a fresh temporary git repository (`codex exec` refuses to run outside one), removed afterwards. The answer is read from the `## Raw output` block of the artifact `omc ask` prints.
+- The probe runs `omc` through `execFile` without a shell, so it does not run on Windows (`omc.cmd` is not resolved).
 - The sandbox stops a sample from grepping your repository, but a sample can still read absolute paths it knows. State that limit when you report a result.
 
 Reading the report: a real line is `recovered` when one sample writes a line with token Jaccard of at least 0.6 against it. It is `stable` when at least two of three samples do.

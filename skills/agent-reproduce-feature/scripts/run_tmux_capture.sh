@@ -28,6 +28,8 @@ if ! command -v tmux >/dev/null 2>&1; then
   exit 127
 fi
 
+# command.txt holds the argv, which can carry a secret, and the pane holds the terminal content: owner-only files.
+umask 077
 mkdir -p "${out_dir}"
 out_dir="$(cd "${out_dir}" && pwd)"
 
@@ -37,9 +39,19 @@ echo >> "${out_dir}/command.txt"
 
 # The session starts as a shell, remain-on-exit is set while that shell is alive, and the command starts
 # after that. A command that exits within REPRO_TMUX_SETTLE_SECONDS therefore leaves its pane for capture.
+# A running tmux server gives the pane its own environment, not the caller's. The proxy and CA variables that
+# llm_dump needs are therefore passed on the command line, through env, when the caller has them set.
+pane_env=(env)
+for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
+  NODE_EXTRA_CA_CERTS SSL_CERT_FILE REQUESTS_CA_BUNDLE REPRO_CAPTURE_OUT REPRO_CAPTURE_MAX_BODY REPRO_CAPTURE_ALL; do
+  if [[ -n "${!name+x}" ]]; then
+    pane_env+=("${name}=${!name}")
+  fi
+done
+
 tmux new-session -d -s "${session}"
 tmux set-option -w -t "${session}" remain-on-exit on
-tmux respawn-pane -k -t "${session}" "$@"
+tmux respawn-pane -k -t "${session}" "${pane_env[@]}" "$@"
 cleanup() {
   if [[ "${REPRO_TMUX_KEEP_SESSION:-0}" != "1" ]]; then
     tmux kill-session -t "${session}" >/dev/null 2>&1 || true

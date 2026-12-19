@@ -1,13 +1,14 @@
 # Example for repositories that use oh-my-claudecode. It is not run by this repository.
-# Copy it to .github/workflows/ in your own repository, set ANTHROPIC_API_KEY as a
-# repository secret, and install the oh-my-claudecode plugin on the runner.
+# Copy it to .github/workflows/ in your own repository and set ANTHROPIC_API_KEY as a repository secret.
+# Note: the workflow does not install the oh-my-claudecode plugin. Install it on the runner before
+# the model steps, or the /oh-my-claudecode:repo-hygiene prompts run as plain text.
 #
 # Three jobs keep the write token away from the model:
 #   scan    reads the repository, writes findings; no write scope.
 #   fix     the model edits and commits in a checkout; no write scope, no GitHub token.
 #           It exports its commits as patch files.
 #   publish the only job with a write scope. It runs no model and no repository code:
-#           it applies the patch files to a fresh checkout with git am and pushes.
+#           it applies the patch files to a fresh checkout with git am, checks the result and pushes.
 name: repo-hygiene
 
 on:
@@ -23,8 +24,6 @@ jobs:
     # contents: read lets actions/checkout clone a private repository; no write scope.
     permissions:
       contents: read
-    env:
-      WORKDIR: ${{ runner.temp }}/hygiene
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,11 +33,30 @@ jobs:
       - name: Scan phase (read-only, no GitHub credentials)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          WORKDIR: ${{ runner.temp }}/hygiene
         run: |
           set -euo pipefail
           mkdir -p "$WORKDIR"
           claude -p "/oh-my-claudecode:repo-hygiene scan. Work dir: $WORKDIR" --allowedTools "Read" "Grep" "Glob" "Write"
+      - name: Stop when the scan wrote failure.md
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          if [ -f "$WORKDIR/failure.md" ]; then
+            { echo "## Repo hygiene scan failed"; echo; cat "$WORKDIR/failure.md"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+      - name: Show the report-only findings
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          if [ -f "$WORKDIR/report-only.md" ]; then
+            { echo "## Repo hygiene report-only findings"; echo; cat "$WORKDIR/report-only.md"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: hygiene-findings
           path: ${{ runner.temp }}/hygiene/
@@ -51,8 +69,6 @@ jobs:
     # No write scope. This job runs the model, so it must not hold a token that can push.
     permissions:
       contents: read
-    env:
-      WORKDIR: ${{ runner.temp }}/hygiene
     outputs:
       base: ${{ steps.branch.outputs.base }}
       commits: ${{ steps.export.outputs.commits }}
@@ -86,13 +102,24 @@ jobs:
       - name: Fix phase (no GitHub token; the allowed commands can read ANTHROPIC_API_KEY)
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          WORKDIR: ${{ runner.temp }}/hygiene
         run: |
           set -euo pipefail
           claude -p "/oh-my-claudecode:repo-hygiene fix. Work dir: $WORKDIR" --allowedTools "Read" "Edit" "Write" "Grep" "Glob" "Bash(git add:*)" "Bash(git commit:*)" "Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(npx tsc:*)" "Bash(npx vitest run:*)" "Bash(npm run lint:*)"
+      - name: Stop when the fix phase wrote failure.md
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
+        run: |
+          set -euo pipefail
+          if [ -f "$WORKDIR/failure.md" ]; then
+            { echo "## Repo hygiene fix phase failed"; echo; cat "$WORKDIR/failure.md"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - name: Export the fix commits as patches
         id: export
         env:
           BASE: ${{ steps.branch.outputs.base }}
+          WORKDIR: ${{ runner.temp }}/hygiene
         run: |
           set -euo pipefail
           mkdir -p "$WORKDIR/patches"
@@ -117,7 +144,6 @@ jobs:
     permissions:
       contents: write
     env:
-      WORKDIR: ${{ runner.temp }}/hygiene
       BASE: ${{ needs.fix.outputs.base }}
       BRANCH: repo-hygiene/${{ github.run_id }}
     steps:
@@ -130,6 +156,8 @@ jobs:
           name: hygiene-fix
           path: ${{ runner.temp }}/hygiene/
       - name: Refuse patches that touch .github/
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
         run: |
           set -euo pipefail
           for patch in "$WORKDIR"/patches/*.patch; do
@@ -139,12 +167,25 @@ jobs:
             fi
           done
       - name: Apply the patches on a fresh branch
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
         run: |
           set -euo pipefail
           git config user.name "repo-hygiene"
           git config user.email "repo-hygiene@users.noreply.github.com"
           git checkout -b "$BRANCH" "$BASE"
           git -c core.hooksPath=/dev/null am "$WORKDIR"/patches/*.patch
+      - name: Check the applied commits do not touch .github/
+        run: |
+          set -euo pipefail
+          # The grep above reads patch text, and git apply accepts quoted names that hide .github/ from it.
+          # This check reads the paths git applied, before anything is pushed.
+          changed="$(git -c core.quotePath=false diff --name-only -z "$BASE"..HEAD | tr '\0' '\n' | grep -E '^\.github/' || true)"
+          if [ -n "$changed" ]; then
+            echo "refusing: the applied commits change files under .github/:" >&2
+            echo "$changed" >&2
+            exit 1
+          fi
       - name: Push the fix branch
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -152,6 +193,8 @@ jobs:
           set -euo pipefail
           git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}" "HEAD:refs/heads/$BRANCH"
       - name: Publish the PR text in the job summary
+        env:
+          WORKDIR: ${{ runner.temp }}/hygiene
         run: |
           set -euo pipefail
           {

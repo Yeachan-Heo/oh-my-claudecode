@@ -6,16 +6,17 @@ Treat every `file:line` you see in notes as a lead whose line number may be wron
 
 ## 0. Before searching
 
-1. Survey fresh code. Fetch first, then search a detached worktree at `origin/dev`, the development branch that feature PRs target, so the checkout is never switched:
+1. Survey fresh code. Resolve the main checkout first, then fetch, then search a detached worktree at `origin/dev`, the development branch that feature PRs target, so the checkout is never switched:
 
    ```bash
-   git fetch origin || exit 1
-   rm -rf .omc/audit/survey && git worktree prune
-   git worktree add --detach .omc/audit/survey origin/dev || exit 1
+   root="$(git rev-parse --show-toplevel)" || exit 1
+   git -C "$root" fetch origin || exit 1
+   rm -rf "$root/.omc/audit/survey" && git -C "$root" worktree prune
+   git -C "$root" worktree add --detach "$root/.omc/audit/survey" origin/dev || exit 1
    ```
 
-   `.omc/` is gitignored. Run every search below from that worktree. Fetch updates only the ref; the worktree is what gets read. A stale base invents dead surface someone already deleted.
-2. Read the ledger (SKILL.md, Ledger). Collect every `declined` id. If the ledger cannot be read, stop.
+   `.omc/` is gitignored. Run every search below against the worktree paths (`$root/.omc/audit/survey`), never from inside it. `$root` is the main checkout, where the ledger lives: `$root/.omc/audit/ledger.md`. Fetch updates only the ref; the worktree is what gets read. A stale base invents dead surface someone already deleted.
+2. Read the ledger (SKILL.md, Ledger) at `$root/.omc/audit/ledger.md`. Collect every `declined` id. If the ledger cannot be read, stop.
 3. Pick the slice from the territory table in SKILL.md and note it.
 4. Calibrate. Search for a symbol you know exists and confirm a hit.
 
@@ -35,7 +36,7 @@ Run in order. The first failure kills the candidate. Record the killing step.
 
 1. Own file: `search` the declaring file for other uses of the symbol.
 2. Consumers: `search` for `\bSymbol\b` across the consumer list in SKILL.md, with the list as `paths`. Give each hit its kind: production, test, docs, registry, or none. Re-run with integration tests included.
-3. Recency: `git log -S 'Symbol' --format='%ad %h %s' --date=short`. Younger than about 90 days: drop silently. An empty result means the pattern matched nothing; drop it.
+3. Recency: `git log -S 'Symbol' --format='%ad %h %s' --date=short`. Younger than about 90 days: record `dropped-recency` in the ledger. An empty result means the pattern matched nothing, so the age is unknown; record `dropped-recency` with that reason.
 4. Published surface: check `package.json` `exports`, `bin`, and `files`, and `.claude-plugin/plugin.json`. A hit makes the candidate report-only.
 5. Wiring: if the symbol was wired and the wiring vanished in an unrelated change, it is a regression. Hand it to `debug`.
 6. Design docs: `search` `docs/` for the symbol and file basename. A document that argues for the surface wins.
@@ -49,7 +50,7 @@ Keep what survives. If more than one survives, rank by consumers named with cert
 
 ## 4. Output
 
-Write one ledger entry, per SKILL.md:
+Append the entries to `$root/.omc/audit/ledger.md` before STOP, per SKILL.md:
 
 - For each survivor: id, territory, class, surface, every consumer with its kind, the minimal deletion, and whether it is landable or report-only.
 - For each rejected id: one line with the killing step.
@@ -60,7 +61,7 @@ Write one ledger entry, per SKILL.md:
 Remove the survey worktree and leave the checkout as you found it:
 
 ```bash
-rm -rf .omc/audit/survey && git worktree prune
+rm -rf "$root/.omc/audit/survey" && git -C "$root" worktree prune
 ```
 
 Do not create a branch, edit code, or open a PR. Landing needs an approval and `references/land.md`.
@@ -69,4 +70,4 @@ Do not create a branch, edit code, or open a PR. Landing needs an approval and `
 
 A clean kill: a component whose only consumers are its own test and snapshot, first added more than 90 days ago. File it as landable.
 
-A feature mid-wiring: a large subsystem whose flag is parsed nowhere, but `git log --diff-filter=A` shows it arrived last week. Drop it silently. Do not ask whether the new subsystem should go.
+A feature mid-wiring: a large subsystem whose flag is parsed nowhere, but `git log --diff-filter=A` shows it arrived last week. Record `dropped-recency`. Do not ask whether the new subsystem should go.

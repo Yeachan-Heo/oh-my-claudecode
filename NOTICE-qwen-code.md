@@ -27,7 +27,45 @@ with their upstream path only.
 | `skills/find-simplifications/references/survey.md` | `find-simplifications/references/survey.md` |
 | `skills/find-simplifications/references/land.md` | `find-simplifications/references/land.md` |
 
-Changes made in the port: the output directory is `.omc/repro-runs/`; the
+## License text
+
+The Apache License, Version 2.0 is in `LICENSES/Apache-2.0.txt`, which ships in the
+npm package next to this notice.
+
+## Upstream copyright notices
+
+Upstream copyright notices: none found. Checked on the `main` branch of QwenLM/qwen-code:
+the repository has no NOTICE file, its LICENSE file has no copyright line, and
+`.qwen/skills/agent-reproduce-feature/scripts/llm_dump.py` has no copyright header.
+The attribution lines in the file headers and in the table above are the only
+attribution the port carries. Re-check the other adapted files before a release.
+
+## Modified files
+
+Each file below is modified from the upstream file named in the table. The list of
+changes in the port follows it.
+
+- `skills/agent-reproduce-align/scripts/compare_traces.py`: modified
+- `skills/agent-reproduce-align/scripts/normalize_trace.py`: modified
+- `skills/agent-reproduce-align/scripts/run_pair_capture.sh`: modified
+- `skills/agent-reproduce-feature/scripts/capture_state.py`: modified
+- `skills/agent-reproduce-feature/scripts/llm_dump.py`: modified
+- `skills/agent-reproduce-feature/scripts/run_tmux_capture.sh`: modified
+- `skills/agent-reproduce-feature/scripts/run_with_mitm.sh`: modified
+- `skills/agent-reproduce-align/references/alignment-workflow.md`: modified
+- `skills/agent-reproduce-feature/references/capture-workflow.md`: modified
+- `skills/agent-reproduce-align/SKILL.md`: modified
+- `skills/agent-reproduce-feature/SKILL.md`: modified
+- `skills/repo-hygiene/SKILL.md`: modified
+- `skills/find-simplifications/SKILL.md`: modified
+- `skills/repo-hygiene/references/scan.md`: modified
+- `skills/repo-hygiene/references/fix.md`: modified
+- `skills/find-simplifications/references/survey.md`: modified
+- `skills/find-simplifications/references/land.md`: modified
+
+## Changes made in the port
+
+The output directory is `.omc/repro-runs/`; the
 scripts are referenced through `${CLAUDE_SKILL_DIR}`; the Claude Code state
 root follows `CLAUDE_CONFIG_DIR`; the target side of the paired runner is named
 `target`; the tmux and paired runners refuse to run in a provider session; the

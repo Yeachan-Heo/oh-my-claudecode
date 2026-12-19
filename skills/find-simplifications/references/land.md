@@ -6,7 +6,7 @@ You are landing one approved candidate. One candidate, one branch, one PR. A bra
 
 Stop and say why if any of these fails:
 
-- A maintainer approved this id. The approval must be on the ledger or given in this session; in the second case, record it on the ledger before opening the PR. No approval, no PR.
+- A maintainer approved this id. The approval must be on the ledger as `approved` or given in this session; in the second case, append `<id> — approved — <date>` to the ledger before opening the PR. No approval, no PR.
 - The id is not `declined`.
 - The candidate is landable. Report-only surface never gets a PR.
 - `git fetch origin` succeeds. Then cut `simplify/<id>` from `origin/dev`. Do not cut from a stale ref.

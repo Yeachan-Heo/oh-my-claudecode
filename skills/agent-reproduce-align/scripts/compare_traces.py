@@ -20,6 +20,35 @@ def load(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def request_key(request: dict[str, Any]) -> tuple[Any, Any, Any]:
+    return (request.get("method"), request.get("url_path"), request.get("model"))
+
+
+def pair_requests(
+    left: list[dict[str, Any]], right: list[dict[str, Any]]
+) -> tuple[list[tuple[int, int]], list[int], list[int]]:
+    """Pair requests by (method, url_path, model), in order within each group.
+
+    Position alone is not a pairing: an extra auxiliary call on one side, such as a title or quota call,
+    would shift every later request onto the wrong partner. A request with no partner is reported on its own side.
+    Returns the (left, right) index pairs, the unpaired left indexes and the unpaired right indexes.
+    """
+    waiting: dict[tuple[Any, Any, Any], list[int]] = {}
+    for idx, request in enumerate(right):
+        waiting.setdefault(request_key(request), []).append(idx)
+    pairs: list[tuple[int, int]] = []
+    left_only: list[int] = []
+    for idx, request in enumerate(left):
+        candidates = waiting.get(request_key(request))
+        if candidates:
+            pairs.append((idx, candidates.pop(0)))
+        else:
+            left_only.append(idx)
+    paired_right = {right_idx for _, right_idx in pairs}
+    right_only = [idx for idx in range(len(right)) if idx not in paired_right]
+    return pairs, left_only, right_only
+
+
 def tool_index(request: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {
         tool.get("name") or f"<unnamed-{idx}>": tool
@@ -135,18 +164,15 @@ def main() -> int:
             f"request_count: {left.get('request_count')!r} != {right.get('request_count')!r}"
         )
 
-    for idx, (left_req, right_req) in enumerate(
-        zip(left.get("requests") or [], right.get("requests") or [])
-    ):
-        diffs.extend(compare_request(idx, left_req, right_req))
     left_requests = left.get("requests") or []
     right_requests = right.get("requests") or []
-    if len(left_requests) > len(right_requests):
-        for idx, request in enumerate(left_requests[len(right_requests) :], len(right_requests)):
-            diffs.append(f"request[{idx}].missing_in_right: {request!r}")
-    elif len(right_requests) > len(left_requests):
-        for idx, request in enumerate(right_requests[len(left_requests) :], len(left_requests)):
-            diffs.append(f"request[{idx}].extra_in_right: {request!r}")
+    pairs, left_only, right_only = pair_requests(left_requests, right_requests)
+    for left_idx, right_idx in pairs:
+        diffs.extend(compare_request(left_idx, left_requests[left_idx], right_requests[right_idx]))
+    for idx in left_only:
+        diffs.append(f"request[{idx}].missing_in_right: {left_requests[idx]!r}")
+    for idx in right_only:
+        diffs.append(f"request[{idx}].extra_in_right: {right_requests[idx]!r}")
 
     if not diffs:
         print("No normalized trace differences found.")

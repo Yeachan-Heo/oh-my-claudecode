@@ -61,6 +61,7 @@ Record the selected adapter in the run notes or scenario:
      scenario.
    - HTTP/body capture via `scripts/run_with_mitm.sh`.
    - Terminal capture via `scripts/run_tmux_capture.sh` when the feature is interactive or TUI-visible.
+   - Make each capture its own run: HTTP and terminal capture are separate runs, because `run_with_mitm.sh` sends the child's stdout and stderr to files, which hides a TUI.
    - Headless/non-interactive execution when the feature has a stable command-line path.
 5. Extract behavioral facts from the trace:
    - system/developer prompt deltas relevant to the feature
@@ -93,6 +94,8 @@ for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-fea
   .omc/repro-runs/slash-command-claude \
   claude
 ```
+
+Without `REPRO_TMUX_KEEP_SESSION=1` the command runs for `REPRO_TMUX_SETTLE_SECONDS` (2 seconds by default), the pane is captured once, and the session is killed. That is a snapshot of the startup screen, not an interactive session. For an interactive session, use the keep-session form below.
 
 For interactive slash commands or terminal rendering, use tmux. The script kills its tmux session when it exits. For multi-step capture, where you send keys, inspect output, and capture again, keep the session with `REPRO_TMUX_KEEP_SESSION=1`; `tmux-session.txt` then lists the attach, capture, and kill commands:
 
@@ -128,7 +131,7 @@ for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-fea
   --out-dir .omc/repro-runs/slash-command-baseline/state-diff
 ```
 
-Use `--agent claude-code` to snapshot Claude Code's state directory instead of `~/.codex`. That directory is `${CLAUDE_CONFIG_DIR:-~/.claude}`.
+`--agent codex` snapshots `${CODEX_HOME:-~/.codex}`. Use `--agent claude-code` to snapshot Claude Code's state directory, `${CLAUDE_CONFIG_DIR:-~/.claude}`.
 Use `--root PATH` only for a custom state directory or tests.
 
 ## Source Rules

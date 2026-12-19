@@ -58,7 +58,7 @@ Default state roots:
 
 | Adapter       | State root  |
 | ------------- | ----------- |
-| `codex`       | `~/.codex`  |
+| `codex`       | `${CODEX_HOME:-~/.codex}` (`CODEX_HOME` is read first) |
 | `claude-code` | `${CLAUDE_CONFIG_DIR:-~/.claude}` |
 
 Generated files:

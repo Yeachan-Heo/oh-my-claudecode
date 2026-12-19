@@ -47,5 +47,5 @@ Findings whose minimal fix exceeds the scope limits in SKILL.md go under `report
 
 1. Scan each partition and confirm each candidate by reading its context.
 2. Deduplicate across partitions. Write confirmed findings to `findings.json` in the format in SKILL.md.
-3. Write `report-only.md` only if report-only findings exist. An empty file is posted as noise, so do not write one.
+3. Write `report-only.md` only if report-only findings exist. The workflow prints it in the job summary, so an empty file is noise: do not write one.
 4. Stop.

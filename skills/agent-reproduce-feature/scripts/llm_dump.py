@@ -45,23 +45,15 @@ SENSITIVE_KEY_RE = re.compile(
     r"(?i)(api[-_]?key|authorization|cookie|password|secret|token|credential|"
     r"access[-_]?token|refresh[-_]?token|client[-_]?secret|session)"
 )
-# JSON body keys: exact names only, so model settings such as max_tokens and
-# tool schema properties such as session_id keep their structure.
-SENSITIVE_BODY_KEYS = frozenset(
-    {
-        "authorization",
-        "api_key",
-        "api-key",
-        "x-api-key",
-        "password",
-        "secret",
-        "client_secret",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "cookie",
-        "token",
-    }
+# Query names that carry a credential in the URL: Gemini sends its API key as ?key=, and signed URLs use sig.
+SENSITIVE_QUERY_NAMES = frozenset({"key", "sig", "signature"})
+# JSON body keys, matched on the normalised name (lowercase, without _, - or . ). A key is sensitive when it names a
+# credential word. Count and limit settings (max_tokens, max_tokens_per_minute, token_count) are not: the capture keeps
+# them, because compare_traces reports a changed setting.
+SENSITIVE_BODY_KEY_RE = re.compile(
+    r"apikey|secret|password|credential|authorization|cookie|privatekey"
+    r"|(?:access|refresh|id|auth|session|bearer|oauth)tokens?"
+    r"|token(?!s|count|limit)"
 )
 # Credential shapes in free text need 16 or more token characters, so prose such as
 # "token limit" or "basic formatting" is left alone.
@@ -114,10 +106,14 @@ def _redact_text(text: str) -> str:
     return text
 
 
+def _is_sensitive_body_key(key: str) -> bool:
+    return SENSITIVE_BODY_KEY_RE.search(re.sub(r"[\s_.-]", "", key.lower())) is not None
+
+
 def _redact_pairs(text: str) -> str:
-    # Names are exact, as in _redact_json: max_tokens stays, client_secret is replaced.
+    # The same key rule as _redact_json: max_tokens stays, client_secret and apiKey are replaced.
     def replace(match: re.Match[str]) -> str:
-        if match.group(1).lower() in SENSITIVE_BODY_KEYS:
+        if _is_sensitive_body_key(match.group(1)):
             return f'"{match.group(1)}"{match.group(2)}"[REDACTED]"'
         return match.group(0)
 
@@ -133,25 +129,30 @@ def _redact_form(text: str) -> str:
 
 
 def _redact_json(value: Any, key: str | None = None) -> Any:
-    # Only string values under a sensitive key are replaced. Objects are always
-    # walked, and numbers and booleans are never replaced.
+    # A credential-named key replaces its whole value: a string, an object or a list. Numbers and booleans are kept,
+    # since they cannot carry a credential and a capture has to show the settings.
+    if key is not None and isinstance(value, (str, dict, list)) and _is_sensitive_body_key(key):
+        return "[REDACTED]"
     if isinstance(value, dict):
         return {str(k): _redact_json(v, str(k)) for k, v in value.items()}
     if isinstance(value, list):
         return [_redact_json(item) for item in value]
     if isinstance(value, str):
-        if key is not None and key.lower() in SENSITIVE_BODY_KEYS:
-            return "[REDACTED]"
         return _redact_text(value)
     return value
 
 
 def _redact_url(url: str) -> str:
+    # The path and every query value pass through the text rules, so a credential-shaped value is caught under any name.
+    # A credential-named query, and the names in SENSITIVE_QUERY_NAMES, are replaced whatever the value.
     parsed = urlparse(url)
     query = []
     for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        query.append((key, "[REDACTED]" if SENSITIVE_KEY_RE.search(key) else value))
-    return urlunparse(parsed._replace(query=urlencode(query, doseq=True)))
+        if key.lower() in SENSITIVE_QUERY_NAMES or SENSITIVE_KEY_RE.search(key):
+            query.append((key, "[REDACTED]"))
+        else:
+            query.append((key, _redact_text(value)))
+    return urlunparse(parsed._replace(path=_redact_text(parsed.path), query=urlencode(query, doseq=True)))
 
 
 def _decode(content: bytes | None) -> dict[str, Any]:
