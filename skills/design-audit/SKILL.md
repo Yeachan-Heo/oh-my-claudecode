@@ -40,7 +40,7 @@ Fan out in parallel:
 - `oh-my-claudecode:designer` gathers visual evidence from source tokens and components, or from a running surface: spacing and type scales, colour count, lowest contrast, which states exist (empty, loading, error, success, focus, disabled).
 - `oh-my-claudecode:analyst` gathers copy and honesty evidence: every user-facing string with file:line, inflated claims, dark patterns, and label-to-behaviour mismatches.
 
-Subagents collect facts only and never score. The field list each one returns is in `references/evidence-contracts.md`. Reject any finding without a source citation and redeploy that subagent. Write the consolidated `01-evidence.md`.
+Subagents collect facts only and never score. The field list each one returns is in `references/subagent-field-contracts.md`. Reject any finding without a source citation and redeploy that subagent. Write the consolidated `01-evidence.md`.
 
 ## Phase 2: Scorecard
 
