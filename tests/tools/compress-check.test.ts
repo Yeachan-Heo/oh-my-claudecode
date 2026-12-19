@@ -113,6 +113,40 @@ describe('compress-check check', () => {
   });
 });
 
+describe('compress-check numbers with units', () => {
+  it('counts 30 in "30 seconds", so a rewrite to "30s" passes', () => {
+    const result = check('The timeout is 30 seconds.\n', 'The timeout is 30s.\n');
+    expect(result.violations).toEqual([]);
+  });
+
+  it('reports a number written with its unit that the rewrite drops', () => {
+    const result = check('Default 30s, max 5MB.\n', 'Default and max set.\n');
+    expect(result.violations).toContain('number dropped: 30 (1 -> 0)');
+    expect(result.violations).toContain('number dropped: 5 (1 -> 0)');
+  });
+});
+
+describe('compress-check fenced code blocks', () => {
+  const LIST_ORIGINAL = '- step\n\n  ```bash\n  --deslop completed\n  ```\n';
+  const LIST_COMPRESSED = '- step\n\n  ```bash\n  --deslop done\n  ```\n';
+
+  it('protects a fence indented inside a list item', () => {
+    expect(check(LIST_ORIGINAL, LIST_COMPRESSED).violations).toContain('code block #1 changed');
+  });
+
+  it('protects a ~~~ fence', () => {
+    const result = check('~~~\nrun a\n~~~\n', '~~~\nrun b\n~~~\n');
+    expect(result.violations).toContain('code block #1 changed');
+  });
+
+  it('protects a four-backtick fence that contains a three-backtick line', () => {
+    const original = '````markdown\n# T\n```\ninner\n```\n````\n';
+    const compressed = '````markdown\n# T\n```\nchanged\n```\n````\n';
+    expect(check(original, compressed).violations).toContain('code block #1 changed');
+    expect(check(original, original).violations).toEqual([]);
+  });
+});
+
 describe('compress-check apply', () => {
   it('refuses to replace the file after a failed check and makes no backup', () => {
     const dir = tempDir();
