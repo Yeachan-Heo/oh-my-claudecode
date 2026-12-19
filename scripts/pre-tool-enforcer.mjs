@@ -131,8 +131,23 @@ function isNonClaudeProviderEnv(forNamedGate = false) {
     if (modelId && !modelId.toLowerCase().includes('claude')) return true;
   }
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !isAnthropicBaseUrl(baseUrl)) return true;
+  if (baseUrl && !isAnthropicBaseUrl(baseUrl) && !isAccountPoolGateway(baseUrl)) return true;
   return isConfigForceInheritProxyEnv();
+}
+// The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
+// http://127.0.0.1:<that port> (the same rule as isAccountPoolGateway in scripts/provider/lib/env.cjs).
+function isAccountPoolGateway(baseUrl) {
+  if (process.env.OMC_ACCOUNT_POOL !== 'anthropic') return false;
+  const raw = process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT || '';
+  if (!/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  if (!(port >= 1 && port <= 65535)) return false;
+  try {
+    const url = new URL(String(baseUrl).trim());
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+  } catch {
+    return false;
+  }
 }
 // A model name is not Claude's when it is a provider-specific ID (Bedrock, Vertex) or does not
 // contain "claude" and is not a native alias. The value is trimmed, a context suffix ([1m],
