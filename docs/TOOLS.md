@@ -900,7 +900,7 @@ The owner settles an unconfirmed effect from a terminal with `omc effect resolve
 
 ## Sandbox
 
-The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent working tree is not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them; the `omc sandbox` commands are described in [REFERENCE.md](REFERENCE.md#omc-sandbox).
+The sandbox tools snapshot the working tree and fork it into isolated detached worktrees under `.omc/sandboxes/`. The parent's tracked files are not changed. Set `OMC_ENABLE_TOOLS=sandbox` to register them.
 
 #### `sandbox_snapshot`
 
