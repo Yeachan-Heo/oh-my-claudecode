@@ -24,21 +24,32 @@ import { maskPrivateKeys, maskSecrets } from './jev-mask.mjs';
 // .env name ends before such a delimiter, a glob or backup mark (* ~ #) or a dot that ends a sentence
 // (`/repo/.env:2:` of grep, "edit .env, then", "in `.env`."), not before a slash (a `.env/` directory). Every prefix
 // and suffix is bounded, so the check stays linear.
-const SECRET_START = String.raw`(?:^|[\s"'\x60\\/=;|&<>()[\]{},:@*])`;
+const SECRET_BOUNDARY = String.raw`[\s"'\x60\\/=;|&<>()[\]{},:@*]`;
+const SECRET_START = String.raw`(?:^|${SECRET_BOUNDARY})`;
 const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
+// `SECRET_START` + a bounded prefix before an anchor: the same match read from the anchor itself, so the scan finds the
+// anchor first and only checks the bounded prefix there instead of backtracking the prefix from every boundary in the text.
+const boundedBefore = (anchor, prefix) =>
+  `${anchor}(?:(?<=${SECRET_BOUNDARY}${prefix}${anchor})|(?<=^${prefix}${anchor}))`;
+const PATH_PREFIX = String.raw`[^\s"'\\/]{0,80}`;
+const SSH_ANCHOR = String.raw`\.ssh`;
+const AWS_ANCHOR = String.raw`\.aws`;
+const ID_ANCHOR = String.raw`id_(?:rsa|dsa|ecdsa|ed25519)`;
+const ENV_NAME_ANCHOR = String.raw`(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])`;
+const ENV_NAME_PREFIX = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*.]{0,80}`;
 const COMPACTION_SECRET_PATH = new RegExp([
-  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
-  `${SECRET_START}${SECRET_NAME}{0,80}id_(?:rsa|dsa|ecdsa|ed25519)(?![a-z])(?!${SECRET_NAME}{0,80}\\.pub(?!${SECRET_NAME}))`,
+  `${boundedBefore(SSH_ANCHOR, PATH_PREFIX)}${String.raw`(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`}`,
+  `${boundedBefore(ID_ANCHOR, `${SECRET_NAME}{0,80}`)}${String.raw`(?![a-z])(?!${SECRET_NAME}{0,80}\.pub(?!${SECRET_NAME}))`}`,
   String.raw`\.git-credentials\b`,
   String.raw`${SECRET_START}\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
   String.raw`\.credentials\.json\b`,
-  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
-  `${SECRET_START}${SECRET_NAME}{0,80}[._]netrc\\b`,
+  `${boundedBefore(AWS_ANCHOR, PATH_PREFIX)}${PATH_PREFIX}${String.raw`[\\/]+credentials\b`}`,
+  `${boundedBefore('netrc', `${SECRET_NAME}{0,80}[._]`)}${String.raw`\b`}`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
-  `${SECRET_START}[^\\s"'\\x60\\\\/=;|&<>()[\\]{},:@*.]{0,80}(?:prod|production|dev|development|staging|stage|test|local|secrets?|private|credentials?|app|docker|db|database|api|backup|bak|copy|old|orig|save|[-_0-9])${SECRET_ENV}`,
+  `${boundedBefore(ENV_NAME_ANCHOR, ENV_NAME_PREFIX)}${SECRET_ENV}`,
 ].join('|'), 'i');
 
 // More general secret paths than the compaction module knows, for the state of every point (the compaction

@@ -1412,6 +1412,7 @@ async function main() {
     const hookOutput = {};
     const additionalContext = combineMessages(composed.message, listOutput?.additionalContext);
     if (additionalContext) hookOutput.additionalContext = additionalContext;
+
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
     if (listOutput) {
       const { additionalContext: _additionalContext, ...listFields } = listOutput;
