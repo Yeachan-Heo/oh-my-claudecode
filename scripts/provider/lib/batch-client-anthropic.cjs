@@ -110,7 +110,11 @@ function normalize(line) {
     };
   }
   const status = OUTCOMES.includes(result.type) ? result.type : 'errored';
-  const error = result.error?.message ?? result.error?.type ?? result.type ?? 'unknown outcome';
+  // An errored result carries the API error envelope: result.error = { type: 'error', error: { type, message }, request_id }.
+  // The type (for example invalid_request_error) tells a request that must be fixed from a server failure.
+  const apiError = result.error?.error ?? result.error ?? {};
+  const detail = [apiError.type, apiError.message].filter((part) => typeof part === 'string' && part !== '').join(': ');
+  const error = detail || result.type || 'unknown outcome';
   return { customId, status, text: '', truncated: false, toolUse: false, error: mask(String(error)).slice(0, 200) };
 }
 
