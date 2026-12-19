@@ -422,7 +422,7 @@ const entries = await readLedger(path);
 
 ## Local Voice Conversation
 
-Everything is off by default.
+Read assistant replies aloud. Everything is off by default. `OMC_VOICE=1` turns on reading replies.
 
 ### Commands
 
@@ -434,6 +434,8 @@ Everything is off by default.
 
 | Variable | Default | Behavior |
 |----------|---------|----------|
+| `OMC_VOICE` | off | `1` reads each Stop reply aloud. Read by `scripts/persistent-mode.mjs`. |
+| `OMC_VOICE_LANG` | `en` | Language for the speech text (`en` or `pl`). |
 | `OMC_VOICE_REWRITE` | deterministic | `model` rewrites the reply with `claude -p --model haiku`; any failure or 8 seconds falls back to the deterministic text. |
 | `OMC_VOICE_TTS_CMD` | platform engine | Argv template with `{text_path}` and `{voice}` (the `voice.voiceId` from `omc voice set`); run without a shell. Default: `say` on macOS, `espeak-ng` on Linux. |
 | `OMC_VOICE_LIST_CMD` | platform list | Prints one voice per line: `id<TAB>name`. |
@@ -443,6 +445,8 @@ The speech engine runs without `OMC_*` variables and without credential variable
 ### Implementation
 
 - Modules: `src/voice/` (`speech-text.ts`, `tts.ts`, `config.ts`, `voices.ts`); CLI: `src/cli/commands/voice.ts`.
+- Hooks: the Stop path of `scripts/persistent-mode.mjs` calls `scripts/lib/voice-speak.mjs`. It adds no hook entry and loads the compiled `dist/voice` modules only while `OMC_VOICE=1`.
+- Speech needs a built `dist/` (`npx tsc -p tsconfig.build.json`).
 
 ## Jev Task-Size Configuration
 
