@@ -38,7 +38,7 @@ Run it with `timeout: 600000` on the Bash call. The wrapper stops an `exec` or p
 
 - `omc aside` with no argument: show the resolved CLI path, its version, and this usage.
 - `omc aside <prompt>` or `omc aside exec <args>`: run `aside exec`. The words of a bare prompt are joined into one argument.
-- `omc aside account [args]`: pass through to `aside account`.
+- `omc aside account [args]`: pass through to `aside account` when the arguments are flags only. Any other words make a prompt, which goes to `aside exec` under the security policy; for an argv that starts with `account`, `mcp`, `repl` or `help`, use `omc aside exec <args>`.
 - `omc aside mcp`: print the `claude mcp add --scope project aside -- <path> mcp` line. Run it yourself only when the user asks to register the MCP server.
 - `omc aside repl`: needs an interactive terminal on stdin. Refused from an agent Bash call; tell the user to run it in their own terminal.
 - `omc aside help`: show usage without starting the binary.

@@ -249,6 +249,20 @@ function writeEvidence(out: string, capture: TerminalCapture): void {
   writeFileSync(join(out, 'metadata.json'), `${JSON.stringify(metadata, null, 2)}\n`);
 }
 
+/** The escape sequences stripAnsi removes: they are not text for the masking. */
+const ESCAPE_SEQUENCE = /(\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/;
+
+/**
+ * Masks the text between the escape sequences, not the whole ANSI text: an escape is a word boundary for the masking
+ * rules, so masking the whole text would turn `\x1b[31mWORD` into `\x1b[***`. The sequences stay as they are.
+ */
+function maskAnsiText(ansi: string): string {
+  return ansi
+    .split(ESCAPE_SEQUENCE)
+    .map((part, index) => (index % 2 === 0 ? maskSecrets(part) : part))
+    .join('');
+}
+
 function usageError(message: string): number {
   console.error(`capture-terminal: ${message}`);
   return 2;
@@ -283,7 +297,7 @@ export async function captureTerminalCommand(options: CaptureTerminalOptions): P
       writeEvidence(out, {
         ...capture,
         plain,
-        ansi: colourSafe ? maskSecrets(capture.ansi) : plain,
+        ansi: colourSafe ? maskAnsiText(capture.ansi) : plain,
         ansiPreserved: capture.ansiPreserved && colourSafe,
       });
     }

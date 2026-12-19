@@ -5,7 +5,11 @@
  */
 import { extractTranscriptTexts } from '../session-history-search/index.js';
 import { ConversationBuilder, isRecord } from './builder.js';
+import { redactImportedText } from './redact.js';
 import { SessionImportError, type ParsedImport } from './types.js';
+
+const LISTED_CONVERSATIONS_MAX = 20;
+const LISTED_TEXT_MAX_CHARS = 80;
 
 /** Parse a Claude Code session transcript (JSONL). */
 export function parseClaudeCodeTranscript(text: string): ParsedImport {
@@ -122,6 +126,28 @@ function exportMessageText(message: Record<string, unknown>): string {
   return typeof message.text === 'string' ? message.text : '';
 }
 
+/** A text of an error message: control characters become spaces and it is cut to a fixed length. */
+function listedText(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').slice(0, LISTED_TEXT_MAX_CHARS);
+}
+
+/**
+ * The conversations of an export as lines for an error message: the first 20, then a count of the rest. The name is
+ * masked like every other imported string. The id is not masked: the masking would turn a UUID into `***`, and the id is
+ * what `--conversation` takes.
+ */
+function conversationList(conversations: Record<string, unknown>[]): string {
+  const shown = conversations.slice(0, LISTED_CONVERSATIONS_MAX).map((conversation) => {
+    const count = Array.isArray(conversation.chat_messages) ? conversation.chat_messages.length : 0;
+    const name = typeof conversation.name === 'string' ? redactImportedText(conversation.name).value : 'untitled';
+    const id = listedText(String(conversation.uuid ?? '(no id)'));
+    return `  ${id} (${listedText(name)}, ${count} messages)`;
+  });
+  const more = conversations.length - shown.length;
+  if (more > 0) shown.push(`  … and ${more} more; see conversations.json`);
+  return shown.join('\n');
+}
+
 /**
  * Parse one conversation of a claude.ts export. A file with several conversations needs `conversationId`; without it
  * the error lists them so the caller can choose.
@@ -133,21 +159,16 @@ export function parseClaudeExport(text: string, conversationId: string | undefin
   } catch {
     throw new SessionImportError('unsupported_format', 'The claude.ts export is not valid JSON.');
   }
-  const summarize = (conversation: Record<string, unknown>): string => {
-    const count = Array.isArray(conversation.chat_messages) ? conversation.chat_messages.length : 0;
-    const name = typeof conversation.name === 'string' ? conversation.name : 'untitled';
-    return `${String(conversation.uuid ?? '(no id)')} (${name}, ${count} messages)`;
-  };
   if (conversationId === undefined && conversations.length > 1) {
     throw new SessionImportError(
       'conversation_required',
-      `This export holds ${conversations.length} conversations. Choose one with --conversation <id>:\n${conversations.map((c) => `  ${summarize(c)}`).join('\n')}`,
+      `This export holds ${conversations.length} conversations. Choose one with --conversation <id>:\n${conversationList(conversations)}`,
     );
   }
   const selected =
     conversationId === undefined ? conversations[0] : conversations.find((conversation) => conversation.uuid === conversationId);
   if (!selected) {
-    throw new SessionImportError('invalid_request', `No conversation with id ${conversationId} in this export. Available: ${conversations.map(summarize).join(', ')}`);
+    throw new SessionImportError('invalid_request', `No conversation with id ${listedText(conversationId ?? '')} in this export. Available:\n${conversationList(conversations)}`);
   }
 
   const builder = new ConversationBuilder();

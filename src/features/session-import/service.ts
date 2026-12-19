@@ -1,10 +1,11 @@
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, statSync } from 'fs';
 import { basename, join, parse } from 'path';
 import { parseClaudeCodeTranscript, parseClaudeExport } from './claude.js';
 import { parseCodexRollout } from './codex.js';
 import { detectSessionFormat } from './detect.js';
 import { renderImportDocument } from './render.js';
+import { makeImportsDir, writeImportFile } from './write.js';
 import {
   MAX_MESSAGES,
   SOURCE_MAX_BYTES,
@@ -97,10 +98,10 @@ export function importSessionFile(sourcePath: string, options: SessionImportOpti
   const messages = Math.min(conversation.messages.length, MAX_MESSAGES);
 
   const base = `${slugFor(conversation, sourcePath)}-${importDigest(sourceSha256, conversation.sourceSessionId)}`;
-  mkdirSync(options.importsDir, { recursive: true, mode: 0o700 });
+  makeImportsDir(options.importsDir);
   const documentPath = join(options.importsDir, `${base}.md`);
   const provenancePath = join(options.importsDir, `${base}.provenance.json`);
-  writeFileSync(documentPath, rendered.text, { mode: 0o600 });
+  writeImportFile(documentPath, rendered.text);
 
   const provenance = {
     schemaVersion: 1,
@@ -119,13 +120,13 @@ export function importSessionFile(sourcePath: string, options: SessionImportOpti
     truncated: rendered.truncated,
     documentFile: basename(documentPath),
   };
-  writeFileSync(provenancePath, `${JSON.stringify(provenance, null, 2)}\n`, { mode: 0o600 });
+  writeImportFile(provenancePath, `${JSON.stringify(provenance, null, 2)}\n`);
 
   let quarantinePath: string | undefined;
   if (parsed.quarantined > 0) {
     quarantinePath = join(options.importsDir, `${base}.quarantine.jsonl`);
     const lines = parsed.quarantine.map((record) => JSON.stringify(record));
-    writeFileSync(quarantinePath, `${lines.join('\n')}\n`, { mode: 0o600 });
+    writeImportFile(quarantinePath, `${lines.join('\n')}\n`);
   }
 
   return {

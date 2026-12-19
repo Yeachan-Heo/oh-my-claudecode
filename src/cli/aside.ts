@@ -23,7 +23,9 @@ const ASIDE_SUBCOMMANDS = new Set(['exec', 'account', 'mcp', 'repl', 'help']);
 const ASIDE_USAGE = [
   'Aside CLI (external, explicit opt-in; OMC does not install it)',
   '  omc aside                      Show CLI path, version and usage',
-  '  omc aside <prompt>             Run `aside exec <prompt>`; the words are joined into one prompt',
+  '  omc aside <prompt>             Run `aside exec <prompt>`; the words are joined into one prompt.',
+  '                                 Words after account, mcp, repl or help make a prompt; for an argv that starts',
+  '                                 with one of those words, use `omc aside exec <args>`.',
   '  omc aside exec [args]          Pass argv through to `aside exec`',
   '  omc aside account [args]       Pass argv through to `aside account`',
   '  omc aside mcp                  Print the `claude mcp add` line for the resolved CLI',
@@ -172,15 +174,17 @@ export async function asideCommand(args: readonly string[], options: AsideOption
     return 0;
   }
 
-  if (first === 'help') {
+  // A subcommand word starts a subcommand only when the words after it are flags, or there are none. `exec` always takes its
+  // argv through. Anything else is a prompt, so `omc aside help me refactor` is a prompt, not the usage text, and
+  // `omc aside account for the edge cases` goes through the same security gate as every other prompt.
+  const isSubcommand = first === 'exec' || (ASIDE_SUBCOMMANDS.has(first) && rest.every((arg) => arg.startsWith('-')));
+  if (isSubcommand && first === 'help') {
     process.stdout.write(`${ASIDE_USAGE}\n`);
     return 0;
   }
 
-  // Anything that is not a subcommand is a prompt: the whole argv becomes one `exec` argument.
-  const isPrompt = !ASIDE_SUBCOMMANDS.has(first);
-  const subcommand = isPrompt ? 'exec' : first;
-  const argv = isPrompt ? [args.join(' ')] : rest;
+  const subcommand = isSubcommand ? first : 'exec';
+  const argv = isSubcommand ? rest : [args.join(' ')];
 
   if (subcommand === 'exec' && argv.join(' ').trim() === '') {
     return usageError('Usage: omc aside exec [args] <prompt>');
