@@ -162,4 +162,112 @@ describe.skipIf(!posix)('omc ssh add --trust-host', () => {
     await run(['add', 'prod', 'example.com', '--trust-host'], async () => true);
     expect(readFileSync(knownHostsPath(), 'utf8')).toBe('example.com ssh-ed25519 AAAAFAKE\n');
   });
+
+  it('scans the given port and stores the bracketed known_hosts line of a non-default port', async () => {
+    installFake('ssh-keyscan', `echo "$@" > "${join(root, 'scan-args')}"\ncat "${join(root, 'scan-output')}"`);
+    writeFileSync(join(root, 'scan-output'), '[example.com]:2222 ssh-ed25519 AAAAFAKE\n');
+    await run(['add', 'prod', 'example.com', '--port', '2222', '--trust-host'], async () => true);
+    expect(readFileSync(join(root, 'scan-args'), 'utf8')).toContain('-p 2222');
+    expect(readFileSync(knownHostsPath(), 'utf8')).toBe('[example.com]:2222 ssh-ed25519 AAAAFAKE\n');
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com', port: 2222 }]);
+  });
+
+  it('writes nothing and runs no prompt when ssh-keyscan fails', async () => {
+    installFake('ssh-keyscan', 'exit 1');
+    const confirm = vi.fn(async () => true);
+    await run(['add', 'prod', 'example.com', '--trust-host'], confirm);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('ssh-keyscan failed');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(existsSync(knownHostsPath())).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('writes nothing and runs no prompt when the host offers no ed25519, ecdsa or rsa key', async () => {
+    writeFileSync(join(root, 'scan-output'), '# example.com:22 SSH-2.0-fake\nexample.com ssh-dss AAADSS\n');
+    installFake('ssh-keyscan', `cat "${join(root, 'scan-output')}"`);
+    const confirm = vi.fn(async () => true);
+    await run(['add', 'prod', 'example.com', '--trust-host'], confirm);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('no ed25519, ecdsa or rsa host key');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('adds a project host with --trust-host and --scope project', async () => {
+    await run(['add', 'staging', 'staging.example.com', '--scope', 'project', '--trust-host'], async () => true);
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(projectRegistryPath())).toEqual([{ name: 'staging', host: 'staging.example.com' }]);
+    expect(existsSync(userRegistryPath())).toBe(false);
+    expect(readFileSync(knownHostsPath(), 'utf8')).toBe('example.com ssh-ed25519 AAAAFAKE\n');
+  });
+
+  it('keeps an entry that another command adds while the confirmation is open', async () => {
+    await run(['add', 'prod', 'example.com', '--trust-host'], async () => {
+      mkdirSync(join(root, 'omc-home'), { recursive: true });
+      writeFileSync(userRegistryPath(), JSON.stringify([{ name: 'staging', host: 'staging.example.com' }]));
+      return true;
+    });
+    expect(readRegistry(userRegistryPath())).toEqual([
+      { name: 'staging', host: 'staging.example.com' },
+      { name: 'prod', host: 'example.com' },
+    ]);
+  });
+
+  it('refuses without a prompt when stdin is not a terminal and no confirm is given', async () => {
+    const savedTty = process.stdin.isTTY;
+    Object.defineProperty(process.stdin, 'isTTY', { value: undefined, configurable: true });
+    try {
+      await run(['add', 'prod', 'example.com', '--trust-host']);
+    } finally {
+      Object.defineProperty(process.stdin, 'isTTY', { value: savedTty, configurable: true });
+    }
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('host key not trusted');
+    expect(existsSync(knownHostsPath())).toBe(false);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+});
+
+describe('omc ssh scope and key options', () => {
+  it('refuses an invalid --scope for add, list and remove', async () => {
+    await run(['add', 'prod', 'example.com', '--scope', 'team']);
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    await run(['list', '--scope', 'team']);
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    await run(['remove', 'prod', '--scope', 'team']);
+    expect(process.exitCode).toBe(1);
+    expect(errors.filter((line) => line === 'scope must be user or project')).toHaveLength(3);
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
+
+  it('lists only the registry that --scope names', async () => {
+    await run(['add', 'home', 'home.example.com']);
+    await run(['add', 'staging', 'staging.example.com', '--scope', 'project']);
+    logs.length = 0;
+    await run(['list', '--scope', 'project']);
+    expect(logs.join('\n')).toContain('staging');
+    expect(logs.join('\n')).not.toContain('home.example.com');
+  });
+
+  it('removes a host from the project registry with --scope project and leaves the user registry alone', async () => {
+    await run(['add', 'prod', 'example.com']);
+    await run(['add', 'staging', 'staging.example.com', '--scope', 'project']);
+    await run(['remove', 'staging', '--scope', 'project']);
+    expect(process.exitCode).toBeUndefined();
+    expect(readRegistry(projectRegistryPath())).toEqual([]);
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com' }]);
+  });
+
+  it('stores --key as an absolute path and refuses a key file that does not exist', async () => {
+    writeFileSync(join(repo, 'id_test'), 'key');
+    await run(['add', 'prod', 'example.com', '--key', 'id_test']);
+    expect(readRegistry(userRegistryPath())).toEqual([{ name: 'prod', host: 'example.com', key: join(repo, 'id_test') }]);
+    await run(['add', 'other', 'example.com', '--key', 'missing_key']);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('key must be an absolute path to an existing file');
+    expect(readRegistry(userRegistryPath())).toHaveLength(1);
+  });
 });
