@@ -192,3 +192,67 @@ export function approvalDescriptor(): GraphDescriptorInput {
     terminal_verification_node_id: "term",
   };
 }
+
+/**
+ * Human-ask graph: `ask` routes an answer to `deploy` (fixed) and, when
+ * `withTimeout`, an expiry to `notify_timeout` (conditional route `timeout`).
+ */
+export function humanAskDescriptor(
+  options: { withTimeout?: boolean; publish?: readonly string[] } = {},
+): GraphDescriptorInput {
+  const withTimeout = options.withTimeout ?? true;
+  const askNode = {
+    id: "ask",
+    kind: "human-ask" as const,
+    title: "Ask",
+    prompt: "Which environment?",
+    fields: [
+      {
+        name: "env",
+        type: "enum" as const,
+        required: true,
+        values: ["staging", "prod"],
+      },
+    ],
+    timeout_ms: 60_000,
+    ...(options.publish !== undefined && { publish: options.publish }),
+  };
+  const nodes: GraphDescriptorInput["nodes"] = [
+    askNode,
+    executableNode("deploy", "command"),
+    executableNode("term", "command"),
+    ...(withTimeout ? [executableNode("notify_timeout", "command")] : []),
+  ];
+  const edges: GraphDescriptorInput["edges"] = [
+    { id: "e-ask-deploy", kind: "fixed", from: "ask", to: "deploy" },
+    { id: "e-deploy-term", kind: "fixed", from: "deploy", to: "term" },
+    ...(withTimeout
+      ? [
+          {
+            id: "e-ask-notify",
+            kind: "conditional" as const,
+            from: "ask",
+            to: "notify_timeout",
+            route: "timeout",
+          },
+          {
+            id: "e-notify-term",
+            kind: "fixed" as const,
+            from: "notify_timeout",
+            to: "term",
+          },
+        ]
+      : []),
+  ];
+  return {
+    descriptor_version: 1,
+    run_id: "run-human-ask",
+    revision_id: "rev-human-ask",
+    goal: "Verify human-ask routing",
+    nodes,
+    edges,
+    entry_node_ids: ["ask"],
+    concurrency_limit: 2,
+    terminal_verification_node_id: "term",
+  };
+}

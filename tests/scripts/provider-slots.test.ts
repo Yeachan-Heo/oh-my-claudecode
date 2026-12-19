@@ -565,6 +565,19 @@ async function waitFor(fn: () => boolean, ms = 10000, what = 'condition'): Promi
   }
 }
 
+/** Poll until a file the child writes holds a complete JSON document (existence alone may race the flush). */
+async function waitForJson<T>(path: string, ms = 10000, what = path): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    try {
+      return JSON.parse(readFileSync(path, 'utf8')) as T;
+    } catch {
+      if (Date.now() > end) throw new Error(`timeout waiting for ${what}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+}
+
 // One pass of a free-slot check that holds a slot for a moment and gives it back, the way `provider-task start`
 // checks a free slot and the way a status read would. A separate process, so the race with the holder is real.
 const CHECKER = [
@@ -788,8 +801,8 @@ describe('provider-task start and overlapping holders', () => {
     const dead = await reapedPid();
     const feed = spawnSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', JSON.stringify({ pid: dead, ts: Date.now() }), fifo], { timeout: 15000 });
     expect(feed.status, 'the staller was blocked in the scan when the claim was published').toBe(0);
-    await waitFor(() => existsSync(report), 10000, 'the staller reports its attempt');
-    expect(JSON.parse(readFileSync(report, 'utf8')).taken, 'the slot write is refused: the pause was read again after the scan').toBeNull();
+    const stalled = await waitForJson<{ taken: string | null }>(report, 10000, 'the staller reports its attempt');
+    expect(stalled.taken, 'the slot write is refused: the pause was read again after the scan').toBeNull();
     expect(slotFiles(), 'no slot of the stalled taker is on the disk').toEqual([]);
     expect(existsSync(fifo), 'the blocking file went out with the scan of the staller (a dead owner)').toBe(false);
   });
@@ -824,9 +837,9 @@ describe('provider-task start and overlapping holders', () => {
     // would hang the feed into a loud timeout.
     const feed = spawnSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', 'x', fifo], { timeout: 15000 });
     expect(feed.status, 'the staller was blocked in the slot scan while the markers appeared').toBe(0);
-    await waitFor(() => existsSync(report), 10000, 'the staller reports its attempt');
+    const stalled = await waitForJson<{ taken: string | null }>(report, 10000, 'the staller reports its attempt');
     expect(markerFiles(), 'the live claim survived the read of the staller').toEqual([`.pause-${process.pid}`]);
-    expect(JSON.parse(readFileSync(report, 'utf8')).taken, 'the taker still writes no slot: the claim the recheck read refuses it').toBeNull();
+    expect(stalled.taken, 'the taker still writes no slot: the claim the recheck read refuses it').toBeNull();
     expect(slotFiles(), 'no slot of the stalled taker is on the disk').toEqual([]);
     expect(existsSync(fifo), 'the blocking slot file went out with the scan of the staller (not JSON)').toBe(false);
     expect(existsSync(join(slotsDir, '.pause-old')), 'the marker past the age limit is cleaned up').toBe(false);
@@ -867,8 +880,7 @@ describe('provider-task start and overlapping holders', () => {
     expect(existsSync(join(slotsDir, `.pause-${process.pid}`)), 'no marker was published inside the critical section of the taker').toBe(false);
     // The take completes before any claim stands: the feed releases the parked write and with it the lock.
     spawnSync('sh', ['-c', 'printf x > "$1"', 'sh', fifo], { timeout: 15000 });
-    await waitFor(() => existsSync(report), 10000, 'the parked taker reports its take');
-    const parkedTake = JSON.parse(readFileSync(report, 'utf8')) as { taken: string | null };
+    const parkedTake = await waitForJson<{ taken: string | null }>(report, 10000, 'the parked taker reports its take');
     expect(parkedTake.taken, 'the take of the parked taker completed before the claim landed').toBeTruthy();
     // The claim lands first once the critical section is closed, and the standing pause keeps a fresh taker out
     // beside the slot the first taker kept.
@@ -882,8 +894,8 @@ describe('provider-task start and overlapping holders', () => {
     ].join('\n');
     const refuseReport = join(dir, 'refused-report.json');
     tracked(spawn(process.execPath, ['-e', FRESH, SLOTS_LIB, slotsDir, refuseReport], { stdio: 'ignore' }));
-    await waitFor(() => existsSync(refuseReport), 10000, 'the fresh taker reports its attempt');
-    expect(JSON.parse(readFileSync(refuseReport, 'utf8')).taken, 'the standing pause keeps the fresh taker out').toBeNull();
+    const refused = await waitForJson<{ taken: string | null }>(refuseReport, 10000, 'the fresh taker reports its attempt');
+    expect(refused.taken, 'the standing pause keeps the fresh taker out').toBeNull();
   });
   it.skipIf(!HAS_MKFIFO)('the set a pause read returns names a claim published while the read ran', async () => {
     // The fifo parks the reader inside its first pass; the writer that feeds it publishes the claim first, so the
@@ -924,8 +936,8 @@ describe('provider-task start and overlapping holders', () => {
     // Second feed: blocks until the reader opened the fifo again (its last pass), then hands it the payload.
     const feedLast = spawnSync('sh', ['-c', 'exec 3>"$1"; printf "%s" "$2" >&3; exec 3>&-', 'sh', fifo, payload], { timeout: 30000 });
     expect(feedLast.status, 'the last pass of the read was still reading the markers while the claim stood').toBe(0);
-    await waitFor(() => existsSync(report), 10000, 'the reader reports the set it returned');
-    expect(JSON.parse(readFileSync(report, 'utf8')), 'the returned set names the holder of the fifo and the claim published during the read')
+    const returned = await waitForJson<number[]>(report, 10000, 'the reader reports the set it returned');
+    expect(returned, 'the returned set names the holder of the fifo and the claim published during the read')
       .toEqual(expect.arrayContaining([holder.pid as number, claimer.pid as number]));
   });
   it('the read-only start check judges a slot identified by the platform probe by that identity', () => {
