@@ -271,7 +271,7 @@ describe('sqlite engine choice', () => {
     withEnv('OMC_TEST_NODE_SQLITE_LOAD_FAILURE', '1', () => {
       withEnv('OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', '1', () => {
         expect(() => runSqliteOperation({ op: 'list', path: usersDb })).toThrow(
-          /No SQLite engine.*npm rebuild better-sqlite3 or use Node 22\.16 or later/,
+          /No SQLite engine.*Run `npm rebuild better-sqlite3` or use Node 22\.16 or later\./,
         );
       });
     });
