@@ -51,7 +51,8 @@ Read `references/alignment-workflow.md` before the first comparison pass.
 Normalize:
 
 ```sh
-"${CLAUDE_SKILL_DIR}/scripts/normalize_trace.py" \
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-align" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-align"; do [ -d "$H/scripts" ] && break; H=; done
+"$H/scripts/normalize_trace.py" \
   .omc/repro-runs/reference/http.jsonl \
   > .omc/repro-runs/reference/normalized.json
 ```
@@ -59,7 +60,8 @@ Normalize:
 Compare:
 
 ```sh
-"${CLAUDE_SKILL_DIR}/scripts/compare_traces.py" \
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-align" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-align"; do [ -d "$H/scripts" ] && break; H=; done
+"$H/scripts/compare_traces.py" \
   .omc/repro-runs/reference/normalized.json \
   .omc/repro-runs/target/normalized.json
 ```
@@ -67,8 +69,9 @@ Compare:
 Run a paired shell scenario:
 
 ```sh
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-align" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-align"; do [ -d "$H/scripts" ] && break; H=; done
 REPRO_REFERENCE_AGENT=codex \
-"${CLAUDE_SKILL_DIR}/scripts/run_pair_capture.sh" \
+"$H/scripts/run_pair_capture.sh" \
   .omc/repro-runs/slash-help \
   "codex exec '/help'" \
   "npm test -- --runInBand"

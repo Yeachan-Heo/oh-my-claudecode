@@ -20,6 +20,10 @@ with their upstream path only.
 | `skills/agent-reproduce-feature/references/capture-workflow.md` | `agent-reproduce-feature/references/capture-workflow.md` |
 | `skills/repo-hygiene/SKILL.md` | `repo-hygiene/SKILL.md` |
 | `skills/find-simplifications/SKILL.md` | `find-simplifications/SKILL.md` |
+| `skills/repo-hygiene/references/scan.md` | `repo-hygiene/references/scan.md` |
+| `skills/repo-hygiene/references/fix.md` | `repo-hygiene/references/fix.md` |
+| `skills/find-simplifications/references/survey.md` | `find-simplifications/references/survey.md` |
+| `skills/find-simplifications/references/land.md` | `find-simplifications/references/land.md` |
 
 Changes made in the port: the output directory is `.omc/repro-runs/`; the
 scripts are referenced through `${CLAUDE_SKILL_DIR}`; the Claude Code state

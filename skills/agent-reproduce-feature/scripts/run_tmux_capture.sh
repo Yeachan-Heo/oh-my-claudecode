@@ -48,10 +48,12 @@ tmux capture-pane -t "${session}" -p -S - > "${out_dir}/tmux-pane.txt"
 
 {
   echo "session=${session}"
-  echo "attach=tmux attach -t ${session}"
-  echo "capture=tmux capture-pane -t ${session} -p -S - > ${out_dir}/tmux-pane.txt"
-  echo "kill=tmux kill-session -t ${session}"
-  echo "keep_session=REPRO_TMUX_KEEP_SESSION=1"
+  # The session outlives this script only with REPRO_TMUX_KEEP_SESSION=1, so only then are its commands listed.
+  if [[ "${REPRO_TMUX_KEEP_SESSION:-0}" == "1" ]]; then
+    echo "attach=tmux attach -t ${session}"
+    echo "capture=tmux capture-pane -t ${session} -p -S - > ${out_dir}/tmux-pane.txt"
+    echo "kill=tmux kill-session -t ${session}"
+  fi
 } > "${out_dir}/tmux-session.txt"
 
 cat "${out_dir}/tmux-session.txt"

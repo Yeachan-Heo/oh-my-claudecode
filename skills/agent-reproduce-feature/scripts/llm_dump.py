@@ -40,14 +40,35 @@ SENSITIVE_HEADERS = {
     "openai-organization",
     "openai-project",
 }
+# Header and URL query names: substring match, values are plain strings.
 SENSITIVE_KEY_RE = re.compile(
     r"(?i)(api[-_]?key|authorization|cookie|password|secret|token|credential|"
     r"access[-_]?token|refresh[-_]?token|client[-_]?secret|session)"
 )
+# JSON body keys: exact names only, so model settings such as max_tokens and
+# tool schema properties such as session_id keep their structure.
+SENSITIVE_BODY_KEYS = frozenset(
+    {
+        "authorization",
+        "api_key",
+        "api-key",
+        "x-api-key",
+        "password",
+        "secret",
+        "client_secret",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "cookie",
+        "token",
+    }
+)
+# Credential shapes in free text need 16 or more token characters, so prose such as
+# "token limit" or "basic formatting" is left alone.
 TOKEN_PATTERNS = (
-    (re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]+"), "Bearer [REDACTED]"),
-    (re.compile(r"(?i)\bbasic\s+[a-z0-9._~+/=-]+"), "Basic [REDACTED]"),
-    (re.compile(r"(?i)\btoken\s+[a-z0-9._~+/=-]+"), "Token [REDACTED]"),
+    (re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]{16,}"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)\bbasic\s+[a-z0-9._~+/=-]{16,}"), "Basic [REDACTED]"),
+    (re.compile(r"(?i)\btoken\s+[a-z0-9._~+/=-]{16,}"), "Token [REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"), "sk-[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AKIA[REDACTED]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "AIza[REDACTED]"),
@@ -90,13 +111,15 @@ def _redact_text(text: str) -> str:
 
 
 def _redact_json(value: Any, key: str | None = None) -> Any:
-    if key is not None and SENSITIVE_KEY_RE.search(key):
-        return "[REDACTED]"
+    # Only string values under a sensitive key are replaced. Objects are always
+    # walked, and numbers and booleans are never replaced.
     if isinstance(value, dict):
         return {str(k): _redact_json(v, str(k)) for k, v in value.items()}
     if isinstance(value, list):
         return [_redact_json(item) for item in value]
     if isinstance(value, str):
+        if key is not None and key.lower() in SENSITIVE_BODY_KEYS:
+            return "[REDACTED]"
         return _redact_text(value)
     return value
 

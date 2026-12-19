@@ -9,7 +9,7 @@ Stop and say why if any of these fails:
 - A maintainer approved this id. The approval must be on the ledger or given in this session; in the second case, record it on the ledger before opening the PR. No approval, no PR.
 - The id is not `declined`.
 - The candidate is landable. Report-only surface never gets a PR.
-- `git fetch origin` succeeds. Then cut `simplify/<id>` from `origin/main`. Do not cut from a stale ref.
+- `git fetch origin` succeeds. Then cut `simplify/<id>` from `origin/dev`. Do not cut from a stale ref.
 - No other `simplify/*` PR is open.
 
 ## 1. Re-verify
@@ -44,7 +44,7 @@ Read the full diff as if it were wrong. Write down what each pass raised and how
 
 ## 5. PR
 
-Use the `pr` skill for the title and body. The prose says why the surface is unneeded, without naming files in the prose. Put the machine detail in one collapsed `<details>` block: id, class, every consumer and its kind, the proof steps run, and lines removed. End the body with the marker line:
+Open the PR against `dev`, the development branch; `main` is the release branch. Use the `pr` skill for the title and body. The prose says why the surface is unneeded, without naming files in the prose. Put the machine detail in one collapsed `<details>` block: id, class, every consumer and its kind, the proof steps run, and lines removed. End the body with the marker line:
 
 `<!-- find-simplifications:id=<id> -->`
 

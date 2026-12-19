@@ -42,13 +42,14 @@ Use both when a feature has model calls and visible terminal state.
 Run a state snapshot before and after the reference scenario:
 
 ```sh
-${CLAUDE_SKILL_DIR}/scripts/capture_state.py \
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+"$H/scripts/capture_state.py" \
   snapshot OUT_DIR/state-before --agent codex
 
-${CLAUDE_SKILL_DIR}/scripts/capture_state.py \
+"$H/scripts/capture_state.py" \
   snapshot OUT_DIR/state-after --agent codex
 
-${CLAUDE_SKILL_DIR}/scripts/capture_state.py \
+"$H/scripts/capture_state.py" \
   diff OUT_DIR/state-before OUT_DIR/state-after \
   --out-dir OUT_DIR/state-diff
 ```
@@ -84,7 +85,8 @@ python -m pip install --user mitmproxy
 Run a command under capture:
 
 ```sh
-${CLAUDE_SKILL_DIR}/scripts/run_with_mitm.sh OUT_DIR -- COMMAND ARG...
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+"$H/scripts/run_with_mitm.sh" OUT_DIR -- COMMAND ARG...
 ```
 
 Generated files:
@@ -118,18 +120,21 @@ mitmproxy intercepts TLS with its own CA. The wrapped CLI must trust that CA; ot
 Run:
 
 ```sh
-${CLAUDE_SKILL_DIR}/scripts/run_tmux_capture.sh OUT_DIR COMMAND ARG...
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+"$H/scripts/run_tmux_capture.sh" OUT_DIR COMMAND ARG...
 ```
 
 Generated files:
 
 - `tmux-pane.txt`: captured pane contents
-- `tmux-session.txt`: session metadata and attach instructions
+- `tmux-session.txt`: the session name; with `REPRO_TMUX_KEEP_SESSION=1`, also the attach, capture, and kill commands
 - `command.txt`: the launched command
 
-The tmux session stays alive so the outer agent can send keys, inspect output, and capture again. Kill it after use:
+The script kills the tmux session when it exits, unless `REPRO_TMUX_KEEP_SESSION=1` is set. Set it for multi-step capture, where the outer agent sends keys, inspects output, and captures again. Kill the session after use, using the name in `tmux-session.txt`:
 
 ```sh
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+REPRO_TMUX_KEEP_SESSION=1 "$H/scripts/run_tmux_capture.sh" OUT_DIR COMMAND ARG...
 tmux kill-session -t SESSION_NAME
 ```
 

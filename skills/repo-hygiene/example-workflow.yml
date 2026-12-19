@@ -30,7 +30,8 @@ jobs:
         with:
           name: hygiene-findings
           path: .hygiene/
-          if-no-files-found: ignore
+          include-hidden-files: true
+          if-no-files-found: error
 
   fix:
     needs: scan
@@ -41,6 +42,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - name: Install repository dependencies
+        run: npm ci
       - uses: actions/download-artifact@v4
         with:
           name: hygiene-findings
@@ -52,10 +59,12 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           set -euo pipefail
+          git config user.name "repo-hygiene"
+          git config user.email "repo-hygiene@users.noreply.github.com"
           branch="repo-hygiene/${GITHUB_RUN_ID}"
           git checkout -b "$branch"
           base=$(git rev-parse HEAD)
-          claude -p "/oh-my-claudecode:repo-hygiene fix. Work dir: .hygiene" --allowedTools "Read" "Edit" "Write" "Grep" "Glob" "Bash(git:*)" "Bash(npx:*)"
+          claude -p "/oh-my-claudecode:repo-hygiene fix. Work dir: .hygiene" --allowedTools "Read" "Edit" "Write" "Grep" "Glob" "Bash(git:*)" "Bash(npx:*)" "Bash(npm run lint:*)"
           if [ "$(git rev-parse HEAD)" != "$base" ]; then
             git push origin "HEAD:refs/heads/$branch"
           fi

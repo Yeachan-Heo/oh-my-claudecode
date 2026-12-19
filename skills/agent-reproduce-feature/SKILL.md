@@ -78,8 +78,9 @@ Read `references/capture-workflow.md` before running capture for the first time 
 Prefer a fresh output directory per run:
 
 ```sh
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
 mkdir -p .omc/repro-runs/slash-command-baseline
-"${CLAUDE_SKILL_DIR}/scripts/run_with_mitm.sh" \
+"$H/scripts/run_with_mitm.sh" \
   .omc/repro-runs/slash-command-baseline \
   -- codex exec "exercise the Codex feature here"
 ```
@@ -87,15 +88,17 @@ mkdir -p .omc/repro-runs/slash-command-baseline
 For Claude Code, use the discovered headless command if available; otherwise use tmux:
 
 ```sh
-"${CLAUDE_SKILL_DIR}/scripts/run_tmux_capture.sh" \
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+"$H/scripts/run_tmux_capture.sh" \
   .omc/repro-runs/slash-command-claude \
   claude
 ```
 
-For interactive slash commands or terminal rendering, use tmux:
+For interactive slash commands or terminal rendering, use tmux. The script kills its tmux session when it exits. For multi-step capture, where you send keys, inspect output, and capture again, keep the session with `REPRO_TMUX_KEEP_SESSION=1`; `tmux-session.txt` then lists the attach, capture, and kill commands:
 
 ```sh
-"${CLAUDE_SKILL_DIR}/scripts/run_tmux_capture.sh" \
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+REPRO_TMUX_KEEP_SESSION=1 "$H/scripts/run_tmux_capture.sh" \
   .omc/repro-runs/slash-command-tui \
   codex
 ```
@@ -107,17 +110,18 @@ Generated files for tmux are listed in `references/capture-workflow.md`. The mit
 Capture reference-agent state before and after a run:
 
 ```sh
-"${CLAUDE_SKILL_DIR}/scripts/capture_state.py" \
+for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/agent-reproduce-feature" "${OMC_PLUGIN_ROOT:-}/skills/agent-reproduce-feature"; do [ -d "$H/scripts" ] && break; H=; done
+"$H/scripts/capture_state.py" \
   snapshot .omc/repro-runs/slash-command-baseline/state-before \
   --agent codex
 
 # Run the reference scenario here.
 
-"${CLAUDE_SKILL_DIR}/scripts/capture_state.py" \
+"$H/scripts/capture_state.py" \
   snapshot .omc/repro-runs/slash-command-baseline/state-after \
   --agent codex
 
-"${CLAUDE_SKILL_DIR}/scripts/capture_state.py" \
+"$H/scripts/capture_state.py" \
   diff \
   .omc/repro-runs/slash-command-baseline/state-before \
   .omc/repro-runs/slash-command-baseline/state-after \

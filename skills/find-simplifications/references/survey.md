@@ -6,12 +6,12 @@ Treat every `file:line` you see in notes as a lead whose line number may be wron
 
 ## 0. Before searching
 
-1. Survey fresh code. Fetch first, then search a detached worktree at `origin/main`, so the checkout is never switched:
+1. Survey fresh code. Fetch first, then search a detached worktree at `origin/dev`, the development branch that feature PRs target, so the checkout is never switched:
 
    ```bash
    git fetch origin || exit 1
    rm -rf .omc/audit/survey && git worktree prune
-   git worktree add --detach .omc/audit/survey origin/main || exit 1
+   git worktree add --detach .omc/audit/survey origin/dev || exit 1
    ```
 
    `.omc/` is gitignored. Run every search below from that worktree. Fetch updates only the ref; the worktree is what gets read. A stale base invents dead surface someone already deleted.
