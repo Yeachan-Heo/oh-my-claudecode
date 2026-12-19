@@ -14,7 +14,7 @@
  */
 
 import { createHash } from 'crypto';
-import { existsSync, readFileSync, readdirSync, unlinkSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, mkdirSync } from 'fs';
 import { join, resolve, sep } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
@@ -38,19 +38,27 @@ const LOG_FILE = 'log.md';
 const ENVIRONMENT_FILE = 'environment.md';
 /** Graph schema. */
 export const SCHEMA_FILE = 'SCHEMA.md';
-const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE, SCHEMA_FILE]);
-const RESERVED_FILES_LOWERCASE = new Set([...RESERVED_FILES].map(name => name.toLowerCase()));
+const RESERVED_FILES = new Set([INDEX_FILE, LOG_FILE, ENVIRONMENT_FILE]);
 
 /**
- * Reserved names match without regard to case. On Windows and default macOS file systems SCHEMA.md and schema.md are
- * one file, and the title "Schema" gives the page slug schema.md, so the case-sensitive check is not enough.
+ * Whether filename is the graph schema file. SCHEMA.md is. A name that differs only in case is the same file on Windows
+ * and default macOS file systems, so it is refused too there. On a case-sensitive file system it is a page of its own,
+ * and stays one: the check compares the files, not the names.
  */
-function isReservedFile(filename: string): boolean {
-  return RESERVED_FILES_LOWERCASE.has(filename.toLowerCase());
+function isSchemaFile(wikiDir: string, filename: string): boolean {
+  if (filename === SCHEMA_FILE) return true;
+  if (filename.toLowerCase() !== SCHEMA_FILE.toLowerCase()) return false;
+  return isSameFile(join(wikiDir, SCHEMA_FILE), join(wikiDir, filename));
 }
 
-function isSchemaFile(filename: string): boolean {
-  return filename.toLowerCase() === SCHEMA_FILE.toLowerCase();
+function isSameFile(first: string, second: string): boolean {
+  try {
+    const a = statSync(first);
+    const b = statSync(second);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
 }
 
 // ============================================================================
@@ -285,8 +293,8 @@ function safeWikiPath(wikiDir: string, filename: string): string | null {
 
 /** Read a single wiki page by filename. Returns null if not found or unparseable. */
 export function readPage(root: string, filename: string): WikiPage | null {
-  if (isSchemaFile(filename)) return null;
   const wikiDir = getWikiDir(root);
+  if (isSchemaFile(wikiDir, filename)) return null;
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return null;
 
@@ -313,7 +321,7 @@ export function listPages(root: string): string[] {
   if (!existsSync(wikiDir)) return [];
 
   return readdirSync(wikiDir)
-    .filter(f => f.endsWith('.md') && !isReservedFile(f))
+    .filter(f => f.endsWith('.md') && !RESERVED_FILES.has(f) && !isSchemaFile(wikiDir, f))
     .sort();
 }
 
@@ -344,10 +352,11 @@ export function readLog(root: string): string | null {
 
 /** Write a wiki page to disk. MUST be called inside withWikiLock. */
 export function writePageUnsafe(root: string, page: WikiPage): void {
-  if (isReservedFile(page.filename)) {
+  const wikiDir = getWikiDir(root);
+  if (RESERVED_FILES.has(page.filename) || isSchemaFile(wikiDir, page.filename)) {
     throw new Error(`Cannot write to reserved wiki file: ${page.filename}`);
   }
-  const wikiDir = ensureWikiDir(root);
+  ensureWikiDir(root);
   const filePath = safeWikiPath(wikiDir, page.filename);
   if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
   atomicWriteFileSync(filePath, serializePage(page));
@@ -355,8 +364,8 @@ export function writePageUnsafe(root: string, page: WikiPage): void {
 
 /** Delete a wiki page. MUST be called inside withWikiLock. */
 export function deletePageUnsafe(root: string, filename: string): boolean {
-  if (isSchemaFile(filename)) return false;
   const wikiDir = getWikiDir(root);
+  if (isSchemaFile(wikiDir, filename)) return false;
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return false;
   if (!existsSync(filePath)) return false;
@@ -521,7 +530,10 @@ export function titleToSlug(title: string): string {
     .toLowerCase()
     .normalize('NFC');
   const mixed = /(?![a-z0-9])[\p{L}\p{N}]/u.test(words);
-  if (!mixed && base.length <= MAX_SLUG_LENGTH) return `${base}.md`;
+  if (!mixed && base.length <= MAX_SLUG_LENGTH) {
+    // "schema.md" is the graph schema's name on a case-insensitive file system, so the title "Schema" gets a hashed name.
+    return base === 'schema' ? `schema-${hashTitle(base)}.md` : `${base}.md`;
+  }
 
   // Include the words lost to ASCII conversion or truncation in the hash.
   const key = mixed ? words : base;
@@ -543,7 +555,7 @@ function legacyFilenames(title: string): string[] {
 function findPageFilename(title: string, getPage: PageLookup): string {
   const slug = titleToSlug(title);
   const [legacy] = legacyFilenames(title);
-  if (legacy === slug || isReservedFile(legacy)) return slug;
+  if (legacy === slug || RESERVED_FILES.has(legacy)) return slug;
 
   const page = getPage(legacy);
   return page && titleToSlug(page.frontmatter.title) === slug ? legacy : slug;
