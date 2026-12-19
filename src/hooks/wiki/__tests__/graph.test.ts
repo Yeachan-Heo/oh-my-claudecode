@@ -109,6 +109,114 @@ describe('wiki frontmatter keeps graph fields and unknown keys (sub-step a)', ()
     expect(parsed?.frontmatter.relations).toBeUndefined();
     expect(parsed?.frontmatter.extra).toEqual(['relations: [not json']);
   });
+
+  it('reads known keys only from their own lines: nested lines of an unknown block do not override them after a rewrite', () => {
+    const raw = [
+      '---',
+      'meta:',
+      '  title: "Nested"',
+      '  created: 2020-01-01T00:00:00.000Z',
+      'title: "Alice"',
+      'tags: ["person"]',
+      'created: 2026-01-01T00:00:00.000Z',
+      'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []',
+      'links: []',
+      'category: reference',
+      'confidence: medium',
+      'schemaVersion: 1',
+      '---',
+      '',
+      '# Alice',
+      '',
+    ].join('\n');
+
+    const first = parseFrontmatter(raw);
+    expect(first?.frontmatter.title).toBe('Alice');
+    expect(first?.frontmatter.created).toBe('2026-01-01T00:00:00.000Z');
+    expect(first?.frontmatter.extra).toEqual(['meta:', '  title: "Nested"', '  created: 2020-01-01T00:00:00.000Z']);
+
+    const rewritten = parseFrontmatter(serializePage({ filename: 'alice.md', frontmatter: first!.frontmatter, content: first!.content }));
+    expect(rewritten?.frontmatter.title).toBe('Alice');
+    expect(rewritten?.frontmatter.created).toBe('2026-01-01T00:00:00.000Z');
+  });
+});
+
+describe('ingest next to a malformed relations line', () => {
+  const SCHEMA_TEXT = [
+    '# Wiki Schema',
+    '',
+    '## Relations',
+    '',
+    '| Relation | From (tag) | To (tag) | Notes |',
+    '|---|---|---|---|',
+    '| CONTRIBUTED_TO | person | service | |',
+    '',
+  ].join('\n');
+
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-malformed-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), SCHEMA_TEXT);
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'alice.md'), [
+      '---',
+      'title: "Alice"',
+      'tags: ["person"]',
+      'created: 2026-01-01T00:00:00.000Z',
+      'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []',
+      'links: []',
+      'category: reference',
+      'confidence: medium',
+      'schemaVersion: 1',
+      'relations: [not json',
+      '---',
+      '',
+      '# Alice',
+      '',
+    ].join('\n'));
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+  });
+
+  it('refuses the new relations with a reason and keeps the page to one relations line', () => {
+    const result = ingestKnowledge(tempDir, {
+      title: 'Alice',
+      content: 'Alice wrote the billing retry logic.',
+      tags: ['person'],
+      category: 'reference',
+      sources: ['raw/facts.md'],
+      relations: [{ rel: 'CONTRIBUTED_TO', to: 'billing', evidence: 'Alice wrote the billing retry logic' }],
+    });
+
+    expect(result.rejectedRelations).toEqual([{
+      rel: 'CONTRIBUTED_TO',
+      to: 'billing',
+      reason: 'relations line in page is not valid JSON; fix it by hand',
+    }]);
+    const file = readFileSync(path.join(tempDir, '.omc', 'wiki', 'alice.md'), 'utf-8');
+    expect(file.match(/^relations:/gm)).toHaveLength(1);
+    expect(file).toContain('relations: [not json');
+  });
 });
 
 describe('wiki page writes keep graph fields and unknown keys', () => {
@@ -900,6 +1008,64 @@ describe('wiki_relation_audit (sub-step f)', () => {
   });
 });
 
+describe('wiki_relation_audit with two relations that differ only in source (sub-step f)', () => {
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousGraph: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-graph-dup-'));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousGraph = process.env.OMC_WIKI_GRAPH;
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_WIKI_GRAPH = '1';
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), [
+      '# Wiki Schema', '', '## Relations', '', '| Relation | From (tag) | To (tag) | Notes |', '|---|---|---|---|', '| CONTRIBUTED_TO | person | service | |', '',
+    ].join('\n'));
+    const evidence = 'Alice wrote the billing retry logic';
+    writePage(tempDir, {
+      filename: 'billing.md',
+      frontmatter: { ...FRONTMATTER_BASE, title: 'Billing', tags: ['service'] },
+      content: '\n# Billing\n',
+    });
+    writePage(tempDir, {
+      filename: 'alice.md',
+      frontmatter: {
+        ...FRONTMATTER_BASE,
+        relations: [
+          { rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'raw/a.md', evidence },
+          { rel: 'CONTRIBUTED_TO', to: 'billing.md', source: 'raw/b.md', evidence },
+        ],
+      },
+      content: `\n# Alice\n\n${evidence}.\n`,
+    });
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+    else process.env.OMC_WIKI_GRAPH = previousGraph;
+  });
+
+  it('lists each relation once with its own id, and the audit completes with a verdict for each', () => {
+    const sample = runWikiRelationAudit(tempDir, {});
+    const ids = sample.split('\n').filter(line => /^[0-9a-f]{12} /.test(line)).map(line => line.split(' ')[0]);
+    expect(ids).toHaveLength(2);
+    expect(new Set(ids).size).toBe(2);
+
+    const result = runWikiRelationAudit(tempDir, { verdicts: ids.map(id => ({ id, correct: true })) });
+    expect(result).toContain('2/2 correct (100%)');
+  });
+});
+
 describe('wiki_merge propose (sub-step g)', () => {
   let tempDir: string;
   let previousHome: string | undefined;
@@ -962,6 +1128,26 @@ describe('wiki_merge propose (sub-step g)', () => {
     const text = runWikiMerge(tempDir);
 
     expect(text).not.toContain('acme-a.md');
+  });
+
+  it('counts a page that links to both candidates as a shared neighbour', () => {
+    const page = (filename: string, title: string, tags: string[], links: string[]) =>
+      writePage(tempDir, {
+        filename,
+        frontmatter: {
+          title, tags, created: '2026-01-01T00:00:00.000Z', updated: '2026-01-01T00:00:00.000Z',
+          sources: [], links, category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+        },
+        content: `\n# ${title}\n`,
+      });
+    // Two pages with the same name, each with a different outgoing link; only the directory links to both.
+    page('acme-c.md', 'Acme Corp', ['org'], ['ana.md']);
+    page('acme-d.md', 'Acme Corp', ['org'], ['ben.md']);
+    page('directory.md', 'Directory', ['directory'], ['acme-c.md', 'acme-d.md']);
+
+    const text = runWikiMerge(tempDir);
+
+    expect(text.split('\n').some(line => line.includes('acme-c.md') && line.includes('acme-d.md') && line.includes('shared neighbours: directory.md'))).toBe(true);
   });
 
   it('exposes wiki_merge without an apply op or an approval argument', () => {
