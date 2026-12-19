@@ -21,6 +21,14 @@ All variables are read by the `omc council` command. The worker receives the res
 
 A concurrency limit must be a whole number of at least 1; any other value falls back to its default. `OMC_COUNCIL_CHAIR_FALLBACK_MAX` accepts `0`.
 
+## Modes
+
+- **council** (default): the four phases below, with a chair synthesis.
+- **debate** (`--mode debate`): `--rounds 1` to `10`, `--style quick|thorough|adversarial|collaborative`, `--critique cross|blinded`, `--words N`. Every seat answers in every round; round 2 onward shows the previous round's answers, labelled `Doradca N` when blinded. An answer scoring under 50 points gets one elaboration. Points: 25 each for a 50 to 1000 word length, a citation or link, a code block, and a reference to another seat. An answer of 50 to 74 is accepted and flagged. A round with fewer than two accepted answers is `incomplete` and ends the debate.
+- **panel** (any of `--goal`, `--depth`, `--members`, `--persona`, `--providers`, `--max-calls`, `--research-first`, `--dry-run`): the council phases with personas, depth, a call preflight and a ratification by veto roles. See `references/personas.md`.
+
+The verdict reading of a debate or panel summary is in `references/verdicts.md`.
+
 ## Phases
 
 1. **advice**: every seat answers the task alone.
@@ -36,10 +44,13 @@ Each dispatch has a 10 minute limit; the process is killed after it.
 
 `<state>/council/<run-id>/` holds:
 
-- `request.json`: the resolved request (task, roster, context paths, limits, grounding options). It holds no credentials.
+- `request.json`: the resolved request (task, roster, context paths, limits, grounding options, mode, panel). It holds no credentials.
+- `preflight.json`: panel runs only. The seats, the call count by phase, `maxCalls` and `exceeded`.
 - `usage.jsonl`: one line per dispatch: `phase`, `seat`, `provider`, `bytes_in`, `bytes_out`, `ms`, `ok`.
 - `stderr/<seat>.log`: stderr of each failed dispatch, prefixed with its phase.
 - `chair.txt`: the chair's text, when a chair answer was accepted.
+- `answers/<seat>.md`: panel runs only. The final answer of each seat.
+- `state.json`, `rounds/<rNNN>_<seat>.md`, `retries/<rNNN>_<seat>/response.md`: debate runs only. `state.json` lists each round with its `status`, `accepted`, `excluded` and `flagged` seats.
 - `summary.json`: written last, atomically. It is the signal `omc council wait` waits for.
 
 ## summary.json
@@ -50,6 +61,8 @@ Each dispatch has a 10 minute limit; the process is killed after it.
 - `seats[]`: `seat`, `provider`, `status` (`valid`, `blind`, `failed`), `grounding`.
 - `chair`: `seat`, `status` (the grounding status of the chair answer, or `failed`), `attempts`.
 - `usage`: `dispatches`, `bytes_in`, `bytes_out`, `ms` summed over `usage.jsonl`.
+- Debate runs add `mode: "debate"`, `rounds_completed`, and each seat's `flagged` and `answer` (the path of its accepted answer).
+- Panel runs add `goal`, `depth` and `vetoes[]` (`seat`, `persona`, `reason`).
 
 Token counts are not reported: provider CLIs in this path do not return them.
 
