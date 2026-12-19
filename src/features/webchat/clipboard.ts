@@ -57,12 +57,12 @@ function describeFailure(result: SpawnSyncReturns<string>): string {
 export function copyClipboardText(text: string, cwd: string, env: NodeJS.ProcessEnv = process.env): string {
   const custom = env.OMC_WEBCHAT_COPY_CMD;
   if (custom) {
-    const result = spawnSync(custom, { cwd, shell: true, input: text, stdio: COPY_STDIO, timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
+    const result = spawnSync(custom, { cwd, shell: true, input: text, encoding: 'utf-8', stdio: COPY_STDIO, timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (result.status !== 0) throw new WebchatError(`OMC_WEBCHAT_COPY_CMD failed: the command ${describeFailure(result)}`);
     return 'OMC_WEBCHAT_COPY_CMD';
   }
   for (const tool of COPY_TOOLS) {
-    const result = spawnSync(tool.command, tool.args, { cwd, input: text, stdio: COPY_STDIO, timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
+    const result = spawnSync(tool.command, tool.args, { cwd, input: text, encoding: 'utf-8', stdio: COPY_STDIO, timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (isMissing(result)) continue;
     if (result.status === 0) return tool.command;
   }
