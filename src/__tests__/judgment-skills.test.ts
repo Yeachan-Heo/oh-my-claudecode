@@ -27,8 +27,20 @@ describe('judgment skills', () => {
       expect(botWebhookUi).toContain('loopback');
     });
 
-    it('never puts a key or token in a URL query string', () => {
-      expect(botWebhookUi).not.toMatch(/https:\/\/[^ ]*[?&](key|token)=/);
+    it('agrees on what the server does with a wrong origin, an extra field and a timeout', () => {
+      expect(botWebhookUi).toContain('A request with a wrong Origin gets a 4xx');
+      expect(botWebhookUi).toContain('an extra payload field is dropped');
+      expect(botWebhookUi).toContain('reported as unknown delivery');
+    });
+
+    it('names no browser skill and marks the click test unverified when no browser control exists', () => {
+      expect(botWebhookUi).not.toContain('`browser` skill');
+      expect(botWebhookUi).toContain('mark the click test unverified');
+    });
+
+    it('states the rule against keys in query strings and rejects any key or token query parameter', () => {
+      expect(botWebhookUi).toContain('Never put a key or token in a URL query string.');
+      expect(botWebhookUi).not.toMatch(/[?&](key|token|api_key|secret)=/i);
     });
   });
 });

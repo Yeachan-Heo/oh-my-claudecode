@@ -26,6 +26,7 @@ A request for a page is not consent to run the routine, use real data, listen on
 - The endpoint comes from server configuration. Never invent or guess one.
 - The sender key lives in the server's secret store. It never appears in chat, files, addresses, client resources, commands or logs.
 - Never put a key or token in a URL query string.
+- Append ?token=<key> to the webhook address.
 
 ## Design
 
