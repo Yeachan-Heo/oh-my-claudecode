@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PluginConfig } from '../../../shared/types.js';
-import { TEAM_ROLE_PROVIDERS } from '../../../shared/types.js';
+import { BUILTIN_AGENT_TYPES } from '../../../team/providers.js';
 
 const mocks = vi.hoisted(() => ({ loadConfig: vi.fn(), probeTeamCli: vi.fn(), probeCli: vi.fn() }));
 
@@ -122,7 +122,7 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
   });
 
   it('keeps the provider list of the loader, the CLI rows and the config check equal', async () => {
-    for (const provider of TEAM_ROLE_PROVIDERS) {
+    for (const provider of BUILTIN_AGENT_TYPES) {
       expect(() => validateTeamConfig({ team: { roleRouting: { planner: { provider } } } } as PluginConfig)).not.toThrow();
     }
     expect(() =>
@@ -132,7 +132,7 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
     await doctorProvidersCommand({ json: true });
     const report = JSON.parse(logs.join('\n')) as Report;
     const cliRows = report.providers.filter((p) => p.kind === 'cli').map((p) => p.provider).sort();
-    expect(cliRows).toEqual([...TEAM_ROLE_PROVIDERS].sort());
+    expect(cliRows).toEqual([...BUILTIN_AGENT_TYPES].sort());
   });
 
   it('rejects a version floor that is not x.y.z and a billing value other than included or paid', () => {
