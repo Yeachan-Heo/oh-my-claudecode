@@ -93,17 +93,21 @@ export class AcpConnection {
       },
       maxMessageBytes(env),
     );
-    // Without a listener, a command that cannot start (ENOENT, EACCES) is an uncaught 'error' that ends the host process.
-    // It fails the peer instead, so the pending initialize request rejects with the reason.
-    child.on('error', (error) => {
-      peer.fail(new AcpError('ACP_ADAPTER_FAILED', `cannot start the adapter "${options.spec.command}": ${error.message}`));
-    });
+    // A command that cannot start (ENOENT, EACCES) emits 'error' and never 'spawn'. Without a listener that 'error' is an uncaught
+    // exception that ends the host process. The listener fails the peer; the spawn outcome below is awaited before initialize is sent.
+    const failure = (error: Error) => new AcpError('ACP_ADAPTER_FAILED', `cannot start the adapter "${options.spec.command}": ${error.message}`);
+    child.on('error', (error) => peer.fail(failure(error)));
     let stderrTail = '';
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
       stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
     });
     try {
+      // Waits for the outcome of the spawn: stdout can end before 'error' is emitted, and that must not be the reported reason.
+      await new Promise<void>((resolve, reject) => {
+        child.once('spawn', () => resolve());
+        child.once('error', (error) => reject(failure(error)));
+      });
       const init = (await peer.request('initialize', {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
