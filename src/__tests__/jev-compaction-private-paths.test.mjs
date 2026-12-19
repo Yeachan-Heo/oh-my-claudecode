@@ -566,9 +566,10 @@ describe('a user message that quotes a withheld result in the task of a request'
       Object.freeze({ role: 'user', text: PLAIN, toolUses: [], handle: 'plain' }),
       ...tail()]));
     expect(run.record).toMatchObject({ result: 'jev' });
-    const tasks = s.bodies.map((b) => JSON.parse(b).state?.task).filter(Array.isArray);
-    expect(tasks.length).toBeGreaterThan(0); // a request with the task went out
-    for (const t of tasks) expect(t, JSON.stringify(t)).toEqual([]); // every part counts as quoting one beyond the limit
+    // Beyond the limit every call is held for a copy, so nothing is scored: a request that goes out carries no task part (every part counts as quoting one).
+    const tasks = s.bodies.map((b) => JSON.parse(b).state?.task).filter((t) => t !== undefined);
+    for (const t of tasks) expect(t, JSON.stringify(t)).toEqual([]);
+    expect(s.bodies.join('\n')).not.toContain(PLAIN);
     expect(run.body).not.toContain(IDENT);
   }, 30000);
 });
