@@ -319,7 +319,7 @@ describe('omc extragoal review', () => {
     });
   }, REVIEW_TIMEOUT_MS);
 
-  it('approves a branch that renames a file to a name with non-ASCII letters without changing a line', () => {
+  it('refuses with exit 14 a rename to a non-ASCII name that has no hunk, and names the file decoded', () => {
     withRepo((root, binDir) => {
       // The rename sits on top of main, so the diff against main holds the rename alone: no hunk and no +++ row names the file.
       git(root, 'checkout', '-q', 'main');
@@ -330,7 +330,10 @@ describe('omc extragoal review', () => {
       git(root, 'merge', '-q', '--no-edit', 'main');
       git(root, 'mv', 'src/plain.txt', 'src/zażółć.txt');
       git(root, 'commit', '-q', '-m', 'rename to non-ASCII');
-      expect(review(root, binDir, [], { FAKE_MODE: 'go' }).status).toBe(0);
+      // A rename with no hunk cannot be cited, so the gate refuses it; the name must come out decoded, not C-quoted.
+      const result = review(root, binDir, [], { FAKE_MODE: 'go' });
+      expect(result.status).toBe(14);
+      expect(result.stderr).toContain('src/zażółć.txt');
     });
   }, REVIEW_TIMEOUT_MS);
 
