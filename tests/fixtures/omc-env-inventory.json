@@ -98,6 +98,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
       "class": "internal"
     },

@@ -39,6 +39,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { evaluateRoleToolCall, roleBashAllowedSummary, roleBashGuardMode, roleBashGuardRoles, roleGuardsTool } from './lib/role-bash-guard.mjs';
 import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteBashCommand } from './lib/bash-intercept.mjs';
+import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 
@@ -2836,6 +2837,23 @@ ${hookOutput.additionalContext}`
   return merged;
 }
 
+// The text of the content rules that matched with action remind (OMC_CONTENT_RULES=1, content-rules.mjs) rides on whatever output the
+// hook emits, unless it denies. Their once-rules count as fired only when the text is attached here, so a call that a later guard
+// refuses keeps them for the next call that passes.
+let contentRuleContext = null;
+function withContentRuleContext(output) {
+  if (!contentRuleContext || !output || typeof output !== 'object') return output;
+  const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
+  if (hookOutput.permissionDecision === 'deny') return output;
+  const { text, commit } = contentRuleContext;
+  contentRuleContext = null;
+  const context = typeof hookOutput.additionalContext === 'string' && hookOutput.additionalContext ? `${text}\n\n${hookOutput.additionalContext}` : text;
+  const merged = { ...output, hookSpecificOutput: { ...hookOutput, hookEventName: 'PreToolUse', additionalContext: context } };
+  delete merged.suppressOutput; // the reminder is meant to be seen
+  commit();
+  return merged;
+}
+
 // The handoff warning (OMC_JEV_HANDOFF=1) rides on whatever output the hook emits, unless it denies. The warning counts as given
 // (its frequency in the handoff state, its journal row) only when it is attached here: a call that a later guard refuses keeps it
 // for the next call that passes.
@@ -3003,6 +3021,7 @@ function emitPreToolUseOutput(output, input, space = 0) {
   output = withHandoffContext(output);
   output = withShellCheckContext(output);
   output = withRewriteNote(output);
+  output = withContentRuleContext(output);
   // With the text cleaning switch on, every text of the output (a refusal, a model routing notice, the shell check warnings, the
   // reminders) is cleaned and bounded here, at the one place where the hook emits, so that no branch can skip it. updatedInput,
   // the decision and the flags are not touched; a text that the model has to give back in full (wholeTexts) is not cut. With
@@ -3891,6 +3910,34 @@ async function main() {
       }, data);
       return;
     }
+
+    // Opt-in content rules (OMC_CONTENT_RULES=1, content-rules.mjs): a rule whose condition matches the tool input denies the call, or
+    // adds its text (remind). Placed before the read budget, so a read-budget warning cannot skip a deny rule; before the Bash rewrite,
+    // so a denied call leaves no rewrite behind. A failure here skips only these rules.
+    let contentDecision = null;
+    try {
+      const contentSession = await openContentRules({
+        directory,
+        sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+        agentId: typeof data.agent_id === 'string' ? data.agent_id : '',
+        stateDir,
+      });
+      if (contentSession) contentDecision = preToolContentDecision(contentSession, { toolName, toolInput: data.toolInput || data.tool_input || {} });
+    } catch { /* the content rules are skipped for this call */ }
+    const contentReason = contentDecision?.deny ? denialReasonWithCounter('content-rule', contentDecision.deny, data, stateDir) : null;
+    // A null reason is a release by the denial counter: the call passes, and its remind text is still attached.
+    if (contentReason !== null && contentDecision?.deny) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: contentReason,
+        },
+      }, data);
+      return;
+    }
+    contentRuleContext = contentDecision?.remind ?? null;
 
     // Read budget (issue #4054): enforce the <Context_Budget> rule that has only
     // existed as prose in agents/explore.md. A full-file Read of an oversized file

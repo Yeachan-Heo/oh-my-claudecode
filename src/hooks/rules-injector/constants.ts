@@ -35,6 +35,15 @@ export const PROJECT_RULE_SUBDIRS: [string, string][] = [
   ['.claude', 'rules'],
 ];
 
+/**
+ * Subdirectories searched for content rules (rule files with a `condition`): the path rules above plus `.omc/rules`. The
+ * path injector does not search `.omc/rules`, so content rules add it only for their own search.
+ */
+export const CONTENT_RULE_PROJECT_SUBDIRS: [string, string][] = [
+  ...PROJECT_RULE_SUBDIRS,
+  ['.omc', 'rules'],
+];
+
 /** Single-file rules that always apply */
 export const PROJECT_RULE_FILES: string[] = [
   '.github/copilot-instructions.md',
