@@ -8,6 +8,7 @@
 import { writeFileSync } from 'fs';
 import { gunzipSync, inflateRawSync } from 'zlib';
 import { isMainThread, parentPort, workerData, Worker } from 'worker_threads';
+import { readDocumentPage, type DocumentPageRequest } from '../document/read-page.js';
 import { hardenWindowsExeSearch } from '../../utils/windows-search.js';
 import { runSqliteOperation, type SqliteEngine, type SqliteOperation } from './sqlite-task.js';
 
@@ -45,6 +46,8 @@ const TASKS: Record<string, Task> = {
     const { renderMermaidASCII } = await import('beautiful-mermaid');
     return renderMermaidASCII(mermaid, options);
   },
+  // Reads one page of a document file (see document/read-page.ts). Resolves to the page text.
+  document: (payload) => readDocumentPage(payload as DocumentPageRequest),
 };
 
 // Only the child process runs the sqlite task. A worker thread cannot be stopped while native SQLite code runs, so a query

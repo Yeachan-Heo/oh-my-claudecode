@@ -1,57 +1,56 @@
 /**
- * document_read: reads the text of a docx, xlsx or pptx file without unpacking it to disk. The tool is in the opt-in
- * group `document`.
+ * document_read: reads the text of a document file without unpacking it to disk, one page at a time. The tool is in the
+ * opt-in group `document`. The read runs in the tool worker, with a time limit: a conversion by LibreOffice has its own
+ * limit inside it.
  */
 
 import { z } from 'zod';
 import { singleErrorBlock } from '../agents/prompt-helpers.js';
-import { openZip } from './archive-reader.js';
-import { readOoxml, type OoxmlKind } from './document/ooxml.js';
-import { capToolText, frameUntrusted, resolveToolFile } from './tool-output.js';
+import { DOCUMENT_EXTENSIONS, documentKindOf } from './document/extract.js';
+import { readDocumentPage } from './document/read-page.js';
+import { runInWorker } from './run-in-worker.js';
+import { resolveToolFile, frameUntrusted } from './tool-output.js';
 import type { ToolDefinition } from './types.js';
 
-/** The most text one call returns, before the frame. */
-const MAX_OUTPUT_BYTES = 32 * 1024;
+/** The time one read may take in the worker: the parts are inflated and parsed, and a legacy file is converted first. */
+const DOCUMENT_TIMEOUT_MS = 180_000;
 
 export const documentReadTool: ToolDefinition<{
   path: z.ZodString;
+  offset: z.ZodOptional<z.ZodNumber>;
+  limit: z.ZodOptional<z.ZodNumber>;
 }> = {
   name: 'document_read',
   description:
-    'Reads the text of a docx, xlsx or pptx file without unpacking it to disk. Headings and tables become Markdown, each sheet a table, each slide a section with its notes. Output is capped at 32 KB.',
+    'Reads docx, xlsx, pptx, odt, ods, odp, epub, rtf, doc, xls or ppt files as Markdown; the last three need soffice on PATH. 40 KB pages: offset, limit, next_offset.',
   annotations: { readOnlyHint: true },
   schema: {
-    path: z.string().describe('Document file path (.docx, .xlsx or .pptx)'),
+    path: z.string().describe('Document file path'),
+    offset: z.number().int().min(0).optional().describe('First unit (0-based)'),
+    limit: z.number().int().min(1).optional().describe('Most units to read'),
   },
   handler: async (args) => {
     try {
-      const kind = kindOf(args.path);
+      const kind = documentKindOf(args.path);
       if (!kind) {
-        return singleErrorBlock(`Unsupported document format: ${args.path}. Supported: .docx, .xlsx, .pptx`);
+        return singleErrorBlock(`Unsupported document format: ${args.path}. Supported: ${DOCUMENT_EXTENSIONS}`);
       }
-      const archive = await openZip(resolveToolFile(args.path, { insideProject: false }));
-      try {
-        const text = await readOoxml(archive, kind);
-        const framed = frameUntrusted(capToolText(text, MAX_OUTPUT_BYTES), {
-          tool: 'document_read',
-          source: args.path,
-        });
-        return { content: [{ type: 'text' as const, text: framed }] };
-      } finally {
-        await archive.close();
-      }
+      const text = (await runInWorker(
+        'document',
+        {
+          path: resolveToolFile(args.path, { insideProject: false }),
+          kind,
+          offset: args.offset ?? 0,
+          limit: args.limit,
+        },
+        DOCUMENT_TIMEOUT_MS,
+      )) as string;
+      const framed = frameUntrusted(text, { tool: 'document_read', source: args.path });
+      return { content: [{ type: 'text' as const, text: framed }] };
     } catch (error) {
       return singleErrorBlock(error instanceof Error ? error.message : String(error));
     }
   },
 };
-
-function kindOf(path: string): OoxmlKind | undefined {
-  const lower = path.toLowerCase();
-  if (lower.endsWith('.docx')) return 'docx';
-  if (lower.endsWith('.xlsx')) return 'xlsx';
-  if (lower.endsWith('.pptx')) return 'pptx';
-  return undefined;
-}
 
 export const documentTools = [documentReadTool];
