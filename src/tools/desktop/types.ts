@@ -16,6 +16,8 @@ export interface SnapshotNode {
   role: string;
   name: string;
   text?: string;
+  /** True when the helper cut the text to its per-node limit. */
+  textTruncated?: boolean;
   actions: string[];
   states: string[];
 }

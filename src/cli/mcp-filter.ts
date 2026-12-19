@@ -6,6 +6,7 @@
  *   omc mcp-filter [--config <file>] -- <server command> [args...]
  */
 
+import { existsSync } from 'fs';
 import { Command } from 'commander';
 import {
   defaultMcpPayloadFilterCandidates,
@@ -19,12 +20,20 @@ export function mcpFilterCommand(): Command {
     .option('--config <file>', 'filter config file (default: mcp-payload-filter.json in the OMC config directory)')
     .argument('<command...>', 'MCP server command and its arguments, after --')
     .action(async (command: string[], options: { config?: string }) => {
+      const candidates = options.config !== undefined ? [options.config] : defaultMcpPayloadFilterCandidates();
+      if (!candidates.some((candidate) => existsSync(candidate))) {
+        if (options.config !== undefined) {
+          console.error(`Error: config file not found: ${options.config}`);
+          process.exitCode = 2;
+          return;
+        }
+        if (process.env.OMC_MCP_PAYLOAD_FILTER === '1') {
+          console.error('mcp-filter: OMC_MCP_PAYLOAD_FILTER=1 but no filter config file exists; forwarding traffic unfiltered.');
+        }
+      }
       let matcher;
       try {
-        matcher = loadMcpPayloadFilterMatcher({
-          candidates: options.config !== undefined ? [options.config] : defaultMcpPayloadFilterCandidates(),
-          env: process.env,
-        });
+        matcher = loadMcpPayloadFilterMatcher({ candidates, env: process.env });
       } catch (error) {
         console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
         process.exitCode = 2;

@@ -61,7 +61,8 @@ function parseNode(value: unknown): SnapshotNode {
     typeof node.name !== 'string' ||
     !isStringArray(node.actions) ||
     !isStringArray(node.states) ||
-    (node.text !== undefined && typeof node.text !== 'string')
+    (node.text !== undefined && typeof node.text !== 'string') ||
+    (node.text_truncated !== undefined && typeof node.text_truncated !== 'boolean')
   ) {
     throw new DesktopError('backend_unavailable', 'The AT-SPI helper returned a node of an unexpected shape.');
   }
@@ -71,6 +72,7 @@ function parseNode(value: unknown): SnapshotNode {
     role: node.role,
     name: node.name,
     ...(node.text !== undefined ? { text: node.text as string } : {}),
+    ...(node.text_truncated !== undefined ? { textTruncated: node.text_truncated as boolean } : {}),
     actions: node.actions,
     states: node.states,
   };

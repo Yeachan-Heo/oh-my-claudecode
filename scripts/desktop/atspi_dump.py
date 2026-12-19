@@ -18,6 +18,7 @@ import subprocess
 import sys
 
 MAX_NODES = 2000
+TEXT_LIMIT = 1000
 STATES = ("showing", "focusable", "focused", "enabled", "editable")
 
 
@@ -93,11 +94,15 @@ def _actions(acc):
     return [action.get_name(index) for index in range(action.get_n_actions())]
 
 
-def _text(acc):
+def _text(acc, node):
+    # Adds "text" (at most TEXT_LIMIT characters) and "text_truncated" to the node. Nodes without a text interface get neither.
     text = acc.get_text_iface()
     if text is None:
-        return None
-    return text.get_text(0, text.get_character_count())
+        return
+    count = text.get_character_count()
+    node["text"] = text.get_text(0, min(count, TEXT_LIMIT))
+    if count > TEXT_LIMIT:
+        node["text_truncated"] = True
 
 
 def dump(request, Atspi):
@@ -117,15 +122,16 @@ def dump(request, Atspi):
             complete = False
             break
         identity = {"owner": owner, "path": path}
-        nodes.append({
+        node = {
             "identity": identity,
             "parent": parent,
             "role": acc.get_role_name(),
             "name": acc.get_name() or "",
-            "text": _text(acc),
             "actions": _actions(acc),
             "states": _states(acc, Atspi),
-        })
+        }
+        _text(acc, node)
+        nodes.append(node)
         children = []
         for index in range(acc.get_child_count()):
             child = acc.get_child_at_index(index)

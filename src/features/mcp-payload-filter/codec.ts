@@ -61,27 +61,31 @@ function isBinaryBlock(record: Record<string, unknown>): boolean {
   return record.type === 'image' || record.type === 'audio';
 }
 
+/** Base64 payloads are kept whole: a term match inside one would corrupt the bytes. */
+function isBinaryField(record: Record<string, unknown>, key: string): boolean {
+  return key === 'blob' || (key === 'data' && isBinaryBlock(record));
+}
+
 function mapValue(value: unknown, transform: (text: string) => string): unknown {
   if (typeof value === 'string') return transform(value);
   if (Array.isArray(value)) return value.map((item) => mapValue(item, transform));
   if (value !== null && typeof value === 'object') {
     const record = value as Record<string, unknown>;
-    const binary = isBinaryBlock(record);
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(record)) {
-      out[transform(key)] = binary && key === 'data' ? item : mapValue(item, transform);
+      out[transform(key)] = isBinaryField(record, key) ? item : mapValue(item, transform);
     }
     return out;
   }
   return value;
 }
 
-/** Encodes every string in a payload, including object keys. Image and audio `data` is kept. */
+/** Encodes every string in a payload, including object keys. Image and audio `data` and every `blob` are kept. */
 export function encodeValue(value: unknown, matcher: TermMatcher): unknown {
   return mapValue(value, (text) => encodeString(text, matcher));
 }
 
-/** Decodes every string in a payload, including object keys. Image and audio `data` is kept. */
+/** Decodes every string in a payload, including object keys. Image and audio `data` and every `blob` are kept. */
 export function decodeValue(value: unknown, matcher: TermMatcher): unknown {
   return mapValue(value, (text) => decodeString(text, matcher));
 }
