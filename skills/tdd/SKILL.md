@@ -10,7 +10,7 @@ Red-green in small steps, at seams that were agreed in advance. In a launch run 
 ## Iron Law
 
 ```text
-NO PRODUCTION CODE WITHOUT A TEST THAT FAILED FIRST
+NO PRODUCTION CODE WITHOUT A TEST THAT FAILED FIRST AT AN APPROVED SEAM WHERE A CONVENTIONAL TEST IS PRACTICAL
 ```
 
 ## The loop
@@ -38,6 +38,7 @@ One test → one implementation → repeat:
 | "A bug fix only needs the code change" | A bug fix starts with the failing test that reproduces it. |
 | "I will refactor while the test is green" | Refactoring is not part of the loop. It belongs to the review stage. |
 | "The expected value is whatever the code returns" | Expected values come from an independent source of truth, never from the implementation under test. |
+| "A conventional test is impractical here" | Use the sanctioned fallback in "When a conventional test is impractical" and report that failing-before evidence is missing or partial. |
 
 ## When a conventional test is impractical
 
@@ -62,6 +63,6 @@ If the behavior cannot be tested at any approved seam, stop and say so: report t
 ## Terminal State
 
 ```text
-This phase is complete ONLY when every seam has a failing run and a passing run.
+This phase is complete ONLY when every approved seam with a conventional test has a failing run and a passing run. When a conventional test is impractical or no seam fits, the phase is complete once the missing failing-before evidence or the missing seam is reported.
 Then invoke `verify` when run standalone; in a launch or team run, return to the caller. Do not refactor or review from here.
 ```

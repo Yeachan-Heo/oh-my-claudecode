@@ -69,7 +69,7 @@ A row without an artifact path is not PASS. A row reused without a commit is not
 ## Terminal State
 
 ```text
-This phase is complete ONLY when every evidence row has a PASS, FAIL, or INCONCLUSIVE verdict and an artifact.
+This phase is complete ONLY when every evidence row has a PASS, FAIL, or INCONCLUSIVE verdict, every PASS or FAIL row has an artifact, and a row without an artifact is INCONCLUSIVE. A change with no realistic verification path is complete once that is stated.
 Then report. Do not start another skill (`omc-review` included) and do not begin new implementation from here.
 ```
 

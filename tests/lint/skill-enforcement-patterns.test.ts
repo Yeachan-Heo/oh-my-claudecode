@@ -1,6 +1,6 @@
 /**
  * Lint for the enforcement patterns in process skills (Iron Law, rationalization
- * table, terminal state). Every skill listed in SKILLS_WITH_PATTERNS may carry at most one
+ * table, terminal state). Every skill listed in SKILLS_WITH_PATTERNS carries exactly one
  * Iron Law block, a rationalization table of 4 to 8 rows, a Terminal State that
  * names an existing skill by frontmatter name or states that it is terminal, and
  * no MANDATORY or CRITICAL beyond its baseline. The Terminal State successors of
@@ -78,7 +78,7 @@ function countIronLawBlocks(text: string): number {
 function ironLawErrors(root: string, skills: readonly string[]): string[] {
   return skills.flatMap((skill) => {
     const count = countIronLawBlocks(readSkill(root, skill));
-    return count > 1 ? [`${skill}: ${count} Iron Law blocks, at most one`] : [];
+    return count !== 1 ? [`${skill}: ${count} Iron Law blocks, want exactly one`] : [];
   });
 }
 
@@ -238,12 +238,12 @@ describe("enforcement patterns in process skills", () => {
 
   it("names a listed skill that has two Iron Law blocks", () => {
     writeSkill(tmp, "tdd", skillWithIronLaws(2));
-    expect(ironLawErrors(tmp, ["tdd"])).toEqual(["tdd: 2 Iron Law blocks, at most one"]);
+    expect(ironLawErrors(tmp, ["tdd"])).toEqual(["tdd: 2 Iron Law blocks, want exactly one"]);
   });
 
   it("names a listed skill that has no Iron Law block", () => {
     writeSkill(tmp, "tdd", skillWithIronLaws(0));
-    expect(ironLawErrors(tmp, ["tdd"])).toEqual(["tdd: 0 Iron Law blocks, exactly one"]);
+    expect(ironLawErrors(tmp, ["tdd"])).toEqual(["tdd: 0 Iron Law blocks, want exactly one"]);
   });
 
   it("passes for the current SKILLS_WITH_PATTERNS list", () => {

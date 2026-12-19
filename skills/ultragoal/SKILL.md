@@ -101,7 +101,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
 ## Iron Law
 
 ```text
-NO STORY COMPLETE WITHOUT CHECKPOINT EVIDENCE AND A CLEAN FINAL GATE
+NO STORY COMPLETE WITHOUT CHECKPOINT EVIDENCE; THE FINAL STORY ALSO NEEDS A CLEAN FINAL GATE
 ```
 
 ## Rationalization table
@@ -130,6 +130,6 @@ NO STORY COMPLETE WITHOUT CHECKPOINT EVIDENCE AND A CLEAN FINAL GATE
 ## Terminal State
 
 ```text
-This phase is complete ONLY when `omc ultragoal status` ends with `ultragoal: DONE (all stories resolved)`.
-Then invoke `verify` to check the aggregate `/goal` condition against current evidence before reporting completion.
+This phase is complete ONLY when `omc ultragoal status` ends with `ultragoal: DONE (all stories resolved)`, or when the review-blocker cap `OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` is reached and the remaining blockers are handed to the user.
+After DONE, invoke `verify` to check the aggregate `/goal` condition against current evidence before reporting completion. After a cap hand-off, report the remaining blockers and stop.
 ```
