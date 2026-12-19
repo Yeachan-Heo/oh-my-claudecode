@@ -48,7 +48,7 @@ export interface IssueRef {
   owner: string;
   repo: string;
   number: number;
-  /** `pull` for a /pull/<n> URL: its review comments and reviews are read too. */
+  /** `pull` for a /pull/<n> URL. repliesSince also reads a pull request named by an /issues/<n> URL. */
   kind: 'issue' | 'pull';
 }
 
@@ -181,6 +181,14 @@ export function replyKey(item: Pick<ReplyItem, 'kind' | 'id'>): string {
 }
 
 /**
+ * True when the issue payload names a pull request. An /issues/<n> URL can name one too: its payload carries pull_request.
+ */
+async function isPullRequest(ref: IssueRef, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const body = (await ghApiGet([`repos/${ref.owner}/${ref.repo}/issues/${ref.number}`], env)) as { pull_request?: unknown } | null;
+  return Boolean(body?.pull_request);
+}
+
+/**
  * The reply stream after `since`: the issue comments and, for a pull request, its reviews and review comments. An item whose visible
  * time (see ReplyItem) is after `since` is returned, and so is one at the same second as `since` unless its key is in `seenAtSince` (the
  * items the last run already reported at that second). Each item is returned once, ordered by its visible time. Only GET calls are made.
@@ -195,7 +203,8 @@ export async function repliesSince(
   // The since filter of the issue comment list is on the update time, a superset of the creation time, so no new comment is missed.
   const timed = `since=${encodeURIComponent(since)}&per_page=${LIST_PAGE_SIZE}`;
   const rows = await listPages((page) => `${repo}/issues/${ref.number}/comments?${timed}&page=${page}`, env, readComment('issue_comment'));
-  if (ref.kind === 'pull') {
+  // A /pull/<n> URL names a pull request; an /issues/<n> URL is checked, since the same number can be a pull request.
+  if (ref.kind === 'pull' || (await isPullRequest(ref, env))) {
     // Reviews and review comments are read whole: a review comment's time is its review's submission, and the update time that the
     // since filter follows need not move when a pending review is submitted.
     const reviews = await listPages((page) => `${repo}/pulls/${ref.number}/reviews?per_page=${LIST_PAGE_SIZE}&page=${page}`, env, readReview);

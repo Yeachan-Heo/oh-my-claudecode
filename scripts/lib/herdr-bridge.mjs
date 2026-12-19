@@ -22,9 +22,9 @@ export const HERDR_BRIDGE_SOURCE = 'omc:runtime';
 export const HERDR_BRIDGE_AGENT = 'claude';
 
 const CLI_TIMEOUT_MS = 5000;
-// The seq lock is taken synchronously, before the report's first await, so a hook's report waits for it inside the hook budget:
-// a few short retries, a 50 ms probe of a dead owner, and at most 100 ms overall. A contended seq then falls back to an unpersisted
-// clock value. A standalone report (herdr-report.mjs) has no budget race and waits up to 3 s, the transport's own limit.
+// The seq lock is taken synchronously, before the report's first await: a few short retries, a 50 ms probe of a dead owner, and at most
+// 100 ms overall. When the lock is not taken, no report is sent: a clock value issued without the lock can equal another process's value
+// in the same millisecond, and Herdr drops the later report. A standalone report (herdr-report.mjs) waits up to 3 s, the transport's limit.
 const HOOK_SEQ_LOCK = { attempts: 3, busyTimeoutMs: 20, processProbeTimeoutMs: 50, overallTimeoutMs: 100 };
 const STANDALONE_SEQ_LOCK = { overallTimeoutMs: 3000 };
 export const MAX_MESSAGE_LEN = 120;
@@ -36,6 +36,7 @@ const TEAM_TERMINAL_PHASES = new Set(['completed', 'failed']);
 const ABS_PATH_PATTERN = /(?:\/[^\s:]+){2,}|[a-zA-Z]:\\[^\s]+/g;
 // Hooks wait for the bridge at most this long; the report may still finish after the hook moves on.
 const HOOK_BUDGET_MS = 250;
+const SEQ_LOCK_BUSY_REASON = 'seq lock busy: no report sent';
 const PANE_ID_PATTERN = /^w[0-9a-z]+:p[0-9a-z]+$/i;
 // The authority record is rewritten at least this often while its owner reports.
 const AUTHORITY_REFRESH_MS = 5 * 60 * 1000;
@@ -54,6 +55,19 @@ export function herdrInPane(env = process.env) {
 /** Gate: OMC_HERDR_BRIDGE=1, inside a Herdr pane, with a well-formed pane id. */
 export function herdrBridgeEnabled(env = process.env) {
   return env.OMC_HERDR_BRIDGE === '1' && herdrInPane(env);
+}
+
+/** A transport the bridge can reach: the socket, or a trust-pinned binary. */
+function hasTransport(env) {
+  return Boolean(socketPathFrom(env)) || resolveTrustedHerdrBin(env.HERDR_BIN_PATH) !== null;
+}
+
+function payloadOf(input) {
+  return input && typeof input === 'object' ? input : {};
+}
+
+function cwdOf(payload) {
+  return typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
 }
 
 /** Herdr semantic state for one OMC hook event. Unmapped events are `unknown`. */
@@ -110,18 +124,17 @@ function readSeq(path) {
  * Next sequence number for a source, strictly increasing across concurrent hook
  * processes and restarts. Herdr ignores a report whose seq is not above the last
  * accepted one, so an in-memory counter would reset on every short-lived hook
- * process. Every value is timestamp-scale (never below the clock), so a value
- * issued without the lock still sorts above the persisted values before it.
+ * process. Every value is timestamp-scale and is persisted under the lock. Returns
+ * null when the lock is not taken: no value is issued without it.
  */
 export function nextSeq(stateRoot, source = HERDR_BRIDGE_SOURCE, lock = STANDALONE_SEQ_LOCK) {
   const path = herdrSeqPath(stateRoot, source);
-  const candidate = () => Math.max(readSeq(path) + 1, Date.now());
   mkdirSync(dirname(path), { recursive: true });
-  let persisted;
+  let persisted = null;
   withStateFileLockSync(
     path,
     () => {
-      persisted = candidate();
+      persisted = Math.max(readSeq(path) + 1, Date.now());
       atomicWriteFileSync(path, `${JSON.stringify({ seq: persisted, updated_at: new Date().toISOString() })}\n`);
     },
     false,
@@ -130,10 +143,7 @@ export function nextSeq(stateRoot, source = HERDR_BRIDGE_SOURCE, lock = STANDALO
     lock.processProbeTimeoutMs,
     lock.overallTimeoutMs,
   );
-  // Written under the lock; a failed release after the write still leaves a valid, unsent value.
-  if (persisted !== undefined) return persisted;
-  // Lock contention: the report is not dropped. Nothing is persisted, so the next locked call takes the clock again.
-  return candidate();
+  return persisted;
 }
 
 /**
@@ -352,6 +362,9 @@ function sessionOwnerPid(env) {
  * Record that this OMC session owns the pane. A crash of the owner is what the record lets the next SessionStart see.
  */
 function recordAuthority(stateRoot, { paneId, sessionId, ownerPid }) {
+  // SessionEnd clears a record only for its own session, so a record without a session id could never be cleared. An event without a
+  // session id (a skipped or non-JSON Stop) leaves the pane's record as it is.
+  if (sessionId === undefined) return;
   const nowMs = Date.now();
   const path = herdrAuthorityPath(stateRoot, paneId);
   const existing = readJson(path);
@@ -518,13 +531,12 @@ function skipped(reason) {
  */
 export async function reportHerdrLifecycle(event, input = {}, env = process.env, options = {}) {
   if (!herdrBridgeEnabled(env)) return skipped('herdr-not-detected');
-  if (!socketPathFrom(env) && !resolveTrustedHerdrBin(env.HERDR_BIN_PATH)) {
+  if (!hasTransport(env)) {
     return skipped('no herdr transport (HERDR_SOCKET_PATH or an absolute HERDR_BIN_PATH)');
   }
   try {
-    const payload = input && typeof input === 'object' ? input : {};
-    const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
-    const stateRoot = options.stateRoot ?? await resolveOmcStateRoot(cwd);
+    const payload = payloadOf(input);
+    const stateRoot = options.stateRoot ?? await resolveOmcStateRoot(cwdOf(payload));
     const paneId = env.HERDR_PANE_ID;
     const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined;
     if (event === 'SessionStart') reconcileStaleAuthority(stateRoot);
@@ -534,6 +546,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     const successorFollows = event === 'SessionEnd' && SUCCESSOR_REASONS.has(payload.reason) && workflowActive(stateRoot, sessionId);
     if (event === 'SessionEnd' && !successorFollows) {
       const seq = nextSeq(stateRoot, HERDR_BRIDGE_SOURCE, seqLock);
+      if (seq === null) return skipped(SEQ_LOCK_BUSY_REASON);
       const released = await deliver(env, {
         method: 'pane.release_agent',
         params: { pane_id: paneId, source: HERDR_BRIDGE_SOURCE, seq },
@@ -544,6 +557,7 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
     }
     const state = withTeamRollup(mapLifecycleState(event, payload).state, stateRoot, sessionId, env);
     const seq = nextSeq(stateRoot, HERDR_BRIDGE_SOURCE, seqLock);
+    if (seq === null) return skipped(SEQ_LOCK_BUSY_REASON);
     // Only a notification carries free text; every other state is reported without a message.
     const message = event === 'Notification' ? sanitizeMessage(payload.message) : undefined;
     const transport = await deliver(env, {
@@ -566,20 +580,28 @@ export async function reportHerdrLifecycle(event, input = {}, env = process.env,
 }
 
 /**
- * Hook entry point: reports within the hook budget (250 ms by default). When the
- * budget runs out the hook continues; the report is given the same time limit, so
- * it does not hold the hook process open either.
+ * Hook entry point. The state root lookup runs first, outside the budget. The
+ * report then has the budget (250 ms by default) to finish; when it runs out the
+ * hook continues and the report's own time limit ends the transport.
  */
 export async function reportHerdrHook(event, input, options = {}) {
   if (!herdrBridgeEnabled(process.env)) return null;
+  if (!hasTransport(process.env)) return null;
   const budgetMs = options.budgetMs ?? HOOK_BUDGET_MS;
+  // The state root lookup runs before the budget starts: the budget bounds the transport, and a slow lookup cannot use it up.
+  let stateRoot;
+  try {
+    stateRoot = options.stateRoot ?? await resolveOmcStateRoot(cwdOf(payloadOf(input)));
+  } catch {
+    return null;
+  }
   let timer;
   const deadline = new Promise((resolve) => {
     timer = setTimeout(() => resolve(null), budgetMs);
   });
   try {
     return await Promise.race([
-      reportHerdrLifecycle(event, input, process.env, { ...options, timeoutMs: budgetMs, seqLock: HOOK_SEQ_LOCK }),
+      reportHerdrLifecycle(event, input, process.env, { ...options, stateRoot, timeoutMs: budgetMs, seqLock: HOOK_SEQ_LOCK }),
       deadline,
     ]);
   } finally {

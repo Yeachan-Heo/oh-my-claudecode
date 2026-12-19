@@ -1182,7 +1182,7 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 
 `OMC_HERDR_BRIDGE=1` makes OMC report its lifecycle to the Herdr pane that hosts the session: `working`, `blocked` or `idle`. It acts only inside a Herdr pane (`HERDR_ENV=1` with a well-formed `HERDR_PANE_ID`) and only through a Herdr binary named by an absolute `HERDR_BIN_PATH`, or a `HERDR_SOCKET_PATH`. Without the switch the hooks start no bridge process.
 
-With the switch on, the existing hooks report. A hook waits at most 250 ms for its report. Before that wait, two steps run synchronously and the wait does not cut them short: the state root lookup (up to three git calls) and the sequence lock, which waits at most 100 ms. By default only a Bash permission prompt is reported as `blocked`; the other prompts need the Notification registration below.
+With the switch on, the existing hooks report. A hook waits at most 250 ms for its report. Before that wait, two steps run and the wait does not cut them short: the state root lookup (up to three git calls) and the sequence lock, which waits at most 100 ms. A report whose sequence lock is not taken is not sent. By default only a Bash permission prompt is reported as `blocked`; the other prompts need the Notification registration below.
 
 | Event | Script | Reported state |
 |-------|--------|----------------|
@@ -1218,7 +1218,7 @@ Each matching notification then starts one extra node process, so add it only if
 
 **Team rollup.** While team mode is active, a `working` or `idle` event shows the rollup of the team's workers. Only the teams this session leads are read: a team whose `manifest.json` names another leader session, or whose `phase-state.json` is `completed` or `failed`, is skipped, and so is a worker status written before its team started. A blocked worker counts as blocked on the user when its reason contains `user`, `input`, `approval`, `permission`, `decision` or `confirm`. That is free-text matching: worker status has no field that marks a user block. A team worker session (`OMC_TEAM_WORKER` set) does not roll up; its pane shows its own state.
 
-**Authority records.** The bridge keeps one record per pane, `adapters/herdr/authority/<pane>.json`, with the owner process (the Claude Code process, `OMC_SESSION_OWNER_PID` when set). Sessions in different panes of one state root keep their own records. Releasing a pane removes only the record that the same session wrote. A SessionStart removes the records whose owner process is gone.
+**Authority records.** The bridge keeps one record per pane, `adapters/herdr/authority/<pane>.json`, with the owner process (the Claude Code process, `OMC_SESSION_OWNER_PID` when set). Sessions in different panes of one state root keep their own records. Releasing a pane removes only the record that the same session wrote. An event without a session id (a skipped or non-JSON Stop) leaves the record as it is. A SessionStart removes the records whose owner process is gone.
 
 **Legacy state files.** A workflow counts as active when its session-scoped `state/sessions/<session>/<mode>-state.json` is active. A legacy `state/<mode>-state.json` that is not session-scoped counts only if it was written in the last two hours, so a run killed mid-workflow does not keep the pane busy for later sessions.
 
