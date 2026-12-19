@@ -111,8 +111,12 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
       env: tmpIndexEnv,
       input: trackedEntries,
     });
-    const excludes = (options.exclude ?? []).map((path) => `:(exclude,literal)${path}`);
-    git(["add", "-A", "--", ".", ...excludes], { cwd: toplevel, env: tmpIndexEnv });
+    git(["add", "-A", "--"], { cwd: toplevel, env: tmpIndexEnv });
+    // Drop the excluded paths from the temporary index only. An exclude pathspec would refuse a path the ignore rules
+    // match, so removal from the index is the form that works whatever the ignore rules say.
+    if (options.exclude && options.exclude.length > 0) {
+      git(["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", ...options.exclude], { cwd: toplevel, env: tmpIndexEnv });
+    }
     const tree = git(["write-tree"], { cwd: toplevel, env: tmpIndexEnv });
 
     // Parent onto HEAD when the repository has commits; orphan trees are
