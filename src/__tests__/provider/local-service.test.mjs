@@ -2,7 +2,7 @@
 // Managed local model service of a provider profile (localService): start on demand, one shared start, lease-based
 // idle stop, readiness timeout with a masked stderr tail, the operator commands status, stop and logs, and the
 // launcher exit codes (2 configuration, 6 service not ready).
-import { beforeAll, afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -24,7 +24,8 @@ function freePort() {
   });
 }
 
-// Model server stub: answers 200 on /models after start (mode ok); mode never listens and writes a stderr line that carries a key.
+// Model server stub: answers 200 on /models after start (mode ok); mode never listens and writes a stderr line that carries a key;
+// mode exit writes a stderr line and ends with code 1 at once, as a server with bad arguments does.
 // Every start appends "start <pid>" to the spawn log, so the test counts the starts and finds the pid of the server.
 // While a file named fail-next (or fail-forever) sits next to the spawn log, /models answers 500: fail-next is removed by the
 // first answer that fails, fail-forever stays.
@@ -36,7 +37,10 @@ function stubServer(dir) {
     "import { dirname, join } from 'node:path';",
     'const [port, spawnLog, mode] = process.argv.slice(2);',
     'appendFileSync(spawnLog, `start ${process.pid}\\n`);',
-    "if (mode === 'never') {",
+    "if (mode === 'exit') {",
+    "  process.stderr.write('stub: bad argument, api_key=sk-test123456\\n');",
+    '  process.exit(1);',
+    "} else if (mode === 'never') {",
     "  process.stderr.write('stub: refusing to start, api_key=sk-test123456\\n');",
     '  setInterval(() => {}, 1000);',
     '} else {',
@@ -57,8 +61,16 @@ function stubServer(dir) {
 describe.skipIf(process.platform === 'win32')('managed local model service', () => {
   let tmp;
   let counter = 0;
+  // Every fixture whose service a case may have started: each one is stopped after the case, so no supervisor or stub server outlives it.
+  const services = [];
   beforeAll(() => {
     tmp = makeTmp('provider-local-service-');
+  });
+  afterEach(async () => {
+    for (const f of services.splice(0)) {
+      cli(f, 'stop');
+      if (starts(f).length > 0) expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
+    }
   });
   afterAll(() => tmp.cleanup());
 
@@ -84,7 +96,9 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     mkdirSync(settingsDir, { recursive: true, mode: 0o700 });
     const original = join(settingsDir, 'lane.json');
     writeFileSync(original, `${JSON.stringify({ env: { SESSION_ROLE: 'lane' } }, null, 2)}\n`, { mode: 0o600 });
-    return { dir, env: p.env, baseUrl, spawnLog, original, settingsDir, claude: fakeClaude(dir), home: join(dir, 'home') };
+    const f = { dir, env: p.env, baseUrl, spawnLog, original, settingsDir, claude: fakeClaude(dir), home: join(dir, 'home') };
+    services.push(f);
+    return f;
   };
 
   // Starts the launcher with a --settings file; resolves with its exit status and stderr.
@@ -175,6 +189,18 @@ describe.skipIf(process.platform === 'win32')('managed local model service', () 
     expect(r.stderr).toContain('stub: refusing to start');
     expect(r.stderr).not.toContain('sk-test123456');
     expect(await waitProcessGone(serverPid(f), 5000)).toBe(true);
+  });
+
+  it('(11) a server that ends at once: the launcher exits 6 with the masked tail well before readyTimeoutMs, and only one server is started', async () => {
+    const f = await fixture({ mode: 'exit', readyTimeoutMs: 60000 });
+    const began = Date.now();
+    const r = await launch(f);
+    expect(r.status, r.stderr).toBe(6);
+    expect(Date.now() - began).toBeLessThan(15000);
+    expect(r.called).toBe(false);
+    expect(r.stderr).toContain('stub: bad argument');
+    expect(r.stderr).not.toContain('sk-test123456');
+    expect(starts(f)).toHaveLength(1);
   });
 
   it('(7) a health URL that is not on the loopback: exit 2 before any start', async () => {

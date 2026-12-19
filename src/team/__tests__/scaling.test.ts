@@ -200,6 +200,7 @@ vi.mock('../model-contract.js', () => ({
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
   getWorkerEnv: modelContractMocks.getWorkerEnv,
+  withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
   resolveClaudeWorkerModel: modelContractMocks.resolveClaudeWorkerModel,
   resolveDefaultWorkerModel: modelContractMocks.resolveDefaultWorkerModel,
   validateWorkerLaunchDescriptor: modelContractMocks.validateWorkerLaunchDescriptor,

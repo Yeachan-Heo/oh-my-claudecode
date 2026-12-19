@@ -8,8 +8,8 @@ import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { executeTeamApiOperation } from '../api-interop.js';
 import { ensureWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
-import { getWorkerEnv } from '../model-contract.js';
-import { startTeamV2 } from '../runtime-v2.js';
+import { getWorkerEnv, withPrFlowEnv } from '../model-contract.js';
+import { buildV2TaskInstruction, startTeamV2 } from '../runtime-v2.js';
 import { generateWorkerOverlay } from '../worker-bootstrap.js';
 
 const PR_FLOW = 'OMC_TEAM_PR_FLOW';
@@ -35,6 +35,45 @@ describe('PR flow: worker environment', () => {
 
   it('does not add OMC_TEAM_PR_FLOW when the leader does not set it', () => {
     expect(getWorkerEnv('pr-team', 'worker-1', 'claude', {}).OMC_TEAM_PR_FLOW).toBeUndefined();
+  });
+});
+
+describe('PR flow: worker environment from the team decision', () => {
+  it('takes the flow from the stored base branch, not from the caller environment', () => {
+    const off = withPrFlowEnv({ OMC_TEAM_PR_FLOW: '1' }, undefined);
+    expect(getWorkerEnv('pr-team', 'worker-1', 'claude', off).OMC_TEAM_PR_FLOW).toBeUndefined();
+    const on = withPrFlowEnv({}, 'main');
+    expect(getWorkerEnv('pr-team', 'worker-1', 'claude', on).OMC_TEAM_PR_FLOW).toBe('1');
+  });
+});
+
+describe('PR flow: task instruction', () => {
+  const build = (base?: string) => buildV2TaskInstruction(
+    'pr-team',
+    'worker-1',
+    { subject: 'Open a PR', description: 'Change one file.' },
+    '1',
+    'claude',
+    undefined,
+    base,
+  );
+
+  it('adds the publication step and the PR line to the completion command with the flow on', () => {
+    const text = build('main');
+    expect(text).toContain('git push -u origin HEAD');
+    expect(text).toContain('gh pr create --fill --base main');
+    expect(text).toContain('Never run `gh pr merge`');
+    expect(text).toContain('\\nPR: <url>');
+    expect(text).toContain('5. On completion');
+    expect(text).toContain('6. On failure');
+  });
+
+  it('keeps the publication step and the PR line out without the flow', () => {
+    const text = build();
+    expect(text).not.toContain('gh pr create');
+    expect(text).not.toContain('PR: <url>');
+    expect(text).toContain('4. On completion');
+    expect(text).toContain('5. On failure');
   });
 });
 

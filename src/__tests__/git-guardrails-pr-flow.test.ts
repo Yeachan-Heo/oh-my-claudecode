@@ -143,6 +143,27 @@ describe('git guardrails under the PR flow', () => {
     expect(runGuard('nice -n 5 gh pr merge 1', PR_FLOW_WORKER)).toBe(2);
     expect(runGuard("env -S 'gh pr merge 1'", PR_FLOW_WORKER)).toBe(2);
   });
+
+  it('does not count a redirection target as a push argument', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('git push -u origin HEAD 2>&1', PR_FLOW_WORKER)).toBe(0);
+    expect(runGuard('git push origin HEAD > /tmp/omc-push.log', PR_FLOW_WORKER)).toBe(0);
+    expect(runGuard('git push origin HEAD 2>/dev/null', PR_FLOW_WORKER)).toBe(0);
+  });
+
+  it('checks the command after a redirection placed before it', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('2>/dev/null gh pr merge 1', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('>/tmp/omc-out git push origin main', PR_FLOW_WORKER)).toBe(2);
+  });
+
+  it('refuses an allowed push that runs after a command which moves the branch', () => {
+    setBranch(WORKER_BRANCH);
+    expect(runGuard('git checkout -b other && git push origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git switch main; git push origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('gh pr checkout 1 && git push origin HEAD', PR_FLOW_WORKER)).toBe(2);
+    expect(runGuard('git add -A && git commit -m wip && git push origin HEAD', PR_FLOW_WORKER)).toBe(0);
+  });
 });
 
 describe('git guardrails without the PR flow', () => {

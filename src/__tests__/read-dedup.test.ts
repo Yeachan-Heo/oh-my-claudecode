@@ -120,6 +120,14 @@ function seedUpdateCache(): void {
   }));
 }
 
+function runSessionStart(source: string): void {
+  run(SESSION_START, { hook_event_name: 'SessionStart', source, model: 'claude-opus-4-7' }, {
+    ...ON,
+    OMC_HOOK_BACKGROUND_CHILD: '1',
+    OMC_NOTIFY: '0',
+  });
+}
+
 beforeEach(() => {
   base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-read-dedup-')));
   proj = join(base, 'proj');
@@ -151,14 +159,17 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     expect(denied(readPre('a.txt'))).toBe(true);
   });
 
+  // Each case refuses once first (the control), then records the file again so the next Read is not the identical repeat of a refusal.
   it('lets a read through once the file changes size or mtime', () => {
     readPost('a.txt');
     expect(denied(readPre('a.txt'))).toBe(true);
+    readPost('a.txt');
     writeFileSync(join(proj, 'a.txt'), 'changed content, longer than before\n');
     expect(denied(readPre('a.txt'))).toBe(false);
 
     readPost('c.txt');
     expect(denied(readPre('c.txt'))).toBe(true);
+    readPost('c.txt');
     const later = new Date(Date.now() + 60_000);
     utimesSync(join(proj, 'c.txt'), later, later);
     expect(denied(readPre('c.txt'))).toBe(false);
@@ -167,6 +178,7 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
   it.each(['Edit', 'Write', 'MultiEdit'])('forgets the file after %s', (tool) => {
     readPost('a.txt');
     expect(denied(readPre('a.txt'))).toBe(true);
+    readPost('a.txt');
     changePost(tool, 'a.txt');
     expect(denied(readPre('a.txt'))).toBe(false);
   });
@@ -216,16 +228,20 @@ describe('read-dedup: unchanged-file read placeholder (OMC_READ_DEDUP=1)', () =>
     expect(dedupFiles()).toEqual([]);
   });
 
+  // No refusal happens before SessionStart: the record of the file is what the next Read is checked against.
   it.each(['compact', 'clear', 'resume', 'fork'])('forgets every file of the session on SessionStart source %s', (source) => {
     seedUpdateCache();
     readPost('a.txt');
-    expect(denied(readPre('a.txt'))).toBe(true);
-
-    run(SESSION_START, { hook_event_name: 'SessionStart', source, model: 'claude-opus-4-7' }, {
-      ...ON,
-      OMC_HOOK_BACKGROUND_CHILD: '1',
-      OMC_NOTIFY: '0',
-    });
+    runSessionStart(source);
+    expect(dedupFiles()).toEqual([]);
     expect(denied(readPre('a.txt'))).toBe(false);
+  }, 90_000);
+
+  it('keeps the records through a SessionStart from startup', () => {
+    seedUpdateCache();
+    readPost('a.txt');
+    runSessionStart('startup');
+    expect(dedupFiles()).not.toEqual([]);
+    expect(denied(readPre('a.txt'))).toBe(true);
   }, 90_000);
 });
