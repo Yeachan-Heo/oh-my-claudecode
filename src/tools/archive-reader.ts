@@ -433,6 +433,8 @@ const TAR_TYPE_DIRECTORY = 0x35; // '5'
 const TAR_TYPE_PAX_NEXT = 0x78; // 'x'
 const TAR_TYPE_PAX_GLOBAL = 0x67; // 'g'
 const TAR_TYPE_GNU_LONG_NAME = 0x4c; // 'L'
+/** The largest pax or GNU long-name record. Those records are read whole, so they are capped before any read. */
+const MAX_TAR_META_BYTES = 1024 * 1024;
 
 interface TarRecord {
   path: string;
@@ -458,6 +460,10 @@ interface TarSource {
 
 function truncatedTar(): Error {
   return new Error('Truncated tar entry');
+}
+
+function metaRecordTooLarge(): Error {
+  return new Error(`Archive header record is too large (limit ${MAX_TAR_META_BYTES} bytes)`);
 }
 
 /** Reads `length` bytes of a plain tar at `position`; a short read means the file was cut while it was read. */
@@ -578,15 +584,19 @@ async function parseTar(source: TarSource): Promise<TarRecord[]> {
     const headerSize = tarOctal(header, 124, 12);
     if (!Number.isSafeInteger(headerSize) || headerSize < 0) throw new Error('Unsupported tar size encoding');
     const typeFlag = header[156];
+    const isMetaRecord =
+      typeFlag === TAR_TYPE_PAX_NEXT || typeFlag === TAR_TYPE_PAX_GLOBAL || typeFlag === TAR_TYPE_GNU_LONG_NAME;
     let name = longName ?? tarEntryName(header);
     let size = headerSize;
-    if (typeFlag !== TAR_TYPE_PAX_NEXT && typeFlag !== TAR_TYPE_PAX_GLOBAL && typeFlag !== TAR_TYPE_GNU_LONG_NAME) {
+    if (!isMetaRecord) {
       name = nextPax?.path ?? globalPax.path ?? name;
       size = nextPax?.size ?? globalPax.size ?? size;
       nextPax = undefined;
     }
     entryCount += 1;
     if (entryCount > MAX_ENTRY_COUNT) throw entryCountError();
+
+    if (isMetaRecord && size > MAX_TAR_META_BYTES) throw metaRecordTooLarge();
 
     const dataStart = offset + TAR_BLOCK_BYTES;
     const dataEnd = dataStart + size;
@@ -602,7 +612,7 @@ async function parseTar(source: TarSource): Promise<TarRecord[]> {
       continue;
     }
     if (typeFlag === TAR_TYPE_GNU_LONG_NAME) {
-      longName = (await source.read(dataStart, size)).toString('utf8').replace(/\0+$/, '');
+      longName = tarText(await source.read(dataStart, size), 0, size);
       continue;
     }
     longName = undefined;
