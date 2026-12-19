@@ -243,6 +243,11 @@ describe('git-guardrails hook', () => {
     ['if A=1 git push; then :; fi', 'git push'],
     // An assignment before `!` is skipped as a prefix too: an over-block, kept as a block (no allow replaces it).
     ['A=1 ! git push', 'git push'],
+    // `!` after a brace group, `if` and `while` after a brace group, and `!` after time: bash runs the command word after them.
+    ['{ ! git reset --hard; }', 'git reset --hard'],
+    ['{ if git push --force; then :; fi; }', 'git push'],
+    ['{ while git clean -fd; do break; done; }', 'git clean -f'],
+    ['time ! git push --force', 'git push'],
     // A brace group as the command of shell -c text and of an if body: bash runs git push. A quoted `{` and a brace
     // group under a wrapper (sudo, env, exec, nohup) name a command that fails, so git does not run; they are pinned
     // as blocks.
