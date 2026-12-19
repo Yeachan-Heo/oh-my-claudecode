@@ -432,6 +432,29 @@ function readMetadata(repoRoot: string, teamName: string): WorktreeInfo[] {
   return readMetadataResult(repoRoot, teamName).entries;
 }
 
+/**
+ * Whether a worker worktree changed since the commit it started from: a tracked or untracked file differs, or a commit was made after that
+ * commit. The root AGENTS.md is the worker overlay the leader installs (installWorktreeRootAgents), so it does not count. Undefined when the
+ * base commit or the worktree cannot be read: the caller then treats the task as changed.
+ */
+export function workerWorktreeChanged(
+  repoRoot: string,
+  teamName: string,
+  workerName: string,
+  wtPath: string,
+): boolean | undefined {
+  try {
+    const baseCommit = readMetadata(repoRoot, teamName).find((entry) => entry.workerName === workerName)?.baseCommit;
+    if (!baseCommit || !existsSync(wtPath)) return undefined;
+    const excluded = ['--', '.', ':(exclude)AGENTS.md'];
+    const uncommitted = git(repoRoot, ['status', '--porcelain', ...excluded], wtPath);
+    const sinceBase = git(repoRoot, ['diff', '--name-only', baseCommit, ...excluded], wtPath);
+    return uncommitted !== '' || sinceBase !== '';
+  } catch {
+    return undefined;
+  }
+}
+
 
 function listRootAgentsBackupIssues(repoRoot: string, teamName: string, entries: WorktreeInfo[]): WorktreeMetadataReadIssue[] {
   const workersDir = join(getOmcRoot(repoRoot), 'state', 'team', sanitizeName(teamName), 'workers');

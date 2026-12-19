@@ -18,11 +18,12 @@ import { readRegularFile } from './regular-file.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 
 const BUILTINS = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'formatters.json'), 'utf8')).formatters;
-// One budget for the detection probes and the formatter runs of one edit. The hook entry that runs them has a timeout of 15 s
-// (hooks/hooks.json), so the budget leaves room for the rules and directory context of the same call.
-const FORMAT_BUDGET_MS = 8_000;
-const FORMAT_TIMEOUT_MS = 10_000;
-const PROBE_TIMEOUT_MS = 5_000;
+// One budget for the detection probes and the formatter runs of one edit. The hook entry that runs them has the 3 s timeout every hook has
+// (hooks/hooks.json), for every user, so the budget leaves the rest of that call (the rules and directory context) its time. Each probe and
+// run is also capped by the budget that is left.
+const FORMAT_BUDGET_MS = 2_000;
+const FORMAT_TIMEOUT_MS = 2_000;
+const PROBE_TIMEOUT_MS = 2_000;
 // A .cmd or .bat file starts only through a shell, which spawnSync does not use here.
 const NEEDS_SHELL = /\.(?:cmd|bat)$/i;
 const ERROR_TEXT_CHARS = 200;

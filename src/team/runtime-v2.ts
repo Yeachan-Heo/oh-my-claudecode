@@ -193,6 +193,7 @@ import {
   cliWorkerOutputFilePath,
   isCliWorkerOutputFilePath,
   parseCliWorkerVerdict,
+  prFlowPublishBase,
   renderCliWorkerOutputContract,
   shouldInjectContract,
   type CliWorkerOutputPayload,
@@ -1472,12 +1473,12 @@ export function buildV2TaskInstruction(
   );
   const persistentCursor = agentType === "cursor";
   const cursorReviewer = persistentCursor && Boolean(cliOutputContract);
-  // The publication step exists only under the PR flow. A cursor reviewer gets none. Other workers with a CLI output contract (codex and
-  // gemini reviewers and critics) still get it: the step and the PR-line gate are not yet split by task kind (see the PR text).
+  // The publication step exists only under the PR flow, and not for a reviewer: the caller passes no base for a reviewer role (see
+  // prFlowPublishBase). A cursor reviewer gets none either. A task that changed no files skips the step (its own wording says so).
   const publishLines = prFlowBaseBranch === undefined || cursorReviewer
     ? []
     : [
-        `4. Publish the branch as a pull request (team PR flow is on):`,
+        `4. Publish the branch as a pull request (team PR flow is on; a task that changed no files skips this step and completes without a PR line):`,
         `   - Push: \`git push -u origin HEAD\``,
         `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
         `   - Never run \`gh pr merge\` and never push to the base branch; the leader merges.`,
@@ -2229,7 +2230,7 @@ async function spawnV2Worker(
     opts.taskId,
     opts.agentType,
     cliOutputContract,
-    opts.prFlowBaseBranch,
+    prFlowPublishBase(opts.role, opts.prFlowBaseBranch),
   );
   const startupBaseline = await captureWorkerStartupBaseline(
     opts.teamName,
@@ -7059,7 +7060,7 @@ export async function startTeamV2(
           shouldInjectContract(prepared.role, prepared.agentType)
             ? { reviewerRole: true }
             : {}),
-          ...(prFlowBaseBranch !== undefined ? { prFlowBaseBranch } : {}),
+          ...(prFlowPublishBase(prepared.role, prFlowBaseBranch) !== undefined ? { prFlowBaseBranch } : {}),
         });
         const worktree = workerWorktrees.get(wName);
         if (worktree) {

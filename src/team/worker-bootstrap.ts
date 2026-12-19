@@ -234,7 +234,7 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const persistentCursor = agentType === 'cursor' && !cursorReviewer;
   // Under the PR flow the publication step takes number 4 and the transition moves to 5.
   const publishSteps = prFlowBaseBranch === undefined ? [] : [
-    '4. **Publish** the branch as a pull request (team PR flow is on):',
+    '4. **Publish** the branch as a pull request (team PR flow is on; a task that changed no files skips this step and completes without a PR line):',
     '   - Push: `git push -u origin HEAD`',
     `   - Reuse an open PR for this branch: \`gh pr view "$(git branch --show-current)"\`; when there is none, run \`gh pr create --fill --base ${shellWord(prFlowBaseBranch)}\`.`,
     '   - Put the PR URL on its own line in the completion result as `PR: <url>`.',
