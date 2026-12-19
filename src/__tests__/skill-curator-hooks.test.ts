@@ -6,6 +6,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import { pathToFileURL } from 'url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
@@ -14,7 +15,13 @@ vi.unmock('node:child_process');
 import { spawnSync } from 'child_process';
 
 import { setSkillFlag } from '../hooks/learner/curator.js';
-import { shouldSpawnSkillCuratorChild } from '../../scripts/lib/skill-curator-spawn.mjs';
+// The gate is plain .mjs with no declaration file, so it is loaded through a URL the type checker cannot resolve.
+const SKILL_CURATOR_SPAWN_URL = pathToFileURL(join(process.cwd(), 'scripts', 'lib', 'skill-curator-spawn.mjs')).href;
+type SpawnGate = (env: Record<string, string | undefined>, source: string | undefined) => boolean;
+async function gateFor(): Promise<SpawnGate> {
+  const mod = (await import(/* @vite-ignore */ SKILL_CURATOR_SPAWN_URL)) as { shouldSpawnSkillCuratorChild: SpawnGate };
+  return mod.shouldSpawnSkillCuratorChild;
+}
 
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION_START_SCRIPT = join(process.cwd(), 'scripts', 'session-start.mjs');
@@ -275,16 +282,18 @@ describe('skill curator session-start trigger with the switch on', () => {
 });
 
 describe('skill curator child gate (scripts/lib/skill-curator-spawn.mjs)', () => {
-  it('spawns the child only for a new session with the switch on and outside a background child', () => {
-    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '1' }, 'startup')).toBe(true);
-    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '1' }, 'resume')).toBe(true);
-    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '1' }, 'compact')).toBe(false);
-    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '1' }, 'clear')).toBe(false);
-    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '1', OMC_HOOK_BACKGROUND_CHILD: '1' }, 'startup')).toBe(false);
+  it('spawns the child only for a new session with the switch on and outside a background child', async () => {
+    const shouldSpawn = await gateFor();
+    expect(shouldSpawn({ OMC_SKILL_CURATOR: '1' }, 'startup')).toBe(true);
+    expect(shouldSpawn({ OMC_SKILL_CURATOR: '1' }, 'resume')).toBe(true);
+    expect(shouldSpawn({ OMC_SKILL_CURATOR: '1' }, 'compact')).toBe(false);
+    expect(shouldSpawn({ OMC_SKILL_CURATOR: '1' }, 'clear')).toBe(false);
+    expect(shouldSpawn({ OMC_SKILL_CURATOR: '1', OMC_HOOK_BACKGROUND_CHILD: '1' }, 'startup')).toBe(false);
   });
 
-  it('spawns nothing while the switch is off', () => {
-    expect(shouldSpawnSkillCuratorChild({}, 'startup')).toBe(false);
-    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '0' }, 'startup')).toBe(false);
+  it('spawns nothing while the switch is off', async () => {
+    const shouldSpawn = await gateFor();
+    expect(shouldSpawn({}, 'startup')).toBe(false);
+    expect(shouldSpawn({ OMC_SKILL_CURATOR: '0' }, 'startup')).toBe(false);
   });
 });
