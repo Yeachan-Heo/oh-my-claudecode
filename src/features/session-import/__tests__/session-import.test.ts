@@ -214,6 +214,32 @@ describe('session import: Codex rollout', () => {
 
     expect(result).toMatchObject({ messages: 2, quarantined: 0 });
   });
+
+  it('does not quarantine the bookkeeping records of a Codex rollout from a current release', () => {
+    const source = join(root, 'current-release.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        { type: 'turn_context', payload: { cwd: '/work/app' } },
+        mirror('user_message', 'compact this'),
+        { type: 'compacted', payload: { message: 'summary of earlier turns' } },
+        { type: 'response_item', payload: { type: 'ghost_snapshot', ghost_commit: { id: 'abc' } } },
+        { type: 'response_item', payload: { type: 'compaction', encrypted_content: 'opaque' } },
+        { type: 'event_msg', payload: { type: 'web_search_end', query: 'status' } },
+        { type: 'event_msg', payload: { type: 'view_image_tool_call', path: 'shot.png' } },
+        { type: 'event_msg', payload: { type: 'turn_diff', unified_diff: '' } },
+        { type: 'event_msg', payload: { type: 'plan_update', plan: [] } },
+        { type: 'event_msg', payload: { type: 'background_event', message: 'started' } },
+        { type: 'event_msg', payload: { type: 'stream_error', message: 'retrying' } },
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 2, quarantined: 0 });
+  });
 });
 
 describe('session import: Claude', () => {
@@ -268,6 +294,42 @@ describe('session import: Claude', () => {
     );
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  it('does not quarantine the bookkeeping records of a current Claude Code transcript', () => {
+    const source = join(root, 'current-transcript.jsonl');
+    const bookkeeping = [
+      'mode',
+      'agent-setting',
+      'agent-name',
+      'session-owner',
+      'atis-latch',
+      'api-request',
+      'api-request-blob',
+      'api-request-route',
+      'api-request-shape',
+      'bridge-session',
+      'relocated',
+      'worktree-state',
+      'cost-state',
+      'tools-used',
+      'file-history-delta',
+      'derived-from',
+      'data-flow-records',
+      'data-flow-incomplete',
+    ].map((type) => transcriptLine({ type, sessionId: 'cc-3', data: {} }));
+    writeFileSync(
+      source,
+      [
+        transcriptLine({ type: 'user', sessionId: 'cc-3', cwd: '/work/app', message: { role: 'user', content: 'question' } }),
+        ...bookkeeping,
+        transcriptLine({ type: 'assistant', sessionId: 'cc-3', message: { role: 'assistant', content: [{ type: 'text', text: 'answer' }] } }),
+      ].join('\n') + '\n',
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    expect(result).toMatchObject({ messages: 2, quarantined: 0 });
   });
 
   it('does not quarantine the bookkeeping records of a Claude Code transcript', () => {
@@ -341,6 +403,34 @@ describe('session import: Claude', () => {
     expect(document).not.toContain('hello a');
   });
 
+  it('keeps unnamed and same-titled conversations with real 36-character ids of one export in separate documents', () => {
+    const source = join(root, 'real-ids.json');
+    const ids = [
+      '3f2b8c1e-9a4d-4e7b-8c2a-1d5e6f7a8b90',
+      '7a1c2e3f-4b5d-4c6e-9f8a-0b1c2d3e4f50',
+      'c0ffee11-2233-4455-8677-889900aabbcc',
+      'd00dfeed-1a2b-4c3d-8e9f-a0b1c2d3e4f5',
+    ];
+    writeFileSync(
+      source,
+      JSON.stringify([
+        { uuid: ids[0], name: '', chat_messages: [{ sender: 'human', text: 'unnamed first' }] },
+        { uuid: ids[1], name: '', chat_messages: [{ sender: 'human', text: 'unnamed second' }] },
+        { uuid: ids[2], name: 'New chat', chat_messages: [{ sender: 'human', text: 'titled first' }] },
+        { uuid: ids[3], name: 'New chat', chat_messages: [{ sender: 'human', text: 'titled second' }] },
+      ]),
+    );
+
+    const results = ids.map((conversationId) => importSessionFile(source, { importsDir, conversationId }));
+
+    expect(new Set(results.map((result) => result.documentPath)).size).toBe(4);
+    expect(readFileSync(results[1]!.documentPath, 'utf8')).toContain('unnamed second');
+    expect(readFileSync(results[3]!.documentPath, 'utf8')).toContain('titled second');
+    const provenance = JSON.parse(readFileSync(results[0]!.provenancePath, 'utf8')) as Record<string, unknown>;
+    expect(provenance.sourceSessionId).toBe(ids[0]);
+    expect(results[0]!.redactions).toBe(0);
+  });
+
   it('keeps two same-titled conversations of one export in two documents, each with its own text', () => {
     const source = join(root, 'same-title.json');
     writeFileSync(
@@ -358,6 +448,75 @@ describe('session import: Claude', () => {
     expect(readFileSync(first.documentPath, 'utf8')).toContain('first chat text');
     expect(readFileSync(first.documentPath, 'utf8')).not.toContain('second chat text');
     expect(readFileSync(second.documentPath, 'utf8')).toContain('second chat text');
+  });
+});
+
+describe('session import: redaction of conversation text', () => {
+  let root: string;
+  let importsDir: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-session-import-prose-'));
+    importsDir = join(root, 'imports');
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('keeps the words bot, robot and bearer in ordinary prose', () => {
+    const source = join(root, 'prose.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'the bot comment says it failed, and the robot arm is idle'),
+        mirror('agent_message', 'the bearer token shape is in the docs, not a secret'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).toContain('the bot comment says it failed, and the robot arm is idle');
+    expect(document).toContain('the bearer token shape is in the docs, not a secret');
+    expect(result.redactions).toBe(0);
+  });
+
+  it('masks the value of an Authorization header with a Bot scheme', () => {
+    const source = join(root, 'bot-header.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'send it with Authorization: Bot MTIzNDU2Nzg5.abcdefGH.ijklMNOP'),
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('abcdefGH');
+    expect(document).not.toContain('MTIzNDU2Nzg5');
+  });
+
+  it('masks a UUID that appears in message text, and the rest of the sentence stays readable', () => {
+    const source = join(root, 'uuid-in-prose.jsonl');
+    writeFileSync(
+      source,
+      rolloutLines([
+        SESSION_META,
+        mirror('user_message', 'the resource 3f2b8c1e-9a4d-4e7b-8c2a-1d5e6f7a8b90 failed'),
+        mirror('agent_message', 'done'),
+      ]),
+    );
+
+    const result = importSessionFile(source, { importsDir });
+
+    const document = readFileSync(result.documentPath, 'utf8');
+    expect(document).not.toContain('3f2b8c1e-9a4d-4e7b-8c2a-1d5e6f7a8b90');
+    expect(document).toContain('the resource *** failed');
   });
 });
 

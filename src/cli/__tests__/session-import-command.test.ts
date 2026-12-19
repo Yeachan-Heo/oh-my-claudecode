@@ -71,6 +71,17 @@ describe('omc session import command', () => {
     expect(JSON.parse(logs.join('\n'))).toMatchObject({ provider: 'codex', messages: 2, quarantined: 0 });
   });
 
+  it('prints only one JSON object with --json and --next-session, and says the import is queued inside it', async () => {
+    const source = join(root, 'rollout.jsonl');
+    writeFileSync(source, `${ROLLOUT}\n`);
+
+    const code = await sessionImportCommand(source, { cwd: root, json: true, nextSession: true });
+
+    expect(code).toBe(0);
+    expect(logs).toHaveLength(1);
+    expect(JSON.parse(logs[0]!)).toMatchObject({ provider: 'codex', queued: true });
+  });
+
   it('lists the Codex rollouts of the current directory with --discover codex, one per line, and imports nothing', async () => {
     const previousCodexHome = process.env.CODEX_HOME;
     process.env.CODEX_HOME = join(root, 'codex');
