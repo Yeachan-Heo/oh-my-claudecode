@@ -464,9 +464,10 @@ describe('archive_read on zip archives: ZIP64 records and local headers', () => 
         { name: 'src/index.ts', data: 'x\n' },
       ]),
     );
+    // A directory is listed: its contents show, and it is not read as an empty file.
     const result = await readTool({ path: tar, entry: 'src' });
-    expect(result.isError).toBe(true);
-    expect(result.text).toMatch(/is a directory/);
+    expect(result.isError).not.toBe(true);
+    expect(result.text).toContain('index.ts');
   });
 
   it('refuses an entry whose local CRC differs from the central directory', async () => {
