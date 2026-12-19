@@ -1,6 +1,6 @@
 {
   "name": "oh-my-claudecode",
-  "version": "5.20.0",
+  "version": "5.21.0",
   "description": "Multi-agent orchestration system for Claude Code",
   "author": {
     "name": "oh-my-claudecode contributors"
@@ -29,8 +29,10 @@
     "./skills/babysit/",
     "./skills/benchmark-checklist/",
     "./skills/blast-radius/",
+    "./skills/blue-green-deploy/",
     "./skills/bro/",
     "./skills/cancel/",
+    "./skills/co-change/",
     "./skills/configure-notifications/",
     "./skills/connectors/",
     "./skills/correct/",
@@ -71,6 +73,7 @@
     "./skills/personal-mode/",
     "./skills/plan/",
     "./skills/pr/",
+    "./skills/pr-program/",
     "./skills/principles/",
     "./skills/project-session-manager/",
     "./skills/ralph/",
