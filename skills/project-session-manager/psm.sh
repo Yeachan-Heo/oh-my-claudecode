@@ -163,6 +163,13 @@ Examples:
 EOF
 }
 
+# Authority-surface precheck of a PR: scripts/pr-safety-precheck.mjs prints the decision and exits 3 for manual_required.
+psm_pr_precheck() {
+    local repo="$1"
+    local pr_number="$2"
+    node "$SCRIPT_DIR/../../scripts/pr-safety-precheck.mjs" "$pr_number" --repo "$repo"
+}
+
 # Command: review
 cmd_review() {
     local ref="$1"
@@ -220,6 +227,21 @@ cmd_review() {
     log_info "PR: #${pr_number} - ${pr_title}"
     log_info "Author: @${pr_author}"
     log_info "Branch: ${head_branch} -> ${base_branch}"
+
+    # Opt-in precheck (OMC_PSM_PR_PRECHECK=1): a PR that changes the authority surface stops here, before any clone or worktree.
+    if [[ "${OMC_PSM_PR_PRECHECK:-}" == "1" ]]; then
+        local precheck_rc=0
+        psm_pr_precheck "$repo" "$pr_number" || precheck_rc=$?
+        if [[ $precheck_rc -eq 3 && "${OMC_PSM_REVIEW_ACK:-}" == "1" ]]; then
+            log_warn "PR #${pr_number} was flagged by the precheck; reviewing anyway (OMC_PSM_REVIEW_ACK=1)"
+        elif [[ $precheck_rc -eq 3 ]]; then
+            log_error "PR #${pr_number} changes the authority surface; review stopped. Set OMC_PSM_REVIEW_ACK=1 to review it anyway."
+            return 3
+        elif [[ $precheck_rc -ne 0 ]]; then
+            log_error "PR precheck could not run (exit ${precheck_rc}); review stopped."
+            return 1
+        fi
+    fi
 
     # Determine alias if not set
     if [[ -z "$alias" ]]; then

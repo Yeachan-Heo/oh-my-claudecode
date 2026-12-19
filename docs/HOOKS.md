@@ -766,6 +766,16 @@ Probe: whether the `ask` reaches the user under `bypassPermissions` and in a bac
 
 Limits, by design. The guard protects against mistakes, not against the model: a model that runs the CLI can call `off` itself. The careful `ask` comes after the other PreToolUse guards of this hook that can refuse a call (planner, role Bash, content rules, shell checks), so their deny wins; a call they allow gets the `ask`. The freeze covers the four write tools only: a `Bash` command can still write outside the directory. Not read by the careful mode: SQL that reaches a client through a pipe or a file (`echo 'DROP TABLE t' | psql`, `psql -f x.sql`, `psql < x.sql`), a command run by `eval`, and a command run by `find -exec` or `find -delete`. A statement that reaches `psql` through a heredoc is read; one that comes from another command's output is not.
 
+#### PR Authority Gate (`pre-tool-enforcer.mjs`, `scripts/lib/pr-authority-gate.mjs`)
+
+Opt-in gate before `gh pr create`. With `OMC_PR_AUTHORITY_GATE=1` the hook reads the diff of `.claude/settings*.json` between the base and `HEAD`. A `gh pr create` is denied when an added line in those files has an `allow` or a `hooks` key, so a branch cannot widen the permissions it is reviewed under unnoticed. The base is the `--base` (or `-B`) value, else `origin/HEAD`; when the diff cannot be read, the call is denied and the reason asks for `--base`. `OMC_PR_AUTHORITY_ACK=1` in front of one command lets that command through.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PR_AUTHORITY_GATE` | (unset) | Only `1` enables the gate. Any other value leaves it off. |
+
+Limits: the command is read with the simple-command splitter, so a `gh pr create` inside a subshell or a command substitution is not seen. The check is a line test on the keys, not a comparison of the parsed settings.
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
@@ -791,6 +801,7 @@ While the guard applies, the call may write only inside these roots: the OMC sta
 The denial text names the active mode, the plans directory, and the `/oh-my-claudecode:cancel` command that ends planning. Each own denial adds one row with `point` `plan-phase-write-guard` to `plan-write-guard.jsonl` (`OMC_JEV_LOG_DIR`, or `<state root>/state/jev`). With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-phase-write-guard`.
 
 Limits: the guard checks only the four write tools, so a `Bash` command can still write. A memory directory of a project that has no entry under `projects/` yet is not in the roots.
+
 
 #### Team Runtime Variables
 
