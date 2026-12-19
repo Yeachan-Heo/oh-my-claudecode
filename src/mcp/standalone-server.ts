@@ -19,7 +19,7 @@ import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
-import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
+import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
 import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 
@@ -101,7 +101,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
     // Best-effort — do not block exit
   }
   try {
-    await disconnectAllLsp();
+    await closeLspOnShutdown();
   } catch {
     // Best-effort — do not block exit
   }

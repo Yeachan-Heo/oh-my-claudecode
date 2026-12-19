@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as net from 'net';
 import * as os from 'os';
@@ -17,6 +18,7 @@ import {
   type LspDaemonPaths,
 } from '../ensure.js';
 
+const REPO_ROOT = fileURLToPath(new URL('../../../../../', import.meta.url));
 const SAVED_ENV = { ...process.env };
 
 let scratch: string;
@@ -423,4 +425,55 @@ describe('LSP daemon failure memo', () => {
       await stop();
     }
   }, 40_000);
+});
+
+describe('LSP tools switch', () => {
+  it('with the switch unset, lspTools is the same table as the local tools', async () => {
+    delete process.env.OMC_LSP_DAEMON;
+    vi.resetModules();
+
+    const lsp = await import('../../../lsp-tools.js');
+
+    expect(lsp.lspTools).toBe(lsp.lspLocalTools);
+  });
+
+  it('with the switch on and the daemon unavailable, the local handler answers and one stderr line is written', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    vi.resetModules();
+    const { LspDaemonUnavailableError: Unavailable } = await import('../client.js');
+    vi.doMock('../ensure.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../ensure.js')>()),
+      callLspDaemon: async () => {
+        throw new Unavailable('bundle missing');
+      },
+    }));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const lsp = await import('../../../lsp-tools.js');
+    type Handled = { name: string; handler: (args: Record<string, unknown>) => Promise<LspToolResult> };
+    const wrapped = (lsp.lspTools as unknown as Handled[]).find((tool) => tool.name === 'lsp_servers');
+    const local = (lsp.lspLocalTools as unknown as Handled[]).find((tool) => tool.name === 'lsp_servers');
+    expect(wrapped).toBeDefined();
+    expect(local).toBeDefined();
+
+    const viaWrapper = await wrapped!.handler({});
+    const viaLocal = await local!.handler({});
+    await wrapped!.handler({});
+
+    expect(viaWrapper).toEqual(viaLocal);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(String(errorSpy.mock.calls[0][0])).toContain('LSP daemon unavailable');
+    errorSpy.mockRestore();
+    delete process.env.OMC_LSP_DAEMON;
+  });
+});
+
+describe('LSP daemon bundle', () => {
+  it('the build script writes bridge/lsp-daemon.cjs', () => {
+    execFileSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'build-lsp-daemon.mjs')], {
+      cwd: REPO_ROOT,
+      stdio: 'ignore',
+    });
+
+    expect(fs.existsSync(path.join(REPO_ROOT, 'bridge', 'lsp-daemon.cjs'))).toBe(true);
+  }, 120_000);
 });
