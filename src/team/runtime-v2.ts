@@ -1471,7 +1471,8 @@ export function buildV2TaskInstruction(
   );
   const persistentCursor = agentType === "cursor";
   const cursorReviewer = persistentCursor && Boolean(cliOutputContract);
-  // The publication step exists only under the PR flow, and not for a reviewer (a reviewer edits nothing and pushes nothing).
+  // The publication step exists only under the PR flow. A cursor reviewer gets none. Other workers with a CLI output contract (codex and
+  // gemini reviewers and critics) still get it: the step and the PR-line gate are not yet split by task kind (see the PR text).
   const publishLines = prFlowBaseBranch === undefined || cursorReviewer
     ? []
     : [
