@@ -91,14 +91,14 @@ Jumping into code without understanding requirements leads to rework, scope cree
 - `--critic codex` — replace the Claude Critic pass with `omc ask codex --agent-prompt critic "..."` for an external review pass before execution
 - If the requested provider is unavailable, briefly note that and continue with the default Claude Architect/Critic step for that stage
 
-**State lifecycle**: The persistent-mode stop hook uses `ralplan-state.json` to enforce continuation during the consensus loop. The skill **MUST** manage this state:
+**State lifecycle**: On the TypeScript persistent-mode hook path (`src/hooks/persistent-mode/index.ts`), the stop hook uses `ralplan-state.json` to enforce continuation during the consensus loop. Plugin installs whose Stop hook runs `scripts/persistent-mode.mjs` currently do not read `ralplan-state.json`. The skill **MUST** manage this state so the TypeScript hook path and future plugin parity behave the same:
 
 - **On entry**: Call `state_write(mode="ralplan", active=true, session_id=<current_session_id>)` before step 1
 - **On handoff to execution** (approval → ralph/team): Call `state_write(mode="ralplan", active=false, session_id=<current_session_id>)`. Do NOT use `state_clear` here — `state_clear` writes a 30-second cancel signal that disables stop-hook enforcement for ALL modes, leaving the newly launched execution mode unprotected.
 - **On true terminal exit** (rejection, non-interactive plan output, error/abort): Call `state_clear(mode="ralplan", session_id=<current_session_id>)` — no execution mode follows, so the cancel signal window is harmless.
 - Do NOT clear during intermediate steps like Critic approval or max-iteration presentation, as the user may still select "Request changes".
 
-Without cleanup, the stop hook blocks all subsequent stops with `[RALPLAN - CONSENSUS PLANNING]` reinforcement messages even after the consensus workflow has finished. Always pass `session_id` to avoid clearing other concurrent sessions' state.
+Without cleanup, the stop hook blocks all subsequent stops with `[RALPLAN - CONSENSUS PLANNING]` reinforcement messages even after the consensus workflow has finished when this continuation enforcement is active (TypeScript persistent-mode hook path); plugin installs running `scripts/persistent-mode.mjs` currently do not read `ralplan-state.json`. Always pass `session_id` to avoid clearing other concurrent sessions' state.
 
 1. **Planner** creates initial plan and a compact **RALPLAN-DR summary** before any Architect review. The summary **MUST** include:
    - **Principles** (3-5)
