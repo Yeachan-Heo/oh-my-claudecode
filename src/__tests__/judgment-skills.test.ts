@@ -44,3 +44,30 @@ describe('judgment skills', () => {
     });
   });
 });
+
+describe('eval-integrity skill', () => {
+  const evalIntegrity = readFileSync(join(PROJECT_ROOT, 'skills', 'eval-integrity', 'SKILL.md'), 'utf-8');
+
+  it('is listed in the shared manual skill contract', () => {
+    expect(manualSkillContract).toContain("{ name: 'eval-integrity', maxBytes: 5000 }");
+  });
+
+  it('is manual-only and disallows Write and Edit in its frontmatter', () => {
+    expect(evalIntegrity).toMatch(/^disallowed-tools:.*\bWrite\b.*\bEdit\b/m);
+    expect(evalIntegrity).toContain('disable-model-invocation: true');
+  });
+
+  it('states the three verdicts as report first lines', () => {
+    for (const verdict of ['PASS', 'FAIL', 'INCONCLUSIVE']) {
+      expect(evalIntegrity).toContain(`**Verdict: ${verdict}**`);
+    }
+  });
+
+  it('lists exactly eight classes', () => {
+    const heading = '\n## Eight classes\n';
+    const start = evalIntegrity.indexOf(heading);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const section = evalIntegrity.slice(start + heading.length).split(/^## /m)[0];
+    expect(section.match(/^- \*\*/gm)).toHaveLength(8);
+  });
+});
