@@ -1,0 +1,200 @@
+// Tests of skills/pathfinder/scripts/check-citations.mjs. Each case runs the script in a child process against
+// a temporary repository and a temporary artifact directory, so the checker reads real files and real exit codes.
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+const REPO_ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
+const SCRIPT = join(REPO_ROOT, 'skills', 'pathfinder', 'scripts', 'check-citations.mjs');
+
+type Problem = { file: string; line: number; kind: string };
+type Report = { ok: boolean; problems: Problem[] };
+
+interface Artifacts {
+  features: string;
+  flowchart: string;
+  duplication: string;
+  proposal: string;
+}
+
+const VALID: Artifacts = {
+  features: '# Features\n\n- Start: `src/a.ts:3`\n',
+  flowchart: [
+    '# Start flow',
+    '',
+    '```mermaid',
+    'flowchart TD',
+    '  A["Start<br/>src/a.ts:3"] --> B["Next<br/>src/a.ts:10-10"]',
+    '```',
+    '',
+  ].join('\n'),
+  duplication: [
+    '# Duplication',
+    '',
+    '### Config readers',
+    '',
+    '- `src/a.ts:3` reads the config',
+    '- `src/a.ts:10-10` reads the config again',
+    '',
+  ].join('\n'),
+  proposal: '# Proposal\n\nNew module: `src/new.ts:1`\n',
+};
+
+let tmp: string;
+let repo: string;
+let art: string;
+
+beforeEach(() => {
+  tmp = mkdtempSync(join(tmpdir(), 'pathfinder-citations-'));
+  repo = join(tmp, 'repo');
+  art = join(tmp, 'artifacts');
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  mkdirSync(join(art, '01-flowcharts'), { recursive: true });
+  // Ten lines, so `src/a.ts:10` is the last valid line and `src/a.ts:11` is out of range.
+  writeFileSync(
+    join(repo, 'src', 'a.ts'),
+    Array.from({ length: 10 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join('\n') + '\n',
+  );
+});
+
+afterEach(() => {
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+function writeArtifacts(overrides: Partial<Artifacts>): void {
+  const files = { ...VALID, ...overrides };
+  writeFileSync(join(art, '00-features.md'), files.features);
+  writeFileSync(join(art, '01-flowcharts', 'main.md'), files.flowchart);
+  writeFileSync(join(art, '02-duplication-report.md'), files.duplication);
+  writeFileSync(join(art, '03-unified-proposal.md'), files.proposal);
+}
+
+function run(): { status: number | null; report: Report } {
+  const r = spawnSync(process.execPath, [SCRIPT, art, '--root', repo], { encoding: 'utf8' });
+  return { status: r.status, report: JSON.parse(r.stdout) as Report };
+}
+
+describe('pathfinder check-citations.mjs', () => {
+  it('reports a citation that leaves the root through .. as missing-file, even when that file exists', () => {
+    writeFileSync(join(tmp, 'outside.ts'), 'a\nb\nc\n');
+    writeArtifacts({ features: '# Features\n\n- Out: `src/../../outside.ts:1`\n' });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(expect.objectContaining({ kind: 'missing-file' }));
+  });
+
+  it('reports an absolute citation to an existing file as missing-file', () => {
+    writeFileSync(join(tmp, 'outside.ts'), 'a\nb\nc\n');
+    writeArtifacts({ features: `# Features\n\n- Abs: \`${join(tmp, 'outside.ts')}:1\`\n` });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(expect.objectContaining({ kind: 'missing-file' }));
+  });
+
+  it('accepts a point citation, a range, node labels and a proposal citing a new file', () => {
+    writeArtifacts({});
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it.each([
+    {
+      name: 'a line past the end of the file',
+      overrides: { features: '# Features\n\n- Start: `src/a.ts:11`\n' },
+      file: '00-features.md',
+      kind: 'line-out-of-range',
+    },
+    {
+      name: 'a range whose end is past the end of the file',
+      overrides: { features: '# Features\n\n- Span: `src/a.ts:8-12`\n' },
+      file: '00-features.md',
+      kind: 'line-out-of-range',
+    },
+    {
+      name: 'a citation to a file that does not exist',
+      overrides: { features: '# Features\n\n- Gone: `src/missing.ts:1`\n' },
+      file: '00-features.md',
+      kind: 'missing-file',
+    },
+    {
+      name: 'a flowchart node without a file:line label',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> B["Bez cytatu"]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a flowchart edge to a node that is never labelled',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> C\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a duplication section with a single citation',
+      overrides: {
+        duplication: '# Duplication\n\n### Config readers\n\n- `src/a.ts:3` reads the config\n',
+      },
+      file: '02-duplication-report.md',
+      kind: 'duplication-needs-two',
+    },
+    {
+      name: 'a features report with prose and no citation',
+      overrides: { features: '# Features\n\n- Start: the entry point of the app\n' },
+      file: '00-features.md',
+      kind: 'no-citation',
+    },
+    {
+      name: 'a duplication report with no citation at all',
+      overrides: { duplication: '# Duplication\n\nNothing duplicated here.\n' },
+      file: '02-duplication-report.md',
+      kind: 'no-citation',
+    },
+    {
+      name: 'a flowchart file with no Mermaid block',
+      overrides: { flowchart: '# Start flow\n\nSee `src/a.ts:3`.\n' },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'no-flowchart',
+    },
+  ])('reports $kind for $name with exit 1', ({ overrides, file, kind }) => {
+    writeArtifacts(overrides);
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.ok).toBe(false);
+    expect(report.problems).toContainEqual(expect.objectContaining({ file, kind }));
+  });
+
+  it('points at the artifact file and the line where the bad citation is', () => {
+    writeArtifacts({ features: '# Features\n\n- Start: `src/a.ts:3`\n- Bad: `src/a.ts:11`\n' });
+    const { report } = run();
+    expect(report.problems).toEqual([{ file: '00-features.md', line: 4, kind: 'line-out-of-range' }]);
+  });
+
+  it('does not check that files cited in 03-unified-proposal.md exist', () => {
+    writeArtifacts({ proposal: '# Proposal\n\nNew module: `src/brand-new.ts:1`\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report.problems).toEqual([]);
+  });
+
+  it('reports no-artifacts with exit 1 when the directory holds no checked artifact', () => {
+    // A wrong date directory: it exists and holds only the unchecked proposal.
+    writeFileSync(join(art, '03-unified-proposal.md'), VALID.proposal);
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.ok).toBe(false);
+    expect(report.problems).toContainEqual({ file: '.', line: 0, kind: 'no-artifacts' });
+  });
+
+  it('rejects a missing artifact directory with exit 2', () => {
+    const r = spawnSync(process.execPath, [SCRIPT, join(tmp, 'absent'), '--root', repo], { encoding: 'utf8' });
+    expect(r.status).toBe(2);
+    expect(r.stdout).toBe('');
+  });
+});
