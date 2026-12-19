@@ -11,6 +11,7 @@ import type { PayloadEstimate } from './payload-estimate.js';
 import type { MissionBoardConfig, MissionBoardState } from './mission-board.js';
 import { DEFAULT_MISSION_BOARD_CONFIG } from './mission-board.js';
 import type { JevLiveState } from '../hooks/jev/live-state.js';
+import type { AttentionCache } from '../features/attention/index.js';
 
 // Re-export for convenience
 import type { AgentKind, IncomingAgentMessage } from './agent-kind.js';
@@ -508,6 +509,9 @@ export interface HudRenderContext {
 
   /** Jev judgment-point states and open breaker; null while no point runs. */
   jevState?: JevLiveState | null;
+
+  /** Cached attention queue; null while OMC_ATTENTION is not 1 or no cache exists. */
+  attention?: AttentionCache | null;
 }
 
 // ============================================================================
@@ -693,6 +697,7 @@ export interface HudElementConfig {
   showLastTool?: boolean;      // Show name of last tool called (tool:Read)
   sessionSummary: boolean;    // Show AI-generated session summary (<20 chars) - generated every 10 turns via claude -p
   jev?: boolean;              // Show Jev point states and an open breaker (empty while Jev is off)
+  attention?: boolean;        // Show sessions and OMC items that wait for you (needs OMC_ATTENTION=1; default off)
   maxOutputLines: number;     // Max total output lines to prevent input field shrinkage
   safeMode: boolean;          // Strip ANSI codes and use ASCII-only output to prevent terminal rendering corruption (Issue #346).
                               // Default true. Set to false to explicitly disable even on Windows (e.g. Windows Terminal with ANSI support).
@@ -746,7 +751,7 @@ export const DEFAULT_ELEMENT_ORDER: Required<LayoutConfig> = {
     'omcLabel', 'model', 'effort', 'claudeLabel', 'enterpriseCost', 'rateLimits', 'customBuckets', 'permission', 'thinking',
     'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
     'skills', 'lastSkill', 'contextBar', 'agents', 'background',
-    'callCounts', 'lastTool', 'sessionSummary', 'jev',
+    'callCounts', 'lastTool', 'sessionSummary', 'jev', 'attention',
   ],
   // metrics comes after the warnings: the output is cut from its end, and a warning must not be cut by a chart.
   detail: ['missionBoard', 'agents', 'contextWarning', 'payloadWarning', 'metrics', 'updateHint', 'todos'],
@@ -829,6 +834,7 @@ export const DEFAULT_HUD_CONFIG: HudConfig = {
     showLastTool: false,
     sessionSummary: false, // Disabled by default - opt-in AI-generated session summary
     jev: true,             // Renders nothing while Jev is off
+    attention: false,
     maxOutputLines: 4,
     safeMode: true,  // Enabled by default to prevent terminal rendering corruption (Issue #346)
   },
@@ -876,6 +882,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     todos: true,
     permissionStatus: false,
     jev: true,
+    attention: false,
     thinking: false,
     thinkingFormat: 'text',
     apiKeySource: false,
@@ -923,6 +930,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     todos: true,
     permissionStatus: false,
     jev: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: false,
@@ -970,6 +978,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     todos: true,
     permissionStatus: false,
     jev: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: true,
@@ -1017,6 +1026,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     todos: true,
     permissionStatus: false,
     jev: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: false,
@@ -1064,6 +1074,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     todos: true,
     permissionStatus: false,
     jev: true,
+    attention: false,
     thinking: true,
     thinkingFormat: 'text',
     apiKeySource: true,
