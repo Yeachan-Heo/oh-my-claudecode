@@ -151,6 +151,8 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_LSP_TIMEOUT_MS`       | `15000`              | LSP timeout in positive whole milliseconds (maximum `2147483647`; invalid or out-of-range values use the default). Increase for large repos or slow language servers                                                                                                                                                                                            |
 | `OMC_MIGRATE_LEGACY_STATE` | _(unset)_            | Set to `1` to enable one-shot legacy→session-scoped state migration on next read. See [Legacy state migration](#legacy-state-migration-omc_migrate_legacy_state) below.                                                                                                      |
 | `OMC_DISABLE_MULTIREPO`    | _(unset)_            | Set to `1` to disable workspace-marker resolution and fall back to git-root + cwd resolution order. `OMC_STATE_DIR` is still honoured. See [Rollback / disable multi-repo](#rollback--disable-multi-repo-omc_disable_multirepo) below.                                       |
+| `OMC_JEV_LOCAL_BACKEND` | _(unset)_ | Base URL of the OpenAI-compatible engine for the local Jev server (`node scripts/jev-local-server.mjs --port <N>`). Required to start it. See [Local engine on loopback](JEV.md#local-engine-on-loopback). |
+| `OMC_JEV_LOCAL_MODEL` | `gemma3:1b` | Model the local Jev server asks the engine for. |
 | `DISABLE_OMC`              | _(unset)_            | Set to `1` or `true` to disable all OMC hooks |
 | `OMC_SKIP_HOOKS`           | _(unset)_            | Comma-separated list of hook names to skip                                                                                                                                                                                                                                  |
 | `OMC_GIT_GUARDRAILS`       | _(unset)_            | `1` force-enables the destructive-git PreToolUse guard in any session; `0` always disables it (immediate exit, wins over everything). With the variable unset, the guard is on by default while an active unattended mode (ralph/autopilot/team/ultragoal) is detected.      |
@@ -770,6 +772,17 @@ Use OMC's terminal and library surfaces in non-interactive environments:
 
 ---
 
+## CLI Commands: plan attest
+
+### `omc plan attest <file> [--checkbox-only]`
+
+Records the file's current text as its attested version in the project's plan attestation registry (`state/plan-attest.json` under the OMC state root). The record is a local hash, not a human approval.
+
+- Without `--checkbox-only`, the current text becomes the attested version.
+- With `--checkbox-only`, the file must already have an attested version and differ from it only in checkbox state (`- [ ]` and `- [x]`). Otherwise the command refuses, prints one line and exits with code 1.
+
+The UserPromptSubmit notice for changed plans is off by default; set `OMC_PLAN_ATTEST_GUARD=1` to enable it (see [HOOKS.md](./HOOKS.md#userpromptsubmit)).
+
 ## Legacy MCP Team Runtime Tools (Deprecated, Opt-In Only)
 
 The Team MCP runtime server is **not enabled by default**. If manually enabled, its runtime tools still run, but they are deprecated.
@@ -1239,7 +1252,7 @@ OMC registers hook scripts across Claude Code lifecycle events. For detailed doc
 | **SubagentStart**      | `subagent-tracker.mjs start`                                                                                      | 3s               |
 | **SubagentStop**       | `subagent-tracker.mjs stop`                                                                                       | 5s               |
 | **PreCompact**         | `pre-compact.mjs`                                                                                                 | 10s trusted Worker |
-| **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`                | 5s, 3s, 20s, 10s; trusted Workers for `context-guard-stop`, `workflow-drift-guard`, `code-simplifier` |
+| **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`                | 5s, 3s, 20s, 10s; trusted Worker for `context-guard-stop` |
 | **SessionEnd**         | `session-end.mjs`                                                                                                 | 30s              |
 
 For each UserPromptSubmit command, 30s is the outer host fuse, including any launcher delay before `run.cjs`. Exact canonical targets use the trusted Worker branch only when their manifest event matches: the prompt hooks receive the 8s keyword-detector or 12s skill-injector execution caps, while the PreToolUse, PostToolUse, Stop, PreCompact and PermissionRequest hooks retain their manifest-derived inner budgets. Generic targets, untrusted paths, event mismatches, and invocations with extra arguments retain the isolated child-process path. A command that never starts the runner can take the entire 30s per-command fuse, and host scheduling does not imply an aggregate latency.
