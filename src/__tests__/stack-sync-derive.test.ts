@@ -100,6 +100,21 @@ describe('stack sync text', () => {
     expect(prompt.includes('\u0007')).toBe(false);
     expect(prompt).toContain('git status');
     expect(prompt).toContain('git fetch');
-    expect(prompt).toContain('force-push');
+    expect(prompt.split('\n')).toContain('5. Report the new head SHA. Do not force-push without explicit approval.');
+    const forcePushLines = prompt.split('\n').filter((line) => line.includes('force-push'));
+    expect(forcePushLines).toEqual(['5. Report the new head SHA. Do not force-push without explicit approval.']);
+  });
+
+  it('strips control characters from every embedded field, not only the head ref', () => {
+    const controls = '\u0007\u001b[31m\u007f';
+    const prompt = buildStackSyncPrompt({
+      headRefName: `feat/two${controls}`,
+      baseRefName: `feat/one${controls}`,
+      parentHeadRefName: `feat/one${controls}`,
+      title: `Second${controls} layer`,
+      state: 'upstream-updated-stale',
+    });
+    expect(prompt).not.toMatch(/[\u0000-\u001f\u007f]/);
+    expect(prompt).toContain('Layer title: Second[31m layer');
   });
 });

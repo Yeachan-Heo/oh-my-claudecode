@@ -28,6 +28,21 @@ describe('claimErrorLineFromPane', () => {
     expect(claimErrorLineFromPane('')).toBeUndefined();
   });
 
+  it('keeps a stack_base_unavailable claim failure so the pane shows it', () => {
+    const line = JSON.stringify({
+      schema_version: '1.0',
+      timestamp: '2026-09-06T00:00:00.000Z',
+      command: 'omc team api claim-task',
+      ok: true,
+      operation: 'claim-task',
+      data: { ok: false, error: 'stack_base_unavailable' },
+    });
+    expect(claimErrorLineFromPane(line)).toBe('{"ok":false,"error":"stack_base_unavailable"}');
+    expect(claimErrorLineFromPane('error operation=claim-task code=stack_base_unavailable: no worktree')).toBe(
+      'error operation=claim-task code=stack_base_unavailable',
+    );
+  });
+
   it('keeps a text-mode claim-task error line', () => {
     const line = 'error operation=claim-task code=invalid_input: team_name, task_id, worker are required';
     expect(claimErrorLineFromPane(`ready\n${line}\n`)).toBe('error operation=claim-task code=invalid_input');
