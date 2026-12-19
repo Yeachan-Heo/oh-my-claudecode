@@ -17,11 +17,14 @@ const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.m
 const KEY = 'FAKE-KEY-WIRE-0123456789';
 // Keys of the two accounts of a pool profile; the fake provider tells the accounts apart by the key they carry.
 const POOL_KEYS = { alpha: 'FAKE-KEY-WIRE-ALPHA-0001', beta: 'FAKE-KEY-WIRE-BETA-0002' };
+// A profile translates all of its tiers or none (a mix is a profile error), so the translated fixture gives every tier a translated wireApi.
 const MODELS = {
   opus: { id: 'chat-model', wireApi: 'chat-completions' },
   sonnet: { id: 'resp-model', wireApi: 'responses' },
-  haiku: { id: 'plain-model' },
+  haiku: { id: 'plain-model', wireApi: 'chat-completions' },
 };
+// A profile without any wireApi: every tier is sent unchanged to the Anthropic route.
+const PLAIN = { opus: { id: 'plain-model' }, sonnet: { id: 'plain-model' }, haiku: { id: 'plain-model' } };
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -510,7 +513,7 @@ describe.skipIf(process.platform === 'win32')('wire translation (OpenAI-compatib
 
   it('a model without wireApi reaches the provider byte for byte unchanged', async () => {
     const fake = await fakeProvider((rec, res) => json(res, 200, { id: 'msg_1', type: 'message' }));
-    const c = newCase('disabled');
+    const c = newCase('disabled', { models: PLAIN });
     const port = await startProxy(c, fake.url);
     try {
       const payload = JSON.stringify({ model: 'plain-model', max_tokens: 5, thinking: { type: 'enabled', budget_tokens: 1024 }, messages: [{ role: 'user', content: 'hi' }] });
