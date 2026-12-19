@@ -13,8 +13,11 @@ import {
 
 const MESSAGE_NOTE = `\n[… message cut at ${MAX_MESSAGE_CHARS} characters …]`;
 
+/** A message text that `boundMessageText` cuts. */
+const isOverMessageLimit = (text: string): boolean => text.length > MAX_MESSAGE_CHARS;
+
 function boundMessageText(text: string): string {
-  return text.length <= MAX_MESSAGE_CHARS ? text : `${text.slice(0, MAX_MESSAGE_CHARS - MESSAGE_NOTE.length)}${MESSAGE_NOTE}`;
+  return isOverMessageLimit(text) ? `${text.slice(0, MAX_MESSAGE_CHARS - MESSAGE_NOTE.length)}${MESSAGE_NOTE}` : text;
 }
 
 /**
@@ -57,6 +60,7 @@ export function renderImportDocument(conversation: ImportedConversation): { text
   if (conversation.cwd) header.push(`Original workspace: ${conversation.cwd}`, '');
 
   const kept = conversation.messages.slice(0, MAX_MESSAGES);
+  const messageCut = kept.some((message) => isOverMessageLimit(message.text));
   const parts = kept.map(renderMessage).filter((part): part is string => part !== undefined);
   let omittedNote = '';
   if (conversation.messages.length > MAX_MESSAGES) {
@@ -66,5 +70,5 @@ export function renderImportDocument(conversation: ImportedConversation): { text
   const body = boundDocumentBody(parts.join('\n'));
   const footer = ['</imported-session>', ''];
   const text = [...header, body.text, omittedNote, ...footer].join('\n');
-  return { text, truncated: body.truncated || omittedNote !== '' };
+  return { text, truncated: body.truncated || omittedNote !== '' || messageCut };
 }

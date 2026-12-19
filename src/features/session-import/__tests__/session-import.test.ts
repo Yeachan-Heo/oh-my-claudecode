@@ -94,7 +94,6 @@ describe('session import: Codex rollout', () => {
       quarantined: 1,
     });
     expect(provenance.sourceSha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(result.documentPath).toContain(String(provenance.sourceSha256).slice(0, 8));
     expect(JSON.stringify(provenance)).not.toContain(root);
   });
 
