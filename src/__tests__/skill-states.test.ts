@@ -277,6 +277,13 @@ describe('skill states in the PreToolUse Skill gate (OMC_SKILL_STATES=1)', () =>
     expect(String(agentCall({}).reason)).toContain('SKILL vs AGENT');
   });
 
+  it('leaves a skill whose directory name differs out of the registry under its registered name', () => {
+    writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['omc-plan'] } });
+    const reason = String(denialOf(runPreToolCall(cwd, 'Agent', { subagent_type: 'oh-my-claudecode:omc-plan', description: 'x', prompt: 'x' }, { OMC_SKILL_STATES: '1' })).reason);
+
+    expect(reason).not.toContain('SKILL vs AGENT');
+  });
+
   it('counts repeated skill-state denials under the denial counter and marks each count', () => {
     const env = { OMC_SKILL_STATES: '1', OMC_JEV_DENIAL_COUNTER: '1', OMC_JEV_DENIAL_K: '1' };
     const sessionId = '11111111-2222-4333-8444-555555555555';
@@ -459,6 +466,6 @@ describe('omc skills command (src/cli/commands/skill-states.ts)', () => {
     await skillStatesCommand(['enable', 'tdd', '--scope', 'project'], { cwd: project });
 
     const warnings = log.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('warning:'));
-    expect(warnings).toEqual([`warning: tdd stays off (disabled in ${userConfig()})`]);
+    expect(warnings).toEqual([`warning: tdd stays off (disabled in ${userConfig()}, enabled in ${join(project, '.omc', 'config.json')})`]);
   });
 });
