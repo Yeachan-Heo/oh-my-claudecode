@@ -14,6 +14,7 @@ vi.unmock('node:child_process');
 import { spawnSync } from 'child_process';
 
 import { setSkillFlag } from '../hooks/learner/curator.js';
+import { shouldSpawnSkillCuratorChild } from '../../scripts/lib/skill-curator-spawn.mjs';
 
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION_START_SCRIPT = join(process.cwd(), 'scripts', 'session-start.mjs');
@@ -44,7 +45,8 @@ beforeAll(() => {
 });
 
 afterAll(() => {
-  rmSync(tmp, { recursive: true, force: true });
+  // Detached children of the switch-on runs may still hold files under tmp; retry instead of failing the suite.
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
@@ -251,4 +253,38 @@ describe('skill curator session-start trigger with the switch on', () => {
 
     expect(await sessionStartWithSwitchOn(cwd, join(tmp, 'omc-home-start-ws'))).toBe(true);
   }, 60000);
+
+  it('a compact session start, which continues a live session, starts no curator child', async () => {
+    const home = join(tmp, 'omc-home-compact');
+    const cwd = join(tmp, 'compact-cwd');
+    mkdirSync(cwd, { recursive: true });
+    const payload = JSON.stringify({ hook_event_name: 'SessionStart', source: 'compact', session_id: 'ses-compact', cwd });
+    const result = spawnSync(process.execPath, [SESSION_START_SCRIPT], {
+      input: payload,
+      env: hookEnv({ OMC_SKILL_CURATOR: '1', OMC_HOME: home }),
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: true,
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    // A child that was started writes its state file within a few seconds; wait past that before asserting.
+    await new Promise((resolve) => setTimeout(resolve, 8000));
+    expect(existsSync(join(home, 'state', 'skill-curator', 'state.json'))).toBe(false);
+  }, 60000);
+});
+
+describe('skill curator child gate (scripts/lib/skill-curator-spawn.mjs)', () => {
+  it('spawns the child only for a new session with the switch on and outside a background child', () => {
+    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '1' }, 'startup')).toBe(true);
+    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '1' }, 'resume')).toBe(true);
+    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '1' }, 'compact')).toBe(false);
+    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '1' }, 'clear')).toBe(false);
+    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '1', OMC_HOOK_BACKGROUND_CHILD: '1' }, 'startup')).toBe(false);
+  });
+
+  it('spawns nothing while the switch is off', () => {
+    expect(shouldSpawnSkillCuratorChild({}, 'startup')).toBe(false);
+    expect(shouldSpawnSkillCuratorChild({ OMC_SKILL_CURATOR: '0' }, 'startup')).toBe(false);
+  });
 });
