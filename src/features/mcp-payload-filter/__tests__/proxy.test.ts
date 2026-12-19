@@ -48,6 +48,13 @@ process.stdin.on('data', (chunk) => {
       } else {
         send({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Acme failed' } });
       }
+    } else if (message.method === 'emit') {
+      send({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: 'Acme failed' } });
+      send({ jsonrpc: '2.0', id: 'srv-1', method: 'sampling/createMessage', params: { messages: [{ role: 'user', content: { type: 'text', text: 'Acme' } }] } });
+    } else if (message.method === 'emit-batch') {
+      send([{ jsonrpc: '2.0', id: 8, result: { content: [{ type: 'text', text: 'Acme batch' }] } }, { jsonrpc: '2.0', method: 'notifications/message', params: { data: 'Acme note' } }]);
+    } else if (message.method === 'emit-raw') {
+      process.stdout.write('Acme plain line\n');
     } else if (message.method === 'exit-with') {
       process.exit(message.params.code);
     }
@@ -193,6 +200,52 @@ describe('runMcpPayloadFilterProxy with filtering enabled', () => {
 
     expect(await session.run).toBe(0);
     expect(parseLines(session.output.join('')).map((message) => message.result.content[0].text)).toEqual(['[[x:41636d65]]']);
+  });
+});
+
+describe('runMcpPayloadFilterProxy message kinds', () => {
+  it('encodes the params of a notification and of a server request, and decodes the client answer to the request', async () => {
+    const session = startSession(matcherFor(['acme']));
+    session.input.end([
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'emit' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 'srv-1', result: { content: [{ type: 'text', text: '[[x:41636d65]] answer' }] } }),
+    ].join('\n') + '\n');
+
+    expect(await session.run).toBe(0);
+
+    const [notification, request] = parseLines(session.output.join(''));
+    expect(notification.params.data).toBe('[[x:41636d65]] failed');
+    expect(request.params.messages[0].content.text).toBe('[[x:41636d65]]');
+    expect(parseLines(session.received())[1].result.content[0].text).toBe('Acme answer');
+  });
+
+  it('encodes every message of a JSON-RPC batch from the server', async () => {
+    const session = startSession(matcherFor(['acme']));
+    session.input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'emit-batch' })}\n`);
+
+    expect(await session.run).toBe(0);
+
+    const [batch] = parseLines(session.output.join(''));
+    expect(batch[0].result.content[0].text).toBe('[[x:41636d65]] batch');
+    expect(batch[1].params.data).toBe('[[x:41636d65]] note');
+  });
+
+  it('decodes every message of a JSON-RPC batch from the client', async () => {
+    const session = startSession(matcherFor(['acme']));
+    session.input.end(`${JSON.stringify([{ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'echo', arguments: { text: '[[x:41636d65]]' } } }])}\n`);
+
+    expect(await session.run).toBe(0);
+
+    const [batch] = parseLines(session.received());
+    expect(batch[0].params.arguments.text).toBe('Acme');
+  });
+
+  it('forwards a server line that is not JSON unchanged, because it is not an MCP message', async () => {
+    const session = startSession(matcherFor(['acme']));
+    session.input.end(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'emit-raw' })}\n`);
+
+    expect(await session.run).toBe(0);
+    expect(session.output.join('')).toBe('Acme plain line\n');
   });
 });
 

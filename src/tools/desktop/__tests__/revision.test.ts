@@ -183,3 +183,47 @@ describe('DesktopRevisionEngine', () => {
     expect(errorCode(() => engine.resolveToken('not-issued'))).toBe('element_stale');
   });
 });
+
+describe('revision engine: tokens only for actionable nodes, and text past the cut', () => {
+  it('issues a token to a node the caller can act on, and to a focusable field, but not to a plain label', () => {
+    const engine = new DesktopRevisionEngine();
+    const result = engine.observe('W', snapshot([
+      node('/l1', 'Title', { role: 'label', actions: [], states: ['showing'] }),
+      node('/f1', 'Log', { role: 'text', actions: [], states: ['showing', 'focusable'] }),
+      node('/b1', 'OK', { role: 'push button', actions: ['click'] }),
+    ]));
+    expect(result.mode).toBe('full');
+    const nodes = (result as Extract<ObservationResult, { mode: 'full' }>).nodes;
+    expect(nodes.map((n) => [n.name, typeof n.token])).toEqual([
+      ['Title', 'undefined'],
+      ['Log', 'string'],
+      ['OK', 'string'],
+    ]);
+  });
+
+  it('reports a change past the helper text cut, because the digest of the whole text changed', () => {
+    const engine = new DesktopRevisionEngine();
+    const cut = (digest: string) => node('/t1', 'Body', {
+      role: 'text',
+      states: ['showing', 'focusable', 'editable'],
+      text: 'a'.repeat(1000),
+      textTruncated: true,
+      textDigest: digest,
+    });
+    engine.observe('W', snapshot([cut('d1')]));
+    const changed = engine.observe('W', snapshot([cut('d2')]));
+    expect(changed.mode).not.toBe('no_change');
+    expect(engine.observe('W', snapshot([cut('d2')]))).toEqual({ mode: 'no_change', revision: changed.revision });
+  });
+
+  it('keeps a token on a position whose content did not change, even when another element moved into it', () => {
+    // Identity is the path from the desktop: after the first row is removed, the path /r2 names the row that was /r3.
+    // The content is the same, so the token issued for /r2 stays valid. desktop_act re-checks only role and name.
+    const rows = (paths: string[]) => paths.map((path) => node(path, 'Delete'));
+    const engine = new DesktopRevisionEngine();
+    const first = engine.observe('W', snapshot(rows(['/r1', '/r2', '/r3'])));
+    const tokenOfSecond = (first as Extract<ObservationResult, { mode: 'full' }>).nodes[1].token!;
+    engine.observe('W', snapshot(rows(['/r2', '/r3'])));
+    expect(engine.resolveToken(tokenOfSecond)).toMatchObject({ identity: { path: '/r2' }, role: 'push button', name: 'Delete' });
+  });
+});

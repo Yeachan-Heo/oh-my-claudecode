@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -15,7 +16,17 @@ const HELPER = fileURLToPath(new URL('../../../../scripts/desktop/atspi_dump.py'
 // get_path and no get_bus_name.
 const FAKE_ATSPI = `
 import os
+import sys
 import types
+
+# Test switches: noise before the answer, a stdout flood, and a helper that does not finish.
+if os.environ.get('OMC_FAKE_NOISE'):
+    print('noise before the answer')
+if os.environ.get('OMC_FAKE_BIG'):
+    sys.stdout.write('x' * (9 * 1024 * 1024))
+if os.environ.get('OMC_FAKE_SLEEP'):
+    import time
+    time.sleep(60)
 
 class StateType:
     SHOWING = 1
@@ -52,6 +63,10 @@ class _Component:
     def __init__(self, acc):
         self._acc = acc
     def grab_focus(self):
+        log = os.environ.get('OMC_FAKE_FOCUS_LOG')
+        if log:
+            with open(log, 'a') as handle:
+                handle.write(self._acc.get_name() + '\\n')
         if self._acc.takes_focus:
             self._acc.focused = True
         return self._acc.takes_focus
@@ -69,8 +84,13 @@ class Accessible:
         self.takes_focus = takes_focus
         self.accepts_text = accepts_text
         self.focused = False
+        self._parent = None
+        for child in self._children:
+            child._parent = self
     def get_name(self):
         return self._name
+    def get_parent(self):
+        return self._parent
     def get_role_name(self):
         return self._role
     def get_child_count(self):
@@ -97,9 +117,14 @@ def _field(variant):
     return Accessible('text', 'Log', [], 'x' * 1500, editable=True, component=True,
                       takes_focus=variant != 'no-focus', accepts_text=variant != 'rejects-text')
 
+def _documents():
+    # OMC_FAKE_TEXT_NODES text nodes of 1000 non-ASCII characters each, after the field.
+    count = int(os.environ.get('OMC_FAKE_TEXT_NODES', '0') or '0')
+    return [Accessible('text', 'Doc', [], '\u017c' * 1000) for _ in range(count)]
+
 _desktop = Accessible('desktop frame', 'desktop', [
     Accessible('application', 'Notes', [
-        Accessible('frame', 'Notes window', [Accessible('push button', 'Save'), _field(os.environ.get('OMC_FAKE_FIELD', ''))]),
+        Accessible('frame', 'Notes window', [Accessible('push button', 'Save'), _field(os.environ.get('OMC_FAKE_FIELD', ''))] + _documents(), component=True),
     ]),
 ])
 
@@ -188,7 +213,8 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     command: 'dump' | 'act',
     input: unknown,
     fieldVariant = '',
-  ): { status: number | null; body: Record<string, unknown> } {
+    extraEnv: Record<string, string> = {},
+  ): { status: number | null; stdout: string; body: Record<string, unknown> } {
     const result = spawnSync('python3', [HELPER, command], {
       input: JSON.stringify(input),
       encoding: 'utf8',
@@ -198,9 +224,31 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
         OMC_FAKE_FIELD: fieldVariant,
         OMC_FAKE_XDOTOOL_LOG: xdotoolLog(),
         PATH: `${join(fakeRoot, 'bin')}${delimiter}${process.env.PATH ?? ''}`,
+        ...extraEnv,
       },
     });
-    return { status: result.status, body: JSON.parse(result.stdout) as Record<string, unknown> };
+    return { status: result.status, stdout: result.stdout, body: JSON.parse(result.stdout) as Record<string, unknown> };
+  }
+
+  /** Runs fn with the stand-in on the path of the backend, which starts python3 with this process's environment. */
+  async function withStandIn<T>(env: Record<string, string>, fn: () => Promise<T>): Promise<T> {
+    const values: Record<string, string> = {
+      PYTHONPATH: fakeRoot,
+      PATH: `${join(fakeRoot, 'bin')}${delimiter}${process.env.PATH ?? ''}`,
+      OMC_FAKE_XDOTOOL_LOG: xdotoolLog(),
+      OMC_FAKE_FIELD: '',
+      ...env,
+    };
+    const saved = Object.keys(values).map((name) => [name, process.env[name]] as const);
+    Object.assign(process.env, values);
+    try {
+      return await fn();
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
   }
 
   it.skipIf(process.platform === 'win32')('dumps the window with an identity for every node and the parent of each node', () => {
@@ -276,4 +324,84 @@ describe('AT-SPI helper against a stand-in for the Atspi bindings', () => {
     expect(sent.body).toEqual({ ok: true });
     expect(readFileSync(xdotoolLog(), 'utf8')).toBe('key -- ctrl+s\n');
   });
+
+  it.skipIf(process.platform === 'win32')('bounds the text of one window at a total budget, and writes the text as UTF-8 without escapes', () => {
+    const { status, stdout, body } = runHelper('dump', { window: 'Notes window' }, '', { OMC_FAKE_TEXT_NODES: '150' });
+    expect(status).toBe(0);
+    expect(stdout).toContain('\u017c');
+    expect(stdout).not.toContain('\\u017c');
+    const nodes = body.nodes as Array<{ text?: string; text_truncated?: boolean }>;
+    const total = nodes.reduce((sum, node) => sum + (node.text?.length ?? 0), 0);
+    expect(total).toBeLessThanOrEqual(100_000);
+    expect(total).toBeGreaterThanOrEqual(99_000);
+    // The budget ends inside the text nodes: the nodes after it carry an empty text, flagged as cut.
+    expect(nodes.some((node) => node.text === '' && node.text_truncated === true)).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('gives a cut text the digest of the whole text, so a change past the cut shows', () => {
+    const { body } = runHelper('dump', { window: 'Notes window' });
+    const nodes = body.nodes as Array<{ text_digest?: string }>;
+    expect(nodes[2].text_digest).toBe(createHash('sha256').update('x'.repeat(1500), 'utf8').digest('hex').slice(0, 16));
+    expect(nodes[1]).not.toHaveProperty('text_digest');
+  });
+
+  it.skipIf(process.platform === 'win32')('raises the window of the element first when foreground is set, and not otherwise', () => {
+    const log = join(fakeRoot, 'focus.log');
+    rmSync(log, { force: true });
+    const raised = runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'focus' }, foreground: true }, '', { OMC_FAKE_FOCUS_LOG: log });
+    expect(raised.body).toEqual({ ok: true });
+    expect(readFileSync(log, 'utf8')).toBe('Notes window\nLog\n');
+
+    rmSync(log, { force: true });
+    runHelper('act', { identity: field, role: 'text', name: 'Log', action: { kind: 'focus' }, foreground: false }, '', { OMC_FAKE_FOCUS_LOG: log });
+    expect(readFileSync(log, 'utf8')).toBe('Log\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('snapshot() returns the stand-in tree as a WindowSnapshot', async () => {
+    const snapshot = await withStandIn({}, () => createAtspiBackend().snapshot('Notes window'));
+    expect(snapshot.root).toEqual({ owner: 'Notes', path: '0/0' });
+    expect(snapshot.complete).toBe(true);
+    expect(snapshot.nodes.map((node) => [node.role, node.name])).toEqual([
+      ['frame', 'Notes window'],
+      ['push button', 'Save'],
+      ['text', 'Log'],
+    ]);
+    expect(snapshot.nodes[2]).toMatchObject({ textTruncated: true, text: 'x'.repeat(1000) });
+  });
+
+  it.skipIf(process.platform === 'win32')('act() resolves when the helper answers ok, and rejects with the code the helper names', async () => {
+    const backend = createAtspiBackend();
+    await expect(
+      withStandIn({}, () => backend.act({ identity: field, role: 'text', name: 'Log', action: { kind: 'focus' }, foreground: false })),
+    ).resolves.toBeUndefined();
+    await expect(
+      withStandIn({}, () => backend.act({ identity: { owner: 'Notes', path: '0/0/0' }, role: 'push button', name: 'Save', action: { kind: 'invoke' }, foreground: false })),
+    ).rejects.toMatchObject({ code: 'write_not_applied' });
+    await expect(
+      withStandIn({}, () => backend.act({ identity: { owner: 'Notes', path: '0/0/7' }, role: 'push button', name: 'Save', action: { kind: 'invoke' }, foreground: false })),
+    ).rejects.toMatchObject({ code: 'element_stale' });
+    await expect(
+      withStandIn({ OMC_FAKE_FIELD: 'no-focus' }, () => backend.act({ identity: field, role: 'text', name: 'Log', action: { kind: 'set_text', text: 'hello' }, foreground: false })),
+    ).rejects.toMatchObject({ code: 'no_focused_text_input' });
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses helper output that is not JSON, with backend_unavailable', async () => {
+    await expect(withStandIn({ OMC_FAKE_NOISE: '1' }, () => createAtspiBackend().snapshot('Notes window'))).rejects.toMatchObject({
+      code: 'backend_unavailable',
+      message: 'The AT-SPI helper returned output that is not JSON.',
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')('kills a helper that writes more than 8 MiB, with backend_unavailable', async () => {
+    await expect(withStandIn({ OMC_FAKE_BIG: '1' }, () => createAtspiBackend().snapshot('Notes window'))).rejects.toMatchObject({
+      code: 'backend_unavailable',
+      message: 'The AT-SPI helper wrote too much output.',
+    });
+  }, 30_000);
+
+  it.skipIf(process.platform === 'win32')('says that a helper which did not finish in time was too slow, not broken', async () => {
+    await expect(
+      withStandIn({ OMC_FAKE_SLEEP: '1' }, () => createAtspiBackend({ snapshotTimeoutMs: 300 }).snapshot('Notes window')),
+    ).rejects.toMatchObject({ code: 'backend_unavailable', message: expect.stringContaining('did not finish') });
+  }, 30_000);
 });

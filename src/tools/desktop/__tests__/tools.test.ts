@@ -183,3 +183,59 @@ describe('desktop_observe and desktop_act', () => {
     expect(act).toMatchObject({ name: 'desktop_act', category: 'desktop', annotations: { readOnlyHint: false, destructiveHint: true } });
   });
 });
+
+describe('desktop_act sends each action to the backend', () => {
+  async function nameToken(t: ReturnType<typeof setup>): Promise<string> {
+    const first = t.parse(await t.observe({ window: 'W' }));
+    return first.nodes.find((n: { id: string }) => n.id === 'b2').token;
+  }
+
+  it('sends set_text with its text', async () => {
+    const t = setup();
+    expect(t.parse(await t.act({ token: await nameToken(t), action: 'set_text', text: 'hello' }))).toEqual({ ok: true, action: 'set_text' });
+    expect(t.acts[0].action).toEqual({ kind: 'set_text', text: 'hello' });
+  });
+
+  it('sends key with its keys, and refuses blank keys before the backend is called', async () => {
+    const t = setup();
+    const token = await nameToken(t);
+    expect(t.parse(await t.act({ token, action: 'key', keys: 'ctrl+s' }))).toEqual({ ok: true, action: 'key' });
+    expect(t.acts[0].action).toEqual({ kind: 'key', keys: 'ctrl+s' });
+    const blank = await t.act({ token, action: 'key', keys: '   ' });
+    expect(t.parse(blank)).toMatchObject({ error: 'invalid_arguments' });
+    expect(t.acts).toHaveLength(1);
+  });
+
+  it('sends click and focus', async () => {
+    const t = setup();
+    const token = await nameToken(t);
+    await t.act({ token, action: 'click' });
+    await t.act({ token, action: 'focus' });
+    expect(t.acts.map((request) => request.action)).toEqual([{ kind: 'click' }, { kind: 'focus' }]);
+  });
+
+  it('passes foreground: true to the backend', async () => {
+    const t = setup();
+    await t.act({ token: await nameToken(t), action: 'focus', foreground: true });
+    expect(t.acts[0].foreground).toBe(true);
+  });
+});
+
+describe('desktop_observe size and description', () => {
+  it('refuses a window whose tree is too large, and leaves the engine state untouched', async () => {
+    const huge = Array.from({ length: 2000 }, (_, index) => node(`/x${index}`, 'N'.repeat(300)));
+    const t = setup(huge);
+    const refused = await t.observe({ window: 'W' });
+    expect(refused.isError).toBe(true);
+    expect(t.parse(refused)).toMatchObject({ error: 'too_large' });
+
+    t.fake.setNodes(tree());
+    expect(t.parse(await t.observe({ window: 'W' }))).toMatchObject({ mode: 'full', reason: 'first_observation' });
+  });
+
+  it('says what complete:false means for the caller, and that tokens are for actionable elements', () => {
+    const [observe] = buildDesktopTools({ backend: () => fakeBackend([], []).backend, engine: new DesktopRevisionEngine() });
+    expect(observe.description).toContain('complete:false');
+    expect(observe.description).toContain('focusable');
+  });
+});

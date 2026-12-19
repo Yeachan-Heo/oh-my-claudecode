@@ -153,6 +153,31 @@ describe('cleanupTransientState — session-scoped hud-stdin-cache', () => {
     expect(existsSync(join(other, 'hud-stdin-cache.json'))).toBe(true);
     expect(existsSync(other)).toBe(true);
   });
+
+  it('removes the pending subagent questions of the ending session, and keeps those of another session', () => {
+    const ending = join(tmpRoot, '.omc', 'state', 'sessions', 'session-ending');
+    const other = join(tmpRoot, '.omc', 'state', 'sessions', 'session-other');
+    mkdirSync(join(ending, 'subagent-need'), { recursive: true });
+    mkdirSync(join(other, 'subagent-need'), { recursive: true });
+    writeFileSync(join(ending, 'subagent-need', 'a1.json'), '{}');
+    writeFileSync(join(other, 'subagent-need', 'a2.json'), '{}');
+
+    cleanupTransientState(tmpRoot, 'session-ending');
+
+    expect(existsSync(join(ending, 'subagent-need'))).toBe(false);
+    expect(existsSync(join(other, 'subagent-need', 'a2.json'))).toBe(true);
+  });
+
+  it('deletes a directory only for the subagent-need entry: a directory named like a file pattern is kept', () => {
+    // The file patterns are unanchored (stop-breaker). They remove files, never a directory tree.
+    const ending = join(tmpRoot, '.omc', 'state', 'sessions', 'session-ending');
+    mkdirSync(join(ending, 'stop-breaker-dump'), { recursive: true });
+    writeFileSync(join(ending, 'stop-breaker-dump', 'keep.json'), '{}');
+
+    cleanupTransientState(tmpRoot, 'session-ending');
+
+    expect(existsSync(join(ending, 'stop-breaker-dump', 'keep.json'))).toBe(true);
+  });
 });
 
 describe('cleanupTransientState — .tmp sweep spares in-flight publication temps', () => {

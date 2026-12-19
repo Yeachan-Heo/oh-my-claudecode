@@ -4,12 +4,15 @@ import {
   mkdtempSync,
   readdirSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { recordMissionAgentStart } from "../../hud/mission-board.js";
+import { getOmcRoot } from "../../lib/worktree-paths.js";
+import { recordMissionAgentStart, recordMissionAgentStop } from "../../hud/mission-board.js";
 
 const originalCwd = process.cwd();
 const originalSkipParse = process.env.OMC_CLI_SKIP_PARSE;
@@ -222,6 +225,43 @@ describe("mission-board CLI", () => {
         "team:team-with-explicit-session",
       ]);
       expectNoProcessScopedSessionDirectories(workspace);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  // The plain command reads the persisted snapshots and writes nothing (the live board does the same); its output is redacted.
+  it("prints a redacted snapshot and leaves the persisted mission state untouched", async () => {
+    const workspace = createWorkspace();
+    try {
+      useWorkspace(workspace);
+      const sessionId = "session-redacted";
+      recordMissionAgentStart(
+        workspace,
+        {
+          sessionId,
+          agentId: "worker-4",
+          agentType: "oh-my-claudecode:executor",
+          parentMode: "deploy",
+          taskDescription: "Deploy with xoxb-123456789012-abcDEF",
+          at: "2026-10-29T18:05:00.000Z",
+        },
+        sessionId,
+      );
+      recordMissionAgentStop(
+        workspace,
+        { sessionId, agentId: "worker-4", success: true, outputSummary: "finished with xoxb-987654321098-zyxWVU" },
+        sessionId,
+      );
+      const file = join(getOmcRoot(workspace), "state", "sessions", sessionId, "mission-state.json");
+      const past = new Date("2020-01-01T00:00:00Z");
+      utimesSync(file, past, past);
+
+      const state = await runMissionBoard(workspace);
+
+      expect(statSync(file).mtimeMs).toBe(past.getTime());
+      expect(JSON.stringify(state)).toContain("finished with xoxb-****");
+      expect(JSON.stringify(state)).not.toContain("987654321098-zyxWVU");
     } finally {
       rmSync(workspace, { recursive: true, force: true });
     }

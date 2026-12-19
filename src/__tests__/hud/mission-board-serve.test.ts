@@ -1,4 +1,5 @@
 import { request as httpRequest } from 'node:http';
+import vm from 'node:vm';
 import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -258,5 +259,66 @@ describe('mission board live server', () => {
     const cwd = makeWorkspace();
     await expect(startMissionBoardServer(cwd, { host: '0.0.0.0', port: 0 })).rejects.toThrow(/token/);
     await expect(startMissionBoardServer(cwd, { host: '127.0.0.1', port: 0, token: '' })).rejects.toThrow(/token/);
+  });
+});
+
+/**
+ * Runs the script of the page in a fake browser: EventSource is a stub, and the events are fired by the test.
+ * Returns how many times the page asked to reload.
+ */
+function runPageScript(html: string, events: Array<{ type: string; lastEventId: string }>): number {
+  const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? '';
+  const listeners = new Map<string, Array<(event: { lastEventId: string }) => void>>();
+  let reloads = 0;
+  class FakeEventSource {
+    addEventListener(type: string, listener: (event: { lastEventId: string }) => void): void {
+      listeners.set(type, [...(listeners.get(type) ?? []), listener]);
+    }
+  }
+  vm.runInNewContext(script, {
+    EventSource: FakeEventSource,
+    location: { search: '', reload: () => { reloads += 1; } },
+  });
+  for (const event of events) {
+    for (const listener of listeners.get(event.type) ?? []) listener({ lastEventId: event.lastEventId });
+  }
+  return reloads;
+}
+
+/** GET with a raw request target, which the URL parser may refuse. */
+function getTarget(port: string, target: string): Promise<number> {
+  return getWithHost(port, `127.0.0.1:${port}`, target);
+}
+
+describe('mission board live server: request targets and the page reload', () => {
+  it('answers a request target the URL parser refuses with 400, and keeps serving', async () => {
+    const cwd = makeWorkspace();
+    startSession(cwd);
+    const board = await startBoard(cwd);
+    const port = new URL(board.url).port;
+
+    for (const target of ['//', '//a%zz', '//[']) {
+      expect(await getTarget(port, target), target).toBe(400);
+    }
+    expect((await fetch(`${board.url}snapshot`)).status).toBe(200);
+  });
+
+  it('embeds the id of its state in the page, and reloads when the stream reports a newer state', async () => {
+    const cwd = makeWorkspace();
+    startSession(cwd);
+    const board = await startBoard(cwd, { pollIntervalMs: 20 });
+
+    const page = await (await fetch(board.url)).text();
+    expect(page).toContain('var pageId = 0;');
+    expect(runPageScript(page, [{ type: 'snapshot', lastEventId: '0' }])).toBe(0);
+
+    // A mission changes after the page was rendered and before the stream connects: the first snapshot carries the change.
+    stopSession(cwd, 'Rendered the board');
+    await new Promise((resolve) => { setTimeout(resolve, 150); });
+    const events = await openSse(`${board.url}events`);
+    await events.waitFor('id: 1\nevent: snapshot\n');
+    events.close();
+    expect(runPageScript(page, [{ type: 'snapshot', lastEventId: '1' }])).toBe(1);
+    expect(runPageScript(page, [{ type: 'change', lastEventId: '1' }])).toBe(1);
   });
 });
