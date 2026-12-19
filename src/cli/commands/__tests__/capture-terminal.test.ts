@@ -99,6 +99,26 @@ describe('captureTerminalCommand --from-file', () => {
     }
   });
 
+  it.each([
+    ['Bot', 'NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrSt'],
+    ['Token', 'tokenValueZ9xQ7wE5rT3yU1'],
+    ['Basic', 'dXNlcjpwYXNzd29yZDEyMzQ1'],
+    ['Bearer', 'bearerValueZ9xQ7wE5rT3yU1'],
+  ])('masks the credential of an Authorization: %s header in every evidence file', async (scheme, credential) => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, `\x1b[33mAuthorization: ${scheme} ${credential}\x1b[0m\nAuthorization header is required for this call\n`);
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(credential);
+    }
+    // The control: a line that only names the header is not a credential and stays as it is.
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization header is required for this call');
+  });
+
   it('masks a secret that an escape sequence splits, and writes no colour for that capture', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');
