@@ -124,6 +124,18 @@ describe.skipIf(process.platform === 'win32')('provider hook rescue', () => {
     expect(guard.reason(consult[0], guard.guardConfig({ OMC_PROVIDER_GUARD: js({ allowedCommands: ['provider-advisor'] }) })), `the guard refuses the consultation: ${consult[0]}`).toBe(null);
   });
 
+  it('(4c) the consultation command the denial prescribes passes the guard for an error line with stop and environment words ("Cannot set properties of undefined"): the word rules refuse those words anywhere in the command text, so the error line must not stand in the command', () => {
+    clean();
+    const cmd = 'node --test tests/x.mjs';
+    const failing = 'Exit code 1\n2 tests failed\nCannot set properties of undefined';
+    answer(post(cmd, failing, 's4c'));
+    answer(post(cmd, failing, 's4c'));
+    const r = answer(pre(cmd, 's4c'));
+    const consult = /exactly this command \(by its bare name\):\n {2}([\s\S]*?)\nA successful consultation/.exec(r?.hookSpecificOutput?.permissionDecisionReason ?? '');
+    expect(consult, 'the denial prescribes the consultation').not.toBe(null);
+    expect(guard.reason(consult[1], guard.guardConfig({ OMC_PROVIDER_GUARD: js({ allowedCommands: ['provider-advisor'] }) })), `the guard refuses the consultation: ${consult[1]}`).toBe(null);
+  });
+
   it('(5) measure (2), scenario 2: after a consultation the counter is 0; the next run is let through', () => {
     clean();
     const cmd = 'node --test tests/x.mjs';
