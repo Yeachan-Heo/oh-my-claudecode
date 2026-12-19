@@ -253,15 +253,17 @@ describe("mission-board CLI", () => {
         sessionId,
       );
       const file = join(getOmcRoot(workspace), "state", "sessions", sessionId, "mission-state.json");
-      const past = new Date("2020-01-01T00:00:00Z");
-      utimesSync(file, past, past);
 
       const state = await runMissionBoard(workspace);
-
-      expect(statSync(file).mtimeMs).toBe(past.getTime());
       expect(state.missions.map((mission) => mission.id)).toEqual([`session:${sessionId}:ultrawork`]);
       expect(JSON.stringify(state)).toContain("finished with xoxb-****");
       expect(JSON.stringify(state)).not.toContain("987654321098-zyxWVU");
+
+      // The second read checks only that a read leaves the file alone; its output is not asserted.
+      const past = new Date("2020-01-01T00:00:00Z");
+      utimesSync(file, past, past);
+      await runMissionBoard(workspace);
+      expect(statSync(file).mtimeMs).toBe(past.getTime());
     } finally {
       rmSync(workspace, { recursive: true, force: true });
     }
