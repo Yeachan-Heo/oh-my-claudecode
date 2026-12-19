@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -197,6 +197,39 @@ describe('omc backup', () => {
       expect(config).toContain('"maxTokens": 4096');
     });
 
+    it('masks credential keys the name list missed: AWS secret keys, private, secret and access keys, cookies, database URLs, webhooks, and every env block of an MCP server', async () => {
+      write(
+        join(claudeDir, '.omc-config.json'),
+        JSON.stringify({
+          notifications: { discord: { webhookURL: 'https://hooks.example/discord-secret' }, slack: { DISCORD_WEBHOOK_URL: 'https://hooks.example/slack-secret' } },
+          mcpServers: {
+            db: { env: { AWS_SECRET_ACCESS_KEY: 'aws-secret', DATABASE_URL: 'postgres://u:pw@host/db', PLAIN_NAME: 'visible-name' } },
+            pk: { privateKey: 'pk-secret', secretKey: 'sk-secret', accessKey: 'ak-secret', signingKey: 'sg-secret', cookie: 'ck-secret', connectionString: 'cs-secret' },
+          },
+          maxTokens: 4096,
+        }),
+      );
+
+      const { code, file } = await exportTo('shapes-masked.ndjson');
+      const config = decodeFiles(readFileSync(file, 'utf8')).get('omc-config/omc-config.json')?.toString('utf8') ?? '';
+
+      expect(code).toBe(0);
+      for (const secret of ['discord-secret', 'slack-secret', 'aws-secret', 'pw@host', 'visible-name', 'pk-secret', 'sk-secret', 'ak-secret', 'sg-secret', 'ck-secret', 'cs-secret']) {
+        expect(config).not.toContain(secret);
+      }
+      expect(config).toContain('"maxTokens": 4096');
+    });
+
+    it('refuses a state root larger than the archive limit before it encodes anything, and writes nothing', async () => {
+      write(join(omcRoot, 'huge.bin'), Buffer.alloc(128 * 1024 * 1024 + 1));
+
+      const { code, file } = await exportTo('too-big.ndjson');
+
+      expect(code).toBe(1);
+      expect(existsSync(file)).toBe(false);
+      expect(errored.some((line) => line.includes('limit'))).toBe(true);
+    });
+
     it('exports a configuration file that is a symbolic link, masked as the file it points to', async () => {
       const target = join(root, 'dotfiles', 'omc-config.json');
       write(target, '{"notifications":{"telegram":{"botToken":"tg-link-token","chatId":"1"}}}');
@@ -332,6 +365,15 @@ describe('omc backup', () => {
       expect(errored.join('\n')).toMatch(/expected value/);
     });
 
+    it('refuses an archive larger than the archive limit before it reads the file', async () => {
+      const file = join(root, 'over-limit.ndjson');
+      writeFileSync(file, '');
+      truncateSync(file, 256 * 1024 * 1024 + 1);
+
+      expect(await backupVerifyCommand(file)).toBe(1);
+      expect(errored.some((line) => line.includes('limit'))).toBe(true);
+    });
+
     it('rejects a record removed from the middle of the chain', async () => {
       const lines = linesOf(await exportedArchive());
       lines.splice(2, 1);
@@ -435,6 +477,30 @@ describe('omc backup', () => {
       expect(await backupRestoreCommand(file, { destination, cwd, env })).toBe(0);
       expect(existsSync(destination)).toBe(false);
       expect(logged.join('\n')).toMatch(/dry run: nothing written/);
+    });
+
+    it('restores each file with the exact mode it had, under a permissive and a restrictive umask', async () => {
+      write(join(omcRoot, 'private.txt'), 'secret\n');
+      chmodSync(join(omcRoot, 'private.txt'), 0o600);
+      write(join(omcRoot, 'script.sh'), '#!/bin/sh\n');
+      chmodSync(join(omcRoot, 'script.sh'), 0o755);
+      write(join(omcRoot, 'readonly.txt'), 'ro\n');
+      chmodSync(join(omcRoot, 'readonly.txt'), 0o400);
+      const file = await archiveFile();
+      const expected = { 'private.txt': 0o600, 'script.sh': 0o755, 'readonly.txt': 0o400 };
+
+      for (const mask of [0o022, 0o077]) {
+        const previous = process.umask(mask);
+        try {
+          const destination = join(root, `restored-umask-${mask.toString(8)}`);
+          expect(await backupRestoreCommand(file, { destination, execute: true, cwd, env })).toBe(0);
+          for (const [name, mode] of Object.entries(expected)) {
+            expect(statSync(join(destination, name)).mode & 0o777).toBe(mode);
+          }
+        } finally {
+          process.umask(previous);
+        }
+      }
     });
 
     it('restores the files with their modes and writes the receipt', async () => {

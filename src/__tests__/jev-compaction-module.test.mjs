@@ -5963,4 +5963,34 @@ describe('jev-compaction module: /cut removes chosen message groups from the con
     expect(await s.say('confirm')).toBe('cut refused: cut: the selection no longer matches');
     expect(s.next.seen).toHaveLength(0);
   });
+
+  it('with OMC_CUT_COMMAND unset a command.run for cut reaches the next handler and gets no reply', async () => {
+    const fake = fakeDollar({ env: { HOME: '/home/u' }, messages: fourGroups() });
+    const next = summaryNext();
+    expect(await load()['command.run'](fake.$, Object.freeze({ command: 'cut', args: 'list' }), next)).toBe(SUMMARY);
+    expect(next.seen).toHaveLength(1);
+  });
+
+  it('with OMC_CUT_COMMAND=1 a command.run for another name reaches the next handler', async () => {
+    const fake = fakeDollar({ env: CUT_ENV, messages: fourGroups() });
+    const next = summaryNext();
+    expect(await load()['command.run'](fake.$, Object.freeze({ command: 'compact', args: '' }), next)).toBe(SUMMARY);
+    expect(next.seen).toHaveLength(1);
+  });
+
+  it('reads the words of a command when the host gives its args as an array', async () => {
+    const s = session(fourGroups());
+    const listed = await s.handlers['command.run'](s.fake.$, Object.freeze({ command: 'cut', args: ['list'] }), s.next);
+    expect(listed.text.split('\n')).toHaveLength(4);
+    const selected = await s.handlers['command.run'](s.fake.$, Object.freeze({ command: 'cut', args: ['2', '3'] }), s.next);
+    expect(selected.text).toBe('selected: 2, 3 (run confirm to remove them)');
+  });
+
+  it('with OMC_JEV off a confirmed cut writes no record to the spool, since no SessionStart would ever claim it', async () => {
+    const s = session(fourGroups());
+    await s.say('list');
+    await s.say('2-3');
+    expect(await s.say('confirm')).toBe('cut requested: groups 2, 3');
+    expect(s.fake.records().filter((r) => r.event === 'cut')).toEqual([]);
+  });
 });
