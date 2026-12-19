@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   applyYield,
+  recordYield,
   remainingKeys,
   SCHEMA_RETRY_LIMIT,
   SCHEMA_REASON_MAX_BYTES,
@@ -198,14 +199,14 @@ describe('agent_yield hook (PreToolUse)', () => {
     writeFileSync(recordFile(), JSON.stringify({ ...EMPTY, session_id: SESSION, agent_id: AGENT, declaration }));
   }
 
-  function call(toolInput, { agent = AGENT, env = {} } = {}) {
+  function call(toolInput, { agent = AGENT, env = {}, tool = 'mcp__t__agent_yield' } = {}) {
     const payload = {
       session_id: SESSION,
       cwd: home,
       transcript_path: join(home, 'transcript.jsonl'),
       permission_mode: 'default',
       hook_event_name: 'PreToolUse',
-      tool_name: 'mcp__t__agent_yield',
+      tool_name: tool,
       tool_input: toolInput,
       ...(agent ? { agent_id: agent, agent_type: 'oh-my-claudecode:verifier' } : {}),
     };
@@ -251,6 +252,21 @@ describe('agent_yield hook (PreToolUse)', () => {
     expect(first.hookSpecificOutput.additionalContext).toBe('Remaining workpool keys: 2.');
     const second = call({ key: 2, data: 'y' });
     expect(second.hookSpecificOutput.additionalContext).toBe('Workpool complete: every item is submitted.');
+  });
+
+  it('does not record or allow an agent_yield tool of another MCP server', () => {
+    seed({ schema: { type: 'object' } });
+    const foreign = call({ data: { a: 1 } }, { tool: 'mcp__foo__agent_yield' });
+
+    expect(foreign.hookSpecificOutput?.permissionDecisionReason).not.toBe('agent_yield recorded');
+    expect(JSON.parse(readFileSync(recordFile(), 'utf8')).terminal).toBeNull();
+  });
+
+  it('refuses a yielded value over the size limit and stores nothing for it', () => {
+    const outcome = recordYield(join(home, '.omc'), SESSION, AGENT, { data: 'x'.repeat(300 * 1024) });
+
+    expect(outcome?.refusal).toContain('larger than');
+    expect(existsSync(recordFile())).toBe(false);
   });
 
   it('records nothing for a call with no agent id (the main session), and nothing with the switch off', () => {

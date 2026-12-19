@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acpCommand } from '../../cli/commands/acp.js';
@@ -101,6 +101,36 @@ describe('omc acp run (end to end through the stub agent)', () => {
       delete process.env.OMC_ACP_MAX_MESSAGE_BYTES;
     }
   }, 60_000);
+
+  it('fails with the adapter stderr when the adapter exits during a prompt', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'crash']);
+    await expect(runAlias(cwd)).rejects.toThrow('stub-boom');
+  }, 20_000);
+
+  it('rejects with ACP_CONFIG_INVALID before the adapter starts when OMC_ACP_MAX_MESSAGE_BYTES is invalid', async () => {
+    process.env.OMC_ACP_MAX_MESSAGE_BYTES = 'many';
+    try {
+      const { cwd, log } = projectWithAlias(['--mode', 'pong']);
+      await expect(runAlias(cwd)).rejects.toMatchObject({ code: 'ACP_CONFIG_INVALID' });
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      expect(existsSync(log)).toBe(false);
+    } finally {
+      delete process.env.OMC_ACP_MAX_MESSAGE_BYTES;
+    }
+  }, 20_000);
+
+  it.each(['abc', '0', '-1'])('rejects --timeout %s with ACP_CONFIG_INVALID and starts no adapter', async (timeout) => {
+    const { cwd, log } = projectWithAlias(['--mode', 'pong']);
+    await expect(runAlias(cwd, ['--timeout', timeout])).rejects.toMatchObject({ code: 'ACP_CONFIG_INVALID' });
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(existsSync(log)).toBe(false);
+  }, 20_000);
+
+  it('fails with ACP_TURN_TIMEOUT when the adapter does not answer initialize within --timeout', async () => {
+    const { cwd, log } = projectWithAlias(['--mode', 'silent']);
+    await expect(runAlias(cwd, ['--timeout', '1'])).rejects.toMatchObject({ code: 'ACP_TURN_TIMEOUT' });
+    expect(isAlive(adapterPid(log))).toBe(false);
+  }, 20_000);
 
   it('rejects with ACP_ADAPTER_FAILED, and the process keeps running, when the adapter command does not exist', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-acp-missing-'));

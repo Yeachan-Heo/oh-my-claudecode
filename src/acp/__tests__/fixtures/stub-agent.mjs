@@ -3,7 +3,8 @@
 // Options (argv): --proto N (protocol version, default 1), --no-load (no loadSession),
 // --mode pong|large|write|block, --kind K (tool call kind for write/block), --out FILE
 // (written when write permission is granted), --log FILE (one line per event),
-// --delay-ms N (first prompt waits N ms, then answers).
+// --delay-ms N (first prompt waits N ms, then answers), --mode silent (never answers initialize),
+// --mode crash (writes to stderr and exits during the prompt), --mode refuse (answers with stopReason refusal).
 import { appendFileSync, writeFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
@@ -39,6 +40,7 @@ function update(sessionId, text) {
 
 function askPermission(sessionId) {
   const id = nextRequestId++;
+  record('permission requested');
   send({
     jsonrpc: '2.0',
     id,
@@ -60,6 +62,15 @@ async function prompt(params) {
   const text = (params.prompt ?? []).map((block) => block.text ?? '').join('');
   record(`prompt ${text}`);
   if (promptCount === 1 && delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  if (mode === 'crash') {
+    process.stderr.write('stub-boom\n');
+    setTimeout(() => process.exit(3), 200);
+    return new Promise(() => undefined);
+  }
+  if (mode === 'refuse') {
+    update(params.sessionId, 'no');
+    return { stopReason: 'refusal' };
+  }
   if (mode === 'large') {
     update(params.sessionId, 'x'.repeat(70 * 1024 * 1024));
     return { stopReason: 'end_turn' };
@@ -82,6 +93,7 @@ function handleRequest(message) {
   const reply = (result) => send({ jsonrpc: '2.0', id, result });
   switch (method) {
     case 'initialize':
+      if (mode === 'silent') return;
       reply({ protocolVersion: proto, agentCapabilities: capabilities });
       return;
     case 'session/new':

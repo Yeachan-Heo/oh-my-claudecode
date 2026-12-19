@@ -92,6 +92,21 @@ describe('PostToolUse of an Agent call with a yielded result', () => {
     expect(Buffer.byteLength(context, 'utf8')).toBeLessThan(4096 + 400);
   });
 
+  it('cuts a multi-byte value by bytes: the context stays within 4 KB plus its wording', () => {
+    seed({ terminal: { failed: false, data: { text: 'é'.repeat(5000) } } });
+    const context = post().hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain(' ...(cut)');
+    expect(Buffer.byteLength(context, 'utf8')).toBeLessThan(4096 + 400);
+  });
+
+  it('masks a credential-shaped value before it reaches the context with OMC_REDACT_TOOL_OUTPUT=1', () => {
+    const token = `ghp_${'a'.repeat(36)}`;
+    seed({ terminal: { failed: false, data: { evidence: `TOKEN=${token}` } } });
+    const context = post({ OMC_REDACT_TOOL_OUTPUT: '1' }).hookSpecificOutput?.additionalContext ?? '';
+    expect(context).toContain('Structured result of agent');
+    expect(context).not.toContain(token);
+  });
+
   it('adds nothing when the subagent yielded nothing, or with the switch off', () => {
     seed({ terminal: null });
     expect(post().hookSpecificOutput?.additionalContext ?? '').not.toContain('Structured result');

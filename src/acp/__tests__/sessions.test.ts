@@ -1,6 +1,20 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveSessionTarget, saveSession, socketPathFor } from '../registry.js';
 import { projectWithAlias, runAcp, useAcpEnv } from './support.js';
+
+const OLD = '2000-01-01T00:00:00.000Z';
+
+/** A pid of a process that has exited, so nothing owns it. */
+async function deadPid(): Promise<number> {
+  const child = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
+  await new Promise((resolve) => child.once('exit', resolve));
+  return child.pid!;
+}
 
 /** Polls until the project's session list has the label in the given status. */
 async function waitForStatus(cwd: string, label: string, status: string): Promise<void> {
@@ -99,6 +113,52 @@ describe('omc acp spawn, sessions, steer and cancel (end to end through the stub
       'ACP_SESSION_CLOSED',
     );
   });
+
+  it('resumes a record whose owner process is gone instead of refusing it as busy', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    saveSession({
+      id: 'acp-stale',
+      label: 'demo',
+      alias: 'stub',
+      cwd,
+      mode: 'session',
+      status: 'running',
+      agentSessionId: 'agent-s1',
+      ownerPid: await deadPid(),
+      createdAt: OLD,
+      updatedAt: OLD,
+    });
+
+    expect(await runAcp(['spawn', '--cwd', cwd, '--task', 'again', '--resume', 'demo'])).toEqual(['pong']);
+  });
+
+  it('refuses a resume while another live process holds the claim of the session', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong']);
+    await runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
+    const id = resolveSessionTarget(cwd, 'demo').id;
+    writeFileSync(join(getOmcRoot(cwd), 'state', 'acp', `${id}.claim`), String(process.pid));
+
+    await expect(runAcp(['spawn', '--cwd', cwd, '--task', 'again', '--resume', 'demo'])).rejects.toThrow('ACP_SESSION_BUSY');
+  });
+
+  it('cancel ends a turn even while a control connection stays open and sends nothing', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong', '--delay-ms', '3000']);
+    const turn = runAcp(['spawn', 'stub', '--cwd', cwd, '--task', 'ping', '--mode', 'session', '--label', 'demo']);
+    await waitForStatus(cwd, 'demo', 'running');
+    const socket = createConnection(socketPathFor(cwd, resolveSessionTarget(cwd, 'demo').id));
+    try {
+      await new Promise((resolve, reject) => {
+        socket.once('connect', resolve);
+        socket.once('error', reject);
+      });
+      await runAcp(['cancel', 'demo', '--cwd', cwd]);
+      await turn;
+    } finally {
+      socket.destroy();
+    }
+
+    expect(process.exitCode).toBe(130);
+  }, 20_000);
 
   it('steer with no running turn fails with ACP_SESSION_IDLE', async () => {
     const { cwd } = projectWithAlias(['--mode', 'pong']);

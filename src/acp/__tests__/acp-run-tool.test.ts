@@ -42,6 +42,21 @@ describe('acp_run MCP tool (acp group)', () => {
     }
   }, 60_000);
 
+  it('stops a reply that does not finish within the timeout input (seconds)', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'pong', '--delay-ms', '5000']);
+    const result = await acpRun(ON)!.handler({ agent: 'stub', task: 'ping', cwd, timeout: 1 });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toContain('ACP_TURN_TIMEOUT');
+  }, 20_000);
+
+  it('says why the turn ended when the stop reason is not end_turn', async () => {
+    const { cwd } = projectWithAlias(['--mode', 'refuse']);
+    const result = await acpRun(ON)!.handler({ agent: 'stub', task: 'ping', cwd });
+
+    expect(result.content[0]!.text).toContain('[stopped: refusal]');
+  });
+
   it('reports a failed run as an error result', async () => {
     const { cwd } = projectWithAlias(['--mode', 'pong']);
     const result = await acpRun(ON)!.handler({ agent: 'missing', task: 'ping', cwd });
