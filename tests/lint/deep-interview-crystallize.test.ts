@@ -50,4 +50,10 @@ describe("deep-interview --crystallize", () => {
     expect(section).toContain("approved_spec_path");
     expect(section).toContain("approved_spec_sha256");
   });
+
+  it("records the approval in its own spec-approval state, not in the deep-interview state the release write replaces", () => {
+    const section = crystallizeSection();
+    expect(section).toContain('state_write(mode="spec-approval"');
+    expect(section).not.toContain('state_write(mode="deep-interview", session_id=<current_session_id>, state={"approved_spec_path"');
+  });
 });

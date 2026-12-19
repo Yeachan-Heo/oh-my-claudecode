@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -101,5 +102,29 @@ describe('crash-log installCrashHandlers', () => {
     const result = spawnSync(process.execPath, ['-e', script], { env: { ...process.env }, encoding: 'utf8' });
     expect(result.status).not.toBe(0);
     expect(existsSync(logDir)).toBe(false);
+  });
+});
+
+describe('package.json lookup in a bundle', () => {
+  it('reads the version and the repository from the package root when the module sits in a bundle directory', () => {
+    // esbuild puts the CLI in <root>/bridge, one level below the package root that scripts/lib sits two levels under.
+    const root = mkdtempSync(join(tmpdir(), 'omc-crash-bundle-'));
+    try {
+      mkdirSync(join(root, 'bridge'));
+      writeFileSync(join(root, 'package.json'), JSON.stringify({
+        name: 'oh-my-claude-sisyphus',
+        version: '9.9.9',
+        repository: { url: 'git+https://github.com/owner/repo.git' },
+      }));
+      copyFileSync(CRASH_LOG_PATH, join(root, 'bridge', 'crash-log.cjs'));
+      const bundled = createRequire(import.meta.url)(join(root, 'bridge', 'crash-log.cjs')) as {
+        packageVersion(): string;
+        packageRepository(): string | undefined;
+      };
+      expect(bundled.packageVersion()).toBe('9.9.9');
+      expect(bundled.packageRepository()).toBe('owner/repo');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

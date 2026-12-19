@@ -5,6 +5,7 @@ import { join } from 'path';
 import { fileURLToPath } from 'url';
 import { spawnSync } from 'child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { stateWriteTool } from '../tools/state-tools.js';
 // @ts-expect-error Local hook library is a JS module loaded directly by the tests.
 import { checkApprovedSpec, SPEC_CHANGED_REASON } from '../../scripts/lib/spec-approval.mjs';
 // @ts-expect-error Local hook helper is a JS module loaded directly by the tests.
@@ -158,5 +159,38 @@ describe('PreToolUse Skill branch wiring (pre-tool-enforcer.mjs)', () => {
   it('does not deny an execution skill while the approved spec matches', () => {
     approve();
     expect(runSkill('ralph').hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
+});
+
+describe('approval survives the deep-interview release (real state_write handler)', () => {
+  it('still denies an execution skill after the spec is edited, once the Phase 5 release write has run', async () => {
+    const savedStateDir = process.env.OMC_STATE_DIR;
+    process.env.OMC_STATE_DIR = stateDir;
+    try {
+      // The Crystallize step records the approval through its own state mode, as the skill instructs.
+      await stateWriteTool.handler({
+        mode: 'spec-approval',
+        session_id: SESSION_ID,
+        workingDirectory: projectDir,
+        state: { approved_spec_path: specPath, approved_spec_sha256: sha256(SPEC_TEXT) },
+      });
+      // Phase 5 releases the interview state on explicit execution selection.
+      await stateWriteTool.handler({
+        mode: 'deep-interview',
+        active: false,
+        current_phase: 'pending_approval',
+        session_id: SESSION_ID,
+        workingDirectory: projectDir,
+      });
+      writeFileSync(specPath, `${SPEC_TEXT}## Edited after approval\n`);
+      try {
+        expect(checkApprovedSpec(omcRoot, SESSION_ID, 'autopilot')).toEqual({ allowed: false, reason: SPEC_CHANGED_REASON });
+      } finally {
+        writeFileSync(specPath, SPEC_TEXT);
+      }
+    } finally {
+      if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = savedStateDir;
+    }
   });
 });

@@ -1,65 +1,74 @@
 /**
- * The ralplan `intent` phase (written by the plan skill before its first consensus iteration) is a working
- * phase: session restore names it, and the Stop hook keeps the consensus loop going while it is current.
+ * The ralplan `intent` phase is opt-in (OMC_RALPLAN_INTENT=1). These tests write the phase through the real state_write
+ * tool, not a hand-made state file, so they fail when the intent write path is removed or the switch stops gating it.
  */
 
-import { describe, it, expect } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'fs';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { mkdtempSync, rmSync, existsSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import { processHook, HookInput } from '../bridge.js';
+import { stateWriteTool } from '../../tools/state-tools.js';
 
-function writeRalplanState(directory: string, sessionId: string, currentPhase: string): void {
-  const sessionDir = join(directory, '.omc', 'state', 'sessions', sessionId);
-  mkdirSync(sessionDir, { recursive: true });
-  const now = new Date().toISOString();
-  writeFileSync(
-    join(sessionDir, 'ralplan-state.json'),
-    JSON.stringify({
-      active: true,
-      session_id: sessionId,
-      current_phase: currentPhase,
-      started_at: now,
-      updated_at: now,
-      last_checked_at: now,
-    }, null, 2),
-  );
+const SESSION_ID = 'ralplan-intent-session';
+
+function ralplanStatePath(directory: string): string {
+  return join(directory, '.omc', 'state', 'sessions', SESSION_ID, 'ralplan-state.json');
 }
 
-describe('ralplan intent phase', () => {
-  it('session restore names the intent phase', async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), 'ralplan-intent-restore-'));
+function writeIntentPhase(directory: string) {
+  return stateWriteTool.handler({
+    mode: 'ralplan',
+    active: true,
+    current_phase: 'intent',
+    session_id: SESSION_ID,
+    workingDirectory: directory,
+  });
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe('ralplan intent phase (opt-in with OMC_RALPLAN_INTENT=1)', () => {
+  it('state_write refuses the intent phase without the switch and writes no state', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'ralplan-intent-off-'));
     try {
       execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
-      const sessionId = 'ralplan-intent-restore';
-      writeRalplanState(tempDir, sessionId, 'intent');
+      vi.stubEnv('OMC_RALPLAN_INTENT', undefined);
 
-      const result = await processHook('session-start', { sessionId, directory: tempDir } as HookInput);
+      const result = await writeIntentPhase(tempDir);
 
-      expect(result.continue).toBe(true);
-      expect(result.message).toContain('[RALPLAN MODE RESTORED]');
-      expect(result.message).toContain('Current phase: intent');
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('OMC_RALPLAN_INTENT=1');
+      expect(existsSync(ralplanStatePath(tempDir))).toBe(false);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
 
-  it('a Stop in the intent phase blocks like any other working phase', async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), 'ralplan-intent-stop-'));
+  it('with the switch on, the intent phase is written, restored after compaction, and blocks a Stop', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'ralplan-intent-on-'));
     try {
       execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
-      const sessionId = 'ralplan-intent-stop';
-      writeRalplanState(tempDir, sessionId, 'intent');
+      vi.stubEnv('OMC_RALPLAN_INTENT', '1');
 
-      const stopResult = await processHook('persistent-mode', {
-        sessionId,
+      const written = await writeIntentPhase(tempDir);
+      expect(written.isError).not.toBe(true);
+
+      const restore = await processHook('session-start', { sessionId: SESSION_ID, directory: tempDir } as HookInput);
+      expect(restore.continue).toBe(true);
+      expect(restore.message).toContain('[RALPLAN MODE RESTORED]');
+      expect(restore.message).toContain('Current phase: intent');
+
+      const stop = await processHook('persistent-mode', {
+        sessionId: SESSION_ID,
         directory: tempDir,
         stop_reason: 'end_turn',
       } as HookInput);
-
-      expect(stopResult.continue).toBe(false);
-      expect(stopResult.message).toContain('ralplan-continuation');
+      expect(stop.continue).toBe(false);
+      expect(stop.message).toContain('ralplan-continuation');
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

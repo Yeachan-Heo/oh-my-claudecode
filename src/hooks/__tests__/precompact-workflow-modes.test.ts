@@ -59,6 +59,7 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
   it('checkpoints the active ultragoal story and plan artifact, and restores them after compaction', async () => {
     const sessionId = 'ultragoal-session';
     writeUltragoalPlan(project);
+    expect(writeModeState('ultragoal', { active: true, session_id: sessionId }, project, sessionId)).toBe(true);
 
     await processPreCompact(makePreCompactInput(project, sessionId));
 
@@ -74,6 +75,18 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
     expect(restored).toMatchObject({ marker_status: 'written' });
     expect(restored?.text).toContain('G002-second');
     expect(restored?.text).toContain('.omc/ultragoal/goals.json');
+  });
+
+  it('does not checkpoint the ultragoal plan for a session that did not start the ultragoal', async () => {
+    writeUltragoalPlan(project);
+    expect(writeModeState('ultragoal', { active: true, session_id: 'ultragoal-owner' }, project, 'ultragoal-owner')).toBe(true);
+
+    await processPreCompact(makePreCompactInput(project, 'unrelated-session'));
+
+    expect(findLatestCheckpointForRestore(project, 'unrelated-session')).toMatchObject({
+      ok: true,
+      checkpoint: { active_modes: {} },
+    });
   });
 
   it('checkpoints and restores the ralplan phase', async () => {
@@ -115,6 +128,7 @@ describe('PreCompact workflow modes (ultragoal and ralplan)', () => {
       vi.stubEnv('OMC_JEV_LOG_DIR', logDir);
       vi.stubEnv('TYPESAFE_API_KEY', 'test-key');
       writeUltragoalPlan(project);
+      expect(writeModeState('ultragoal', { active: true, session_id: sessionId }, project, sessionId)).toBe(true);
 
       await processPreCompact(makePreCompactInput(project, sessionId));
 
