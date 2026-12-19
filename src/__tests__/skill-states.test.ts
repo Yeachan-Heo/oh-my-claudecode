@@ -7,7 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.unmock('child_process');
 vi.unmock('node:child_process');
 
-import { bundledSkillName, resolveSkillStates, skillStateOf } from '../../scripts/lib/skill-states.mjs';
+import {
+  bundledSkillKey,
+  bundledSkillName,
+  bundledSkillTable,
+  resolveSkillStates,
+  resolveSkillStatesFailOpen,
+  skillStateOf,
+} from '../../scripts/lib/skill-states.mjs';
 import { skillStatesCommand } from '../cli/commands/skill-states.js';
 
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
@@ -42,22 +49,37 @@ function sandboxEnv(home: string, extra: Record<string, string>): NodeJS.Process
   };
 }
 
-function runSkillCall(cwd: string, skill: string, env: Record<string, string> = {}): Record<string, unknown> {
+interface PreToolCallOptions {
+  sessionId?: string;
+  transcriptPath?: string;
+}
+
+function runPreToolCall(
+  cwd: string,
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  env: Record<string, string> = {},
+  options: PreToolCallOptions = {},
+): Record<string, unknown> {
   const home = join(cwd, '.test-home');
   const stdout = execFileSync(process.execPath, [PRE_TOOL_SCRIPT], {
     cwd,
     input: JSON.stringify({
-      tool_name: 'Skill',
+      tool_name: toolName,
       cwd,
-      session_id: 'skill-states-session',
-      transcript_path: '',
-      toolInput: { skill },
+      session_id: options.sessionId ?? 'skill-states-session',
+      transcript_path: options.transcriptPath ?? '',
+      toolInput,
     }),
     encoding: 'utf-8',
     timeout: 10_000,
     env: sandboxEnv(home, env),
   });
   return JSON.parse(stdout.trim()) as Record<string, unknown>;
+}
+
+function runSkillCall(cwd: string, skill: string, env: Record<string, string> = {}): Record<string, unknown> {
+  return runPreToolCall(cwd, 'Skill', { skill }, env);
 }
 
 function denialOf(output: Record<string, unknown>): { decision: unknown; reason: string } {
@@ -134,6 +156,15 @@ describe('skill states resolver (scripts/lib/skill-states.mjs)', () => {
     expect(skillStateOf('deep-interview', resolve())).toEqual({ state: 'on', by: null });
   });
 
+  it('reads each file on its own: a file that is not valid JSON enforces nothing and the other file still applies', () => {
+    writeJson(join(configDir, '.omc-config.json'), { skills: { disabled: ['tdd'] } });
+    mkdirSync(join(project, '.omc'), { recursive: true });
+    writeFileSync(join(project, '.omc', 'config.json'), '{"skills": {');
+
+    expect(skillStateOf('tdd', resolveSkillStatesFailOpen({ configDir, cwd: project }))).toEqual({ state: 'off', by: 'disabled' });
+    expect(() => resolve()).toThrow();
+  });
+
   it('refuses a malformed list instead of guessing', () => {
     writeJson(join(configDir, '.omc-config.json'), { skills: { disabled: 'tdd' } });
     expect(() => resolve()).toThrow();
@@ -145,6 +176,22 @@ describe('skill states resolver (scripts/lib/skill-states.mjs)', () => {
     expect(bundledSkillName('ralph')).toBe('ralph');
     expect(bundledSkillName('other-plugin:tdd')).toBeNull();
     expect(bundledSkillName('')).toBeNull();
+  });
+});
+
+describe('bundled skill names (bundledSkillTable)', () => {
+  it('registers a skill under its frontmatter name: plan is omc-plan and review is omc-review', () => {
+    const table = bundledSkillTable();
+
+    expect(table.primaries).toContain('omc-plan');
+    expect(table.primaries).toContain('omc-review');
+    expect(table.primaries).not.toContain('plan');
+    expect(table.invoked.has('plan')).toBe(false);
+  });
+
+  it('maps an alias to the registered name of its skill', () => {
+    expect(bundledSkillTable().invoked.get('psm')).toBe('project-session-manager');
+    expect(bundledSkillKey('oh-my-claudecode:psm')).toBe('project-session-manager');
   });
 });
 
@@ -184,6 +231,63 @@ describe('skill states in the PreToolUse Skill gate (OMC_SKILL_STATES=1)', () =>
   it('does nothing while the switch is off', () => {
     expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:tdd')).decision).not.toBe('deny');
     expect(denialOf(runSkillCall(cwd, 'deep-interview')).decision).not.toBe('deny');
+  });
+
+  it('denies a skill by its registered name, omc-plan', () => {
+    writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['omc-plan'] } });
+    const { decision, reason } = denialOf(runSkillCall(cwd, 'oh-my-claudecode:omc-plan', { OMC_SKILL_STATES: '1' }));
+
+    expect(decision).toBe('deny');
+    expect(reason).toContain('omc skills enable omc-plan');
+  });
+
+  it('denies an alias of a disabled skill under the registered name of the skill', () => {
+    writeJson(join(cwd, '.test-home', '.claude', '.omc-config.json'), { skills: { disabled: ['project-session-manager'] } });
+
+    expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:psm', { OMC_SKILL_STATES: '1' })).decision).toBe('deny');
+  });
+
+  it('names the project scope when the project file disables the skill', () => {
+    writeJson(join(cwd, '.omc', 'config.json'), { skills: { disabled: ['ralph'] } });
+    const { decision, reason } = denialOf(runSkillCall(cwd, 'oh-my-claudecode:ralph', { OMC_SKILL_STATES: '1' }));
+
+    expect(decision).toBe('deny');
+    expect(reason).toContain('project scope');
+    expect(reason).toContain('omc skills enable ralph --scope project');
+  });
+
+  it('does not let a malformed project file lift a disable of the user file', () => {
+    mkdirSync(join(cwd, '.omc'), { recursive: true });
+    writeFileSync(join(cwd, '.omc', 'config.json'), '{"skills": {');
+
+    expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:tdd', { OMC_SKILL_STATES: '1' })).decision).toBe('deny');
+  });
+
+  it('allows every skill when the only config file is not valid JSON', () => {
+    writeFileSync(join(cwd, '.test-home', '.claude', '.omc-config.json'), '{"skills": {');
+
+    expect(denialOf(runSkillCall(cwd, 'oh-my-claudecode:tdd', { OMC_SKILL_STATES: '1' })).decision).not.toBe('deny');
+  });
+
+  it('leaves an off skill out of the skill registry, so an Agent call naming it is not a skill call', () => {
+    const agentCall = (env: Record<string, string>) =>
+      denialOf(runPreToolCall(cwd, 'Agent', { subagent_type: 'oh-my-claudecode:tdd', description: 'x', prompt: 'x' }, env));
+
+    expect(String(agentCall({ OMC_SKILL_STATES: '1' }).reason)).not.toContain('SKILL vs AGENT');
+    expect(String(agentCall({}).reason)).toContain('SKILL vs AGENT');
+  });
+
+  it('counts repeated skill-state denials under the denial counter and marks each count', () => {
+    const env = { OMC_SKILL_STATES: '1', OMC_JEV_DENIAL_COUNTER: '1', OMC_JEV_DENIAL_K: '1' };
+    const sessionId = '11111111-2222-4333-8444-555555555555';
+    const reasons = ['msg_counter_1', 'msg_counter_2'].map((messageId) => {
+      const transcript = join(cwd, `transcript-${messageId}.jsonl`);
+      writeFileSync(transcript, `${JSON.stringify({ type: 'assistant', message: { id: messageId } })}\n`);
+      return denialOf(runPreToolCall(cwd, 'Skill', { skill: 'oh-my-claudecode:tdd' }, env, { sessionId, transcriptPath: transcript })).reason;
+    });
+
+    expect(reasons[0]).toMatch(/\[denial [0-9a-f]{16} #1\]/);
+    expect(reasons[1]).toMatch(/\[denial [0-9a-f]{16} #2\]/);
   });
 });
 
@@ -329,5 +433,32 @@ describe('omc skills command (src/cli/commands/skill-states.ts)', () => {
 
     expect(process.exitCode).toBe(1);
     expect(readFileSync(userConfig(), 'utf-8')).toBe('{not json');
+  });
+
+  it('lists the registered names: omc-plan and omc-review, not the directory names', async () => {
+    await skillStatesCommand(['list', '--json'], { cwd: project });
+
+    const payload = JSON.parse(String(log.mock.calls.at(-1)?.[0])) as { skills: Array<{ name: string }> };
+    const names = payload.skills.map((row) => row.name);
+    expect(names).toContain('omc-plan');
+    expect(names).toContain('omc-review');
+    expect(names).not.toContain('plan');
+  });
+
+  it('stores a skill under its registered name and refuses its directory name', async () => {
+    await skillStatesCommand(['disable', 'omc-plan'], { cwd: project });
+    expect(readUserSkills().disabled).toEqual(['omc-plan']);
+
+    await skillStatesCommand(['disable', 'plan'], { cwd: project });
+    expect(process.exitCode).toBe(1);
+    expect(String(errorLog.mock.calls.at(-1)?.[0])).toContain('Unknown bundled skill: plan');
+  });
+
+  it('warns when the other file still holds the skill off, and names that file', async () => {
+    writeJson(userConfig(), { skills: { disabled: ['tdd'] } });
+    await skillStatesCommand(['enable', 'tdd', '--scope', 'project'], { cwd: project });
+
+    const warnings = log.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('warning:'));
+    expect(warnings).toEqual([`warning: tdd stays off (disabled in ${userConfig()})`]);
   });
 });

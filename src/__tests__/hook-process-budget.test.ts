@@ -40,6 +40,7 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 2,
+  UserPromptExpansion: 1,
   SessionStart: 6,
   PreToolUse: 2,
   PermissionRequest: 1,
@@ -55,6 +56,7 @@ const EXPECTED_LINUX: Record<string, number> = {
 
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 2,
+  UserPromptExpansion: 1,
   SessionStart: 9,
   PreToolUse: 2,
   PermissionRequest: 1,
