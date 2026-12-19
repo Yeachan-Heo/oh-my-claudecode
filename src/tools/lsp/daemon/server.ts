@@ -6,7 +6,7 @@
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
-import { getCurrentProcessStartTime } from '../../python-repl/session-lock.js';
+import { getCurrentProcessStartTime, isProcessAlive } from '../../python-repl/session-lock.js';
 import {
   LSP_DAEMON_PROTOCOL_VERSION,
   LineReader,
@@ -64,6 +64,55 @@ function ownsPidFile(pidPath: string): boolean {
   }
 }
 
+interface PidRecord {
+  pid: number;
+  startTime?: number;
+}
+
+function readPidRecord(pidPath: string): PidRecord | null {
+  try {
+    const value = JSON.parse(fs.readFileSync(pidPath, 'utf8')) as { pid?: unknown; startTime?: unknown };
+    if (typeof value.pid !== 'number') return null;
+    return { pid: value.pid, startTime: typeof value.startTime === 'number' ? value.startTime : undefined };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Creates the pid file exclusively. A file left by a daemon that is no longer running (after a crash or SIGKILL) is stale: it is
+ * replaced once. A file that names a live daemon fails the start.
+ */
+async function claimPidFile(pidPath: string, content: string): Promise<void> {
+  try {
+    fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  const stale = readPidRecord(pidPath);
+  if (stale && (await isProcessAlive(stale.pid, stale.startTime))) {
+    throw new Error(`an LSP daemon is already running as pid ${stale.pid}`);
+  }
+  fs.rmSync(pidPath, { force: true });
+  fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
+}
+
+/**
+ * The reply to one tool call. A result that is undefined, or that JSON cannot encode (circular, BigInt), becomes an error reply,
+ * so the caller always gets exactly one answer.
+ */
+function encodeCallReply(id: string, outcome: { result: unknown } | { error: string }): string {
+  if ('result' in outcome && outcome.result === undefined) {
+    return encodeMessage({ id, error: 'LSP tool returned no result' });
+  }
+  try {
+    return encodeMessage({ id, ...outcome });
+  } catch (error) {
+    return encodeMessage({ id, error: `LSP tool result cannot be encoded: ${errorMessage(error)}` });
+  }
+}
+
 export async function startLspDaemonServer(options: LspDaemonServerOptions): Promise<LspDaemonServer> {
   const tools = new Map(options.tools.map((tool): [string, LspDaemonTool] => [tool.name, tool]));
   const sockets = new Set<net.Socket>();
@@ -96,6 +145,11 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       if (!socket.destroyed) socket.write(encodeMessage(response));
     };
 
+    // Answers a call that is still in flight. A call cancelled earlier has left inFlight, so its late result is dropped.
+    const finish = (id: string, outcome: { result: unknown } | { error: string }): void => {
+      if (inFlight.delete(id) && !socket.destroyed) socket.write(encodeCallReply(id, outcome));
+    };
+
     const handle = (line: string): void => {
       const request = parseRequest(line);
       if (!request) {
@@ -126,12 +180,8 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       Promise.resolve()
         .then(() => tool.handler(request.args))
         .then(
-          (result) => {
-            if (inFlight.delete(request.id)) reply({ id: request.id, result });
-          },
-          (error: unknown) => {
-            if (inFlight.delete(request.id)) reply({ id: request.id, error: errorMessage(error) });
-          },
+          (result) => finish(request.id, { result }),
+          (error: unknown) => finish(request.id, { error: errorMessage(error) }),
         );
     };
 
@@ -157,14 +207,10 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   };
 
   fs.mkdirSync(path.dirname(options.pidPath), { recursive: true, mode: 0o700 });
-  // The pid file is the start gate: it is created exclusively before anything listens. A second daemon for these paths fails here,
-  // and never touches the socket or the pid file of the first one. Clients see the pid as alive and do not start another daemon.
+  // The pid file is the start gate: it is claimed before anything listens. A second daemon for these paths fails here while the
+  // first one runs, and never touches its socket or pid file. Clients see the pid as alive and do not start another daemon.
   const startTime = await getCurrentProcessStartTime();
-  fs.writeFileSync(
-    options.pidPath,
-    JSON.stringify({ pid: process.pid, startTime, protocol: LSP_DAEMON_PROTOCOL_VERSION }),
-    { mode: 0o600, flag: 'wx' },
-  );
+  await claimPidFile(options.pidPath, JSON.stringify({ pid: process.pid, startTime, protocol: LSP_DAEMON_PROTOCOL_VERSION }));
 
   const server = net.createServer(serveConnection);
   try {
