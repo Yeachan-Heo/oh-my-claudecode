@@ -113,10 +113,11 @@ describe('applyWebchatBlocks', () => {
     '.Claude/settings.json',
   ])('refuses to write %s, as the copy path does, and writes nothing', (path) => {
     writeFileSync(join(root, '.env'), 'SECRET=1\n');
+    const existedBefore = existsSync(join(root, path));
     const blocks = parseWebchatBlocks(`${path}\n${FENCE}\nCHANGED=1\n${FENCE}\n`);
 
     expect(() => applyWebchatBlocks(root, blocks, { dryRun: false })).toThrow(/refused/);
     expect(readFileSync(join(root, '.env'), 'utf-8')).toBe('SECRET=1\n');
-    expect(existsSync(join(root, path))).toBe(false);
+    expect(existsSync(join(root, path))).toBe(existedBefore);
   });
 });

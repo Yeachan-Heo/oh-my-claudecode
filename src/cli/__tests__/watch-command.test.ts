@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -59,6 +59,34 @@ describe('omc watch comments', () => {
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining('OMC_CHANNEL=1'));
   });
 
+  it('never prints a bundle path that does not exist, even when argv[1] is the bin shim', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-channel-argv-'));
+    const savedArgv = process.argv;
+    try {
+      // The bin shim is argv[1] for the normal installs. Nothing sits beside it, so a path built from argv[1] does not exist.
+      const shim = join(dir, 'bin', 'oh-my-claudecode.js');
+      mkdirSync(dirname(shim), { recursive: true });
+      writeFileSync(shim, '');
+      process.argv = [process.execPath, shim];
+      process.env.OMC_CHANNEL = '1';
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      await watchCommand().parseAsync(['comments', '--print-mcp-config'], { from: 'user' });
+
+      if (log.mock.calls.length === 0) {
+        // No bundle in this checkout (bridge/ comes from the build): the command refuses with a message.
+        expect(process.exitCode).toBe(1);
+        return;
+      }
+      const printed = JSON.parse(String(log.mock.calls[0][0])) as {
+        mcpServers: Record<string, { args: string[] }>;
+      };
+      expect(existsSync(printed.mcpServers['omc-channel'].args[0])).toBe(true);
+    } finally {
+      process.argv = savedArgv;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('channelMcpConfig', () => {
