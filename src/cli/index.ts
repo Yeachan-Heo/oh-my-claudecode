@@ -72,6 +72,7 @@ import { launchCommand } from './launch.js';
 import { describeActiveModelProfile, runModelProfileCommand } from './model-profile.js';
 import { interopCommand } from './interop.js';
 import { askCommand, ASK_USAGE } from './ask.js';
+import { codexDiscoveryWarnings, MODELS_USAGE, modelsCommand } from './commands/models.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
 import { lookoutCommand } from './lookout.js';
@@ -221,6 +222,18 @@ program
     await askCommand(args || []);
   });
 
+/**
+ * Models command - List the models the local codex app-server advertises
+ */
+program
+  .command('models [args...]')
+  .description('List the models a provider CLI advertises (omc models discover codex)')
+  .allowUnknownOption()
+  .addHelpText('after', `\n${MODELS_USAGE}`)
+  .action(async (args: string[]) => {
+    process.exitCode = await modelsCommand(args || []);
+  });
+
 
 /**
  * Config command - Show or validate configuration
@@ -265,6 +278,10 @@ Examples:
 
       if (config.mcpServers?.exa?.enabled && !process.env.EXA_API_KEY && !config.mcpServers.exa.apiKey) {
         warnings.push('Exa is enabled but EXA_API_KEY is not set');
+      }
+
+      if (process.env.OMC_CODEX_DISCOVERY === '1') {
+        warnings.push(...(await codexDiscoveryWarnings(config)));
       }
 
       if (errors.length > 0) {
