@@ -42,7 +42,7 @@ import {
 } from "./feishu.js";
 import { sendApprovalCard } from "./lark-cards.js";
 import { larkProviderEnabled } from "./lark-profiles.js";
-import { getOmcRoot } from "../lib/worktree-paths.js";
+import { getGlobalOmcStateRoot } from "../utils/paths.js";
 
 /** Per-request timeout for individual platform sends */
 const SEND_TIMEOUT_MS = 10_000;
@@ -838,7 +838,8 @@ export async function sendFeishu(
     // An approval gate is a card with two buttons; the click decides it (lark-cards.ts)
     if (payload.approval && larkProviderEnabled(process.env)) {
       const messageId = await sendApprovalCard({
-        stateDir: getOmcRoot(),
+        // The click is read by the reply daemon, which runs in another directory: both use the global state root
+        stateDir: getGlobalOmcStateRoot(),
         domain,
         token,
         appId,

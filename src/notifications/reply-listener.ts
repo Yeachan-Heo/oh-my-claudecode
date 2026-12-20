@@ -1669,6 +1669,27 @@ async function fetchFeishuMessages(
   }
 }
 
+/**
+ * Moves the Feishu cursor past a realtime message before the queue takes it, so the polling that resumes when the
+ * consumer exits does not read it again. Same rule as pollFeishu: the cursor is the newest create time with the ids
+ * seen at that time. A message the queue drops is not read again either.
+ */
+function recordRealtimeCursor(state: ReplyListenerState, msg: FeishuMessage): void {
+  const createMs = Number(msg.create_time);
+  if (!Number.isFinite(createMs)) return;
+  const cursor = state.feishuLastCreateTimeMs;
+  const seenIds = state.feishuLastMessageIds ?? [];
+  if (cursor == null || createMs > cursor) {
+    state.feishuLastCreateTimeMs = createMs;
+    state.feishuLastMessageIds = [msg.message_id];
+  } else if (createMs === cursor && !seenIds.includes(msg.message_id)) {
+    state.feishuLastMessageIds = [...seenIds, msg.message_id];
+  } else {
+    return;
+  }
+  writeDaemonState(state);
+}
+
 /** The realtime consumer of the assistant app, while it runs pollFeishu does not poll */
 let larkRealtime: LarkConsumerHandle | null = null;
 
@@ -1707,6 +1728,7 @@ export function startLarkRealtime(config: ReplyListenerDaemonConfig, state: Repl
     onEvent: (event) => {
       const msg = feishuMessageFromEvent(event);
       if (!msg || msg.chat_id !== target.chatId) return;
+      recordRealtimeCursor(state, msg);
       if (!queue.push(msg)) log(`WARN: Lark event queue full; dropped ${queue.dropped} event(s) so far`);
     },
     onError: (error) => log(`WARN: lark-cli consumer: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
@@ -1723,7 +1745,7 @@ export function startLarkRealtime(config: ReplyListenerDaemonConfig, state: Repl
     args: ["event", "consume", "card.action.trigger"],
     onEvent: (event) => {
       const outcome = handleCardAction(event, {
-        stateDir: getOmcRoot(),
+        stateDir: getGlobalOmcStateRoot(),
         appId: target.appId,
         nowMs: Date.now(),
         decide: (ref, decision) => {
