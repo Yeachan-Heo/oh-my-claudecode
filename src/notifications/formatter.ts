@@ -208,7 +208,7 @@ const PERMISSION_DENIED_SCAN_LINE_RE =
 const CLEAN_DIAGNOSTIC_QUERY_RE =
   /^(?:[$❯>#]\s*)?(?:rg|ripgrep|grep)\b.*\b(?:severity\s*[:=]\s*["']?error["']?|diagnostic(?:s)?|lsp_diagnostics(?:_directory)?)\b/i;
 const JSONISH_LINE_RE =
-  /^(?:[{[]|"(?:[^"\\]|\\.)+"\s*:|'(?:[^'\\]|\\.)+'\s*:)/;
+  /^(?:\{\s*(?:"|\})|\[\s*(?:[{"[\]])|"(?:[^"\\]|\\.)+"\s*:|'(?:[^'\\]|\\.)+'\s*:)/;
 const REQUEST_RESPONSE_LITERAL_RE =
   /^(?:payload|request|response|input|output|args|params|body|mcp)\s*[:=]\s*[{[]/i;
 const CODE_LITERAL_PREFIX_RE =
@@ -349,7 +349,7 @@ export function parseTmuxTail(raw: string, maxLines: number = DEFAULT_MAX_TAIL_L
     if (looksLikeStructuredAlertLiteral(trimmed)) continue;
 
     // Alphanumeric density check: drop lines mostly composed of special characters
-    const alnumCount = (trimmed.match(/[a-zA-Z0-9]/g) || []).length;
+    const alnumCount = (trimmed.match(/[\p{L}\p{N}]/gu) || []).length;
     if (trimmed.length >= 8 && alnumCount / trimmed.length < MIN_ALNUM_RATIO) continue;
 
     meaningful.push(stripped.trimEnd());
