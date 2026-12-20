@@ -177,6 +177,54 @@ describe("review records written by SubagentStop", () => {
     expect(agent?.status).toBe("completed");
   });
 
+  it("keeps git tree bindings on the subagent repo when the state anchor is a parent workspace", () => {
+    const workspace = mkdtempSync(join(saved.HOME ?? root, "omc-review-workspace-"));
+    try {
+      const nestedRepo = join(workspace, "repo");
+      const cwd = join(nestedRepo, "src");
+      mkdirSync(cwd, { recursive: true });
+      writeFileSync(join(workspace, ".omc-workspace"), "{}");
+      git(nestedRepo, "init", "-q");
+      git(nestedRepo, "config", "user.email", "owner@example.com");
+      git(nestedRepo, "config", "user.name", "Owner");
+      writeFileSync(join(nestedRepo, "a.ts"), "export const a = 1;\n");
+      git(nestedRepo, "add", "a.ts");
+      git(nestedRepo, "commit", "-q", "-m", "init");
+
+      processSubagentStart({
+        session_id: SESSION,
+        transcript_path: "",
+        cwd,
+        permission_mode: "default",
+        hook_event_name: "SubagentStart",
+        agent_id: "ag-workspace-binding",
+        agent_type: ARCHITECT,
+        prompt: "review the change",
+      });
+      flushPendingWrites();
+      processSubagentStop({
+        session_id: SESSION,
+        transcript_path: "",
+        cwd,
+        permission_mode: "default",
+        hook_event_name: "SubagentStop",
+        agent_id: "ag-workspace-binding",
+        agent_type: ARCHITECT,
+        last_assistant_message: ARCHITECT_BLOCK,
+      });
+
+      const record = readReviewRecords(workspace).find((entry) => entry.agent_id === "ag-workspace-binding");
+      expect(record).toMatchObject({
+        valid: true,
+        invalidReason: null,
+        head: git(nestedRepo, "rev-parse", "HEAD"),
+      });
+      expect(record?.dirtyHash).toMatch(/^[0-9a-f]{64}$/);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   it("takes the agent type from the tracked state when the stop carries none", () => {
     start("ag-arch", ARCHITECT);
     stop("ag-arch", "", ARCHITECT_BLOCK);

@@ -737,7 +737,7 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
   const lockPath = lockPathFor(writePath);
   // The tree a reviewer starts on: the stop compares it with the tree it ends on. Read outside the lock.
   const startBinding = verdictRoleOf(input.agent_type) !== undefined
-    ? currentTreeBinding(directory, TREE_BINDING_BUDGET_MS)
+    ? currentTreeBinding(input.cwd, TREE_BINDING_BUDGET_MS)
     : undefined;
 
   try {
@@ -1062,7 +1062,7 @@ export function processSubagentStop(
   let abnormalEvidence: WorktreeDirtyEvidence | undefined;
   if (isAbnormalTermination(input)) {
     try {
-      abnormalEvidence = collectWorktreeDirtyEvidence(directory, {
+      abnormalEvidence = collectWorktreeDirtyEvidence(input.cwd, {
         deadlineMs: Math.min(EVIDENCE_DEADLINE_MS, preLockDeadline - now()),
       });
     } catch { /* evidence is best-effort; never break the stop hook */ }
@@ -1083,7 +1083,7 @@ export function processSubagentStop(
   // Tree at the stop, for the review record. Read for a reviewer stop, or for a stop that names no
   // agent type (the tracked entry supplies it), within what is left of the pre-lock budget.
   const stopBinding = input.agent_id && (verdictRoleOf(input.agent_type) !== undefined || !input.agent_type)
-    ? currentTreeBinding(directory, Math.max(0, Math.min(TREE_BINDING_BUDGET_MS, preLockDeadline - now())))
+    ? currentTreeBinding(input.cwd, Math.max(0, Math.min(TREE_BINDING_BUDGET_MS, preLockDeadline - now())))
     : undefined;
 
   try {
