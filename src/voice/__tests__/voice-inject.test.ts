@@ -162,6 +162,16 @@ describe("omc voice inject", () => {
     expect(existsSync(markerPath())).toBe(false);
   });
 
+  it("exits 1 and types nothing when the text is only control characters", async () => {
+    process.env.SWABBLE_TEXT = "\u001b";
+
+    await runVoice(["inject", "--pane", "%5"]);
+
+    expect(tmuxCalls()).toEqual([]);
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(markerPath())).toBe(false);
+  });
+
   it("exits 4 when no pane resolves", async () => {
     process.env.SWABBLE_TEXT = "summarize the diff";
 
@@ -306,6 +316,19 @@ describe("omc voice inject", () => {
     await runVoice(["inject"]);
 
     expect(tmuxCalls()[0]).toBe("send-keys|-t|%5|-l|summarize the diff|");
+    expect(process.exitCode).toBe(0);
+  });
+
+  it("types into the live tmux pane under a Herdr context, not the registry", async () => {
+    process.env.HERDR_PANE_ID = "w1:p2";
+    process.env.TMUX = "/tmp/tmux-1000/default,1,0";
+    process.env.TMUX_PANE = "%9";
+    process.env.SWABBLE_TEXT = "summarize the diff";
+    writeRegistry(registryLine("%3", new Date()));
+
+    await runVoice(["inject"]);
+
+    expect(tmuxCalls()[0]).toBe("send-keys|-t|%9|-l|summarize the diff|");
     expect(process.exitCode).toBe(0);
   });
 
