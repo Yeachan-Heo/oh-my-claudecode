@@ -1,0 +1,216 @@
+import { execFileSync, spawn } from 'node:child_process';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { listCheckpoints } from '../../src/features/checkpoint/index.js';
+import { undoLastAutoCommit } from '../../src/cli/undo.js';
+
+const root = process.cwd();
+const KEYWORD_DETECTOR = join(root, 'scripts', 'keyword-detector.mjs');
+const PRE_TOOL_ENFORCER = join(root, 'scripts', 'pre-tool-enforcer.mjs');
+const AUTO_COMMIT = join(root, 'scripts', 'auto-commit.mjs');
+const SWITCHES = [
+  'OMC_AUTO_CHECKPOINT',
+  'OMC_AUTO_CHECKPOINT_KEEP',
+  'OMC_AUTO_CHECKPOINT_DAYS',
+  'OMC_AUTO_COMMIT',
+  'OMC_AUTO_COMMIT_DIRTY',
+];
+
+const dirs: string[] = [];
+
+afterEach(() => {
+  while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+function gitRepo(): string {
+  const dir = tempDir('omc-auto-commit-');
+  git(dir, ['init', '-q']);
+  git(dir, ['config', 'core.autocrlf', 'false']);
+  writeFileSync(join(dir, 'a.txt'), 'base\n');
+  git(dir, ['add', 'a.txt']);
+  git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init']);
+  return dir;
+}
+
+interface HookResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function hookEnv(home: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  // The turn commits use the git identity of the user; the runner may have none, so the test sets one.
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: home,
+    OMC_HOME: join(home, 'omc-home'),
+    GIT_AUTHOR_NAME: 't',
+    GIT_AUTHOR_EMAIL: 't@t',
+    GIT_COMMITTER_NAME: 't',
+    GIT_COMMITTER_EMAIL: 't@t',
+    ...extra,
+  };
+  for (const name of SWITCHES) if (!(name in extra)) delete env[name];
+  delete env.DISABLE_OMC;
+  delete env.OMC_TEAM_WORKER;
+  return env;
+}
+
+function runHook(script: string, payload: Record<string, unknown>, cwd: string, env: NodeJS.ProcessEnv): Promise<HookResult> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('node', [script], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += String(chunk); });
+    child.stderr.on('data', (chunk) => { stderr += String(chunk); });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+
+const STOP = (cwd: string) => ({ session_id: 's1', hook_event_name: 'Stop', stop_hook_active: false, cwd });
+
+/**
+ * The plan's acceptance scenario: a.txt is committed, the user edits it, the prompt arrives, the agent writes a.txt
+ * and creates c.txt, and the turn ends.
+ */
+async function userEditThenAgentTurn(dir: string, home: string, env: NodeJS.ProcessEnv): Promise<HookResult> {
+  writeFileSync(join(dir, 'a.txt'), 'user edit\n');
+  const turn = await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'fix bug', cwd: dir }, dir, hookEnv(home, env));
+  expect(turn.code).toBe(0);
+  const tool = await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'a.txt' } }, dir, hookEnv(home, env));
+  expect(tool.code).toBe(0);
+  writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+  writeFileSync(join(dir, 'c.txt'), 'new\n');
+  const stop = await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
+  expect(stop.code).toBe(0);
+  return stop;
+}
+
+describe('auto commits of a turn', () => {
+  it('saves the user edit apart at the first write, then commits the turn with trailers', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+
+    await userEditThenAgentTurn(dir, home, { OMC_AUTO_COMMIT: '1' });
+
+    expect(git(dir, ['log', '--format=%s', '-3']).split('\n')).toEqual([
+      'chore(omc): fix bug',
+      'chore(omc): save uncommitted changes',
+      'init',
+    ]);
+    expect(git(dir, ['show', 'HEAD:a.txt'])).toBe('agent edit');
+    expect(git(dir, ['show', 'HEAD:c.txt'])).toBe('new');
+    expect(git(dir, ['log', '-1', '--format=%B'])).toContain('OMC-Session: s1');
+    expect(git(dir, ['log', '-1', '--format=%B'])).toContain('OMC-Turn: 1');
+    expect(git(dir, ['show', 'HEAD~1:a.txt'])).toBe('user edit');
+  });
+
+  it('leaves the user edit uncommitted and out of the turn commit when OMC_AUTO_COMMIT_DIRTY=off', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    writeFileSync(join(dir, 'b.txt'), 'b\n');
+    git(dir, ['add', 'b.txt']);
+    git(dir, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'add b']);
+    writeFileSync(join(dir, 'b.txt'), 'user b\n');
+
+    const env = { OMC_AUTO_COMMIT: '1', OMC_AUTO_COMMIT_DIRTY: 'off' };
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'fix bug', cwd: dir }, dir, hookEnv(home, env));
+    await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'a.txt' } }, dir, hookEnv(home, env));
+    writeFileSync(join(dir, 'a.txt'), 'agent edit\n');
+    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
+
+    expect(git(dir, ['log', '--format=%s', '-1'])).toBe('chore(omc): fix bug');
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n').filter(Boolean)).toEqual(['a.txt']);
+    expect(git(dir, ['status', '--porcelain'])).toContain('M b.txt');
+    expect(git(dir, ['log', '--format=%s']).split('\n')).not.toContain('chore(omc): save uncommitted changes');
+  });
+
+  it('creates nothing while OMC_AUTO_COMMIT is off', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    writeFileSync(join(dir, 'a.txt'), 'user edit\n');
+    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home));
+
+    expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+  });
+
+  it('keeps the files dirty when a git hook refuses the commit, and says so once per session', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const hook = join(dir, '.git', 'hooks', 'pre-commit');
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+    chmodSync(hook, 0o755);
+
+    const first = await userEditThenAgentTurn(dir, home, { OMC_AUTO_COMMIT: '1' });
+    expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+    expect(git(dir, ['status', '--porcelain'])).toContain('a.txt');
+    expect(JSON.parse(first.stdout).systemMessage).toMatch(/commit/);
+
+    const second = await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, { OMC_AUTO_COMMIT: '1' }));
+    expect(JSON.parse(second.stdout).systemMessage).toBeUndefined();
+    expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+  });
+});
+
+describe('omc undo', () => {
+  it('removes the last turn commit and records a pre-undo point', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    await userEditThenAgentTurn(dir, home, { OMC_AUTO_COMMIT: '1' });
+
+    const result = undoLastAutoCommit(dir, { yes: true });
+
+    expect(result.code).toBe(0);
+    expect(git(dir, ['log', '-1', '--format=%s'])).toBe('chore(omc): save uncommitted changes');
+    expect(git(dir, ['show', 'HEAD:a.txt'])).toBe('user edit');
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toContain('pre-undo');
+  });
+
+  it('refuses a commit that is already in a remote branch', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    await userEditThenAgentTurn(dir, home, { OMC_AUTO_COMMIT: '1' });
+    const remote = tempDir('omc-auto-remote-');
+    git(remote, ['init', '-q', '--bare']);
+    git(dir, ['remote', 'add', 'origin', remote]);
+    git(dir, ['push', '-q', 'origin', 'HEAD:refs/heads/main']);
+
+    const result = undoLastAutoCommit(dir, { yes: true });
+
+    expect(result.code).toBe(1);
+    expect(result.message).toMatch(/pushed/);
+    expect(git(dir, ['log', '-1', '--format=%s'])).toBe('chore(omc): fix bug');
+  });
+
+  it('refuses a HEAD without the OMC-Session trailer', () => {
+    const dir = gitRepo();
+    const result = undoLastAutoCommit(dir, { yes: true });
+    expect(result.code).toBe(1);
+    expect(git(dir, ['log', '--format=%s']).split('\n')).toEqual(['init']);
+  });
+
+  it('only previews without --yes', async () => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    await userEditThenAgentTurn(dir, home, { OMC_AUTO_COMMIT: '1' });
+
+    const result = undoLastAutoCommit(dir, { yes: false });
+
+    expect(result.code).toBe(0);
+    expect(git(dir, ['log', '-1', '--format=%s'])).toBe('chore(omc): fix bug');
+  });
+});

@@ -95,6 +95,7 @@
     "./skills/review/",
     "./skills/sdd/",
     "./skills/self-improve/",
+    "./skills/session-audit/",
     "./skills/session-flow/",
     "./skills/sharpen/",
     "./skills/show-me-your-work/",
@@ -113,6 +114,7 @@
     "./skills/ultragoal/",
     "./skills/verify/",
     "./skills/visual-verdict/",
+    "./skills/webchat/",
     "./skills/what-did-i-get-done/",
     "./skills/why/",
     "./skills/wiki/"

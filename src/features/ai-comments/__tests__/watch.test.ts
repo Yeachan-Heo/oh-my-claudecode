@@ -1,0 +1,326 @@
+import { execFileSync, type SpawnSyncOptions } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { channelInboxDir, deliverToChannelInbox } from '../channel-inbox.js';
+import { deliverToTmuxPane, startAiCommentWatch } from '../watch.js';
+
+// Every spawnSync of the process is recorded, so a test can count the git processes a file costs.
+const spawned = vi.hoisted(() => [] as string[][]);
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  const recording = (command: string, args?: readonly string[], options?: SpawnSyncOptions) => {
+    spawned.push([command, ...(args ?? [])]);
+    return actual.spawnSync(command, args ?? [], options ?? {});
+  };
+  return { ...actual, spawnSync: recording as unknown as typeof actual.spawnSync };
+});
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for the watcher');
+    await sleep(25);
+  }
+}
+
+describe('startAiCommentWatch with a tmux sink', () => {
+  let dir: string;
+  let repo: string;
+  let omcRoot: string;
+  let tmuxLog: string;
+  let previousPath: string | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'omc-ai-comments-'));
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    tmuxLog = join(dir, 'tmux.log');
+    // display-message answers with the command the pane runs (pane-command); every other call is logged as typed input.
+    writeFileSync(join(bin, 'tmux'), `#!/bin/sh\nif [ "$1" = display-message ]; then cat "${dir}/pane-command"; exit 0; fi\nprintf '%s\\n' "$*" >> "${tmuxLog}"\n`);
+    writeFileSync(join(dir, 'pane-command'), 'node\n');
+    chmodSync(join(bin, 'tmux'), 0o755);
+    previousPath = process.env.PATH;
+    process.env.PATH = `${bin}:${previousPath ?? ''}`;
+    repo = join(dir, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    omcRoot = join(dir, 'omc');
+  });
+
+  afterEach(() => {
+    process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const sentLines = () => (existsSync(tmuxLog) ? readFileSync(tmuxLog, 'utf8').trim().split('\n') : []);
+
+  it('sends an action comment once and keeps the sent record', async () => {
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
+      await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
+
+      const [literal, enter] = sentLines();
+      expect(literal).toMatch(/send-keys -t %9 -l .*█# add retry AI!/);
+      expect(enter).toMatch(/send-keys -t %9 Enter$/);
+      expect(sentLines()).toHaveLength(2);
+      expect(existsSync(join(omcRoot, 'state', 'watch', 'sent.json'))).toBe(true);
+
+      writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
+      await sleep(400);
+      expect(sentLines()).toHaveLength(2);
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not send a delivered comment again when lines are inserted above it', async () => {
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
+      await waitFor(() => sentLines().length === 2);
+
+      writeFileSync(join(repo, 'a.py'), 'import os\n\n# add retry AI!\n');
+      await sleep(400);
+      expect(sentLines()).toHaveLength(2);
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('sends a comment again once it has left the file and is written again', async () => {
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
+      await waitFor(() => sentLines().length === 2);
+
+      writeFileSync(join(repo, 'a.py'), 'done = True\n');
+      await sleep(400);
+      writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
+      await waitFor(() => sentLines().length === 4);
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('skips comments in git-ignored files', async () => {
+    writeFileSync(join(repo, '.gitignore'), 'ignored.py\n');
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      writeFileSync(join(repo, 'ignored.py'), '# ignored note AI!\n');
+      writeFileSync(join(repo, 'b.py'), '# add b AI!\n');
+      await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
+      const literals = sentLines().filter((line) => line.includes('send-keys -t %9 -l'));
+      expect(literals).toHaveLength(1);
+      expect(literals[0]).toContain('add b');
+      expect(literals[0]).not.toContain('ignored note');
+    } finally {
+      watch.close();
+    }
+  });
+
+  const commit = (message: string) => {
+    execFileSync('git', ['add', '-A'], { cwd: repo });
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', message], { cwd: repo });
+  };
+  const sentLiterals = () => sentLines().filter((line) => line.includes('send-keys -t %9 -l'));
+
+  it('sends a comment in a file that appears with its directory, even when the file exists before the watch of the directory starts', async () => {
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      // One step: the directory and its file exist before the watcher gets the event for the directory.
+      mkdirSync(join(repo, 'sub'));
+      writeFileSync(join(repo, 'sub', 'a.py'), '# add retry AI!\n');
+      await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
+
+      expect(sentLiterals()[0]).toContain('add retry');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not send a comment on a line that a commit brought in, by default', async () => {
+    writeFileSync(join(repo, 'a.py'), '# AI! pulled\n');
+    commit('pulled');
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      // Same text: the file is written again, but the line is the one HEAD holds.
+      writeFileSync(join(repo, 'a.py'), '# AI! pulled\n');
+      await sleep(400);
+      expect(sentLines()).toEqual([]);
+
+      // A line the user adds is uncommitted: only that comment is sent, and the committed one is not shown as a request.
+      writeFileSync(join(repo, 'a.py'), '# AI! pulled\n# AI! fresh\n');
+      await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
+      expect(sentLiterals()).toHaveLength(1);
+      expect(sentLiterals()[0]).toContain('█# AI! fresh');
+      expect(sentLiterals()[0]).not.toContain('█# AI! pulled');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('sends a comment on a line that a commit brought in when includeCommitted is set', async () => {
+    writeFileSync(join(repo, 'a.py'), '# AI! pulled\n');
+    commit('pulled');
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      includeCommitted: true,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      writeFileSync(join(repo, 'a.py'), '# AI! pulled\n');
+      await waitFor(() => sentLines().some((line) => line.endsWith('send-keys -t %9 Enter')));
+      expect(sentLiterals()[0]).toContain('█# AI! pulled');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('runs no git process for a file that holds no comment', async () => {
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: ({ prompt }) => deliverToTmuxPane('%9', prompt),
+    });
+    try {
+      spawned.length = 0;
+      writeFileSync(join(repo, 'notes.py'), 'x = 1\n');
+      await sleep(400);
+      expect(spawned.filter(([command]) => command === 'git')).toEqual([]);
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('does not type into a pane that runs a shell', () => {
+    writeFileSync(join(dir, 'pane-command'), 'bash\n');
+
+    expect(deliverToTmuxPane('%9', '# AI! x')).toBe(false);
+    expect(sentLines()).toEqual([]);
+  });
+});
+
+describe('startAiCommentWatch when a delivery fails', () => {
+  it('reports the failed delivery, keeps the comment unsent, and does not stop the watch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omc-ai-comments-fail-'));
+    const repo = join(dir, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    const omcRoot = join(dir, 'omc');
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+    const watch = startAiCommentWatch({
+      root: repo,
+      omcRoot,
+      debounceMs: 50,
+      deliver: () => false,
+    });
+    try {
+      writeFileSync(join(repo, 'a.py'), '# add retry AI!\n');
+      await waitFor(() => errors.some((line) => line.includes('delivery of a.py failed')));
+
+      expect(errors.join('\n')).toContain('retried on the next change of the file');
+      expect(existsSync(join(omcRoot, 'state', 'watch', 'sent.json'))).toBe(false);
+    } finally {
+      watch.close();
+      console.error = originalError;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('startAiCommentWatch with the channel sink and the state root inside the repository', () => {
+  it('sends an action comment once and does not read its own inbox files', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-ai-comments-inbox-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      // The command puts the state root at <repo>/.omc, so the inbox and sent.json are inside the watched tree.
+      const omcRoot = join(repo, '.omc');
+      const inbox = () => (existsSync(channelInboxDir(omcRoot)) ? readdirSync(channelInboxDir(omcRoot)).filter((n) => n.endsWith('.json')) : []);
+      const watch = startAiCommentWatch({
+        root: repo,
+        omcRoot,
+        debounceMs: 50,
+        deliver: (delivery) => deliverToChannelInbox(omcRoot, delivery),
+      });
+      try {
+        writeFileSync(join(repo, 'a.py'), '# AI! do x\n');
+        await waitFor(() => inbox().length === 1);
+        await sleep(500);
+
+        expect(inbox()).toHaveLength(1);
+        expect(existsSync(join(omcRoot, 'state', 'watch', 'sent.json'))).toBe(true);
+      } finally {
+        watch.close();
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('does not send an unquoted AI comment written into its own state directory', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-ai-comments-state-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const omcRoot = join(repo, '.omc');
+      mkdirSync(omcRoot, { recursive: true });
+      const inbox = () => (existsSync(channelInboxDir(omcRoot)) ? readdirSync(channelInboxDir(omcRoot)).filter((n) => n.endsWith('.json')) : []);
+      const watch = startAiCommentWatch({
+        root: repo,
+        omcRoot,
+        debounceMs: 50,
+        deliver: (delivery) => deliverToChannelInbox(omcRoot, delivery),
+      });
+      try {
+        // A state file in a format the comment detector would read: only the state guard keeps it from being sent.
+        writeFileSync(join(omcRoot, 'notes.py'), '# AI! do x\n');
+        await sleep(800);
+
+        expect(inbox()).toHaveLength(0);
+      } finally {
+        watch.close();
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});

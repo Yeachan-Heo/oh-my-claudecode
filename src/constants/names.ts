@@ -38,6 +38,7 @@ export const TOOL_CATEGORIES = {
   ACP: 'acp',
   REPORT_METRIC: 'report-metric',
   BINARY: 'binary',
+  MEMORY_DIRECTIVES: 'memory-directives',
   ARTIFACT: 'artifact',
   MEM: 'mem',
   SANDBOX: 'sandbox',
