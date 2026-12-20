@@ -233,7 +233,8 @@ describe("LINE webhook", () => {
   });
 
   it("does not answer a postback from another chat", async () => {
-    const { line, received, stateFile, post } = await start({ tickMs: 60000 });
+    // Every sender passes the allow check here, so only the chat comparison can refuse the foreign postback.
+    const { line, received, stateFile, post } = await start({ tickMs: 60000, senderAllowed: () => true });
     await post([userMessage("m4", "rt4")]);
     await until(() => received.length === 1);
     await sendLine(answer, env, line.fetchImpl, stateFile);
