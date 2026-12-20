@@ -96,26 +96,35 @@ export function bashWriteRels(command, cwd) {
   return rels;
 }
 
+// The hardening keeps every path a command names, the metadata changes too: chmod, touch and the other metadata commands change the guard files as well.
+const hardeningJudge = { ...anyPathJudge, keep: () => true };
+
 /**
- * The absolute paths that a write tool call (Write, Edit, MultiEdit, NotebookEdit) or a Bash command writes, whatever their place.
- * The Bash targets the scanner cannot read to its end are not listed. Other tools write nothing and give no path.
+ * The writes of a write tool call (Write, Edit, MultiEdit, NotebookEdit) or a Bash command, whatever their place, as `{what, path}`: `what` is the
+ * command the scanner found (the tool name for a write tool), `path` an absolute path. The Bash targets the scanner cannot read to its end are not
+ * listed. Other tools write nothing and give no path.
  */
 export function absoluteWriteTargets(toolName, data, cwd) {
   if (typeof cwd !== 'string') return [];
   if (toolName === 'Bash') {
     const command = data?.tool_input?.command ?? data?.toolInput?.command;
     if (typeof command !== 'string' || command.trim() === '') return [];
-    return bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge }).filter((t) => !t.unread).map((t) => t.path);
+    return bashWriteTargets(tokenizeBash(command), { cwd, judge: hardeningJudge }).filter((t) => !t.unread).map((t) => ({ what: t.what, path: t.path }));
   }
-  const paths = [];
+  const targets = [];
   for (const input of [data?.tool_input, data?.toolInput]) {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) continue;
     for (const field of WRITE_PATH_FIELDS) {
       const value = input[field];
-      if (typeof value === 'string' && value.trim() !== '') paths.push(resolve(cwd, value));
+      if (typeof value === 'string' && value.trim() !== '') targets.push({ what: toolName, path: resolve(cwd, value) });
     }
   }
-  return paths;
+  return targets;
+}
+
+/** The first write of a tool call or a Bash command that the hardening refuses (isTddStatePath), as `{what, path}`, or null. */
+export function tddStateTarget(toolName, data, cwd, { rulesDir, stateRoot }) {
+  return absoluteWriteTargets(toolName, data, cwd).find((target) => isTddStatePath(target.path, { rulesDir, stateRoot, what: target.what })) ?? null;
 }
 
 // True when `path` is `dir` or lies under it.
@@ -124,20 +133,43 @@ const within = (path, dir) => {
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
 };
 
+// The commands that remove or move the path they name: a directory above the guard files is then removed or moved with them. A copy, an
+// extraction or a find -exec enters a directory and writes names of its own, so the directory it enters is not refused (HOOKS.md, Hardening).
+const REMOVING_WHATS = new Set(['rm', 'unlink', 'rmdir', 'shred', 'mv', 'find -delete']);
+const GLOB_CHARS = /[*?[{]/;
+
 /**
- * True for a path the hooks and omc tdd-guard alone change, and for a path that would remove or move one of them: the rules directory
- * `rulesDir` and its files, every tdd-guard*.json under the state directory <stateRoot>/state (the session file and the legacy file),
- * the session directories <stateRoot>/state/sessions and <stateRoot>/state/sessions/<id>, and every directory above these. `stateRoot` is
- * the state root of the hook (resolveOmcStateRoot); `rulesDir` is the directory of the rules (resolveTddRulesRoot + tdd-guard).
+ * True for a path that the hooks and omc tdd-guard alone change: the rules directory `rulesDir` and its files; every tdd-guard*.json under the
+ * state directory <stateRoot>/state (the session file and the legacy file); the session directories <stateRoot>/state/sessions and
+ * <stateRoot>/state/sessions/<id>; the roots themselves (the rules root, the state root, <stateRoot>/state) and every `.omc` directory of any
+ * project (a hook run from a subdirectory outside git reads the rules of its own `.omc`, so the name is what protects them); and any path
+ * with a `.omc/tdd-guard` part. It is also true for a directory above one of these when `what` (the command the scanner found) removes or moves
+ * it, and for a glob that could name one of them. `stateRoot` is the state root of the hook (resolveOmcStateRoot); `rulesDir` is the directory
+ * of the rules (resolveTddRulesRoot + tdd-guard).
  */
-export function isTddStatePath(absolutePath, { rulesDir, stateRoot }) {
+export function isTddStatePath(absolutePath, { rulesDir, stateRoot, what }) {
+  const rulesRoot = dirname(rulesDir);
   const stateDir = join(stateRoot, 'state');
   const sessionsDir = join(stateDir, 'sessions');
-  return within(absolutePath, rulesDir)
-    || within(rulesDir, absolutePath)
-    || within(stateDir, absolutePath)
-    || (within(absolutePath, stateDir) && /^tdd-guard.*\.json$/.test(basename(absolutePath)))
-    || (within(absolutePath, sessionsDir) && relative(sessionsDir, absolutePath).split(sep).length <= 1);
+  if (GLOB_CHARS.test(absolutePath)) return globMayNameGuard(absolutePath, rulesRoot, stateRoot);
+  if (within(absolutePath, rulesDir)) return true;
+  if (within(absolutePath, stateDir) && /^tdd-guard.*\.json$/.test(basename(absolutePath))) return true;
+  if (within(absolutePath, sessionsDir) && relative(sessionsDir, absolutePath).split(sep).length <= 1) return true;
+  if (absolutePath === rulesRoot || absolutePath === stateRoot || absolutePath === stateDir || basename(absolutePath) === '.omc') return true;
+  if (absolutePath.split(sep).some((part, i, parts) => part === '.omc' && parts[i + 1] === 'tdd-guard')) return true;
+  if (what !== undefined && !REMOVING_WHATS.has(what)) return false;
+  return [rulesRoot, rulesDir, stateRoot, stateDir, sessionsDir].some((dir) => dir !== absolutePath && within(dir, absolutePath));
+}
+
+// A glob that could name a guard path: its literal part is inside a `.omc` tree, or it lies above one and its first glob segment can be
+// `.omc` (`*`, `.om?`, `.*`). A bracket or a brace is not modelled, so above a `.omc` it is refused too. The scanner expands no glob.
+function globMayNameGuard(path, rulesRoot, stateRoot) {
+  const parts = path.split(sep);
+  const at = parts.findIndex((part) => GLOB_CHARS.test(part));
+  const base = parts.slice(0, at).join(sep) || sep;
+  if (within(base, rulesRoot) || within(base, stateRoot)) return true;
+  const aboveOmc = [rulesRoot, stateRoot].some((dir) => dir !== base && within(dir, base));
+  return aboveOmc && (/[[{]/.test(parts[at]) || globToRegExp(parts[at]).test('.omc'));
 }
 
 // The rules of the guard: <rules root>/tdd-guard/rules.json (the rules root: resolveTddRulesRoot), read by every decision. A field the file
