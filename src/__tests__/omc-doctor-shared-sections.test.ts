@@ -642,6 +642,9 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\n<pre>\nexample\n</pre>\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global preserve`, err: '' });
+        // The host's CDATA opener is case-insensitive, so a lowercase `<![cdata[` block is still open at the end.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\n<![cdata[\nopen\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         rmSync(path.join(configDir, 'CLAUDE.md'));
         // User content outside the managed block, or a companion with no block, is refused before any mutation.
         writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '# mine\n');
@@ -814,6 +817,23 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         rmSync(path.join(configDir, 'omc.md'));
+        // Each sibling list item is its own block, so backticks from two items cannot pair across the middle one.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- # One `\n- # **Rules** @omc.md\n- # Two `\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A short Setext underline is a block boundary too.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), 'A `\n--\n**Rules** @omc.md `\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A list marker needs whitespace after it, so `-~~~` is prose and not a fence.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '-~~~\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A comment inside a blockquote ends with the quote, so the paragraph after the blank line is live.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '> <!--\n\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // An extensionless import is still inspected for OMC instructions.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@rules\n');
+        writeFileSync(path.join(configDir, 'rules'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'rules'));
         // A line without the container prefix ends the container and its fence; the unprefixed delimiter then opens a new fence.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '> ```\ncode\n```\n\n@omc.md\n');
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');

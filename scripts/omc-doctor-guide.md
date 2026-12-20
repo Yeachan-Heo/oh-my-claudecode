@@ -165,7 +165,7 @@ const stripCode = (text) => {
   const defDestinationRe = /^ {0,3}(?:<[^>\n]*>|[^<\s][^\s]*)[ \t]*$/;
   const defDestinationWithTitleRe = /^ {0,3}(?:<[^>\n]*>|[^<\s][^\s]*)[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))[ \t]*$/;
   const defTitleRe = /^ {0,3}(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))[ \t]*$/;
-  const fenceSource = (line) => line.replace(/^(?: {0,3}(?:>|[*+-]|\d{1,9}[.)])[ \t]?)+/, '');
+  const fenceSource = (line) => line.replace(/^(?: {0,3}(?:>|[*+-](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]?)+/, '');
   const fenceCloser = (line, fence) => {
     if (!fence.container) return line.match(/^ {0,3}(`+|~+)[ \t]*$/);
     const source = fenceSource(line);
@@ -192,7 +192,11 @@ const stripCode = (text) => {
     const marker = line.slice(quote.length).match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
     return `${(quote.match(/>/g) || []).length}:${marker ? marker[1].length : -1}`;
   };
+  const listStartOf = (line) => /^(?: {0,3}>[ \t]?)*(?: {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/.test(line);
+  const headingLine = (line) => /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|-+|=+) *$/.test(line);
+  const containerContinues = (line) => Number(containerKey(line).split(':')[0]) >= lastDepth;
   let lastKey = '';
+  let lastDepth = 0;
   let inParagraph = false;
   let inIndented = false;
   let defLines = 0;
@@ -256,15 +260,18 @@ const stripCode = (text) => {
   };
   for (let line of lines) {
     if (rawTag) {
-      if (new RegExp(`</${rawTag}>`, 'i').test(line)) rawTag = null;
-      continue;
+      if (new RegExp(`</${rawTag}>`, 'i').test(line)) { rawTag = null; continue; }
+      if (containerContinues(line)) continue;
+      rawTag = null;
     }
     if (rawUntil) {
-      const end = rawUntil.exec(line);
-      if (!end) continue;
-      rawUntil = null;
-      line = line.slice(end.index + end[0].length);
-      if (!line) continue;
+      if (containerContinues(line)) {
+        const end = rawUntil.exec(line);
+        if (!end) continue;
+        rawUntil = null;
+        line = line.slice(end.index + end[0].length);
+        if (!line) continue;
+      } else rawUntil = null;
     }
     if (rawBlock) {
       if (/^[ \t]*$/.test(line)) rawBlock = false;
@@ -285,12 +292,18 @@ const stripCode = (text) => {
       defLines = !definition ? 0 : defLines === 2 && !defDestinationWithTitleRe.test(line) ? 1 : 0;
       if (definition) continue;
     }
-    // An inline-code span cannot continue across a blank line, a heading, a thematic break, or a new container.
-    const blockLine = /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|=+) *$/.test(line);
+    // An inline-code span cannot continue across a blank line, a heading, a thematic break, a Setext underline, or a new container or list item.
+    const blockLine = headingLine(line);
     const key = containerKey(line);
-    if (!/^[ \t]*$/.test(line) && key != lastKey) code = 0;
-    if (!/^[ \t]*$/.test(line)) lastKey = key;
-    if (code && (/^[ \t]*$/.test(line) || blockLine)) code = 0;
+    const depth = Number(key.split(':')[0]);
+    const newItem = listStartOf(line);
+    if (!/^[ \t]*$/.test(line)) {
+      if (depth < lastDepth) { comment = false; code = 0; }
+      else if (key != lastKey) code = 0;
+      lastDepth = depth;
+      lastKey = key;
+    }
+    if (code && (/^[ \t]*$/.test(line) || blockLine || newItem)) code = 0;
     // A fenced code block interrupts a paragraph, so its opener is read before an open inline-code span suppresses blocks.
     const fenceLine = fenceSource(line);
     const open = fenceLine.match(/^ {0,3}(`{3,}|~{3,})/);
@@ -327,7 +340,7 @@ const stripCode = (text) => {
       line = line.slice(end + 2);
       if (!line) continue;
     }
-    const cdata = !comment && line.match(/^ {0,3}<!\[CDATA\[/);
+    const cdata = !comment && line.match(/^ {0,3}<!\[CDATA\[/i);
     if (cdata) {
       inParagraph = false;
       code = 0;
@@ -337,7 +350,7 @@ const stripCode = (text) => {
       line = line.slice(end + 3);
       if (!line) continue;
     }
-    const decl = !comment && line.match(/^ {0,3}<![A-Z]/);
+    const decl = !comment && line.match(/^ {0,3}<![A-Z]/i);
     if (decl) {
       inParagraph = false;
       code = 0;
@@ -420,8 +433,8 @@ const stripCode = (text) => {
   for (const line of active) {
     if (/^[ \t]*$/.test(line)) { flushBlock(); lastKey = ''; continue; }
     const key = containerKey(line);
-    if (key != lastKey) { flushBlock(); lastKey = key; }
-    if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|=+) *$/.test(line)) {
+    if (key != lastKey || listStartOf(line)) { flushBlock(); lastKey = key; }
+    if (headingLine(line)) {
       flushBlock();
       blocks.push(line);
       continue;
@@ -489,7 +502,6 @@ while (queue.length) {
       }
       refuse(IMPORT_REFUSAL);
     }
-    if (!/\.(?:md|markdown|txt)$/i.test(resolvedTarget)) continue;
     queue.push({ file: targetPath, depth: item.depth + 1 });
   }
 }
