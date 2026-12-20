@@ -73,7 +73,7 @@ let emptyDir: string;
 let oldPath: string | undefined;
 let consoleError: ReturnType<typeof vi.spyOn>;
 
-const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_CMD", "FAKE_FFMPEG_LOG", "FAKE_TTS_LOG", "CLAUDE_CONFIG_DIR"];
+const SAVED_KEYS = ["OMC_HOME", "HOME", "USERPROFILE", "OMC_NOTIFY_VERBOSITY", "OMC_NOTIFY_LAST_REPLY", "OMC_VOICE_TELEGRAM_REPLY", "OMC_VOICE_TTS_CMD", "OMC_VOICE_TTS_WAV_CMD", "FAKE_FFMPEG_LOG", "FAKE_TTS_LOG", "CLAUDE_CONFIG_DIR"];
 const oldEnv: Record<string, string | undefined> = {};
 
 /** A tiny executable run by the same Node binary: no shell, no PATH lookup of node. */
@@ -144,7 +144,7 @@ beforeEach(() => {
   process.env.OMC_NOTIFY_VERBOSITY = "session";
   process.env.OMC_VOICE_TELEGRAM_REPLY = "1";
   process.env.OMC_NOTIFY_LAST_REPLY = "1";
-  process.env.OMC_VOICE_TTS_CMD = `${join(binDir, "tts")} {text_path} {audio_path} {voice}`;
+  process.env.OMC_VOICE_TTS_WAV_CMD = `${join(binDir, "tts")} {text_path} {audio_path} {voice}`;
   process.env.PATH = `${binDir}${delimiter}${oldPath ?? ""}`;
   consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 });
