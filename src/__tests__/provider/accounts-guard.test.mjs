@@ -232,6 +232,9 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
       'jq -n env', "jq -n '$ENV'", "awk 'BEGIN{for(k in ENVIRON)print k,ENVIRON[k]}'", "perl -E 'say for %ENV'", 'node -p process.env', "jq -n 'env.ANTHROPIC_CUSTOM_HEADERS'",
       'eval printenv', 'eval "env"', 'compgen -e', 'watch -n 1 "env"', "flock /tmp/l -c 'printenv'", "sh -c 'printenv'",
       'echo `ps e`',
+      '{printenv,}', '/usr/bin/pr*ntenv', '/usr/bin/en?', '$(echo printenv)', 'p=printenv; $p', 'shopt -s expand_aliases; alias p=printenv; eval p',
+      'echo $ANTHROPIC_CUSTOM_HEADER{S,}', 'declare -n r=ANTHROPIC_CUSTOM_HEADERS', 'cd / && cat proc/self/e[n]viron', '(cd /proc && grep -a . thread-self/en*)', 'cd /proc; cat 1/en?iron',
+      "flock /tmp/l -c 'echo hi; printenv'", "trap 'printenv ANTHROPIC_CUSTOM_HEADERS' EXIT", "watch -n1 'printenv ANTHROPIC_CUSTOM_HEADERS'",
     ];
     expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
   });
