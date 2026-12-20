@@ -55,6 +55,7 @@ interface PngSpec {
   height: number;
   colorType: number;
   bitDepth?: number;
+  interlace?: number;
   pixel: (x: number, y: number) => number[];
   filters?: (y: number) => number;
 }
@@ -80,6 +81,7 @@ function makePng(spec: PngSpec): Buffer {
   header.writeUInt32BE(spec.height, 4);
   header[8] = spec.bitDepth ?? 8;
   header[9] = spec.colorType;
+  header[12] = spec.interlace ?? 0;
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     chunk('IHDR', header),
@@ -132,6 +134,69 @@ describe('visual-qa image-diff', () => {
     const report = JSON.parse(result.stdout);
     expect(report).toMatchObject({ dimensionsMatch: true, diffPixels: 3, diffRatio: 3 / 16 });
     expect(report.hotspots[0]).toEqual({ cell: 0, diffPixels: 1 });
+  });
+
+  it('orders hotspots by differing pixels, not by cell, and keeps at most five', () => {
+    const a = write('hot-a.png', makePng({ width: 16, height: 16, colorType: 6, pixel: gradient }));
+    const changed = (points: Array<[number, number]>) =>
+      write(
+        `hot-${points.length}.png`,
+        makePng({
+          width: 16,
+          height: 16,
+          colorType: 6,
+          pixel: (x, y) => {
+            const p = gradient(x, y);
+            if (points.some(([px, py]) => px === x && py === y)) p[0] = (p[0] + 10) & 255;
+            return p;
+          },
+        })
+      );
+    // Cell 0 has one differing pixel; cell 36 has three, so it must come first.
+    const first = run(['image-diff', a, changed([[0, 0], [8, 8], [9, 8], [8, 9]]), '--json']);
+    expect(JSON.parse(first.stdout).hotspots).toEqual([
+      { cell: 36, diffPixels: 3 },
+      { cell: 0, diffPixels: 1 },
+    ]);
+    // Six differing cells in one row: the report keeps the five first ones.
+    const capped = run(['image-diff', a, changed([[0, 0], [2, 0], [4, 0], [6, 0], [8, 0], [10, 0]]), '--json']);
+    const report = JSON.parse(capped.stdout);
+    expect(report.diffPixels).toBe(6);
+    expect(report.hotspots).toHaveLength(5);
+  });
+
+  it('rejects a PNG whose IDAT chunk fails its CRC', () => {
+    const png = makePng({ width: 4, height: 4, colorType: 6, pixel: gradient });
+    png[41] ^= 0xff; // first byte of the IDAT data: the IHDR chunk ends at byte 33, IDAT data starts at 41
+    const file = write('crc.png', png);
+    const result = run(['image-diff', file, file]);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('CRC mismatch in IDAT');
+  });
+
+  it('rejects a PNG truncated inside its IDAT chunk', () => {
+    const png = makePng({ width: 4, height: 4, colorType: 6, pixel: gradient });
+    const file = write('truncated.png', png.subarray(0, 46));
+    const result = run(['image-diff', file, file]);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('truncated IDAT chunk');
+  });
+
+  it('rejects an interlaced PNG by name', () => {
+    const file = write('interlaced.png', makePng({ width: 4, height: 4, colorType: 6, interlace: 1, pixel: gradient }));
+    const result = run(['image-diff', file, file]);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('interlaced PNG is not supported');
+  });
+
+  it('rejects a palette PNG (colour type 3) by name', () => {
+    const png = Buffer.from(makePng({ width: 2, height: 2, colorType: 2, pixel: () => [1, 2, 3] }));
+    png[25] = 3; // colour type byte: IHDR data starts at 16, colour type is its ninth byte
+    png.writeUInt32BE(crc32(png.subarray(12, 29)), 29);
+    const file = write('palette.png', png);
+    const result = run(['image-diff', file, file]);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('unsupported PNG colour type 3');
   });
 
   it('exits 0 with zero differing pixels for identical images', () => {
@@ -219,6 +284,27 @@ describe('visual-qa tui-check', () => {
     const narrow = run(['tui-check', file, '--cols', '9', '--json']);
     expect(narrow.code).toBe(1);
     expect(JSON.parse(narrow.stdout)).toEqual({ findings: [{ line: 1, rule: 'overflow' }] });
+  });
+
+  it('reports only the line whose right border left the frame, not the rows after it', () => {
+    const file = write('cascade.txt', ['┌────┐', '│ ab │', '│ ab│', '│ ab │', '└────┘', ''].join('\n'));
+    expect(JSON.parse(run(['tui-check', file, '--json']).stdout)).toEqual({
+      findings: [{ line: 3, rule: 'border-misaligned' }],
+    });
+  });
+
+  it('flags a bad framed row that comes right after the top border', () => {
+    const file = write('top-bad.txt', ['┌────┐', '│ ab│', '│ ab │', '│ ab │', '└────┘', ''].join('\n'));
+    expect(JSON.parse(run(['tui-check', file, '--json']).stdout)).toEqual({
+      findings: [{ line: 2, rule: 'border-misaligned' }],
+    });
+  });
+
+  it('counts combining kana marks and variation selectors as zero columns', () => {
+    const file = write('zero-width.txt', ['│ か\u3099 │', '│ \u{1F600}\uFE0F │', ''].join('\n'));
+    const result = run(['tui-check', file, '--cols', '6', '--json']);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ findings: [] });
   });
 
   it('flags U+FFFD replacement characters', () => {

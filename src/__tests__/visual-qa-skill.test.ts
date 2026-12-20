@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import Ajv2020 from 'ajv/dist/2020';
 
 const SKILL_DIR = join(process.cwd(), 'skills', 'visual-qa');
 const read = (...parts: string[]): string => readFileSync(join(SKILL_DIR, ...parts), 'utf-8');
@@ -42,10 +43,36 @@ describe('visual-qa skill contract', () => {
     for (const letter of 'ABCDEF') expect(mentionsId(passB, `${letter}1`), `pass B ${letter}`).toBe(true);
   });
 
+  it('keeps pass A to items G to J and puts the DESIGN.md rule in pass B', () => {
+    expect(passA).not.toMatch(/\b[A-F][1-9]\b/);
+    expect(passA).not.toContain('F and B');
+    expect(passB).toContain('DESIGN.md');
+    expect(passB).toContain('blocked_capability');
+  });
+
   it('keeps the verdict schema parseable with its assessment and tag values', () => {
     const schema = JSON.parse(read('references', 'verdict-schema.json'));
     expect(schema.properties.assessment.enum).toEqual(['GOOD', 'NEEDS WORK', 'NEEDS HUMAN REVIEW']);
     expect(schema.properties.findings.items.properties.tag.enum).toEqual(['product', 'evidence']);
+  });
+
+  it('enforces the evidence rules: a capture for PASS and FAIL, a reason for UNVERIFIED and N/A, no FAIL under GOOD', () => {
+    const validate = new Ajv2020({ allErrors: true }).compile(JSON.parse(read('references', 'verdict-schema.json')));
+    const verdict = (checklist: unknown[], assessment = 'NEEDS WORK') => ({ assessment, checklist, findings: [] });
+
+    expect(
+      validate(
+        verdict([
+          { id: 'A1', status: 'PASS', screenshot: 'before.png' },
+          { id: 'B1', status: 'UNVERIFIED', reason: 'blocked_capability' },
+          { id: 'C1', status: 'N/A', reason: 'element_absent' },
+        ]),
+      ),
+    ).toBe(true);
+    expect(validate(verdict([{ id: 'A1', status: 'PASS' }]))).toBe(false);
+    expect(validate(verdict([{ id: 'B1', status: 'UNVERIFIED' }]))).toBe(false);
+    expect(validate(verdict([{ id: 'C1', status: 'N/A' }]))).toBe(false);
+    expect(validate(verdict([{ id: 'A1', status: 'FAIL', screenshot: 'a.png' }], 'GOOD'))).toBe(false);
   });
 });
 
@@ -54,5 +81,11 @@ describe('visual-qa pointers', () => {
     const playbook = readFileSync(join(process.cwd(), 'skills', 'map', 'playbooks', 'visual-parity.md'), 'utf-8');
     expect(playbook).toContain('visual-qa.mjs image-diff');
     expect(playbook).toContain('diffPixels: 0');
+    expect(playbook).not.toContain('skill-bodies');
+  });
+
+  it('uses the skill directory variable in the commands, not the {skill_dir} placeholder', () => {
+    expect(skill).toContain('node "${CLAUDE_SKILL_DIR}/scripts/visual-qa.mjs image-diff');
+    expect(skill).not.toContain('{skill_dir}');
   });
 });
