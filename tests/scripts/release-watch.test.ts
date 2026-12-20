@@ -214,6 +214,23 @@ describe('start', () => {
     expect(second.stderr).toContain('already exists');
   });
 
+  it('accepts a shorter --window-hours and records the completion deadline', () => {
+    fakeGh({});
+    const r = runScript(['start', '--repo', 'o/r', '--tag', TAG, '--window-hours', '6']);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as { started_at: string; window_open_until: string };
+    expect(out.window_open_until).toBe(new Date(Date.parse(out.started_at) + 6 * HOUR_MS).toISOString());
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8'))).toMatchObject({ window_hours: 6 });
+  });
+
+  it.each(['0', '25', '1.5', 'abc'])('rejects invalid --window-hours %s and writes no state', (value) => {
+    fakeGh({});
+    const r = runScript(['start', '--repo', 'o/r', '--tag', TAG, '--window-hours', value]);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('--window-hours');
+    expect(existsSync(statePathOf(TAG))).toBe(false);
+  });
+
   it('refuses a package with a tag that is not a semver version, and malformed options', () => {
     expect(runScript(['start', '--repo', 'o/r', '--tag', 'release-1', '--package', 'example-pkg']).status).toBe(2);
     expect(runScript(['start', '--repo', 'o/r', '--tag', TAG, '--probe-json', '"not-an-array"']).status).toBe(2);
@@ -253,6 +270,24 @@ describe.skipIf(!POSIX)('sweep', () => {
     const log = readFileSync(join(work, 'gh.log'), 'utf8');
     expect(log).toContain('api --paginate --slurp repos/o/r/actions/runs?head_sha=' + SHA);
     expect(log).toContain('per_page=100');
+  });
+
+  it('keeps a six-hour window open before its boundary and finishes it after', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ window_hours: 6, started_at: hoursAgo(5), last_delay_seconds: 1800 });
+
+    const beforeRun = runScript(['sweep', TAG]);
+    expect(beforeRun.status, beforeRun.stderr).toBe(0);
+    const before = JSON.parse(beforeRun.stdout) as SweepOutput;
+    expect(before.done).toBe(false);
+    expect(before.next_check_at).not.toBeNull();
+    expect(before.next_delay_seconds).toBeGreaterThan(0);
+
+    writeState({ window_hours: 6, started_at: hoursAgo(7), last_delay_seconds: 7200 });
+    const afterRun = runScript(['sweep', TAG]);
+    expect(afterRun.status, afterRun.stderr).toBe(0);
+    const after = JSON.parse(afterRun.stdout) as SweepOutput;
+    expect(after).toMatchObject({ done: true, next_check_at: null, next_delay_seconds: 0 });
   });
 
   it('keeps watches of the same tag in two repositories separate and selects one with --repo', () => {

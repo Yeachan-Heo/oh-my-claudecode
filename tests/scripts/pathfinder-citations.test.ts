@@ -128,6 +128,26 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('accepts numeric Mermaid node identifiers when every node is cited', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  1["Start<br/>src/a.ts:3"] --> 2["Next<br/>src/a.ts:10-10"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it('counts differently spelled paths to the same line as one duplication location', () => {
+    writeArtifacts({
+      duplication: '# Duplication\n\n### Config readers\n\n- `src/a.ts:1` reads the config\n- `./src/a.ts:1` reads the config again\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(1);
+    expect(report.problems).toContainEqual(
+      expect.objectContaining({ file: '02-duplication-report.md', kind: 'duplication-needs-two' }),
+    );
+  });
+
   it.each(['src/app/[slug]/page.tsx', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts'])(
     'accepts a citation containing route or leading-dot path segments: %s',
     (routePath) => {
@@ -188,6 +208,14 @@ describe('pathfinder check-citations.mjs', () => {
       name: 'a Mermaid header sharing a line with an uncited node definition',
       overrides: {
         flowchart: '```mermaid\nflowchart TD; A["Start<br/>src/a.ts:3"] --> B["Uncited"]\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'numeric Mermaid node identifiers with an uncited node',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  1["Start<br/>src/a.ts:3"] --> 2["Uncited"]\n```\n',
       },
       file: join('01-flowcharts', 'main.md'),
       kind: 'node-no-citation',

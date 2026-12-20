@@ -23,8 +23,8 @@ const FENCE = /^\s*```/;
 const HEADING = /^#{1,3}\s/;
 const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)\b/;
 // `ID["label"]`, `ID[label]`, `ID("label")`, `ID(label)`, `ID{label}` and quoted variants.
-const NODE_DEF = /([A-Za-z_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\})/g;
-const NODE_ID = /^[A-Za-z_][\w-]*$/;
+const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\})/g;
+const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
 const ARROW = /-\.->|-\.-|==>|-->|---|==|--|&/;
 
 function usage() {
@@ -62,6 +62,10 @@ function countLines(text) {
   if (text === '') return 0;
   const n = text.split('\n').length;
   return text.endsWith('\n') ? n - 1 : n;
+}
+
+function canonicalCitationPath(root, citationPath) {
+  return relative(root, resolve(root, citationPath)).split(sep).join('/');
 }
 
 function citations(text) {
@@ -187,7 +191,7 @@ function checkFlowchartLabels(file, lines, problems) {
   if (block !== null) closeMermaidBlock(file, block, problems);
 }
 
-function checkDuplicationSections(file, lines, problems) {
+function checkDuplicationSections(file, lines, problems, ctx) {
   let heading = null;
   let keys = new Set();
   const flush = () => {
@@ -201,13 +205,15 @@ function checkDuplicationSections(file, lines, problems) {
     }
     if (!inFence && HEADING.test(text)) {
       flush();
-      heading = null;
+      heading = index + 1;
       keys = new Set();
-      if (text.startsWith('###')) heading = index + 1;
+      if (!text.startsWith('###')) heading = null;
       return;
     }
     if (heading === null) return;
-    for (const match of citations(text)) keys.add(`${match[1]}:${match[2]}-${match[3] ?? match[2]}`);
+    for (const match of citations(text)) {
+      keys.add(`${canonicalCitationPath(ctx.root, match[1])}:${match[2]}-${match[3] ?? match[2]}`);
+    }
   });
   flush();
 }
@@ -245,7 +251,7 @@ function main(argv) {
       if (!lines.some((text) => MERMAID_OPEN.test(text))) problems.push({ file, line: 0, kind: 'no-flowchart' });
       checkFlowchartLabels(file, lines, problems);
     }
-    if (file === '02-duplication-report.md') checkDuplicationSections(file, lines, problems);
+    if (file === '02-duplication-report.md') checkDuplicationSections(file, lines, problems, ctx);
   }
 
   const ok = problems.length === 0;
