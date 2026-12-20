@@ -487,16 +487,17 @@ const programDenial = (text) => {
 // processes. The executor rules (launch, stop, git, paths, supervision) do not apply to a session that the user or the lead runs.
 const CREDENTIAL_MESSAGE = 'reading credential files and the environment of a process (the login of the host, copies of the session settings, provider key and profile files, /proc/*/environ); instead ask the user for the value you need';
 // The environment rule of an account session. A command that prints the environment is refused where it is run: env with no command after its options and
-// assignments, printenv, export or declare with -p or no name, set with no argument, and the PowerShell forms (Get-Variable, GetEnvironmentVariable, Env:).
+// assignments or with a command that prints, printenv, export or declare with -p or no name, set with no argument, and the PowerShell forms (Get-Variable, GetEnvironmentVariable, Env:).
 // A token variable is refused by its reference ($ANTHROPIC_CUSTOM_HEADERS, ${ANTHROPIC_AUTH_TOKEN}, %ANTHROPIC_API_KEY%), and an indirect expansion ${!x} and a glob in /proc
 // by their text. The command word is read at its position (the first word of a statement that is no assignment, shell word, shell, wrapper, option or duration),
 // so a word in a message or an argument (git commit -m "set up CI", kubectl set image, grep -r anthropic) is no hit.
-const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the session (env with no command, printenv, export or declare with -p or no name, set with no argument, Env:) or names a token variable (ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY); instead name the one value you need, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), or read a file with the Read and Grep tools';
+const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the session (env with no command or with a printing command, printenv, export or declare with -p or no name, set with no argument, Env:) or names a token variable (ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY); instead name the one value you need, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), or read a file with the Read and Grep tools';
 const CREDENTIAL_ENV_TEXT = [/\$\{?ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|%ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|\$env:ANTHROPIC_/i, /\/proc\/[^\s;|&]*[*?[{]/];
 const CREDENTIAL_ENV_PRINTERS = new Set(['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'get-variable', 'getenvironmentvariable', 'getenvironmentvariables']);
 const isAssignment = (w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
 // The printing forms: env prints when no command follows its options and assignments (-u, -C and --unset, --chdir take an argument, which is no command; -S takes
-// the command line itself); export, declare and typeset print with -p or with no name; set prints with no argument.
+// the command line itself), and when the command it runs prints (env printenv, env -i printenv, env -- printenv); export, declare and typeset print with -p or with
+// no name; set prints with no argument.
 const ENV_OPTIONS_WITH_ARGUMENT = new Set(['-u', '--unset', '-C', '--chdir']);
 const printsEnvironment = (name, args) => {
   if (name === 'env') {
@@ -504,7 +505,7 @@ const printsEnvironment = (name, args) => {
       const w = args[k];
       if (w === '-S' || w === '--split-string') return args[k + 1] !== undefined && credentialEnvHit(args[k + 1]) !== null;
       if (ENV_OPTIONS_WITH_ARGUMENT.has(w)) { k++; continue; }
-      if (!(w.startsWith('-') || isAssignment(w))) return false;
+      if (!(w.startsWith('-') || isAssignment(w))) return statementPrints(args.slice(k).join(' ')); // a command follows: env prints when that command prints
     }
     return true;
   }
