@@ -645,6 +645,73 @@ describe('session friction report', () => {
       expect(session.hygiene).toMatchObject({ toolResults: 5, immaterialResults: 3, immaterialDensity: 0.6 });
     });
 
+    it('counts an ok result as immaterial when a parallel result in the same record failed', async () => {
+      writeTranscript([
+        userRecord([
+          { type: 'tool_result', tool_use_id: 'a', content: 'ok' },
+          { type: 'tool_result', tool_use_id: 'b', content: 'ok' },
+          { type: 'tool_result', tool_use_id: 'c', is_error: true, content: 'no' },
+        ]),
+      ]);
+
+      const session = await sessionOf();
+      expect(session.hygiene).toMatchObject({ toolResults: 3, immaterialResults: 2 });
+    });
+
+    it('does not print a secret of a repeated command', async () => {
+      const command = "curl -H 'Authorization: Bearer ghp_0123456789abcdefghijklmnopqrstuvwxyz' https://example.invalid/x";
+      writeTranscript(Array.from({ length: 3 }, (_, i) => assistant([{ type: 'tool_use', id: `s${i}`, name: 'Bash', input: { command } }])));
+
+      const session = await sessionOf();
+      const labels = session.hygiene?.repeatedActionLabels ?? [];
+      expect(labels.map((entry) => entry.count)).toEqual([3]);
+      expect(labels[0].label).not.toContain('ghp_');
+    });
+
+    it('keeps two long commands with the same 60-character prefix apart', async () => {
+      const prefix = `cd /srv/${'x'.repeat(60)} && `;
+      writeTranscript([
+        ...Array.from({ length: 3 }, (_, i) => assistant([{ type: 'tool_use', id: `a${i}`, name: 'Bash', input: { command: `${prefix}npm test` } }])),
+        ...Array.from({ length: 3 }, (_, i) => assistant([{ type: 'tool_use', id: `b${i}`, name: 'Bash', input: { command: `${prefix}rm -rf dist` } }])),
+      ]);
+
+      const session = await sessionOf();
+      expect(session.hygiene?.repeatedActionLabels.map((entry) => entry.count)).toEqual([3, 3]);
+    });
+
+    it('does not report repeated edits of one file as a repeated action', async () => {
+      writeTranscript(Array.from({ length: 3 }, (_, i) => assistant([{ type: 'tool_use', id: `e${i}`, name: 'Edit', input: { file_path: '/repo/src/a.ts', old_string: 'a', new_string: `b${i}` } }])));
+
+      const session = await sessionOf();
+      expect(session.hygiene?.repeatedActionLabels).toEqual([]);
+    });
+
+    it('keys a repeated search by its path as well as its pattern', async () => {
+      writeTranscript(Array.from({ length: 3 }, (_, i) => assistant([{ type: 'tool_use', id: `g${i}`, name: 'Grep', input: { pattern: 'TODO', path: `/repo/pkg${i}` } }])));
+
+      const session = await sessionOf();
+      expect(session.hygiene?.repeatedActionLabels).toEqual([]);
+    });
+
+    it('counts a tool use that repeats on a second line once, and a tool use without an id apart', async () => {
+      const uses = assistant([
+        { type: 'tool_use', id: 'r0', name: 'Read', input: { file_path: '0.ts' } },
+        { type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: '1.ts' } },
+      ]);
+      writeTranscript([
+        uses,
+        uses,
+        assistant([{ type: 'tool_use', name: 'Read', input: { file_path: '2.ts' } }]),
+        userRecord([
+          { type: 'tool_result', tool_use_id: 'r0', content: 'contents of r0, long enough to be material' },
+          { type: 'tool_result', tool_use_id: 'r1', content: 'contents of r1, long enough to be material' },
+        ]),
+      ]);
+
+      const session = await sessionOf();
+      expect(session.hygiene).toMatchObject({ toolUses: 2, toolUsesWithoutId: 1, toolUsesWithResult: 2, attributionCoverage: 1 });
+    });
+
     it('is absent unless the option or OMC_FRICTION_HYGIENE=1 turns it on', async () => {
       writeTranscript([lineOf(userEntry, 100)]);
 
