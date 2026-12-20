@@ -53,6 +53,7 @@ import { isHerdrPaneId, resolveTeamMultiplexer } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
 import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
 import {
+  loadAllMappings,
   lookupByMessageId,
   lookupBySessionId,
   lockRegistryIfEmpty,
@@ -108,9 +109,25 @@ import {
 } from "./feishu.js";
 import {
   validateSlackMessage,
+  replySlackThread,
   SlackConnectionStateTracker,
   type SlackValidationResult,
 } from "./slack-socket.js";
+import {
+  chatSessionsEnabled,
+  chatTasksPath,
+  findChatTaskRecord,
+  readChatTasks,
+  selectedChatTask,
+  type ChatTaskKey,
+} from "./chat-tasks.js";
+import {
+  launchChatTask,
+  parseSessionCommand,
+  runSessionCommand,
+  type SessionCommand,
+  type SessionCommandDeps,
+} from "./chat-session-commands.js";
 
 // ESM compatibility: __filename is not available in ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -638,10 +655,29 @@ export async function deliverRoutedMessages(
 ): Promise<void> {
   if (!routing) return;
   for (const batch of routing.batcher.flush()) {
-    const { route, paneId } = batch.match;
+    const { route } = batch.match;
+    const [first] = batch.messages;
+
+    const command = chatSessionsEnabled() ? parseSessionCommand(batch.text) : null;
+    if (command) {
+      await runChatCommand(config, first, command);
+      continue;
+    }
+
+    // With named tasks, a message without a reply goes to the selected task. Without a selection it goes to the
+    // pane the route names. An unreadable task file stops the delivery rather than sending to the wrong pane.
+    let paneId: string;
+    try {
+      paneId = selectedTaskPane(first) ?? batch.match.paneId;
+    } catch (error) {
+      state.errors++;
+      log(`WARN: Chat tasks unreadable, routed message not delivered: ${errorText(error)}`);
+      continue;
+    }
+
     for (const text of routing.activation.consider(batch.match, batch.messages)) {
       if (!rateLimiter.canProceed()) {
-        log(`WARN: Rate limit exceeded, dropping routed message ${batch.messages[0].messageId}`);
+        log(`WARN: Rate limit exceeded, dropping routed message ${first.messageId}`);
         state.errors++;
         continue;
       }
@@ -651,10 +687,74 @@ export async function deliverRoutedMessages(
       });
       if (success) {
         state.messagesInjected++;
-        setImmediate(() => nameSessionPane(paneId, batch.text));
+        if (paneId === batch.match.paneId) setImmediate(() => nameSessionPane(paneId, batch.text));
       } else {
         state.errors++;
       }
+    }
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function taskKey(message: InboundMessage): ChatTaskKey {
+  return { channel: message.platform, chatId: message.chat, senderId: message.senderId };
+}
+
+/** The pane of the sender's selected task in this chat, when named chat tasks are on and one is selected. */
+function selectedTaskPane(message: InboundMessage): string | undefined {
+  if (!chatSessionsEnabled()) return undefined;
+  return selectedChatTask(findChatTaskRecord(readChatTasks(), taskKey(message)))?.paneId;
+}
+
+/** The deps that run a chat command against the registry, the tmux panes and the approval gates. */
+function sessionCommandDeps(): SessionCommandDeps {
+  return {
+    storePath: chatTasksPath(),
+    launch: launchChatTask,
+    interrupt: sendInterruptToPane,
+    sessionIdOfPane: (paneId) => loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === paneId)?.sessionId,
+    pendingApproval: (paneId) =>
+      loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === paneId && mapping.approvalRef !== undefined)
+        ?.approvalRef ?? null,
+    decide: (ref, decision, channel) => handleApprovalReply(ref, decision, channel),
+  };
+}
+
+/** Runs a /session, /sessions, /approve or /deny command and sends its reply to the chat it came from. */
+async function runChatCommand(
+  config: ReplyListenerDaemonConfig,
+  message: InboundMessage,
+  command: SessionCommand,
+): Promise<void> {
+  const reply = await runSessionCommand(command, taskKey(message), sessionCommandDeps());
+  log(`Chat command ${command.kind} handled for ${message.platform} sender ${message.senderId}`);
+  await sendChatCommandReply(config, message, reply);
+}
+
+/** Sends a command reply as a reply to the command message, on the platform the command came from (non-critical). */
+async function sendChatCommandReply(
+  config: ReplyListenerDaemonConfig,
+  message: InboundMessage,
+  text: string,
+): Promise<void> {
+  if (message.platform === "telegram") {
+    if (!config.telegramBotToken) return;
+    await replyToTelegramMessage(config, {
+      chat_id: message.chat,
+      text,
+      reply_to_message_id: Number(message.messageId),
+    });
+  } else if (message.platform === "discord-bot") {
+    if (!config.discordBotToken) return;
+    await replyToDiscordMessage(config, message.chat, message.messageId, text);
+  } else if (config.slackBotToken) {
+    try {
+      await replySlackThread(config.slackBotToken, message.chat, message.thread ?? message.messageId, text);
+    } catch (e) {
+      log(`WARN: Failed to send Slack reply: ${e}`);
     }
   }
 }
@@ -1170,7 +1270,7 @@ function enqueueInjection(payload: IngressPayload): void {
 /** Confirmation reaction and channel notice after a Discord reply was injected (non-critical). */
 async function acknowledgeDiscordInjection(
   config: ReplyListenerDaemonConfig,
-  msg: { id: string },
+  msg: { id: string; content: string },
 ): Promise<void> {
   // Send confirmation reaction (non-critical)
   try {
@@ -1201,7 +1301,7 @@ async function acknowledgeDiscordInjection(
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          content: `${mentionPrefix}Injected into Claude Code session.`,
+          content: `${mentionPrefix}${replyConfirmationText(msg.content)}`,
           message_reference: { message_id: msg.id },
           allowed_mentions: feedbackAllowedMentions,
         }),
@@ -1213,17 +1313,13 @@ async function acknowledgeDiscordInjection(
   }
 }
 
-/** Confirmation reply to a Telegram message after its reply was injected (non-critical). */
-async function acknowledgeTelegramInjection(
+/** Sends one plain reply to a Telegram message (non-critical). */
+async function replyToTelegramMessage(
   config: ReplyListenerDaemonConfig,
-  messageId: number,
+  reply: { chat_id: string | undefined; text: string; reply_to_message_id: number },
 ): Promise<void> {
   try {
-    const replyBody = JSON.stringify({
-      chat_id: config.telegramChatId,
-      text: "Injected into Claude Code session.",
-      reply_to_message_id: messageId,
-    });
+    const replyBody = JSON.stringify(reply);
 
     await new Promise<void>((resolve) => {
       const replyReq = httpsRequest(
@@ -1258,6 +1354,45 @@ async function acknowledgeTelegramInjection(
   }
 }
 
+/** Confirmation reply to a Telegram message after its reply was injected (non-critical). */
+async function acknowledgeTelegramInjection(
+  config: ReplyListenerDaemonConfig,
+  messageId: number,
+  text: string,
+): Promise<void> {
+  await replyToTelegramMessage(config, {
+    chat_id: config.telegramChatId,
+    text: replyConfirmationText(text),
+    reply_to_message_id: messageId,
+  });
+}
+
+/** Plain reply to one Discord message in one channel (non-critical). */
+async function replyToDiscordMessage(
+  config: ReplyListenerDaemonConfig,
+  channelId: string,
+  messageId: string,
+  body: string,
+): Promise<void> {
+  try {
+    await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bot ${config.discordBotToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        content: body,
+        message_reference: { message_id: messageId },
+        allowed_mentions: { parse: [] as string[] },
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch (e) {
+    log(`WARN: Failed to send Discord reply: ${e}`);
+  }
+}
+
 /** Confirmation reaction on a Slack message after its reply was injected (non-critical). */
 async function acknowledgeSlackInjection(
   botToken: string,
@@ -1277,9 +1412,9 @@ async function acknowledgeIngress(
   payload: IngressPayload,
 ): Promise<void> {
   if (payload.platform === "discord") {
-    await acknowledgeDiscordInjection(config, { id: payload.messageRef });
+    await acknowledgeDiscordInjection(config, { id: payload.messageRef, content: payload.text });
   } else if (payload.platform === "telegram") {
-    await acknowledgeTelegramInjection(config, Number(payload.messageRef));
+    await acknowledgeTelegramInjection(config, Number(payload.messageRef), payload.text);
   } else if (config.slackBotToken && config.slackChannelId) {
     await acknowledgeSlackInjection(
       config.slackBotToken,
@@ -1788,7 +1923,7 @@ export async function pollTelegram(
       );
       if (success) {
         state.messagesInjected++;
-        await acknowledgeTelegramInjection(config, msg.message_id);
+        await acknowledgeTelegramInjection(config, msg.message_id, text);
       } else {
         state.errors++;
       }

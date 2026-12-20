@@ -7,6 +7,7 @@
  */
 
 import { request as httpsRequest, type RequestOptions } from "https";
+import { chatSessionsEnabled, taskSourceLabel, type ChatTaskChannel } from "./chat-tasks.js";
 import { connect as netConnect } from "net";
 import { connect as tlsConnect } from "tls";
 import { createReadStream, statSync } from "fs";
@@ -386,6 +387,19 @@ export async function sendDiscord(
 }
 
 /**
+ * Puts the task name in front of a result when the sender has several named tasks in that chat (OMC_CHAT_SESSIONS=1).
+ */
+function withTaskLabel(
+  message: string,
+  channel: ChatTaskChannel,
+  chatId: string | undefined,
+  paneId: string | undefined,
+): string {
+  if (!chatSessionsEnabled() || chatId === undefined) return message;
+  return `${taskSourceLabel(channel, chatId, paneId)}${message}`;
+}
+
+/**
  * Send notification via Discord Bot API (token + channel ID).
  * Bot token and channel ID should be resolved in config layer.
  */
@@ -410,7 +424,7 @@ export async function sendDiscordBot(
 
   try {
     const { content, allowed_mentions } = composeDiscordContent(
-      payload.message,
+      withTaskLabel(payload.message, "discord-bot", channelId, payload.tmuxPaneId),
       config.mention,
     );
     const url = `https://discord.com/api/v10/channels/${channelId}/messages`;
@@ -474,7 +488,7 @@ export async function sendTelegram(
   try {
     const body = JSON.stringify({
       chat_id: config.chatId,
-      text: payload.message,
+      text: withTaskLabel(payload.message, "telegram", config.chatId, payload.tmuxPaneId),
       parse_mode: config.parseMode || "Markdown",
     });
 
@@ -776,7 +790,7 @@ export async function sendSlackBot(
   }
 
   try {
-    const text = composeSlackText(payload.message, config.mention);
+    const text = composeSlackText(withTaskLabel(payload.message, "slack-bot", channelId, payload.tmuxPaneId), config.mention);
     const response = await fetch("https://slack.com/api/chat.postMessage", {
       method: "POST",
       headers: {

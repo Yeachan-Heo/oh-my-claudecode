@@ -150,6 +150,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CHAT_SESSIONS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
     },
