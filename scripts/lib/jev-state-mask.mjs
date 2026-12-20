@@ -445,7 +445,10 @@ function lexShell(text) {
     if (record) open(SUB, openAt);
     const end = flatCloseParen(openAt, limit, false, false);
     if (end < limit && text[end] === ')') {
-      if (record) shut(end);
+      if (record) {
+        recordNestedSubs(openAt + 1, end);
+        shut(end);
+      }
       return end + 1;
     }
     return limit;
@@ -622,6 +625,48 @@ function lexShell(text) {
     }
     return k;
   };
+  const recordNestedSubs = (start, end) => {
+    let k = start;
+    while (k < end) {
+      const ch = text[k];
+      if (ch === '\\') { k += 2; continue; }
+      if (ch === "'") {
+        k++;
+        while (k < end && text[k] !== "'") k++;
+        k++;
+        continue;
+      }
+      if (ch === '$' && text[k + 1] === "'") {
+        k += 2;
+        while (k < end) {
+          if (text[k] === '\\') k += 2;
+          else if (text[k] === "'") {
+            k++;
+            break;
+          } else k++;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        k++;
+        while (k < end && text[k] !== '"') {
+          if (text[k] === '\\') { k += 2; continue; }
+          if (text[k] === '`') { k = skipRawBacktick(k, end, true); continue; }
+          if (text[k] === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, end, true); continue; }
+          if (text[k] === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, end, true); continue; }
+          if (text[k] === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, end, true); continue; }
+          k++;
+        }
+        k++;
+        continue;
+      }
+      if (ch === '`') { k = skipRawBacktick(k, end, true); continue; }
+      if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = skipRawArithmetic(k + 3, end, true); continue; }
+      if (ch === '$' && text[k + 1] === '(') { k = skipRawSub(k + 1, end, true); continue; }
+      if (ch === '$' && text[k + 1] === '{') { k = skipRawParameter(k + 2, end, true); continue; }
+      k++;
+    }
+  };
   const scanReservedToken = (at, limit = n) => {
     let k = at;
     let token = '';
@@ -645,6 +690,21 @@ function lexShell(text) {
       break;
     }
     return { token, end: k };
+  };
+  const coprocNameEnd = (at, limit = n) => {
+    let p = at;
+    while (p < limit && /\s/.test(text[p])) p++;
+    if (p >= limit || !/[A-Za-z_]/.test(text[p])) return -1;
+    let q = p + 1;
+    while (q < limit && /[A-Za-z0-9_]/.test(text[q])) q++;
+    const name = text.slice(p, q);
+    if (/^(?:if|case|for|while|until|select|time|coproc|function|then|do|else|elif|fi|done|esac)$/.test(name)) return -1;
+    let r = q;
+    while (r < limit && /\s/.test(text[r])) r++;
+    if (r >= limit) return -1;
+    if (/[{(<!]/.test(text[r])) return q;
+    if (/^(?:if|case|for|while|until|select|time|function)\b/.test(text.slice(r))) return q;
+    return -1;
   };
   const beforeParenIsWord = (openAt) => {
     let p = openAt - 1;
@@ -845,7 +905,8 @@ function lexShell(text) {
     // a region of commands, or the top
     const state = shellState();
     if (state.redirectionPending) {
-      if (/\s/.test(c)) {
+      const redirectionContinuation = c === '\\' && (text[i + 1] === '\n' || text[i + 1] === '\r');
+      if (/\s/.test(c) || redirectionContinuation) {
         // wait for the operand word
       } else if (!/[;&|()<>]/.test(c)) {
         state.redirectionPending = false;
@@ -863,7 +924,7 @@ function lexShell(text) {
     const caseSubjectStart = Boolean(topCase && topCase.state === 'start' && !/\s/.test(c) && !caseContinuation);
     if (caseSubjectStart) topCase.state = 'subject';
     const patternStartBefore = Boolean(topCase && topCase.state === 'pattern' && topCase.start);
-    if (topCase && topCase.state === 'pattern' && topCase.start && c !== '(' && !/\s/.test(c)) topCase.start = false;
+    if (topCase && topCase.state === 'pattern' && topCase.start && c !== '(' && !/\s/.test(c) && !caseContinuation) topCase.start = false;
     if (c === '-' && state.commandStart && state.timePrefix && text[i + 1] === 'p' && (i + 2 >= n || /[\s;&|()<>]/.test(text[i + 2]))) {
       state.timePrefix = false;
       state.atWordStart = false;
@@ -1116,6 +1177,15 @@ function lexShell(text) {
         state.atWordStart = false;
         i = k;
         continue;
+      }
+      if (token === 'coproc' && wasCommandStart) {
+        const nameEnd = coprocNameEnd(k);
+        if (nameEnd > 0) {
+          state.commandStart = true;
+          state.atWordStart = false;
+          i = nameEnd;
+          continue;
+        }
       }
       if (token === 'case' && wasCommandStart) state.cases.push({ state: 'start', start: false });
       state.commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until|time|coproc)$/.test(token);
@@ -1378,7 +1448,8 @@ function lexShell(text) {
     while (j < end) {
       const c = text[j];
       if (redirectionPending && depth === redirectionPendingDepth) {
-        if (/\s/.test(c)) {
+        const redirectionContinuation = c === '\\' && (text[j + 1] === '\n' || text[j + 1] === '\r');
+        if (/\s/.test(c) || redirectionContinuation) {
           // wait for the operand word
         } else if (!/[;&|()<>]/.test(c)) {
           redirectionPending = false;
@@ -1694,7 +1765,8 @@ function lexShell(text) {
       const patternStartBefore = cases.length > 0 && cases[cases.length - 1].state === 'pattern' && cases[cases.length - 1].depth === depth && cases[cases.length - 1].patternStart;
       if (cases.length > 0) {
         const top = cases[cases.length - 1];
-        if (top.state === 'pattern' && top.depth === depth && top.patternStart && !/\s/.test(c) && c !== '(') top.patternStart = false;
+        const continuation = c === '\\' && (text[j + 1] === '\n' || text[j + 1] === '\r');
+        if (top.state === 'pattern' && top.depth === depth && top.patternStart && !/\s/.test(c) && c !== '(' && !continuation) top.patternStart = false;
       }
       if (/[A-Za-z_]/.test(c) && !inArrayData && (j === open + 1 || /[\s;&|()<>]/.test(text[j - 1]))) {
         const scanned = scanReservedToken(j, end);
@@ -1723,6 +1795,15 @@ function lexShell(text) {
           atWordStart = false;
           j = k;
           continue;
+        }
+        if (token === 'coproc' && wasCommandStart) {
+          const nameEnd = coprocNameEnd(k, end);
+          if (nameEnd > 0) {
+            commandStart = true;
+            atWordStart = false;
+            j = nameEnd;
+            continue;
+          }
         }
         if (token === 'case' && wasCommandStart) cases.push({ state: 'start', depth, patternStart: false });
         commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until|time|coproc)$/.test(token);

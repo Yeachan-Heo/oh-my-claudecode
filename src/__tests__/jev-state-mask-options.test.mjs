@@ -828,6 +828,8 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     for (const input of [
       `command $(coproc case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
       `bash -c 'command $(coproc case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+      `command $(coproc NAME case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(coproc NAME case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
@@ -867,6 +869,31 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     for (const input of [
       `curl $(case ${slash}${newline}in in esac; printf https://example.com/) -U user:${SECRET}`,
       `bash -c 'curl $(case ${slash}${newline}in in esac; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('skips continuations before starting redirection operands', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(> ${slash}${newline} case : in; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(> ${slash}${newline} case : in; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves nested regions inside skipped command substitutions', () => {
+    for (const input of [
+      `echo \${x:-$(command $(docker login --help >/dev/null) -p redis-cli -a ${SECRET})}`,
+      `bash -c 'echo \${x:-$(command $(docker login --help >/dev/null) -p redis-cli -a ${SECRET})}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves case-item-start state across line continuations', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `command $(case x in ${slash}${newline}esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(case x in ${slash}${newline}esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
