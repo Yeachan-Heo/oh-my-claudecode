@@ -22,6 +22,7 @@ describe("omc commitments", () => {
   let answer: string;
   let sent: Array<{ chat: string; text: string }>;
   let delivered: boolean;
+  let onModel: (() => Promise<void>) | undefined;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "omc-commitments-cli-"));
@@ -37,6 +38,7 @@ describe("omc commitments", () => {
     answer = '{"commitments":[]}';
     sent = [];
     delivered = true;
+    onModel = undefined;
   });
 
   afterEach(() => {
@@ -52,6 +54,7 @@ describe("omc commitments", () => {
       inbox: () => inbox,
       runModel: async (prompt) => {
         prompts.push(prompt);
+        await onModel?.();
         return answer;
       },
       sendToChat: async (chat, text) => {
@@ -81,6 +84,7 @@ describe("omc commitments", () => {
   });
 
   it("keeps one entry when the same source is proposed twice", async () => {
+    receive("42", "42", "wyśleć raport");
     const args = ["propose", "--source", "tg:1:42", "--text", "wyślę raport", "--due", "2026-12-18"];
     expect(await run(args)).toBe(0);
     expect(await run(args)).toBe(0);
@@ -95,6 +99,7 @@ describe("omc commitments", () => {
   });
 
   it("does not bring back a rejected source and exits 0 without a new entry", async () => {
+    receive("42", "42", "wyśleć raport");
     await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport"]);
     const id = JSON.parse(readFileSync(path, "utf8")).commitments[0].id as string;
     expect(await run(["reject", id])).toBe(0);
@@ -103,6 +108,7 @@ describe("omc commitments", () => {
   });
 
   it("corrects a due date under the same id", async () => {
+    receive("42", "42", "wyśleć raport");
     await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport", "--due", "2026-12-18"]);
     const id = JSON.parse(readFileSync(path, "utf8")).commitments[0].id as string;
     expect(await run(["correct", id, "--due", "2026-12-19"])).toBe(0);
@@ -113,6 +119,7 @@ describe("omc commitments", () => {
   });
 
   it("refuses proposals with exit 3 and no write while intake is paused, then resumes", async () => {
+    receive("42", "42", "wyśleć raport");
     expect(await run(["pause", "--all"])).toBe(0);
     const before = readFileSync(path, "utf8");
     expect(await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport"])).toBe(3);
@@ -123,6 +130,7 @@ describe("omc commitments", () => {
   });
 
   it("lists entries as JSON and exports the whole store", async () => {
+    receive("42", "42", "wyśleć raport");
     await run(["propose", "--source", "tg:1:42", "--text", "wyślę raport"]);
     expect(await run(["list", "--json"])).toBe(0);
     expect(JSON.parse(stdout[stdout.length - 1])).toHaveLength(1);
@@ -152,6 +160,7 @@ describe("omc commitments", () => {
   });
 
   async function proposeOne(): Promise<string> {
+    receive("42", "42", "wyśleć raport");
     expect(await run(["propose", "--source", "tg:1:42", "--text", "wyśleć raport", "--due", "2026-12-18"])).toBe(0);
     return stdout[stdout.length - 1];
   }
@@ -217,6 +226,38 @@ describe("omc commitments", () => {
     expect(await run(["resume", "--all"])).toBe(0);
     expect(await run(["batch"])).toBe(0);
     expect(JSON.parse(stdout[stdout.length - 1])).toHaveLength(1);
+  });
+
+  it("propose refuses a source whose message came from another sender, and writes nothing", async () => {
+    receive("43", "99", "wyśleć raport");
+    expect(await run(["propose", "--source", "tg:1:43", "--text", "wyśleć raport"])).toBe(2);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("propose refuses a source that is not in the inbox", async () => {
+    expect(await run(["propose", "--source", "tg:1:77", "--text", "wyśleć raport"])).toBe(2);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("propose accepts the owner's message after batch has printed it", async () => {
+    receive("42", "42", "wyśleć raport do piątku");
+    expect(await run(["batch"])).toBe(0);
+    expect(await run(["propose", "--source", "tg:1:42", "--text", "wyśleć raport"])).toBe(0);
+    expect(JSON.parse(readFileSync(path, "utf8")).commitments).toHaveLength(1);
+  });
+
+  it("scan keeps a rejection the owner made while the model was answering", async () => {
+    receive("42", "42", "wyśleć raport");
+    expect(await run(["propose", "--source", "tg:1:42", "--text", "wyśleć raport"])).toBe(0);
+    const id = JSON.parse(readFileSync(path, "utf8")).commitments[0].id as string;
+    answer = JSON.stringify({ commitments: [{ source: "tg:1:42", text: "wyśleć raport", due: null }] });
+    onModel = async () => {
+      expect(await run(["reject", id])).toBe(0);
+    };
+    expect(await run(["scan"])).toBe(0);
+    const entries = JSON.parse(readFileSync(path, "utf8")).commitments;
+    expect(entries).toHaveLength(1);
+    expect(entries[0].status).toBe("rejected");
   });
 
   it("batch refuses with exit 3 and keeps the cursor while intake is paused, then returns the message after resume", async () => {

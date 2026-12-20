@@ -158,7 +158,7 @@ describe('resolveStoredSource: the saved result a source names', () => {
 });
 
 describe('sandbox_run with source: the program reads the file OMC_SOURCE names', () => {
-  it('counts the ERR lines of a saved 100 000-line output, reads the file 0400, and removes it after the run', async () => {
+  it.skipIf(process.platform === 'win32')('counts the ERR lines of a saved 100 000-line output, reads the file 0400, and removes it after the run', async () => {
     const sandbox = await toolFrom(STORED_ENV, 'sandbox_run');
     const produced = await sandbox.handler({
       language: 'python',
@@ -167,11 +167,18 @@ describe('sandbox_run with source: the program reads the file OMC_SOURCE names',
     const sha = SHA_IN_TEXT.exec(replyText(produced as Reply))?.[1];
     expect(sha).toBeDefined();
 
-    const code = 'printf "%s %s\\n" "$(stat -c %a "$OMC_SOURCE")" "$(grep -c "^ERR" "$OMC_SOURCE")"; echo "$OMC_SOURCE"';
-    const reply = (await sandbox.handler({ language: 'bash', code, source: `sha:${sha}` })) as Reply;
+    const code = [
+      'import os',
+      "p = os.environ['OMC_SOURCE']",
+      "print('%o' % (os.stat(p).st_mode & 0o777))",
+      "print(sum(1 for line in open(p) if line.startswith('ERR')))",
+      'print(p)',
+    ].join('\n');
+    const reply = (await sandbox.handler({ language: 'python', code, source: `sha:${sha}` })) as Reply;
     expect(reply.isError).toBeUndefined();
-    const [counts, path] = replyText(reply).split('\n');
-    expect(counts).toBe('400 33334');
+    const [mode, errors, path] = replyText(reply).split('\n');
+    expect(mode).toBe('400');
+    expect(errors).toBe('33334');
     expect(bytes(replyText(reply))).toBeLessThan(1000);
     expect(existsSync(path)).toBe(false);
     expect(existsSync(dirname(path))).toBe(false);

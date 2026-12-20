@@ -64,14 +64,14 @@ describe("follow-through batch", () => {
     inbox.close();
   });
 
-  it("forgets consumed messages", () => {
+  it("keeps read messages, so a source can still be looked up after batch", () => {
     const inbox = openInbox(":memory:");
     const now = new Date();
     captureMessage({ channel: "tg", chat: "1", messageId: "1", senderId: "42", text: "a" }, ["tg:1"], inbox, now);
-    captureMessage({ channel: "tg", chat: "1", messageId: "2", senderId: "42", text: "b" }, ["tg:1"], inbox, now);
-    const rows = inbox.since(0, 50);
-    inbox.consumeThrough(rows[0].id);
-    expect(inbox.since(0, 50).map((row) => row.messageId)).toEqual(["2"]);
+    const first = inbox.since(0, 50)[0].id;
+    readBatch(inbox, { ownerId: "42", sources: ["tg:1"] }, first);
+    expect(inbox.find("tg", "1", "1")).toMatchObject({ senderId: "42", text: "a" });
+    expect(inbox.find("tg", "1", "9")).toBeUndefined();
     inbox.close();
   });
 
@@ -103,6 +103,11 @@ describe("follow-through answer check", () => {
     expect(parsed).toEqual({ proposals: [], rejected: 0 });
   });
 
+  it("reads the JSON object when the prose before it has braces", () => {
+    const parsed = parseAnswer('I found {1} promise:\n{"commitments":[]}', messages);
+    expect(parsed).toEqual({ proposals: [], rejected: 0 });
+  });
+
   it("refuses an answer with no JSON object or no commitments array", () => {
     expect(() => parseAnswer("no json here", messages)).toThrow(CommitmentError);
     expect(() => parseAnswer('{"items":[]}', messages)).toThrow(CommitmentError);
@@ -110,7 +115,7 @@ describe("follow-through answer check", () => {
   });
 });
 
-describe("runClaude", () => {
+describe.skipIf(process.platform === "win32")("runClaude", () => {
   let dir: string;
   let savedPath: string | undefined;
 
@@ -144,5 +149,34 @@ describe("runClaude", () => {
     process.env.PATH = `${dir}:${savedPath ?? ""}`;
 
     await expect(runClaude("x")).rejects.toThrow("exited with code 3");
+  });
+
+  it("runs claude with no tools and with OMC hooks disabled", async () => {
+    const captured = join(dir, "argv.txt");
+    const fake = join(dir, "claude");
+    writeFileSync(fake, `#!/bin/sh\nprintf '%s|%s' "$*" "$DISABLE_OMC" > "${captured}"\nprintf '{"commitments":[]}'\n`);
+    chmodSync(fake, 0o755);
+    process.env.PATH = `${dir}:${savedPath ?? ""}`;
+
+    await runClaude("x");
+
+    expect(readFileSync(captured, "utf8")).toBe("-p --tools |1");
+  });
+
+  it("rejects when claude does not answer in time and stops it", async () => {
+    const fake = join(dir, "claude");
+    writeFileSync(fake, "#!/bin/sh\nexec sleep 30\n");
+    chmodSync(fake, 0o755);
+    process.env.PATH = `${dir}:${savedPath ?? ""}`;
+    const started = Date.now();
+
+    await expect(runClaude("x", 200)).rejects.toThrow("did not answer in time");
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+
+  it("rejects when there is no claude binary", async () => {
+    process.env.PATH = dir;
+
+    await expect(runClaude("x")).rejects.toThrow(/ENOENT/);
   });
 });

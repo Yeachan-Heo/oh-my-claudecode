@@ -4,12 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CommitmentError,
+  acceptEntry,
   correctEntry,
   emptyStore,
   loadStore,
   parseSourceRef,
+  pauseEntry,
   proposeEntry,
   rejectEntry,
+  resumeEntry,
   saveStore,
   setIntakePaused,
   type FollowThroughPolicy,
@@ -159,5 +162,37 @@ describe("commitment store", () => {
     writeFileSync(path, JSON.stringify({ version: 9, intakePaused: false, inboxCursor: 0, commitments: [] }));
     expect(() => loadStore(path)).toThrow(CommitmentError);
     expect(readFileSync(path, "utf8")).toContain('"version":9');
+  });
+  it("resumes a paused proposal as proposed and a paused open commitment as open", () => {
+    const store = emptyStore();
+    const proposed = proposeEntry(store, { source: "tg:1:42", text: "wyślę raport", owner: "42" }, policy, NOW).commitment;
+    pauseEntry(store, proposed.id, NOW);
+    expect(resumeEntry(store, proposed.id, NOW).status).toBe("proposed");
+
+    const opened = proposeEntry(store, { source: "tg:1:43", text: "wyślę raport", owner: "42" }, policy, NOW).commitment;
+    acceptEntry(store, opened.id, NOW);
+    pauseEntry(store, opened.id, NOW);
+    expect(resumeEntry(store, opened.id, NOW).status).toBe("open");
+  });
+
+  it("refuses to accept a commitment that is not proposed", () => {
+    const store = emptyStore();
+    const entry = proposeEntry(store, { source: "tg:1:42", text: "wyślę raport", owner: "42" }, policy, NOW).commitment;
+    acceptEntry(store, entry.id, NOW);
+    expect(() => acceptEntry(store, entry.id, NOW)).toThrow(CommitmentError);
+    expect(entry.status).toBe("open");
+  });
+
+  it("refuses text longer than 500 characters and accepts exactly 500", () => {
+    const store = emptyStore();
+    expect(() => proposeEntry(store, { source: "tg:1:42", text: "a".repeat(501), owner: "42" }, policy, NOW)).toThrow(CommitmentError);
+    expect(store.commitments).toEqual([]);
+    expect(proposeEntry(store, { source: "tg:1:42", text: "a".repeat(500), owner: "42" }, policy, NOW).created).toBe(true);
+  });
+
+  it("refuses a ledger file that is not JSON instead of starting empty", () => {
+    const path = join(dir, "commitments.json");
+    writeFileSync(path, "{not json");
+    expect(() => loadStore(path)).toThrow(SyntaxError);
   });
 });
