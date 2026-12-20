@@ -11,6 +11,7 @@
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
 8. [Sandbox Provider API](#sandbox-provider-api)
+9. [Effect Journal](#effect-journal)
 
 ---
 
@@ -589,4 +590,67 @@ const branch = provider.fork(snapshot.snapshot_id);
 
 provider.destroy(branch.branch_isolation_id);
 provider.release(snapshot.snapshot_id);
+```
+
+---
+
+## Effect Journal
+
+One record per protected effect key under `<stateDir>/effects/<scope>/<sha256(key)>.json`, written under a cross-process
+file lock before the provider is called. A record stores the scope, the key, its binding hash, the state and the
+provider's receipt only; argument payloads are never written, and a terminal record is never changed again.
+
+### API
+
+```ts
+import { beginEffect, transitionEffect, readEffectRecord, findEffectRecordsByKey, effectRecordPath } from './features/effect-journal/index.js';
+
+beginEffect({ stateDir, scope, key, bindingSha256 }): BeginResult;
+transitionEffect({ stateDir, scope, key, bindingSha256?, to, receipt? }): TransitionResult;
+readEffectRecord(stateDir, scope, key): EffectRecord | undefined;
+findEffectRecordsByKey(stateDir, key): EffectRecord[];
+effectRecordPath(stateDir, scope, key): string;
+```
+
+- `BeginResult.status` is `created`, `existing` or `binding_conflict`; `TransitionResult.status` is `updated`,
+  `unchanged` or `binding_conflict`.
+- `beginEffect` writes the `intent` record or returns the record that already holds the key. The same key with another
+  binding is reported as `binding_conflict` and nothing is written.
+- The owner command (which has no binding) omits `bindingSha256` on `transitionEffect`. A record with another binding is
+  left alone and reported as `binding_conflict`.
+
+### States and transitions
+
+`intent → dispatched → accepted | rejected | no_change | outcome_unknown`, and `outcome_unknown → accepted | rejected |
+no_change`. `intent` is written only by `beginEffect`. A terminal transition needs a receipt whose `decision` is that
+state, and a non-terminal state takes no receipt; `accepted`, `rejected` and `no_change` never change again, so a replay
+returns the stored decision and receipt.
+
+A scope is canonical lower case, matches `[a-z0-9][a-z0-9_-]*` (no dots, which Windows would strip) and is not a Win32
+device name (`con`, `nul`, `com1` and so on), so two scopes cannot share a directory on a case-insensitive filesystem.
+A key is a string without unpaired UTF-16 surrogates: a lone surrogate would encode as U+FFFD and alias another key's
+record, so it is refused.
+
+### Usage example
+
+```ts
+const begun = beginEffect({ stateDir, scope: 'release', key: 'tag-v1', bindingSha256 });
+if (begun.status === 'binding_conflict') throw new Error('the key is bound to another effect');
+
+// A retry may find the record left at any earlier step of this same effect.
+const state = begun.record.state;
+if (state === 'intent') {
+  transitionEffect({ stateDir, scope: 'release', key: 'tag-v1', bindingSha256, to: 'dispatched' });
+}
+if (state === 'intent' || state === 'dispatched' || state === 'outcome_unknown') {
+  transitionEffect({
+    stateDir,
+    scope: 'release',
+    key: 'tag-v1',
+    bindingSha256,
+    to: 'accepted',
+    receipt: { decision: 'accepted', receipt_id, projection, source: 'provider' },
+  });
+}
+// accepted, rejected and no_change are terminal: read the stored receipt instead of moving the record again.
 ```
