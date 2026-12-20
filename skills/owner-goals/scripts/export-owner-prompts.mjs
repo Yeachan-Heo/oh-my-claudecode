@@ -8,6 +8,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { listTranscripts, readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
 import {
   CODEX_INJECTED_PREFIXES,
@@ -19,6 +20,8 @@ import {
   normalizeText,
   stripMemoryTags,
 } from './lib/owner-prompts.mjs';
+
+hardenWindowsExeSearch();
 
 const DAY_MS = 86_400_000;
 // Agent text written this many days before the window can still be the source of a prompt inside it.
@@ -95,7 +98,7 @@ function readCodexSession(file) {
         .filter((block) => block && block.type === 'input_text' && typeof block.text === 'string')
         .map((block) => block.text)
         .join('\n'));
-      if (!interactive || !text || text.startsWith(CODEX_INJECTED_PREFIXES)) continue;
+      if (!interactive || !text || CODEX_INJECTED_PREFIXES.some((prefix) => text.startsWith(prefix))) continue;
       prompts.push({ epoch, tool: 'codex', project: basename(meta.cwd || '?'), session: String(meta.id ?? basename(file, '.jsonl')), text });
     } else if (payload.type === 'message' && payload.role === 'assistant') {
       const text = (Array.isArray(payload.content) ? payload.content : []).map((block) => (block && block.text) || '').join(' ');

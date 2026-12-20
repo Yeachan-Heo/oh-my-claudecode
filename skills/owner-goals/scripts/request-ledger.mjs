@@ -12,6 +12,9 @@ import { pathToFileURL } from 'node:url';
 import { isOwnerTyped, stripMemoryTags } from './lib/owner-prompts.mjs';
 import { readJsonIfExists, storeDir, writeAtomic } from './lib/store.mjs';
 import { listTranscripts, readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const DEFAULT_DAYS = 14;
 const BATCH_SIZE = 20;

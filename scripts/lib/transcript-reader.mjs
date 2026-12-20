@@ -259,12 +259,10 @@ if (isMain) {
       (error) => { process.stderr.write(`transcript-reader: ${error.message}\n`); process.exitCode = 1; },
     );
   } else if (args.length === 2 && args[0] === '--owner-stats') {
-    try {
-      process.stdout.write(`${JSON.stringify(await ownerStats(args[1]))}\n`);
-    } catch (error) {
-      process.stderr.write(`${error.message}\n`);
-      process.exitCode = 1;
-    }
+    ownerStats(args[1]).then(
+      (stats) => { process.stdout.write(`${JSON.stringify(stats)}\n`); },
+      (error) => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; },
+    );
   } else {
     process.stderr.write('usage: transcript-reader.mjs --stats <file.jsonl> | --owner-stats <transcript.jsonl>\n');
     process.exitCode = 2;
