@@ -13,6 +13,7 @@
 import { readStdin } from './lib/stdin.mjs';
 import { createRequire } from 'module';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
+import { isNoRecallPrompt, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.DISABLE_OMC === '1' ||
@@ -229,6 +230,12 @@ async function main() {
 
     // Skip if no prompt
     if (!prompt) {
+      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      return;
+    }
+
+    // `omc: no-recall <prompt>` (OMC_OFF_RECORD=1): this prompt gets no learned skill.
+    if (offRecordSwitchOn() && isNoRecallPrompt(prompt)) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
