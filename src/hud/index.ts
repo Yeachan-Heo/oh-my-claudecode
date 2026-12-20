@@ -282,6 +282,7 @@ function spawnAttentionRefresh(cwd: string): void {
       cwd,
       stdio: "ignore",
       detached: true,
+      windowsHide: true,
       env: process.env,
     });
     child.unref();

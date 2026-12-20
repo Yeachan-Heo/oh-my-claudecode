@@ -327,8 +327,13 @@ export function claimAttentionRefresh(cwd: string): boolean {
   } catch {
     // No claim yet.
   }
-  mkdirSync(dirname(stamp), { recursive: true, mode: 0o700 });
-  writeFileSync(stamp, '', { mode: 0o600 });
+  try {
+    mkdirSync(dirname(stamp), { recursive: true, mode: 0o700 });
+    writeFileSync(stamp, '', { mode: 0o600 });
+  } catch {
+    // An unwritable state root means no refresh, and the HUD keeps the cache it has.
+    return false;
+  }
   return true;
 }
 
@@ -352,7 +357,14 @@ export function readAttentionCache(cwd: string): AttentionCache | null {
   }
 }
 
-/** The cache of `cwd` the HUD may show: none while OMC_ATTENTION is not 1. */
+/** A cache older than this is not shown: the HUD refreshes it at least once per ATTENTION_REFRESH_MS while it is on. */
+const ATTENTION_CACHE_MAX_AGE_MS = 60_000;
+
+/** The cache of `cwd` the HUD may show: none while OMC_ATTENTION is not 1, and none once the cache is stale. */
 export function readAttentionForHud(env: NodeJS.ProcessEnv, cwd: string): AttentionCache | null {
-  return env.OMC_ATTENTION === '1' ? readAttentionCache(cwd) : null;
+  if (env.OMC_ATTENTION !== '1') return null;
+  const cache = readAttentionCache(cwd);
+  if (cache === null) return null;
+  const generatedAt = Date.parse(cache.generatedAt);
+  return Number.isFinite(generatedAt) && Date.now() - generatedAt <= ATTENTION_CACHE_MAX_AGE_MS ? cache : null;
 }
