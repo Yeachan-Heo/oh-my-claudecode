@@ -194,7 +194,7 @@ describe('cookie export from a dedicated browser profile', () => {
   });
 
   it('refuses a live profile reached through a link, a non-normalised path, a snap or Flatpak root, or another browser of the user', () => {
-    const live = join(home, '.mozilla', 'firefox', 'abc.default');
+    const live = join(home, '.mozilla', 'firefox', 'links.default');
     makeFirefoxProfile(live, [{ host: '.ex.com', name: 'sid', value: 'abc' }]);
     const links = join(root, 'links');
     mkdirSync(links, { recursive: true });

@@ -20,11 +20,11 @@ function writeLedger(root: string, planId: string, lines: unknown[]): void {
 
 /** Environment without the plugin root or the state dir variables, so the default state root is the one of the directory. */
 function cleanEnv(home: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, ...extra };
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home };
   delete env.OMC_STATE_DIR;
   delete env.CLAUDE_PLUGIN_ROOT;
   delete env.OMC_PLUGIN_ROOT;
-  return env;
+  return { ...env, ...extra };
 }
 
 describe('manager portfolio', () => {
@@ -196,17 +196,6 @@ describe('manager portfolio', () => {
     expect(result.status, result.stderr).toBe(0);
     expect(existsSync(join(repo, '.omc'))).toBe(false);
     expect(readdirSync(custom, { recursive: true }).some((entry) => String(entry).endsWith('report-state.json'))).toBe(true);
-  });
-
-  it('warns when a periodic state file is left at the old working-directory location, which is not read', () => {
-    const old = join(work, 'alpha', '.omc', 'state', 'manager');
-    mkdirSync(old, { recursive: true });
-    writeFileSync(join(old, 'report-state.json'), `${JSON.stringify({ lastEnd: '2026-12-10T09:00' })}\n`);
-    const result = spawnSync(process.execPath, [
-      REPORT_CLI, 'periodic', '--root', rootWithoutOmc, '--cadence', '1d', '--tz', 'Europe/Berlin', '--now', '2026-12-18T09:00',
-    ], { cwd: rootWithPlan, encoding: 'utf8', timeout: 15000, env: cleanEnv(work) });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stderr).toContain('is not read');
   });
 
   it('warns when the periodic state falls back to the home directory outside git and workspaces', () => {

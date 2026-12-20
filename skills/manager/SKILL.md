@@ -57,8 +57,9 @@ node "${CLAUDE_SKILL_DIR}/scripts/report.mjs" periodic --root <dir>... --cadence
   Commit once per reported window. If delivery of the printed result fails, deliver that same result again;
   do not run the command a second time with `--commit`.
 - A run in another zone than the stored one is refused: pass the same `--tz`. Outside git and workspaces the default
-  state is shared under `~/.omc`; pass `--state-dir` to keep it apart. A state file left at the old working-directory
-  location is not read; the command warns and names it.
+  state is shared under `~/.omc`; pass `--state-dir` to keep it apart. Before the default moved to the OMC state root, the
+  state was read from `.omc/state/manager` in the working directory; that file is not read now, so move it to the state
+  root or pass `--state-dir` with its path.
 - To schedule the periodic report, print this line with the owner's roots filled in, for the owner to run. Do not
   schedule it yourself. Each loop run is one periodic run with `--commit`:
   `/loop 1d Read ${CLAUDE_SKILL_DIR}/SKILL.md and run: periodic --root <dir>... --cadence 1d --commit`

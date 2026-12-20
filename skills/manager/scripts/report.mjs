@@ -13,12 +13,11 @@
  * Exit codes: 1 bad input, 3 inventory_unavailable (the plan inventory is not installed; no state is written).
  * Periodic state lives in <state-dir>/report-state.json (default: state/manager under the OMC state root of the working directory).
  * It stores lastEnd with the zone it was written in; a run in another zone is refused. A run that falls back to the home
- * directory, or finds a state file left at the old working-directory location, prints a warning on stderr.
+ * directory prints a warning on stderr. The default moved from the working directory to the OMC state root; SKILL.md says so.
  *
  * Periodic report rules adapted from loopx (Apache-2.0): loopx/capabilities/manager_context/templates/REPORTING.md.
  */
 
-import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -81,17 +80,14 @@ async function writeLastEnd(stateDir, lastEnd, tz) {
   await rename(temp, path);
 }
 
-// The default periodic state is the OMC state root of the working directory. Two cases a user does not expect are warned about.
+// The default periodic state is the OMC state root of the working directory. Outside git and workspaces that root is the
+// shared home directory, which is warned about.
 async function defaultStateDir() {
   const cwd = process.cwd();
   const omcRoot = await resolveOmcStateRoot(cwd);
   const stateDir = join(omcRoot, 'state', 'manager');
   if (omcRoot === join(homedir(), '.omc')) {
     process.stderr.write(`manager: warning: ${cwd} is not in a git repository or a workspace, so its periodic state is shared by every such directory at ${stateDir}. Pass --state-dir to keep it apart.\n`);
-  }
-  const old = join(cwd, '.omc', 'state', 'manager');
-  if (old !== stateDir && existsSync(join(old, STATE_FILE)) && !existsSync(join(stateDir, STATE_FILE))) {
-    process.stderr.write(`manager: warning: ${join(old, STATE_FILE)} is not read; the periodic state now lives in ${stateDir}. Move the file there or pass --state-dir ${old}.\n`);
   }
   return stateDir;
 }
