@@ -1,16 +1,19 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { acquireFileLockSync, releaseFileLockSync } from '../../../lib/file-lock.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
 import {
   completeHead,
   ensureWatchState,
   loadWatchState,
   OWNER_EXIT_CODE,
   pollWatchGate,
+  registerRound,
   releaseWatch,
   runWatchGate,
+  WATCH_FAILED_EXIT_CODE,
 } from '../watch.js';
 
 const A = 'a'.repeat(40);
@@ -80,6 +83,49 @@ describe('verify-pr watch gate', () => {
     } finally {
       releaseFileLockSync(owner!);
     }
+  });
+
+  it('keeps the gate running through one failed poll and stops on the next merged PR', async () => {
+    const lines: string[] = [];
+    let calls = 0;
+    const code = await runWatchGate({
+      stateDir,
+      pr: 7,
+      repo: 'octo/repo',
+      intervalMs: 0,
+      readFacts: () => {
+        calls += 1;
+        if (calls === 1) throw new Error('gh: connection reset');
+        return { state: 'MERGED', headRefOid: A };
+      },
+      print: (line) => lines.push(line),
+    });
+    expect(code).toBe(0);
+    expect(calls).toBe(2);
+    expect(lines).toEqual(['stop merged']);
+  });
+
+  it('gives up with its own exit code after consecutive poll failures', async () => {
+    const code = await runWatchGate({
+      stateDir,
+      pr: 7,
+      repo: 'octo/repo',
+      intervalMs: 0,
+      readFacts: () => {
+        throw new Error('gh: rate limited');
+      },
+      print: () => undefined,
+    });
+    expect(code).toBe(WATCH_FAILED_EXIT_CODE);
+  });
+
+  it('waits briefly for a state lock that another process holds', async () => {
+    ensureWatchState(stateDir, 7);
+    const lock = lockPathFor(join(stateDir, '7.json'));
+    const holder = spawn(process.execPath, ['-e', `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(lock)}, '{}', { flag: 'wx' }); console.log('held'); setTimeout(() => fs.unlinkSync(${JSON.stringify(lock)}), 300);`]);
+    await new Promise<void>((resolve) => holder.stdout.once('data', () => resolve()));
+    expect(registerRound(stateDir, 7).seq).toBe(1);
+    await new Promise<void>((resolve) => holder.once('exit', () => resolve()));
   });
 
   it('polls once with --once and prints the resync line', async () => {

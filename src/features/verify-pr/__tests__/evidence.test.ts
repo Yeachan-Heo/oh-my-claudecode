@@ -62,6 +62,26 @@ describe('verify-pr evidence', () => {
     expect(block).not.toContain('\u001b');
   });
 
+  it('keeps terminal output inside a fence that no line of the output can close', () => {
+    const block = renderTerminalDetails('exec-1.log', 'ok\n```\n</details>\n![x](https://evil.example/p.png)\n');
+    expect(block.endsWith('\n````\n</details>\n')).toBe(true);
+  });
+
+  it('escapes HTML and mention characters in the summary name', () => {
+    const block = renderTerminalDetails('<a href="x">@org/maintainers</a>', 'ok\n');
+    expect(block).toContain('<summary>&lt;a href="x"&gt;&#64;org/maintainers&lt;/a&gt;</summary>');
+  });
+
+  it('skips PNG names outside [A-Za-z0-9._-] and uploads nothing for them', () => {
+    const roundDir = join(root, 'pr7-verify-20261218-000002');
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    writeFileSync(join(roundDir, 'evidence', 'x)[y].png'), Buffer.from([0x89]));
+    const markdown = renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } });
+    expect(readGhCalls(binDir)).toEqual([]);
+    expect(markdown).not.toContain('x)[y]');
+    expect(markdown).toContain('1 evidence file(s) skipped');
+  });
+
   it('uploads PNG evidence to the configured assets repo and links it', () => {
     const roundDir = join(root, 'pr7-verify-20261218-000000');
     mkdirSync(join(roundDir, 'evidence'), { recursive: true });

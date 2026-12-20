@@ -65,6 +65,12 @@ describe('verify-pr prepare', () => {
     expect(result.digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  it('records the non-merge commits of base..head in the context before any PR code runs', () => {
+    prepareRound(options({ trustPrHead: true }));
+    const context = JSON.parse(readFileSync(join(root, 'context.json'), 'utf8'));
+    expect(context.productionCommits).toEqual([origin.headSha]);
+  });
+
   it('checks out the PR head in the round clone', () => {
     const result = prepareRound(options({ trustPrHead: true }));
     const clone = join(result.roundDir, 'clone');

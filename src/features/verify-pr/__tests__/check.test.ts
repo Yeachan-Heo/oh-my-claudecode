@@ -91,13 +91,14 @@ function writeCommitRound(mutations: { productionCommits: string[] }) {
   git(['commit', '-q', '--allow-empty', '-m', 'one']);
   const headSha = git(['rev-parse', 'HEAD']);
   const context = JSON.parse(readFileSync(fixture.contextPath, 'utf8'));
-  writeFileSync(fixture.contextPath, JSON.stringify({ ...context, baseSha, headSha }, null, 2));
+  // prepare lists base..head before any PR code runs; the context carries that list.
+  writeFileSync(fixture.contextPath, JSON.stringify({ ...context, baseSha, headSha, productionCommits: [headSha] }, null, 2));
   writeFileSync(join(fixture.roundDir, 'mutations.json'), JSON.stringify({
     coverageClaim: 'per-commit',
     productionCommits: mutations.productionCommits,
     rows: [{ commit: headSha, mutation: 'm1', caught: true }],
   }));
-  return { ...fixture, digest: sha256(readFileSync(fixture.contextPath, 'utf8')), headSha };
+  return { ...fixture, digest: sha256(readFileSync(fixture.contextPath, 'utf8')), headSha, baseSha };
 }
 
 describe('verify-pr checker', () => {
@@ -195,6 +196,14 @@ describe('verify-pr checker', () => {
 
   it('refuses per-commit coverage that omits a production commit of base..head', () => {
     const fixture = writeCommitRound({ productionCommits: [] });
+    expect(check(fixture).code).toBe(1);
+  });
+
+  it('takes the commit list from the host-held context, not from refs the PR clone can replace', () => {
+    const fixture = writeCommitRound({ productionCommits: [] });
+    writeFileSync(join(fixture.roundDir, 'mutations.json'), JSON.stringify({ coverageClaim: 'per-commit', productionCommits: [], rows: [] }));
+    // A replace ref written by PR code in the clone would make `git log base..head` list nothing.
+    execFileSync('git', ['-C', join(fixture.roundDir, 'clone'), 'update-ref', `refs/replace/${fixture.headSha}`, fixture.baseSha]);
     expect(check(fixture).code).toBe(1);
   });
 });
