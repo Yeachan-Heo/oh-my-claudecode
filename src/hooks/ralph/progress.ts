@@ -175,7 +175,7 @@ export function parseProgress(content: string): ProgressLog {
     // ending in a colon (e.g. "- **Learnings:**"), which opens a section.
     if (currentEntry) {
       const isBullet = /^[-*]\s/.test(trimmed);
-      const boldLabel = trimmed.match(/^(?:[-*]\s+)?\*\*([^*]+:)\*\*$/);
+      const boldLabel = trimmed.match(/^\*\*([^*]+:)\*\*$/);
       if (boldLabel || !isBullet) {
         const label = (boldLabel ? boldLabel[1] : trimmed).toLowerCase();
         if (label.includes('learnings')) {

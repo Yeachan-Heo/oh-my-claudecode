@@ -203,6 +203,30 @@ ${ENTRY_SEPARATOR}
       expect(parsed.entries[0].filesChanged).toEqual(['src/learnings.ts', 'src/index.ts']);
       expect(parsed.entries[0].learnings).toEqual(['Check files: section before writing']);
     });
+
+    it('opens sections from bold labels written as bullets, and a keyword-free label ends the section', () => {
+      const content = `${PATTERNS_HEADER}
+${ENTRY_SEPARATOR}
+
+## [2026-01-01 10:00] - US-001
+
+- Added the parser
+- **Learnings:**
+- Use the bullet form for labels
+* **Files changed:**
+* src/progress.ts
+
+**Notes:**
+- Kept as implementation
+
+${ENTRY_SEPARATOR}
+`;
+      const parsed = parseProgress(content);
+      expect(parsed.entries.length).toBe(1);
+      expect(parsed.entries[0].implementation).toEqual(['Added the parser', 'Kept as implementation']);
+      expect(parsed.entries[0].learnings).toEqual(['Use the bullet form for labels']);
+      expect(parsed.entries[0].filesChanged).toEqual(['src/progress.ts']);
+    });
   });
 
   describe('appendProgress', () => {
