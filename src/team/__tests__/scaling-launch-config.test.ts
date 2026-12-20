@@ -456,14 +456,14 @@ describe('scaleUp launch config', () => {
   });
 
   it('passes the configured team state root to the scale-up launch argv', async () => {
-    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/claude']);
+    modelContractMocks.buildWorkerArgv.mockReturnValue(['/usr/bin/codex', 'exec']);
     const customStateRoot = join(cwd, 'custom-team-state');
     config = makeConfig({ team_state_root: customStateRoot });
 
     const result = await scaleUp(
       'demo-team',
       1,
-      'claude',
+      'codex',
       [{ subject: 'demo', description: 'demo task' }],
       cwd,
       { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv,
@@ -471,7 +471,7 @@ describe('scaleUp launch config', () => {
 
     expect(result).toMatchObject({ ok: true });
     expect(modelContractMocks.buildWorkerArgv).toHaveBeenCalledWith(
-      'claude',
+      'codex',
       expect.objectContaining({ stateRoot: customStateRoot }),
     );
   });
