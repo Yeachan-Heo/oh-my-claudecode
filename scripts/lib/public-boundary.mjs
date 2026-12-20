@@ -479,12 +479,26 @@ function rulesChangedDenial(detail) {
   return `[PUBLIC BOUNDARY] rules-changed: ${detail}. Start a new session, or run \`omc public-check --accept-rules\` in a terminal to take the current rules.`;
 }
 
-// True when the call would change a rules file: the configuration file, the external rules file or the owner of the rules.
+// The rules files by path: the configuration file, the external rules file and the owner of the rules.
+function rulesPaths(configPath, env) {
+  return [configPath, externalRulesPath(env), PUBLIC_SAFE_TEXT_PATH].filter((path) => path !== null);
+}
+
+// True when the call would change a rules file: one of rulesPaths, or a session snapshot (a file of the snapshot name, in any session).
 function writesRulesFile(toolName, data, cwd, configPath, env) {
   if (!WRITE_TOOLS.has(toolName) && toolName !== 'Bash') return false;
-  const rulesFiles = [configPath, externalRulesPath(env), PUBLIC_SAFE_TEXT_PATH].filter((path) => path !== null);
+  const rulesFiles = rulesPaths(configPath, env);
   const targets = absoluteWriteTargets(toolName, data, cwd);
-  return targets.some((target) => rulesFiles.some((file) => realOrResolved(target) === realOrResolved(file)));
+  return targets.some(
+    (target) => basename(target) === PUBLIC_BOUNDARY_RULES_FILE || rulesFiles.some((file) => realOrResolved(target) === realOrResolved(file)),
+  );
+}
+
+// True when a Bash command names a rules file or a snapshot: by full path, or by the snapshot or configuration file name. The scanner of
+// the write targets does not read every interpreter or variable, so a command that names the file is refused whatever it does with it.
+function namesRulesFile(command, configPath, env) {
+  const names = [...rulesPaths(configPath, env), PUBLIC_BOUNDARY_RULES_FILE, basename(configPath)];
+  return names.some((name) => command.includes(name));
 }
 
 /**
@@ -498,6 +512,13 @@ function writesRulesFile(toolName, data, cwd, configPath, env) {
 export function publicBoundaryLockDenial({ toolName, toolInput, data, cwd, configPath, env = process.env, snapshotPath }) {
   if (writesRulesFile(toolName, data, cwd, configPath, env)) {
     return '[PUBLIC BOUNDARY] rules-locked: the public boundary rules change only outside the session, so this write is refused. Reading them stays allowed.';
+  }
+  const command = toolName === 'Bash' && typeof toolInput?.command === 'string' ? toolInput.command : null;
+  if (command !== null && /accept-rules/.test(command)) {
+    return '[PUBLIC BOUNDARY] rules-locked: the rules are accepted from a terminal only, so a session may not run --accept-rules.';
+  }
+  if (command !== null && namesRulesFile(command, configPath, env)) {
+    return '[PUBLIC BOUNDARY] rules-locked: this command names a rules file or a session snapshot, so it is refused. Read the rules with the Read tool.';
   }
   if (!isBoundaryCall(toolName, toolInput)) return null;
   const snapshot = readSnapshot(snapshotPath);

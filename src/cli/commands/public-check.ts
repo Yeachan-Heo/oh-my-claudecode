@@ -187,9 +187,14 @@ export function publicCheckCommand(options: PublicCheckOptions): number {
 
 /**
  * `omc public-check --accept-rules`: takes the current rules into the snapshot of every session of the project, so the
- * sessions go on after a deliberate change of the rules. The rules must load first. Returns the exit code.
+ * sessions go on after a deliberate change of the rules. It runs only from a terminal (stdin and stdout are TTYs), and the rules must
+ * load first. Returns the exit code.
  */
 export async function acceptPublicBoundaryRulesCommand(options: { cwd?: string } = {}): Promise<number> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    console.error('public-check: --accept-rules runs only from a terminal (stdin and stdout must be a TTY)');
+    return 2;
+  }
   try {
     const cwd = options.cwd ?? process.cwd();
     const configPath = join(getClaudeConfigDir(), '.omc-config.json');
