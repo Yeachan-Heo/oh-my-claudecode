@@ -130,6 +130,16 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     expect(decisionRows().at(-1)).toMatchObject({ outcome: 'continue' });
   }, 30_000);
 
+  it('passes a source that stops the agent through with its stop reason, ahead of a block', () => {
+    emitStub('persistent-mode', { continue: false, stopReason: '[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed.' });
+    emitStub('workflow-drift-guard', { decision: 'block', reason: 'W' });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ continue: false, stopReason: '[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed.' });
+    expect(decisionRows().at(-1)).toMatchObject({ outcome: 'stop', sources: { 'persistent-mode': 'stop' } });
+  }, 30_000);
+
   it('gives up on a source that outlives its hooks.json limit and logs the timeout', () => {
     writeStub('persistent-mode', 'setTimeout(() => {}, 25000);\n');
 

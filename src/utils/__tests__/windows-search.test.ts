@@ -141,6 +141,8 @@ describe('every Node entry point hardens the Windows executable search', () => {
     for (const name of readdirSync(join(ROOT, 'templates', 'hooks')).filter((n) => n.endsWith('.mjs'))) found.add(`templates/hooks/${name}`);
     found.add('scripts/run-provider-advisor.js'); // `omc ask` spawns it
     found.add('src/hud/index.ts'); // the HUD statusline wrapper imports dist/hud/index.js
+    found.add('scripts/change-window-hook.mjs'); // the git hook wrappers of the change window start it in the repository
+    found.add('scripts/attention-host-probe.mjs'); // starts `claude agents`
     return [...found].sort();
   }
 

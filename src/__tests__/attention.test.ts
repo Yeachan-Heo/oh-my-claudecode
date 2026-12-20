@@ -4,7 +4,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { attentionCommand, attentionReply } from '../cli/commands/attention.js';
-import { collectAttention, readAttentionForHud, type AttentionItem } from '../features/attention/index.js';
+import {
+  claimAttentionRefresh,
+  collectAttention,
+  readAttentionForHud,
+  writeAttentionCache,
+  type AttentionItem,
+} from '../features/attention/index.js';
 import { sendToPane } from '../features/rate-limit-wait/tmux-detector.js';
 import { renderAttention } from '../hud/elements/attention.js';
 import { resolveSessionStatePaths } from '../lib/worktree-paths.js';
@@ -272,6 +278,23 @@ describe('omc attention switch and HUD cache', () => {
     expect(cache?.items.map((entry) => entry.session_id)).toEqual(['A']);
     expect(typeof cache?.generatedAt).toBe('string');
     expect(JSON.parse(readFileSync(join(process.env.OMC_HOME ?? '', 'state', 'attention-cache.json'), 'utf8')).host).toBe('ok');
+  });
+
+  it('keeps the cache of each directory apart, so a HUD shows only the items of its own directory', () => {
+    const other = join(root, 'other');
+    mkdirSync(other);
+    execFileSync('git', ['init', '-q', other]);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'A' })] }, repo);
+    writeAttentionCache({ host: 'ok', items: [item({ session_id: 'B' })] }, other);
+
+    expect(readAttentionForHud(env, repo)?.items.map((entry) => entry.session_id)).toEqual(['A']);
+    expect(readAttentionForHud(env, other)?.items.map((entry) => entry.session_id)).toEqual(['B']);
+  });
+
+  it('lets one refresh start per directory within the refresh window', () => {
+    expect(claimAttentionRefresh(repo)).toBe(true);
+    expect(claimAttentionRefresh(repo)).toBe(false);
+    expect(claimAttentionRefresh(join(repo, 'sub'))).toBe(true);
   });
 });
 
