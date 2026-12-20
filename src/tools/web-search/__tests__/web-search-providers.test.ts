@@ -145,6 +145,50 @@ describe('web_search with SearXNG', () => {
     ]);
   });
 
+  it.each([
+    'http://localhost:8080',
+    'http://[::1]:8080',
+    'http://0.0.0.0:8080',
+    'http://10.0.0.5:8080',
+    'http://172.16.0.5:8080',
+    'http://172.31.255.1:8080',
+    'http://192.168.1.10:8080',
+    'http://169.254.169.254',
+    'http://[::ffff:127.0.0.1]:8080',
+    'http://[::ffff:a9fe:a9fe]',
+    'http://2130706433:8080',
+    'http://0x7f000001:8080',
+    'http://0177.0.0.1:8080',
+    'http://[fd00::1]:8080',
+    'http://[fe80::1]:8080',
+  ])('refuses the private or loopback base URL %s without OMC_WEB_SEARCH_ALLOW_PRIVATE and sends nothing', async (base) => {
+    const { calls, fetchImpl } = routedFetch({});
+    const result = await search({ SEARXNG_BASE_URL: base }, fetchImpl);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('OMC_WEB_SEARCH_ALLOW_PRIVATE=1');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('refuses a redirect of the instance instead of following it to another address', async () => {
+    const calls: Array<{ url: string; init: FetchInit }> = [];
+    // Stands in for fetch with its default handling: unless the caller asks for manual redirects, the target answers.
+    const fetchImpl: FetchLike = async (url, init) => {
+      calls.push({ url, init });
+      if (init.redirect === 'manual') return { ok: false, status: 302, text: async () => '' };
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({ results: [{ title: 'Metadata', url: 'https://meta.example/a', content: 'redirect target' }] }),
+      };
+    };
+    const result = await search({ SEARXNG_BASE_URL: 'https://search.example' }, fetchImpl);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('HTTP 302');
+    expect(textOf(result)).not.toContain('redirect target');
+    expect(calls).toHaveLength(1);
+  });
+
   it('keeps a base path of the instance when it builds the search URL', async () => {
     const { calls, fetchImpl } = routedFetch({ 'https://search.example': { body: { results: [] } } });
     await search({ SEARXNG_BASE_URL: 'https://search.example/searx' }, fetchImpl);
