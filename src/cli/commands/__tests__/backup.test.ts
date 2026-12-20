@@ -397,6 +397,17 @@ describe('omc backup', () => {
       expect(code).toBe(0);
       expect(decodeFiles(readFileSync(file, 'utf8')).get('big.bin')?.equals(big)).toBe(true);
     });
+
+    it.each(['a\\b', 'C:notes'])('refuses to export a state file named %j, which verify and restore reject, and writes nothing', async (name) => {
+      write(join(omcRoot, name), 'x\n');
+
+      const { code, file } = await exportTo('unsafe-name.ndjson');
+
+      expect(code).toBe(1);
+      expect(existsSync(file)).toBe(false);
+      expect(errored.join('\n')).toContain(name);
+      expect(errored.join('\n')).toMatch(/cannot be restored/);
+    });
   });
 
   describe('verify', () => {
