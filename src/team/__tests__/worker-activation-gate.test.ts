@@ -338,6 +338,9 @@ describe('worker recovery activation gate', () => {
       "const cp=require('node:child_process')",
       "const child=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});child.unref()",
       `fs.writeFileSync(${JSON.stringify(childPidPath)},String(child.pid))`,
+      // Stay alive past the gate's 150 ms identity check. A root that exits inside that window is
+      // reported as provider_spawn_failed, which would skip the containment path this test covers.
+      'setTimeout(()=>process.exit(0),1000)',
     ].join(';');
 
     const result = await runWorkerActivationGate({
@@ -348,8 +351,8 @@ describe('worker recovery activation gate', () => {
     const childPid = Number(readFileSync(childPidPath, 'utf8'));
     try {
       // Under containment the gate can only signal launch.sh by pid, so the terminal record must say
-      // cleanup_unverified with cleanup_verified false. The run result depends on whether the provider
-      // is still alive when the gate terminates it, so only the two possible results are accepted.
+      // cleanup_unverified with cleanup_verified false. The run result depends on whether the supervisor
+      // still finds the provider alive when it terminates it, so only the two possible results are accepted.
       expect(['ran', 'provider_cleanup_unverified']).toContain(result.outcome);
       expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8'))).toMatchObject({ outcome: 'cleanup_unverified', cleanup_verified: false });
     } finally {
