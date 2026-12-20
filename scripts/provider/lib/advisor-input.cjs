@@ -75,8 +75,9 @@ function verifyPath(raw, base, { realpathFn, env = process.env, platform = proce
   try { real = resolveReal(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
   let baseReal;
   try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
-  // Containment is separator- and case-aware the way the platform names paths (native Windows realpath returns backslashes).
-  if (!pathWithin(real, baseReal, platform)) return { refusal: `outside the worktree (${base})` };
+  // Containment is separator-aware the way the platform names paths (native Windows realpath returns backslashes and
+  // the actual on-disk casing, so compare it case-sensitively: case-sensitive NTFS directories can hold distinct siblings).
+  if (!pathWithin(real, baseReal, platform, { caseInsensitive: false })) return { refusal: `outside the worktree (${base})` };
   // The resolved path can spell a credential name that the raw form hid (a Windows 8.3 alias, a symlink target).
   if (credentials.some((re) => caseless(re).test(real))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
   const rel = pathApi.relative(baseReal, real);

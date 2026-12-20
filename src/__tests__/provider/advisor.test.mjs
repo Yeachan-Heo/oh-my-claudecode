@@ -810,7 +810,7 @@ describe('provider advisor verifyPath path handling', () => {
     const paths = new Map([
       [base.toLowerCase(), base],
       [win(base, 'notes.txt').toLowerCase(), win(base, 'notes.txt')],
-      [win(base, 'src', 'app.js').toLowerCase(), 'c:\\users\\worker\\WORKTREE\\src\\app.js'],
+      [win(base, 'src', 'app.js').toLowerCase(), win(base, 'src', 'app.js')],
       [win(base, 'sub', '.omc', 'state.txt').toLowerCase(), win(base, 'sub', '.omc', 'state.txt')],
       [win(base, 'sub', '.OMC', 'state.txt').toLowerCase(), win(base, 'sub', '.OMC', 'state.txt')],
       [win(base, '.env.local').toLowerCase(), win(base, '.env.local')],
@@ -829,7 +829,7 @@ describe('provider advisor verifyPath path handling', () => {
     const root = verify('notes.txt');
     check(root.real && !root.refusal, js(root));
     const nested = verify('src/app.js');
-    check(nested.real && !nested.refusal && nested.real === 'c:\\users\\worker\\WORKTREE\\src\\app.js', js(nested));
+    check(nested.real && !nested.refusal && nested.real === win(base, 'src', 'app.js'), js(nested));
     const outside = verify('C:\\Users\\worker\\other\\notes.txt');
     check(outside.refusal && outside.refusal.includes('outside the worktree'), js(outside));
     const sibling = verify('C:\\Users\\worker\\worktree2\\notes.txt');
@@ -915,5 +915,23 @@ describe('provider advisor verifyPath path handling', () => {
     } finally {
       fsLib.realpathSync.native = originalNative;
     }
+  });
+  it('(P6) Windows case-sensitive directories: a sibling that differs only by case is outside the worktree', () => {
+    const base = 'C:\\tasks\\repo';
+    const paths = new Map([
+      ['C:\\tasks\\repo', 'C:\\tasks\\repo'],
+      ['C:\\tasks\\repo\\notes.txt', 'C:\\tasks\\repo\\notes.txt'],
+      ['C:\\tasks\\REPO\\notes.txt', 'C:\\tasks\\REPO\\notes.txt'],
+    ]);
+    const realpathFn = (p) => {
+      const hit = paths.get(String(p));
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    const verify = (raw) => inputLib.verifyPath(raw, base, { realpathFn, env: {}, platform: 'win32' });
+    const inside = verify('C:\\tasks\\repo\\notes.txt');
+    check(inside.real === 'C:\\tasks\\repo\\notes.txt' && !inside.refusal, js(inside));
+    const sibling = verify('C:\\tasks\\REPO\\notes.txt');
+    check(sibling.refusal && sibling.refusal.includes('outside the worktree'), js(sibling));
   });
 });
