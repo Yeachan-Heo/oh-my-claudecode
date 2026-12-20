@@ -9,19 +9,25 @@
 import { BDD_KEYWORDS, TYPE_CHECKER_PREFIXES } from './constants.js';
 import type { CommentInfo, FilterResult, CommentFilter } from './types.js';
 
-/** Comment delimiter at the start of a comment (//, #, slash-star, --, HTML, ;, *) and spaces after it. */
-const COMMENT_DELIMITER = /^(?:\/\/+|\/\*+|<!--|--|#+|;+|\*)\s*/;
+/**
+ * Where a comment body can start: at the start of each line (after its
+ * delimiter: //, #, slash-star, --, HTML, ;, *), and after a second #, // or
+ * slash-star that follows a space on the same line.
+ */
+const BODY_START = /(?<=^|\n)[ \t]*(?:\/\/+|\/\*+|<!--|--|#+|;+|\*)?[ \t]*|(?<=\s)(?:\/\/+|\/\*+|#+)[ \t]*/g;
 
 /**
- * True when the text, or the comment body after its delimiter, starts with
- * `phrase`. A phrase ending in a letter or digit must end there as well, so
- * 'region' does not match 'regional'.
+ * True when the text, or a comment body inside it, starts with `phrase`. A
+ * phrase ending in a letter or digit must end there as well, so 'region' does
+ * not match 'regional'.
  */
 function startsWithPhrase(text: string, phrase: string): boolean {
   const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const end = /[a-z0-9]$/.test(phrase) ? '(?![a-z0-9])' : '';
   const pattern = new RegExp(`^${escaped}${end}`);
-  return pattern.test(text) || pattern.test(text.replace(COMMENT_DELIMITER, ''));
+  return [...text.matchAll(BODY_START)].some(
+    (match) => match.index !== undefined && pattern.test(text.slice(match.index + match[0].length))
+  );
 }
 
 /**
