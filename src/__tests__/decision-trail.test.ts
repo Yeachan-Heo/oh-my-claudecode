@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -322,6 +322,7 @@ describe('native decision trail', () => {
     const directory = tempDir();
     const project = join(directory, 'project');
     mkdirSync(project);
+    expect(spawnSync('git', ['init', '-q', project], { encoding: 'utf8' }).status).toBe(0);
     const central = join(directory, 'central');
     const code = `
       const { mkdirSync, writeFileSync } = await import('node:fs');
@@ -403,6 +404,37 @@ describe('native decision trail', () => {
     expect(redirected.paths[0]).not.toBe(redirected.paths[1]);
     expect(redirected.paths[0]).not.toBe(local.paths[0]);
     expect(redirected.rows.map((rows: { identity: { runId: string } }[]) => rows[0].identity.runId)).toEqual(['workspace-0', 'workspace-1']);
+  });
+
+  it('does not reuse a shared centralized non-Git legacy trail as a sibling write target', async () => {
+    const directory = tempDir();
+    const first = join(directory, 'first');
+    const second = join(directory, 'second');
+    mkdirSync(first);
+    mkdirSync(second);
+    const central = join(directory, 'central');
+    const legacyPath = join(central, 'non-git', 'state', 'decision-trail-locked-trail.tsv');
+    mkdirSync(dirname(legacyPath), { recursive: true });
+    writeFileSync(legacyPath, `${DECISION_TRAIL_HEADER}\n2026-12-12T00:00:00Z\told\tLegacy choice\tNone considered\told evidence\n`);
+    const code = `
+      const { defaultDecisionTrailPath, legacyDecisionTrailPath, appendDecisionTrail, readDecisionTrail } = await import(process.argv[1]);
+      const [first, second] = process.argv.slice(2);
+      const paths = [first, second].map(root => defaultDecisionTrailPath('locked-trail', root));
+      for (const [i, path] of paths.entries()) {
+        await appendDecisionTrail(path, { taskSlug: 'locked-trail', runId: 'central-' + i,
+          event: 'run-start', decision: 'Begin', rejected: 'None considered', evidence: 'central fixture' });
+      }
+      const legacy = legacyDecisionTrailPath('locked-trail', first);
+      console.log(JSON.stringify({ paths, legacy, legacyRows: await readDecisionTrail(legacy) }));
+    `;
+    const result = JSON.parse(await runSource(code, [sourceUrl, first, second], {
+      OMC_STATE_DIR: central, OMC_DISABLE_MULTIREPO: '1', GIT_CEILING_DIRECTORIES: directory,
+    }));
+    expect(result.legacy).toBe(legacyPath);
+    expect(result.paths[0]).not.toBe(legacyPath);
+    expect(result.paths[1]).not.toBe(legacyPath);
+    expect(result.paths[0]).not.toBe(result.paths[1]);
+    expect(result.legacyRows.map((row: { decision: string }) => row.decision)).toEqual(['Legacy choice']);
   });
 
   it('does not reuse a shared workspace legacy trail as a sibling write target', async () => {

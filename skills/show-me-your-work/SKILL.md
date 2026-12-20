@@ -57,6 +57,10 @@ if (!root) throw new Error('cannot resolve installed OMC root; set OMC_PLUGIN_RO
 const { appendDecisionTrail, defaultDecisionTrailPath } = await import(
   pathToFileURL(join(root, 'dist/features/decision-trail/index.js')).href
 );
+const { hardenWindowsExeSearch } = await import(
+  pathToFileURL(join(root, 'dist/utils/windows-search.js')).href
+);
+hardenWindowsExeSearch();
 const trail = defaultDecisionTrailPath('audit-task', '/absolute/project/directory');
 const row = await appendDecisionTrail(trail, {
   taskSlug: 'audit-task',
@@ -76,6 +80,8 @@ instead import the source module directly:
 ```bash
 node --import tsx --input-type=module <<'JS'
 	import { appendDecisionTrail, defaultDecisionTrailPath } from './src/features/decision-trail/index.ts';
+	import { hardenWindowsExeSearch } from './src/utils/windows-search.ts';
+	hardenWindowsExeSearch();
 	const trail = defaultDecisionTrailPath('audit-task', '/absolute/project/directory');
 	const row = await appendDecisionTrail(trail, {
 		taskSlug: 'audit-task',
@@ -96,9 +102,11 @@ timestamp for recorded events.
 The canonical path is `<OMC root>/<project scope>/state/decision-trail-{task-slug}.tsv`.
 The root follows native `OMC_STATE_DIR` and parent `.omc-workspace` resolution.
 The project scope separates sibling repositories under a shared root.
-When a pre-scope trail already exists at
+In a project-owned state root, when a pre-scope trail already exists at
 `<OMC root>/state/decision-trail-{task-slug}.tsv` and the scoped file does not,
 `defaultDecisionTrailPath` reopens the legacy trail instead of starting a second file.
+A shared workspace or non-Git centralized root never reuses a legacy trail because
+its rows carry no project identity.
 Sessions for the same project and task share one file. The task slug accepts
 only lowercase letters, digits, and single separating hyphens, up to 128 characters.
 
