@@ -1236,6 +1236,30 @@ describe('scaleUp duplicate worker guard', () => {
     expect(existsSync(worktreePath)).toBe(true);
   });
 
+  it('does not fail the rollback on a reused worktree of a worker already reserved in config', async () => {
+    config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'named' });
+    const worktreePath = join(getOmcRoot(resolve(cwd)), 'team', 'demo-team', 'worktrees', 'worker-2');
+    await mkdir(worktreePath, { recursive: true });
+    gitWorktreeMocks.ensureWorkerWorktree.mockReturnValue({ path: worktreePath, branch: 'worker-2', detached: false, created: false });
+    gitWorktreeMocks.restoreWorktreeRootAgents.mockReturnValue({ restored: false, reason: 'no_backup' });
+    tmuxSessionMocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (
+      splitTarget: string,
+      direction: 'right' | 'down',
+      _cwd: string,
+      provider: 'tmux' | 'cmux',
+    ) => ({
+      commandSucceeded: false as const, provider, splitTarget, direction, rawOutput: '', stderr: 'split refused', paneId: null,
+    }));
+
+    const result = await scaleUp('demo-team', 1, 'claude', [{ subject: 'demo', description: 'demo task' }], cwd,
+      { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).not.toContain('rollback incomplete');
+    expect(config.active_scale_up?.phase).not.toBe('failed');
+    expect(existsSync(worktreePath)).toBe(true);
+  });
+
   it('records durable orphan evidence when split succeeds without an addressable pane id', async () => {
     config = makeConfig({ state_revision: 4, next_worker_index: 2, worktree_mode: 'disabled' });
     tmuxUtilsMocks.tmuxSpawn.mockImplementation((args: string[]) => {
@@ -2163,19 +2187,33 @@ describe('scaleUp duplicate worker guard', () => {
           launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
       ],
     });
+    // Earlier tests change these mocks (vi.clearAllMocks keeps implementations): the values this test needs are set here,
+    // and the previous implementations are put back afterwards so that no later test depends on this one.
+    const previousLiveness = tmuxSessionMocks.getWorkerLiveness.getMockImplementation();
+    const previousKill = tmuxSessionMocks.killOwnedWorkerPane.getMockImplementation();
+    const previousExec = tmuxUtilsMocks.tmuxExec.getMockImplementation();
+    const previousLaunch = workerLaunchMocks.loadWorkerLaunchAttempt.getMockImplementation();
+    tmuxUtilsMocks.tmuxExec.mockImplementation(() => undefined);
     tmuxSessionMocks.getWorkerLiveness.mockReset();
     tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
-    // The default kill mock runs tmuxExec, which an earlier test leaves throwing (vi.clearAllMocks keeps implementations): the pane kill is stated here.
-    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => {});
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => {});
     workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
     workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
       attempt_id: 'attempt-loaded', currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started',
     });
 
-    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true },
-      { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true },
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
 
-    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
-    expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ provider: 'herdr', paneId: 'w1:p2' }));
+      expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+      expect(tmuxSessionMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ provider: 'herdr', paneId: 'w1:p2' }));
+    } finally {
+      if (previousLiveness) tmuxSessionMocks.getWorkerLiveness.mockImplementation(previousLiveness);
+      if (previousKill) tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(previousKill);
+      if (previousExec) tmuxUtilsMocks.tmuxExec.mockImplementation(previousExec);
+      if (previousLaunch) workerLaunchMocks.loadWorkerLaunchAttempt.mockImplementation(previousLaunch);
+      else workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
+    }
   });
 });
