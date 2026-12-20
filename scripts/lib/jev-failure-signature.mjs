@@ -52,7 +52,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       }
       const literalWord = (token) => (token.type === 'word'
         && token.parts?.length === 1 && token.parts[0].kind === 'lit' ? token.parts[0].text : null);
-      const separatorOps = new Set([';', '&', '&&', '||', '|', '|&', '(', ')']);
+      const separatorOps = new Set([';', '&', '&&', '||', '|', '|&', '(', ')', '\n']);
       const commandPrefixWords = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', 'time', '{']);
       const scanList = (list) => {
         const cases = [];
@@ -121,11 +121,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   let out = '';
   let pendingSpace = false;
   let wordStart = true; // whether the next character begins a new shell word
+  let afterListOperator = false; // out ends with &&, ||, | or |& in the current shell context
   const flushSpace = () => {
     if (pendingSpace) {
       out += ' ';
       pendingSpace = false;
     }
+    afterListOperator = false;
   };
   for (let i = 0; i < command.length; i++) {
     const top = stack[stack.length - 1];
@@ -137,6 +139,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       pendingSpace = false;
       top.start = out.length; // the delimiter line starts a fresh line
       wordStart = true;
+      afterListOperator = false;
       continue;
     }
     if (top.quote === 'single') {
@@ -171,6 +174,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       if (ch === '"') {
         stack.pop();
         out += ch;
+        afterListOperator = false;
       } else if (ch === '$' && command[i + 1] === '(') {
         out += '$(';
         i++;
@@ -196,6 +200,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         pendingSpace = false;
         stack.pop();
         wordStart = false;
+        afterListOperator = false;
       } else {
         flushSpace();
         stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
@@ -232,28 +237,42 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         out += ch;
         top.start = out.length;
         wordStart = true; // a case arm body begins after its pattern terminator
+        afterListOperator = false;
       } else if (top.depth > 0) {
         top.depth--;
         out += ch;
         top.start = top.savedStarts.pop() ?? top.start;
         wordStart = false;
+        afterListOperator = false;
       } else {
         stack.pop();
         out += ch;
         wordStart = false;
+        afterListOperator = false;
       }
     } else if (ch === '\n' || (ch === '\r' && command[i + 1] === '\n')) {
       if (ch === '\r') i++;
       pendingSpace = false;
-      if (out.length > 0 && !out.endsWith('\n')) out += '\n'; // a command separator, not a space
-      top.start = out.length;
+      if (afterListOperator) {
+        pendingSpace = true; // a newline after &&, ||, | or |& continues the command
+      } else {
+        if (out.length > 0 && !out.endsWith('\n')) out += '\n'; // a command separator, not a space
+        top.start = out.length;
+      }
       wordStart = true;
     } else if (/\s/.test(ch)) {
-      pendingSpace = out.length > top.start;
+      pendingSpace = pendingSpace || out.length > top.start;
       wordStart = true;
     } else {
       flushSpace();
       out += ch;
+      if (ch === '|') {
+        afterListOperator = true;
+      } else if (ch === '&') {
+        afterListOperator = out.endsWith('&&') || out.endsWith('|&');
+      } else {
+        afterListOperator = false;
+      }
       wordStart = /[;|&()<>]/.test(ch);
     }
   }

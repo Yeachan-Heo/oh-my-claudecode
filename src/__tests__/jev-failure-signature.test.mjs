@@ -173,6 +173,40 @@ describe('errorSeriesKey', () => {
       .toBe(exit('test -f "$(case case in case)   pwd ;; esac)"/missing'));
   });
 
+  it('handles contextual case keywords in compound commands and nested cases', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    const compound = `test -f "$(if true; then case x in x) echo 'a  b' ;; esac; fi)"/missing`;
+    expect(exit(compound))
+      .toBe(exit(`test -f "$(if true; then case x in x)   echo 'a  b' ;; esac; fi)"/missing`));
+    expect(exit(compound))
+      .not.toBe(exit(`test -f "$(if true; then case x in x) echo 'a b' ;; esac; fi)"/missing`));
+    const nested = `test -f "$(case x in x) case y in y) pwd ;; esac ;; esac)"/missing`;
+    expect(exit(nested))
+      .toBe(exit(`test -f "$(case x in x) case y in y)   pwd ;; esac ;; esac)"/missing`));
+    // The last arm can be closed by a plain ; before esac in the body phase.
+    const bodyEsac = `test -f "$(case x in x) echo 'a  b'; esac)"/missing`;
+    expect(exit(bodyEsac))
+      .toBe(exit(`test -f "$(case x in x)   echo 'a  b'; esac)"/missing`));
+    expect(exit(bodyEsac))
+      .not.toBe(exit(`test -f "$(case x in x) echo 'a b'; esac)"/missing`));
+  });
+
+  it('normalizes continuation newlines after list operators', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit('true && test -f /missing')).toBe(exit('true &&\ntest -f /missing'));
+    expect(exit('false || test -f /missing')).toBe(exit('false ||\ntest -f /missing'));
+    expect(exit('echo a | cat')).toBe(exit('echo a |\ncat'));
+    expect(exit('echo a |& cat')).toBe(exit('echo a |&\ncat'));
+    // A real command separator newline is still preserved.
+    expect(exit('true\ntest -f /missing')).not.toBe(exit('true test -f /missing'));
+  });
+
+  it('resets case command state on newline tokens', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit('test -f "$(true\ncase x in x) pwd ;; esac)"/missing'))
+      .toBe(exit('test -f "$(true\ncase x in x)   pwd ;; esac)"/missing'));
+  });
+
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     expect(exit('test -f $(pwd)/missing')).toBe(exit('test -f $( pwd)/missing'));
