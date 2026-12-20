@@ -338,7 +338,11 @@ describe('cache occupancy registry', () => {
         mod = path ? await import(path) : await import('../cache-occupancy.js');
       }
       try {
-        expect(await mod.publishCacheOccupancy(checkout, dir)).toBe(true);
+        // Unnamed records are foreign, so no local process-start identity is compared; precompute it so the Windows_NT naming mock cannot intercept the PowerShell probe.
+        const published = unnamed
+          ? (path ? mod.publishCacheOccupancy(checkout, dir, process.pid, 'owner-start') : await mod.publishCacheOccupancy(checkout, dir, 'owner-start'))
+          : (path ? mod.publishCacheOccupancy(checkout, dir) : await mod.publishCacheOccupancy(checkout, dir));
+        expect(published).toBe(true);
         const file = join(registry, readdirSync(registry)[0]);
         const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
         writeFileSync(file, JSON.stringify({ ...record, pid: pid ?? record.pid, updatedAt: new Date(Date.now() - ageDays * day).toISOString() }));
@@ -513,6 +517,42 @@ describe('cache occupancy registry', () => {
         machineId.value = '';
       }
     });
+
+  // Hooks renew with only the root and config dir: a valid OMC_SESSION_OWNER_PID names the owner, an absent or invalid one falls back to the parent process.
+  it.each([
+    ['absent', null],
+    ['invalid', 'not-a-pid'],
+    ['out-of-range', '0'],
+  ])('renews the parent process record in a subprocess when OMC_SESSION_OWNER_PID is %s', async (_label, override) => {
+    // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
+    const mod = await import('../../../scripts/lib/cache-occupancy.mjs');
+    const pluginRoot = join(dir, 'checkout');
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    mkdirSync(pluginRoot, { recursive: true });
+    expect(mod.publishCacheOccupancy(pluginRoot, dir, process.pid, 'owner-start')).toBe(true);
+    const file = join(registry, readdirSync(registry)[0]);
+    const record = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string };
+    writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString() }));
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      MODULE_URL: new URL('../../../scripts/lib/cache-occupancy.mjs', import.meta.url).href,
+      OCCUPANCY_ROOT: pluginRoot,
+      OCCUPANCY_CONFIG: dir,
+    };
+    if (override === null) delete env.OMC_SESSION_OWNER_PID;
+    else env.OMC_SESSION_OWNER_PID = override;
+    const result = spawnSync(process.execPath, [
+      '--input-type=module',
+      '-e',
+      'const { renewCacheOccupancy } = await import(process.env.MODULE_URL); console.log(JSON.stringify({ renewed: renewCacheOccupancy(process.env.OCCUPANCY_ROOT, process.env.OCCUPANCY_CONFIG) }));',
+    ], { encoding: 'utf8', timeout: 15_000, env });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ renewed: true });
+    const renewed = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string; processStartIdentity: string };
+    expect(renewed.processStartIdentity).toBe('owner-start');
+    expect(Date.now() - Date.parse(renewed.updatedAt)).toBeLessThan(60_000);
+  });
 
   it.skipIf(process.platform === 'win32')('the plugin UserPromptSubmit hook renews its session occupancy record', async () => {
     const pluginRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
