@@ -69,6 +69,10 @@ export interface CustomNote {
   source: "manual" | "learned";
   category: string;
   content: string;
+  /** Set by the memory write guard when a write conflicts with this note */
+  conflicted?: boolean;
+  /** Ids of the memory items this note conflicts with */
+  conflict_with?: string[];
 }
 
 export interface ConfigPattern {
@@ -105,11 +109,18 @@ export interface HotPath {
  * User directive that must survive compaction
  */
 export interface UserDirective {
+  id?: string;
   timestamp: number;
   directive: string;
   context: string;
   source: "explicit" | "inferred";
   priority: "high" | "normal";
+  /** Absolute epoch milliseconds after which the directive no longer applies. */
+  expiresAt?: number;
+  /** Set by the memory write guard when a write conflicts with this directive */
+  conflicted?: boolean;
+  /** Ids of the memory items this directive conflicts with */
+  conflict_with?: string[];
 }
 
 export interface ProjectMemoryContext {

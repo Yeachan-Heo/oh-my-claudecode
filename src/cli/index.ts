@@ -57,6 +57,18 @@ import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
+import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
+import {
+  memoryDiagnoseCommand,
+  memoryHistoryCommand,
+  memoryReportCommand,
+  memoryForgetCommand,
+  memoryIndexCommand,
+  memoryResetCommand,
+  memorySearchCommand,
+  memoryStatusCommand,
+} from './commands/memory.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -83,6 +95,8 @@ import { intakeCommand } from './commands/intake.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { sshCommand } from './commands/ssh.js';
+import { mcpCommand } from './commands/mcp-registry.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1243,6 +1257,119 @@ sessionCmd
   });
 
 /**
+ * Memory command - inspect and remove project memory directives
+ */
+const memoryCmd = program
+  .command('memory')
+  .description('Inspect and edit project memory');
+
+const memoryDirectivesCmd = memoryCmd
+  .command('directives')
+  .description('List and remove project memory directives');
+
+memoryDirectivesCmd
+  .command('list')
+  .description('List directives with their ids and whether they are active')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryDirectivesListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+/**
+ * Memory index commands. The index is read only when OMC_MEMORY_INDEX=1;
+ * the commands themselves work without it.
+ */
+memoryCmd
+  .command('status')
+  .description('Show the memory index switch, the index file and the vector state')
+  .action(async () => {
+    await memoryStatusCommand(resolveProjectMemoryRoot(process.cwd()));
+  });
+
+memoryCmd
+  .command('index')
+  .description('Build or refresh the memory index')
+  .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
+  .action(async (options) => {
+    const exitCode = await memoryIndexCommand(resolveProjectMemoryRoot(process.cwd()), { force: options.force });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('reset')
+  .description('Delete the memory index; wiki pages and notes are kept')
+  .action(async () => {
+    await memoryResetCommand(resolveProjectMemoryRoot(process.cwd()));
+  });
+
+memoryCmd
+  .command('search <query>')
+  .description('Search wiki pages, notes, directives and the notepad')
+  .option('--kind <kinds>', 'Comma-separated kinds: wiki, note, directive, notepad')
+  .option('--limit <n>', 'Maximum number of hits', (value) => Number.parseInt(value, 10), 10)
+  .option('--json', 'Output as JSON')
+  .action(async (query: string, options) => {
+    const kinds = typeof options.kind === 'string' ? options.kind.split(',') : undefined;
+    const exitCode = await memorySearchCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      query,
+      { kinds, limit: options.limit, json: options.json },
+    );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('forget')
+  .description('Delete the wiki pages whose sources are only this session')
+  .requiredOption('--session <id>', 'Session id to forget')
+  .option('--dry-run', 'List the pages without deleting them')
+  .action(async (options) => {
+    const exitCode = await memoryForgetCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      { session: options.session, dryRun: options.dryRun },
+    );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('diagnose')
+  .description('Check whether the memory index can run (better-sqlite3, FTS5, vectors)')
+  .action(async () => {
+    const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(process.cwd()));
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('history <slug>')
+  .description('Show the stored versions of a wiki page, or the version that answers a time (needs OMC_WIKI_HISTORY=1)')
+  .option('--as-of <time>', 'World time (ISO): the version that holds at this instant')
+  .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant')
+  .action(async (slug: string, options) => {
+    const exitCode = await memoryHistoryCommand(
+      resolveProjectMemoryRoot(process.cwd()),
+      slug,
+      { asOf: options.asOf, knownAsOf: options.knownAsOf },
+    );
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryCmd
+  .command('report')
+  .description('Write the wiki lint report, with the claim checks, to .omc/wiki/reports/lint.md (needs OMC_WIKI_CLAIMS=1)')
+  .action(async () => {
+    const exitCode = await memoryReportCommand(resolveProjectMemoryRoot(process.cwd()));
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+memoryDirectivesCmd
+  .command('remove <id>')
+  .description('Remove a directive by the id shown in `omc memory directives list`')
+  .action(async (id: string) => {
+    const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+/**
  * Quality gates command - show normalized gate configuration and skill resolution.
  */
 const qualityGatesCmd = program
@@ -1750,6 +1877,8 @@ if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+program.addCommand(sshCommand());
+program.addCommand(mcpCommand());
 
 /**
  * Returns the fully-configured commander program.
