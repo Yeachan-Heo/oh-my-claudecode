@@ -88,6 +88,18 @@ describe('detectWorkContext', () => {
     expect(result.signals.manifests).toEqual(['package.json']);
   });
 
+  it('counts native C/C++ source and header files as code', () => {
+    const result = detectWorkContext({
+      prompt: 'help me',
+      files: ['CMakeLists.txt', 'src/main.c', 'src/engine.cpp', 'include/engine.h', 'README.md', 'docs/manual.pdf'],
+      state: 'auto',
+    });
+
+    expect(result.context).toBe('dev');
+    expect(result.signals.code_files).toBe(3);
+    expect(result.signals.manifests).toContain('cmakelists.txt');
+  });
+
   it('defaults to dev with low confidence when nothing points either way', () => {
     const result = detectWorkContext({});
 
@@ -407,6 +419,18 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
   it('gives no note for a document project while the switch is off', () => {
     const cwd = projectWith({ 'notes/a.md': '', 'notes/b.docx': '' });
     expect(runKeywordHook(cwd, 'hello there', 'session-docs-off')).not.toContain(NOTE_START);
+  });
+
+  it('does not classify a C/C++ project as knowledge from its documents alone', () => {
+    const cwd = projectWith({
+      'CMakeLists.txt': 'cmake_minimum_required(VERSION 3.20)',
+      'src/main.c': 'int main(void) { return 0; }',
+      'src/engine.cpp': 'int engine() { return 1; }',
+      'include/engine.h': 'int engine();',
+      'README.md': '# Project',
+      'docs/manual.pdf': '',
+    });
+    expect(runKeywordHook(cwd, 'hello there', 'session-native', ON)).not.toContain(NOTE_START);
   });
 
   it('scans the project root when the hook runs in a subdirectory', () => {

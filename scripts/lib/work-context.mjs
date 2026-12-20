@@ -40,10 +40,13 @@ const DEV_TERMS = [
   'endpoint', 'api', 'kod', 'code', 'migrac', 'migration',
 ];
 
-// Root-level files that name a code project's package manager.
-const MANIFESTS = ['package.json', 'cargo.toml', 'go.mod', 'pyproject.toml'];
+// Root-level files that name a code project's package manager or build system.
+const MANIFESTS = ['package.json', 'cargo.toml', 'go.mod', 'pyproject.toml', 'cmakelists.txt', 'makefile', 'meson.build'];
 const DOC_EXTENSIONS = new Set(['.md', '.docx', '.pdf']);
-const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java']);
+const CODE_EXTENSIONS = new Set([
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.java',
+  '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx',
+]);
 
 function findTerms(text, stems) {
   const matchedStems = [];
