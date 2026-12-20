@@ -288,7 +288,10 @@ function sendCommand(contactId: string, text: string): string {
   return `/_send @${contactId} json ${JSON.stringify([{ msgContent: { type: "text", text } }])}`;
 }
 
-/** Resolves when the daemon answers the command with this corrId; rejects after SEND_TIMEOUT_MS. */
+/**
+ * Resolves when the daemon answers the command with newChatItems; rejects when it answers with an error type (the same
+ * corrId carries a refused command) and after SEND_TIMEOUT_MS.
+ */
 function awaitReply(socket: WebSocket, corrId: string): Promise<void> {
   return new Promise((resolveReply, reject) => {
     const finish = (error?: Error): void => {
@@ -298,7 +301,14 @@ function awaitReply(socket: WebSocket, corrId: string): Promise<void> {
       else resolveReply();
     };
     const onMessage = (event: MessageEvent): void => {
-      if (parseFrame(String(event.data)).corrId === corrId) finish();
+      const frame = parseFrame(String(event.data));
+      if (frame.corrId !== corrId) return;
+      const type = record(frame.resp).type;
+      if (type === "chatCmdError" || type === "chatError") {
+        finish(new Error(`the SimpleX daemon refused the message (${type})`));
+      } else if (type === "newChatItems") {
+        finish();
+      }
     };
     const timer = setTimeout(() => finish(new Error("the SimpleX daemon did not reply")), SEND_TIMEOUT_MS);
     socket.addEventListener("message", onMessage);

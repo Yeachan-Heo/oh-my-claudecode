@@ -201,6 +201,29 @@ function directRoomIds(accountData: SyncBody["account_data"]): Set<string> | und
   );
 }
 
+/**
+ * The direct-message rooms, read once at start: an incremental sync carries account data only when it changed, so a
+ * restart that resumes from a stored position would otherwise miss them. A failed read leaves the set empty and logs it.
+ */
+async function readDirectRooms(
+  get: (path: string) => Promise<Response>,
+  userId: string,
+  log: (message: string) => void,
+): Promise<Set<string>> {
+  try {
+    const response = await get(`/user/${encodeURIComponent(userId)}/account_data/m.direct`);
+    if (response.status === 404) return new Set();
+    if (!response.ok) {
+      log(`WARN: matrix m.direct returned HTTP ${response.status}`);
+      return new Set();
+    }
+    return directRoomIds({ events: [{ type: "m.direct", content: await readJson(response) }] }) ?? new Set();
+  } catch (error) {
+    log(`WARN: matrix m.direct request failed: ${String(error)}`);
+    return new Set();
+  }
+}
+
 function mentions(body: string, content: MatrixContent, selfId: string): boolean {
   const userIds = content["m.mentions"]?.user_ids;
   if (Array.isArray(userIds) && userIds.includes(selfId)) return true;
@@ -307,6 +330,7 @@ export async function runMatrixInbound(options: MatrixInboundOptions): Promise<v
         continue;
       }
       selfId = userId;
+      directRooms = await readDirectRooms(get, userId, log);
       continue;
     }
     const sync = (body ?? {}) as SyncBody;

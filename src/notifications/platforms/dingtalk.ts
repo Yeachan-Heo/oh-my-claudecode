@@ -1,7 +1,9 @@
 /**
  * DingTalk adapter over Stream mode. Inbound: the gateway returns a WebSocket endpoint and ticket; robot text
  * messages arrive as CALLBACK frames on the bot topic and are acknowledged. Outbound: a reply is posted to the
- * sessionWebhook of the latest robot message this process received, with an access token from gettoken.
+ * sessionWebhook of the latest robot message from an allowed sender that this process received, with an access token
+ * from gettoken. The target is held in memory by the process that receives the messages (the reply listener), so a
+ * send from another process (a hook) has no target and fails.
  * Protocol: dingtalk-stream-sdk-nodejs (MIT), src/client.ts and src/constants.ts, and its example/index.ts.
  * Settings come from the environment: OMC_DINGTALK_CLIENT_ID (AppKey), OMC_DINGTALK_CLIENT_SECRET (AppSecret).
  */
@@ -116,7 +118,7 @@ function handleFrame(
   socket: SocketLike,
   raw: string,
   onMessage: InboundHandler,
-  setReplyTarget: (target: ReplyTarget) => void,
+  setReplyTarget: (target: ReplyTarget, senderId: string) => void,
   log: (message: string) => void,
 ): void {
   let frame: Frame;
@@ -149,7 +151,7 @@ function handleFrame(
   const conversationId = typeof robot.conversationId === "string" ? robot.conversationId : "";
   if (typeof text === "string" && text !== "" && senderId !== "" && conversationId !== "") {
     if (typeof robot.sessionWebhook === "string" && typeof robot.sessionWebhookExpiredTime === "number") {
-      setReplyTarget({ url: robot.sessionWebhook, expiresAt: robot.sessionWebhookExpiredTime });
+      setReplyTarget({ url: robot.sessionWebhook, expiresAt: robot.sessionWebhookExpiredTime }, senderId);
     }
     onMessage({
       platform: "dingtalk",
@@ -169,7 +171,7 @@ function runSocket(
   signal: AbortSignal,
   webSocketImpl: SocketConstructor,
   onMessage: InboundHandler,
-  setReplyTarget: (target: ReplyTarget) => void,
+  setReplyTarget: (target: ReplyTarget, senderId: string) => void,
   log: (message: string) => void,
 ): Promise<void> {
   return new Promise((resolve) => {
@@ -205,7 +207,9 @@ export function createDingtalkAdapter(options: DingtalkAdapterOptions = {}): Pla
       const settings = dingtalkSettings(env());
       if (!settings) return failure("OMC_DINGTALK_CLIENT_ID and OMC_DINGTALK_CLIENT_SECRET are not set");
       if (!replyTarget || replyTarget.expiresAt <= Date.now()) {
-        return failure("no DingTalk conversation has messaged this process with a live sessionWebhook");
+        return failure(
+          "no DingTalk conversation has messaged this process with a live sessionWebhook; the reply listener holds it, so hook notifications cannot reach DingTalk",
+        );
       }
       const target = replyTarget;
       try {
@@ -228,11 +232,17 @@ export function createDingtalkAdapter(options: DingtalkAdapterOptions = {}): Pla
     async startInbound(onMessage, signal, log) {
       const settings = dingtalkSettings(env());
       if (!settings) return;
+      // Loaded here, not at the top: inbound.ts imports the registry, which imports this module.
+      const { senderAllowed } = await import("./inbound.js");
+      // Only an allowed sender's conversation becomes the reply target, so notifications never reach a stranger.
+      const setTarget = (target: ReplyTarget, senderId: string) => {
+        if (senderAllowed("dingtalk", senderId, env())) setReplyTarget(target);
+      };
       let failures = 0;
       while (!signal.aborted) {
         try {
           const url = await openStreamUrl(settings, fetchImpl());
-          await runSocket(url, signal, webSocketImpl(), onMessage, setReplyTarget, log);
+          await runSocket(url, signal, webSocketImpl(), onMessage, setTarget, log);
         } catch (error) {
           if (signal.aborted) return;
           log(`WARN: DingTalk stream connect failed: ${String(error)}`);

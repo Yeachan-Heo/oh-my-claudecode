@@ -299,20 +299,31 @@ export function createWecomAdapter(options: { env?: NodeJS.ProcessEnv; fetchImpl
       }
       const crypto = new WecomCrypto(settings.token, settings.encodingAESKey, settings.corpId);
       const server = createServer((request, response) => {
-        void readBody(request).then((body) => {
-          if (body === undefined) {
-            response.writeHead(413).end();
-            return;
-          }
-          const url = new URL(request.url ?? "/", "http://callback.invalid");
-          const result = handleWecomCallback(
-            { method: request.method ?? "", query: url.searchParams, body },
-            crypto,
-            onMessage,
-            log,
-          );
-          response.writeHead(result.status, { "Content-Type": "text/plain; charset=utf-8" }).end(result.body);
-        });
+        void readBody(request)
+          .then((body) => {
+            if (body === undefined) {
+              response.writeHead(413).end();
+              return;
+            }
+            try {
+              const url = new URL(request.url ?? "/", "http://callback.invalid");
+              const result = handleWecomCallback(
+                { method: request.method ?? "", query: url.searchParams, body },
+                crypto,
+                onMessage,
+                log,
+              );
+              response.writeHead(result.status, { "Content-Type": "text/plain; charset=utf-8" }).end(result.body);
+            } catch (error) {
+              // An unparsable request target must not reject the promise: the listener shares the daemon process.
+              log(`WARN: WeCom callback request rejected: ${String(error)}`);
+              response.writeHead(400).end();
+            }
+          })
+          .catch((error) => {
+            log(`WARN: WeCom callback request failed: ${String(error)}`);
+            response.destroy();
+          });
       });
       try {
         await listen(server, settings.host, settings.port, signal);

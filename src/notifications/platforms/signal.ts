@@ -8,9 +8,12 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { InboundHandler, PlatformAdapter } from "./registry.js";
+import { writeSecureJson } from "./secure-json.js";
 
 /** Signal accepts one message of this size; longer text is sent as several messages. */
 export const SIGNAL_MAX_MESSAGE_CHARS = 8000;
@@ -49,19 +52,37 @@ export function splitForSignal(text: string): string[] {
   return parts.length > 0 ? parts : [""];
 }
 
-/** Timestamps of messages this process sent, so their echoes are not injected back. Keyed by the sent timestamp. */
-const sentTimestamps = new Map<string, number>();
+/**
+ * Timestamps of messages sent, so their echoes are not injected back. The file is shared by the hook process that sends
+ * and the listener process that receives the echoes, so it cannot be kept in memory.
+ */
+function signalSentPath(): string {
+  return getGlobalOmcStatePath("notify", "signal-sent.json");
+}
 
-function rememberSent(timestamp: string, now: number): void {
-  sentTimestamps.set(timestamp, now);
-  for (const [key, sentAt] of sentTimestamps) {
-    if (now - sentAt >= ECHO_TTL_MS || sentTimestamps.size > ECHO_LIMIT) sentTimestamps.delete(key);
-    else break;
+/** Sent timestamps and the time each was sent; a broken file reads as empty. */
+function readSent(file: string): Record<string, number> {
+  if (!existsSync(file)) return {};
+  try {
+    const sent = asRecord(asRecord(JSON.parse(readFileSync(file, "utf-8")))?.sent) ?? {};
+    return Object.fromEntries(Object.entries(sent).filter((entry): entry is [string, number] => typeof entry[1] === "number"));
+  } catch {
+    return {};
   }
 }
 
-function isRecentlySent(timestamp: string, now: number): boolean {
-  const sentAt = sentTimestamps.get(timestamp);
+function rememberSent(file: string, timestamp: string, now: number): void {
+  const sent = readSent(file);
+  sent[timestamp] = now;
+  const kept = Object.entries(sent)
+    .filter(([, sentAt]) => now - sentAt < ECHO_TTL_MS)
+    .sort(([, a], [, b]) => b - a)
+    .slice(0, ECHO_LIMIT);
+  writeSecureJson(file, { sent: Object.fromEntries(kept) });
+}
+
+function isRecentlySent(file: string, timestamp: string, now: number): boolean {
+  const sentAt = readSent(file)[timestamp];
   return sentAt !== undefined && now - sentAt < ECHO_TTL_MS;
 }
 
@@ -109,6 +130,7 @@ export async function sendSignal(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: typeof fetch = fetch,
+  sentFile: string = signalSentPath(),
 ): Promise<NotificationResult> {
   const settings = signalSettings(env);
   if (!settings) {
@@ -124,7 +146,7 @@ export async function sendSignal(
   for (const part of splitForSignal(payload.message)) {
     try {
       const sent = sentTimestampOf(await rpcCall(settings, "send", { recipient: [settings.recipient], message: part }, fetchImpl));
-      rememberSent(sent, Date.now());
+      rememberSent(sentFile, sent, Date.now());
       if (messageId === undefined) messageId = sent;
     } catch (error) {
       return { platform: "signal", success: false, error: `signal send failed: ${String(error)}` };
@@ -137,7 +159,12 @@ export async function sendSignal(
  * The inbound message of one receive event, or null when the event is not a message to hand on: another account's
  * event, an echo of this account, a group message, or (in self-chat mode) anything but a note to self.
  */
-export function signalMessageFromEvent(data: string, settings: SignalSettings, now: number = Date.now()): InboundMessage | null {
+export function signalMessageFromEvent(
+  data: string,
+  settings: SignalSettings,
+  now: number = Date.now(),
+  sentFile: string = signalSentPath(),
+): InboundMessage | null {
   const root = asRecord(parseJson(data));
   const envelope = asRecord(root?.envelope);
   if (!envelope) return null;
@@ -166,7 +193,7 @@ export function signalMessageFromEvent(data: string, settings: SignalSettings, n
   }
   if (dataMessage.groupInfo !== undefined && dataMessage.groupInfo !== null) return null;
   if (sender === undefined || typeof timestamp !== "number") return null;
-  if (isRecentlySent(String(timestamp), now)) return null;
+  if (isRecentlySent(sentFile, String(timestamp), now)) return null;
 
   const quote = asRecord(dataMessage.quote);
   return {
@@ -205,6 +232,8 @@ export interface SignalInboundOptions {
   signal: AbortSignal;
   log: (message: string) => void;
   fetchImpl?: typeof fetch;
+  /** The file of sent timestamps; the default is the shared OMC state file. */
+  sentFile?: string;
   /** Waits between reconnects; injected by tests. */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
@@ -269,7 +298,7 @@ export async function runSignalInbound(options: SignalInboundOptions): Promise<v
     failures = 0;
     try {
       await readEvents(response.body, (data) => {
-        const message = signalMessageFromEvent(data, settings);
+        const message = signalMessageFromEvent(data, settings, Date.now(), options.sentFile);
         if (message) onMessage(message);
       });
     } catch (error) {
