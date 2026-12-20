@@ -716,6 +716,10 @@ The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that
 
 Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per agent and session.
 
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_CONTENT_RULES_WHEN` | (unset) | Only `1` reads the `when` block of a rule (see [Call conditions](#call-conditions-when-omc_content_rules_when1)). Applies only with `OMC_CONTENT_RULES=1`. |
+
 Where the rules are: `.omc/rules/` in the project, `~/.omc/rules/`, `.github/instructions` and `.cursor/rules`. A rule file has a `condition`. A file in `.claude/rules`, or in the rules directory of `CLAUDE_CONFIG_DIR` (`~/.claude/rules` by default), with a `condition` is skipped (the host loads those directories itself; the row says `host-loaded-dir`). Project `.omc/rules/` is ignored by git in repositories that ignore `.omc/`: put a rule that the team must share in `.github/instructions` or `.cursor/rules`.
 
 ```markdown
@@ -816,8 +820,8 @@ Unverified: `exit_code` reads the `Exit code N` text of the PostToolUse result. 
 | `command` | the command of a Bash-like call matches this regular expression (case-insensitive) |
 | `bytes` | the byte length of the text the rule reads (tool input or tool response) is in range |
 | `lines` | the line count of that text is in range (a final line break starts no line) |
-| `exit_code` | the `Exit code N` of a tool response is in range; a response without one does not hold |
-| `intent` | the start of the last user message of the transcript (200 characters) matches this regular expression |
+| `exit_code` | the `Exit code N` line of a tool response (or `Error: Exit code N`, the host's form of a failure) is in range; a response without such a line does not hold, so a successful result has no code and `exit_code: "0"` never holds |
+| `intent` | the start of the last user message of the transcript (200 characters) matches this regular expression; `intent` and `recent_calls` read the last 2 MiB of the transcript, and a transcript that cannot be read holds neither |
 | `goal` | the objective of the active ultragoal goal matches this regular expression |
 | `recent_calls` | `{ count: "<range>", match: "<regular expression>" }`: the number of the last five tool calls of the transcript whose command, path or pattern matches is in range; `match` may be left out to count all of them |
 | `noul.<name>` | the yes-probability (0 to 1) that the judge of the classifier block `<name>` gives is in range (the block must be `type: noul`) |
@@ -995,9 +999,21 @@ The hooks share one loader, `scripts/lib/context-text-loader.mjs`, which imports
 | `OMC_CONTEXT_TEXT_SANITIZE` | (unset) | `1` or `true` enables the cleaning in the hooks listed above. Any other value leaves the messages unchanged. If the module cannot be loaded, the text is written uncleaned (fail-open). |
 | `OMC_CONTEXT_DEDUP` | (unset) | `1` or `true` makes the hooks below skip context that the transcript already holds (see [Context dedup](#context-dedup)). Ignored while `OMC_JEV_COMPACT_HOST_ATTACHMENTS` is `1` or `true`. |
 
-## Context dedup
+### Stop dispatcher (`OMC_STOP_PRIMARY=1`)
 
-The host runs `UserPromptSubmit` also on turns it starts itself (scheduled tasks, `/loop`, background subagent reports), so `keyword-detector.mjs` and `skill-injector.mjs` can write the same context again on every such turn. With `OMC_CONTEXT_DEDUP=1` a part of the context is skipped when the transcript (`transcript_path` of the hook payload) holds it byte for byte, as part of a `hook_additional_context` attachment of the same hook event, written after the last `compact_boundary`. When every part is skipped the hook writes `{ "continue": true, "suppressOutput": true }`. Parts shorter than 40 characters are never skipped. The scan reads the transcript backwards and stops at the first boundary, reading at most 8 MiB from the end; a read error, a missing file or a match beyond that budget counts as not held, so the context is written.
+Off by default. With `OMC_STOP_PRIMARY=1` the Stop hooks `context-guard-stop`, `budget-guard`, `workflow-drift-guard`, `persistent-mode` and `code-simplifier` run through `stop-dispatch.mjs`, and the host gets one answer per Stop. A stop (`continue: false`) of any source wins over the blocks, with or without a `stopReason`; the first such source in priority order is the one. One block is passed through with the joined system messages of all sources; several blocks give the block of the highest-priority source and name the others in a `Deferred:` line. Each decision is appended to `sessions/<id>/stop-primary.jsonl` with the outcome `stop`, `block` or `continue`.
+
+Costs and limits, switch on or off: `hooks/hooks.json` registers the dispatcher on every Stop whether or not the switch is on, so every Stop starts one more `run.cjs` and `node` process (the hook-process budget counts it). A source that outlives its `hooks.json` limit (20 s for `persistent-mode`) is stopped and counts as no answer; the dispatcher's own limit is 25 s. If the dispatcher itself fails, each guard answers `continue` (fail-open, as the dispatcher's header says), so budget enforcement does not block in that case.
+
+### Change window (`OMC_CHANGE_WINDOW=1`)
+
+Off by default. `omc change-window install` writes git hook wrappers in `.omc/change-window/hooks` and points `core.hooksPath` at them: commits and pushes are refused inside the configured blocked periods, and the refused change is kept in `ledger.jsonl`. `OMC_CHANGE_WINDOW=1` only adds the SessionStart notice; the install command prints a line when the switch is unset. The window is local to the clone: the config and the ledger live in the worktree where install ran, so a commit in another worktree of the same repository is refused with a message until the window is installed there or uninstalled. A push refused in the window stays pending until the remote-tracking ref holds the pushed commit.
+
+Test bypass: `OMC_CHANGE_WINDOW_NOW` replaces the clock only under `NODE_ENV=test`. The git hooks inherit the environment of the git command, so under `NODE_ENV=test` the override reaches them too. It is kept for the integration tests and is a known bypass of the window, not a guard.
+
+### Context dedup
+
+The host runs `UserPromptSubmit` also on turns it starts itself (scheduled tasks, `/loop`, background subagent reports), so `keyword-detector.mjs` and `skill-injector.mjs` can write the same context again on every such turn. In `keyword-detector.mjs` the skip covers the output of a turn with a keyword that resolves; the task-list notes of a turn without a keyword are written as before. With `OMC_CONTEXT_DEDUP=1` a part of the context is skipped when the transcript (`transcript_path` of the hook payload) holds it byte for byte, as part of a `hook_additional_context` attachment of the same hook event, written after the last `compact_boundary`. When every part is skipped the hook writes `{ "continue": true, "suppressOutput": true }`. Parts shorter than 40 characters are never skipped. The scan reads the transcript backwards and stops at the first boundary, reading at most 8 MiB from the end; a read error, a missing file or a match beyond that budget counts as not held, so the context is written.
 
 `post-tool-rules-injector.mjs` applies the same rule to the rules it has stored as injected in the session. A stored rule whose block (`[Rule: <path>]`, `[Match: ...]` and the body) is not in the transcript after the last boundary is removed from the store, so it is written again after a compaction that pushed it out of the history.
 

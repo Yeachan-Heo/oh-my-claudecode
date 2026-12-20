@@ -50,7 +50,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 11, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (2 processes)
+  Stop: 11, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off
   SessionEnd: 1,
 };
 
