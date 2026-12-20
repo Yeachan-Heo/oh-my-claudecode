@@ -9,10 +9,12 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { normalizeText } from './lib/owner-prompts.mjs';
-import { readJsonIfExists, writeAtomic } from './lib/store.mjs';
+import { readJsonIfExists, storeDir, writeAtomic } from './lib/store.mjs';
 
 const KINDS = ['focus_areas', 'asks', 'rules'];
 const MAXIMUM_QUOTE_CHARACTERS = 240;
+// A quote shorter than this is too little to show a prompt was quoted; a one-letter quote would pass any prompt that contains that letter.
+const MINIMUM_QUOTE_CHARACTERS = 12;
 const MINUTE_PATTERN = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
 const RULE_ID_PATTERN = /^[0-9a-f]{12}$/;
 const PROMPT_HEADER = /^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) · .*$/gm;
@@ -52,6 +54,7 @@ export function readGoals(raw) {
       const quotes = position.quotes.map((quote) => {
         if (!isPlainObject(quote) || typeof quote.text !== 'string' || !quote.text.trim()) throw new Error('every quote needs a text');
         if (quote.text.length > MAXIMUM_QUOTE_CHARACTERS) throw new Error(`a quote is longer than ${MAXIMUM_QUOTE_CHARACTERS} characters`);
+        if (collapse(quote.text).length < MINIMUM_QUOTE_CHARACTERS) throw new Error(`a quote is shorter than ${MINIMUM_QUOTE_CHARACTERS} characters`);
         if (typeof quote.at !== 'string' || !MINUTE_PATTERN.test(quote.at)) throw new Error('every quote needs at: YYYY-MM-DD HH:MM');
         return { text: quote.text, at: quote.at };
       });
@@ -143,7 +146,7 @@ function parseOptions(argv) {
 
 export function main(argv, root = process.cwd()) {
   const values = parseOptions(argv);
-  const store = resolve(root, '.omc', 'owner-goals');
+  const store = storeDir(root);
   mkdirSync(store, { recursive: true });
   const dismissedFile = join(store, 'dismissed-rules.json');
   const dismissed = new Set(readJsonIfExists(dismissedFile, []));
@@ -178,7 +181,9 @@ export function main(argv, root = process.cwd()) {
   writeAtomic(storeFile, `${JSON.stringify(merged, null, 2)}\n`);
   writeAtomic(join(store, 'rules-suggested.md'), suggestedMarkdown(merged.rules));
   if (newlyDismissed.length > 0) writeAtomic(dismissedFile, `${JSON.stringify([...dismissed].sort(), null, 2)}\n`);
-  if (values.map !== undefined) copyFileSync(resolve(root, values.map), join(store, 'owner-map.md'));
+  const map = values.map === undefined ? null : resolve(root, values.map);
+  // The map may already sit in the store (the path the skill names); copying a file onto itself is skipped.
+  if (map !== null && map !== join(store, 'owner-map.md')) copyFileSync(map, join(store, 'owner-map.md'));
   return {
     file: storeFile,
     active: Object.fromEntries(KINDS.map((kind) => [kind, merged[kind].filter((position) => position.status === 'active').length])),

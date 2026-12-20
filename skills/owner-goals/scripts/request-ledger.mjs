@@ -5,14 +5,15 @@
 // states with percent bands, and length limits on summaries, milestones and preferences. Stored in .omc/owner-goals/requests.json.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { isOwnerTyped, stripMemoryTags } from './lib/owner-prompts.mjs';
-import { readJsonIfExists, storeDir, writeAtomic } from './lib/store.mjs';
+import { projectRootOf, readJsonIfExists, storeDir, writeAtomic } from './lib/store.mjs';
 import { listTranscripts, readTranscript } from '../../../scripts/lib/transcript-reader.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 
 hardenWindowsExeSearch();
 
@@ -30,15 +31,6 @@ export function percentAllowed(percent) {
   return Number.isInteger(percent) && (percent === 0 || percent === 100 || (percent >= 10 && percent <= 30) || (percent >= 40 && percent <= 70) || (percent >= 80 && percent <= 95));
 }
 
-// The git common root of a working directory: the main checkout for a worktree, the repository itself otherwise. Null outside git.
-export function projectRootOf(cwd) {
-  if (!cwd) return null;
-  const result = spawnSync('git', ['-C', cwd, 'rev-parse', '--git-common-dir'], { encoding: 'utf-8' });
-  if (result.status !== 0) return null;
-  const common = resolve(cwd, result.stdout.trim());
-  return realpathSync(basename(common) === '.git' ? dirname(common) : common);
-}
-
 const readLedger = () => readJsonIfExists(join(storeDir(), 'requests.json'), { schema: 1, requests: [], decisions: {} });
 const writeLedger = (ledger) => writeAtomic(join(storeDir(), 'requests.json'), `${JSON.stringify(ledger, null, 2)}\n`);
 
@@ -49,7 +41,7 @@ export async function sessionsOf(days) {
     const { entries } = await readTranscript(item.file, { dedupeUserPrompts: true });
     const prompts = entries
       .filter((entry) => isOwnerTyped(entry) && entry.text)
-      .map((entry) => ({ at: entry.ts ?? '', text: stripMemoryTags(entry.text) }))
+      .map((entry) => ({ at: entry.ts ?? '', text: maskSecrets(stripMemoryTags(entry.text)) }))
       .filter((prompt) => prompt.text)
       .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
     if (prompts.length === 0) continue;

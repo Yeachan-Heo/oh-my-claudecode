@@ -5,18 +5,18 @@ outputs, or judge the work the prompts describe.
 
 ## Input
 
-- `owner-prompts.md`: the owner's prompts, oldest first. Each prompt starts with a header `## YYYY-MM-DD HH:MM · tool · project`.
-- With an incremental update, `new-owner-prompts.md` holds only the new prompts. Read `owner-goals.json` for the positions already
-  saved, and do not repeat a position that is already saved with the same meaning.
-- `dismissed-rules.json` (when it exists) lists rules the owner dismissed. Do not propose a rule that says the same thing as one of
+- `.omc/owner-goals/prompts/owner-prompts.md`: the owner's prompts, oldest first. Each prompt starts with a header `## YYYY-MM-DD HH:MM · tool · project`.
+- With an incremental update, `.omc/owner-goals/prompts/new-owner-prompts.md` holds only the new prompts. Read
+  `.omc/owner-goals/owner-goals.json` for the positions already saved, and do not repeat a position that is already saved with the same meaning.
+- `.omc/owner-goals/dismissed-rules.json` (when it exists) lists rules the owner dismissed. Do not propose a rule that says the same thing as one of
   them. The save step drops dismissed rules as well, so when you are unsure, leave the rule out.
 
-## Output 1: `owner-map.md`
+## Output 1: `.omc/owner-goals/owner-map.md`
 
 For each prompt you used, one line per item, with the quote copied word for word and the marker of its minute in `MM-DD HH:MM`
 form (for example `09-14 10:32`). Group the lines under the three kinds. Keep the owner's words: no paraphrase inside quotes.
 
-## Output 2: `goals.json`
+## Output 2: `.omc/owner-goals/goals.json`
 
 ```json
 {
@@ -47,4 +47,4 @@ An item that passes the first test is a rule even when it also looks like a requ
 
 - Do not invent a quote, a date, or a focus area the prompts do not show. If the prompts do not support an item, leave it out.
 - Keep the owner's language for `text`; keep code, paths and names as typed.
-- Write `owner-map.md` and `goals.json` only. Report how many prompts you read and how many items you kept per kind.
+- Write `.omc/owner-goals/owner-map.md` and `.omc/owner-goals/goals.json` only, at those paths. Report how many prompts you read and how many items you kept per kind.

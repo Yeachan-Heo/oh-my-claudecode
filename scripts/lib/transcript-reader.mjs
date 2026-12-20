@@ -9,7 +9,7 @@
 // such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
 // written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
 // `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
-// `input` is the serialized input of a tool call. `origin` is the object the host writes for a message (or null), `entrypoint` the host
+// `input` is the serialized input of a tool call, kept only when the read asks for it (`withInput`), otherwise null. `origin` is the object the host writes for a message (or null), `entrypoint` the host
 // entrypoint string (or null), `isMeta` the record's meta flag, `sessionId` and `cwd` the record's session and working directory.
 // `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
 // of one record share it. `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript, otherwise null.
@@ -47,8 +47,8 @@ function resultText(content) {
     .join('\n');
 }
 
-// Entries of one record (one JSONL line).
-export function entriesOf(record, agent = null) {
+// Entries of one record (one JSONL line). The serialized tool input is kept only with `withInput`.
+export function entriesOf(record, agent = null, withInput = false) {
   const ts = typeof record.timestamp === 'string' ? record.timestamp : null;
   const isSidechain = record.isSidechain === true;
   const host = {
@@ -80,7 +80,7 @@ export function entriesOf(record, agent = null) {
       entries.push({ ...base, kind: 'thinking' });
     } else if (block.type === 'tool_use') {
       const serialized = JSON.stringify(block.input ?? null) ?? '';
-      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: targetOf(block.input), input: serialized, chars: serialized.length });
+      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: targetOf(block.input), input: withInput ? serialized : null, chars: serialized.length });
     } else if (block.type === 'tool_result') {
       const text = resultText(block.content);
       entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, text, chars: text.length });
@@ -94,8 +94,9 @@ export function entriesOf(record, agent = null) {
 
 // Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).
 // With `dedupeUserPrompts`, a user entry with the same timestamp and text as an earlier one is left out and counted in `duplicates`:
-// host compaction rewrites the user rows of a session, so the same prompt can appear twice.
-export async function readTranscript(file, { agent = null, dedupeUserPrompts = false } = {}) {
+// host compaction rewrites the user rows of a session, so the same prompt can appear twice. With `withInput`, tool entries keep their
+// serialized input (the default keeps memory low for long sessions).
+export async function readTranscript(file, { agent = null, dedupeUserPrompts = false, withInput = false } = {}) {
   await stat(file);
   const entries = [];
   const seen = new Set();
@@ -109,7 +110,7 @@ export async function readTranscript(file, { agent = null, dedupeUserPrompts = f
     try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
     if (!isObject(record)) { skipped += 1; continue; }
     records += 1;
-    for (const entry of entriesOf(record, agent)) {
+    for (const entry of entriesOf(record, agent, withInput)) {
       if (dedupeUserPrompts && entry.kind === 'user') {
         const key = `${entry.ts}\n${entry.text}`;
         if (seen.has(key)) { duplicates += 1; continue; }
@@ -127,13 +128,13 @@ function toEpochMs(value) {
   return ms;
 }
 
-// Names of the entries of a directory of the given kind ('file' or 'dir'); a missing directory has none.
+// Names of the entries of a directory of the given kind ('file' or 'dir'); a missing or unreadable directory has none.
 async function namesIn(dir, kind) {
   let dirents;
   try {
     dirents = await readdir(dir, { withFileTypes: true });
   } catch (error) {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return [];
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'EACCES') return [];
     throw error;
   }
   return dirents.filter((dirent) => (kind === 'dir' ? dirent.isDirectory() : dirent.isFile())).map((dirent) => dirent.name);
@@ -190,7 +191,13 @@ export async function listTranscripts({
   if (codexDir) candidates.push(...await codexFiles(codexDir));
   const listed = [];
   for (const candidate of candidates) {
-    const { mtimeMs } = await stat(candidate.file);
+    let mtimeMs;
+    try {
+      ({ mtimeMs } = await stat(candidate.file));
+    } catch (error) {
+      if (error.code === 'ENOENT') continue; // removed after it was listed
+      throw error;
+    }
     if (mtimeMs >= lower && mtimeMs <= upper) listed.push({ ...candidate, mtimeMs });
   }
   return listed.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));

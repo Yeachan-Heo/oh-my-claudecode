@@ -4,7 +4,7 @@
 // sessions are read. Ported from the owner-goals export of claude-mem (see lib/owner-prompts.mjs). Secrets are masked before writing.
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
@@ -14,7 +14,7 @@ import {
   CODEX_INJECTED_PREFIXES,
   MAXIMUM_PROMPT_CHARACTERS,
   OWNER_ENTRYPOINTS,
-  isAgentWritten,
+  agentWrittenPrompts,
   isOwnerTyped,
   localMinute,
   normalizeText,
@@ -114,7 +114,7 @@ function readCodexSession(file) {
 // One Claude Code transcript: the owner-typed user entries, and the text of its assistant records (text blocks and tool inputs) joined per
 // record, so a fingerprint that spans blocks of one record is found.
 async function readClaudeTranscript(file, entrypoints) {
-  const { entries } = await readTranscript(file, { dedupeUserPrompts: true });
+  const { entries } = await readTranscript(file, { dedupeUserPrompts: true, withInput: true });
   const prompts = [];
   const records = new Map();
   const project = basename(dirname(file));
@@ -135,22 +135,21 @@ async function readClaudeTranscript(file, entrypoints) {
   return { prompts, chunks };
 }
 
-// Every transcript in the provenance window: prompts inside the window, and agent text for the provenance check.
+// Every transcript in the provenance window: prompts inside the window, and agent text for the provenance check. Agent text older than the
+// provenance days before the window is dropped here, as it cannot be the source of a prompt inside the window.
 export async function collectPrompts(options, window) {
-  const files = await listTranscripts({ since: window.lower - PROVENANCE_DAYS * DAY_MS, includeSubagents: true });
+  const provenanceStart = window.lower - PROVENANCE_DAYS * DAY_MS;
+  const files = await listTranscripts({ since: provenanceStart, includeSubagents: true });
   const prompts = [];
   const chunks = [];
   for (const item of files) {
     const part = item.source === 'codex'
       ? readCodexSession(item.file)
       : await readClaudeTranscript(item.file, options.entrypoints);
-    prompts.push(...part.prompts);
-    chunks.push(...part.chunks);
+    for (const prompt of part.prompts) if (prompt.epoch >= window.lower && prompt.epoch < window.upper) prompts.push(prompt);
+    for (const chunk of part.chunks) if (chunk.epoch >= provenanceStart) chunks.push(chunk);
   }
-  const inWindow = prompts
-    .filter((prompt) => prompt.epoch >= window.lower && prompt.epoch < window.upper)
-    .sort((a, b) => a.epoch - b.epoch);
-  return { prompts: inWindow, chunks };
+  return { prompts: prompts.sort((a, b) => a.epoch - b.epoch), chunks };
 }
 
 // The prompt as it is written: trimmed when it is very long, then with secrets masked.
@@ -167,10 +166,11 @@ export function sectionsOf(prompts, chunks, since) {
   const owner = [];
   const excluded = [];
   const fresh = [];
+  const written = agentWrittenPrompts(prompts, chunks);
   for (const prompt of prompts) {
     const minute = localMinute(prompt.epoch);
     const header = `## ${minute} · ${prompt.tool} · ${prompt.project}\nsession \`${prompt.session.slice(0, 8)}\`\n\n`;
-    if (isAgentWritten(prompt, chunks)) {
+    if (written.has(prompt)) {
       excluded.push(`${header}${renderedText(prompt.text)}\n`);
       continue;
     }
@@ -186,14 +186,18 @@ function writeOutput(out, name, text) {
   writeFileSync(join(out, name), text, { mode: 0o600 });
 }
 
-// Adds the output folder to the checkout's local exclude file when git would otherwise track it. Reports to stderr.
+// Adds the output folder to the checkout's local exclude file when git would otherwise track it. The entry is the output folder itself, or the
+// owner-goals store (.omc/owner-goals) when the output folder sits inside it, because the store holds the quotes too. A folder outside the
+// checkout, or the checkout itself, gets no entry. Reports to stderr.
 function keepOutOfGit(out) {
   const git = (args) => spawnSync('git', ['-C', out, ...args], { encoding: 'utf-8' });
   if (git(['rev-parse', '--is-inside-work-tree']).status !== 0) return;
   if (git(['check-ignore', '-q', '.']).status === 0) return;
-  const top = git(['rev-parse', '--show-toplevel']).stdout.trim();
+  const top = realpathSync(git(['rev-parse', '--show-toplevel']).stdout.trim());
+  const inside = relative(top, realpathSync(out)).split(sep).join('/');
+  if (inside === '' || inside === '..' || inside.startsWith('../') || isAbsolute(inside)) return;
+  const folder = /^\.omc\/owner-goals(\/|$)/.test(inside) ? '.omc/owner-goals' : inside;
   const exclude = resolve(out, git(['rev-parse', '--git-path', 'info/exclude']).stdout.trim());
-  const folder = relative(realpathSync(top), realpathSync(out)).split(sep)[0];
   mkdirSync(dirname(exclude), { recursive: true });
   appendFileSync(exclude, `\n/${folder}/\n`);
   process.stderr.write(`added /${folder}/ to ${exclude} so the prompts stay out of git\n`);
