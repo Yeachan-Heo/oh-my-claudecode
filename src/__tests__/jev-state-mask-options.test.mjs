@@ -663,6 +663,33 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('balances nested substitutions inside parameter-valued credentials', () => {
+    const input = `curl -U user:\${x:-$(printf }; echo ${SECRET})} https://example.com/`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('treats redirection operands as data before keyword recognition', () => {
+    for (const input of [
+      `curl $(> case echo x in; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(> case echo x in; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('recognizes raw arithmetic commands before opening shell groups', () => {
+    const input = [
+      `curl $( ((1 << 2`,
+      `)); printf https://example.com/) -U user:${SECRET}`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('treats esac in a case-pattern alternative as data', () => {
+    for (const input of [
+      `command $(case x in x|esac) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(case x in x|esac) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],
