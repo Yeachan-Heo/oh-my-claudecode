@@ -1,5 +1,16 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect } from 'vitest';
-import { TeamPaths, absPath, normalizeTaskFileStem } from '../state-paths.js';
+import {
+  TeamPaths,
+  absPath,
+  assertTeamStatePathSafeSync,
+  canonicalTeamStatePath,
+  canonicalTeamStateRoot,
+  normalizeTaskFileStem,
+  teamStateRoot,
+} from '../state-paths.js';
 
 describe('state-paths task/mailbox normalization', () => {
   it('normalizes numeric task ids to task-<id>.json', () => {
@@ -18,5 +29,23 @@ describe('state-paths task/mailbox normalization', () => {
 
   it('preserves absolute paths when resolving team state files', () => {
     expect(absPath('/workspace', '/already/absolute/path')).toBe('/already/absolute/path');
+  });
+});
+
+describe('canonicalTeamStatePath with a symlinked cwd', () => {
+  it('maps an absolute state path under the symlinked cwd to the canonical state root', () => {
+    const base = mkdtempSync(join(tmpdir(), 'state-paths-symlink-'));
+    try {
+      const real = join(base, 'real-ws');
+      const link = join(base, 'link-ws');
+      mkdirSync(real);
+      writeFileSync(join(real, '.omc-workspace'), '');
+      symlinkSync(real, link);
+      const rawRoot = teamStateRoot(link, 'demo');
+      expect(canonicalTeamStatePath(link, rawRoot)).toBe(canonicalTeamStateRoot(link, 'demo'));
+      expect(() => assertTeamStatePathSafeSync(link, rawRoot)).not.toThrow();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });
