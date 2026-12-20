@@ -321,6 +321,41 @@ describe('worker recovery activation gate', () => {
     expect(existsSync(`${runPath}.launched`)).toBe(false);
   });
 
+  it('does not claim cleanup_verified when a contained provider leaves a background child running', async () => {
+    vi.stubEnv('OMC_WORKER_LAUNCH_RECOVERY_GATE_CONTAINED', '1');
+    const readyPath = join(cwd, 'contained-child-ready.json');
+    const activatePath = join(cwd, 'contained-child-activate.json');
+    const runPath = join(cwd, 'contained-child-run.json');
+    const childPidPath = join(cwd, 'contained-child.pid');
+    const launchAttempt = await acceptedAttempt('worker-1', '%12', 'recovery-contained-child', 12, 'attempt-contained-child');
+    const record = { recovery_id: 'recovery-contained-child', worker_name: 'worker-1', replacement_generation: 12,
+      pane_attempt_id: 'attempt-contained-child', launch_attempt_id: launchAttempt.attempt_id, launch_nonce: launchAttempt.nonce,
+      instance_id: INSTANCE_ID, written_at: new Date().toISOString() };
+    writeFileSync(activatePath, JSON.stringify(record));
+    writeFileSync(runPath, JSON.stringify(record));
+    const script = [
+      "const fs=require('node:fs')",
+      "const cp=require('node:child_process')",
+      "const child=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});child.unref()",
+      `fs.writeFileSync(${JSON.stringify(childPidPath)},String(child.pid))`,
+    ].join(';');
+
+    await runWorkerActivationGate({
+      recoveryId: 'recovery-contained-child', workerName: 'worker-1', replacementGeneration: 12, paneAttemptId: 'attempt-contained-child',
+      readyPath, activatePath, runPath, providerArgv: [process.execPath, '-e', script],
+      launchAttempt, cwd, timeoutMs: 1_000, pollIntervalMs: 5,
+    });
+    const childPid = Number(readFileSync(childPidPath, 'utf8'));
+    try {
+      // Only the provider process group is reachable from the gate under containment, so the
+      // background child survives the gate and no cleanup proof may be published for it.
+      expect(isProcessAlive(childPid)).toBe(true);
+      expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8')).cleanup_verified).not.toBe(true);
+    } finally {
+      try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  });
+
   it('does not publish launched evidence when the provider executable cannot spawn', async () => {
     const readyPath = join(cwd, 'failed-ready.json');
     const activatePath = join(cwd, 'failed-activate.json');
