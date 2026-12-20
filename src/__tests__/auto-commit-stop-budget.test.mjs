@@ -1,3 +1,4 @@
+/* global process */
 // The Stop hook that commits the turn is killed by run.cjs at its hook timeout. The git commit inside it must give up before
 // that, so the failure cleanup (unstaging the turn's files) and the notice still run.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
