@@ -13,7 +13,7 @@ Analyze the repository's health metrics over time and report what matters most. 
 
 ## Data
 
-- The metrics series is `repo-health/<repository-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. The repository id is the repository directory name plus a short hash of its `origin` URL (or repository path when there is no origin), so sibling repositories sharing a workspace state root keep separate series.
+- The metrics series is `repo-health/<repository-id>/metrics-timeseries.csv` under the OMC state root (`.omc/` in the repository), with the header `date,open_issues,open_prs,prs_merged_7d,median_pr_merge_hours_7d,untriaged_issues`. The repository id is the repository name plus a short hash of the effective `gh` repository (`GH_REPO` when set, otherwise the local `origin` URL; or the repository path when there is no remote), so sibling repositories sharing a workspace state root keep separate series.
 - Append today's row by resolving the skill directory, then running the collector. `--out FILE` writes to another file. The lookup falls back to the plugin root in marketplace installs, where this body is a file and `${CLAUDE_SKILL_DIR}` is not substituted. When no candidate has the script, the lookup exits 1 and nothing runs.
 
 ```bash
@@ -21,7 +21,7 @@ for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT:-}/skills/repo-health" "${O
 node "$H/scripts/collect-metrics.mjs" --date YYYY-MM-DD
 ```
 
-- The script calls `gh issue list` and `gh pr list`, so `gh` must be installed and logged in. On any failure, when a list reaches the 1000-row limit (a truncated count), or when the date already has a row in the file, it exits with code 2 and leaves the file unchanged.
+- The script calls `gh issue list` and `gh pr list`, so `gh` must be installed and logged in. On any failure, when a list reaches the 1000-row limit (a truncated count), when the date already has a row in the file, or when the series lock cannot be acquired, it exits with code 2 and leaves the file unchanged. Concurrent runs are serialized by a state lock and recheck the date before appending.
 - Each row covers the 7 UTC days that end on `--date` for the merge counts and merge times. Open counts are the state at run time.
 
 ## Priorities

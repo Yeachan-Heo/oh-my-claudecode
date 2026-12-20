@@ -1,4 +1,4 @@
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -91,8 +91,10 @@ function writeFakeGh(
   dir: string,
   pulls: { open: unknown[]; merged: unknown[] } | null,
   issues: unknown[] = ISSUES,
+  delaySeconds = 0,
 ): void {
   mkdirSync(dir, { recursive: true });
+  const pause = delaySeconds > 0 ? `sleep ${delaySeconds}\n    ` : '';
   const prBody = (rows: unknown[]) => `cat <<'EOF'\n${JSON.stringify(rows)}\nEOF`;
   const prOutput = pulls === null
     ? 'exit 1'
@@ -108,7 +110,7 @@ function writeFakeGh(
 if [ -n "$GH_ARGS_LOG" ]; then printf '%s\\n' "$*" >> "$GH_ARGS_LOG"; fi
 case "$1 $2" in
   "issue list")
-    cat <<'EOF'
+    ${pause}cat <<'EOF'
 ${JSON.stringify(issues)}
 EOF
     ;;
@@ -134,7 +136,43 @@ function readRows(path: string): string[] {
   return readFileSync(path, 'utf8').trimEnd().split('\n');
 }
 
-function repositoryId(repo: string): string {
+function canonicalRepository(value: string, host = 'github.com'): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  let repoHost = '';
+  let repoPath = '';
+  const scp = /^[^@/\s]+@([^:/\s]+):(.+)$/.exec(trimmed);
+  if (scp) {
+    repoHost = scp[1];
+    repoPath = scp[2];
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    const url = new URL(trimmed);
+    repoHost = url.hostname;
+    repoPath = url.pathname;
+  } else {
+    const parts = trimmed.replace(/^\/+|\/+$/g, '').split('/');
+    if (parts.length === 2) {
+      repoHost = host;
+      repoPath = parts.join('/');
+    } else if (parts.length === 3) {
+      repoHost = parts[0];
+      repoPath = parts.slice(1).join('/');
+    } else {
+      return '';
+    }
+  }
+  const segments = repoPath.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/').filter(Boolean);
+  return repoHost && segments.length >= 2 ? `${repoHost.toLowerCase()}/${segments.slice(-2).join('/').toLowerCase()}` : '';
+}
+
+function idFromCanonical(canonical: string): string {
+  const name = canonical.split('/').pop()!.replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo';
+  return `${name}-${createHash('sha256').update(canonical).digest('hex').slice(0, 16)}`;
+}
+
+function repositoryId(repo: string, ghRepo = ''): string {
+  const canonicalGh = canonicalRepository(ghRepo);
+  if (canonicalGh) return idFromCanonical(canonicalGh);
   const git = (args: string[]) => spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
   const top = git(['rev-parse', '--show-toplevel']).stdout.trim();
   const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir']).stdout.trim();
@@ -142,7 +180,10 @@ function repositoryId(repo: string): string {
     ? dirname(common)
     : top;
   const remote = git(['remote', 'get-url', 'origin']);
-  const source = remote.status === 0 && remote.stdout.trim() ? remote.stdout.trim() : primary;
+  const origin = remote.status === 0 ? remote.stdout.trim() : '';
+  const canonicalOrigin = canonicalRepository(origin);
+  if (canonicalOrigin) return idFromCanonical(canonicalOrigin);
+  const source = origin || primary;
   const name = basename(primary).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo';
   return `${name}-${createHash('sha256').update(source).digest('hex').slice(0, 16)}`;
 }
@@ -201,6 +242,26 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(second.status).toBe(2);
     expect(second.stderr).toMatch(/date already present/);
     expect(readFileSync(out, 'utf8')).toBe(before);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('serializes concurrent runs for the same date and writes one row', async () => {
+    const slowDir = join(root, 'gh-slow');
+    writeFakeGh(slowDir, { open: THREE_OPEN_PRS, merged: [] }, ISSUES, 1);
+    const out = join(root, 'concurrent.csv');
+    const run = () => new Promise<{ status: number | null; stderr: string }>((resolve) => {
+      const child = spawn(process.execPath, [COLLECTOR, '--out', out, '--date', '2026-12-16'], {
+        env: { ...process.env, PATH: `${slowDir}${delimiter}${process.env.PATH ?? ''}` },
+      });
+      let stderr = '';
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      child.once('exit', (status) => resolve({ status, stderr }));
+    });
+    const results = await Promise.all([run(), run()]);
+    expect(results.map((result) => result.status).sort()).toEqual([0, 2]);
+    expect(results.find((result) => result.status === 2)?.stderr).toMatch(/date already present/);
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
@@ -273,7 +334,7 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     const standalone = join(root, 'standalone');
     cpSync(join(SKILLS_DIR, 'repo-health'), join(standalone, 'skills', 'repo-health'), { recursive: true });
     mkdirSync(join(standalone, 'hooks', 'lib'), { recursive: true });
-    for (const helper of ['state-root.mjs', 'windows-search.mjs']) {
+    for (const helper of ['state-root.mjs', 'state-lock.mjs', 'regular-file.mjs', 'windows-search.mjs']) {
       cpSync(join(REPO_ROOT, 'scripts', 'lib', helper), join(standalone, 'hooks', 'lib', helper));
     }
     const out = join(root, 'standalone.csv');
@@ -333,6 +394,39 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     ]);
     expect(readRows(seriesB)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(seriesB).not.toBe(seriesA);
+  });
+
+  it('namespaces the default series by the effective GH_REPO repository', () => {
+    const workspace = join(root, 'gh-repo-workspace');
+    const central = join(root, 'gh-repo-state');
+    const repo = join(workspace, 'local-alpha');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-gh' }));
+    expect(spawnSync('git', ['init', '-q', repo]).status).toBe(0);
+    expect(spawnSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/example/alpha.git']).status).toBe(0);
+    const run = (ghRepo: string, date: string) => spawnSync(process.execPath, [COLLECTOR, '--date', date], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        GH_REPO: ghRepo,
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    const alpha = run('example/alpha', '2026-12-16');
+    const beta = run('example/beta', '2026-12-17');
+    expect(alpha.status, alpha.stderr).toBe(0);
+    expect(beta.status, beta.stderr).toBe(0);
+    const workspaceId = `ws-gh-${createHash('sha256').update('ws-gh').digest('hex').slice(0, 16)}`;
+    const alphaId = repositoryId(repo, 'example/alpha');
+    const betaId = repositoryId(repo, 'example/beta');
+    expect(betaId).not.toBe(alphaId);
+    const alphaSeries = join(central, workspaceId, 'repo-health', alphaId, 'metrics-timeseries.csv');
+    const betaSeries = join(central, workspaceId, 'repo-health', betaId, 'metrics-timeseries.csv');
+    expect(readRows(alphaSeries)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(readRows(betaSeries)).toEqual([CSV_HEADER, '2026-12-17,4,3,0,,2']);
   });
 
   it('keeps sibling repositories separate in a shared workspace state root', () => {

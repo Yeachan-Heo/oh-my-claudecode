@@ -31,6 +31,7 @@ async function loadHelper(name) {
 }
 
 const { resolveOmcStateRoot } = await loadHelper('state-root.mjs');
+const { withStateFileLockSync } = await loadHelper('state-lock.mjs');
 const { hardenWindowsExeSearch } = await loadHelper('windows-search.mjs');
 
 hardenWindowsExeSearch();
@@ -74,9 +75,53 @@ function gitText(args, cwd) {
   }
 }
 
-// Repository name plus a short hash of its origin URL (or primary root when there is no origin).
+// Canonical host/owner/repo for URLs, scp-like remotes, and GH_REPO values.
+function canonicalRepository(value, defaultHost) {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  let host = '';
+  let path = '';
+  const scp = /^[^@/\s]+@([^:/\s]+):(.+)$/.exec(trimmed);
+  if (scp) {
+    host = scp[1];
+    path = scp[2];
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      host = url.hostname;
+      path = url.pathname;
+    } catch {
+      return '';
+    }
+  } else {
+    const parts = trimmed.replace(/^\/+|\/+$/g, '').split('/');
+    if (parts.length === 2) {
+      host = defaultHost;
+      path = parts.join('/');
+    } else if (parts.length === 3) {
+      host = parts[0];
+      path = parts.slice(1).join('/');
+    } else {
+      return '';
+    }
+  }
+  const segments = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/').filter(Boolean);
+  if (!host || segments.length < 2) return '';
+  return `${host.toLowerCase()}/${segments.slice(-2).join('/').toLowerCase()}`;
+}
+
+function identifierFromCanonical(canonical) {
+  const name = canonical.split('/').pop().replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo';
+  const hash = createHash('sha256').update(canonical).digest('hex').slice(0, 16);
+  return `${name}-${hash}`;
+}
+
+// Repository identity follows the effective gh repository (GH_REPO, else the local origin).
 // Unlike the project identifier, this never collapses to a multi-repo workspace id.
 function repositoryIdentifier(cwd) {
+  const defaultHost = (process.env.GH_HOST || 'github.com').trim().toLowerCase() || 'github.com';
+  const ghRepo = canonicalRepository(process.env.GH_REPO || '', defaultHost);
+  if (ghRepo) return identifierFromCanonical(ghRepo);
   const gitRoot = gitText(['rev-parse', '--show-toplevel'], cwd);
   if (!gitRoot) return 'non-git';
   const commonDir = gitText(['rev-parse', '--path-format=absolute', '--git-common-dir'], gitRoot);
@@ -85,7 +130,10 @@ function repositoryIdentifier(cwd) {
     && dirname(commonDir) !== gitRoot
     ? dirname(commonDir)
     : gitRoot;
-  const source = gitText(['remote', 'get-url', 'origin'], gitRoot) || primaryRoot;
+  const origin = gitText(['remote', 'get-url', 'origin'], gitRoot);
+  const canonicalOrigin = canonicalRepository(origin, defaultHost);
+  if (canonicalOrigin) return identifierFromCanonical(canonicalOrigin);
+  const source = origin || primaryRoot;
   const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
   return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repo'}-${hash}`;
 }
@@ -173,7 +221,14 @@ async function main(argv) {
       ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', repositoryIdentifier(process.cwd()), 'metrics-timeseries.csv');
     if (hasDate(out, options.date)) throw new Error(`date already present in ${out}: ${options.date}`);
     const row = buildRow(options.date);
-    appendRow(out, row);
+    mkdirSync(dirname(out), { recursive: true });
+    const locked = withStateFileLockSync(out, () => {
+      if (hasDate(out, options.date)) return 'duplicate';
+      appendRow(out, row);
+      return 'appended';
+    });
+    if (!locked.acquired) throw new Error(`could not lock ${out}`);
+    if (locked.value === 'duplicate') throw new Error(`date already present in ${out}: ${options.date}`);
     return 0;
   } catch (error) {
     process.stderr.write(`collect-metrics: ${error instanceof Error ? error.message : String(error)}\n`);
