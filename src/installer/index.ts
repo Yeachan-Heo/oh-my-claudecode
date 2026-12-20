@@ -2204,7 +2204,12 @@ function ensureStandaloneSkillScriptHelpers(): void {
   const targetDir = join(CLAUDE_CONFIG_DIR, 'scripts', 'lib');
   mkdirSync(targetDir, { recursive: true });
   for (const filename of STANDALONE_SKILL_SCRIPT_LIB_FILES) {
-    copyFileSync(join(packageLibDir, filename), join(targetDir, filename));
+    const sourcePath = join(packageLibDir, filename);
+    const targetPath = join(targetDir, filename);
+    if (lstatSync(targetPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      unlinkSync(targetPath);
+    }
+    copyFileSync(sourcePath, targetPath);
   }
 }
 

@@ -186,4 +186,22 @@ describe('install() bundled skill destination collisions', () => {
       rmSync(work, { recursive: true, force: true });
     }
   });
+
+  it('replaces symlinked standalone script helpers without modifying their targets', async () => {
+    const libDir = join(configDir, 'scripts', 'lib');
+    const external = join(configDir, 'external-state-root.mjs');
+    mkdirSync(libDir, { recursive: true });
+    writeFileSync(external, 'user-owned helper target\n');
+    symlinkSync(external, join(libDir, 'state-root.mjs'));
+
+    const { result } = await installBundledSkills();
+    const { getRuntimePackageRoot } = await freshInstaller();
+
+    expect(result.success).toBe(true);
+    expect(lstatSync(join(libDir, 'state-root.mjs')).isSymbolicLink()).toBe(false);
+    expect(readFileSync(external, 'utf8')).toBe('user-owned helper target\n');
+    expect(readFileSync(join(libDir, 'state-root.mjs'), 'utf8')).toBe(
+      readFileSync(join(getRuntimePackageRoot(), 'scripts', 'lib', 'state-root.mjs'), 'utf8'),
+    );
+  });
 });

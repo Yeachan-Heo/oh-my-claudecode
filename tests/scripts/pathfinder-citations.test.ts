@@ -119,6 +119,15 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('ignores semicolons inside Mermaid comment lines', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  %% Main entry; TODO\n  A["Start<br/>src/a.ts:3"] --> B["Next<br/>src/a.ts:10-10"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it.each(['src/app/[slug]/page.tsx', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts'])(
     'accepts a citation containing route or leading-dot path segments: %s',
     (routePath) => {

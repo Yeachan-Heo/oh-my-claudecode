@@ -136,6 +136,7 @@ function splitMermaidStatements(text) {
 }
 
 function parseMermaidLine(text, lineNo, block) {
+  if (text.trim().startsWith('%%')) return;
   for (const statement of splitMermaidStatements(text)) {
     const trimmed = statement.trim();
     if (trimmed === '' || trimmed.startsWith('%%') || MERMAID_KEYWORD.test(trimmed)) continue;

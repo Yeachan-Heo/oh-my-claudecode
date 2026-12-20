@@ -304,6 +304,32 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(out.window_open_until).toBe(new Date(Date.parse(state.started_at) + 24 * HOUR_MS).toISOString());
   });
 
+  it.each([
+    {
+      name: 'no CI runs exist yet',
+      runs: JSON.stringify([]),
+      evidence: 'no CI runs',
+    },
+    {
+      name: 'a workflow is still in progress',
+      runs: JSON.stringify([{ name: 'CI', status: 'in_progress', conclusion: null }]),
+      evidence: 'still running',
+    },
+  ])('keeps source-ci pending with a 45 s cadence after the window when $name', ({ runs, evidence }) => {
+    fakeGh({ runs });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200 });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    const ci = surfaceOf(out, 'source-ci');
+    expect(ci.status).toBe('pending');
+    expect(ci.evidence).toContain(evidence);
+    expect(out.done).toBe(false);
+    expect(out.next_delay_seconds).toBe(45);
+    expect(out.coverage_gaps).toEqual([]);
+  });
+
   it('a failed CI run is a failure: the sweep exits 1 and the cadence returns to 45 s', () => {
     fakeGh({ runs: JSON.stringify([{ name: 'CI', status: 'completed', conclusion: 'failure' }]) });
     writeState({ started_at: hoursAgo(1) });
