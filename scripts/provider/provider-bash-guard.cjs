@@ -362,7 +362,7 @@ const ANSI_C_SPAN = /\$'((?:[^'\\]|\\[\s\S])*)'/g; // every escape is read, also
 const ANSI_C_ESCAPE = /\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|c([\s\S])|([\s\S]))/g;
 // The numeric escapes (\0, \101, \x41, \u41, \u0041, \U6b, \U00000041; \u and \U take one to four and one to eight hex digits, as Bash reads them) are decoded to the character they name, and a NUL is dropped: Bash drops it while it joins the word (k$'\0'ill runs kill).
 // A control escape (\cX) and a value above U+10FFFF stay as written; the residuals are named in docs/HOOKS.md.
-const ANSI_C_NAMED = { n: '\n', t: '\t', r: '\r', e: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
+const ANSI_C_NAMED = { n: '\n', t: '\t', r: '\r', e: '\x1b', E: '\x1b', a: '\x07', b: '\b', f: '\f', v: '\v' };
 const decodeAnsiCBody = (body) => body.replace(ANSI_C_ESCAPE, (whole, oct, hex, u4, u8, cc, e) => { // the characters the process receives for the body of one $'...' span; a NUL stays as a NUL char
   // A numeric escape names one byte, so a value above 255 wraps ($'\400' is the NUL byte, as Bash writes it), and a backslash before a backslash, an apostrophe,
   // a double quote or a question mark is that character (\' is '): the two rules the delimiter and the flags of a word depend on.
@@ -385,6 +385,20 @@ const QUOTED_META = /[;&|(){}`$<>]/;
 // `case` and `esac` are reserved words only where a command starts, and the keywords before a command keep that position: `echo esac` and `cat > esac` pass `esac`
 // as an argument, and popping the case there would let the `)` of the next pattern close the substitution (case x in y) echo esac ;; x) cp src .git/config;; esac).
 const CASE_KEYWORDS = new Set(['case', 'in', 'esac', 'if', 'then', 'elif', 'else', 'fi', 'while', 'until', 'do', 'done', 'for', 'select', 'time', 'coproc', '!', '{', '}']);
+// The end of a `${...}` parameter expansion: its word may hold `)` and `}` as data (${x:-)}, ${x:-$(a)}), so the matching `}` is found with the quoted spans and the
+// escapes of the word skipped, and no substitution boundary is read inside it.
+function parameterExpansionEnd(source, openBrace) {
+  let brackets = 0;
+  for (let k = openBrace; k < source.length; k++) {
+    const e = source[k];
+    if (e === '\\') { k++; continue; }
+    if (e === "'") { let m = k + 1; while (m < source.length && source[m] !== "'") m++; k = m; continue; }
+    if (e === '"') { let m = k + 1; while (m < source.length) { if (source[m] === '\\') { m += 2; continue; } if (source[m] === '"') break; m++; } k = m; continue; }
+    if (e === '{') brackets++;
+    else if (e === '}') { brackets--; if (brackets === 0) return k; }
+  }
+  return source.length;
+}
 function commandSubEnd(source, open) {
   let level = 0;
   let quote = null;
@@ -410,6 +424,7 @@ function commandSubEnd(source, open) {
     const d = source[j];
     if (quote) {
       if (quote === '"' && d === '\\') { j++; continue; }
+      if (quote === '"' && d === '$' && source[j + 1] === '{') { j = parameterExpansionEnd(source, j + 1); continue; }
       if (quote === '"' && d === '$' && source[j + 1] === '(') {
         const close = commandSubEnd(source, j + 1);
         if (close >= source.length) return source.length;
@@ -443,7 +458,8 @@ function commandSubEnd(source, open) {
     if (d === '\\') { if (source[j + 1] !== '\n') inWord = true; j++; word = ''; continue; }
     if (/[A-Za-z0-9_]/.test(d)) { word += d; inWord = true; continue; }
     if (d === ' ' || d === '\t' || d === '\r') { flushWord(); inWord = false; continue; }
-    flushWord();
+    // a word is a reserved word only when it ends at a blank, a newline or an operator: the prefix of `esac-ignored` is no keyword, so a word that continues is dropped
+    if (/[ \t\n;&|()<>]/.test(d)) flushWord(); else { word = ''; cmdPos = false; }
     // `$'...'` is its own quoting: an escaped apostrophe (\') continues the span, so the single quotes of ANSI-C are not the ordinary ones here. An unquoted
     // single quote inside the span would otherwise close the quote state and let a literal `)` end the substitution (echo "$(echo $'\')'; cp src .git/config)").
     if (d === '$' && source[j + 1] === "'") {
@@ -455,17 +471,7 @@ function commandSubEnd(source, open) {
     }
     // The word of a parameter expansion holds `)` and `}` as data (${x:-)}): its end is the matching `}`, so a substitution boundary is not read there.
     if (d === '$' && source[j + 1] === '{') {
-      let brackets = 0;
-      let k = j + 1;
-      for (; k < source.length; k++) {
-        const e = source[k];
-        if (e === '\\') { k++; continue; }
-        if (e === "'") { let m = k + 1; while (m < source.length && source[m] !== "'") m++; k = m; continue; }
-        if (e === '"') { let m = k + 1; while (m < source.length) { if (source[m] === '\\') { m += 2; continue; } if (source[m] === '"') break; m++; } k = m; continue; }
-        if (e === '{') brackets++;
-        else if (e === '}') { brackets--; if (brackets === 0) break; }
-      }
-      j = k < source.length ? k : source.length - 1;
+      j = parameterExpansionEnd(source, j + 1);
       inWord = true;
       continue;
     }
@@ -543,21 +549,26 @@ function readHeredocWord(source, start) {
   };
   while (j < source.length && !/[ \t\n;&|<>()]/.test(source[j])) {
     const c = source[j];
-    if (c === '$' && source[j + 1] === "'") {
-      quoted = true;
-      let k = j + 2;
-      while (k < source.length) {
-        if (source[k] === '\\') { k += 2; continue; }
-        if (source[k] === "'") break;
-        k++;
+    if (c === '$') {
+      // a line continuation between the dollar and its quote is removed before the quoting starts (<<$<newline>'EOF' opens the quoted heredoc EOF)
+      let n = j + 1;
+      while (source[n] === '\\' && source[n + 1] === '\n') n += 2;
+      if (source[n] === "'") {
+        quoted = true;
+        let k = n + 1;
+        while (k < source.length) {
+          if (source[k] === '\\') { k += 2; continue; }
+          if (source[k] === "'") break;
+          k++;
+        }
+        const inner = source.slice(n + 1, k < source.length ? k : source.length);
+        // Bash ends the word at the first decoded NUL, so the delimiter is the text before it: <<$'EOF\0junk' opens a heredoc that ends on EOF.
+        delim += decodeAnsiCBody(inner).replace(/\u0000[\s\S]*$/, '');
+        j = k < source.length ? k + 1 : source.length;
+        continue;
       }
-      const inner = source.slice(j + 2, k < source.length ? k : source.length);
-      // Bash ends the word at the first decoded NUL, so the delimiter is the text before it: <<$'EOF\0junk' opens a heredoc that ends on EOF.
-      delim += decodeAnsiCBody(inner).replace(/\u0000[\s\S]*$/, '');
-      j = k < source.length ? k + 1 : source.length;
-      continue;
+      if (source[n] === '"') { quoted = true; j = n + 1; readDouble(); continue; }
     }
-    if (c === '$' && source[j + 1] === '"') { quoted = true; j += 2; readDouble(); continue; }
     if (c === "'" || c === '"') {
       quoted = true;
       const qch = c;
@@ -874,7 +885,7 @@ const blockedCommand = (command, config) => reason(command, config) !== null;
 const REDIRECT_WORD = /^\d*(?:<<<|<<|<>|<|>>|>)/;
 const redirectTargetAttached = (word) => { const m = REDIRECT_WORD.exec(word); return Boolean(m) && word.length > m[0].length; };
 const normalizeRedirects = (text) => String(text)
-  .replace(/\d*\s*[<>]\s*&\s*(?:\d+|-)-?/g, ' ')
+  .replace(/\d*\s*[<>]\s*&\s*(?:\d+-?|-)(?![\w.-])/g, ' ')
   .replace(/&>>/g, '>>')
   .replace(/&>/g, '>')
   .replace(/>\s*&/g, '>');
@@ -1397,7 +1408,10 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
     if (!u.length) continue;
     const name = base(u[0]);
     const args = u.slice(1);
-    if (name === 'find' && depth < 8) { for (const action of findActionCommands(u)) { const nested = bashWritesSupervision(action, config, depth + 1); if (nested) return nested; } }
+    if (name === 'find') {
+      if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
+      for (const action of findActionCommands(u)) { const nested = bashWritesSupervision(action, config, depth + 1); if (nested) return nested; }
+    }
     const writes = WRITE_COMMANDS.has(name) || (name === 'sed' && args.some((x) => /^-{1,2}i/.test(x)));
     const pathArgs = writeCommandPathOperands(name, args);
     if (writes && pathArgs.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
