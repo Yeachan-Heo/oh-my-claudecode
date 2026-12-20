@@ -2115,7 +2115,8 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
   });
 
   it.each([
-    'ralph fix the flaky login test in src/auth.ts and check the ci config, ok?',
+    'ralph fix the flaky login test and check the ci config, ok?',
+    'ralph fix the auth bug ok?',
     'use ralplan to plan this, thoughts?',
   ])('does not let a question mark later on the line drop an explicit command: %j', (prompt) => {
     const { context, ralphState } = detectInFreshCwd(prompt, 'session-review-question-command');
@@ -2124,11 +2125,30 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
     expect(ralphState).toBe(prompt.startsWith('ralph'));
   });
 
+  it('starts ralph for an imperative "use ralph" with a command verb and no comma before the question mark', () => {
+    const { context, ralphState } = detectInFreshCwd('use ralph fix the auth bug ok?', 'session-review-question-use-command');
+
+    expect(context).toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(true);
+  });
+
   it.each([
-    '/omc:ralph fix the auth bug in src/auth.ts ok?',
-    '!ralph fix the auth bug in src/auth.ts ok?',
-  ])('keeps an omc or bang invocation prefix before a question mark: %j', (prompt) => {
+    '/omc:ralph fix the auth bug ok?',
+    '!ralph fix the auth bug ok?',
+    '$ralph fix the auth bug ok?',
+  ])('keeps an omc, bang or dollar invocation prefix before a question mark: %j', (prompt) => {
     expect(detectInFreshCwd(prompt, 'session-review-prefix').context).toContain('[MAGIC KEYWORD: RALPH]');
+  });
+
+  it.each([
+    'does ralph handle merge conflicts?',
+    'can ralph run the tests?',
+    'will ralph plan before it builds?',
+  ])('does not start ralph for a question about it that has a command verb after the keyword: %j', (prompt) => {
+    const { context, ralphState } = detectInFreshCwd(prompt, 'session-review-question-verb');
+
+    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
   });
 
   it('drops the code-editing skills for a typographic apostrophe or hyphen in "do not implement" or "read-only"', () => {
