@@ -8,13 +8,24 @@ import { publishSession } from '../publish-session.js';
 
 let root: string;
 let fixtures: string;
+let previousHome: string | undefined;
+let previousUserProfile: string | undefined;
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'publish-project-'));
   fixtures = mkdtempSync(join(tmpdir(), 'publish-session-'));
+  // Receipts resolve through the canonical state root; a non-git root falls back to home.
+  previousHome = process.env.HOME;
+  previousUserProfile = process.env.USERPROFILE;
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
 });
 
 afterEach(() => {
+  if (previousHome === undefined) delete process.env.HOME;
+  else process.env.HOME = previousHome;
+  if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = previousUserProfile;
   rmSync(root, { recursive: true, force: true });
   rmSync(fixtures, { recursive: true, force: true });
 });
