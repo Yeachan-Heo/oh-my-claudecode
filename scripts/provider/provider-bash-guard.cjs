@@ -624,9 +624,17 @@ const WRITE_COMMANDS = new Set(['tee', 'cp', 'mv', 'rm', 'rmdir', 'mkdir', 'touc
 // that would collapse `..` before the link is followed.
 const MAX_LINK_HOPS = 40;
 // `deps` is for tests only: the path module (a Windows probe on another platform), lstat, readlink and the working directory.
-function canonicalPath(path, { pathApi = nodePath, lstat = lstatSync, readlink = readlinkSync, cwd = process.cwd() } = {}) {
+function canonicalPath(path, { pathApi = nodePath, lstat = lstatSync, readlink = readlinkSync, cwd = process.cwd } = {}) {
   const separators = pathApi.sep === '\\' ? /[\\/]+/ : /\/+/; // a backslash is an ordinary character of a name on POSIX
-  const absolute = pathApi.isAbsolute(path) ? path : `${cwd}/${path}`;
+  const currentDir = cwd();
+  const qualify = (p) => {
+    if (pathApi.sep !== '\\' || !pathApi.isAbsolute(p)) return p;
+    const root = pathApi.parse(p).root;
+    if (/^[A-Za-z]:/.test(root) || root.startsWith('\\\\') || root.startsWith('//')) return p;
+    const drive = /^[A-Za-z]:/.exec(pathApi.parse(currentDir).root); // a drive-root-relative path resolves against the current drive
+    return drive ? `${drive[0]}${p}` : p;
+  };
+  const absolute = pathApi.isAbsolute(path) ? qualify(path) : `${currentDir}/${path}`;
   let current = pathApi.parse(absolute).root; // the platform root is kept: `/`, or `C:\` on Windows
   const pending = absolute.slice(current.length).split(separators).filter(Boolean);
   let hops = 0;
@@ -643,7 +651,7 @@ function canonicalPath(path, { pathApi = nodePath, lstat = lstatSync, readlink =
     }
     if (!stat.isSymbolicLink()) { current = next; continue; }
     if (++hops > MAX_LINK_HOPS) throw new Error(`too many symbolic links in ${path}`);
-    const link = readlink(next);
+    const link = qualify(readlink(next));
     if (pathApi.isAbsolute(link)) current = pathApi.parse(link).root; // a relative target is resolved from the directory of the link, which is `current`
     pending.unshift(...(pathApi.isAbsolute(link) ? link.slice(current.length) : link).split(separators).filter(Boolean));
   }
@@ -693,6 +701,7 @@ function inExtraPaths(path, config, home = homedir()) {
 }
 // The path operands of sed: the -f script file and the target files; the -e expression and the script text (the first non-option when no -e/-f
 // is given) are not filesystem paths, so a long substitution script is not passed to the fail-closed path resolver.
+const SED_LONG_OPTIONS = ['binary', 'debug', 'expression', 'file', 'follow-symlinks', 'help', 'in-place', 'line-length', 'null-data', 'posix', 'quiet', 'regexp-extended', 'sandbox', 'separate', 'silent', 'unbuffered', 'version', 'zero-terminated'];
 function sedPathOperands(args) {
   const operands = [];
   let hasScript = false;
@@ -701,10 +710,12 @@ function sedPathOperands(args) {
     const arg = args[i];
     if (!afterOptions && arg === '--') { afterOptions = true; continue; }
     if (!afterOptions && arg.startsWith('--')) {
-      if (arg === '--expression') { hasScript = true; i++; continue; }
-      if (arg.startsWith('--expression=')) { hasScript = true; continue; }
-      if (arg === '--file') { hasScript = true; if (i + 1 < args.length) operands.push(args[++i]); continue; }
-      if (arg.startsWith('--file=')) { hasScript = true; operands.push(arg.slice('--file='.length)); continue; }
+      const eq = arg.indexOf('=');
+      const raw = arg.slice(2, eq < 0 ? undefined : eq);
+      const matches = SED_LONG_OPTIONS.filter((option) => option.startsWith(raw));
+      const option = raw && matches.length === 1 ? matches[0] : raw; // GNU getopt_long accepts a unique abbreviation
+      if (option === 'expression') { hasScript = true; if (eq < 0 && i + 1 < args.length) i++; continue; }
+      if (option === 'file') { hasScript = true; if (eq >= 0) operands.push(arg.slice(eq + 1)); else if (i + 1 < args.length) operands.push(args[++i]); continue; }
       continue;
     }
     if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
@@ -806,8 +817,13 @@ function fileReason(input, config = guardConfig(), env = process.env) {
   const pinned = typeof env.OMC_PROVIDER_FILE_ROOT_REAL === 'string' && env.OMC_PROVIDER_FILE_ROOT_REAL ? env.OMC_PROVIDER_FILE_ROOT_REAL : null;
   const boundary = pinned ? resolve(pinned) : resolve(root);
   if (!underDirectory(path, boundary)) return `path outside the task directory (${root})`;
-  const relative = path.slice(boundary.replace(/\/+$/, '').length).replace(/^\/+/, '');
-  if (relative.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x))) return 'path in a .git, .claude or .omc directory (shared repository state and session configuration; the task directory only)';
+  const hasForbidden = (candidate, base) => {
+    if (!underDirectory(candidate, base)) return false;
+    const relative = candidate.slice(base.replace(/\/+$/, '').length).replace(/^\/+/, '');
+    return relative.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x));
+  };
+  const lexicalBoundary = resolve(root);
+  if (hasForbidden(path, boundary) || hasForbidden(lexical, lexicalBoundary) || hasForbidden(lexical, boundary)) return 'path in a .git, .claude or .omc directory (shared repository state and session configuration; the task directory only)';
   return null;
 }
 

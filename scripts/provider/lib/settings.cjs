@@ -11,7 +11,7 @@ const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdi
 const { homedir } = require('node:os');
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
-const { providerEnv } = require('./env.cjs');
+const { executorEnv, providerEnv } = require('./env.cjs');
 const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
 
 const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
@@ -145,7 +145,8 @@ function addProvider(settings, opts) {
   const shims = installShims(profile, env, { target, extra: extraShims });
   const next = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
   const existingEnv = next.env && typeof next.env === 'object' && !Array.isArray(next.env) ? next.env : {};
-  const effectiveEnv = { ...env, ...existingEnv }; // the settings env block overrides the process environment of the session
+  const childEnv = executorEnv(env, { profile, session: !executor }); // the child gets the filtered env, then the settings env block
+  const effectiveEnv = { ...childEnv, ...existingEnv };
   const taskRoot = [effectiveEnv.OMC_PROVIDER_FILE_ROOT, effectiveEnv.OMC_TEAM_WORKTREE_PATH].find((p) => typeof p === 'string' && p);
   let pinnedTaskRoot = null;
   if (taskRoot) { try { pinnedTaskRoot = realpathSync(taskRoot); } catch { /* not resolvable: the guard keeps the configured root as written */ } }

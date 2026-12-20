@@ -437,6 +437,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const enoent = () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); };
     expect(guard.canonicalPath('C:\\Users\\u\\.claude', { pathApi: win32, lstat: enoent }), 'a drive-rooted path').toBe('C:\\Users\\u\\.claude');
     expect(guard.canonicalPath('C:/Users/u/.claude', { pathApi: win32, lstat: enoent }), 'forward slashes').toBe('C:\\Users\\u\\.claude');
+    const cwd = () => 'C:\\work\\repo';
+    expect(guard.canonicalPath('/Users/u/.claude', { pathApi: win32, lstat: enoent, cwd }), 'a root-relative path takes the current drive').toBe('C:\\Users\\u\\.claude');
+    expect(guard.canonicalPath('\\Users\\u\\.claude', { pathApi: win32, lstat: enoent, cwd }), 'a backslash root-relative path takes the current drive').toBe('C:\\Users\\u\\.claude');
+    expect(guard.canonicalPath('/Users/u/../.claude', { pathApi: win32, lstat: enoent, cwd }), 'a root-relative path keeps .. after qualification').toBe('C:\\Users\\.claude');
     const links = { 'C:\\work\\lnk': 'D:\\real\\dir', 'C:\\work\\rel': '..\\other' };
     const lstat = (p) => ({ isSymbolicLink: () => p in links });
     const readlink = (p) => links[p];
@@ -461,6 +465,43 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     for (const code of ['EACCES', 'EIO']) expect(() => guard.canonicalPath('/a/b', { lstat: failing(code) }), code).toThrow(code);
     for (const code of ['ENOENT', 'ENOTDIR']) expect(guard.canonicalPath('/a/b', { lstat: failing(code) }), code).toBe('/a/b');
   });
+  it('(22e-forbidden-lexical) a new file under a symlinked .claude or .omc directory is refused by the lexical components', () => {
+    const wt = join(tmp.dir, 'wt-forbidden-lexical');
+    mkdirSync(join(wt, 'ordinary'), { recursive: true });
+    symlinkSync(join(wt, 'ordinary'), join(wt, '.claude'));
+    symlinkSync(join(wt, 'ordinary'), join(wt, '.omc'));
+    const sp = (tool, input) => run({ tool_name: tool, tool_input: input }, { ...ENV, OMC_TEAM_WORKTREE_PATH: wt });
+    for (const path of [join(wt, '.claude', 'settings.local.json'), join(wt, '.omc', 'state.json')]) {
+      const r = sp('Write', { file_path: path });
+      expect(deniedRun(r), `${path} is refused`).toBe(true);
+      expect(JSON.parse(r.stdout).hookSpecificOutput.permissionDecisionReason).toMatch(/\.git, \.claude or \.omc/);
+    }
+    expect(sp('Write', { file_path: join(wt, 'ordinary', 'ok.txt') }).stdout, 'an ordinary file under the same target passes').toBe('');
+  });
+  it('(22e-links-error) a non-missing error enumerating a settings directory or reading a settings link denies a permitted Write fail-closed', () => {
+    const home = join(tmp.dir, 'home-links-error');
+    const claudeDir = join(home, '.claude');
+    const settingsFile = join(claudeDir, 'settings.json');
+    const work = join(tmp.dir, 'work-links-error');
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    writeFileSync(settingsFile, '{}');
+    const allowedWrite = join(work, 'allowed.txt');
+    const guardEnv = { ...ENV, HOME: home, OMC_TEAM_WORKTREE_PATH: work };
+    const patches = {
+      readdir: `const fs = require('node:fs'); const real = fs.readdirSync; fs.readdirSync = (p, ...r) => { if (String(p) === ${JSON.stringify(claudeDir)}) { const e = new Error('EACCES'); e.code = 'EACCES'; throw e; } return real(p, ...r); };`,
+      lstat: `const fs = require('node:fs'); const real = fs.lstatSync; fs.lstatSync = (p, ...r) => { if (String(p) === ${JSON.stringify(settingsFile)}) { const e = new Error('EIO'); e.code = 'EIO'; throw e; } return real(p, ...r); };`,
+      readlink: `const fs = require('node:fs'); const realLstat = fs.lstatSync; const realReadlink = fs.readlinkSync; fs.lstatSync = (p, ...r) => { if (String(p) === ${JSON.stringify(settingsFile)}) return { isSymbolicLink: () => true }; return realLstat(p, ...r); }; fs.readlinkSync = (p, ...r) => { if (String(p) === ${JSON.stringify(settingsFile)}) { const e = new Error('EIO'); e.code = 'EIO'; throw e; } return realReadlink(p, ...r); };`,
+    };
+    for (const [name, patch] of Object.entries(patches)) {
+      const script = `${patch}\nconst guard = require(${JSON.stringify(GUARD)});\nconst out = guard.guardResponse({ tool_name: 'Write', tool_input: { file_path: ${JSON.stringify(allowedWrite)} } }, ${JSON.stringify(guardEnv)});\nprocess.stdout.write(JSON.stringify(out));`;
+      const r = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home } });
+      expect(r.status, `${name}: ${r.stderr}`).toBe(0);
+      const answer = JSON.parse(r.stdout);
+      expect(denied(answer), `${name} denies`).toBe(true);
+      expect(reasonOf(answer), `${name} names the supervision configuration`).toMatch(/write to the supervision configuration/);
+    }
+  });
   it('(22e-sed-operands) a sed -i expression is not resolved as a filesystem path, while a protected target or -f script file is still refused', () => {
     const dir = join(tmp.dir, 'sed-operands');
     const home = join(tmp.dir, 'home-sed');
@@ -470,10 +511,13 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     writeFileSync(target, 'x');
     const longScript = `s,a,${'b'.repeat(300)},`;
     const sp = (command) => run({ tool_name: 'Bash', tool_input: { command } }, { ...ENV, HOME: home });
-    const allowed = [`sed -i -e '${longScript}' ${target}`, `sed -i '${longScript}' ${target}`, `sed -i --expression='${longScript}' ${target}`];
+    const allowed = [`sed -i -e '${longScript}' ${target}`, `sed -i '${longScript}' ${target}`, `sed -i --expression='${longScript}' ${target}`, `sed -i --expr='${longScript}' ${target}`];
     expect(allowed.filter((c) => sp(c).stdout !== ''), 'a long substitution expression is data, not a path').toEqual([]);
-    expect(deniedRun(sp(`sed -i -e 's/a/b/' ${join(home, '.claude', 'settings.json')}`)), 'a protected write target is still refused').toBe(true);
-    expect(deniedRun(sp(`sed -i -f ${join(home, '.claude', 'settings.json')} ${target}`)), 'a protected -f script file is still refused').toBe(true);
+    const settings = join(home, '.claude', 'settings.json');
+    expect(deniedRun(sp(`sed -i -e 's/a/b/' ${settings}`)), 'a protected write target is still refused').toBe(true);
+    expect(deniedRun(sp(`sed -i --expr=s/false/true/ ${settings}`)), 'an abbreviated long expression keeps the protected target').toBe(true);
+    expect(deniedRun(sp(`sed -i -f ${settings} ${target}`)), 'a protected -f script file is still refused').toBe(true);
+    expect(deniedRun(sp(`sed -i --file=${settings} ${target}`)), 'a protected --file script file is still refused').toBe(true);
   });
   it('(22f) guard: a protected key directory without a slash and credential globs refused; a write to a .git component through Bash refused (command and redirect), reading .gitignore passes; kill/pkill/killall aimed at the proxy and `provider-proxy stop` refused, kill 12345 passes; git commit -m with a blocked name in the body passes, cat of a binary path passes', () => {
     // relative key directory and globs

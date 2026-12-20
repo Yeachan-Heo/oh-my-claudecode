@@ -11,6 +11,7 @@ import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 const require = createRequire(import.meta.url);
 const settings = require('../../../scripts/provider/lib/settings.cjs');
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
+const { executorEnv } = require('../../../scripts/provider/lib/env.cjs');
 const guard = require('../../../scripts/provider/provider-bash-guard.cjs');
 
 const DAY_MS = 86400_000;
@@ -198,6 +199,25 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect(readOutside?.hookSpecificOutput?.permissionDecision, 'the broader parent root does not allow a file outside the settings override').toBe('deny');
     expect(readOutside.hookSpecificOutput.permissionDecisionReason).toMatch(/path outside the task directory/);
     expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(override, 'inside.txt') } }, effective), 'a file inside the pinned override passes').toBe(null);
+  });
+  it('addProvider derives the pin from the filtered child environment, not an inherited provider override', () => {
+    const dir = join(tmp.dir, 'add-provider-filtered');
+    const repo = join(dir, 'repo');
+    const task = join(repo, 'task');
+    mkdirSync(task, { recursive: true });
+    writeFileSync(join(repo, 'other.txt'), 'x');
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_PROVIDER_FILE_ROOT: repo, OMC_TEAM_WORKTREE_PATH: task };
+    const out = settings.addProvider({}, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect(out.env.OMC_PROVIDER_FILE_ROOT_REAL).toBe(realpathSync(task));
+    const childEnv = executorEnv(env, { profile, session: false });
+    expect(childEnv.OMC_PROVIDER_FILE_ROOT, 'the inherited provider override is filtered from the child').toBeUndefined();
+    const effective = { ...childEnv, ...out.env };
+    const readOutside = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(repo, 'other.txt') } }, effective);
+    expect(readOutside?.hookSpecificOutput?.permissionDecision, 'the broader inherited root does not allow an outside file').toBe('deny');
+    expect(readOutside.hookSpecificOutput.permissionDecisionReason).toMatch(/path outside the task directory/);
   });
   it('addProvider omits the pin when the task directory cannot be resolved and the guard still denies an outside path', () => {
     const dir = join(tmp.dir, 'add-provider-unresolved');
