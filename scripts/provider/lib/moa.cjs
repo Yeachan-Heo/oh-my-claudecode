@@ -222,6 +222,18 @@ function aggregatorBody(body, preset, advice) {
   return out;
 }
 
+// Why a moa request cannot be answered, or null when it can. Every message must be an object, and the last user message must
+// have text or a list of content blocks, which is what the aggregator reads. Refused before any reference call is made.
+function malformedRequest(body) {
+  const messages = body.messages;
+  if (messages === undefined || messages === null) return null;
+  const refusal = 'claude-moa-* request refused: messages must be a list of message objects, and the last user message content a string or a list of content blocks';
+  if (!Array.isArray(messages) || messages.some((message) => message === null || typeof message !== 'object')) return refusal;
+  const last = messages.findLast((message) => message.role === 'user');
+  if (last !== undefined && typeof last.content !== 'string' && !Array.isArray(last.content)) return refusal;
+  return null;
+}
+
 // The advice block: the answers of the reference models that succeeded, in preset order.
 function adviceBlock(answers) {
   const parts = answers.map((answer) => `[${answer.model}]\n${answer.text}`);
@@ -290,6 +302,7 @@ module.exports = {
   runsReferences,
   referenceBody,
   aggregatorBody,
+  malformedRequest,
   adviceBlock,
   AdviceCache,
   presetModels,

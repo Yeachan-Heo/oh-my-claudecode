@@ -1059,6 +1059,8 @@ function startServer(opts, auth, clientToken, onReady) {
     if (!opts.moaEnabled) return { status: 400, message: 'claude-moa-* models need OMC_MOA=1 on the provider proxy' };
     const preset = opts.profile && Object.hasOwn(opts.profile.moa.presets, name) ? opts.profile.moa.presets[name] : null;
     if (preset === null || !preset.enabled) return { status: 400, message: `no enabled mixture-of-agents preset named ${name}` };
+    const malformed = moa.malformedRequest(parsed);
+    if (malformed !== null) return { status: 400, message: malformed };
     const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
     const key = moa.adviceKeyOf({
       preset: name,
