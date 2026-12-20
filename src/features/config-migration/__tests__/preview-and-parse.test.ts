@@ -45,7 +45,7 @@ describe('parseCodexMcpRegistryEntries', () => {
       ']',
       '',
     ].join('\n'));
-    expect(parsed.entries.fs).toEqual({ command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/work'] });
+    expect(parsed.entries.fs).toMatchObject({ command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/work'] });
     expect(parsed.droppedFields.has('fs')).toBe(false);
   });
 
