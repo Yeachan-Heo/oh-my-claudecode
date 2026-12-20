@@ -256,6 +256,7 @@ const stripCode = (text) => {
   let currentItem = -1;
   let currentItemCol = -1;
   let rawUntil = null;
+  let rawUntilItem = -1;
   let rawBlock = false;
   let rawBlockItem = -1;
   const withoutComments = (line) => {
@@ -321,13 +322,17 @@ const stripCode = (text) => {
       rawTagItem = -1;
     }
     if (rawUntil) {
-      if (containerContinues(line)) {
+      const indent = itemMarkerIndent(line);
+      const sibling = rawUntilItem >= 0 && indent >= 0 && indent <= rawUntilItem;
+      if (sibling || !containerContinues(line)) { rawUntil = null; rawUntilItem = -1; }
+      else {
         const end = rawUntil.exec(line);
         if (!end) continue;
         rawUntil = null;
+        rawUntilItem = -1;
         line = line.slice(end.index + end[0].length);
         if (!line) continue;
-      } else rawUntil = null;
+      }
     }
     if (rawBlock) {
       const indent = itemMarkerIndent(line);
@@ -385,7 +390,7 @@ const stripCode = (text) => {
       breakBlock();
       const term = pi ? '?>' : cdata ? ']]>' : '>';
       const end = line.indexOf(term, opener[0].length);
-      if (end < 0) { rawUntil = pi ? /\?>/ : cdata ? /\]\]>/ : />/; restClaimed = true; break; }
+      if (end < 0) { rawUntil = pi ? /\?>/ : cdata ? /\]\]>/ : />/; rawUntilItem = currentItem; restClaimed = true; break; }
       line = line.slice(end + term.length);
       if (!line) { restClaimed = true; break; }
       if (openFence(line) || openRaw(line)) { restClaimed = true; break; }
@@ -405,7 +410,7 @@ const stripCode = (text) => {
       }
       if (!inParagraph && defOpenRe.test(line)) { breakBlock(); defLines = 2; continue; }
       if (!inParagraph && defRe.test(line)) { breakBlock(); continue; }
-      if (!inParagraph && (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line))) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
+      if (!inParagraph && (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line))) { inParagraph = false; rawBlock = true; rawBlockItem = itemMarkerIndent(line) >= 0 ? itemMarkerIndent(line) : currentItem; breakBlock(); continue; }
     }
     const hadComment = comment;
     const stripped = withoutComments(line);
@@ -505,6 +510,19 @@ while (queue.length) {
   }
   const prose = stripCode(text);
   if (real === rootReal && endsHidden && lstatPresent(defaultCompanion)) refuse('its content ends inside an open code fence, HTML comment, or raw HTML block, and the companion layout appends the @CLAUDE-omc.md import after that block, where it would not load; close the block in CLAUDE.md, then retry.');
+  if (real === rootReal && lstatPresent(defaultCompanion)) {
+    let rest = '';
+    let at = 0;
+    for (const range of analysis.markers.managedRanges) {
+      if (range.start < at) continue;
+      rest += text.slice(at, range.start);
+      at = range.end;
+    }
+    rest += text.slice(at);
+    const projected = `${rest}${rest.length ? '\n\n' : ''}<!-- OMC:IMPORT:START -->\n@CLAUDE-omc.md\n<!-- OMC:IMPORT:END -->\n`;
+    const projectedImports = instructions.instructionImports(projected, baseDir, process.env.HOME || os.homedir(), process.platform, null);
+    if (!projectedImports.some((importPath) => path.resolve(baseDir, importPath) === defaultCompanion)) refuse('its companion layout removes the managed block and appends the @CLAUDE-omc.md import after content that keeps it from loading; close that block or repair CLAUDE.md by hand, then retry.');
+  }
   for (const raw of prose.match(/\S+/g) || []) {
     const token = raw.replace(/^[([{]+/, '').replace(/[()[\]{}.,;:!?'"?]+$/, '');
     if (token.startsWith('@') || !/CLAUDE-.*\.md$/i.test(token)) continue;
