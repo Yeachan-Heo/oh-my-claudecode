@@ -118,6 +118,8 @@ const BLOB = '8'.repeat(40);
 const REPO = 'repos/owner/repo';
 const NOW = Date.parse('2026-12-18T12:00:00Z');
 const PACKAGE = Buffer.from('{"name":"fixture"}\n');
+const WORKFLOW = Buffer.from('name: ci\n');
+const WORKFLOW_BLOB = '9'.repeat(40);
 
 type Fixtures = Record<string, any>;
 
@@ -150,9 +152,13 @@ function successFixtures(sha: string = SHA): Fixtures {
     [`${REPO}/git/trees/${TREE}?recursive=1`]: {
       sha: TREE,
       truncated: false,
-      tree: [{ path: 'package.json', mode: '100644', type: 'blob', sha: BLOB }],
+      tree: [
+        { path: 'package.json', mode: '100644', type: 'blob', sha: BLOB },
+        { path: '.github/workflows/ci.yml', mode: '100644', type: 'blob', sha: WORKFLOW_BLOB },
+      ],
     },
     [`${REPO}/git/blobs/${BLOB}`]: { encoding: 'base64', content: PACKAGE.toString('base64') },
+    [`${REPO}/git/blobs/${WORKFLOW_BLOB}`]: { encoding: 'base64', content: WORKFLOW.toString('base64') },
   };
 }
 
@@ -160,7 +166,7 @@ function policyFor(overrides: Record<string, unknown> = {}): Record<string, unkn
   return policyDocument({
     repository: 'owner/repo',
     commit: SHA,
-    pins: { 'package.json': sha256Hex(PACKAGE) },
+    pins: { 'package.json': sha256Hex(PACKAGE), '.github/workflows/ci.yml': sha256Hex(WORKFLOW) },
     ...overrides,
   });
 }
@@ -423,6 +429,62 @@ describe('ci sign', () => {
     expect(() => statSync(join(dir, 's.json'))).toThrow();
   });
 
+  it('refuses a policy that does not pin its workflow file', () => {
+    const unpinned = join(dir, 'unpinned.json');
+    writeFileSync(unpinned, JSON.stringify(policyFor({ pins: { 'package.json': sha256Hex(PACKAGE) } })));
+    const log: string[] = [];
+    expect(ciEvidenceCollect({ policyPath: unpinned, run: '123', attempt: '1', outPath: join(dir, 'b2.json'), now: NOW, ghBinary: fakeGh, log: (line) => log.push(line) })).toBe(2);
+    expect(log.join('\n')).toMatch(/must pin its workflow file/);
+  });
+
+  it('refuses a challenge whose issued_at was moved, since the signed time is the one the nonce journal recorded', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge(NOW - 2 * 60 * 60 * 1000);
+    const challenge = JSON.parse(readFileSync(challengePath, 'utf8'));
+    writeFileSync(challengePath, JSON.stringify({ ...challenge, issued_at: new Date(NOW).toISOString() }), { mode: 0o600 });
+    const log: string[] = [];
+    expect(signWith(bundlePath, challengePath, log)).toBe(2);
+    expect(log.join('\n')).toMatch(/does not match the nonce journal/);
+    expect(() => statSync(join(dir, 's.json'))).toThrow();
+  });
+
+  it('refuses a challenge whose issued_at is not a date', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge();
+    const challenge = JSON.parse(readFileSync(challengePath, 'utf8'));
+    writeFileSync(challengePath, JSON.stringify({ ...challenge, issued_at: 'not a date' }), { mode: 0o600 });
+    const log: string[] = [];
+    expect(signWith(bundlePath, challengePath, log)).toBe(2);
+    expect(log.join('\n')).toMatch(/malformed/);
+  });
+
+  it('refuses a signature while another signature holds the nonce journal', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge();
+    writeFileSync(join(omcRoot, 'ci-evidence', 'nonces.lock'), '');
+    const log: string[] = [];
+    expect(signWith(bundlePath, challengePath, log)).toBe(2);
+    expect(log.join('\n')).toMatch(/another signature is using the nonce journal/);
+    expect(() => statSync(join(dir, 's.json'))).toThrow();
+    expect(nonceState(omcRoot, JSON.parse(readFileSync(challengePath, 'utf8')).nonce)).toBe('issued');
+  });
+
+  it('releases the claim when the fresh collection fails, so the challenge can be signed afterwards', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge();
+    const fixtures = successFixtures();
+    fixtures[`${REPO}/actions/runs/123/attempts/1`].completed_at = new Date(NOW - 30 * 60 * 1000).toISOString();
+    writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(fixtures));
+    expect(signWith(bundlePath, challengePath)).toBe(2);
+    writeFileSync(join(dir, 'fixtures.json'), JSON.stringify(successFixtures()));
+    expect(signWith(bundlePath, challengePath)).toBe(0);
+    expect(nonceState(omcRoot, JSON.parse(readFileSync(challengePath, 'utf8')).nonce)).toBe('used');
+  });
+
+  it('reads a nonce journal whose last line was cut short, and signs', () => {
+    const { bundlePath, challengePath } = bundleAndChallenge();
+    const journal = join(omcRoot, 'ci-evidence', 'nonces.jsonl');
+    writeFileSync(journal, `${readFileSync(journal, 'utf8')}{"nonce":"0000`);
+    expect(signWith(bundlePath, challengePath)).toBe(0);
+    expect(nonceState(omcRoot, JSON.parse(readFileSync(challengePath, 'utf8')).nonce)).toBe('used');
+  });
+
   describe('verify', () => {
     let pubPath: string;
     let bundlePath: string;
@@ -537,10 +599,10 @@ describe('finalize with CI evidence', () => {
     rmSync(artifacts, { recursive: true, force: true });
   });
 
-  function finalize(): Promise<number> {
+  function finalize(lines: string[] = []): Promise<number> {
     return finalizeRun({
       cwd: dir,
-      out: () => {},
+      out: (line: string) => { lines.push(line); },
       ciEvidence: { signedPath, bundlePath, publicKeyPath },
     });
   }
@@ -552,10 +614,34 @@ describe('finalize with CI evidence', () => {
 
   it('takes the receipt of a command the CI run passed and runs the others', async () => {
     process.env.OMC_CI_EVIDENCE = '1';
-    expect(await finalize()).toBe(0);
+    const lines: string[] = [];
+    expect(await finalize(lines)).toBe(0);
     expect(receipt('test')).toMatchObject({ exitCode: 0, head, source: 'ci-evidence', runId: 123 });
     expect(receipt('lint')).toMatchObject({ exitCode: 0, head });
     expect(receipt('lint')?.source).toBeUndefined();
+    // The line names the CI job that matched the command name and the bundle that vouches for it.
+    expect(lines).toContain(`test: passed in CI run 123, CI job test, vouched for by bundle ${bundlePath}`);
+  });
+
+  it('refuses a bundle changed by one byte, with no receipt', async () => {
+    process.env.OMC_CI_EVIDENCE = '1';
+    const text = readFileSync(bundlePath, 'utf8');
+    expect(text).toContain('"run_id":123');
+    writeFileSync(bundlePath, text.replace('"run_id":123', '"run_id":124'));
+    const lines: string[] = [];
+    expect(await finalize(lines)).toBe(1);
+    expect(receipt('test')).toBeUndefined();
+    expect(lines.join('\n')).toMatch(/omc finalize run:/);
+  });
+
+  it('refuses evidence signed with a key other than the public key given, with no receipt', async () => {
+    process.env.OMC_CI_EVIDENCE = '1';
+    const other = generateKeyPairSync('ed25519');
+    writeFileSync(publicKeyPath, other.publicKey.export({ type: 'spki', format: 'pem' }) as string);
+    const lines: string[] = [];
+    expect(await finalize(lines)).toBe(1);
+    expect(receipt('test')).toBeUndefined();
+    expect(lines.join('\n')).toMatch(/the signature does not verify/);
   });
 
   it('refuses the evidence without OMC_CI_EVIDENCE=1', async () => {
@@ -564,10 +650,12 @@ describe('finalize with CI evidence', () => {
     expect(receipt('test')).toBeUndefined();
   });
 
-  it('refuses evidence that is not for HEAD', async () => {
+  it('refuses evidence that is not for HEAD, and says why', async () => {
     process.env.OMC_CI_EVIDENCE = '1';
     commitEmpty('later');
-    expect(await finalize()).toBe(1);
+    const lines: string[] = [];
+    expect(await finalize(lines)).toBe(1);
+    expect(lines.join('\n')).toContain('the CI evidence is for another commit than HEAD');
     expect(receipt('test')).toBeUndefined();
   });
 });

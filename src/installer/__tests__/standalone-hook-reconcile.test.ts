@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { readBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
 const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -1125,6 +1126,9 @@ describe('install() standalone hook integrity baseline', () => {
     'session-end.mjs',
     'session-start.mjs',
     ...STANDALONE_HOOK_LIB_FILES.map((file) => `lib/${file}`),
+    'find-node.sh',
+    'lib/config-dir.sh',
+    'lib/state-lock.mjs',
   ].sort();
   let stateDir: string;
 
@@ -1191,5 +1195,31 @@ describe('install() standalone hook integrity baseline', () => {
     const { install } = await loadInstaller();
     expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
     expect(existsSync(join(getOmcRoot(join(testClaudeDir, 'hooks')), 'hook-integrity'))).toBe(false);
+  });
+
+  it('keeps the install successful and the hooks in place when the baseline cannot be stored', async () => {
+    process.env.OMC_HOOK_INTEGRITY = 'warn';
+    // A state directory below a regular file cannot be created, so the store fails after the hooks are copied.
+    const blocker = join(testHomeDir, 'blocker');
+    writeFileSync(blocker, 'not a directory');
+    process.env.OMC_STATE_DIR = join(blocker, 'state');
+    const { install } = await loadInstaller();
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+    expect(existsSync(join(testClaudeDir, 'hooks', 'keyword-detector.mjs'))).toBe(true);
+  });
+
+  it('verifies the stored baseline through the same state root as the installer, with and without OMC_STATE_DIR', async () => {
+    const { install } = await loadInstaller();
+    for (const stateDirValue of [stateDir, undefined]) {
+      if (stateDirValue === undefined) delete process.env.OMC_STATE_DIR;
+      else process.env.OMC_STATE_DIR = stateDirValue;
+      process.env.OMC_HOOK_INTEGRITY = 'warn';
+      expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+      const hooksDir = join(testClaudeDir, 'hooks');
+      // `omc hook-integrity verify --root` resolves the state root from the hooks directory, not from the working directory.
+      const verifyRoot = await resolveOmcStateRoot(hooksDir);
+      expect(verifyRoot).toBe(getOmcRoot(hooksDir));
+      expect(verifyHookIntegrity(hooksDir, verifyRoot).every((e) => e.state === 'Verified')).toBe(true);
+    }
   });
 });

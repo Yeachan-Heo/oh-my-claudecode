@@ -26,6 +26,63 @@ describe('auto memory transcript and private tags', () => {
       else process.env.OMC_PRIVATE_TAGS = previous;
     }
   });
+
+  it('keeps the text after a private block whose closing tag lies beyond the clip limit', () => {
+    const entries = [
+      { kind: 'user', text: `<private>${'x'.repeat(2500)}</private> visible after the block` },
+      { kind: 'user', text: 'later line' },
+    ];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      process.env.OMC_PRIVATE_TAGS = '1';
+      const condensed = condense(entries);
+      expect(condensed).not.toContain('xxxxxxxxxx');
+      expect(condensed).toContain('visible after the block');
+      expect(condensed).toContain('later line');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
+
+  it('removes a block that crosses the cut of a transcript longer than the condensed limit', () => {
+    const filler = Array.from({ length: 80 }, () => ({ kind: 'text', text: 'filler '.repeat(120) }));
+    const entries = [
+      { kind: 'user', text: '<private>' },
+      ...filler,
+      { kind: 'user', text: 'SECRET-BODY</private> visible-tail' },
+    ];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      process.env.OMC_PRIVATE_TAGS = '1';
+      const condensed = condense(entries);
+      expect(condensed).not.toContain('SECRET-BODY');
+      expect(condensed).toContain('visible-tail');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
+
+  it('hides the rest of the transcript after an unclosed private tag, and strips private tool results', () => {
+    const entries = [
+      { kind: 'user', text: 'before <private>hidden' },
+      { kind: 'user', text: 'after-line' },
+      { kind: 'tool_result', text: '<private>token-value</private> out' },
+    ];
+    const previous = process.env.OMC_PRIVATE_TAGS;
+    try {
+      process.env.OMC_PRIVATE_TAGS = '1';
+      const condensed = condense(entries);
+      expect(condensed).toContain('before');
+      expect(condensed).not.toContain('hidden');
+      expect(condensed).not.toContain('after-line');
+      expect(condensed).not.toContain('token-value');
+    } finally {
+      if (previous === undefined) delete process.env.OMC_PRIVATE_TAGS;
+      else process.env.OMC_PRIVATE_TAGS = previous;
+    }
+  });
 });
 const HOUR = 60 * 60 * 1000;
 

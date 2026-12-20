@@ -262,7 +262,11 @@ describe('hook integrity baseline and verification', () => {
     writeFileSync(join(plugin, 'scripts', 'a.mjs'), `${hookScript('ran-a')}// changed\n`);
     const other = join(root, 'other-project');
     mkdirSync(other);
-    spawnSync('git', ['init', '-q', other]); // a git repository has its own state root; a plain directory shares the non-git one
+    // A git repository has its own state root; a plain directory shares the non-git one. The init must succeed for the test to mean it.
+    const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+    const init = spawnSync('git', ['init', '-q', other], { encoding: 'utf8', env: gitEnv });
+    expect(init.error).toBeUndefined();
+    expect(init.status).toBe(0);
     const run = runHook('a.mjs', { OMC_HOOK_INTEGRITY: 'enforce' }, other);
     expect(run.stdout).toContain('"permissionDecision":"deny"');
     expect(existsSync(join(marks, 'ran-a'))).toBe(false);
@@ -326,6 +330,11 @@ describe('hook integrity baseline and verification', () => {
     expect(run.stdout).not.toContain('"permissionDecision":"deny"');
   });
 
+  it('pre-tool-enforcer refuses a Bash command that runs omc hook-integrity store', () => {
+    const run = bashGuard('omc hook-integrity store', { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+  });
+
   it('pre-tool-enforcer lets a Bash command read the baseline directory', async () => {
     const sr = await resolveOmcStateRoot(REPO_ROOT);
     const command = `cat ${join(sr, 'hook-integrity', 'x.json')}`;
@@ -334,6 +343,9 @@ describe('hook integrity baseline and verification', () => {
       cwd: plugin, encoding: 'utf8', input, timeout: 20000,
       env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), OMC_STATE_DIR: state, OMC_HOOK_INTEGRITY: 'enforce' },
     });
+    // The hook ran to its end: no spawn error, a zero exit, and no deny line.
+    expect(run.error).toBeUndefined();
+    expect(run.status).toBe(0);
     expect(run.stdout).not.toContain('"permissionDecision":"deny"');
   });
 
@@ -357,8 +369,10 @@ describe('hook integrity baseline and verification', () => {
     expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(1);
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('FAIL scripts/a.mjs');
     log.mockClear();
+    // Restore a.mjs first, so the orphan is the only finding and the exit code is the orphan's own.
+    writeFileSync(join(plugin, 'scripts', 'a.mjs'), hookScript('ran-a'));
     writeFileSync(join(plugin, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: HOOKS_JSON.hooks.PreToolUse } }));
-    expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(1);
+    expect(await hookIntegrityVerifyCommand({ root: plugin })).toBe(0);
     expect(log.mock.calls.map((c) => String(c[0]))).toContain('WARN orphaned scripts/b.mjs');
   });
 
@@ -407,6 +421,20 @@ describe('hook integrity baseline of a standalone hooks directory', () => {
       ['keyword-detector.mjs', 'NotInstalled'],
       ['lib/atomic-write.mjs', 'Tampered'],
     ]);
+  });
+
+  it('omc hook-integrity store keeps the file list of the baseline it replaces, and refuses when there is none', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sr = await resolveOmcStateRoot(hooks);
+    expect(await hookIntegrityStoreCommand({ root: hooks })).toBe(1);
+    expect(readBaseline(sr, hooks)).toBeNull();
+    storeBaseline(hooks, sr, ['keyword-detector.mjs', 'lib/atomic-write.mjs'], '2.0.0');
+    expect(await hookIntegrityStoreCommand({ root: hooks })).toBe(0);
+    expect(Object.keys(readBaseline(sr, hooks)?.files ?? {}).sort()).toEqual(['keyword-detector.mjs', 'lib/atomic-write.mjs']);
+    expect(verifyHookIntegrity(hooks, sr).map((e) => e.state)).toEqual(['Verified', 'Verified']);
+    expect(errors).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalled();
   });
 
   it('omc hook-integrity verify --root checks the standalone files and exits 1 on a tampered one', async () => {
