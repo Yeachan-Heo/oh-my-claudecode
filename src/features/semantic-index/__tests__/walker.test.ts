@@ -107,8 +107,12 @@ describe('listIndexableFiles', () => {
     write('private/secret.txt', 'password=hunter2\n');
     write('config/local.json', '{"password":"hunter2"}\n');
     write('src/ok.ts', 'export const a = 1;\n');
+    write('a');
+    write('b');
+    write('Q');
+    write('fileb.txt');
 
-    expect(listed()).toEqual(['.gitignore', 'src/ok.ts']);
+    expect(listed()).toEqual(['.gitignore', 'Q', 'a', 'b', 'fileb.txt', 'src/ok.ts']);
   });
 
   it('skips credential files whose contents have no token shape', () => {

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -57,6 +57,17 @@ describe('semanticIndexDbPath', () => {
 
     expect(semanticIndexDbPath(parent)).toBe(join(parent, '.omc', 'state', 'semantic-index', 'index.db'));
     expect(semanticIndexDbPath(submodule)).not.toBe(semanticIndexDbPath(parent));
+  });
+
+  it('gives a root reached through a symbolic link the file of its real path', () => {
+    const real = join(base, 'data', 'app');
+    const link = join(base, 'work', 'app');
+    mkdirSync(real, { recursive: true });
+    mkdirSync(join(base, 'work'));
+    symlinkSync(real, link);
+    omc.rootOf = (dir) => join(realpathSync(dir), '.omc');
+
+    expect(semanticIndexDbPath(link)).toBe(semanticIndexDbPath(real));
   });
 
   it('does not let a build of an empty root delete the rows of another root that shares the state directory', async () => {
