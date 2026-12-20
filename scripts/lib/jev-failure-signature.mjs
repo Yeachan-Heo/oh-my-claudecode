@@ -42,11 +42,50 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const escapeChar = shell === 'PowerShell' ? '`' : '\\';
   const stack = [{ quote: 'none', paren: false, start: 0 }]; // `$(` opens a plain shell context until `)`
   const heredocBodies = new Map();
+  const casePatternOpens = new Set();
+  const caseArmClosers = new Set();
   if (shell !== 'PowerShell') {
     try {
-      for (const heredoc of tokenizeBash(command).heredocs) {
+      const parsed = tokenizeBash(command);
+      for (const heredoc of parsed.heredocs) {
         if (heredoc.end > heredoc.start) heredocBodies.set(heredoc.start, heredoc.end);
       }
+      const isLiteralWord = (token, value) => token.type === 'word'
+        && token.parts?.length === 1 && token.parts[0].kind === 'lit' && token.parts[0].text === value;
+      const scanList = (list) => {
+        const cases = [];
+        for (const token of list) {
+          if (token.type === 'word') {
+            if (isLiteralWord(token, 'case')) cases.push({ phase: 'await-in' });
+            else if (isLiteralWord(token, 'in')) {
+              const open = cases[cases.length - 1];
+              if (open?.phase === 'await-in') open.phase = 'pattern';
+            } else if (isLiteralWord(token, 'esac')) {
+              cases.pop();
+            }
+            for (const part of token.parts ?? []) visitPart(part);
+          } else if (token.type === 'op') {
+            const open = cases[cases.length - 1];
+            if (open?.phase === 'pattern') {
+              if (token.value === '(') casePatternOpens.add(token.start);
+              else if (token.value === ')') {
+                caseArmClosers.add(token.start);
+                open.phase = 'body';
+              }
+            } else if (open?.phase === 'body' && (token.value === ';;' || token.value === ';&' || token.value === ';;&')) {
+              open.phase = 'pattern';
+            }
+          } else {
+            visitPart(token);
+          }
+        }
+      };
+      const visitPart = (part) => {
+        if (!part || typeof part !== 'object') return;
+        if (Array.isArray(part.tokens)) scanList(part.tokens);
+        if (Array.isArray(part.parts)) for (const nested of part.parts) visitPart(nested);
+      };
+      scanList(parsed.tokens);
     } catch {
       // Unreadable shell text is still normalized as plain words.
     }
@@ -152,18 +191,23 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       wordStart = false;
     } else if (ch === '(' && top.paren) {
       flushSpace();
-      top.depth++;
+      if (!casePatternOpens.has(i)) top.depth++;
       out += ch;
       wordStart = false;
     } else if (ch === ')' && top.paren) {
       pendingSpace = false; // trailing whitespace before a closing parenthesis is insignificant
-      if (top.depth > 0) {
-        top.depth--;
+      if (caseArmClosers.has(i)) {
+        out += ch;
+        wordStart = true; // a case arm body begins after its pattern terminator
       } else {
-        stack.pop();
+        if (top.depth > 0) {
+          top.depth--;
+        } else {
+          stack.pop();
+        }
+        out += ch;
+        wordStart = false;
       }
-      out += ch;
-      wordStart = false;
     } else if (ch === '\n' || (ch === '\r' && command[i + 1] === '\n')) {
       if (ch === '\r') i++;
       pendingSpace = false;

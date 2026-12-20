@@ -142,6 +142,24 @@ describe('errorSeriesKey', () => {
     expect(exit('test -f "$(pwd\t)"/missing')).toBe(exit('test -f "$(pwd)"/missing'));
   });
 
+  it('preserves quoted data when a shell quote is unterminated', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit("echo 'foo  bar")).not.toBe(exit("echo 'foo bar"));
+    expect(exit('echo "foo  bar')).not.toBe(exit('echo "foo bar'));
+    // Terminal newlines and backslash escapes inside the unclosed quote stay significant.
+    expect(exit("echo 'foo\n")).not.toBe(exit("echo 'foo"));
+    expect(exit('echo "foo\n')).not.toBe(exit('echo "foo'));
+    expect(exit('echo "foo \\" bar')).not.toBe(exit('echo "foo \\"  bar'));
+  });
+
+  it('distinguishes case-arm delimiters from substitution closers', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit('test -f "$(case x in x) pwd ;; esac)"/missing'))
+      .toBe(exit('test -f "$(case x in x)   pwd ;; esac)"/missing'));
+    expect(exit('test -f "$(case x in x) pwd ;; esac)"/missing'))
+      .not.toBe(exit('test -f "$(case x in y) pwd ;; esac)"/missing'));
+  });
+
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     expect(exit('test -f $(pwd)/missing')).toBe(exit('test -f $( pwd)/missing'));
