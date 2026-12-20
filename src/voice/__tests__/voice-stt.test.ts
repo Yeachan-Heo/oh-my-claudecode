@@ -171,7 +171,7 @@ describe("transcribeQueued", () => {
 
   it("finds a recognizer through a PATH key with another case", async () => {
     const bins = recognizer("whisper", "hello");
-    const env = { ...process.env, Path: bins };
+    const env: NodeJS.ProcessEnv = { ...process.env, Path: bins };
     delete env.PATH;
     await expect(transcribeQueued(audio, { env })).resolves.toEqual({ text: "hello" });
   });
