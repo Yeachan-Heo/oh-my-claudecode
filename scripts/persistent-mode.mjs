@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global process, console, setTimeout, clearTimeout, Buffer */
 
 /**
  * OMC Persistent Mode Hook (Node.js)
@@ -31,7 +32,9 @@ import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCK
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
+import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -824,12 +827,34 @@ function hasRunningSubagent(trackingPath) {
   });
 }
 
-function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath) {
+function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data) {
+  // OMC_BG_JOBS_GATE=1: when the host lists its background jobs or session crons, the host decides. The HUD and the
+  // tracker are read only when the host lists neither.
+  if (process.env.OMC_BG_JOBS_GATE === "1" && (listsHostWork(data.background_tasks) || listsHostWork(data.session_crons))) {
+    return hostListsPendingWork(data);
+  }
   return (
     hasPendingBackgroundTask(stateDir, sessionId) ||
     hasRunningSubagent(subagentTrackingPath) ||
     hasPendingScheduledWakeup(stateDir, sessionId)
   );
+}
+
+// A Stop field the host fills in: a list, an object or a count (the shapes nonEmptyWait reads).
+function listsHostWork(value) {
+  return (value !== null && typeof value === "object") || typeof value === "number";
+}
+
+// The host decides for the gate: the same reading of background_tasks and session_crons as the Stop wait (waitsOnBackgroundWork).
+function hostListsPendingWork(data) {
+  return waitsOnBackgroundWork(data);
+}
+
+// Team loop (OMC_BG_JOBS_GATE=1): the block reason names the teammates still waiting on the leader.
+function teamWaitersNote(omcRoot, sessionId) {
+  if (process.env.OMC_BG_JOBS_GATE !== "1") return "";
+  const notice = stalledWaitersNotice(stalledWaiters(omcRoot, sessionId));
+  return notice ? `\n\n${notice}` : "";
 }
 
 function normalizeTeamPhase(state) {
@@ -1502,40 +1527,6 @@ function isValidSessionId(sessionId) {
   return typeof sessionId === "string" && SESSION_ID_ALLOWLIST.test(sessionId);
 }
 
-/**
- * Detect if stop was triggered by context-limit related reasons.
- * When context is exhausted, Claude Code needs to stop so it can compact.
- * Blocking these stops causes a deadlock: can't compact because can't stop,
- * can't continue because context is full.
- *
- * See: https://github.com/Yeachan-Heo/oh-my-claudecode/issues/213
- */
-function isContextLimitStop(data) {
-  const reasons = [
-    data.stop_reason,
-    data.stopReason,
-    data.end_turn_reason,
-    data.endTurnReason,
-    data.reason,
-  ]
-    .filter((value) => typeof value === "string" && value.trim().length > 0)
-    .map((value) => value.toLowerCase().replace(/[\s-]+/g, "_"));
-
-  const contextPatterns = [
-    "context_limit",
-    "context_window",
-    "context_exceeded",
-    "context_full",
-    "max_context",
-    "token_limit",
-    "max_tokens",
-    "conversation_too_long",
-    "input_too_long",
-  ];
-
-  return reasons.some((reason) => contextPatterns.some((p) => reason.includes(p)));
-}
-
 const CRITICAL_CONTEXT_STOP_PERCENT = 95;
 
 function estimateContextPercent(transcriptPath) {
@@ -1566,61 +1557,6 @@ function estimateContextPercent(transcriptPath) {
     if (fd !== -1) try { closeSync(fd); } catch { /* best-effort */ }
     return 0;
   }
-}
-
-/**
- * Detect if stop was triggered by user abort (Ctrl+C, cancel button, etc.)
- */
-function isUserAbort(data) {
-  if (data.user_requested || data.userRequested) return true;
-
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-  // Exact-match patterns: short generic words that cause false positives with .includes()
-  const exactPatterns = ["aborted", "abort", "cancel", "interrupt"];
-  // Substring patterns: compound words safe for .includes() matching
-  const substringPatterns = [
-    "user_cancel",
-    "user_interrupt",
-    "ctrl_c",
-    "manual_stop",
-  ];
-
-  return (
-    exactPatterns.some((p) => reason === p) ||
-    substringPatterns.some((p) => reason.includes(p))
-  );
-}
-
-const AUTHENTICATION_ERROR_PATTERNS = [
-  "authentication_error",
-  "authentication_failed",
-  "auth_error",
-  "unauthorized",
-  "unauthorised",
-  "401",
-  "403",
-  "forbidden",
-  "invalid_token",
-  "token_invalid",
-  "token_expired",
-  "expired_token",
-  "oauth_expired",
-  "oauth_token_expired",
-  "invalid_grant",
-  "insufficient_scope",
-];
-
-function isAuthenticationError(data) {
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-  const endTurnReason = (
-    data.end_turn_reason ||
-    data.endTurnReason ||
-    ""
-  ).toLowerCase();
-
-  return AUTHENTICATION_ERROR_PATTERNS.some(
-    (pattern) => reason.includes(pattern) || endTurnReason.includes(pattern),
-  );
 }
 
 function isScheduledWakeupStop(data) {
@@ -1943,6 +1879,55 @@ async function boundDelegated(delegated, { directory, omcRoot, sessionId, task }
   return contextText.cleanHookOutput(delegated, { identifiers: [request?.story_id], substitutions });
 }
 
+// --- Task list Stop reminder (opt-in: OMC_TASK_LIST=1 and OMC_TASK_LIST_STOP=1) ---
+
+// Ids of the tasks that the native task store still holds as incomplete. Without the built dist the check is not there, so none is confirmed.
+async function nativeIncompleteTaskIds(sessionId) {
+  try {
+    const { checkIncompleteTasks } = await import(pathToFileURL(join(__dirname, "..", "dist", "hooks", "todo-continuation", "index.js")).href);
+    return new Set(checkIncompleteTasks(sessionId).tasks.map((task) => task.id));
+  } catch {
+    return new Set();
+  }
+}
+
+// The reason of the task-list Stop reminder, or null when this Stop is released. The reminders are counted in the marks of the session per
+// version of the main list (its `updates`), so a change of the list starts the count again and one version gets at most STOP_REMINDERS_MAX blocks.
+async function taskListStopReminder(data, sessionId) {
+  if (process.env.OMC_TASK_LIST !== "1" || process.env.OMC_TASK_LIST_STOP !== "1") return null;
+  if (data.stop_hook_active === true) return null;
+  const taskList = await import(pathToFileURL(join(__dirname, "lib", "jev-task-list.mjs")).href);
+  if (taskList.skipped("stop")) return null;
+  // An assistant that asks the user is waiting for an answer, not leaving work undone.
+  if (boundLastAssistantMessage(data.last_assistant_message)?.endsWith("?")) return null;
+  const env = await taskList.hookEnv(data);
+  const record = taskList.readList(sessionId, taskList.MAIN, env);
+  if (!record || !Array.isArray(record.items)) return null;
+  const open = [];
+  let native = null;
+  for (const [index, item] of record.items.entries()) {
+    if (item.status !== "pending" && item.status !== "in_progress") continue;
+    if (item.id !== undefined) {
+      native ??= await nativeIncompleteTaskIds(sessionId);
+      if (!native.has(item.id)) continue;
+    }
+    open.push({ n: index + 1, content: item.content, status: item.status });
+  }
+  if (open.length === 0) return null;
+  const updates = Number.isInteger(record.updates) ? record.updates : 0;
+  const marks = await import(pathToFileURL(join(__dirname, "lib", "task-list-marks.mjs")).href);
+  const notes = await import(pathToFileURL(join(__dirname, "lib", "task-list-notes.mjs")).href);
+  let reminder = null;
+  const saved = marks.updateMarks(sessionId, env, (current) => {
+    const count = current.stop?.updates === updates && Number.isInteger(current.stop?.count) ? current.stop.count : 0;
+    if (count >= notes.STOP_REMINDERS_MAX) return current;
+    reminder = count + 1;
+    return { ...current, stop: { updates, count: reminder } };
+  });
+  if (!saved || reminder === null) return null;
+  return notes.stopReminder(open, reminder);
+}
+
 async function main() {
   try {
     contextText = await loadContextText();
@@ -2013,7 +1998,7 @@ async function main() {
       return;
     }
 
-    if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath)) {
+    if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
       emit({ continue: true, suppressOutput: true });
       return;
     }
@@ -2680,6 +2665,7 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
+            reason += teamWaitersNote(omcRoot, sessionIdRaw);
 
             emit({
               decision: "block",
@@ -2716,6 +2702,7 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
+            reason += teamWaitersNote(omcRoot, sessionIdRaw);
 
             emit({ decision: "block", reason });
             return;
@@ -2724,6 +2711,15 @@ async function main() {
       }
     }
 
+
+    // Task list reminder: a Stop while the main list has open tasks is blocked; see taskListStopReminder.
+    if (hasValidSessionId) {
+      const reminder = await taskListStopReminder(data, sessionId);
+      if (reminder) {
+        emit({ decision: "block", reason: reminder });
+        return;
+      }
+    }
 
     // No blocking needed
     if (sessionId && shouldSendIdleNotification(stateDir)) {

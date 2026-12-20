@@ -415,6 +415,8 @@ const USER_CHARS = 4000;
 // Text is cut before masking so a huge result or message costs bounded time; the cut keeps this much more
 // than the part that is used, so a secret that starts inside the used part is still seen whole.
 const MASK_SLACK_CHARS = 20000;
+// The characters of a serialised call input the state keeps (its input field).
+const STATE_INPUT_JSON_CHARS = STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS;
 const USER_MESSAGES = 3;
 const MIN_TURNS_BETWEEN = 5;
 // The checkpoint stage (OMC_JEV_COMPACT_CHECKPOINT): the model that writes the summary and its timeout; the characters of the conversation it reads.
@@ -667,12 +669,12 @@ const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
 const SECRET_PATH = new RegExp([
-  String.raw`[\\/][^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
+  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
   `${SECRET_START}${SECRET_NAME}{0,80}id_(?:rsa|dsa|ecdsa|ed25519)(?![a-z])(?!${SECRET_NAME}{0,80}\\.pub(?!${SECRET_NAME}))`,
   String.raw`\.git-credentials\b`,
-  String.raw`[\\/]\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
+  String.raw`${SECRET_START}\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
   String.raw`\.credentials\.json\b`,
-  String.raw`[\\/][^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
+  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
   `${SECRET_START}${SECRET_NAME}{0,80}[._]netrc\\b`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
@@ -1221,7 +1223,10 @@ async function readTextSafe($, path) {
 async function appendLine($, path, line) {
   let text = '';
   for (let attempt = 0; attempt < APPEND_TRIES; attempt++) {
-    const current = (await readText($, path)) ?? '';
+    const read = await readTextSafe($, path);
+    // An unreadable file is left as it is: writing it whole would drop the lines other processes wrote, so nothing is written (fail-open).
+    if (read.unreadable) return text;
+    const current = read.text ?? '';
     // Idempotent: if the line is already present, don't write again.
     if (current.split('\n').includes(line)) return current;
     await $.fs.write(path, `${current === '' || current.endsWith('\n') ? current : `${current}\n`}${line}\n`);
@@ -1447,13 +1452,14 @@ export function sharedFailureClass(failure, now = Date.now()) {
 // before they append).
 async function noteNoResponse($, shared, now) {
   try {
-    await appendLine($, `${shared.dir}/noresp-${minuteKey(now)}`, String(now));
+    // One line per request: the token keeps a request apart from another one in the same millisecond, which appendLine would take for a line already there.
+    await appendLine($, `${shared.dir}/noresp-${minuteKey(now)}`, `${now} ${randomId()}`);
     const times = [];
     for (const key of [minuteKey(now - 60_000), minuteKey(now), minuteKey(now + 60_000)]) {
       const text = await readText($, `${shared.dir}/noresp-${key}`);
       if (text === undefined) continue;
       for (const line of text.split('\n')) {
-        const time = Number(line);
+        const time = Number(line.split(' ')[0]);
         if (line && Number.isFinite(time) && time <= now + NO_RESPONSE_SKEW_MS) times.push(time);
       }
     }
@@ -1515,31 +1521,36 @@ function foldMinute(text, token) {
   return { granted, ok: undefined };
 }
 
-// Reserves one request in the current UTC minute: refused without writing anything when the minute
+// Reserves one request in the UTC minute it goes out in: refused without writing anything when the minute
 // already reached the threshold; otherwise the line is added and the file folded again. The token of the
 // line is stored in `admission` before the line is written, so a give-back that comes meanwhile takes the
 // slot back, even when the caller stopped waiting for this step. ok is true without a limit and whenever
 // the files cannot be used. A read that outlives the decision deadline, or a read after the admission was
 // given back, returns {expired: true} without writing: the caller already gave up, so no request will use
 // the slot.
-async function reserveRequest($, shared, now, deadline, admission) {
+async function reserveRequest($, shared, deadline, admission) {
   const limit = shared.maxRpm;
   if (limit === undefined) return { ok: true };
   const threshold = mediumThreshold(limit);
   try {
-    if (Date.now() >= deadline) return { expired: true };
-    const path = `${shared.dir}/rpm-${minuteKey(now)}`;
-    const readResult = await readTextSafe($, path);
-    if (Date.now() >= deadline || admission.released) return { expired: true };
-    // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
-    if (readResult.unreadable) return { ok: true };
-    const before = foldMinute(readResult.text ?? '');
-    if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
-    const token = randomId();
-    admission.token = token;
-    const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
-    if (ok === undefined) return { ok: true };
-    return { ok, count: granted, threshold, limit };
+    for (;;) {
+      if (Date.now() >= deadline) return { expired: true };
+      // The minute is the one of this step: the breaker was read before it, and a minute that rolls over while the file is read is counted in the next one.
+      const minute = minuteKey(Date.now());
+      const path = `${shared.dir}/rpm-${minute}`;
+      const readResult = await readTextSafe($, path);
+      if (Date.now() >= deadline || admission.released) return { expired: true };
+      if (minuteKey(Date.now()) !== minute) continue;
+      // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
+      if (readResult.unreadable) return { ok: true };
+      const before = foldMinute(readResult.text ?? '');
+      if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
+      const token = randomId();
+      admission.token = token;
+      const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
+      if (ok === undefined) return { ok: true };
+      return { ok, count: granted, threshold, limit };
+    }
   } catch {
     return { ok: true };
   }
@@ -1583,7 +1594,7 @@ async function admitNow($, shared, deadline, admission) {
   // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed. The deadline comes before a refusal, as in admitRequest.
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
-  const slot = await reserveRequest($, shared, now, deadline, admission);
+  const slot = await reserveRequest($, shared, deadline, admission);
   if (slot.expired || Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
   return {};
@@ -1690,10 +1701,13 @@ export function omitSecretLines(text, privatePaths) {
   return s.split('\n').map((line) => (namesSecretPath(line, privatePaths) ? SECRET_LINE : line)).join('\n');
 }
 
-// The input of a call as sent: every string and every key through omitSecretLines.
-function sentInputJson(input, privatePaths) {
+// The input of a call as sent: every string through omitSecretLines and maskSecrets before it is serialised (as archMaskedInput does), so a quoted
+// value (`curl -u "alice:x"`) is read as written and not in its escaped form; every key through omitSecretLines. A string is cut to `keep` plus
+// MASK_SLACK_CHARS characters before maskSecrets, `keep` being the most of the serialised input the caller keeps (a serialised string is never shorter
+// than its text), so a long input costs bounded time. Exported for the tests of the sent input.
+export function sentInputJson(input, privatePaths, keep) {
   const clean = (v) => {
-    if (typeof v === 'string') return omitSecretLines(v, privatePaths);
+    if (typeof v === 'string') return maskSecrets(omitSecretLines(v, privatePaths).slice(0, keep + MASK_SLACK_CHARS));
     if (v && typeof v === 'object' && !Array.isArray(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [omitSecretLines(k, privatePaths), x]));
     return v;
   };
@@ -2108,9 +2122,11 @@ function privateByDirectory(messages, privatePaths, { cwd, home, earlier, moved,
   const held = new Map(earlier?.held);
   const dir = typeof cwd === 'string' ? resolvePath(undefined, cwd, home) : undefined;
   const began = typeof start === 'string' ? resolvePath(undefined, start, home) : undefined;
-  moved = moved || messages.some((m) => SHELL_TRACE.test(m.text || '') || (m.role === 'user' && (m.text || '').includes(TYPED_OPEN))
-    || (m.role === 'assistant' && (m.toolUses || []).some((u) => SHELL_TOOLS.has(u.tool) || WORKTREE_TOOLS.has(u.tool))));
-  const unknown = moved ? DIRECTORY_HOLD : dir === undefined || began !== dir ? START_HOLD : undefined;
+  // `moved` (also the value returned for the next compaction) tells whether the transcript holds a shell, worktree or typed-open row. The directory of a call is
+  // unknown only from the first such row on, in transcript order: a relative call before it is judged by the start alone.
+  const startHold = dir === undefined || began !== dir ? START_HOLD : undefined;
+  let unknown = moved ? DIRECTORY_HOLD : startHold;
+  const setMoved = () => { moved = true; unknown = DIRECTORY_HOLD; };
   const here = dir === undefined ? undefined : privateEntry(dir, privatePaths); // the private path the session stands in now
   const opened = (path) => {
     const full = resolvePath(dir, path, home);
@@ -2120,8 +2136,10 @@ function privateByDirectory(messages, privatePaths, { cwd, home, earlier, moved,
   const relative = (path) => unknown !== undefined && !(typeof path === 'string' && isAbsolutePath(shellPath(path, home)));
   const hold = (id, why) => { if (!held.has(id)) held.set(id, why); };
   for (const m of messages) {
+    if (!moved && (SHELL_TRACE.test(m.text || '') || (m.role === 'user' && (m.text || '').includes(TYPED_OPEN)))) setMoved();
     if (m.role !== 'assistant') continue;
     for (const { tool, input, tool_use_id: id } of m.toolUses || []) {
+      if (!moved && (SHELL_TOOLS.has(tool) || WORKTREE_TOOLS.has(tool))) setMoved();
       if (SHELL_TOOLS.has(tool)) continue;
       let hit;
       let dirs;
@@ -3276,7 +3294,8 @@ export function manualPlan(candidates, tokensBefore, rates = DEFAULT_RATES, shap
   return { pass: 'manual', predicted: Math.max(0, Math.round(tokensBefore - removed - (overhead?.removed() ?? 0))) };
 }
 
-const removableChars = (candidates) => candidates.reduce((s, c) => s + Math.max(0, c.fullCost - c.traceCost - (c.envelope || 0)), 0);
+// A task call stays whole (allocate), so it is no saving.
+const removableChars = (candidates) => candidates.reduce((s, c) => s + (c.task ? 0 : Math.max(0, c.fullCost - c.traceCost - (c.envelope || 0))), 0);
 
 // Rank and fill the budget: highest score first while the upgrade from a trace fits; a result that
 // does not fit whole and scores at least "may be useful" is cut to SHORT_CHARS when that fits; the rest
@@ -3291,6 +3310,9 @@ function allocate(candidates, before, target, added = 0) {
   // with its trace: they are given back before the ranking, so that no result is cut for them whatever the place of the notification in it.
   const keptWhole = candidates.filter((c) => c.note && !isForced(c) && c.fullCost - traced(c) < 0);
   let avail = Math.floor(before * target) - fixed - keptWhole.reduce((s, c) => s + c.fullCost - traced(c), 0);
+  // A task call is kept whole whatever the budget says: what its whole text adds to its trace comes off the budget before the ranking, so the results
+  // ranked after it are not given that room.
+  for (const c of candidates) if (c.task && !isForced(c)) avail -= Math.max(0, c.fullCost - traced(c));
   const ranked = [...candidates].sort((a, b) => b.score - a.score || b.resIdx - a.resIdx);
   for (const c of ranked) {
     const upFull = c.fullCost - traced(c);
@@ -6548,7 +6570,7 @@ export async function reduceToLimit(c) {
 async function askTie($, cfg, group, ctx) {
   const named = group.map((x, n) => ({ x, name: `t${n + 1}` }));
   const fieldsOf = ({ x }) => (x.kind === 'result'
-    ? { kind: 'tool_result', tool: x.c.note ? NOTE_LABEL : x.c.use.tool, input: x.c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(x.c.use.input, cfg.privatePaths).slice(0, STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS))), STATE_INPUT_CHARS), result: maskedHeadTail(x.c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths), chars: x.c.resultChars, ...(x.c.res.isError ? { error: true } : {}) }
+    ? { kind: 'tool_result', tool: x.c.note ? NOTE_LABEL : x.c.use.tool, input: x.c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(x.c.use.input, cfg.privatePaths, STATE_INPUT_JSON_CHARS).slice(0, STATE_INPUT_JSON_CHARS))), STATE_INPUT_CHARS), result: maskedHeadTail(x.c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths), chars: x.c.resultChars, ...(x.c.res.isError ? { error: true } : {}) }
     : x.kind === 'series'
       ? { row: x.item.row, kind: 'trace_series', author: 'module', text: seriesQuestion(x.item.body), length: x.item.chars, age_turns: x.item.age_turns, current_turn: x.item.current_turn, in_tail: x.item.in_tail, has_file: true, repeated: x.item.repeated, agent_session: x.item.agent_session, series: x.item.f2 }
       : { ...blockFields(x.item, { text: x.item.body, nr: 1, z: 1 }) });
@@ -8085,7 +8107,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
       c.question = `r${k + 1}`;
       results[c.question] = {
         tool: c.note ? NOTE_LABEL : c.use.tool,
-        input: c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths).slice(0, STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS))), STATE_INPUT_CHARS),
+        input: c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths, STATE_INPUT_JSON_CHARS).slice(0, STATE_INPUT_JSON_CHARS))), STATE_INPUT_CHARS),
         result: maskedHeadTail(c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths),
         chars: c.resultChars,
         ...(c.res.isError ? { error: true } : {}),
@@ -8097,7 +8119,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
     if (cfg.fullInput) {
       const keys = batch.map((c) => c.question);
       const cap = windowBytesOf(cfg);
-      const inputs = batch.map((c) => (c.note ? '' : oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths).slice(0, cap + MASK_SLACK_CHARS)))));
+      const inputs = batch.map((c) => (c.note ? '' : oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths, cap + MASK_SLACK_CHARS).slice(0, cap + MASK_SLACK_CHARS)))));
       const texts = batch.map((c) => maskedHeadTail(c.res.text || '', Math.ceil((cap * 2) / 3), Math.floor(cap / 3), cfg.privatePaths));
       const fit = fitBatchTexts(cfg, user, keys, results, questions, inputs, texts);
       if (fit) keys.forEach((key, i) => { results[key].input = fit[i].input; results[key].result = fit[i].result; });
@@ -8172,18 +8194,20 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   if (failures.length) {
     record.failure = failures.map((f) => f.kind).join(',');
     noteFailures(failures, Date.now());
-    const sentAsked = asked.length - results.reduce((n, r) => (r.queued ? n + r.batch.length : n), 0);
-    if (answered / sentAsked < PARTIAL_OK) {
-      // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
-      if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
-        session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
-        record.batch_refused = true;
-      }
-      session.failedInRow++;
-      // A deadline hold still records the failures of the requests that did go out.
-      if (held?.mode === 'deadline') return { fallback: 'timeout' };
-      return { fallback: failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
+  }
+  // The questions of the requests that went out: a request that gave up in the queue never went out, and a held one is no failure of the endpoint.
+  // A batch answered for under half of its questions counts as failed, whether or not a request failed.
+  const sentAsked = results.reduce((n, r) => (r.queued ? n : n + r.batch.length), 0);
+  if (sentAsked > 0 && answered / sentAsked < PARTIAL_OK) {
+    // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
+    if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
+      session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
+      record.batch_refused = true;
     }
+    session.failedInRow++;
+    // A deadline hold still records the failures of the requests that did go out.
+    if (held?.mode === 'deadline') return { fallback: 'timeout' };
+    return { fallback: failures.length && failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
   }
   // Every batch gave up in the queue: nothing went out, so the counter neither grows nor resets.
   if (results.length && results.every((r) => r.queued)) return { fallback: 'timeout' };

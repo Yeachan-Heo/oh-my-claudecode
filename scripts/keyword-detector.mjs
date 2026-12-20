@@ -26,6 +26,7 @@ import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
+import process from 'node:process';
 import { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
@@ -34,6 +35,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
 import { choiceOf } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
+import { recordPromptShape } from './lib/plan-turn-guard.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -215,7 +217,7 @@ const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\bin\s+[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx)\b/,
   /\b(?:npm\s+test|npx\s+(?:vitest|jest)|pytest|cargo\s+test|go\s+test|make\s+test)\b/i,
 ];
-const EXECUTION_GATE_KEYWORDS = new Set(['ralph', 'autopilot', 'team']);
+const EXECUTION_GATE_KEYWORDS = new Set(['ralph', 'autopilot', 'team', 'ultragoal']);
 const ralphGateNote = gated =>
   `[RALPLAN GATE] Redirecting ${gated.join(', ')} \u2192 ralplan for scoping.\n` +
   `Tip: add a concrete anchor to run directly next time:\n` +
@@ -224,13 +226,13 @@ const ralphGateNote = gated =>
   `  \u2022 "ralph fix processKeyword"           (symbol name)\n` +
   `Or prefix with \`force:\` / \`!\` to bypass.`;
 
-// Same text as TypeScript removeCodeBlocks: the gate reads file paths and
-// symbols, so the sanitizer that strips them must not run first.
-function removeCodeBlocksForRalphGate(text) {
+// Same text as TypeScript sanitizeForRalplanGate. Fences are dropped, but the
+// inner text of single-backtick spans stays: the gate reads file paths and symbols.
+function sanitizeForRalplanGate(text) {
   return text
     .replace(/```[\s\S]*?```/g, '')
     .replace(/~~~[\s\S]*?~~~/g, '')
-    .replace(/`[^`]+`/g, '');
+    .replace(/`([^`]+)`/g, '$1');
 }
 
 function isUnderspecifiedForRalphGate(text) {
@@ -2128,6 +2130,19 @@ function resolveConflicts(matches) {
   return resolved;
 }
 
+// Start notice of the task list for a prompt with no mode keyword (scripts/lib/task-list-notes.mjs). Off unless OMC_TASK_LIST=1 or
+// OMC_TASK_LIST_EAGER=native; the library checks the rest. A failure gives no notice.
+async function taskListPromptNotes(data, prompt, options) {
+  const none = { text: '', commit() {} };
+  if (process.env.OMC_TASK_LIST !== '1' && process.env.OMC_TASK_LIST_EAGER !== 'native') return none;
+  try {
+    const notes = await import('./lib/task-list-notes.mjs');
+    return await notes.promptNotes(data, prompt, options, process.env);
+  } catch {
+    return none;
+  }
+}
+
 /**
  * Create proper hook output with additionalContext (Claude Code hooks API)
  * The 'message' field is NOT a valid hook output - use hookSpecificOutput.additionalContext
@@ -2181,6 +2196,52 @@ async function attachJevDeliveryGuardMessage(data, omcRoot) {
   } catch { /* the guard never breaks the hook */ }
 }
 
+/**
+ * Plan attestation notice (scripts/lib/plan-attestation-guard.mjs). Off unless OMC_PLAN_ATTEST_GUARD is 1: the check returns before
+ * it loads anything. The notice joins the single JSON this hook prints, as additionalContext, and is printed on its own when the
+ * hook prints nothing else. It counts as told only once printed. Any failure gives no notice.
+ */
+let finishPlanAttestationNotice = null;
+
+async function attachPlanAttestationNotice(data, omcRoot) {
+  if (process.env.OMC_PLAN_ATTEST_GUARD !== '1') return null;
+  try {
+    const { planAttestationNotice } = await import('./lib/plan-attestation-guard.mjs');
+    let pending = planAttestationNotice(data, omcRoot);
+    if (!pending) return null;
+    const print = console.log.bind(console);
+    console.log = (...args) => {
+      let output = null;
+      if (pending && typeof args[0] === 'string') {
+        try { output = JSON.parse(args[0]); } catch { output = null; }
+      }
+      if (pending && output && typeof output === 'object' && !Array.isArray(output)) {
+        const shown = pending;
+        pending = null;
+        output.hookSpecificOutput = {
+          ...output.hookSpecificOutput,
+          hookEventName: 'UserPromptSubmit',
+          additionalContext: [output.hookSpecificOutput?.additionalContext, shown.text].filter(Boolean).join('\n'),
+        };
+        delete output.suppressOutput; // the notice is meant to be seen
+        print(JSON.stringify(output));
+        shown.confirm();
+        return;
+      }
+      print(...args);
+    };
+    return () => {
+      if (!pending) return;
+      const shown = pending;
+      pending = null;
+      print(JSON.stringify(createHookOutput(shown.text)));
+      shown.confirm();
+    };
+  } catch {
+    return null; // the notice never breaks the hook
+  }
+}
+
 // Main
 async function main() {
   // Skip guard: check OMC_SKIP_HOOKS env var (see issue #838)
@@ -2216,6 +2277,9 @@ async function main() {
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     const omcRoot = await resolveOmcStateRoot(directory);
     await attachJevDeliveryGuardMessage(data, omcRoot);
+    // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
+    await recordPromptShape(data);
+    finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
     const prompt = extractPrompt(input);
     if (!prompt) {
@@ -2446,7 +2510,7 @@ async function main() {
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
     // suppression below is skipped because the task is planned, not executed.
-    const ralphGated = applyRalphRalplanGate(resolved, removeCodeBlocksForRalphGate(prompt), disabledKeywords);
+    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords);
     if (ralphGated) {
       resolved = ralphGated.matches;
       taskSizeNotes.push(`${ralphGated.note}\n\n`);
@@ -2694,13 +2758,17 @@ async function main() {
     // The keywords reach the rest of the hook: now the skill-trigger application counts.
     if (pendingSkillTriggerApplied) recordJevApplied('skill-trigger', pendingSkillTriggerApplied);
 
+    const listNotes = await taskListPromptNotes(data, prompt, { keywords: resolved.length, omcRoot });
+
     // Nothing left to act on (no keywords, or all opted out) - pass through.
     // Keep this after approved follow-up handling so short post-ralplan
     // prompts like "team" can launch the approved execution path even
     // though generic team keyword auto-detection is disabled.
     if (resolved.length === 0) {
-      console.log(JSON.stringify(taskSizeNotes.length > 0
-        ? createHookOutput(taskSizeNotes.join(''))
+      const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
+      if (listNotes.text) listNotes.commit();
+      console.log(JSON.stringify(notes.length > 0
+        ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
       return;
     }
@@ -2755,7 +2823,7 @@ async function main() {
       }
     }
 
-    const additionalContextParts = [...taskSizeNotes];
+    const additionalContextParts = [listNotes.text, ...taskSizeNotes].filter(Boolean);
     for (const [keywordName, message] of MODE_MESSAGE_KEYWORDS) {
       const index = resolved.findIndex(m => m.name === keywordName);
       if (index !== -1) {
@@ -2765,6 +2833,7 @@ async function main() {
     }
 
     if (resolved.length === 0 && additionalContextParts.length > 0) {
+      if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       return;
     }
@@ -2774,6 +2843,7 @@ async function main() {
     }
 
     if (additionalContextParts.length > 0) {
+      if (listNotes.text) listNotes.commit();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       return;
     }
@@ -2783,4 +2853,4 @@ async function main() {
   }
 }
 
-main();
+main().then(() => finishPlanAttestationNotice?.());

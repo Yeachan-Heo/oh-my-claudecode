@@ -6,7 +6,7 @@
  *
  * Events are appended to: .omc/state/agent-replay-{sessionId}.jsonl
  */
-export type ReplayEventType = 'agent_start' | 'agent_stop' | 'tool_start' | 'tool_end' | 'file_touch' | 'intervention' | 'error' | 'hook_fire' | 'hook_result' | 'keyword_detected' | 'skill_activated' | 'skill_invoked' | 'mode_change';
+export type ReplayEventType = 'agent_start' | 'agent_stop' | 'tool_start' | 'tool_end' | 'file_touch' | 'intervention' | 'error' | 'hook_fire' | 'hook_result' | 'keyword_detected' | 'skill_activated' | 'skill_invoked' | 'mode_change' | 'tool_error';
 export interface ReplayEvent {
     /** Seconds since session start */
     t: number;
@@ -61,6 +61,12 @@ export interface ReplayEvent {
     context_injected?: boolean;
     /** Injected context size (bytes) */
     context_length?: number;
+    /** Class of a failed tool call (tool_error events, scripts/lib/tool-error-class.mjs) */
+    error_class?: string;
+    /** Subclass of a Bash or PowerShell error from shell-checks (tool_error events) */
+    shell_class?: string;
+    /** Masked, one-line excerpt of the error text (tool_error events) */
+    error_excerpt?: string;
 }
 export interface AgentBreakdown {
     type: string;
@@ -115,6 +121,12 @@ export interface ReplaySummary {
     agent_breakdown?: AgentBreakdown[];
     cycle_count?: number;
     cycle_pattern?: string;
+    /** Failed tool calls of the session (tool_error events), counted per class and per tool. */
+    tool_errors?: {
+        total: number;
+        by_class: Record<string, number>;
+        by_tool: Record<string, number>;
+    };
 }
 /**
  * Get the replay file path for a session

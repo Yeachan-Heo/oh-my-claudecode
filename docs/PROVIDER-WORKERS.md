@@ -21,7 +21,7 @@ Every field has a neutral default. Unknown fields are a warning on stderr, not a
 | `baseUrl` | URL string | required | Endpoint of the provider: `https`, or `http` for a loopback host (`127.0.0.1`, `localhost`, `[::1]`); any other scheme or an `http` remote host is a validation error (exit 2). |
 | `accounts` | non-empty array of account entries | required, or `apiKey` | Pool of accounts of the profile. Each entry: `id` (1 to 64 letters, digits, `_` or `-`, unique in the profile), `label`, `type` (`api-key` or `oauth-token`), `key` (object with exactly one of `file`, `env`, `command`), and optionally `priority` (whole number), `maxUsedPercent` (0 to 100), `roles` (string[]). An unknown field in an entry is an error (exit 2). |
 | `apiKey` | object with exactly one of `file`, `env`, `command` | only without `accounts` | Old single key source: it becomes a pool of 1 account with id `default`. Giving both `apiKey` and `accounts` is an error (exit 2). `file`: path (`~` expanded), the file holds only the key. `env`: name of the variable; `provider-team` forwards that variable to the worker panes so that a provider role can read the key, and a worker on a Claude role does not keep it in its environment. `command`: executable run without a shell, 10 s limit. |
-| `accountPool` | object | defaults in Notes | Account pool settings: `transport` (`gateway`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name or null). |
+| `accountPool` | object | defaults in Notes | Account pool settings: `enabled` (boolean, `false`; `true` makes the local proxy serve every account, see "Account pool" in the proxy chapter), `transport` (`gateway`), `quotaRetryAfterSeconds` (60), `quotaBodyPatterns` (string[] of regular expressions), `throttleBenchAfter` (3), `maxConcurrencyPerAccount` (16), `sessionTtlDays` (14), `journalMaxBytes` (8 MiB), `sharedDir` (path or null), `fallbackProfile` (profile name, off when null; see "Account pool"). |
 | `models.opus`, `models.sonnet` | `{ id, name?, description? }` | `id` required | Identifiers of the large models. |
 | `models.haiku` | same | optional | When absent, `sonnet` is used for the haiku tier. |
 | `models.default` | `opus`, `sonnet` or `haiku` | `sonnet` | Model of the main session. |
@@ -356,12 +356,56 @@ All switches below are off by default; without them the consultation behaves as 
 
 Exit codes: 0 delivered, 1 error of `claude` or an answer without the JSON result, 2 refusal (empty question, event, model, environment, path, limit, queue, role), 3 final gate not passed, 124 time limit, 127 no `claude` binary or it cannot start.
 
+## Account sessions (login mode)
+
+`scripts/provider/provider-accounts-launch.cjs` starts a Claude Code session on the subscription login of the host, with the requests sent through the local gateway of the profile (the account pool, `accountPool.enabled`). Start it with the profile named in the environment:
+
+```
+OMC_PROVIDER_PROFILE=<profile> node <plugin dir>/scripts/provider/provider-accounts-launch.cjs [claude arguments]
+```
+
+What it does, in order: loads the profile (a profile error ends the start); refuses the start with exit 2 when `accountPool.enabled` is off, when the profile's `baseUrl` is not an Anthropic host (`api.anthropic.com` or a subdomain of `anthropic.com`: the gateway forwards to it), when `--settings=<file>` is used (only the separate form `--settings <file>` is read), or when the user settings file or the `--settings` file has an `apiKeyHelper` (it turns the login off; a project `.claude/settings.json` is not read for it); removes `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` from the child environment; starts the gateway with `provider-proxy.mjs start --profile <name>` (idempotent: a running gateway is kept); reads the gateway address and client token from the state directory of the proxy and exits with code 3 when no gateway runs; writes a settings copy and starts `claude` with it.
+
+The launcher never reads an account key. The settings copy gets exactly six keys added to its `env` block: `ANTHROPIC_BASE_URL` (the loopback address of the gateway), `ANTHROPIC_CUSTOM_HEADERS` (`x-omc-accounts-token: <client token>`), `OMC_ACCOUNT_POOL` (`anthropic`), `OMC_ALLOW_LOOPBACK_PROXY_PORT` (the gateway port), `OMC_ACCOUNTS_STATE_DIR` and `OMC_ACCOUNTS_GUARD` (the guard configuration). The guard configuration protects the gateway client token too: the proxy directory (absolute, `~` and `$HOME` forms), the bare name `client-token` and the relative name `accounts/settings/`. It adds the Bash and file-tool guard hook and sets no model mapping, no `OMC_PROVIDER` marker, no shim `PATH` and no `apiKeyHelper`. The copy is written with mode 0600 under `<stateDir>/accounts/settings/`; a start with `--settings` gets `<name>-<hash>-accounts.json` there (the hash is of the full source path, so two files with one name get two copies), a start without it gets `session-<pid>.json`, removed when the child ends. A background start (`--bg`) without `--settings` gets `background-<pid>.json`, which is kept when the starter returns, because the background session may read it later. A later start removes a `background-<pid>.json` older than seven days (the copy holds the gateway client token, so it does not stay for good; a session still running after seven days loses the file, not its process). A later start removes a `session-<pid>.json` only when that process is gone. A launcher refuses (exit 2) a user settings file or a `--settings` file whose `env` block sets `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN`: Claude Code applies that block over the process environment, which the scrub does not reach. The child environment sets `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`.
+
+The launcher also starts the gateway, so the account launcher is the one exception to "the gateway never starts by itself" (see the local proxy section).
+
+With `accountPool.enabled` on, a profile with a subscription account (`type: "oauth-token"`) is never started without the gateway: `provider-launch.cjs` and the provider worker exit with code 3 before a key is read, because a key in a settings copy is visible to every child process of the session. With the pool off the refusal does not apply and the start is unchanged.
+
+The file tools (Read, Grep, Glob, Edit, Write) of an account session refuse a path that is a parent of a credential file or of the accounts and proxy directories (a search over `~/.claude` or over the accounts directory would return their contents); a path under the accounts or proxy directory is refused too. A relative path is resolved against the directory of the session. The Bash guard applies to an account session when `OMC_ACCOUNT_POOL` is set and `OMC_PROVIDER` is not. It applies only the credential rules: reading the key and profile files, the accounts directory (`OMC_ACCOUNTS_STATE_DIR`, also written as `~` or `$HOME`), and the environment of processes. A command that prints the environment is refused where it is run: `env` with no command after it, `printenv`, `export` or `declare` with `-p` or no name, `set` with no argument, `/proc/*/environ`; `env -u NAME` (an option with an argument) with no command after it counts as printing. The token variables (`ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`) are refused where they are referenced as `$NAME`, `${NAME}` or `%NAME%`. A command longer than 16384 characters is refused before the text is read (the cap also applies in an account session; it guards the executor text scan and has not been measured for the credential scan alone, so lifting or raising it is the owner's decision). Words that only appear in a message or an argument are not refused (`git commit -m "set up CI"`, `kubectl set image`, `export PATH=...`, `set -e`, `grep -r anthropic src`, `cat .env`). The executor rules (launching `claude`, stopping processes, `git push`, the task directory and the supervision files) do not apply to the session the user runs.
+
+A loopback gateway counts as Anthropic (no non-Claude provider, no forced inherit, no stderr line) only when the session carries `OMC_ACCOUNT_POOL=anthropic`, the port in `OMC_ALLOW_LOOPBACK_PROXY_PORT`, and `ANTHROPIC_BASE_URL` equal to `http://127.0.0.1:<that port>`. The same rule is in `src/config/models.ts`, `scripts/pre-tool-enforcer.mjs`, `scripts/session-start.mjs`, `templates/hooks/session-start.mjs` and `scripts/provider/lib/env.cjs`.
+
+Open decisions for the owner (not decided by the code):
+
+- The client token of the gateway is in the settings copy in plain text, and every child process of the session sees it in `ANTHROPIC_CUSTOM_HEADERS`. Anyone who can read it reaches all accounts of the pool through the gateway, from any local process. The copy is 0600 under the accounts state directory, and the gateway listens on 127.0.0.1 only. Whether this is acceptable on one user's machine is the owner's decision; a live check of whether the host keeps the variable in the child environment (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) has not been run.
+- Whether a subscription login may be routed through the gateway and rotated between accounts is a question of the provider's terms, not of the code.
+
 ## Model gate and loopback proxy port
 
 Two small opt-in changes outside `scripts/provider/` let a provider session work with the rest of OMC:
 
 - `OMC_PROVIDER_MODEL_PREFIXES` (comma-separated, case-insensitive): model ids that start with a listed prefix and end with an optional context suffix such as `[1m]` are accepted by the model gate of `scripts/pre-tool-enforcer.mjs` under forceInherit when the process talks to a non-Claude provider other than Bedrock and Vertex. The session settings set it from `modelIdPrefixes`. Without it the gate is unchanged.
 - `OMC_ALLOW_LOOPBACK_PROXY_PORT` (integer 1-65535): `src/config/models.ts` accepts `http://127.0.0.1:<port>` or `http://localhost:<port>` with exactly that port as `ANTHROPIC_BASE_URL` without the SSRF Guard line on stderr. The session settings set it while the local proxy is used. Other loopback addresses, other ports, `https`, credentials in the URL and metadata paths stay blocked; `validateUrlForSSRF` is unchanged.
+
+## Account command
+
+`scripts/provider/provider-accounts.cjs` manages the accounts of the `accounts` list of a profile. The `/oh-my-claudecode:accounts` slash command runs it from a session.
+
+```
+provider-accounts.cjs list | status [--json] [--labels]
+provider-accounts.cjs pin <id> [--session <id> | --global] [--strict]
+provider-accounts.cjs auto [--session <id> | --global]
+provider-accounts.cjs reset <id>
+provider-accounts.cjs next [--session <id>]
+provider-accounts.cjs add <id> --type api-key|oauth-token [--label <text>] [--priority <n>]
+provider-accounts.cjs remove <id>
+```
+
+- The output of `list` and `status` has the id, type, state, reset time and last reason of each account. It has no labels, key paths or tokens. `--labels` adds the labels; a session cannot use it (exit 2).
+- The session selector is `CLAUDE_CODE_SESSION_ID` inside a session and `--session <id>` in a terminal. A session takes no `--session`. `pin`, `auto`, `reset` and `next` run from a session; their journal rows carry the source `session`. `pin --global` and `auto --global` need a terminal: the global pin reaches every session without a pin of its own.
+- `add` and `remove` need a terminal. Inside a session they exit with code 2 and print the command to run in a separate terminal. `add` in a terminal prints one command: it reads the token without echo into a 0600 file in a 0700 directory (`keys/<profile>/<id>/token` next to the profiles file), and then adds the account to the profile. The profile file must not contain comments (a rewrite would lose them) and must have an accounts list, not a single `apiKey`. `remove` deletes the account from the profile and leaves its key file. Adding an account whose key file another account already reads prints a warning.
+- Changes reach a running gateway on its next request: `pin`, `auto`, `reset` and `next` through `accounts/state.json`, `add` and `remove` through the profile file mtime. No restart is needed.
 
 ## Security notes
 
@@ -379,7 +423,7 @@ Two small opt-in changes outside `scripts/provider/` let a provider session work
 
 ## Local proxy
 
-`scripts/provider/provider-proxy.mjs` is a small reverse proxy that sits between provider sessions and the provider. One background server runs per state directory. It never starts by itself: nothing changes until `provider-proxy.mjs start` is run, and tools that look for it (`lib/proxy-state.cjs`) use the provider directly when no live proxy exists.
+`scripts/provider/provider-proxy.mjs` is a small reverse proxy that sits between provider sessions and the provider. One background server runs per state directory. It never starts by itself, with one exception: the account session launcher (see Account sessions) runs `provider-proxy.mjs start` before it reads the gateway. Otherwise nothing changes until `provider-proxy.mjs start` is run, and tools that look for it (`lib/proxy-state.cjs`) use the provider directly when no live proxy exists.
 
 What it does for every client:
 
@@ -456,6 +500,23 @@ Any local process can reach a loopback port, and the proxy attaches the real key
 `GET /health` (not counted, no permit) returns `status`, `port`, `upstream`, `limit`, `active`, `queued`, `total_requests`, `uptime_sec`, `retry_attempts`, `retry_successes` and `rate_limit_429`. It never contains the key.
 
 A process is the proxy when `proxy.pid` and `proxy.port` hold valid numbers, signal 0 to the pid succeeds and, where `/proc` exists, its command line contains `provider-proxy` and `_serve`. A recycled pid therefore counts as not running, and stale files after SIGKILL are harmless: `start` removes them.
+
+### Account pool
+
+With `accountPool.enabled` set to `true` and the proxy started with `--profile`, the proxy serves all of the profile's `accounts`. The default is `false`, and then the proxy uses one key source as before. A request takes the account chosen for its session (header `x-claude-code-session-id`). A request without that header takes the first free account and writes no session entry.
+
+- Keys are read from each account's key source at start and kept in memory. The server gets the profile name and the profile file as arguments, never a key. Before each choice the profile file is checked; a changed file is reread, removed accounts leave the pool and new ones are read.
+- 401: the key is read again and the same account is tried once. A second 401 benches the account for 1 hour (reason `auth_rejected`).
+- 402, a 429 with a `retry-after` above `quotaRetryAfterSeconds`, or a body matching `quotaBodyPatterns`: the account is benched until its reset (a 402 has no reset, so 24 hours: reason `billing`), and the request goes to the next account at once.
+- 429 without such a reset: retried on the same account with a delay. After `throttleBenchAfter` in a row (default 3) the account is benched for 30 seconds, then 2 minutes, then 5 minutes (reason `throttle_limit`).
+- 403: answered to the client. The third in a row benches the account for 10 minutes (reason `forbidden`).
+- 5xx or a transport failure: retried twice on the account, then once on the next account, then answered.
+- Pins. A session pin (`pin <id>`) is soft: while its account is benched the session moves to another account (journal reason `pinned_benched`) and goes back to the pinned account after the reset (reason `returned`). `pin <id> --strict` never moves: while the pinned account is benched, the client gets that account's last quota answer with retry-after counted from now, no request reaches the provider, and the journal gets one `pinned_exhausted` row per reset. `pin <id> --global` applies to every session without a pin of its own; a session pin overrides it. `auto` removes the session pin and `auto --global` the global pin.
+- Every account benched: the client gets the last quota answer of the account whose bench ends first, with `retry-after` counted from now. No request goes to the provider. Unless `fallbackProfile` is set (see below).
+- `fallbackProfile` (profile name, default `null`, off): with every account benched, the request goes to the accounts and the upstream of the named profile. Only the top-level `model` value changes: it becomes the id of the same tier (`opus`, `sonnet` or `haiku`) in that profile; every other byte of the body stays. A request whose history holds a thinking block is not sent there, and the client gets the local answer. The answer of the fallback profile, including a 400, reaches the client unchanged. The named profile must be another defined profile with `accountPool.enabled` true and no fallback of its own. The fallback profile keeps its own state: the gateway's `OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_API_KEY_FILE` and `OMC_PROVIDER_BASE_URL` do not apply to it, and `start` refuses a fallback profile that names the state directory of the profile. A strict pin never reaches the fallback profile. Whether the provider accepts a request that moves profiles is not verified here; `scripts/provider/probe-fallback-thinking.sh <profile state dir>` reads the gateway log after a live turn (run by the owner, not by a test). The journal gets one `fallback_profile` row when a session starts going there. A change of the field needs `stop` and `start`. Anthropic does not support gateways, so this route may not be accepted by the provider; the owner decides whether to use it.
+- Subagents: an account may list `roles` (for example `["executor"]`). A request of a subagent whose role (`accounts/agents/<session>/<agent>.json` in the profile state directory, written by its start hook) is listed by some account takes the first free account that lists it; this writes no session entry. A subagent of a pinned session (its own pin or the global one) keeps the pin and takes no role account. A subagent with no role file, or with no free account of its role, takes the session's account. The role file is named by the `agent_id` of the SubagentStart hook, and the gateway matches it against the request header `x-claude-code-agent-id`. That the two ids are equal is an assumption that is not verified on a real host. To check it: start the gateway with `--record-headers-file <file>` (the pool records its answers too), run a provider session that starts subagents, then run `node scripts/provider/probe-agent-id.cjs <file> <state dir>/accounts/agents/<session id>`. The verdict `equal` confirms the mapping; `affix` means the gateway must normalize the id; `none` means no link, so every subagent takes its session's account and roles do nothing.
+- Concurrency is limited per account (`maxConcurrencyPerAccount`, default 16); the total is that limit times the number of accounts. Changing the limit needs `stop` and `start`.
+- `/health` without a token shows counters only (`rotations`), never account ids or labels. Benches are written to the journal `accounts/journal.jsonl` of the profile state directory, with ids and reasons only.
 
 ### Limits of what the proxy guarantees
 

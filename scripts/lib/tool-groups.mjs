@@ -21,6 +21,9 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'deepinit-manifest': 'deepinit',
   'wiki': 'wiki',
   'task-list': 'task-list',
+  'agent-result': 'agent-result',
+  'repo-map': 'repo-map',
+  'agent': 'agent',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -32,6 +35,9 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'research': 'research',
   'ssh': 'ssh',
   'image': 'image',
+  'acp': 'acp',
+  'binary': 'binary',
+  'artifact': 'artifact',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -47,6 +53,9 @@ const OPT_IN_GROUPS = [
   'research',
   'ssh',
   'image',
+  'acp',
+  'binary',
+  'artifact',
 ];
 
 function parseGroupList(value) {

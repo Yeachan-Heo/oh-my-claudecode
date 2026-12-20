@@ -47,10 +47,13 @@ import {
   waitDetectCommand
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
+import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
+import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -58,7 +61,10 @@ import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
+import { plansCommand, plansCommandEnabled } from './commands/plans.js';
+import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
+import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
 import {
   teleportCommand,
   teleportListCommand,
@@ -74,6 +80,8 @@ import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
 import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
+import { goalCommand } from './commands/goal.js';
+import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
@@ -1287,6 +1295,30 @@ capabilitiesCmd
   });
 
 /**
+ * Temp file command - tracked temp files under OMC_TEMP_CLEANUP
+ */
+const tmpCmd = program
+  .command('tmp')
+  .description('Inspect and clean temp files tracked under OMC_TEMP_CLEANUP');
+
+const tmpActions: TmpAction[] = ['status', 'dry-run', 'clean'];
+for (const action of tmpActions) {
+  tmpCmd
+    .command(action)
+    .description(`${action} tracked temp files`)
+    .action(() => {
+      console.log(runTmpCommand(action, { cwd: process.cwd() }));
+    });
+}
+
+tmpCmd
+  .command('forget <path>')
+  .description('Stop tracking a file without deleting it')
+  .action((filePath: string) => {
+    console.log(runTmpCommand('forget', { cwd: process.cwd(), filePath }));
+  });
+
+/**
  * Doctor command - Diagnostic tools
  */
 const doctorCmd = program
@@ -1300,6 +1332,7 @@ Examples:
   $ omc doctor conflicts                        Check for plugin conflicts
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
   $ omc doctor jev                              Check the Jev key, endpoint and model
+  $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor --team-routing                   Same as above (flag form)
   $ omc doctor --plugin-dir /path/to/plugin     Run diagnostics against a specific plugin dir`)
   .hook('preAction', (thisCommand) => {
@@ -1344,6 +1377,19 @@ Examples:
   });
 
 doctorCmd
+  .command('binary')
+  .description('Check the Ghidra install, the JDK and pyghidra that the binary tools need (runs no analysis)')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor binary                           Check Ghidra, the JDK and pyghidra
+  $ omc doctor binary --json                    Output the checks as JSON`)
+  .action(async (_options, command) => {
+    const exitCode = await doctorBinaryCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
   .command('jev')
   .description('Diagnose the Jev configuration: API key, endpoint and model (sends one probe request when Jev is enabled)')
   .option('--json', 'Output as JSON')
@@ -1372,6 +1418,18 @@ Examples:
   .action(async (_options, command) => {
     const exitCode = await jevStatusCommand({ json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
+  });
+
+const planCmd = program
+  .command('plan')
+  .description('Plan attestation: record the approved text of a plan file');
+
+planCmd
+  .command('attest <file>')
+  .description('Attest the current text of a plan file (a local record, not a human approval)')
+  .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
+  .action((file: string, options: { checkboxOnly?: boolean }) => {
+    planAttestCommand(file, options);
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
@@ -1566,14 +1624,14 @@ program
   });
 
 program
-  .command('tasks')
-  .description('Show the task lists of the agents of a session (opt-in: OMC_TASK_LIST=1)')
-  .option('-s, --session <id>', 'Show the lists of one session (default: the newest session with a list)')
-  .option('--agent <key>', 'Show the list of one agent only (main or an agent id)')
+  .command('tasks [words...]')
+  .description('Show the task lists of the agents of a session, or edit the main list: done|drop|start|rm <n|text>, append <text>, export [file], import [file] (opt-in: OMC_TASK_LIST=1)')
+  .option('-s, --session <id>', 'The session (default: CLAUDE_CODE_SESSION_ID, which the host sets in Bash)')
+  .option('--agent <key>', 'Show the list of one agent only (main or an agent id); an edit refuses it')
   .option('--json', 'Print the lists as JSON')
-  .action(async (options) => {
+  .action(async (words: string[], options) => {
     const { tasksCommand } = await import('./commands/tasks.js');
-    const result = await tasksCommand({
+    const result = await tasksCommand(words, {
       session: options.session,
       agent: options.agent,
       json: options.json ?? false,
@@ -1668,6 +1726,18 @@ program
     await aliasRetirementCommand(args ?? []);
   });
 
+program
+  .command('toolprune')
+  .description('Propose and apply deny rules for tools this project never uses (OMC_TOOLPRUNE)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'toolprune subcommand arguments')
+  .addHelpText('after', `\n${TOOLPRUNE_HELP}`)
+  .action((args: string[]) => {
+    process.exitCode = toolpruneCommand(args ?? []);
+  });
+
 /**
  * Graph command - Execute sealed graph descriptors (graph runtime v2)
  */
@@ -1675,7 +1745,11 @@ program.addCommand(graphCommand());
 program.addCommand(checkpointCommand());
 program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
+program.addCommand(goalCommand());
+if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
+program.addCommand(acpCommand());
+if (plansCommandEnabled()) program.addCommand(plansCommand());
 
 /**
  * Returns the fully-configured commander program.
@@ -1706,6 +1780,10 @@ if (hookArg) {
   // CLI is also spawned as a child process from tests (e.g. cli-boot.test.ts),
   // and child processes inherit VITEST from the parent vitest worker, which
   // would cause the CLI to silently exit with no output.
+  // `omc acp` actions are async and reject with AcpError: a one-line report instead of a stack. Any other rejection stays fatal.
+  process.on('unhandledRejection', (error) => {
+    if (!reportAcpError(error)) throw error;
+  });
   try {
     program.parse();
   } catch (error) {

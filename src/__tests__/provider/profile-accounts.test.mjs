@@ -134,9 +134,10 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     expect(profile.accountsOf(loaded)).toEqual([{ id: 'default', label: 'default', type: 'api-key', key: { file: k3 } }]);
   });
 
-  it('accountPool takes the neutral defaults when the profile has no accountPool object', () => {
+  it('accountPool takes the neutral defaults when the profile has no accountPool object; the pool switch is off', () => {
     const { env } = writeAccounts(join(tmp.dir, 'pool-defaults'), [account('a', { file: fakeKeyFile(join(tmp.dir, 'pool-defaults', 'k')) })]);
     expect(profile.loadProfile(env).profile.accountPool).toEqual({
+      enabled: false,
       transport: 'gateway',
       quotaRetryAfterSeconds: 60,
       quotaBodyPatterns: [],
@@ -179,5 +180,48 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     const unknown = runNode(HELPER, ['--profile', 'acme', '--account', 'nobody'], { env });
     expect(unknown.status).toBe(2);
     expect(unknown.stdout).toBe('');
+  });
+
+  // The profile "acme" with the given accountPool, and a copy "backup" of it with the given accountPool.
+  function withFallback(dir, accountPool, backupPool = { enabled: true }) {
+    const k = fakeKeyFile(join(dir, 'k'));
+    const { file, env } = writeAccounts(join(dir, 'cfg'), [account('only', { file: k })]);
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.acme.accountPool = accountPool;
+    doc.profiles.backup = { ...JSON.parse(JSON.stringify(doc.profiles.acme)), accountPool: backupPool };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    return env;
+  }
+
+  it('a fallbackProfile that names another defined profile without a fallback loads and is kept', () => {
+    const env = withFallback(join(tmp.dir, 'fallback-ok'), { enabled: true, fallbackProfile: 'backup' });
+    expect(profile.loadProfile(env).profile.accountPool.fallbackProfile).toBe('backup');
+  });
+
+  it('a fallbackProfile that names no defined profile is a bad_field error with exit 2 that names the field', () => {
+    const env = withFallback(join(tmp.dir, 'fallback-unknown'), { enabled: true, fallbackProfile: 'nobody' });
+    const result = codeOf(() => profile.loadProfile(env));
+    expect(result).toMatchObject({ code: 'bad_field', exit: 2 });
+    expect(result.message).toContain('accountPool.fallbackProfile');
+  });
+
+  it('a fallbackProfile that names the profile itself is a bad_field error', () => {
+    const env = withFallback(join(tmp.dir, 'fallback-self'), { enabled: true, fallbackProfile: 'acme' });
+    expect(codeOf(() => profile.loadProfile(env))).toMatchObject({ code: 'bad_field', exit: 2 });
+  });
+
+  it('a fallbackProfile is a bad_field error when the profile has no account pool', () => {
+    const env = withFallback(join(tmp.dir, 'fallback-disabled'), { enabled: false, fallbackProfile: 'backup' });
+    expect(codeOf(() => profile.loadProfile(env))).toMatchObject({ code: 'bad_field', exit: 2 });
+  });
+
+  it('a fallbackProfile that names a profile with the account pool off is a bad_field error', () => {
+    const env = withFallback(join(tmp.dir, 'fallback-target-off'), { enabled: true, fallbackProfile: 'backup' }, { enabled: false });
+    expect(codeOf(() => profile.loadProfile(env))).toMatchObject({ code: 'bad_field', exit: 2 });
+  });
+
+  it('a fallback profile that has a fallback of its own is a bad_field error (no chains)', () => {
+    const env = withFallback(join(tmp.dir, 'fallback-chain'), { enabled: true, fallbackProfile: 'backup' }, { enabled: true, fallbackProfile: 'acme' });
+    expect(codeOf(() => profile.loadProfile(env))).toMatchObject({ code: 'bad_field', exit: 2 });
   });
 });

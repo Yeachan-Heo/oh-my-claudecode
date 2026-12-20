@@ -19,7 +19,7 @@ class ProfileError extends Error {
 
 const LOOPBACK_HOSTS = Object.freeze(['127.0.0.1', 'localhost', '[::1]']);
 const WORKER_TOOLS = Object.freeze(['Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob']);
-const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold']);
+const GUARD_BLOCKED = Object.freeze(['claude', 'claude-code', 'provider-launch', 'provider-worker', 'provider-team', 'provider-task', 'provider-slot-hold', 'provider-accounts-launch']);
 
 // Neutral defaults (see docs/PROVIDER-WORKERS.md, "Profile schema"). Values that belong to one
 // installation come from the user's profile, never from these defaults.
@@ -96,6 +96,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   }),
   rescue: Object.freeze({ mode: 'off', threshold: 2, advisorLimit: 2 }),
   accountPool: Object.freeze({
+    enabled: false,
     transport: 'gateway',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
@@ -326,6 +327,7 @@ const SCHEMA = {
     advisorLimit: rule.int(0),
   },
   accountPool: {
+    enabled: rule.bool,
     transport: rule.oneOf('gateway'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
@@ -461,6 +463,26 @@ function requireFields(profile, name) {
   }
 }
 
+// The fallback profile serves the requests that the pool of this profile cannot serve. It needs the pool switched on, must be
+// another defined profile, and must have no fallback of its own (no chains). The chain is off while the field is null.
+function checkFallback(profile, name, profiles) {
+  const fallback = profile.accountPool.fallbackProfile;
+  if (fallback === null) return;
+  const field = `profiles.${name}.accountPool.fallbackProfile`;
+  if (!profile.accountPool.enabled) throw new ProfileError('bad_field', `provider profile field ${field}: needs accountPool.enabled true`);
+  if (fallback === name || !Object.keys(profiles).includes(fallback)) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: expected the name of another defined profile`);
+  }
+  const target = profiles[fallback];
+  if (!isPlain(target) || !isPlain(target.accountPool) || target.accountPool.enabled !== true) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile needs accountPool.enabled true`);
+  }
+  const other = isPlain(target) && isPlain(target.accountPool) ? target.accountPool.fallbackProfile : undefined;
+  if (other !== undefined && other !== null) {
+    throw new ProfileError('bad_field', `provider profile field ${field}: the fallback profile must not have a fallback of its own`);
+  }
+}
+
 function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warn = onWarning ?? ((text) => process.stderr.write(`${text}\n`));
   const path = file ?? profilesFilePath(env);
@@ -500,6 +522,7 @@ function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   if (testUrl) profile.baseUrl = testUrl;
 
   requireFields(profile, chosen);
+  checkFallback(profile, chosen, doc.profiles);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
@@ -518,6 +541,12 @@ function singleAccount(key) {
 // The accounts of a loaded profile. Callers read the pool through here.
 function accountsOf(profile) {
   return profile.accounts;
+}
+
+// True when the account pool is on and the profile has a subscription account (type oauth-token): without the gateway that account's token would be
+// copied into a settings file, so the start is refused. With the pool off the profile starts as before (no refusal).
+function subscriptionNeedsGateway(profile) {
+  return profile.accountPool.enabled === true && accountsOf(profile).some((entry) => entry.type === 'oauth-token');
 }
 
 // Test-only pair: a loopback base URL (OMC_PROVIDER_BASE_URL) is accepted only together with
@@ -569,6 +598,7 @@ module.exports = {
   GUARD_BLOCKED,
   loadProfile,
   accountsOf,
+  subscriptionNeedsGateway,
   profilesFilePath,
   stateDirOf,
   statePath,

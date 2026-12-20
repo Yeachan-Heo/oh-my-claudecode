@@ -2,11 +2,35 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNT_POOL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACP_MAX_MESSAGE_BYTES",
+      "class": "public"
+    },
+    {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
       "class": "public"
     },
     {
       "name": "OMC_AGENT_EXTRA_DISALLOWED_TOOLS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_RESULT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_RESULT_RETENTION_DAYS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_YIELD",
       "class": "public"
     },
     {
@@ -42,7 +66,39 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ARTIFACT_CF_API",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_BUCKET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_ENDPOINT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_PREFIX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_PUBLIC_BASE_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_S3_REGION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ARTIFACT_VERCEL_API",
+      "class": "public"
+    },
+    {
       "name": "OMC_ASK_ADVISOR_SCRIPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
     {
@@ -60,6 +116,14 @@
     {
       "name": "OMC_CONFIG_PATH",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CRON",
+      "class": "public"
     },
     {
       "name": "OMC_CURSOR_DEFAULT_MODEL",
@@ -158,6 +222,30 @@
       "class": "internal"
     },
     {
+      "name": "OMC_FEISHU",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_APP_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_APP_SECRET",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_AUTHORIZED_OPEN_IDS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_CHAT_ID",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_FEISHU_DOMAIN",
+      "class": "internal"
+    },
+    {
       "name": "OMC_FREE_MEMORY_THRESHOLD",
       "class": "public"
     },
@@ -187,6 +275,10 @@
     },
     {
       "name": "OMC_GRAPH_SIGNAL_CLEANUP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GRAPH_WAITS",
       "class": "public"
     },
     {
@@ -318,6 +410,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_LSP_APPLY",
+      "class": "internal"
+    },
+    {
       "name": "OMC_LSP_CONTAINER_ID",
       "class": "internal"
     },
@@ -388,6 +484,10 @@
     {
       "name": "OMC_NOTIFY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_NOTIFY_COMPACTION",
+      "class": "public"
     },
     {
       "name": "OMC_NOTIFY_PROFILE",
@@ -467,6 +567,10 @@
     },
     {
       "name": "OMC_PARALLEL_EXECUTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PLANS",
       "class": "public"
     },
     {
@@ -582,6 +686,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_REPO_MAP",
+      "class": "public"
+    },
+    {
       "name": "OMC_ROUTING_DEFAULT_TIER",
       "class": "internal"
     },
@@ -662,11 +770,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_SUBAGENT_STOP_GATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_SUBAGENT_TOKEN_LIMIT",
       "class": "public"
     },
     {
       "name": "OMC_TASK_LIST",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TASK_LIST_STOP",
       "class": "public"
     },
     {
@@ -878,6 +994,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEMP_CLEANUP",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
       "class": "internal"
     },
@@ -891,6 +1011,10 @@
     },
     {
       "name": "OMC_ULTRAGOAL_MAX_CANDIDATES",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_STRICT_GATE",
       "class": "internal"
     },
     {
