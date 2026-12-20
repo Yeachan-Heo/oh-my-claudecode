@@ -326,6 +326,21 @@ describe('delegation-enforcement-levels', () => {
         expect(result.message).toContain('DELEGATION REQUIRED');
         expect(result.message).toContain('Suggested agent:');
       });
+
+      it.each([
+        { toolName: 'NotebookEdit', toolInput: { notebook_path: 'src/analysis.ipynb' }, path: 'src/analysis.ipynb' },
+        { toolName: 'MultiEdit', toolInput: { file_path: 'src/app.ts', edits: [] }, path: 'src/app.ts' },
+      ])('$toolName to a non-allowed path blocks with continue=false', ({ toolName, toolInput, path }) => {
+        setEnforcement('strict');
+        const result = processOrchestratorPreTool({
+          toolName,
+          toolInput,
+          directory: '/tmp/test-project',
+        });
+        expect(result.continue).toBe(false);
+        expect(result.reason).toBe('DELEGATION_REQUIRED');
+        expect(result.message).toContain(path);
+      });
     });
 
     describe('allowed paths always continue', () => {
@@ -768,6 +783,8 @@ describe('delegation-enforcement-levels', () => {
       expect(isWriteEditTool('Edit')).toBe(true);
       expect(isWriteEditTool('write')).toBe(true);
       expect(isWriteEditTool('edit')).toBe(true);
+      expect(isWriteEditTool('NotebookEdit')).toBe(true);
+      expect(isWriteEditTool('MultiEdit')).toBe(true);
     });
 
     it('returns false for other tools', () => {
