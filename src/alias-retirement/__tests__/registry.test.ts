@@ -112,11 +112,13 @@ describe('alias-retirement registry', () => {
     // as a real skill directory; addition, not alias retirement.
     // Raised 95 -> 96 canonical when session-audit (manual critic-fork audit) shipped
     // as a real skill directory; addition, not alias retirement.
+    // Raised 96 -> 97 canonical when brainstorm shipped as a real skill directory;
+    // addition, not alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(98);
+    expect(all).toHaveLength(99);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(96);
+    expect(canonical).toHaveLength(97);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
