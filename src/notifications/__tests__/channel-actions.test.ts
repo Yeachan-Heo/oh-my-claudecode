@@ -380,7 +380,7 @@ describe("messageChannelTool", () => {
     const tool = messageChannelTool({ config: () => config, http });
 
     await expect(
-      tool.handler({ action: "react", channel: "discord-bot", target: "C1", messageId: 1234567890123456789, emoji: "x" }),
+      tool.handler({ action: "react", channel: "discord-bot", target: "C1", messageId: Number("1234567890123456789"), emoji: "x" }),
     ).rejects.toThrow(/messageId must be a string/);
     expect(calls).toHaveLength(0);
   });
