@@ -236,5 +236,29 @@ describe('debate-tally verdict script', () => {
       expect(run.json.recommendation).toBe('act-with-note');
       expect(run.json.strongest_dissent).toBe('This is the longest dissenting sentence of the answer.');
     });
+
+    it('does not recommend acting on one valid vote when the tally has no quorum, even if the summary says quorum met', () => {
+      const run = summaryRun(
+        {
+          ...base,
+          quorum: { met: true, valid: 3, blind_seats: [] },
+          seats: [
+            { seat: 'A', provider: 'codex', status: 'valid', answer: 'rounds/r002_A.md' },
+            { seat: 'B', provider: 'gemini', status: 'valid', answer: 'rounds/r002_B.md' },
+            { seat: 'C', provider: 'claude', status: 'valid', answer: 'rounds/r002_C.md' },
+          ],
+        },
+        {
+          'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
+          'rounds/r002_B.md': 'Unclear.\n**VERDICT: APPROVE**\n',
+          'rounds/r002_C.md': 'Unclear too.\nVERDICT: **APPROVE**\n',
+        },
+      );
+      expect(run.status).toBe(1);
+      expect(run.json.counts).toMatchObject({ APPROVE: 1, ABSTAIN: 2 });
+      expect(run.json.quorum.met).toBe(false);
+      expect(run.json.status).toBe('no_quorum');
+      expect(run.json.recommendation).toBe('inconclusive');
+    });
   });
 });
