@@ -807,6 +807,16 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 
   const rolePromptOptions = await collectStartRolePromptOptions(parsed);
 
+  // The spend ceiling (OMC_SPEND_CEILING_*) admits the start with one launch bound per worker; the reservation is held until the start is over.
+  const { admitTeamStartOf, releaseTeamStartOf } = await import('../../features/usage-ledger/index.js');
+  const stateRoot = getOmcRoot(cwd);
+  const spend = await admitTeamStartOf(stateRoot, {
+    agentTypes: parsed.agentTypes.slice(0, effectiveWorkerCount),
+    teamName: launchTeamName,
+  });
+  if (!spend.ok) throw new Error(spend.reason);
+  for (const warning of spend.warnings) console.error(warning);
+
   let runtime: Awaited<ReturnType<typeof startTeamV2>>;
   try {
     runtime = await startTeamV2({
@@ -824,6 +834,8 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
     // A provider that exits before it reports started aborts the start; its error names a fixed code.
     printProviderErrorHints([/\bprovider_error=([a-z0-9_]+)/.exec(String((error as Error)?.message ?? error))?.[1]]);
     throw error;
+  } finally {
+    await releaseTeamStartOf(stateRoot, spend.token);
   }
 
   const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');

@@ -14,6 +14,9 @@
  * OMC_BUDGET_ENFORCE=shadow only writes the would-deny judgments to the
  * enforcement shadow log.
  *
+ * Spend ceiling in hard mode (OMC_SPEND_MODE=hard with OMC_SPEND_LAUNCH_BOUND_TOKENS, scripts/lib/spend-admission.mjs): a subagent
+ * (agent_id present) whose own spend reached its launch bound gets continue false with a deny, which stops only that subagent.
+ *
  * OMC_AGENT_MAX_STEPS=N: a subagent (agent_id present) may make N tool calls;
  * the next one is denied with a request to return its result to the parent.
  * The main session is not limited.
@@ -35,6 +38,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
 import { activeUnattendedMode } from './lib/unattended-mode.mjs';
 import { costOf, loadPricing, readUsageRows, scanTranscript, sessionKey, sumRows } from './lib/usage-ledger.mjs';
+import { spendPolicy, subagentLaunchStop } from './lib/spend-admission.mjs';
 import { decideBudgetPlan, readBudgetPlan } from './lib/budget-plan.mjs';
 import { callSignature, isExempt, loopWarningConfig, readState, resolveStatePath } from './tool-loop-warning.mjs';
 
@@ -55,6 +59,11 @@ function capBytes(text, limit) {
 
 function emit(hookSpecificOutput) {
   process.stdout.write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...hookSpecificOutput } })}\n`);
+}
+
+// continue false stops only the subagent that makes the call (the rest of the session keeps running).
+function stopSubagent(reason) {
+  process.stdout.write(`${JSON.stringify({ continue: false, stopReason: reason, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: capBytes(reason, REASON_LIMIT_BYTES) } })}\n`);
 }
 
 function decide(permissionDecision, reason) {
@@ -139,7 +148,10 @@ async function main() {
   const loopMode = process.env.OMC_LOOP_ACTION === 'ask' || process.env.OMC_LOOP_ACTION === 'deny' ? process.env.OMC_LOOP_ACTION : null;
   // A budget plan (omc budget) is enforced under hard even without a token or USD budget.
   const budgetCapable = enforce !== 'off' && (tokenBudget !== null || usdBudget !== null || enforce === 'hard');
-  if (!budgetCapable && maxSteps === null && loopMode === null) process.exit(0);
+  // A hard spend ceiling with a launch bound stops a subagent by its own spend (without it, the launch was refused).
+  const ceiling = spendPolicy(process.env);
+  const spendLaunch = ceiling !== null && ceiling.mode === 'hard' && ceiling.bound !== null ? ceiling : null;
+  if (!budgetCapable && maxSteps === null && loopMode === null && spendLaunch === null) process.exit(0);
 
   const raw = await readStdin(3000);
   let payload;
@@ -160,6 +172,14 @@ async function main() {
     process.exit(0);
   }
   const key = sessionKey(sessionId, payload.transcript_path);
+
+  if (spendLaunch !== null && typeof payload.agent_id === 'string' && payload.agent_id) {
+    const stop = subagentLaunchStop({ stateRoot, sessionId, transcriptPath: payload.transcript_path, agentId: payload.agent_id, bound: spendLaunch.bound });
+    if (stop !== null) {
+      stopSubagent(stop.reason);
+      process.exit(0);
+    }
+  }
 
   if (maxSteps !== null && typeof payload.agent_id === 'string' && payload.agent_id) {
     const over = overStepLimit(stateFile(stateRoot, key), payload.agent_id, maxSteps);
