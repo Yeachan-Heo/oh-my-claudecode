@@ -74,6 +74,8 @@ const BLOCKED: string[] = [
   // xargs reads a here-string or a here-document as its input, as it reads a pipe from echo: a path under /dev there is refused too
   'xargs rm <<< /dev/null', "xargs rm <<<'/dev/null'", 'xargs -n1 rm <<< /dev/null', 'xargs -I{} rm {} <<< /dev/null', "xargs rm <<'EOF'\n/dev/null\nEOF",
   "xargs -I{} chmod 666 {} <<'EOF'\n/dev/null\nEOF", 'xargs rm <<< "/dev/null"', `xargs rm <<< '"/dev/null"'`, 'xargs rm <<< "a /dev/null"', 'cd /dev && xargs rm <<< null',
+  // xargs removes the quotes and backslashes of its input inside a word, so a path split by them is one path under /dev
+  `xargs rm <<< '/de"v"/null'`, `xargs rm <<< '/de\\v/null'`, `xargs rm <<< "'/de'v/null"`,
   'ls /dev | xargs rm -rf', 'find /dev -name x | xargs sed -i s/a/b/',
   // long options of the wrappers with their value in the next argument, env -S, more than ten wrappers, coproc
   'sudo --user root rm /dev/null', 'sudo --chdir /tmp rm /dev/null', 'env --unset X rm /dev/null', 'env --chdir /tmp rm /dev/null', "env -S 'rm -f /dev/null'", 'env --split-string="rm /dev/null"', "env -S'rm /dev/null'",
