@@ -394,6 +394,14 @@ describe('probe profile', () => {
     expect(permission.flags).toEqual([]);
     expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
   });
+
+  it('codex: an array item that starts with [ is not read past, so the later approval key cannot be missed', () => {
+    writeFileSync(join(root, 'codex', 'config.toml'), 'notify = [\n  ["a"],\n]\napproval_policy = "never"\n');
+    const permission = resolveWorkerPermission({ agentType: 'codex', role: 'executor', env, cwd, stateRoot, evidence });
+    expect(permission.mode).toBe('native');
+    expect(permission.flags).toEqual([]);
+    expect(readFileSync(join(stateRoot, 'permission-probe.log'), 'utf8')).toContain('codex');
+  });
 });
 
 describe('appended prompt after a claude profile', () => {
