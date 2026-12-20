@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -236,6 +236,29 @@ test('real status-only CLI confirms nonempty all-skipped checks and resets on a 
   const newHead = run(['--status-only'], JSON.stringify(input([{ ...row, identity: { ...identity(), headSha: 'b'.repeat(40) }, checks: { ...checks, firstSeen } }])));
   assert.equal(newHead.result.status, 5);
   assert.equal(newHead.envelope.verdict.kind, 'waiting');
+});
+
+test('real CLI rejects FIFO and symlink-to-FIFO input without blocking', (t) => {
+  if (process.platform === 'win32') return t.skip('FIFO inputs are POSIX-only');
+  const directory = mkdtempSync(path.join(tmpdir(), 'omc-watch-pr-fifo-'));
+  try {
+    const fifo = path.join(directory, 'observation.fifo');
+    const made = spawnSync('mkfifo', [fifo], { encoding: 'utf8' });
+    if (made.status !== 0) return t.skip('mkfifo unavailable');
+    const link = path.join(directory, 'observation-link.json');
+    symlinkSync(fifo, link);
+    const started = Date.now();
+    for (const target of [fifo, link]) {
+      const invalid = run(['--status-only', '--input', target]);
+      assert.equal(invalid.result.status, 1);
+      assert.equal(invalid.envelope.kind, 'ERROR');
+      assert.equal(invalid.envelope.exitCode, 1);
+      assert.equal(invalid.envelope.mergeAuthorized, false);
+    }
+    assert.ok(Date.now() - started < 10_000);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('CLI validates file input and fails closed on malformed data, paths, flags, and oversized input', () => {
