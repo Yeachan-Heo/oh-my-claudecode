@@ -31,6 +31,25 @@ interface IgnoreRule {
   anchored: boolean;
 }
 
+function isValidRegExp(source: string): boolean {
+  try {
+    return new RegExp(source) instanceof RegExp;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A bracket class as a regex. A range that runs backwards (`[z-a]`) is a class that matches no character in git, so a
+ * rule with one matches nothing; its negation `[!z-a]` matches every character except '/'. The regex stays valid, and
+ * the other rules of the file still apply.
+ */
+function bracketClass(negated: boolean, members: string): string {
+  const cls = `[${negated ? '^' : ''}${members}]`;
+  if (isValidRegExp(cls)) return cls;
+  return negated ? '[^/]' : '(?!)';
+}
+
 function globToRegExp(glob: string): string {
   let out = '';
   for (let i = 0; i < glob.length; i++) {
@@ -57,7 +76,7 @@ function globToRegExp(glob: string): string {
         out += '\\[';
       } else {
         const members = glob.slice(negated ? i + 2 : i + 1, close).replace(/[\\\][]/g, '\\$&');
-        out += `[${negated ? '^' : ''}${members}]`;
+        out += bracketClass(negated, members);
         i = close;
       }
     } else {
@@ -102,11 +121,13 @@ export function isSkippableFileError(error: unknown): boolean {
 }
 
 function readRules(file: string): IgnoreRule[] {
+  let text: string;
   try {
-    return parseIgnoreRules(readFileSync(file, 'utf8'));
+    text = readFileSync(file, 'utf8');
   } catch {
-    return [];
+    return []; // no ignore file, or one that cannot be read
   }
+  return parseIgnoreRules(text);
 }
 
 /** The indexable files under `root`, sorted by path. */

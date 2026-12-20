@@ -26,8 +26,6 @@ import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semant
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
 const REFRESH_UPDATE_CACHE_DEADLINE_MS = 3000;
-// The detached semantic index build stops at this deadline. The files it finished are kept, so the next session goes on.
-const SEMANTIC_INDEX_BUILD_DEADLINE_MS = 15 * 60 * 1000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -2381,10 +2379,17 @@ if (process.argv.includes(REFRESH_UPDATE_CACHE_FLAG)) {
     .catch(() => {})
     .finally(() => process.exit(0));
 } else if (process.argv[2] === SEMANTIC_INDEX_BUILD_FLAG) {
-  const deadline = setTimeout(() => process.exit(0), SEMANTIC_INDEX_BUILD_DEADLINE_MS);
-  deadline.unref();
-  import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'semantic-index', 'background.js')).href)
-    .then(({ runBackgroundBuild }) => runBackgroundBuild(process.argv[3]))
+  // The detached semantic index build stops at the deadline of build-lock.ts. The files it finished are kept, so the next session goes on.
+  const semanticIndexDir = join(getRuntimeBaseDir(), 'dist', 'features', 'semantic-index');
+  Promise.all([
+    import(pathToFileURL(join(semanticIndexDir, 'build-lock.js')).href),
+    import(pathToFileURL(join(semanticIndexDir, 'background.js')).href),
+  ])
+    .then(([{ SEMANTIC_INDEX_BUILD_DEADLINE_MS }, { runBackgroundBuild }]) => {
+      const deadline = setTimeout(() => process.exit(0), SEMANTIC_INDEX_BUILD_DEADLINE_MS);
+      deadline.unref();
+      return runBackgroundBuild(process.argv[3]);
+    })
     .catch(() => {})
     .finally(() => process.exit(0));
 } else if (process.argv[2] === STABILIZE_TOOL_FAILURE_CLEANUP_FLAG) {
