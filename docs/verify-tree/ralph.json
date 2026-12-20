@@ -8,9 +8,9 @@
       "to": "inactive",
       "owner": "scripts/persistent-mode.mjs#main",
       "evidence": [
-        { "type": "test", "ref": "src/hooks/persistent-mode/__tests__/ralph-hard-max.test.ts::auto-disables ralph when hard max is reached (OMC_SECURITY=strict)" }
+        { "type": "not_applicable", "reason": "no test runs scripts/persistent-mode.mjs for this transition; the TypeScript test ralph-hard-max.test.ts covers only the mirror in src/hooks/persistent-mode/index.ts" }
       ],
-      "note": "scripts/persistent-mode.mjs mirrors the rule of src/hooks/persistent-mode/index.ts; the named test runs the TypeScript mirror."
+      "note": "scripts/persistent-mode.mjs mirrors the rule of src/hooks/persistent-mode/index.ts. The drift guard does not link the two, so this transition stays unproven for the owner until a test runs the .mjs hook."
     },
     {
       "id": "iterate",
