@@ -198,7 +198,7 @@ describe('skill tuner', () => {
 
     const report = await tuneSkills({ directory: box.project, now: NOW });
 
-    expect(report.lines.join('\n')).toMatch(/triggers/);
+    expect(report.lines.join('\n')).toMatch(/frontmatter changed outside the description/);
     expect(readFileSync(file, 'utf8')).toBe(OLD_BODY);
   });
 });

@@ -111,7 +111,13 @@ export async function askTunerModel({
     const state = readTunerState(directory);
     const refusal = refusalOf(state, tuner, now);
     if (refusal) return { ok: false, reason: refusal };
-    const lib = loadProviderLib();
+    let lib: ProviderLib;
+    try {
+      lib = loadProviderLib();
+    } catch {
+      // A missing or broken helper fails this call only; the tuner that asked reports it and moves on.
+      return { ok: false, reason: 'failed' };
+    }
 
     // Counted before the call starts: a call that fails still uses the day's limit.
     writeTunerState(directory, {

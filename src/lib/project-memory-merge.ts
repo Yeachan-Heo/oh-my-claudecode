@@ -32,6 +32,20 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * The winner of two directives with one text keeps the offline tuner's fields of both: the rejected corrections (union)
+ * and the newest check time.
+ */
+function keepTunerFields(winner: UserDirective, a: UserDirective, b: UserDirective): UserDirective {
+  const rejected = [...new Set([...(a.rejected ?? []), ...(b.rejected ?? [])])];
+  const checkedAt = Math.max(a.checkedAt ?? -Infinity, b.checkedAt ?? -Infinity);
+  return {
+    ...winner,
+    ...(rejected.length > 0 ? { rejected } : {}),
+    ...(Number.isFinite(checkedAt) ? { checkedAt } : {}),
+  };
+}
+
+/**
  * Deep merge two plain objects. `incoming` values take precedence at leaf level.
  * Arrays are handled by `mergeArrays` with type-aware deduplication.
  *
@@ -104,7 +118,7 @@ function mergeArrays(fieldName: string, base: unknown[], incoming: unknown[]): u
         base as UserDirective[],
         incoming as UserDirective[],
         (d: UserDirective) => d.directive,
-        (a, b) => (b.timestamp >= a.timestamp ? b : a),
+        (a, b) => keepTunerFields(b.timestamp >= a.timestamp ? b : a, a, b),
       );
 
     case 'hotPaths':

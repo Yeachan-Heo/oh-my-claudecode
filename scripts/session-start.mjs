@@ -1489,11 +1489,14 @@ function startAutoMemoryInBackground(directory, sessionId) {
 
 // Offline tuners (`omc tune on`): the scheduler starts a detached run when it is due and never waits for it. A build without
 // the tuner module starts nothing.
-async function startTunerInBackground(directory) {
+async function startTunerInBackground(directory, sessionId) {
   if (process.env.OMC_HOOK_BACKGROUND_CHILD === '1') return;
   try {
+    // The switch is read first: with the tuner off only the small state module is loaded, not the scheduler.
+    const { isTunerOn } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'tuner', 'state.js')).href);
+    if (!isTunerOn(directory)) return;
     const { scheduleTunerRun } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'tuner', 'schedule.js')).href);
-    scheduleTunerRun({ directory });
+    scheduleTunerRun({ directory, sessionId });
   } catch {
     // Best-effort: the tuners wait for the next session start.
   }
@@ -1880,7 +1883,7 @@ async function main() {
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     startAutoMemoryInBackground(directory, sessionId);
-    await startTunerInBackground(directory);
+    await startTunerInBackground(directory, sessionId);
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;

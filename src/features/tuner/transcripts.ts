@@ -2,7 +2,7 @@
  * Reads the Claude Code transcripts of a project through the session history targets, for the tuners.
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { buildCurrentProjectTargets } from '../session-history-search/index.js';
 
@@ -24,6 +24,15 @@ export function projectTranscriptFiles(projectRoot: string): TranscriptFile[] {
   return buildCurrentProjectTargets(projectRoot)
     .filter((target) => target.sourceType === 'project-transcript' && target.filePath.endsWith('.jsonl'))
     .map((target) => ({ sessionId: basename(target.filePath, '.jsonl'), filePath: target.filePath }));
+}
+
+// The last write time of a transcript file in epoch ms; 0 when the file cannot be read.
+export function mtimeOf(filePath: string): number {
+  try {
+    return statSync(filePath).mtimeMs;
+  } catch {
+    return 0;
+  }
 }
 
 // The text messages of a transcript: user and assistant text blocks. Tool results and records without text are left out.

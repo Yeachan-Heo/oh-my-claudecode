@@ -278,13 +278,13 @@ function formatDirectivesTier(memory: ProjectMemory, context: ProjectMemoryConte
   const lines = ["[Directives]"];
   for (const directive of directives) {
     const priority = directive.priority === "high" ? "critical" : "note";
-    // A correction proposed by the preference tuner is used only while the tuner is on.
+    // A correction proposed by the preference tuner is used only while the tuner is on. The model's text is shown on one line.
     const text = context.tunerOn && directive.provisional
-      ? `${directive.provisional.text} (provisional)`
+      ? `${directive.provisional.text.replace(/\s+/g, " ").trim()} (provisional)`
       : directive.directive;
     lines.push(`- ${priority}: ${text}`);
   }
-  if (pending > 0) lines.push(`- ${pending} corrections await review`);
+  if (pending > 0) lines.push(`- ${pending} corrections await review (used only while the tuner is on)`);
   return lines;
 }
 
