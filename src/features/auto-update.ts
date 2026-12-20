@@ -1218,7 +1218,9 @@ export async function performUpdate(options?: {
         try {
           if (process.platform === 'win32') {
             const comspec = process.env.COMSPEC || 'cmd.exe';
-            const commandLine = [omcPath, ...reconcileArgs].map(quoteForCmd).join(' ');
+            // cmd /s strips the first and the last quote of the whole line, so the
+            // line is wrapped in one more pair of quotes (same form as spawn-next.ts).
+            const commandLine = `"${[omcPath, ...reconcileArgs].map(quoteForCmd).join(' ')}"`;
             // @types/node omits windowsVerbatimArguments from ExecFileSyncOptions;
             // execFileSync forwards it to spawnSync at runtime.
             const windowsReconcileOptions = {
