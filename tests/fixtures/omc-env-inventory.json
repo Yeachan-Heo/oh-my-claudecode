@@ -498,15 +498,15 @@
       "class": "internal"
     },
     {
-      "name": "OMC_MEMORY_CONFLICT_POLICY",
-      "class": "public"
-    },
-    {
       "name": "OMC_MEMORY_CAPTURE",
       "class": "public"
     },
     {
       "name": "OMC_MEMORY_CAPTURE_EVERY_N",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_CONFLICT_POLICY",
       "class": "public"
     },
     {
@@ -640,6 +640,10 @@
     {
       "name": "OMC_NOTIFY_VERBOSITY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_OFF_RECORD",
+      "class": "public"
     },
     {
       "name": "OMC_OPENCLAW",
@@ -1188,10 +1192,6 @@
     {
       "name": "OMC_WEBHOOK",
       "class": "internal"
-    },
-    {
-      "name": "OMC_OFF_RECORD",
-      "class": "public"
     },
     {
       "name": "OMC_WIKI_CLAIMS",
