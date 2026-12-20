@@ -365,7 +365,7 @@ function lexShell(text) {
   };
   // Parser state for each command region (the top and every $( ), ` ` and ( ) region).
   const makeShellState = (pendingHeredocs) => ({
-    commandStart: true, atWordStart: true, cases: [], timePrefix: false, pendingHeredocs, groupOpen: -1,
+    commandStart: true, atWordStart: true, cases: [], timePrefix: false, pendingHeredocs, groupOpen: -1, functionPending: false,
   });
   const shellStates = [makeShellState([])];
   const shellState = () => shellStates[shellStates.length - 1];
@@ -409,6 +409,98 @@ function lexShell(text) {
         k++;
       } else if (ch === ')') {
         depth--;
+        k++;
+      } else k++;
+    }
+    return k;
+  };
+  const skipRawParen = (at) => {
+    let k = at;
+    let depth = 1;
+    while (k < n && depth > 0) {
+      const ch = text[k];
+      if (ch === '\\') k += 2;
+      else if (ch === "'") {
+        k++;
+        while (k < n && text[k] !== "'") k++;
+        k++;
+      } else if (ch === '"') {
+        k++;
+        while (k < n && text[k] !== '"') {
+          if (text[k] === '\\') k++;
+          k++;
+        }
+        k++;
+      } else if (ch === '`') {
+        k++;
+        while (k < n && text[k] !== '`') {
+          if (text[k] === '\\') k++;
+          k++;
+        }
+        k++;
+      } else if (ch === '$' && text[k + 1] === "'") {
+        k += 2;
+        while (k < n) {
+          if (text[k] === '\\') k += 2;
+          else if (text[k] === "'") {
+            k++;
+            break;
+          } else k++;
+        }
+      } else if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') {
+        k = skipRawArithmetic(k + 3);
+      } else if (ch === '(') {
+        depth++;
+        k++;
+      } else if (ch === ')') {
+        depth--;
+        k++;
+      } else k++;
+    }
+    return k;
+  };
+  const skipRawParameter = (at) => {
+    let k = at;
+    let braces = 1;
+    while (k < n && braces > 0) {
+      const ch = text[k];
+      if (ch === '\\') k += 2;
+      else if (ch === "'") {
+        k++;
+        while (k < n && text[k] !== "'") k++;
+        k++;
+      } else if (ch === '"') {
+        k++;
+        while (k < n && text[k] !== '"') {
+          if (text[k] === '\\') k++;
+          k++;
+        }
+        k++;
+      } else if (ch === '`') {
+        k++;
+        while (k < n && text[k] !== '`') {
+          if (text[k] === '\\') k++;
+          k++;
+        }
+        k++;
+      } else if (ch === '$' && text[k + 1] === "'") {
+        k += 2;
+        while (k < n) {
+          if (text[k] === '\\') k += 2;
+          else if (text[k] === "'") {
+            k++;
+            break;
+          } else k++;
+        }
+      } else if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') {
+        k = skipRawArithmetic(k + 3);
+      } else if (ch === '$' && text[k + 1] === '(') {
+        k = skipRawParen(k + 2);
+      } else if (ch === '$' && text[k + 1] === '{') {
+        braces++;
+        k += 2;
+      } else if (ch === '}') {
+        braces--;
         k++;
       } else k++;
     }
@@ -557,6 +649,7 @@ function lexShell(text) {
           while (lineEnd < n && text[lineEnd] !== '\n' && text[lineEnd] !== '\r') lineEnd++;
           const rawLine = text.slice(k, lineEnd);
           const atNewline = lineEnd < n;
+          if (atNewline) marks.push(lineEnd, 0);
           k = atNewline ? lineEnd + (text[lineEnd] === '\r' && text[lineEnd + 1] === '\n' ? 2 : 1) : n;
           if (!quoted && atNewline) {
             let backslashes = 0;
@@ -593,6 +686,8 @@ function lexShell(text) {
       else if (c === (kind === ANSI ? "'" : '"')) {
         shut(i);
         i++;
+      } else if (kind === DQ && c === '$' && text[i + 1] === '(' && text[i + 2] === '(') {
+        i = skipRawArithmetic(i + 3);
       } else if (kind === DQ && c === '$' && text[i + 1] === '(') {
         open(SUB, i + 1);
         pushShellState(true);
@@ -639,6 +734,17 @@ function lexShell(text) {
       }
       continue;
     }
+    if (state.functionPending) {
+      state.functionPending = false;
+      if (!/[\s;&|()<>]/.test(c)) {
+        state.commandStart = true;
+        state.atWordStart = false;
+        let k = i;
+        while (k < n && !/[\s;&|()<>]/.test(text[k])) k++;
+        i = k;
+        continue;
+      }
+    }
     if (c === '#' && state.atWordStart) {
       i++;
       while (i < n && text[i] !== '\n' && text[i] !== '\r') i++;
@@ -677,6 +783,9 @@ function lexShell(text) {
         open(SUB, i + 1);
         pushShellState(true);
         i += 2;
+      } else if (text[i + 1] === '{') {
+        consumeWord(state);
+        i = skipRawParameter(i + 2);
       } else {
         consumeWord(state);
         i++;
@@ -784,6 +893,13 @@ function lexShell(text) {
         } else if (token === 'esac' && (top.state === 'pattern' || (top.state === 'body' && state.commandStart))) state.cases.pop();
       }
       const wasCommandStart = state.commandStart;
+      if (token === 'function' && wasCommandStart) {
+        state.functionPending = true;
+        state.commandStart = true;
+        state.atWordStart = false;
+        i = k;
+        continue;
+      }
       if (token === 'case' && wasCommandStart) state.cases.push({ state: 'start', start: false });
       state.commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until|time)$/.test(token);
       if (token === 'time' && wasCommandStart) state.timePrefix = true;
@@ -875,6 +991,7 @@ function lexShell(text) {
     let commandStart = true;
     let atWordStart = true;
     let timePrefix = false;
+    let functionPending = false;
     const consumeHeredocs = (at, serialized) => {
       let k = at;
       for (const { delim, stripTabs, quoted } of currentHeredocs()) {
@@ -1076,6 +1193,17 @@ function lexShell(text) {
         atWordStart = true;
         j++;
         continue;
+      }
+      if (functionPending) {
+        functionPending = false;
+        if (!/[\s;&|()<>]/.test(c)) {
+          commandStart = true;
+          atWordStart = false;
+          let k = j;
+          while (k < end && !/[\s;&|()<>]/.test(text[k])) k++;
+          j = k;
+          continue;
+        }
       }
       if (c === '$' && text[j + 1] === "'") {
         atWordStart = false;
@@ -1316,16 +1444,25 @@ function lexShell(text) {
         const token = text.slice(j, k);
         if (cases.length > 0) {
           const top = cases[cases.length - 1];
-          if (top.state === 'start' && token === 'in') {
-            top.state = 'pattern';
-            top.patternStart = true;
-          } else if (token === 'esac' && (top.state === 'pattern' || (top.state === 'body' && commandStart))) cases.pop();
+          if (top.depth === depth) {
+            if (top.state === 'start' && token === 'in') {
+              top.state = 'pattern';
+              top.patternStart = true;
+            } else if (token === 'esac' && (top.state === 'pattern' || (top.state === 'body' && commandStart))) cases.pop();
+          }
         }
         const wasCommandStart = commandStart;
+        if (token === 'function' && wasCommandStart) {
+          functionPending = true;
+          commandStart = true;
+          atWordStart = false;
+          j = k;
+          continue;
+        }
         if (token === 'case' && wasCommandStart) cases.push({ state: 'start', depth, patternStart: false });
         commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until|time)$/.test(token);
         if (token === 'time' && wasCommandStart) timePrefix = true;
-        if (cases.length > 0 && cases[cases.length - 1].state === 'pattern') commandStart = false;
+        if (cases.length > 0 && cases[cases.length - 1].state === 'pattern' && cases[cases.length - 1].depth === depth) commandStart = false;
         atWordStart = false;
         j = k;
         continue;
@@ -1344,7 +1481,7 @@ function lexShell(text) {
         j++;
         continue;
       }
-      if ((c === ';' && (text[j + 1] === ';' || text[j + 1] === '&')) && cases.length > 0 && cases[cases.length - 1].state === 'body') {
+      if ((c === ';' && (text[j + 1] === ';' || text[j + 1] === '&')) && cases.length > 0 && cases[cases.length - 1].state === 'body' && cases[cases.length - 1].depth === depth) {
         cases[cases.length - 1].state = 'pattern';
         cases[cases.length - 1].patternStart = true;
         commandStart = false;

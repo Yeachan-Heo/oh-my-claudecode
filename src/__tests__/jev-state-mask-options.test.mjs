@@ -631,6 +631,38 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('scans arithmetic inside raw double-quoted strings without opening a command region', () => {
+    const input = `curl "$((1 << 2${String.fromCharCode(10)}))" -U user:${SECRET}`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('skips parameter expansions in the main shell-state lexer', () => {
+    const input = `curl $(: \${x:-; case x in }; printf https://example.com/) -U user:${SECRET}`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps program-event scopes separated across raw heredoc body lines', () => {
+    const input = [
+      "cat >out.sh <<'EOF'",
+      'docker login --help',
+      `command -p redis-cli -a ${SECRET}`,
+      'EOF',
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('recognizes bash function-keyword declarations in both lexers', () => {
+    for (const input of [
+      `bash -c 'command $(function f { case x in x) :;; esac; }; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+      `command $(function f { case x in x) :;; esac; }; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('scopes case-frame updates to their substitution depth', () => {
+    const input = `bash -c 'command $(case $(echo in esac) in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],
