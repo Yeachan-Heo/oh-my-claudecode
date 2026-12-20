@@ -12,8 +12,8 @@ const readFailures = vi.hoisted(() => new Map<string, string>());
 const lstatFailures = vi.hoisted(() => new Map<string, string>());
 // One-shot hooks run right after a path is read, to interleave renewal with a reader scan.
 const readHooks = vi.hoisted(() => new Map<string, () => void>());
-// Fault-injected write/rename prefixes for renewal failure tests.
-const fsFailures = vi.hoisted(() => ({ write: '', rename: '' }));
+// Fault-injected write/rename/unlink prefixes for renewal failure and lock tests.
+const fsFailures = vi.hoisted(() => ({ write: '', rename: '', unlink: '' }));
 // What the machine id file holds while a test plays another machine; empty reads the real file.
 const machineId = vi.hoisted(() => ({ value: '' }));
 // The host name a test plays; empty reads the real one.
@@ -72,13 +72,17 @@ vi.mock('fs', async () => {
       if (fsFailures.rename && (String(args[0]).startsWith(fsFailures.rename) || String(args[1]).startsWith(fsFailures.rename))) throw Object.assign(new Error('injected rename failure'), { code: 'EIO' });
       return actual.renameSync(...args);
     }),
+    unlinkSync: vi.fn((...args: Parameters<typeof actual.unlinkSync>) => {
+      if (fsFailures.unlink && String(args[0]).startsWith(fsFailures.unlink)) throw Object.assign(new Error('injected unlink failure'), { code: 'EIO' });
+      return actual.unlinkSync(...args);
+    }),
   };
 });
 
 describe('cache occupancy registry', () => {
   let dir: string;
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'omc-occupancy-')); });
-  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); readHooks.clear(); fsFailures.write = ''; fsFailures.rename = ''; placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
+  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); readHooks.clear(); fsFailures.write = ''; fsFailures.rename = ''; fsFailures.unlink = ''; placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
 
   it.each([
     ['typescript', null],
@@ -598,6 +602,177 @@ describe('cache occupancy registry', () => {
         machineId.value = '';
       }
     });
+
+  // A fresh lock held by another writer bounds renewal and foreign expiry; the record stays conservatively intact and the holder's lock is untouched.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ])('bounds renewal and expiry when a fresh record lock is held, for %s', async (_name, path) => {
+    const mod = path
+      ? await import(path)
+      : { publishCacheOccupancy, renewCacheOccupancy, readOccupiedPluginRoots, pathIdentity };
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    const root = join(dir, 'checkout');
+    mkdirSync(root, { recursive: true });
+    const day = 24 * 60 * 60 * 1000;
+    machineId.value = 'id-of-this-machine';
+    try {
+      const published = path
+        ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+        : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+      expect(published).toBe(true);
+      const file = join(registry, readdirSync(registry)[0]);
+      const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      const stale = JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * day).toISOString() });
+      writeFileSync(file, stale);
+      const lock = `${file}.lock`;
+      writeFileSync(lock, 'held');
+
+      const renewStart = Date.now();
+      expect(mod.renewCacheOccupancy(root, dir, process.pid)).toBe(true);
+      const renewMs = Date.now() - renewStart;
+      expect(renewMs).toBeGreaterThanOrEqual(200);
+      expect(renewMs).toBeLessThan(3000);
+      expect(readFileSync(file, 'utf8')).toBe(stale);
+      expect(existsSync(lock)).toBe(true);
+
+      machineId.value = 'id-of-reader-machine';
+      const readStart = Date.now();
+      const result = mod.readOccupiedPluginRoots(dir);
+      const readMs = Date.now() - readStart;
+      expect(readMs).toBeGreaterThanOrEqual(200);
+      expect(readMs).toBeLessThan(3000);
+      expect(existsSync(file)).toBe(true);
+      expect([...result.roots]).toEqual([mod.pathIdentity(root)]);
+      expect(result.unavailable).toBe(true);
+      expect(existsSync(lock)).toBe(true);
+      rmSync(lock);
+    } finally {
+      machineId.value = '';
+    }
+  });
+
+  // A stale lock left by a crashed writer is recovered and cleaned up by renewal and expiry.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ])('recovers a stale record lock and cleans it up, for %s', async (_name, path) => {
+    const mod = path
+      ? await import(path)
+      : { publishCacheOccupancy, renewCacheOccupancy, readOccupiedPluginRoots, pathIdentity };
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    const root = join(dir, 'checkout');
+    mkdirSync(root, { recursive: true });
+    const day = 24 * 60 * 60 * 1000;
+    const old = new Date(Date.now() - 60_000);
+    machineId.value = 'id-of-this-machine';
+    try {
+      const published = path
+        ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+        : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+      expect(published).toBe(true);
+      const file = join(registry, readdirSync(registry)[0]);
+      const lock = `${file}.lock`;
+      const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * day).toISOString() }));
+      writeFileSync(lock, 'stale');
+      utimesSync(lock, old, old);
+
+      expect(mod.renewCacheOccupancy(root, dir, process.pid)).toBe(true);
+      const renewed = JSON.parse(readFileSync(file, 'utf8')) as { updatedAt: string };
+      expect(Date.now() - Date.parse(renewed.updatedAt)).toBeLessThan(60_000);
+      expect(existsSync(lock)).toBe(false);
+
+      writeFileSync(file, JSON.stringify({ ...renewed, updatedAt: new Date(Date.now() - 40 * day).toISOString() }));
+      writeFileSync(lock, 'stale');
+      utimesSync(lock, old, old);
+      machineId.value = 'id-of-reader-machine';
+      const result = mod.readOccupiedPluginRoots(dir);
+      expect(existsSync(file)).toBe(false);
+      expect(existsSync(lock)).toBe(false);
+      expect([...result.roots]).toEqual([]);
+      expect(result.unavailable).toBe(false);
+    } finally {
+      machineId.value = '';
+    }
+  });
+
+  // A stale lock that cannot be removed (read-only directory) still returns at the lock deadline and keeps occupancy conservative.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ])('returns at the lock deadline when a stale lock cannot be removed, for %s', async (_name, path) => {
+    const mod = path
+      ? await import(path)
+      : { publishCacheOccupancy, readOccupiedPluginRoots, pathIdentity };
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    const root = join(dir, 'checkout');
+    mkdirSync(root, { recursive: true });
+    const day = 24 * 60 * 60 * 1000;
+    const old = new Date(Date.now() - 60_000);
+    machineId.value = 'id-of-this-machine';
+    try {
+      const published = path
+        ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+        : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+      expect(published).toBe(true);
+      const file = join(registry, readdirSync(registry)[0]);
+      const lock = `${file}.lock`;
+      const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * day).toISOString() }));
+      writeFileSync(lock, 'stale');
+      utimesSync(lock, old, old);
+      fsFailures.unlink = lock;
+      machineId.value = 'id-of-reader-machine';
+      const start = Date.now();
+      const result = mod.readOccupiedPluginRoots(dir);
+      const elapsed = Date.now() - start;
+      expect(elapsed).toBeGreaterThanOrEqual(200);
+      expect(elapsed).toBeLessThan(3000);
+      expect(existsSync(file)).toBe(true);
+      expect([...result.roots]).toEqual([mod.pathIdentity(root)]);
+      expect(result.unavailable).toBe(true);
+      expect(existsSync(lock)).toBe(true);
+    } finally {
+      fsFailures.unlink = '';
+      machineId.value = '';
+    }
+  });
+
+  // A non-ENOENT failure while re-reading under the expiry lock still reports the occupied root and marks the registry unavailable.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ])('preserves occupancy when the locked expiry reread fails, for %s', async (_name, path) => {
+    const mod = path
+      ? await import(path)
+      : { publishCacheOccupancy, readOccupiedPluginRoots, pathIdentity };
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    const root = join(dir, 'checkout');
+    mkdirSync(root, { recursive: true });
+    const day = 24 * 60 * 60 * 1000;
+    machineId.value = 'id-of-this-machine';
+    try {
+      const published = path
+        ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+        : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+      expect(published).toBe(true);
+      const file = join(registry, readdirSync(registry)[0]);
+      const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * day).toISOString() }));
+      machineId.value = 'id-of-reader-machine';
+      readHooks.set(file, () => { readFailures.set(file, 'EIO'); });
+      const result = mod.readOccupiedPluginRoots(dir);
+      readFailures.clear();
+      expect(existsSync(file)).toBe(true);
+      expect([...result.roots]).toEqual([mod.pathIdentity(root)]);
+      expect(result.unavailable).toBe(true);
+    } finally {
+      readHooks.clear();
+      readFailures.clear();
+      machineId.value = '';
+    }
+  });
 
   // Hooks renew with only the root and config dir: a valid OMC_SESSION_OWNER_PID names the owner, an absent or invalid one falls back to the parent process.
   it.each([

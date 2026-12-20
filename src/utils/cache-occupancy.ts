@@ -126,9 +126,13 @@ function withRecordLock<T>(path: string, action: () => T): T | undefined {
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return undefined;
+      let stale = false;
       try {
-        if (Date.now() - lstatSync(lock).mtimeMs > RECORD_LOCK_MAX_AGE_MS) { try { unlinkSync(lock); } catch { /* best effort */ } continue; }
+        stale = Date.now() - lstatSync(lock).mtimeMs > RECORD_LOCK_MAX_AGE_MS;
       } catch (staleError) { if ((staleError as NodeJS.ErrnoException).code === 'ENOENT') continue; }
+      if (stale) {
+        try { unlinkSync(lock); continue; } catch { /* best effort */ }
+      }
       if (Date.now() >= deadline) return undefined;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
     }
@@ -344,9 +348,14 @@ export function readOccupiedPluginRoots(configDir = getClaudeConfigDir(), option
       const outcome = withRecordLock(path, () => {
         let current: unknown;
         try { current = JSON.parse(readFileSync(path, 'utf8')); } catch (error) {
-          return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { removed: true, record: null } : { removed: false, record: null };
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { removed: true, record: null as CacheOccupancyRecord | null };
+          unavailable = true;
+          return { removed: false, record: record as CacheOccupancyRecord | null };
         }
-        if (!validRecord(current)) return { removed: false, record: null };
+        if (!validRecord(current)) {
+          unavailable = true;
+          return { removed: false, record: record as CacheOccupancyRecord | null };
+        }
         if (isForeignOwner(current) && Date.now() - Date.parse(current.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
           try { unlinkSync(path); return { removed: true, record: null }; } catch { return { removed: false, record: null }; }
         }

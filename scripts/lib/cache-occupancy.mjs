@@ -170,9 +170,13 @@ function withRecordLock(path, action) {
       break;
     } catch (error) {
       if (error?.code !== 'EEXIST') return undefined;
+      let stale = false;
       try {
-        if (Date.now() - lstatSync(lock).mtimeMs > RECORD_LOCK_MAX_AGE_MS) { try { unlinkSync(lock); } catch {} continue; }
+        stale = Date.now() - lstatSync(lock).mtimeMs > RECORD_LOCK_MAX_AGE_MS;
       } catch (staleError) { if (staleError?.code === 'ENOENT') continue; }
+      if (stale) {
+        try { unlinkSync(lock); continue; } catch {}
+      }
       if (Date.now() >= deadline) return undefined;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
     }
@@ -355,10 +359,13 @@ export function readOccupiedPluginRoots(configDir, options = {}) {
       const outcome = withRecordLock(path, () => {
         let current;
         try { current = JSON.parse(readFileSync(path, 'utf8')); } catch (error) {
-          return error?.code === 'ENOENT' ? { removed: true, record: null } : { removed: false, record: null };
+          if (error?.code === 'ENOENT') return { removed: true, record: null };
+          unavailable = true;
+          return { removed: false, record };
         }
         if (!current || typeof current !== 'object' || current.version !== 1 || !Number.isSafeInteger(current.pid) || typeof current.processStartIdentity !== 'string' || !current.processStartIdentity || typeof current.pluginRoot !== 'string' || !Number.isFinite(Date.parse(current.updatedAt))) {
-          return { removed: false, record: null };
+          unavailable = true;
+          return { removed: false, record };
         }
         if (isForeignOwner(current) && Date.now() - Date.parse(current.updatedAt) > FOREIGN_RECORD_MAX_AGE_MS) {
           try { unlinkSync(path); return { removed: true, record: null }; } catch { return { removed: false, record: null }; }
