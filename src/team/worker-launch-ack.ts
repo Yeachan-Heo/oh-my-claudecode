@@ -347,6 +347,12 @@ function isValidEnvironmentKey(key: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(key);
 }
 
+function deleteCaseInsensitiveKeys(target: Record<string, string>, key: string): void {
+  for (const candidate of Object.keys(target)) {
+    if (candidate.toUpperCase() === key.toUpperCase()) delete target[candidate];
+  }
+}
+
 function normalizeProviderEnvironment(value: NodeJS.ProcessEnv | Record<string, string> | undefined, platform: NodeJS.Platform = process.platform): Record<string, string> {
   const normalized: Record<string, string> = {};
   const seen = new Set<string>();
@@ -358,7 +364,7 @@ function normalizeProviderEnvironment(value: NodeJS.ProcessEnv | Record<string, 
     if (windows && WINDOWS_RESERVED_ENV_KEYS.has(compareKey)) throw new Error('worker_launch_provider_env_reserved');
     if (WORKER_LAUNCH_INTERNAL_ENV_KEYS.has(key)) continue;
     if (!isValidEnvironmentKey(key)) throw new Error('worker_launch_provider_env_key_invalid');
-    if (typeof entry !== 'string') throw new Error('worker_launch_provider_env_value_invalid');
+    if (typeof entry !== 'string' || entry.includes('\0')) throw new Error('worker_launch_provider_env_value_invalid');
     normalized[key] = entry;
   }
   return normalized;
@@ -402,14 +408,14 @@ export function buildProviderEnvironment(
     if (WORKER_LAUNCH_INTERNAL_ENV_KEYS.has(key)) throw new Error('worker_launch_env_passthrough_key_reserved');
     if (platform === 'win32' && WINDOWS_RESERVED_ENV_KEYS.has(key.toUpperCase())) throw new Error('worker_launch_env_passthrough_key_reserved');
     const value = sourceEnv[key];
-    if (typeof value === 'string') baseline[key] = value;
+    if (typeof value !== 'string') continue;
+    if (value.includes('\0')) throw new Error('worker_launch_env_passthrough_value_invalid');
+    if (platform === 'win32') deleteCaseInsensitiveKeys(baseline, key);
+    baseline[key] = value;
   }
 
   if (platform === 'win32') {
-    for (const key of Object.keys(normalized)) {
-      const baselineKey = Object.keys(baseline).find(candidate => candidate.toUpperCase() === key.toUpperCase());
-      if (baselineKey) delete baseline[baselineKey];
-    }
+    for (const key of Object.keys(normalized)) deleteCaseInsensitiveKeys(baseline, key);
     // cmd.exe and a bare-name spawn search the cwd (the worktree) before
     // PATH unless this is set; no provider value may clear it.
     const env: Record<string, string> = { ...baseline, ...normalized };
