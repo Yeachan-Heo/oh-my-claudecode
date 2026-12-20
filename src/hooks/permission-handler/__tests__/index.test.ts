@@ -743,6 +743,85 @@ describe('permission-handler', () => {
       });
     });
 
+    describe('ask rules against the words the shell runs', () => {
+      let previousConfigDir: string | undefined;
+
+      beforeEach(() => {
+        previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+        process.env.CLAUDE_CONFIG_DIR = path.join(testDir, 'claude-config');
+      });
+
+      afterEach(() => {
+        if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+      });
+
+      const writeAskRules = (ask: string[]) => {
+        fs.mkdirSync(path.join(testDir, '.claude'), { recursive: true });
+        fs.writeFileSync(
+          path.join(testDir, '.claude', 'settings.json'),
+          JSON.stringify({ permissions: { ask } }, null, 2),
+        );
+      };
+
+      it('does not auto-approve a quoted command name or extra spaces that an ask rule covers', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        initializeGitRepo(testDir);
+
+        expect(processPermissionRequest(createInput('"cat" src/safe.ts')).hookSpecificOutput?.decision?.behavior).toBe(
+          'allow',
+        );
+
+        writeAskRules(['Bash(cat:*)', 'Bash(ls -la)']);
+        for (const command of ['"cat" src/safe.ts', "'cat' src/safe.ts", 'ls  -la']) {
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+        }
+      });
+
+      it('applies a wildcard-only or mid-pattern ask rule to the command', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        initializeGitRepo(testDir);
+
+        const cases: Array<[string, string]> = [
+          ['Bash(*)', 'git status'],
+          ['Bash(:*)', 'cat src/safe.ts'],
+          ['Bash(cat *.ts)', 'cat src/safe.ts'],
+          ['Bash(gh * view*)', 'gh pr view 1'],
+        ];
+        for (const [rule, command] of cases) {
+          writeAskRules([rule]);
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue, `${rule} ${command}`).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, `${rule} ${command}`).not.toBe('allow');
+        }
+      });
+
+      it('does not auto-approve a sensitive file nested under a directory named secrets, .ssh, .git or node_modules/.cache', () => {
+        fs.mkdirSync(path.join(testDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'src', 'safe.ts'), 'export const value = 1;\n');
+        fs.mkdirSync(path.join(testDir, 'config'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'config', 'secrets'), 'API_KEY=fake\n');
+        fs.mkdirSync(path.join(testDir, 'submodules', 'lib'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'submodules', 'lib', '.git'), 'gitdir: ../../.git/modules/lib\n');
+        fs.mkdirSync(path.join(testDir, 'packages', 'api'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, 'packages', 'api', 'secrets'), 'API_KEY=fake\n');
+        initializeGitRepo(testDir);
+
+        for (const command of ['cat config/secrets', 'cat submodules/lib/.git', 'head -n 20 packages/api/secrets']) {
+          const result = processPermissionRequest(createInput(command));
+          expect(result.continue).toBe(true);
+          expect(result.hookSpecificOutput?.decision?.behavior, command).not.toBe('allow');
+        }
+
+        const control = processPermissionRequest(createInput('cat src/safe.ts'));
+        expect(control.hookSpecificOutput?.decision?.behavior).toBe('allow');
+      });
+    });
+
     describe('active mode security fix', () => {
       beforeEach(() => {
         fs.mkdirSync(stateDir, { recursive: true });
