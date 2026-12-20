@@ -21,6 +21,7 @@ import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.
 import { buildListToolsResponse, getEnabledTools } from './tool-registry.js';
 import { disconnectAll as disconnectAllLsp } from '../tools/lsp/index.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
+import { killActiveCodegraphChildren } from '../tools/codegraph-tools.js';
 import { parseEnabledGroups } from '../../scripts/lib/tool-groups.mjs';
 
 hardenWindowsExeSearch();
@@ -87,7 +88,8 @@ setStandaloneCallToolRequestHandler(CallToolRequestSchema, async (request) => {
 
 // Graceful shutdown: disconnect LSP servers on process termination (#768).
 // Without this, LSP child processes (e.g. jdtls) survive the MCP server exit
-// and become orphaned, consuming memory indefinitely.
+// and become orphaned, consuming memory indefinitely. A running CodeGraph query
+// is killed here too: its deadline dies with this process, so it would be orphaned.
 async function gracefulShutdown(signal: string): Promise<void> {
   // Hard deadline: exit even if cleanup hangs (e.g. unresponsive LSP server)
   const forceExitTimer = setTimeout(() => process.exit(1), 5_000);
@@ -97,6 +99,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
 
   try {
     await cleanupOwnedBridgeSessions();
+  } catch {
+    // Best-effort — do not block exit
+  }
+  try {
+    killActiveCodegraphChildren();
   } catch {
     // Best-effort — do not block exit
   }

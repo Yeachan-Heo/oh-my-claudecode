@@ -4,7 +4,7 @@
  * never edits files. Opt-in group `codegraph` (OMC_ENABLE_TOOLS). Ported from gajae-code docs/codegraph-custom-tool.md (MIT).
  */
 
-import { execFile } from 'child_process';
+import { execFile, type ChildProcess } from 'child_process';
 import { statSync } from 'fs';
 import { isAbsolute } from 'path';
 import { z } from 'zod';
@@ -68,6 +68,15 @@ interface CodeNode extends CodeRef {
   isExported?: unknown;
 }
 
+/** Children of running queries, so the MCP shutdown can kill them instead of orphaning them. */
+const activeChildren = new Set<ChildProcess>();
+
+/** Kills the children of running queries; the standalone MCP server calls this on shutdown. */
+export function killActiveCodegraphChildren(): void {
+  for (const child of activeChildren) child.kill('SIGKILL');
+  activeChildren.clear();
+}
+
 export interface CodegraphRun {
   code: number;
   stdout: string;
@@ -107,6 +116,7 @@ export function runCodegraphCli(
       (error, stdout, stderr) => {
         if (settled) return;
         settled = true;
+        activeChildren.delete(child);
         clearTimeout(deadline);
         if (!error) {
           resolve({ code: 0, stdout, stderr });
@@ -131,11 +141,13 @@ export function runCodegraphCli(
         reject(error);
       },
     );
+    activeChildren.add(child);
     // The deadline is enforced here, not by execFile's timeout: that timeout only sends a signal, so a CLI that ignores
     // SIGTERM would keep the request and its child alive. SIGKILL cannot be ignored, and the promise settles on time.
     const deadline = setTimeout(() => {
       if (settled) return;
       settled = true;
+      activeChildren.delete(child);
       child.kill('SIGKILL');
       reject(new Error(`codegraph timed out after ${Math.round(timeoutMs / 1000)} s.`));
     }, timeoutMs);

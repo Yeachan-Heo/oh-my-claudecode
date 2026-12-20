@@ -8,7 +8,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools } from '../../mcp/tool-registry.js';
-import { codegraphTool, runCodegraphCli } from '../codegraph-tools.js';
+import { codegraphTool, killActiveCodegraphChildren, runCodegraphCli } from '../codegraph-tools.js';
 
 let projectRoot = '';
 
@@ -36,6 +36,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  killActiveCodegraphChildren();
   if (savedBin === undefined) delete process.env.OMC_CODEGRAPH_BIN;
   else process.env.OMC_CODEGRAPH_BIN = savedBin;
   process.env.PATH = savedPath;
@@ -352,6 +353,25 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     const result = await run({ op: 'status' });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('npm i -g @colbymchenry/codegraph');
+  });
+
+  it('kills a running query on MCP shutdown, so no CLI is orphaned', async () => {
+    if (!POSIX) return;
+    const pidFile = join(dir, 'active-cli.pid');
+    const file = join(dir, 'active-cli');
+    writeFileSync(
+      file,
+      `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nprocess.on('SIGTERM', () => {});\nsetInterval(() => {}, 1000);\n`,
+    );
+    chmodSync(file, 0o755);
+    // The default 60 s deadline must not end this run: the shutdown kill does.
+    const running = runCodegraphCli(file, [], dir);
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+    killActiveCodegraphChildren();
+    const result = await running;
+    expect(result.stderr).toContain('terminated by signal SIGKILL');
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
   });
 
   it('rejects a CLI that writes more than 8 MiB to stdout, so the answer is never held whole', async () => {
