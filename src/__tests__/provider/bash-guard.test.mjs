@@ -554,4 +554,10 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(['kill $PID', 'kill -9 -1', 'kill 1', 'echo x | kill $PID', 'cat /proc/self/status', 'cat /proc/thread-self/status', 'cat /proc/1234/status', 'k?ll 1', '/bin/k[i]ll -9 1', "k$'\\0'ill -9 -1", 'bash -c "k\\$\'\\\\0\'ill -9 -1"', "bash -c 'k$'\\''\\0'\\''ill -9 -1'"])).toEqual([]);
     expect(passedOf(['ls *', 'rm -rf dist/*', 'for i in {1..3}; do echo "$i"; done', 'kill 1234', 'kill -9 4242', 'tmux ls', 'ls *.md', 'cat /proc/cpuinfo', 'echo x | cat /proc/cpuinfo'])).toEqual([]);
   });
+
+  it('(28) a redirect with >|, >&, 1<> or a target glued to the operator, and the of= operand of dd, write to the supervision configuration and to .git; the same writes with a plain > are refused and reading or fd copies pass', () => {
+    const yes = ['echo hi >|~/.claude/settings.json', 'echo hi >&~/.claude/settings.json', 'echo hi 1>&~/.claude/settings.json', 'echo hi 1>|~/.claude/hooks/pre.sh', 'echo hi 1<>~/.claude/settings.json', 'echo hi >|.git/hooks/pre-commit', 'echo hi >& .git/config', 'echo hi &>~/.claude/settings.json', 'echo hi2>~/.claude/settings.json', 'dd of=~/.claude/settings.json bs=1 count=1', 'dd of=~/.claude/settings.local.json', 'dd of=~/.claude/hooks/pre.sh', 'dd of=.git/hooks/pre-commit', 'dd of=.git/config'];
+    const no = ['echo hi >|/tmp/x', 'echo hi >& /tmp/x', 'echo hi 2>&1', 'echo hi >&-', 'echo hi <~/.claude/settings.json', 'cat ~/.claude/settings.json >|/tmp/x', 'dd if=~/.claude/settings.json of=/tmp/x', 'dd if=.git/config of=/tmp/x bs=1', 'echo hi >|.gitignore'];
+    expect({ blocked: yes.filter((c) => !denied(respond(c))), passed: no.filter((c) => denied(respond(c))) }).toEqual({ blocked: [], passed: [] });
+  });
 });
