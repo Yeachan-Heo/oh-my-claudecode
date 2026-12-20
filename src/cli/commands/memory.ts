@@ -6,7 +6,7 @@
 import { existsSync, rmSync } from 'fs';
 import { appendLog, deletePage, getWikiDir, listPages, readPage } from '../../hooks/wiki/storage.js';
 import { historyEnabled } from '../../hooks/wiki/history.js';
-import { formatPageHistory, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
+import { formatPageHistory, isTimeText, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
 import {
   collectMemoryDocs,
   memoryIndexEnabled,
@@ -181,7 +181,7 @@ export async function memoryHistoryCommand(
     return 0;
   }
   for (const value of [options.asOf, options.knownAsOf]) {
-    if (value !== undefined && Number.isNaN(Date.parse(value))) {
+    if (value !== undefined && !isTimeText(value)) {
       logger.error(`Not a date: ${value}`);
       return 1;
     }
