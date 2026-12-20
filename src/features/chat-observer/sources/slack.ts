@@ -160,7 +160,8 @@ const toSeconds = (ms: number): string => (ms / 1000).toFixed(6);
 /**
  * The events of one channel since `windowStart`: top-level messages, and each thread started inside the window with
  * its replies. A thread started before the window is not read, even when it gets replies later. `seen` keeps an
- * event from being sent twice across turns.
+ * event from being sent twice across turns. Events go to `deliver` message by message, so a call that fails later in
+ * the poll keeps the events read before it.
  */
 export async function collectThreadEvents(input: {
   token: string;
@@ -168,8 +169,9 @@ export async function collectThreadEvents(input: {
   windowStart: number;
   fetch?: SlackFetch;
   seen: Set<string>;
+  deliver: (event: ChatEvent) => void;
   log?: (message: string) => void;
-}): Promise<ChatEvent[]> {
+}): Promise<void> {
   const fetchImpl = input.fetch ?? defaultSlackFetch;
   const { channel, windowStart } = input;
   // Newest first, page by page; the reader works from the oldest.
@@ -189,24 +191,24 @@ export async function collectThreadEvents(input: {
     cursor = next;
   }
   messages.reverse();
-  const events: ChatEvent[] = [];
-  // Keys join `seen` only when the whole call succeeds: a failed call returns nothing, so its events must come back next time.
-  const fresh = new Set<string>();
-  const push = (message: SlackMessage, thread: string | undefined): void => {
-    const key = `${channel.id}:${message.ts}`;
-    if (input.seen.has(key) || fresh.has(key) || !message.text) return;
-    fresh.add(key);
-    events.push({
-      chatId: channel.id,
-      chatName: channel.name,
-      thread,
-      author: message.user ?? '',
-      ts: toMs(message.ts),
-      text: message.text,
-      kind: 'message',
-      id: message.ts,
-      direct: false,
-    });
+  // A message's events are delivered once its replies call has succeeded; each key joins `seen` when its event is delivered.
+  const emit = (batch: SlackMessage[], thread: string | undefined): void => {
+    for (const message of batch) {
+      const key = `${channel.id}:${message.ts}`;
+      if (input.seen.has(key) || !message.text) continue;
+      input.seen.add(key);
+      input.deliver({
+        chatId: channel.id,
+        chatName: channel.name,
+        thread,
+        author: message.user ?? '',
+        ts: toMs(message.ts),
+        text: message.text,
+        kind: 'message',
+        id: message.ts,
+        direct: false,
+      });
+    }
   };
 
   for (const message of messages) {
@@ -214,17 +216,23 @@ export async function collectThreadEvents(input: {
     // Replies come with their thread's root; a reply that shows at the top level is skipped here.
     if (message.thread_ts && message.thread_ts !== message.ts) continue;
     if (!message.reply_count || message.reply_count === 0) {
-      push(message, undefined);
+      emit([message], undefined);
       continue;
     }
-    const replies = await callSlack(fetchImpl, input.token, 'conversations.replies', { channel: channel.id, ts: message.ts });
-    for (const reply of (replies.body.messages as SlackMessage[] | undefined) ?? []) {
-      if (reply.subtype || toMs(reply.ts) < windowStart) continue;
-      push(reply, message.ts);
+    let replies: { body: Record<string, unknown> };
+    try {
+      replies = await callSlack(fetchImpl, input.token, 'conversations.replies', { channel: channel.id, ts: message.ts });
+    } catch (error) {
+      // Slack refuses this thread (its root was deleted, say): the threads after it are still read, and the next poll asks again.
+      if (!(error instanceof SlackError) || error.reason !== 'api_error') throw error;
+      input.log?.(`Skipping a thread in #${channel.name}: ${String(error.detail.error)}.`);
+      continue;
     }
+    emit(
+      ((replies.body.messages as SlackMessage[] | undefined) ?? []).filter(reply => !reply.subtype && toMs(reply.ts) >= windowStart),
+      message.ts,
+    );
   }
-  for (const key of fresh) input.seen.add(key);
-  return events;
 }
 
 export interface SlackSourceOptions {
@@ -254,15 +262,15 @@ export class SlackSource implements ChatSource {
       for (const channel of [...channels]) {
         if (this.stopped) return;
         try {
-          const events = await collectThreadEvents({
+          await collectThreadEvents({
             token: this.options.token,
             channel,
             windowStart: this.options.windowStart,
             fetch: this.options.fetch,
             seen: this.seen,
+            deliver: onEvent,
             log: this.options.log,
           });
-          for (const event of events) onEvent(event);
         } catch (error) {
           if (!(error instanceof SlackError)) {
             // A network error, a timeout or a body that is not JSON: the next turn tries again.
