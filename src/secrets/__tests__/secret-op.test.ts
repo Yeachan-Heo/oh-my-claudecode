@@ -114,7 +114,8 @@ describe('1Password items in the secrets store', () => {
   it('a nonce of an approve item is not redeemed after its grant has run out, nor of a deny item', () => {
     store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'approve', grantTtlHours: 1 }, T0);
     store.grantOp(dir, 'DEPLOY', T0);
-    const nonce = store.issueNonce(dir, 'DEPLOY', T0);
+    // Issued at minute 55: the nonce lives to minute 65, the grant ends at minute 60, so the read at minute 61 meets only the grant.
+    const nonce = store.issueNonce(dir, 'DEPLOY', T0 + 55 * MINUTE);
     expect(() => store.redeemNonceTarget(dir, 'DEPLOY', nonce, T0 + 61 * MINUTE)).toThrow(/grant/);
     store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'deny' }, T0);
     const denied = store.issueNonce(dir, 'DEPLOY', T0);

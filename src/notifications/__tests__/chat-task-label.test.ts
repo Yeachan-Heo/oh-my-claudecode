@@ -88,7 +88,8 @@ afterEach(() => {
 describe("source label on outgoing results", () => {
   it("puts the task name in front of a Telegram result when the sender has two tasks", async () => {
     await sendTelegram({ enabled: true, botToken: TELEGRAM_TOKEN, chatId: "-1" }, payload("done", "%42"));
-    expect(telegramText()).toBe("[b] done");
+    // Markdown is the default parse mode: the bracket of the label is escaped, so Telegram does not read it as a link.
+    expect(telegramText()).toBe("\\[b] done");
   });
 
   it("sends the result without a label when the chat task file cannot be read, instead of losing it", async () => {
