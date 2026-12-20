@@ -77,7 +77,7 @@ export async function searchSemantic(query: string, options: SearchOptions): Pro
     const hits: SemanticHit[] = [];
     for (const { row, score } of scored) {
       if (hits.length >= limit) break;
-      const text = chunkText(db, row.id);
+      const text = chunkText(db, row);
       if (text === null) continue;
       hits.push({
         path: row.path,
