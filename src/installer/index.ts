@@ -396,7 +396,21 @@ export function isOmcHook(command: string): boolean {
   if (containsHooksDir && hookFilenameMatch && OMC_HOOK_FILENAMES.has(hookFilenameMatch[1])) {
     return true;
   }
-  return false;
+  return isShippedOmcHookPayloadCommand(command);
+}
+
+/**
+ * True when a hook command runs an absolute `<dir>/hooks/<OMC filename>` whose
+ * file is byte-identical to the shipped payload. This covers a config directory
+ * whose name has no `claude` segment, which HOOKS_DIR and the `claude*` check miss.
+ * A file with the same name and other content stays a user hook.
+ */
+function isShippedOmcHookPayloadCommand(command: string): boolean {
+  const match = command.replace(/\\/g, '/').match(/(?:^|["'\s])((?:[a-z]:)?\/[^"']*\/hooks\/([a-z0-9-]+\.mjs))(?=["'\s]|$)/i);
+  if (!match || !OMC_HOOK_FILENAMES.has(match[2].toLowerCase())) {
+    return false;
+  }
+  return isShippedStandaloneHookPayload(match[1], match[2].toLowerCase(), 'hooks');
 }
 
 /**
@@ -416,7 +430,8 @@ function isStandaloneOmcHookCommand(command: string): boolean {
   const lowerCommand = command.toLowerCase();
   const containsHooksDir = isClaudeHooksDirCommand(lowerCommand);
   const hookFilenameMatch = lowerCommand.match(/([a-z0-9-]+\.mjs)(?:$|["'\s])/);
-  return !!(containsHooksDir && hookFilenameMatch && OMC_HOOK_FILENAMES.has(hookFilenameMatch[1]));
+  return !!(containsHooksDir && hookFilenameMatch && OMC_HOOK_FILENAMES.has(hookFilenameMatch[1]))
+    || isShippedOmcHookPayloadCommand(command);
 }
 
 function getStandaloneOmcHookFilename(command: string): string | null {
@@ -520,9 +535,16 @@ export function isProjectScopedPlugin(): boolean {
   // Global plugins are installed under ~/.claude/plugins/
   const globalPluginBase = join(CLAUDE_CONFIG_DIR, 'plugins');
 
-  // If the plugin root is NOT under the global plugin directory, it's project-scoped.
-  // Compare canonical paths (resolving '..' and symlinks) on a path-segment boundary,
-  // so a sibling such as plugins-project/ is not mistaken for a global plugin.
+  // The lexical path decides first (resolving '..', on a path-segment boundary), so a
+  // symlinked plugin root such as cache/<ver> -> a dev checkout stays global.
+  // A sibling such as plugins-project/ is still not mistaken for a global plugin.
+  const lexicalPluginRoot = normalizePath(resolve(pluginRoot));
+  const lexicalGlobalBase = normalizePath(resolve(globalPluginBase));
+  if (lexicalPluginRoot === lexicalGlobalBase || lexicalPluginRoot.startsWith(`${lexicalGlobalBase}/`)) {
+    return false;
+  }
+
+  // Otherwise the canonical paths (resolving symlinks) can still prove the root is inside.
   const canonicalPluginRoot = canonicalizeExistingPath(pluginRoot);
   const canonicalGlobalBase = canonicalizeExistingPath(globalPluginBase);
 
@@ -1858,8 +1880,9 @@ function upsertYamlStringField(frontmatter: string, key: string, value: string):
   const escaped = JSON.stringify(value);
   const line = `${key}: ${escaped}`;
   // The pattern also consumes indented continuation lines (block scalars such as
-  // `description: >`), and the replacer function keeps `$&`-style sequences literal.
-  const pattern = new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:.*(?:\\r?\\n[ \\t]+.*)*$`, 'm');
+  // `description: >`) and the blank lines between them, and the replacer function
+  // keeps `$&`-style sequences literal.
+  const pattern = new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:.*(?:\\r?\\n(?:[ \\t]*\\r?\\n)*[ \\t]+.*)*$`, 'm');
   if (pattern.test(frontmatter)) {
     return frontmatter.replace(pattern, () => line);
   }
