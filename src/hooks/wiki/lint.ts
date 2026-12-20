@@ -20,6 +20,8 @@ import {
   resolveStoredLinks,
 } from './storage.js';
 import { readGraphSchema, readOntologyRelationTypes, type WikiRelationSchema } from './relations.js';
+import { claimsEnabled } from './claims.js';
+import { detectClaimIssues } from './claim-lint.js';
 
 /**
  * Run health checks on the wiki.
@@ -143,6 +145,9 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
   const graphSchema = readGraphSchema(root);
   if (graphSchema) detectGraphIssues(root, graphSchema, pages, pagesByFilename, issues);
 
+  // 8. Claim checks — only with OMC_WIKI_CLAIMS=1
+  if (claimsEnabled()) detectClaimIssues(root, issues, now);
+
   // Build stats
   const stats = {
     totalPages: pages.length,
@@ -152,6 +157,7 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
     lowConfidenceCount: issues.filter(i => i.type === 'low-confidence').length,
     oversizedCount: issues.filter(i => i.type === 'oversized').length,
     contradictionCount: issues.filter(i => i.type === 'structural-contradiction').length,
+    claimContradictionCount: issues.filter(i => i.type === 'claim-contradiction').length,
   };
 
   // Log the lint operation

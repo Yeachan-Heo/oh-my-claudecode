@@ -216,7 +216,10 @@ export type WikiLintIssueType =
   | 'alias-shared'
   | 'relation-vocab-drift'
   | 'superseded-link'
-  | 'validity-expired';
+  | 'validity-expired'
+  | 'claim-contradiction'
+  | 'claim-health'
+  | 'privacy-review';
 
 /** A single lint issue. */
 export interface WikiLintIssue {
@@ -243,6 +246,8 @@ export interface WikiLintReport {
     lowConfidenceCount: number;
     oversizedCount: number;
     contradictionCount: number;
+    /** Claim checks (OMC_WIKI_CLAIMS=1); counted apart from the structural contradictions */
+    claimContradictionCount: number;
   };
 }
 
