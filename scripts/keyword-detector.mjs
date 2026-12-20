@@ -2285,7 +2285,8 @@ async function main() {
     await recordPromptShape(data);
     finishPlanAttestationNotice = await attachPlanAttestationNotice(data, omcRoot);
 
-    const prompt = extractPrompt(input);
+    // With OMC_PRIVATE_TAGS=1 the private text is removed once, here, so the workflow state and the JEV shadow never keep it.
+    const prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(extractPrompt(input)) : extractPrompt(input);
     if (!prompt) {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
