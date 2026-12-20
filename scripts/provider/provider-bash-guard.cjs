@@ -939,11 +939,13 @@ const programWord = (words) => {
     const w = words[i];
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || SHELL_WORDS.has(w)) continue;
     if (WRAPPERS.has(base(w))) {
+      const wrapper = base(w);
       i++;
       while (i < words.length && (/^-/.test(words[i]) || /^\d+[smhd]?$/.test(words[i]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))) {
         const option = words[i];
         i++;
-        if (OPTIONS_WITH_ARGUMENT.has(option) && i < words.length) i++;
+        // the options of command, builtin and time are flags, whatever the same letter means to another wrapper (command -p bash -c 'script')
+        if (OPTIONS_WITH_ARGUMENT.has(option) && i < words.length && wrapper !== 'command' && wrapper !== 'builtin' && wrapper !== 'time') i++;
       }
       i--;
       continue;
@@ -968,7 +970,12 @@ const shellScriptOperands = (command) => {
     // each -o or -O flag of the option word takes its own operand before the script (bash -co pipefail 'script')
     let index = k + 1;
     for (const ch of restoreQuoted(words[k]).slice(1)) if (ch === 'o' || ch === 'O') index++;
-    while (index < words.length && /^-/.test(restoreQuoted(words[index]))) index++;
+    while (index < words.length) {
+      const word = restoreQuoted(words[index]);
+      if (!/^-/.test(word)) break;
+      index++;
+      if (/^-[oO]$/.test(word) || /^--(?:rcfile|init-file)$/.test(word)) index++; // an option of the shell that follows -c takes its own operand (bash -c -o pipefail 'script')
+    }
     if (index < words.length) out.push(restoreQuoted(words[index]));
   }
   return out;
@@ -991,9 +998,14 @@ const findActionTexts = (command) => {
 function shellHeredocBodies(command) {
   const source = String(command);
   const bodies = [];
-  const receives = (operatorIndex) => {
-    const statement = withoutRedirects(source.slice(0, operatorIndex).split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean));
-    return SHELLS.has(programWord(statement)) && !statement.some((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w));
+  const readsScript = (list) => {
+    const words = withoutRedirects(String(list).split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean));
+    return { words, shell: SHELLS.has(programWord(words)) && !words.some((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(w)) };
+  };
+  // the receiver is the command of the statement, before the operator or, when the redirect leads the statement (<<'EOF' bash), behind its delimiter word
+  const receives = (before, after) => {
+    const head = readsScript(before);
+    return programWord(head.words) ? head.shell : readsScript(after).shell;
   };
   for (let i = 0; i < source.length; i++) {
     if (source[i] !== '<' || source[i + 1] !== '<') continue;
@@ -1005,7 +1017,7 @@ function shellHeredocBodies(command) {
       if (quote === "'") { let k = j + 1; while (k < source.length && source[k] !== "'") { word += source[k]; k++; } j = k; }
       else if (quote === '"') { let k = j + 1; while (k < source.length) { if (source[k] === '\\' && k + 1 < source.length) { word += source[k + 1]; k += 2; continue; } if (source[k] === '"') break; word += source[k]; k++; } j = k; }
       else { let k = j; while (k < source.length && !/[ \t\n;&|<>()]/.test(source[k])) { word += source[k]; k++; } j = k; }
-      if (word && receives(i)) bodies.push(word);
+      if (word && receives(source.slice(0, i), source.slice(j))) bodies.push(word);
       i = j;
       continue;
     }
@@ -1014,7 +1026,7 @@ function shellHeredocBodies(command) {
     const newline = source.indexOf('\n', wordInfo.end);
     if (newline < 0) break;
     const scan = scanHeredoc(source, newline + 1, { delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
-    if (receives(i)) bodies.push(source.slice(newline + 1, scan.bodyEnd));
+    if (receives(source.slice(0, i), source.slice(wordInfo.end, newline))) bodies.push(source.slice(newline + 1, scan.bodyEnd));
     i = scan.found ? scan.lineEnd : source.length;
   }
   return bodies;
