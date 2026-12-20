@@ -1742,35 +1742,34 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     `cd DIR`, and a drive-relative `C:audit.py` against the cwd of its drive). Tokens in `exclude` (the generated words of an entry) are
     not recovered as programs of another hook. `expand_globs=False` and `expand_operators=False` keep an unread refusal from being
     turned into a collision by guessing shell pattern or trimming semantics; plain known parameters and paths still recover."""
-    tokens = []
     excluded = set(exclude)
 
-    def collect(text, depth):
-        limit = MAX_COMMAND_WORDS - 256 if depth == 0 else MAX_COMMAND_WORDS   # leave room for a nested command's words past many outer operands
-        if len(tokens) >= limit:
-            return
+    def collect(text, depth, budget):
+        """The words of text (in order) followed by those of its nested commands, at most `budget` in all. At the top level,
+        256 slots are kept for nested command words past many outer operands; slots that no nested command uses go back to the
+        outer words."""
         try:
             try:
                 found = command_tokens(text)
             except LocaleQuote as e:
                 found = command_tokens(e.decoded)
         except ScanIncomplete:
-            return
-        nested = []
-        for token in found or []:
-            if len(tokens) >= limit:
+            return []
+        kept = [token for token in found or [] if token not in excluded and token.strip('\'"') not in excluded]
+        is_nested = lambda token: depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token)
+        outer = kept[:budget - 256 if depth == 0 and any(is_nested(token) for token in kept) else budget]
+        nested_room = budget - len(outer)
+        words = []
+        for token in outer:
+            if nested_room - len(words) <= 0:
                 break
-            if token in excluded or token.strip('\'"') in excluded:
-                continue
-            tokens.append(token)
-            if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
-                nested.append(token)
-        for token in nested:
-            if len(tokens) >= MAX_COMMAND_WORDS:
-                return
-            collect(token, depth + 1)
+            if is_nested(token):
+                words.extend(collect(token, depth + 1, nested_room - len(words)))
+        # Reclaim the slots the nested commands left unused.
+        outer = kept[:budget - len(words)]
+        return outer + words
 
-    collect(command, 0)
+    tokens = collect(command, 0, MAX_COMMAND_WORDS)
     # Spend the recovery budget on explicit paths before speculative PATH joins.
     if len(recovered) >= MAX_COMMAND_PROGRAMS:
         return
