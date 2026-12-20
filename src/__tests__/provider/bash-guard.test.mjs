@@ -579,7 +579,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(sp(`rsync --log-file=${gitConfig} ${dir}/ ${target}`)), 'an rsync --log-file path in .git is still refused').toBe(true);
     expect(deniedRun(sp(`rsync --backup-dir=${settings} ${dir}/ ${target}`)), 'an rsync --backup-dir path is still checked').toBe(true);
     expect(deniedRun(sp(`rsync ${rsyncSource} -M--log-file=${gitConfig} ${target}`)), 'a forwarded -M option path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync ${rsyncSource} -M --log-file=${gitConfig} ${target}`)), 'a separate forwarded -M option path is still checked').toBe(true);
     expect(deniedRun(sp(`rsync ${rsyncSource} --remote-option=--log-file=${settings} ${target}`)), 'a forwarded --remote-option path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync ${rsyncSource} --remote-option --log-file=${settings} ${target}`)), 'a separate forwarded --remote-option path is still checked').toBe(true);
     expect(sp(`rsync ${rsyncSource} -M--log-file=${join(dir, 'log.txt')} ${target}`).stdout, 'a permitted forwarded option path passes').toBe('');
     expect(deniedRun(sp(`rsync ${rsyncSource} -e --exclude ${settings}`)), 'a separate -e argument that spells --exclude is not an option').toBe(true);
     expect(sp(`rsync ${rsyncSource} -e --exclude ${target}`).stdout, 'the separate -e form passes for a permitted target').toBe('');
@@ -593,10 +595,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(sp(`sed -i -e 'w ${join(dir, 'direct-w.txt')}' ${target}`).stdout, 'a permitted standalone sed w destination passes').toBe('');
     expect(deniedRun(sp(`sed -i -e 'W ${settings}' ${target}`)), 'a standalone sed W destination is still checked').toBe(true);
     expect(sp(`sed -i -e 'W ${join(dir, 'direct-w1.txt')}' ${target}`).stdout, 'a permitted standalone sed W destination passes').toBe('');
+    expect(deniedRun(sp(`sed -i -e 's/a/b/W ${gitConfig}' ${target}`)), 'a sed substitution W destination is still checked').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 'r ${gitConfig}' ${target}`)), 'a sed r destination is still checked').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 'R ${settings}' ${target}`)), 'a sed R destination is still checked').toBe(true);
     expect(deniedRun(sp(`sed -i -e 's a b w ${gitConfig}' ${target}`)), 'a space-delimited sed substitution w destination is still checked').toBe(true);
     expect(sp(`sed -i -e 's a b w ${join(dir, 'space-delimited.txt')}' ${target}`).stdout, 'a permitted space-delimited sed w destination passes').toBe('');
     expect(deniedRun(sp(`sed -i -e '/[/]/w ${gitConfig}' ${target}`)), 'a sed address bracket expression with a slash keeps the w destination checked').toBe(true);
     expect(deniedRun(sp(`sed -i'${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a sed in-place backup destination in .git is refused').toBe(true);
+    expect(deniedRun(sp(`sed --in-place='${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a long --in-place backup destination in .git is refused').toBe(true);
+    expect(sp(`sed -i.bak 's/a/b/' ${target}`).stdout, 'a permitted in-place backup suffix passes').toBe('');
     expect(deniedRun(sp(`sed -i -f ${settings} ${target}`)), 'a protected -f script file is still refused').toBe(true);
     expect(deniedRun(sp(`sed -i --file=${settings} ${target}`)), 'a protected --file script file is still refused').toBe(true);
   });
