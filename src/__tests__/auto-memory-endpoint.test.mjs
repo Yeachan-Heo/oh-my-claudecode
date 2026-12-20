@@ -127,7 +127,8 @@ const extractRequests = (srv) => srv.hits.filter((hit) => hit.raw.includes(EXTRA
 describe('auto memory with the endpoint backend', () => {
   it('batchSize 2 sends three sessions in two extraction requests and writes three extracts', async () => {
     const box = sandbox();
-    for (const sid of ['s1', 's2', 's3']) writeSession(box, sid, 20 * HOUR);
+    // Distinct idle times: the queue is newest first, so s3 is the lone request on every machine (equal mtimes fall back to readdir order).
+    ['s1', 's2', 's3'].forEach((sid, index) => writeSession(box, sid, (20 + index) * HOUR));
     const srv = await endpoint();
     try {
       const file = profilesFile(box, { baseUrl: `http://localhost:${srv.port}/v1`, model: 'm1', keySlots: [1], batchSize: 2 });
