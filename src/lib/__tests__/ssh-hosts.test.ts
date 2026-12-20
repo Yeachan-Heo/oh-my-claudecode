@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import { loadSshHosts, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
 
@@ -212,36 +212,42 @@ describe('loadSshHosts', () => {
   });
 
   it('reads a project file from a non-git directory with a non-sensitive workspace marker', () => {
-    const workspace = join(root, 'workspace');
-    const decoyTemp = join(root, 'decoy-tmp');
+    const workspaceBase = mkdtempSync(join(homedir(), 'omc-ssh-hosts-test-'));
+    const workspace = join(workspaceBase, 'workspace');
     mkdirSync(join(workspace, '.omc'), { recursive: true });
-    mkdirSync(decoyTemp, { recursive: true });
     writeFileSync(join(workspace, '.omc-workspace'), '{}');
     writeFileSync(
       join(workspace, '.omc', 'ssh-hosts.json'),
       JSON.stringify([{ name: 'workspace', host: 'workspace.example.com' }]),
     );
     const savedStateDir = process.env.OMC_STATE_DIR;
-    const savedTemp = process.env.TMPDIR;
-    const savedTempWin = process.env.TEMP;
-    const savedTmpWin = process.env.TMP;
+    const savedDirectory = process.cwd();
     delete process.env.OMC_STATE_DIR;
-    process.env.TMPDIR = decoyTemp;
-    process.env.TEMP = decoyTemp;
-    process.env.TMP = decoyTemp;
     process.chdir(workspace);
     try {
       expect(loadSshHosts()).toEqual([{ name: 'workspace', host: 'workspace.example.com', scope: 'project' }]);
+      expect(warnings).toEqual([]);
     } finally {
+      process.chdir(savedDirectory);
+      rmSync(workspaceBase, { recursive: true, force: true });
       if (savedStateDir === undefined) delete process.env.OMC_STATE_DIR;
       else process.env.OMC_STATE_DIR = savedStateDir;
-      if (savedTemp === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = savedTemp;
-      if (savedTempWin === undefined) delete process.env.TEMP;
-      else process.env.TEMP = savedTempWin;
-      if (savedTmpWin === undefined) delete process.env.TMP;
-      else process.env.TMP = savedTmpWin;
     }
+  });
+
+  it('skips a project file from a workspace marker in a sensitive directory', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    const workspace = join(root, '.sensitive-workspace');
+    mkdirSync(join(workspace, '.omc'), { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    writeFileSync(
+      join(workspace, '.omc', 'ssh-hosts.json'),
+      JSON.stringify([{ name: 'workspace', host: 'workspace.example.com' }]),
+    );
+    process.chdir(workspace);
+    expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('ssh host registry (project) skipped:');
   });
 
   it('refuses a registry file larger than 64 KiB without reading its content', () => {
