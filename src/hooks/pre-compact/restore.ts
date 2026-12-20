@@ -640,13 +640,17 @@ export function findLatestCheckpointForRestore(directory: string, sessionId: str
     const checkpoint = parseCheckpoint(omcRoot, candidate, context);
     if (checkpoint?.session_id === sessionId) {
       const raw = readBoundedCheckpoint(candidate.verified.path, candidate.verified);
-      if (raw !== null) {
-        try {
-          if (JSON.stringify(JSON.parse(raw)) !== JSON.stringify(checkpoint)) continue;
-        } catch {
-          continue;
-        }
+      let stable = false;
+      try {
+        stable = raw !== null && JSON.stringify(JSON.parse(raw)) === JSON.stringify(checkpoint);
+      } catch {
+        stable = false;
+      }
+      if (raw !== null && stable) {
         scored.push({ ...candidate, checkpoint, contentSha256: createHash('sha256').update(raw).digest('hex') });
+      } else if (!newestUnparseable || candidate.mtimeMs > newestUnparseable.mtimeMs) {
+        // requested session, but the re-read or the compare failed: report it as unparseable
+        newestUnparseable = candidate;
       }
     } else if (checkpoint === null && (!newestUnparseable || candidate.mtimeMs > newestUnparseable.mtimeMs)) {
       newestUnparseable = candidate;
