@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as net from 'net';
 import * as path from 'path';
-import type { LspToolResult } from '../protocol.js';
+import {
+  encodeMessage,
+  LineReader,
+  LSP_DAEMON_PROTOCOL_VERSION,
+  type LspToolResult,
+} from '../protocol.js';
 import { LspDaemonUnavailableError } from '../client.js';
 import { createDaemonTestHarness } from './daemon-test-helpers.js';
 
 const harness = createDaemonTestHarness();
-const { pathsIn, serve, connect, rawConnect, until } = harness;
+const { pathsIn, serve, connect, listenWith, rawConnect, until } = harness;
 
 beforeEach(() => {
   harness.setup();
@@ -56,6 +61,93 @@ describe('LSP daemon client call handling', () => {
     });
     expect(calls).toBe(1);
   });
+
+  it.each(['abort', 'timeout'] as const)(
+    'a late reply after %s abandonment is ignored while concurrent and subsequent calls succeed',
+    async (mode) => {
+      const paths = pathsIn(`late-reply-${mode}`);
+      let peer: net.Socket | undefined;
+      const calls: Array<{ id: string; args: Record<string, unknown> }> = [];
+      const stop = await listenWith(paths.socketPath, (socket) => {
+        peer = socket;
+        const reader = new LineReader();
+        socket.on('data', (chunk: Buffer) => {
+          for (const line of reader.push(chunk)) {
+            const request = JSON.parse(line) as {
+              id: string;
+              method: string;
+              args?: Record<string, unknown>;
+            };
+            if (request.method === 'attach') {
+              socket.write(
+                encodeMessage({
+                  id: request.id,
+                  result: { pid: process.pid, protocol: LSP_DAEMON_PROTOCOL_VERSION },
+                }),
+              );
+            } else if (request.method === 'call') {
+              calls.push({ id: request.id, args: request.args ?? {} });
+            }
+          }
+        });
+      });
+      try {
+        const connection = await connect(paths);
+        const controller = new AbortController();
+        const abandoned = connection.call(
+          'lsp_hover',
+          { file: 'abandoned.ts' },
+          {
+            cwd: '/work',
+            signal: mode === 'abort' ? controller.signal : undefined,
+            timeoutMs: mode === 'timeout' ? 20 : undefined,
+          },
+        );
+        const abandonedReason = abandoned.then(
+          () => undefined,
+          (reason: unknown) => reason,
+        );
+        await until(() => calls.length === 1);
+        const concurrent = connection.call('lsp_hover', { file: 'concurrent.ts' }, { cwd: '/work', timeoutMs: 2_000 });
+        await until(() => calls.length === 2);
+        if (mode === 'abort') controller.abort();
+
+        const reason = await abandonedReason;
+        expect(reason).toBeInstanceOf(Error);
+        expect((reason as Error).message).toContain(mode === 'abort' ? 'cancelled' : 'timed out');
+        peer!.write(
+          encodeMessage({
+            id: calls[0].id,
+            result: { content: [{ type: 'text', text: 'late result' }] },
+          }),
+        );
+        peer!.write(
+          encodeMessage({
+            id: calls[1].id,
+            result: { content: [{ type: 'text', text: 'success concurrent.ts' }] },
+          }),
+        );
+        await expect(concurrent).resolves.toEqual({
+          content: [{ type: 'text', text: 'success concurrent.ts' }],
+        });
+
+        const subsequent = connection.call('lsp_hover', { file: 'subsequent.ts' }, { cwd: '/work', timeoutMs: 2_000 });
+        await until(() => calls.length === 3);
+        peer!.write(
+          encodeMessage({
+            id: calls[2].id,
+            result: { content: [{ type: 'text', text: 'success subsequent.ts' }] },
+          }),
+        );
+        await expect(subsequent).resolves.toEqual({
+          content: [{ type: 'text', text: 'success subsequent.ts' }],
+        });
+        expect(connection.isClosed).toBe(false);
+      } finally {
+        await stop();
+      }
+    },
+  );
 
   it('a cancelled invocation cannot complete a replacement that reuses its id', async () => {
     const paths = pathsIn('reused-cancelled-id');
