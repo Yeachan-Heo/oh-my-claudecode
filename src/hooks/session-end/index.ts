@@ -940,9 +940,17 @@ function deferredSessionEndSnapshot(directory: string, sessionId: string): { met
   };
 }
 
+/**
+ * An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off). The worker and the
+ * action runner start with an allowlisted environment that has neither OMC_OFF_RECORD nor OMC_JEV_LOG_DIR, so the state
+ * the foreground hook saw in the durable payload counts as well as the environment of this process.
+ */
+function endsOffRecord(directory: string, sessionId: string): boolean {
+  return isOffRecordEgress({ sessionId }) || readSessionEndJob(directory, sessionId)?.actions.callback.payload?.offRecord === true;
+}
+
 export async function runSessionEndCallbacks(directory: string, sessionId: string, idempotencyKey?: string, strict = false): Promise<void> {
-  // An off-record session sends nothing at its end (OMC_OFF_RECORD=1 and the session is switched off).
-  if (isOffRecordEgress({ sessionId })) return;
+  if (endsOffRecord(directory, sessionId)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const profileName = process.env.OMC_NOTIFY_PROFILE;
   const config = getNotificationConfig(profileName);
@@ -952,7 +960,7 @@ export async function runSessionEndCallbacks(directory: string, sessionId: strin
 }
 
 export async function runSessionEndNotifications(directory: string, sessionId: string, strict = false): Promise<void> {
-  if (isOffRecordEgress({ sessionId })) return;
+  if (endsOffRecord(directory, sessionId)) return;
   const profileName = process.env.OMC_NOTIFY_PROFILE;
   const config = getNotificationConfig(profileName);
   if (!config || !hasExplicitNotificationConfig(profileName)) return;
@@ -962,7 +970,7 @@ export async function runSessionEndNotifications(directory: string, sessionId: s
 }
 
 export async function runSessionEndOpenClaw(directory: string, sessionId: string, strict = false): Promise<void> {
-  if (isOffRecordEgress({ sessionId })) return;
+  if (endsOffRecord(directory, sessionId)) return;
   const { metrics, input } = deferredSessionEndSnapshot(directory, sessionId);
   const outcome = await runSessionEndDeferredAction({ name: 'openclaw-wake', class: 'best-effort', payload: { enabled: process.env.OMC_OPENCLAW === '1', reason: metrics.reason, sessionId }, budgetMs: 2_000 }, { directory, sessionId, transcriptPath: input.transcript_path ?? '', metrics, input, deadlineAt: new Date(Date.now() + 2_000).toISOString(), action: { name: 'openclaw-wake', class: 'best-effort', payload: {}, budgetMs: 2_000 } });
   if (strict && outcome.status !== 'completed' && outcome.status !== 'skipped') throw new Error(`openclaw-wake-${outcome.status}`);
@@ -1019,6 +1027,8 @@ function buildDurableSessionEndPayload(directory: string, input: SessionEndInput
     initialTeamNames: teamName ? [teamName] : [],
     notificationProfile: typeof process.env.OMC_NOTIFY_PROFILE === 'string' ? process.env.OMC_NOTIFY_PROFILE : undefined,
     openClawEnabled: process.env.OMC_OPENCLAW === '1',
+    // Read here, where the hook still has the real environment: the deferred actions run in children without it.
+    ...(isOffRecordEgress({ sessionId: input.session_id }) ? { offRecord: true } : {}),
   };
 }
 

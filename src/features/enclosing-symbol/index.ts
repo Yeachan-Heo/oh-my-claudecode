@@ -105,11 +105,15 @@ interface Candidate extends EnclosingSymbol {
   endIndex: number;
 }
 
+// Wrappers that leave a function the value of its variable: `(() => {})`, `fn as T`, `fn satisfies T`, `fn!`.
+const VALUE_WRAPPERS = new Set(['as_expression', 'satisfies_expression', 'parenthesized_expression', 'non_null_expression']);
+
 function nameOf(node: SgNode, boundFunction: boolean): string | null {
   const named = node.field('name');
   if (named) return named.text();
   if (!boundFunction) return null;
-  const declarator = node.parent();
+  let declarator = node.parent();
+  while (declarator && VALUE_WRAPPERS.has(declarator.kind())) declarator = declarator.parent();
   if (declarator?.kind() !== 'variable_declarator') return null;
   return declarator.field('name')?.text() ?? null;
 }
