@@ -573,6 +573,65 @@ describe('git-worktree', () => {
 
       expect(listTeamWorktrees(teamName, repoDir).map(w => w.workerName)).not.toContain('worker1');
     });
+
+    it('drops only the removed worker from the legacy file on disk and keeps the other workers', () => {
+      writeMetadataFile(legacyMetadataPath(), [
+        workerEntry('worker1', '/legacy/worker1', 'legacy-base'),
+        workerEntry('worker2', '/legacy/worker2', 'legacy-base'),
+      ]);
+
+      removeWorkerWorktree(teamName, 'worker1', repoDir);
+
+      const legacy = JSON.parse(readFileSync(legacyMetadataPath(), 'utf-8')) as Array<{ workerName: string }>;
+      expect(legacy.map(entry => entry.workerName)).toEqual(['worker2']);
+      expect(listTeamWorktrees(teamName, repoDir).map(w => w.workerName)).toEqual(['worker2']);
+    });
+
+    it('leaves a legacy file it cannot parse byte-identical when a worker is removed', () => {
+      mkdirSync(join(legacyMetadataPath(), '..'), { recursive: true });
+      writeFileSync(legacyMetadataPath(), '{not-json', 'utf-8');
+
+      removeWorkerWorktree(teamName, 'worker1', repoDir);
+
+      expect(readFileSync(legacyMetadataPath(), 'utf-8')).toBe('{not-json');
+    });
+
+    it('does not rewrite a legacy file that has no entry for the removed worker', () => {
+      writeMetadataFile(legacyMetadataPath(), [workerEntry('worker2', '/legacy/worker2', 'legacy-base')]);
+      const original = readFileSync(legacyMetadataPath(), 'utf-8');
+
+      removeWorkerWorktree(teamName, 'worker1', repoDir);
+
+      expect(readFileSync(legacyMetadataPath(), 'utf-8')).toBe(original);
+    });
+
+    it('refuses to rewrite a legacy file that is a symlink out of the state directory', () => {
+      const outsideDir = mkdtempSync(join(tmpdir(), 'git-worktree-outside-'));
+      try {
+        const outsideFile = join(outsideDir, 'worktrees.json');
+        const outsideContent = JSON.stringify([workerEntry('worker1', '/outside/worker1', 'outside-base')]);
+        writeFileSync(outsideFile, outsideContent, 'utf-8');
+        mkdirSync(join(legacyMetadataPath(), '..'), { recursive: true });
+        symlinkSync(outsideFile, legacyMetadataPath());
+
+        expect(() => removeWorkerWorktree(teamName, 'worker1', repoDir)).toThrow(/Path traversal/);
+        expect(readFileSync(outsideFile, 'utf-8')).toBe(outsideContent);
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
+    });
+
+    it('lets the canonical entry win only for the worker present in both files', () => {
+      writeMetadataFile(canonicalMetadataPath(), [workerEntry('worker1', '/canonical/worker1', 'canonical-base')]);
+      writeMetadataFile(legacyMetadataPath(), [
+        workerEntry('worker1', '/legacy/worker1', 'legacy-base'),
+        workerEntry('worker2', '/legacy/worker2', 'legacy-base'),
+      ]);
+
+      const byName = new Map(listTeamWorktrees(teamName, repoDir).map(w => [w.workerName, w] as const));
+      expect(byName.get('worker1')?.path).toBe('/canonical/worker1');
+      expect(byName.get('worker2')?.path).toBe('/legacy/worker2');
+    });
   });
 
   describe('OMC_PRESERVE_DIRTY on worker worktree removal', () => {
