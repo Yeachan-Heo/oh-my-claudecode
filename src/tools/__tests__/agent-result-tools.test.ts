@@ -139,6 +139,36 @@ describe('agent_result reads', () => {
     expect(reply.content[0].text).toContain('subdir report');
   });
 
+  it('reads and lists a result saved under the legacy subdirectory .omc root', async () => {
+    const repo = join(base, 'repo-legacy');
+    const subdir = join(repo, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+    storeAgentResult(
+      join(subdir, '.omc'),
+      {
+        session_id: 'sess-legacy-subdir',
+        cwd: subdir,
+        agent_id: 'ag-legacy-subdir',
+        agent_type: 'oh-my-claudecode:verifier',
+        last_assistant_message: 'legacy subdir report',
+      },
+      {},
+      { resolveReport: resolveSubagentReport },
+    );
+    vi.mocked(process.cwd).mockReturnValue(subdir);
+
+    const reply = await call({ id: 'ag-legacy-subdir' });
+    expect(reply.isError).toBeUndefined();
+    expect(reply.content[0].text).toContain('legacy subdir report');
+    const scoped = await call({ id: 'ag-legacy-subdir', session: 'sess-legacy-subdir' });
+    expect(scoped.isError).toBeUndefined();
+    expect(scoped.content[0].text).toContain('legacy subdir report');
+    const listed = await call({});
+    expect(listed.isError).toBeUndefined();
+    expect(listed.content[0].text).toContain('ag-legacy-subdir');
+  });
+
   it('says so when no result is saved', async () => {
     expect((await call({})).content[0].text).toContain('No saved results');
   });

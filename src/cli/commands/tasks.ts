@@ -244,7 +244,7 @@ async function listLists(options: TasksOptions, cwd: string, env: NodeJS.Process
   if (typeof sessionId !== 'string') return sessionId;
 
   const records: TaskListRecord[] = [];
-  const keys = (await listSessionKeys(sessionId, env))
+  const keys = (await listSessionKeys(sessionId, env, cwd))
     .filter((key) => options.agent === undefined || key === options.agent)
     .sort(compareKeys);
   for (const key of keys) {

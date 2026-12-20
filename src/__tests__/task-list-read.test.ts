@@ -169,6 +169,39 @@ describe('readAgentList', () => {
     L.recordListCall({ session_id: sid, tool_name: LIST_TOOL, tool_input: { done: [1] } }, env);
     expect((await readAgentList(subdir, sid, 'main', env))?.items[0]?.status).toBe('completed');
   });
+
+  it('does not let a legacy task-list journal roll back a newer normalized list', async () => {
+    execFileSync('git', ['init', '-q', CWD]);
+    const subdir = join(CWD, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    const sid = session();
+    const env = taskListEnv(subdir, { OMC_TASK_LIST: '1' });
+    L.recordListCall(
+      { session_id: sid, tool_name: LIST_TOOL, tool_input: { items: [{ content: 'New task', status: 'pending' }] } },
+      env,
+    );
+    const legacySessionDir = join(subdir, '.omc', 'state', 'task-list', sid);
+    const legacyEventsDir = join(legacySessionDir, 'main.events');
+    mkdirSync(legacyEventsDir, { recursive: true });
+    const oldMs = Date.now() - 60_000;
+    writeFileSync(
+      join(legacyEventsDir, `${String(oldMs).padStart(13, '0')}-00000000000000000001-1-deadbeef.json`),
+      JSON.stringify({
+        ts: new Date(oldMs).toISOString(),
+        pid: 1,
+        id: 'deadbeef',
+        session_id: sid,
+        tool_name: LIST_TOOL,
+        tool_input: { items: [{ content: 'Stale task', status: 'pending' }] },
+      }),
+    );
+
+    const record = await readAgentList(subdir, sid, 'main', env);
+    expect(record?.items.map((item) => item.content)).toEqual(['New task']);
+    const syncList = (L as unknown as { syncList: (sessionId: string, key: string, listEnv: NodeJS.ProcessEnv) => unknown }).syncList;
+    syncList(sid, 'main', env);
+    expect((await readAgentList(subdir, sid, 'main', env))?.items.map((item) => item.content)).toEqual(['New task']);
+  });
 });
 
 describe('hudTodos', () => {

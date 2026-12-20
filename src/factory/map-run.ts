@@ -12,7 +12,7 @@ import { execFileSync } from 'child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
-import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation } from '../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation, resolveSessionStatePaths } from '../lib/worktree-paths.js';
 import {
   defaultCommentRunner,
   defaultGhRunner,
@@ -193,21 +193,25 @@ function writeMapRunSidecar(directory: string, sessionId: string, map: MapRef, s
   }
 }
 
-function legacySessionDir(directory: string, sessionId: string): string | null {
+function legacySessionSidecar(directory: string, sessionId: string): string | null {
   const rawDirectory = resolve(directory);
   const anchor = resolveMapStateDirectory(directory);
   if (rawDirectory === anchor) return null;
-  return join(getOmcRoot(rawDirectory), 'state', 'sessions', sessionId);
+  try {
+    return resolveSessionStatePaths('map-run', sessionId, rawDirectory, { fileName: 'map-run.json' }).sessionScoped;
+  } catch {
+    return null;
+  }
 }
 
 /** Read the compose-time ticket↔story mapping; null when absent. */
 export function readMapRunSidecar(directory: string, sessionId: string): MapRunSidecar | null {
-  const candidates = [sessionDir(directory, sessionId)];
-  const legacy = legacySessionDir(directory, sessionId);
+  const candidates = [join(sessionDir(directory, sessionId), 'map-run.json')];
+  const legacy = legacySessionSidecar(directory, sessionId);
   if (legacy && legacy !== candidates[0]) candidates.push(legacy);
-  for (const dir of candidates) {
+  for (const file of candidates) {
     try {
-      const parsed: unknown = JSON.parse(readFileSync(join(dir, 'map-run.json'), 'utf8'));
+      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
       if (!parsed || typeof parsed !== 'object') continue;
       const doc = parsed as MapRunSidecar;
       if (!doc.map || !Array.isArray(doc.stories)) continue;

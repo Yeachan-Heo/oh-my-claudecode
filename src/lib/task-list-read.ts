@@ -3,7 +3,7 @@
  * reads it through the same library and the same log directory, so the HUD and the hooks agree on where it is.
  * Opt-in: nothing is read unless OMC_TASK_LIST is 1 (process environment, or the env block of settings.json).
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { checkIncompleteTasks } from '../hooks/todo-continuation/index.js';
 import type { TodoItem } from '../hud/types.js';
@@ -50,7 +50,25 @@ function resolveTaskListAnchor(cwd: string, env: NodeJS.ProcessEnv): string {
   return resolveRoot(cwd) ?? cwd;
 }
 
-function copyMissingEntries(sourceDir: string, targetDir: string): void {
+const taskListCwdByEnv = new WeakMap<NodeJS.ProcessEnv, string>();
+
+function legacyTaskListLogDir(cwd: string, env: NodeJS.ProcessEnv): string | null {
+  const rawDirectory = resolve(cwd);
+  const anchor = resolveTaskListAnchor(cwd, env);
+  if (rawDirectory === anchor) return null;
+  const legacyLogDir = join(getOmcRoot(rawDirectory, env), 'state', 'task-list');
+  const normalizedLogDir = join(getOmcRoot(anchor, env), 'state', 'task-list');
+  return resolve(legacyLogDir) === resolve(normalizedLogDir) ? null : legacyLogDir;
+}
+
+/**
+ * Copy legacy snapshots that have no journal beside them. A snapshot with a
+ * pending `.events` folder is migrated asynchronously through `readList`, so
+ * the journal's settled-event checks decide whether each event still applies.
+ * The journal itself is never copied into a normalized tree that may already
+ * hold a newer snapshot.
+ */
+function copyLegacySnapshots(sourceDir: string, targetDir: string): void {
   let entries;
   try {
     entries = readdirSync(sourceDir, { withFileTypes: true });
@@ -59,26 +77,90 @@ function copyMissingEntries(sourceDir: string, targetDir: string): void {
   }
   mkdirSync(targetDir, { recursive: true });
   for (const entry of entries) {
-    const source = join(sourceDir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name.endsWith('.events')) continue;
+      copyLegacySnapshots(join(sourceDir, entry.name), join(targetDir, entry.name));
+      continue;
+    }
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     const target = join(targetDir, entry.name);
-    if (entry.isDirectory()) copyMissingEntries(source, target);
-    else if (entry.isFile() && !existsSync(target)) {
-      try {
-        copyFileSync(source, target);
-      } catch {
-        // Migration is best-effort; existing legacy storage remains readable.
-      }
+    const hasJournal = existsSync(join(sourceDir, entry.name.slice(0, -'.json'.length) + '.events'));
+    if (hasJournal || existsSync(target)) continue;
+    try {
+      copyFileSync(join(sourceDir, entry.name), target);
+    } catch {
+      // Migration is best-effort; existing legacy storage remains readable.
     }
   }
 }
 
-function migrateLegacyTaskLists(cwd: string, targetLogDir: string, env: NodeJS.ProcessEnv): void {
-  const rawDirectory = resolve(cwd);
-  const anchor = resolveTaskListAnchor(cwd, env);
-  if (rawDirectory === anchor) return;
-  const legacyLogDir = join(getOmcRoot(rawDirectory, env), 'state', 'task-list');
-  if (resolve(legacyLogDir) === resolve(targetLogDir)) return;
-  copyMissingEntries(legacyLogDir, targetLogDir);
+function migrateLegacyTaskListSnapshots(cwd: string, targetLogDir: string, env: NodeJS.ProcessEnv): void {
+  const legacyLogDir = legacyTaskListLogDir(cwd, env);
+  if (legacyLogDir) copyLegacySnapshots(legacyLogDir, targetLogDir);
+}
+
+/**
+ * Migrate legacy lists through the storage's own fold so stale journal events
+ * are filtered by the same settled-event checks used on reads. An existing
+ * normalized snapshot is authoritative and is never replaced.
+ */
+async function migrateLegacyTaskLists(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const targetLogDir = env.OMC_TASK_LIST_LOG_DIR;
+  if (!targetLogDir || env.OMC_TASK_LIST !== '1') return;
+  const normalizedLogDir = join(getOmcRoot(resolveTaskListAnchor(cwd, env), env), 'state', 'task-list');
+  if (resolve(targetLogDir) !== resolve(normalizedLogDir)) return;
+  const legacyLogDir = legacyTaskListLogDir(cwd, env);
+  if (!legacyLogDir || resolve(legacyLogDir) === resolve(targetLogDir)) return;
+  const library = await listLibrary();
+  const legacyListsDir = join(legacyLogDir, 'lists');
+  let sessions;
+  try {
+    sessions = readdirSync(legacyListsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+  } catch {
+    return;
+  }
+  const legacyEnv = { ...env, OMC_TASK_LIST_LOG_DIR: legacyLogDir };
+  for (const session of sessions) {
+    const sessionDir = join(legacyListsDir, session.name);
+    let files;
+    try {
+      files = readdirSync(sessionDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      if (!file.isFile() || !file.name.endsWith('.json')) continue;
+      const key = file.name.slice(0, -'.json'.length);
+      let targetPath: string | null;
+      try {
+        targetPath = library.listPath(session.name, key, env);
+      } catch {
+        continue;
+      }
+      if (!targetPath || existsSync(targetPath)) continue;
+      let record: TaskListRecord | null;
+      try {
+        record = library.readList(session.name, key, legacyEnv);
+      } catch {
+        continue;
+      }
+      if (!record) continue;
+      // The folded record still carries the journal's internal window fields;
+      // the journal itself is not copied, so store the visible list as a
+      // self-contained snapshot that future folds can use as their base.
+      const snapshot = { ...(record as unknown as Record<string, unknown>) };
+      delete snapshot.base;
+      delete snapshot.base_name;
+      delete snapshot.folded;
+      delete snapshot.rev;
+      try {
+        mkdirSync(dirname(targetPath), { recursive: true });
+        writeFileSync(targetPath, `${JSON.stringify(snapshot, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      } catch {
+        // A concurrent writer or failed migration leaves the legacy record readable.
+      }
+    }
+  }
 }
 
 /**
@@ -100,9 +182,10 @@ export function taskListEnv(
   }
   if (!env.OMC_TASK_LIST_LOG_DIR) {
     const logDir = join(getOmcRoot(resolveTaskListAnchor(cwd, env), env), 'state', 'task-list');
-    migrateLegacyTaskLists(cwd, logDir, env);
+    migrateLegacyTaskListSnapshots(cwd, logDir, env);
     env.OMC_TASK_LIST_LOG_DIR = logDir;
   }
+  taskListCwdByEnv.set(env, cwd);
   return env;
 }
 
@@ -118,12 +201,18 @@ export async function readAgentList(
 ): Promise<TaskListRecord | null> {
   if (env.OMC_TASK_LIST !== '1') return null;
   const library = await listLibrary();
+  await migrateLegacyTaskLists(cwd, env);
   return library.readList(sessionId, key, env);
 }
 
 /** The keys of the lists of a session: the names of its `.json` list files without the extension (main and one per agent). */
-export async function listSessionKeys(sessionId: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+export async function listSessionKeys(
+  sessionId: string,
+  env: NodeJS.ProcessEnv,
+  cwd: string | undefined = taskListCwdByEnv.get(env),
+): Promise<string[]> {
   const library = await listLibrary();
+  if (cwd) await migrateLegacyTaskLists(cwd, env);
   const path = library.listPath(sessionId, library.MAIN, env);
   if (!path) return [];
   return jsonFileNames(dirname(path)).map((name) => name.slice(0, -'.json'.length));
@@ -132,6 +221,8 @@ export async function listSessionKeys(sessionId: string, env: NodeJS.ProcessEnv)
 /** The session whose list file was modified last, or null when no session has a list. */
 export async function newestListSession(env: NodeJS.ProcessEnv): Promise<string | null> {
   const library = await listLibrary();
+  const cwd = taskListCwdByEnv.get(env);
+  if (cwd) await migrateLegacyTaskLists(cwd, env);
   let newest: { sessionId: string; mtimeMs: number } | null = null;
   let sessions: string[];
   try {

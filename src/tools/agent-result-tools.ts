@@ -10,9 +10,9 @@
 
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { z } from 'zod';
-import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation } from '../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getProjectOmcDir, getWorktreeRoot, isSensitiveStateLocation } from '../lib/worktree-paths.js';
 
 const AGENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const SESSION_ID_PATTERN = /^(?!\.)[A-Za-z0-9._-]{1,200}$/;
@@ -61,8 +61,11 @@ function resolveResultDirectory(cwd: string): string {
   return resolveRoot(cwd) ?? cwd;
 }
 
-function sessionsRoot(): string {
-  return join(getOmcRoot(resolveResultDirectory(process.cwd())), 'state', 'sessions');
+function sessionsRoots(): string[] {
+  const cwd = process.cwd();
+  const normalized = join(getOmcRoot(resolveResultDirectory(cwd)), 'state', 'sessions');
+  const legacy = join(getProjectOmcDir(resolve(cwd)), 'state', 'sessions');
+  return resolve(legacy) === resolve(normalized) ? [normalized] : [normalized, legacy];
 }
 
 function resultsDir(root: string, session: string): string {
@@ -90,20 +93,31 @@ function resultFile(root: string, session: string, agentId: string): string | un
 type Located = { session: string; file: string } | { error: string };
 
 // The session that holds the result: the session named, else the caller's own session, else the one other session that holds the id.
-function locate(root: string, agentId: string, session: string | undefined, ownSession: string | undefined): Located {
+function locate(roots: readonly string[], agentId: string, session: string | undefined, ownSession: string | undefined): Located {
+  const findFile = (name: string) => {
+    for (const root of roots) {
+      const file = resultFile(root, name, agentId);
+      if (file) return file;
+    }
+    return undefined;
+  };
   if (session !== undefined) {
     if (!isSessionId(session)) return { error: 'session: not a session id.' };
-    const file = resultFile(root, session, agentId);
+    const file = findFile(session);
     return file ? { session, file } : { error: `No saved result for ${agentId} in session ${session}.` };
   }
   if (ownSession !== undefined && isSessionId(ownSession)) {
-    const file = resultFile(root, ownSession, agentId);
+    const file = findFile(ownSession);
     if (file) return { session: ownSession, file };
   }
   const hits: Array<{ session: string; file: string }> = [];
-  for (const name of sessionNames(root)) {
+  const names = new Set<string>();
+  for (const root of roots) {
+    for (const name of sessionNames(root)) names.add(name);
+  }
+  for (const name of [...names].sort()) {
     if (name === ownSession) continue;
-    const file = resultFile(root, name, agentId);
+    const file = findFile(name);
     if (file) hits.push({ session: name, file });
   }
   if (hits.length === 0) return { error: `No saved result for ${agentId}.` };
@@ -188,26 +202,37 @@ function page(text: string, offset: number, limit: number): string {
 }
 
 // One line per saved result, newest first: id, type, time and size, read from each file (a file that does not parse is named as such).
-function listResults(root: string, session: string | undefined): string {
-  const sessions = session !== undefined ? [session] : sessionNames(root);
+function listResults(roots: readonly string[], session: string | undefined): string {
+  const names = new Set<string>();
+  if (session !== undefined) names.add(session);
+  else for (const root of roots) for (const name of sessionNames(root)) names.add(name);
+  const sessions = [...names].sort();
   const candidates: Array<{ session: string; file: string; agentId: string; mtimeMs: number }> = [];
+  const seen = new Set<string>();
   for (const name of sessions) {
-    const dir = resultsDir(root, name);
-    let entries: string[];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (!entry.endsWith('.json')) continue;
-      const agentId = entry.slice(0, -'.json'.length);
-      if (!AGENT_ID_PATTERN.test(agentId)) continue;
-      const file = join(dir, entry);
+    for (const root of roots) {
+      const dir = resultsDir(root, name);
+      let entries: string[];
       try {
-        const stat = lstatSync(file);
-        if (stat.isFile()) candidates.push({ session: name, file, agentId, mtimeMs: stat.mtimeMs });
-      } catch { /* vanished */ }
+        entries = readdirSync(dir);
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.endsWith('.json')) continue;
+        const agentId = entry.slice(0, -'.json'.length);
+        if (!AGENT_ID_PATTERN.test(agentId)) continue;
+        const identity = `${name}\0${agentId}`;
+        if (seen.has(identity)) continue;
+        const file = join(dir, entry);
+        try {
+          const stat = lstatSync(file);
+          if (stat.isFile()) {
+            seen.add(identity);
+            candidates.push({ session: name, file, agentId, mtimeMs: stat.mtimeMs });
+          }
+        } catch { /* vanished */ }
+      }
     }
   }
   if (candidates.length === 0) return 'No saved results.';
@@ -231,14 +256,14 @@ async function agentResultHandler(args: unknown): Promise<AgentResultReply> {
     return fail(parsed.error.issues.map((issue) => `${issue.path.join('.') || 'arguments'}: ${issue.message}`).join('; '));
   }
   const { id, session, query, structured = false, offset = 0, limit = DEFAULT_LIMIT } = parsed.data;
-  const root = sessionsRoot();
+  const roots = sessionsRoots();
   if (id === undefined) {
     if (query !== undefined) return fail('query needs id.');
-    return ok(listResults(root, session));
+    return ok(listResults(roots, session));
   }
   if (!AGENT_ID_PATTERN.test(id)) return fail('id: 1 to 128 letters, digits, "_" or "-".');
 
-  const located = locate(root, id, session, process.env.CLAUDE_CODE_SESSION_ID);
+  const located = locate(roots, id, session, process.env.CLAUDE_CODE_SESSION_ID);
   if ('error' in located) return fail(located.error);
   const read = readResult(located.file);
   if ('error' in read) return fail(read.error);
