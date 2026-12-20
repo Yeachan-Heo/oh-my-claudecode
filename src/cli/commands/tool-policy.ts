@@ -1,10 +1,15 @@
-import { existsSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
-import { join } from "path";
+import { join, resolve } from "path";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { LOG_FILE, SCOPES, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
+import { LOG_FILE, SCOPES, evaluateToolPolicies, loadToolPolicyConfig, scopePath, setPolicyEnabled, summarizeToolPolicyLog } from "../../../scripts/lib/tool-policy.mjs";
 // @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
-import { POLICIES } from "../../../scripts/lib/tool-policy-catalog.mjs";
+import { POLICIES, bashPipelines, maskArgv } from "../../../scripts/lib/tool-policy-catalog.mjs";
+import { searchSessionHistory } from "../../features/session-history-search/index.js";
+// @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
+import { policyTimeoutMs, testPolicyFile, trustPolicyFile } from "../../../scripts/lib/tool-policy-custom.mjs";
+// @ts-expect-error the tool policy core is a standalone hook-safe JavaScript module
+import { addPack, removePack, showPack } from "../../../scripts/lib/tool-policy-packs.mjs";
 // @ts-expect-error the state root resolver is a standalone hook-safe JavaScript module
 import { resolveOmcStateRoot } from "../../../scripts/lib/state-root.mjs";
 
@@ -69,6 +74,217 @@ export function toolPolicySetEnabled(name: string, scope: string, enabled: boole
   }
 }
 
+/** Records the SHA-256 of a custom policy file, so the hook runs it until its bytes change. */
+export function toolPolicyTrust(file: string, ctx: ToolPolicyContext): number {
+  const out = printerOf(ctx);
+  try {
+    const { path, sha256 } = trustPolicyFile({ path: resolve(ctx.cwd, file), home: homeOf(ctx) }) as { path: string; sha256: string };
+    out(`trusted ${path} (sha256 ${sha256})`);
+    return 0;
+  } catch (error) {
+    out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+export interface PackAddOptions {
+  all?: boolean;
+  policies?: string[];
+  categories?: string[];
+}
+
+interface PackPolicyInfo {
+  name: string;
+  category: string;
+  description: string;
+  tools: string[];
+  safeUnattended: boolean;
+}
+
+/** Installs a pack from a directory, a .tar.gz archive or an http(s) URL, and enables the selected policies. */
+export async function toolPolicyPackAdd(source: string, options: PackAddOptions, ctx: ToolPolicyContext): Promise<number> {
+  const out = printerOf(ctx);
+  try {
+    const result = (await addPack({
+      source,
+      cwd: ctx.cwd,
+      home: homeOf(ctx),
+      all: options.all === true,
+      policies: options.policies ?? [],
+      categories: options.categories ?? [],
+    })) as { name: string; enabled: string[] };
+    out(`added pack ${result.name}; enabled: ${result.enabled.join(", ") || "none"}`);
+    return 0;
+  } catch (error) {
+    out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+/** Prints the manifest of a pack and whether its checksums hold. No policy file is loaded. */
+export async function toolPolicyPackShow(source: string, ctx: ToolPolicyContext): Promise<number> {
+  const out = printerOf(ctx);
+  try {
+    const pack = (await showPack({ source })) as {
+      name: string;
+      version: string;
+      minOmcVersion?: string;
+      checksums: string;
+      policies: PackPolicyInfo[];
+    };
+    out(`${pack.name} ${pack.version} (minOmcVersion ${pack.minOmcVersion ?? "none"}); checksums ${pack.checksums}`);
+    for (const policy of pack.policies) {
+      const safe = policy.safeUnattended ? "safeUnattended" : "not safeUnattended";
+      out(`  ${policy.name}  (${policy.category}; ${policy.tools.join(", ")}; ${safe}) ${policy.description}`);
+    }
+    return 0;
+  } catch (error) {
+    out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+/** Deletes an installed pack and disables its policies. */
+export function toolPolicyPackRemove(name: string, ctx: ToolPolicyContext): number {
+  const out = printerOf(ctx);
+  try {
+    removePack({ name, home: homeOf(ctx), cwd: ctx.cwd });
+    out(`removed pack ${name}`);
+    return 0;
+  } catch (error) {
+    out(`omc tool-policy: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+export interface ToolPolicyTestOptions extends ToolPolicyContext {
+  event?: string;
+  tool: string;
+  command?: string;
+  path?: string;
+  file?: string;
+  expect: string;
+}
+
+const DECISIONS = ["allow", "ask", "deny", "instruct"];
+
+/**
+ * Runs one call through the switch (a dry run: enforce mode, no log rows), or through one policy file when --file is given.
+ * Exits 0 when the decision is the expected one.
+ */
+export async function toolPolicyTest(options: ToolPolicyTestOptions): Promise<number> {
+  const out = printerOf(options);
+  const event = options.event ?? "PreToolUse";
+  if (event !== "PreToolUse") {
+    out(`omc tool-policy: only PreToolUse is tested, not ${event}`);
+    return 1;
+  }
+  if (!DECISIONS.includes(options.expect)) {
+    out("omc tool-policy: --expect must be allow, ask, deny or instruct");
+    return 1;
+  }
+  const toolInput = options.tool === "Bash" ? { command: options.command ?? "" } : { file_path: options.path ?? "" };
+  const call = { eventType: "PreToolUse", toolName: options.tool, toolInput, payload: {}, sessionId: "" };
+  const verdict = options.file
+    ? await testPolicyFile({ file: resolve(options.cwd, options.file), call, timeoutMs: policyTimeoutMs() })
+    : await evaluateToolPolicies({ toolName: options.tool, toolInput, cwd: options.cwd, home: homeOf(options), dryRun: true });
+  const decision: string = verdict?.decision ?? "allow";
+  const policy: string = verdict?.policy ?? "";
+  out(`decision: ${decision}${policy ? ` (policy ${policy})` : ""}`);
+  if (verdict?.reason) out(verdict.reason);
+  return decision === options.expect ? 0 : 1;
+}
+
+export interface ToolPolicyBacktestOptions extends ToolPolicyContext {
+  days?: number;
+  session?: string;
+}
+
+interface CatalogPolicy {
+  name: string;
+  tools: string[];
+  decide: (call: { toolName: string; toolInput: Record<string, unknown>; cwd: string; params: Record<string, unknown>; bash: unknown }) => {
+    decision: string;
+    reason: string;
+  };
+}
+
+/** The Bash calls in the transcript lines that a search matched: the session and the command of each. */
+function bashCallsOf(matches: Array<{ sourcePath: string; line: number; sessionId: string }>): Array<{ sessionId: string; timestamp: string; command: string }> {
+  const byFile = new Map<string, Map<number, string>>();
+  for (const match of matches) {
+    if (!match.sourcePath.endsWith(".jsonl")) continue;
+    const lines = byFile.get(match.sourcePath) ?? new Map<number, string>();
+    lines.set(match.line, match.sessionId);
+    byFile.set(match.sourcePath, lines);
+  }
+  const calls: Array<{ sessionId: string; timestamp: string; command: string }> = [];
+  for (const [path, lines] of byFile) {
+    const text = readFileSync(path, "utf8").split("\n");
+    for (const [lineNumber, matchSession] of lines) {
+      let entry: Record<string, unknown>;
+      try {
+        entry = JSON.parse(text[lineNumber - 1] ?? "") as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const content = (entry.message as { content?: unknown } | undefined)?.content;
+      if (!Array.isArray(content)) continue;
+      for (const block of content as Array<Record<string, unknown>>) {
+        const command = (block.input as { command?: unknown } | undefined)?.command;
+        if (block.type !== "tool_use" || block.name !== "Bash" || typeof command !== "string") continue;
+        calls.push({
+          sessionId: typeof entry.sessionId === "string" ? entry.sessionId : matchSession,
+          timestamp: typeof entry.timestamp === "string" ? entry.timestamp : "-",
+          command,
+        });
+      }
+    }
+  }
+  return calls;
+}
+
+/**
+ * Replays one policy on the Bash calls of the local transcripts from the last --days days (or one session), and prints each call
+ * the policy refuses or asks about. The policy is a catalog name, or a policy file (a path ending in .mjs, run without trust). The
+ * transcripts are found by the session history search.
+ */
+export async function toolPolicyBacktest(name: string, options: ToolPolicyBacktestOptions): Promise<number> {
+  const out = printerOf(options);
+  const isFile = name.endsWith(".mjs");
+  const policy = isFile ? undefined : (POLICIES as CatalogPolicy[]).find((item) => item.name === name);
+  if (!isFile && !policy) {
+    out(`omc tool-policy: unknown policy ${name}`);
+    return 1;
+  }
+  if (policy && !policy.tools.includes("Bash")) {
+    out(`omc tool-policy: backtest replays Bash calls; ${name} covers ${policy.tools.join(", ")}`);
+    return 1;
+  }
+  const report = await searchSessionHistory({
+    query: "Bash",
+    limit: 100000,
+    since: `${options.days ?? 7}d`,
+    sessionId: options.session,
+  });
+  const calls = bashCallsOf(report.results);
+  let hits = 0;
+  for (const call of calls) {
+    const result = policy
+      ? policy.decide({ toolName: "Bash", toolInput: { command: call.command }, cwd: options.cwd, params: {}, bash: bashPipelines(call.command) })
+      : await testPolicyFile({
+          file: resolve(options.cwd, name),
+          call: { eventType: "PreToolUse", toolName: "Bash", toolInput: { command: call.command }, payload: {}, sessionId: call.sessionId },
+          timeoutMs: policyTimeoutMs(),
+        });
+    if (result.decision === "allow") continue;
+    hits += 1;
+    out(`${call.timestamp} ${call.sessionId} ${result.decision}: ${String(maskArgv(call.command)).slice(0, 200)}`);
+  }
+  out(`${hits} hit(s) in ${calls.length} Bash call(s)`);
+  return 0;
+}
+
 /** Prints the switch: its files, the mode, the enabled policies, and the number of logged hits. */
 export async function toolPolicyStatus(ctx: ToolPolicyContext): Promise<number> {
   const out = printerOf(ctx);
@@ -81,6 +297,8 @@ export async function toolPolicyStatus(ctx: ToolPolicyContext): Promise<number> 
   }
   out(`mode: ${config.mode}`);
   out(`enabled: ${[...config.enabled].join(", ") || "none"}`);
+  out(`OMC_TOOL_POLICY_TIMEOUT_MS: ${process.env.OMC_TOOL_POLICY_TIMEOUT_MS ?? "unset (3000 ms)"}`);
+  out(`OMC_TOOL_POLICY_NO_DOWNLOAD: ${process.env.OMC_TOOL_POLICY_NO_DOWNLOAD ?? "unset"}`);
   const summary = summarizeToolPolicyLog(await stateDirOf(ctx.cwd));
   out(`logged hits: ${summary.rows}`);
   return 0;
