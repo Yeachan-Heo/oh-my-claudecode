@@ -22,6 +22,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_AGENT_ID",
+      "class": "public"
+    },
+    {
       "name": "OMC_AGENT_RESULT",
       "class": "public"
     },
@@ -111,6 +115,10 @@
     },
     {
       "name": "OMC_CODEX_DEFAULT_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COMPRESS_STATS",
       "class": "public"
     },
     {

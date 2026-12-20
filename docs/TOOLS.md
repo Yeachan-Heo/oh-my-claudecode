@@ -888,7 +888,7 @@ agent_result(id="<agent_id>", structured=true)
 
 ## Output Index
 
-Search and read the outputs kept from compressed tool results. Registered only when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts; the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) ends with a marker that names the `sha` to read with `output_fetch`.
+Search and read the outputs kept from compressed tool results. Registered only when `OMC_OUTPUT_INDEX=1` is set when the MCP server starts, or by the [compress group](#compress-on-request), which registers `output_fetch` alone; the index is the `output` index (`<state root>/state/fts/output.db`), kept for 7 days. A compressed tool result (`OMC_COMPRESS_OUTPUT`) ends with a marker that names the `sha` to read with `output_fetch`.
 
 ### Tools
 
@@ -924,6 +924,30 @@ Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000
 ```
 recall_search(query="blue green deploy")
 recall_search(query="blue green deploy", scopes=["wiki"])
+```
+
+---
+
+## Compress on Request
+
+Compress a file of the project, or a text, on the model's request, and read the original back. Registered with `OMC_ENABLE_TOOLS=compress` (see [Enabling Tool Groups](#enabling-tool-groups)). The cut is the one of compressed tool results (`OMC_COMPRESS_OUTPUT`): a log, search result, diff or JSON document is cut, and a text that the cut does not shrink by 20% and 1 KiB is not returned. The masked original is kept in the `output` index for 7 days and in `<state root>/state/compress/<session>/<sha12>.txt`. Each call appends a row to `<state root>/state/compress/savings.jsonl` (30 days), which `ctx_stats` sums.
+
+### Tools
+
+#### `ctx_compress`
+
+Compresses `path` (a file of the project, read by the server, so its text does not pass through the model) or `content` (a text); give exactly one. The reply holds the compressed text, `hash` (12 characters), the token estimates (4 bytes per token; no tokenizer runs), the savings in percent, and the call `output_fetch {sha: <hash>}` that reads the original. A file outside the project is refused.
+
+```
+ctx_compress(path="logs/app.log")
+```
+
+#### `ctx_stats`
+
+Sums of `ctx_compress`: compressions and bytes before and after, for the session (`scope="session"`, the default) or for every session in the savings log (`scope="all"`). The rows of a subagent are shown apart per agent. `OMC_AGENT_ID` names the agent in those rows; OMC does not set it, so rows have no agent unless the launcher sets it. `OMC_COMPRESS_STATS=off` hides this tool; `output_fetch` stays.
+
+```
+ctx_stats(scope="all")
 ```
 
 ---
@@ -1080,6 +1104,7 @@ While a group is enabled, the server sends one instructions line for it.
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `memory-directives` | `project_memory_remove_directive` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
+| `compress` | `ctx_compress`, `ctx_stats`, `output_fetch` (unless `OMC_OUTPUT_INDEX=1` already registers it) |
 
 ### Binary analysis (`binary`)
 
@@ -1156,6 +1181,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
 | `output` | `output_search`, `output_fetch` |
 | `recall` | `recall_search` |
+| `compress` | `ctx_compress`, `ctx_stats`, and `output_fetch` when the group registers it |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |

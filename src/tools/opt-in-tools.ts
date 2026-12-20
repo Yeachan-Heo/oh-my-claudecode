@@ -13,6 +13,8 @@ import { binaryTools } from './binary/tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
+import { ctxCompressTool, ctxStatsTool } from './compress-tools.js';
+import { outputFetchTool } from './output-tools.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -34,6 +36,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a project memory directive by id.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
+  [TOOL_CATEGORIES.COMPRESS]: 'compress: ctx_compress cuts a file or text on request; output_fetch reads the original back by its hash.',
 };
 
 /**
@@ -53,6 +56,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.COMPRESS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? compressGroupTools(env) : []),
   ];
 }
 
@@ -60,6 +65,15 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
 function groupOn(group: string, env: OptInEnv = process.env): boolean {
   if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
   return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
+}
+
+// The compress group: ctx_compress, ctx_stats (left out by OMC_COMPRESS_STATS=off) and output_fetch, which reads the originals back
+// by their hash. output_fetch keeps the output category, and it is left out when OMC_OUTPUT_INDEX=1 already registers it.
+function compressGroupTools(env: NodeJS.ProcessEnv): ToolDef[] {
+  return [
+    ...tagCategory([ctxCompressTool, ...(env.OMC_COMPRESS_STATS === 'off' ? [] : [ctxStatsTool])], TOOL_CATEGORIES.COMPRESS),
+    ...(env.OMC_OUTPUT_INDEX === '1' ? [] : tagCategory([outputFetchTool], TOOL_CATEGORIES.OUTPUT)),
+  ] as unknown as ToolDef[];
 }
 
 /**
