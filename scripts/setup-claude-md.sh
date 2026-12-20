@@ -86,16 +86,22 @@ resolve_active_plugin_root() {
       echo "ERROR: Doctor plugin root is not a complete OMC plugin install: ${doctor_root}; refusing setup." >&2
       return 1
     fi
-    local doctor_root_normalized cache_root_normalized
+    local doctor_root_normalized cache_root_normalized doctor_root_slashes managed=0
     doctor_root_normalized="$(normalize_plugin_root "$doctor_root")"
     cache_root_normalized="$(normalize_plugin_root "${config_dir}/plugins/cache/omc/oh-my-claudecode")"
     case "${doctor_root_normalized}/" in
-      "${cache_root_normalized}/"*) ;;
-      *)
-        printf '%s\n' "$doctor_root_normalized"
-        return 0
-        ;;
+      "${cache_root_normalized}/"*) managed=1 ;;
     esac
+    # Match the doctor's lexicallyManaged fallback: a root whose text ends at a
+    # semver under any profile's omc plugin cache is managed even after a profile move.
+    doctor_root_slashes="$(printf '%s' "$doctor_root_normalized" | tr '\\' '/')"
+    if printf '%s\n' "$doctor_root_slashes" | grep -Eq '/plugins/cache/omc/oh-my-claudecode/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+      managed=1
+    fi
+    if [ "$managed" -eq 0 ]; then
+      printf '%s\n' "$doctor_root_normalized"
+      return 0
+    fi
   fi
   installed_plugins="${config_dir}/plugins/installed_plugins.json"
   cache_base="$(dirname "$SCRIPT_PLUGIN_ROOT")"

@@ -1829,6 +1829,41 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     expect(installed).not.toContain('9.9.8');
   });
 
+  it('keeps a cached doctor root managed across a profile change and repairs with the registered version', () => {
+    const fixture = createIssue3743Fixture();
+    const oldRoot = join(fixture.root, 'old-home', '.claude', 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.9.8');
+    const canonicalOld = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.8 -->\n# Old profile cache\n<!-- OMC:END -->\n`;
+    mkdirSync(join(oldRoot, 'docs'), { recursive: true });
+    installSetupSurface(oldRoot);
+    writeFileSync(join(oldRoot, 'docs', 'CLAUDE.md'), canonicalOld);
+    buildCoordinatorFixture(oldRoot, canonicalOld, '9.9.8');
+
+    const newRoot = join(fixture.cacheBase, '9.9.10');
+    const canonicalNew = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.10 -->\n# New profile cache\n<!-- OMC:END -->\n`;
+    mkdirSync(join(newRoot, 'docs'), { recursive: true });
+    installSetupSurface(newRoot);
+    writeFileSync(join(newRoot, 'docs', 'CLAUDE.md'), canonicalNew);
+    buildCoordinatorFixture(newRoot, canonicalNew, '9.9.10');
+    writeInstalledPlugins(fixture.homeRoot, newRoot);
+
+    const result = spawnSync('bash', [join(oldRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+      cwd: fixture.projectRoot,
+      env: {
+        ...process.env,
+        HOME: fixture.homeRoot,
+        CLAUDE_CONFIG_DIR: join(fixture.homeRoot, '.claude'),
+        OMC_SETUP_DOCTOR_ROOT: oldRoot,
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(result.status).toBe(0);
+    const installed = readFileSync(join(fixture.homeRoot, '.claude', 'CLAUDE.md'), 'utf-8');
+    expect(installed).toContain('9.9.10');
+    expect(installed).not.toContain('9.9.8');
+  });
+
   it('keeps every node -e program in the setup script newline-free', () => {
     const source = readFileSync(SETUP_SCRIPT, 'utf-8');
     // Extract each `node -e` invocation argument from the script source and
