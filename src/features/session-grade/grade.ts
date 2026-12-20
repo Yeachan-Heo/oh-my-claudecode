@@ -119,7 +119,13 @@ export async function gradeWithGraders(
     return { sessionId, status: 'unchanged', passed: stored.passed, graders: stored.results };
   }
 
-  const results = runGraders(graders, transcript);
+  let results: GraderOutcome[];
+  try {
+    results = runGraders(graders, transcript);
+  } catch (error) {
+    // A grader that could not run leaves no record: the session stays ungraded and the next run tries again.
+    return { sessionId, status: 'unreadable', message: messageOf(error) };
+  }
   const passed = results.every((result) => result.passed);
   writeGradeRecord(gradesDir, {
     ...record,

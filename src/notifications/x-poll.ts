@@ -114,7 +114,9 @@ function runAgent(options: XPollOptions, state: XPollState, authorId: string, pr
   const sessionId = known ?? randomUUID();
   state.sessions[authorId] = sessionId;
   const sessionArgs = known === undefined ? ["--session-id", sessionId] : ["--resume", sessionId];
-  const toolArgs = guest ? ["--allowedTools", "Read,Grep,Glob"] : [];
+  // A guest's prompt is a stranger's tweet: the run gets no tools at all, so it can only answer in text.
+  // (--allowedTools would only skip the permission prompt for these tools, and would leave the owner's settings in place.)
+  const toolArgs = guest ? ["--tools", ""] : [];
   const cwd = guest ? mkdtempSync(join(tmpdir(), "omc-x-guest-")) : options.ownerCwd;
 
   return new Promise((resolve) => {

@@ -5,14 +5,20 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { hardenWindowsExeSearch } from './windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const GIT = { maxBuffer: 64 * 1024 * 1024, timeout: 30_000, windowsHide: true, encoding: 'utf8' };
+// The turn commit runs the user's git hooks, which can take a while. It must end before the Stop hook's own timeout
+// (hooks/hooks.json, 10 s), so the failure cleanup (unstage) and the notice still run.
+export const COMMIT_TIMEOUT_MS = 8_000;
 const OMC_STATE_EXCLUDE = ':(exclude,glob)**/.omc/**';
 const SUBJECT_CHARS = 60;
 export const SAVE_SUBJECT = 'chore(omc): save uncommitted changes';
 
-function git(cwd, args, input) {
-  return execFileSync('git', args, { ...GIT, cwd, input });
+function git(cwd, args, input, timeout = GIT.timeout) {
+  return execFileSync('git', args, { ...GIT, timeout, cwd, input });
 }
 
 /** Toplevel of the repository of a directory, or null outside git. */
@@ -64,7 +70,7 @@ function commitMessage(subject, paths, trailers = []) {
 function commitPaths(root, paths, message) {
   git(root, ['add', '-A', '--', ...paths]);
   if (git(root, ['diff', '--cached', '--name-only', '--', ...paths]).trim() === '') return false;
-  git(root, ['commit', '-q', '-o', '-F', '-', '--', ...paths], message);
+  git(root, ['commit', '-q', '-o', '-F', '-', '--', ...paths], message, COMMIT_TIMEOUT_MS);
   return true;
 }
 

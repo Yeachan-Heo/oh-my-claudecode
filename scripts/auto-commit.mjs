@@ -4,7 +4,10 @@
 
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { join } from 'node:path';
+
+hardenWindowsExeSearch();
 
 const CONTINUE = { continue: true, suppressOutput: true };
 

@@ -212,7 +212,8 @@ function llmPrompt(criterion: string, source: GradeSource): string {
   ].join('\n\n');
 }
 
-// One vote of the advisor: `omc ask claude --print` runs this script, read-only. A failed run is not a PASS.
+// One vote of the advisor: `omc ask claude --print` runs this script, read-only. A run that fails did not vote: it throws,
+// so no grade is stored for it (a stored failure would answer every later run of the same transcript).
 function llmVote(prompt: string): boolean {
   const child = spawnSync(process.execPath, [resolveAskAdvisorScriptPath(), '--read-only', 'claude', prompt], {
     encoding: 'utf-8',
@@ -220,7 +221,9 @@ function llmVote(prompt: string): boolean {
     windowsHide: true,
     timeout: ADVISOR_TIMEOUT_MS,
   });
-  if (child.error || child.status !== 0) return false;
+  if (child.error || child.status !== 0) {
+    throw new Error(`advisor run for the llm grader failed: ${child.error?.message ?? `exit ${child.status}`}`);
+  }
   return /^\s*PASS\b/i.test(child.stdout);
 }
 

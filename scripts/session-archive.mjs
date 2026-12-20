@@ -9,6 +9,10 @@
  * removed. The switch and the retention rule live in dist/features/session-archive/hook.js.
  */
 
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
+
 async function main() {
   const { runSessionArchiveHook } = await import('../dist/features/session-archive/hook.js');
   const result = runSessionArchiveHook();
