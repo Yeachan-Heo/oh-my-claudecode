@@ -162,7 +162,8 @@ def load_config(path):
         fail(f'cannot read configuration {path}: {e!r}')
     if not isinstance(cfg, dict):
         fail(f'configuration {path} is not a JSON object')
-    return {key: fs_text(value) for key, value in cfg.items()}
+    path_keys = {'pause_file', 'usage_cache', 'state_file', 'log_file', 'settings_file', 'hook_log_file', 'pause_command'}
+    return {key: fs_text(value) if key in path_keys else value for key, value in cfg.items()}
 
 
 CFG = load_config(A.config)
@@ -1725,13 +1726,13 @@ def literal_parameter_variants(piece, assigned, operators=True):
         return [piece]
 
 
-def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=(), full=True):
+def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=(), expand_globs=True, expand_operators=True):
     """Keep literal candidates outside the word that interrupted the scan, with bounded brace expansion of the literal pieces and
     normalization of `~` and known variables as word_files does. `cwd`: the directories that a cd of the command names, where a bare
     word or a relative path is looked up as a file too (an operand of a program, `python audit.py` or `python ./audit.py` after
     `cd DIR`, and a drive-relative `C:audit.py` against the cwd of its drive). Tokens in `exclude` (the generated words of an entry) are
-    not recovered as programs of another hook. `full=False` (a ScanIncomplete other than LocaleQuote) keeps patterns literal and only
-    fills plain parameters, so an unread refusal is not turned into a collision by guessing what the shell would expand."""
+    not recovered as programs of another hook. `expand_globs=False` and `expand_operators=False` keep an unread refusal from being
+    turned into a collision by guessing shell pattern or trimming semantics; plain known parameters and paths still recover."""
     tokens = []
     excluded = set(exclude)
 
@@ -1771,14 +1772,32 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         if items:
             assigned[name] = [own_value(name, v) for v in items]
     pieces = []
+    seen_pieces = set()
+    literal_paths = set()
+    param_budget = MAX_COMMAND_PROGRAMS
     for token in tokens:
         for piece in literal_pieces(token):
-            pieces.append(piece)
-            if '$' in piece:
-                for variant in literal_parameter_variants(piece, assigned, full):
-                    if variant != piece:
+            if piece not in seen_pieces:
+                seen_pieces.add(piece)
+                pieces.append(piece)
+                literal_paths.add(piece)
+            if '$' in piece and param_budget > 0:
+                for variant in literal_parameter_variants(piece, assigned, expand_operators):
+                    if param_budget <= 0:
+                        break
+                    if variant != piece and variant not in seen_pieces:
+                        seen_pieces.add(variant)
                         pieces.append(variant)
-                        pieces.extend(variant.split())
+                        param_budget -= 1
+                    if variant == piece or param_budget <= 0:
+                        continue
+                    for word in variant.split():
+                        if word not in seen_pieces:
+                            seen_pieces.add(word)
+                            pieces.append(word)
+                            param_budget -= 1
+                            if param_budget <= 0:
+                                break
         name, equals, value = token.partition('=')
         if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
             try:
@@ -1805,13 +1824,15 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 break
             seen.add(variant)
             expanded.append(variant)
+            if piece in literal_paths:
+                literal_paths.add(variant)
             brace_budget -= 1
-    words = dict.fromkeys(expanded)
+    words = list(dict.fromkeys([w for w in expanded if w in literal_paths] + [w for w in expanded if w not in literal_paths]))
 
     def glob_paths(path):
         """The path and, when it is a shell pattern, the existing files that glob.iglob expands it to, bounded as word_files bounds one."""
         yield path
-        if not full or not any(c in path for c in '*?['):
+        if not expand_globs or not any(c in path for c in '*?['):
             return
         try:
             yield from itertools.islice(glob.iglob(path), MAX_COMMAND_PROGRAMS + 1)
@@ -1935,7 +1956,8 @@ def registered_runtime_files():
                     words = []
                     found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
                     if os.name == 'nt':
-                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), cwd=e.cwd, exclude=handler_exclude, full=False)]
+                        expand_globs = 'too many files to scan' not in str(e) and not any(m in handler['command'] for m in GLOB_MODES) and not any(s in handler['command'] for s in EXTGLOB_STARTS)
+                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), cwd=e.cwd, exclude=handler_exclude, expand_globs=expand_globs, expand_operators=False)]
                 found += [(ENTRY_FILE, t) for t in words]
                 if marked and id(handler) not in recorded_handlers:   # also where the command is not read to its end: its hook, interpreter and log stay protected
                     recorded_handlers.add(id(handler))
@@ -1986,7 +2008,8 @@ def registered_runtime_files():
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
                 if os.name == 'nt':
-                    found.extend(windows_literal_entries(scan_text, env, recovered, cwd=e.cwd, full=False))
+                    expand_globs = 'too many files to scan' not in str(e) and not any(m in command for m in GLOB_MODES) and not any(s in command for s in EXTGLOB_STARTS)
+                    found.extend(windows_literal_entries(scan_text, env, recovered, cwd=e.cwd, expand_globs=expand_globs, expand_operators=False))
             except Exception:
                 continue   # one command that cannot be read must not hide the others
     except Exception as e:

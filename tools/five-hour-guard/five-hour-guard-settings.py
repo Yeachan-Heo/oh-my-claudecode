@@ -75,7 +75,8 @@ if A.config:
             CFG = json.load(f)
         if not isinstance(CFG, dict):
             raise ValueError('not a JSON object')
-        CFG = {key: fs_text(value) for key, value in CFG.items()}
+        path_keys = {'pause_file', 'usage_cache', 'state_file', 'log_file', 'settings_file', 'hook_log_file', 'pause_command'}
+        CFG = {key: fs_text(value) if key in path_keys else value for key, value in CFG.items()}
     except Exception as e:
         fail(f'cannot read configuration {A.config}: {e!r}')
 

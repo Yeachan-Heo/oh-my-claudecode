@@ -2878,6 +2878,74 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(r.stderr, 'pause_command loaded').not.toMatch(/pause_command|Traceback/);
   });
 
+  it('recovers globbed Windows script paths when a /tmp operand makes the scan incomplete and refuses to append to the empty log_file', () => {
+    const f = fixture('incomplete-glob-recovery');
+    const script = join(f.dir, 'audit.py');
+    writeFileSync(script, '', 'utf8');
+    const winDir = f.dir.replace(/\\/g, '/');
+    const command = `C:/Python/python.exe ${winDir}/audit*.py /tmp`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, state_file: f.state, log_file: script }), 'utf8');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name = "nt"',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(settings), "audit.py")))',
+      'assert any(role == guard["OTHER_PROGRAM"] and os.path.normcase(os.path.realpath(p)) == expected for role, p in files), files',
+      'assert guard["log_is_program"]()',
+      'guard["log"]("must not be appended")',
+      'assert open(os.path.join(os.path.dirname(settings), "audit.py"), encoding="utf-8").read() == ""',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
+  });
+
+  it.skipIf(IS_WINDOWS)('exclude prefixes keep Unicode when path values are normalized under a non-UTF-8 locale', async () => {
+    const f = fixture('exclude-unicode', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, exclude: ['\u00e9'] }), 'utf8');
+    const r = spawnSync(PYBIN, ['-X', 'utf8=0', '-I', GUARD, '--config', f.cfg, '--once'], { encoding: 'utf8', env: { ...ENV, LC_ALL: 'C' }, timeout: 60000 });
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+    expect(readJson(f.pause).exclude).toEqual(['\u00e9']);
+    expect(await hookPasses(f, '\u00e9-session'), 'the excluded Unicode session passes').toBe(true);
+  });
+
+  it('bounds intermediate parameter recovery variants while keeping a trailing Windows script path', () => {
+    const f = fixture('bounded-parameter-recovery');
+    const assignments = Array.from({ length: 600 }, (_, i) => `P=C:/hooks/v${i}`).join(' ');
+    const operands = Array.from({ length: 600 }, (_, i) => `$P/s${i}.py`).join(' ');
+    const command = `C:/Python/python.exe /tmp ${assignments} ${operands} C:/hooks/audit.py`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'real = guard["literal_parameter_variants"]',
+      'calls = [0]',
+      'def counted(piece, assigned, operators=True):',
+      '    calls[0] += 1',
+      '    return real(piece, assigned, operators)',
+      'guard["windows_literal_entries"].__globals__["literal_parameter_variants"] = counted',
+      'files = scan()',
+      'assert calls[0] < 20, calls',
+      'paths = [p for role, p in files if role == guard["OTHER_PROGRAM"]]',
+      'assert len(paths) <= guard["MAX_COMMAND_PROGRAMS"], len(paths)',
+      'assert any(ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for p in paths), paths[:10]',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('retains unread records and the Windows interpreter after an unresolved gettext retry', () => {
     const f = fixture('gettext-retry');
     const result = runPyCode([
