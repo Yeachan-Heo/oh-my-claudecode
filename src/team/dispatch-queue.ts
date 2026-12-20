@@ -111,9 +111,12 @@ export function isTeamWideDispatchFailure(error: unknown): boolean {
   return error instanceof DispatchLockTimeoutError || error instanceof DispatchStoreInvalidError;
 }
 
-/** Rows this version cannot normalize are carried verbatim so a rewrite never drops them. */
+/**
+ * Rows read from disk keep their stored form in `raw`, so a rewrite changes only the rows it modifies.
+ * Rows this version cannot normalize are carried verbatim so a rewrite never drops them.
+ */
 type DispatchStoreEntry =
-  | { kind: 'request'; request: TeamDispatchRequest }
+  | { kind: 'request'; request: TeamDispatchRequest; raw?: unknown }
   | { kind: 'unrecognized'; raw: unknown };
 
 type DispatchStoreRead =
@@ -275,7 +278,7 @@ async function readDispatchStore(teamName: string, cwd: string): Promise<Dispatc
     kind: 'ok',
     entries: parsed.map((raw: unknown): DispatchStoreEntry => {
       const request = isPlainRecord(raw) ? normalizeDispatchRequest(teamName, raw as Partial<TeamDispatchRequest>) : null;
-      return request ? { kind: 'request', request } : { kind: 'unrecognized', raw };
+      return request ? { kind: 'request', request, raw } : { kind: 'unrecognized', raw };
     }),
   };
 }
@@ -300,7 +303,7 @@ async function readDispatchStoreForWrite(teamName: string, cwd: string): Promise
 async function writeDispatchStore(teamName: string, entries: DispatchStoreEntry[], cwd: string): Promise<void> {
   const path = absPath(cwd, TeamPaths.dispatchRequests(teamName));
   ensureDirWithMode(dirname(path));
-  atomicWriteJson(path, entries.map((entry) => (entry.kind === 'request' ? entry.request : entry.raw)));
+  atomicWriteJson(path, entries.map((entry) => (entry.kind === 'request' ? (entry.raw ?? entry.request) : entry.raw)));
 }
 
 // ── Normalization ──────────────────────────────────────────────────────────
@@ -581,10 +584,21 @@ export async function enqueueDispatchRequest(
     throw new Error('mailbox dispatch requests require message_id');
   }
   validateWorkerName(requestInput.to_worker);
+  if (requestInput.worker_index !== undefined && !isStrictNonNegativeInteger(requestInput.worker_index)) {
+    throw new Error(`Invalid dispatch worker_index: ${String(requestInput.worker_index)}`);
+  }
+  // Text is stored trimmed: the strict reader rejects untrimmed text and would then refuse the whole team's store.
+  const input: TeamDispatchRequestInput = {
+    ...requestInput,
+    trigger_message: requestInput.trigger_message.trim(),
+    message_id: requestInput.message_id?.trim(),
+    pane_id: requestInput.pane_id?.trim(),
+    inbox_correlation_key: requestInput.inbox_correlation_key?.trim(),
+  };
 
   return await withDispatchLock(teamName, cwd, async () => {
     const entries = await readDispatchStoreForWrite(teamName, cwd);
-    const existing = requestsOf(entries).find((req) => equivalentPendingDispatch(req, requestInput));
+    const existing = requestsOf(entries).find((req) => equivalentPendingDispatch(req, input));
     if (existing) return { request: existing, deduped: true };
 
     const nowIso = new Date().toISOString();
@@ -592,7 +606,7 @@ export async function enqueueDispatchRequest(
       teamName,
       {
         request_id: randomUUID(),
-        ...requestInput,
+        ...input,
         status: 'pending',
         attempt_count: 0,
         created_at: nowIso,
@@ -646,6 +660,7 @@ export async function transitionDispatchRequest(
     if (entry?.kind !== 'request') return null;
 
     const existing = entry.request;
+    if (!canTransitionDispatchStatus(from, to)) return null;
     if (existing.status !== from && existing.status !== to) return null;
     if (!canTransitionDispatchStatus(existing.status, to)) return null;
 
@@ -664,9 +679,9 @@ export async function transitionDispatchRequest(
       attempt_count: Math.max(0, nextAttemptCount),
       updated_at: nowIso,
     };
-    if (to === 'notified') next.notified_at = patch.notified_at ?? nowIso;
-    if (to === 'delivered') next.delivered_at = patch.delivered_at ?? nowIso;
-    if (to === 'failed') next.failed_at = patch.failed_at ?? nowIso;
+    if (to === 'notified') next.notified_at = patch.notified_at ?? existing.notified_at ?? nowIso;
+    if (to === 'delivered') next.delivered_at = patch.delivered_at ?? existing.delivered_at ?? nowIso;
+    if (to === 'failed') next.failed_at = patch.failed_at ?? existing.failed_at ?? nowIso;
 
     entries[index] = { kind: 'request', request: next };
     await writeDispatchStore(teamName, entries, cwd);
