@@ -51,3 +51,44 @@ describe('comment-checker filters: markers are still skipped', () => {
     expect(result.hasComments).toBe(false);
   });
 });
+
+describe('comment-checker filters: directives after a second delimiter or on a later line are skipped', () => {
+  it('skips a noqa directive after a second # on the same line', () => {
+    const result = checkForComments('a.py', 'x = f()  # legacy call  # noqa: E501\n');
+    expect(result.hasComments).toBe(false);
+  });
+
+  it('skips an eslint directive on a later line of a block comment', () => {
+    const result = checkForComments('a.ts', `/*\n * eslint-disable no-console\n */\n${CODE}`);
+    expect(result.hasComments).toBe(false);
+  });
+});
+
+describe('comment-checker filters: markers in other comment syntaxes are skipped', () => {
+  it('skips a Python BDD comment that starts with # given', () => {
+    const result = checkForComments('a.py', '# given a user\nx = 1\n');
+    expect(result.hasComments).toBe(false);
+  });
+
+  it('skips a block comment directive', () => {
+    const result = checkForComments('a.ts', `/* eslint-disable */\n${CODE}`);
+    expect(result.hasComments).toBe(false);
+  });
+
+  it('skips a TODO marker with an @ prefix', () => {
+    const result = checkForComments('a.ts', `// @todo: fix this\n${CODE}`);
+    expect(result.hasComments).toBe(false);
+  });
+});
+
+describe('comment-checker filters: region and NOTE match whole words', () => {
+  it('flags a comment that starts with a word that only begins like region', () => {
+    const result = checkForComments('a.ts', `// regional settings\n${CODE}`);
+    expect(result.hasComments).toBe(true);
+  });
+
+  it('flags a comment that starts with a word that only begins like NOTE', () => {
+    const result = checkForComments('a.ts', `// Notes for later\n${CODE}`);
+    expect(result.hasComments).toBe(true);
+  });
+});
