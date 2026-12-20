@@ -12,6 +12,7 @@ const COMMAND = 'git push origin dev';
 let tmp = '';
 let project = '';
 let previousConfigDir: string | undefined;
+let previousClaudeCode: string | undefined;
 
 beforeEach(() => {
   tmp = realpathSync(mkdtempSync(join(tmpdir(), 'consent-cli-')));
@@ -19,11 +20,15 @@ beforeEach(() => {
   mkdirSync(project, { recursive: true });
   previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = join(tmp, 'claude');
+  previousClaudeCode = process.env.CLAUDECODE;
+  delete process.env.CLAUDECODE;
 });
 
 afterEach(() => {
   if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
   else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+  if (previousClaudeCode === undefined) delete process.env.CLAUDECODE;
+  else process.env.CLAUDECODE = previousClaudeCode;
   rmSync(tmp, { recursive: true, force: true });
 });
 
