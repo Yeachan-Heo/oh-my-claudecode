@@ -213,11 +213,27 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     if (!isHorizontalBlank(ch)) top.leadingSpace = false;
     if (top.quote === 'glob') {
       out += ch;
+      if (top.globQuote === 'single') {
+        if (ch === "'") top.globQuote = null;
+        continue;
+      }
+      if (top.globQuote === 'double') {
+        if (ch === '\\' && shell === 'Bash' && i + 1 < command.length) {
+          out += command[++i];
+        } else if (ch === '"') {
+          top.globQuote = null;
+        }
+        continue;
+      }
       if (ch === '\\' && shell === 'Bash' && i + 1 < command.length) {
         out += command[++i];
         continue;
       }
-      if (ch === '(') {
+      if (ch === "'") {
+        top.globQuote = 'single';
+      } else if (ch === '"') {
+        top.globQuote = 'double';
+      } else if (ch === '(') {
         top.depth++;
       } else if (ch === ')') {
         top.depth--;
@@ -226,6 +242,37 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           wordStart = false;
           afterListOperator = false;
         }
+      }
+      continue;
+    }
+    if (top.quote === 'regex') {
+      if (ch === ']' && command[i + 1] === ']' && !top.regexQuote) {
+        out += (top.buf ?? '').replace(/^[ \t]+|[ \t]+$/g, '');
+        out += ']]';
+        i++;
+        stack.pop();
+        wordStart = false;
+        afterListOperator = false;
+      } else if (top.regexQuote === 'single') {
+        top.buf += ch;
+        if (ch === "'") top.regexQuote = null;
+      } else if (top.regexQuote === 'double') {
+        top.buf += ch;
+        if (ch === '\\' && i + 1 < command.length) {
+          top.buf += command[++i];
+        } else if (ch === '"') {
+          top.regexQuote = null;
+        }
+      } else if (ch === '\\' && i + 1 < command.length) {
+        top.buf += ch + command[++i];
+      } else if (ch === "'") {
+        top.regexQuote = 'single';
+        top.buf += ch;
+      } else if (ch === '"') {
+        top.regexQuote = 'double';
+        top.buf += ch;
+      } else {
+        top.buf += ch;
       }
       continue;
     }
@@ -467,7 +514,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         && /[?*+@!]/.test(command[i - 1]) && !isEscapedIndex(i - 1)) {
         flushSpace();
         out += ch;
-        stack.push({ quote: 'glob', depth: 1 });
+        stack.push({ quote: 'glob', depth: 1, globQuote: null });
         wordStart = false;
         continue;
       }
@@ -511,6 +558,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     } else if (ch === '\r' && shell !== 'PowerShell') {
       flushSpace();
       out += ch; // an unescaped CR in Bash is word data, not a line break
+      wordStart = false;
+      afterListOperator = false;
+    } else if (shell === 'Bash' && ch === '=' && command[i + 1] === '~') {
+      flushSpace();
+      out += '=~';
+      i++;
+      stack.push({ quote: 'regex', buf: '', regexQuote: null });
       wordStart = false;
       afterListOperator = false;
     } else if (ch === '\n' || (shell === 'PowerShell' && ch === '\r' && command[i + 1] === '\n')) {

@@ -190,9 +190,21 @@ describe('errorSeriesKey', () => {
     expect(exit(array)).toBe(exit('a=( /__omc_missing__ ); test -f "${a[0]}"'));
     expect(exit('a=(x  y)')).toBe(exit('a=(x y)'));
     expect(exit('a=("a  b")')).not.toBe(exit('a=("a b")'));
-    const arrayGlob = 'a=(/__omc_missing__/@(a  b)); test -f "${a[0]}"';
+    const arrayGlob = 'a=(/__omc_missing__/@(a  b)); test -f "${a[0]}"'; 
     expect(exit(arrayGlob)).not.toBe(exit(arrayGlob.replace('@(a  b)', '@(a b)')));
     expect(exit(arrayGlob)).toBe(exit(arrayGlob.replace('a=(/', 'a=( /')));
+    const nestedArrayGlob = 'a=(@(a  b|@(c  d))); test -f /__omc_missing__';
+    expect(exit(nestedArrayGlob)).not.toBe(exit(nestedArrayGlob.replace('a  b', 'a b')));
+    expect(exit(nestedArrayGlob)).toBe(exit(nestedArrayGlob.replace('test -f', 'test  -f')));
+    const escapedArrayGlob = 'a=(@(a\\)  b)); test -f /__omc_missing__';
+    expect(exit(escapedArrayGlob)).not.toBe(exit(escapedArrayGlob.replace('a\\)  b', 'a\\) b')));
+    expect(exit(escapedArrayGlob)).toBe(exit(escapedArrayGlob.replace('test -f', 'test  -f')));
+    const quotedParenGlob = 'a=(@(")")); test -f /__omc_missing__';
+    expect(exit(quotedParenGlob)).toBe(exit(quotedParenGlob.replace('test -f', 'test  -f')));
+    // Spaces in Bash regex operands are data.
+    const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
+    expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
+    expect(exit(regex)).toBe(exit(regex.replace('=~ (', '=~   (')));
   });
 
   it('handles case pattern alternatives and newlines after in', () => {
@@ -265,6 +277,9 @@ describe('errorSeriesKey', () => {
     const paramBacktick = "x=${v:-`printf %s '/__omc_missing__}'`a  b}; test -f \"$x\"";
     expect(exit(paramBacktick)).not.toBe(exit(paramBacktick.replace('a  b', 'a b')));
     expect(exit(paramBacktick)).toBe(exit(paramBacktick.replace('; test', ';   test')));
+    const quotedParamBacktick = "x=${v:-\"`printf %s '/__omc_missing__}'`a  b\"}; test -f \"$x\"";
+    expect(exit(quotedParamBacktick)).not.toBe(exit(quotedParamBacktick.replace('a  b', 'a b')));
+    expect(exit(quotedParamBacktick)).toBe(exit(quotedParamBacktick.replace('; test', ';   test')));
     expect(exit("echo ${v:-'a  b'}")).not.toBe(exit("echo ${v:-'a b'}"));
     expect(exit('echo ${v:-"a  b"}')).not.toBe(exit('echo ${v:-"a b"}'));
     // Escaped quotes and braces inside the operand are retained, including at EOF.
