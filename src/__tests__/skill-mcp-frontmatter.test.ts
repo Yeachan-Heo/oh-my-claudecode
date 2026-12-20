@@ -25,10 +25,12 @@ describe('mcp-servers frontmatter of a skill', () => {
   }
 
   it('turns the one-line JSON value into mcpConfig, on every entry of the skill', () => {
-    const path = writeSkill(`mcp-servers: '{"docs":{"command":"npx","args":["-y","x"]}}'\n`);
+    const path = writeSkill(`aliases: [fx-old, fx-older]\nmcp-servers: '{"docs":{"command":"npx","args":["-y","x"]}}'\n`);
     const entries = loadSkillFromFile(path, 'fx');
-    expect(entries.length).toBeGreaterThan(0);
-    expect(entries[0].mcpConfig).toEqual({ docs: { type: 'stdio', command: 'npx', args: ['-y', 'x'] } });
+    expect(entries).toHaveLength(3);
+    for (const entry of entries) {
+      expect(entry.mcpConfig).toEqual({ docs: { type: 'stdio', command: 'npx', args: ['-y', 'x'] } });
+    }
   });
 
   it('keeps the skill loaded when the JSON is broken: mcpConfig is empty and a warning is logged', () => {
