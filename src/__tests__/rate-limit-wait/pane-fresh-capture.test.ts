@@ -155,14 +155,14 @@ describe('pane-fresh-capture', () => {
       expect(result).toBe('');
     });
 
-    it('does not call capture-pane when no new lines', () => {
+    it('captures the visible tail even when history_size is unchanged', () => {
       withStateFile({ [PANE_ID]: 100 });
-      vi.mocked(tmuxExec).mockReturnValueOnce('100\n');
+      vi.mocked(tmuxExec).mockReturnValueOnce('100\n').mockReturnValueOnce('');
 
       getNewPaneTail(PANE_ID, STATE_DIR, 15);
 
-      // Only the display-message call, no capture-pane
-      expect(tmuxExec).toHaveBeenCalledTimes(1);
+      // display-message plus capture-pane: viewport changes do not move history_size
+      expect(tmuxExec).toHaveBeenCalledTimes(2);
     });
 
     it('still updates the stored position even when stale', () => {
@@ -279,6 +279,79 @@ describe('pane-fresh-capture', () => {
       vi.mocked(tmuxExec).mockReturnValue('-1');
 
       expect(getPaneHistorySize('%3')).toBeNull();
+    });
+
+    it('rejects pane targets that are not pane IDs without calling tmux', () => {
+      for (const id of ['', '0', 'other-session:0.0']) {
+        expect(getPaneHistorySize(id)).toBeNull();
+      }
+      expect(tmuxExec).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('getNewPaneTail — fresh output that leaves history_size unchanged', () => {
+    // In-memory state file, so consecutive scans see what the previous scan saved.
+    let stateFile: string | undefined;
+
+    /** Route tmux calls: display-message reports history_size, capture-pane returns the screen. */
+    function fakePane(historySize: number, screen: string): void {
+      vi.mocked(tmuxExec).mockImplementation((args: string[]) =>
+        args[0] === 'display-message' ? `0 ${historySize}\n` : screen,
+      );
+    }
+
+    beforeEach(() => {
+      stateFile = undefined;
+      vi.mocked(existsSync).mockImplementation(() => stateFile !== undefined);
+      vi.mocked(readFileSync as any).mockImplementation(() => stateFile ?? '');
+      vi.mocked(writeFileSync).mockImplementation((_path: unknown, data: unknown) => {
+        stateFile = String(data);
+      });
+    });
+
+    it('returns a rate-limit prompt drawn in the viewport while history_size stays at 0', () => {
+      fakePane(0, 'line one\nline two\n');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toContain('line two');
+
+      fakePane(0, 'line one\nline two\nRate limit reached\n');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toContain('Rate limit reached');
+    });
+
+    it('returns new output after the scrollback saturates at history-limit', () => {
+      fakePane(2000, 'old one\nold two\n');
+      getNewPaneTail(PANE_ID, STATE_DIR, 15);
+
+      fakePane(2000, 'old two\nold three\nRate limit reached\n');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toContain('Rate limit reached');
+    });
+
+    it('returns new output after clear-history lowers history_size', () => {
+      fakePane(500, 'old one\nold two\n');
+      getNewPaneTail(PANE_ID, STATE_DIR, 15);
+
+      fakePane(5, 'fresh prompt\n');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toContain('fresh prompt');
+    });
+
+    it('stays silent when neither history_size nor the visible tail changed', () => {
+      fakePane(40, 'same screen\n');
+      getNewPaneTail(PANE_ID, STATE_DIR, 15);
+
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe('');
+    });
+
+    it('drops trailing blank rows of the screen from the returned tail', () => {
+      fakePane(0, 'first line\nsecond line\n\n\n\n');
+
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe('first line\nsecond line\n');
+    });
+
+    it('returns at most the newest delta lines when capture-pane returns scrollback plus screen', () => {
+      fakePane(100, 'earlier\n');
+      getNewPaneTail(PANE_ID, STATE_DIR, 15);
+
+      fakePane(101, 'older line\nolder line two\nRate limit reached\n\n\n');
+      expect(getNewPaneTail(PANE_ID, STATE_DIR, 15)).toBe('Rate limit reached\n');
     });
   });
 });
