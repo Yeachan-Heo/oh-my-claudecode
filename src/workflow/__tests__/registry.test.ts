@@ -83,11 +83,11 @@ describe('workflow registry — risk classes and gate policy', () => {
 });
 
 describe('workflow registry — aliases and classification', () => {
-  it('classifies all 93 installed skills and 22 installed commands exactly once', () => {
+  it('classifies all 98 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 93 = 88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality (manual skill).
-    expect(skills).toHaveLength(93);
+    // execute/review/research and graph ship as real skill directories; aside, ui-design-qa, import-session and migrate-config ship as real skill directories too; 98 = 88 + goal-draft + agent-quality (manual skill) + session-audit + co-change + blue-green-deploy + pr-program + aside + ui-design-qa + import-session + migrate-config.
+    expect(skills).toHaveLength(98);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
       expect(getEntry(name, 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
