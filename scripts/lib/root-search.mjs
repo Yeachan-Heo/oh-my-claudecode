@@ -7,7 +7,7 @@ import { homedir } from 'os';
 import { isAbsolute, parse, resolve, sep } from 'path';
 import { isBroadDirectory } from './broad-directory.mjs';
 import { ansiValue, tokenizeBash, wordValue } from './shell-parse.mjs';
-import { GIT_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
+import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './shell-wrappers.mjs';
 
 const ALLOW_PREFIX = 'OMC_ALLOW_ROOT_SEARCH=1';
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -148,6 +148,14 @@ function rootAt(path, ctx) {
   return { root: real, reason: refusalText(real, ctx.home) };
 }
 
+function operandRoot(word, ctx, cwd) {
+  for (const path of bashOperands(word, ctx, cwd)) {
+    const hit = rootAt(path, ctx);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 // The path field of Grep and Glob: the working directory when it is missing.
 function searchPath(path, ctx) {
   if (typeof path !== 'string' || path.trim() === '') return processCwd(ctx);
@@ -242,6 +250,82 @@ function bashWordText(word, ctx) {
   return { text, glob, tilde: word.parts[0]?.kind === 'lit' && word.parts[0].text.startsWith('~') };
 }
 
+// The comma-separated alternatives of a simple unquoted Bash brace expansion, with the word's quotes/parameters already
+// expanded. null when the word has no brace expansion or holds an expansion the guard cannot resolve.
+function braceExpansionTexts(word, ctx) {
+  const chars = [];
+  const append = (value, active) => {
+    for (const c of value) chars.push({ c, active });
+  };
+  for (const part of word.parts) {
+    if (part.kind === 'lit') {
+      for (let i = 0; i < part.text.length; i += 1) {
+        const c = part.text[i];
+        if (c === '\\' && i + 1 < part.text.length) {
+          i += 1;
+          chars.push({ c: part.text[i], active: false });
+        } else {
+          chars.push({ c, active: true });
+        }
+      }
+    } else if (part.kind === 'single') {
+      append(part.text, false);
+    } else if (part.kind === 'ansi') {
+      const decoded = part.closed ? ansiValue(part.text) : null;
+      if (decoded === null) return null;
+      append(decoded, false);
+    } else if (part.kind === 'double') {
+      for (const inner of part.parts) {
+        if (inner.kind === 'lit') append(inner.text.replace(/\\([$`"\\\n])/g, '$1'), false);
+        else if (inner.kind === 'param') {
+          if (!HOME_PARAMETER.test(inner.text) || ctx.home === null) return null;
+          append(ctx.home, false);
+        } else return null;
+      }
+    } else if (part.kind === 'param') {
+      if (!HOME_PARAMETER.test(part.text) || ctx.home === null) return null;
+      append(ctx.home, false);
+    } else return null;
+  }
+  const expand = (list) => {
+    for (let i = 0; i < list.length; i += 1) {
+      if (!list[i].active || list[i].c !== '{') continue;
+      let depth = 0;
+      let close = -1;
+      const commas = [];
+      for (let j = i; j < list.length; j += 1) {
+        if (!list[j].active) continue;
+        if (list[j].c === '{') depth += 1;
+        else if (list[j].c === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            close = j;
+            break;
+          }
+        } else if (list[j].c === ',' && depth === 1) commas.push(j);
+      }
+      if (close === -1 || commas.length === 0) continue;
+      const alternatives = [];
+      let start = i + 1;
+      for (const comma of commas) {
+        alternatives.push(list.slice(start, comma));
+        start = comma + 1;
+      }
+      alternatives.push(list.slice(start, close));
+      const out = [];
+      for (const alt of alternatives) {
+        const combined = list.slice(0, i).concat(alt, list.slice(close + 1));
+        const nested = expand(combined);
+        if (nested === null) out.push(combined.map((entry) => entry.c).join(''));
+        else out.push(...nested);
+      }
+      return out;
+    }
+    return null;
+  };
+  return expand(chars);
+}
+
 // The path a Bash word names. A word the shell expands is known only as $HOME or ${HOME}; any other expansion is unknown. A word
 // with an unquoted glob is judged by the directory its expansion starts in, so ~/* and /* are broad directories too. Relative
 // paths resolve against cwd (the hook working directory, or fd's --base-directory); tilde expansion still uses the shell's.
@@ -251,7 +335,23 @@ function bashOperand(word, ctx, cwd = processCwd(ctx)) {
   const text = expanded.glob ? globPrefix(expanded.text) : expanded.text;
   if (expanded.tilde) return absolutePath(text, ctx, true);
   if (isAbsolute(text)) return text;
-  return cwd === null ? null : joinPath(cwd, text);
+  if (cwd === null) return null;
+  if (isUnknownTilde(cwd)) return cwd;
+  return joinPath(cwd, text);
+}
+
+// Every path a Bash word names after literal brace expansion.
+function bashOperands(word, ctx, cwd = processCwd(ctx)) {
+  const expanded = braceExpansionTexts(word, ctx);
+  if (expanded === null) return [bashOperand(word, ctx, cwd)];
+  return expanded.map((text) => {
+    const resolved = GLOB_CHARACTER.test(text) ? globPrefix(text) : text;
+    if (resolved.startsWith('~')) return absolutePath(resolved, ctx, true);
+    if (isAbsolute(resolved)) return resolved;
+    if (cwd === null) return null;
+    if (isUnknownTilde(cwd)) return cwd;
+    return joinPath(cwd, resolved);
+  });
 }
 
 // The root a substitution in parts runs, in the scope of the command that holds it: a cd in the enclosing command list is inherited.
@@ -282,7 +382,7 @@ function partsTarget(parts, src, ctx, heredocs) {
 // Whether the command's effective stdin redirection supplies input to search. A here-string or here-document does; a file
 // redirection does unless its target is a non-regular file (such as /dev/null), where rg/ag/ack fall back to searching the
 // working directory.
-function stdinRedirection(tokens, ctx) {
+function stdinRedirection(tokens, src, ctx) {
   let seen = false;
   let supplied = false;
   for (let i = 0; i < tokens.length; i += 1) {
@@ -292,6 +392,19 @@ function stdinRedirection(tokens, ctx) {
     if (token.value === '<<' || token.value === '<<-' || token.value === '<<<') {
       seen = true;
       supplied = true;
+      continue;
+    }
+    if (token.value === '<&') {
+      const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
+      const targetText = target ? wordValue(target, src) : null;
+      if (targetText === '0') continue;
+      seen = true;
+      supplied = false;
+      continue;
+    }
+    if (token.value === '>&' && token.fd === '0') {
+      seen = true;
+      supplied = false;
       continue;
     }
     if (token.value !== '<' && token.value !== '<>') continue;
@@ -332,7 +445,14 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
   const functionStack = [];
   const groupPipes = [];
   const braceStack = [];
-  const inheritedPipe = () => inheritedStdin || (groupPipes.length > 0 ? groupPipes[groupPipes.length - 1] : false);
+  const groupStdin = () => {
+    let value = inheritedStdin;
+    for (const entry of groupPipes) {
+      if (entry.pipe) value = true;
+      if (entry.redir !== null) value = entry.redir;
+    }
+    return value;
+  };
   const sameScope = (a, b) => a.cwd === b.cwd && a.oldpwd === b.oldpwd;
   const addScope = (list, scope) => {
     if (!list.some((existing) => sameScope(existing, scope))) list.push(scope);
@@ -380,8 +500,8 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           }
         }
       }
-      const redirected = stdinRedirection(tokensInCommand, scope);
-      const stdinInput = redirected === null ? piped || inheritedPipe() : redirected;
+      const redirected = stdinRedirection(tokensInCommand, src, scope);
+      const stdinInput = redirected === null ? piped || groupStdin() : redirected;
       const hit = commandTarget(words, src, scope, stdinInput);
       if (hit) return hit;
     }
@@ -406,13 +526,94 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     while (tokens[j]?.type === 'op' && tokens[j].value === '\n') j += 1;
     return j;
   };
+  const findGroupClose = (openIndex, kind) => {
+    let depth = kind === 'brace' ? 1 : 0;
+    let commandStart = true;
+    let skipTarget = false;
+    const start = kind === 'brace' ? openIndex + 1 : openIndex;
+    for (let j = start; j < tokens.length; j += 1) {
+      const part = tokens[j];
+      if (kind === 'paren') {
+        if (part.type === 'op' && part.value === '(') depth += 1;
+        else if (part.type === 'op' && part.value === ')') {
+          depth -= 1;
+          if (depth === 0) return j;
+        }
+        continue;
+      }
+      if (part.type === 'op') {
+        commandStart = true;
+        skipTarget = false;
+        continue;
+      }
+      if (part.type === 'redir') {
+        skipTarget = part.target === undefined;
+        continue;
+      }
+      if (part.type !== 'word') continue;
+      if (skipTarget) {
+        skipTarget = false;
+        continue;
+      }
+      const raw = src.slice(part.start, part.end);
+      const text = wordValue(part, src);
+      if (raw === '{') {
+        if (commandStart) depth += 1;
+        continue;
+      }
+      if (raw === '}') {
+        if (commandStart) {
+          depth -= 1;
+          if (depth === 0) return j;
+          commandStart = false;
+        }
+        continue;
+      }
+      if (commandStart) {
+        if (
+          CONTROL_WORDS.has(text) || text === '!' || text === 'then' || text === 'else' || text === 'elif' ||
+          text === 'do' || text === 'in' || text === 'time'
+        ) continue;
+        commandStart = false;
+      }
+    }
+    return -1;
+  };
+  const trailingGroupRedir = (closeIndex) => {
+    if (closeIndex === -1) return [];
+    const out = [];
+    for (let j = closeIndex + 1; j < tokens.length; ) {
+      const part = tokens[j];
+      if (part.type !== 'redir') break;
+      out.push(part);
+      if (part.target !== undefined) {
+        j += 1;
+        continue;
+      }
+      const target = tokens[j + 1]?.type === 'word' ? tokens[j + 1] : null;
+      if (target !== null) {
+        out.push(target);
+        j += 2;
+      } else {
+        j += 1;
+      }
+    }
+    return out;
+  };
+  const groupRedirValue = (redirTokens) => {
+    if (redirTokens.length === 0) return null;
+    const results = scopes.map((scope) => stdinRedirection(redirTokens, src, scope)).filter((value) => value !== null);
+    return results.length === 0 ? null : results.every(Boolean);
+  };
   for (let ti = 0; ti < tokens.length; ti += 1) {
     const token = tokens[ti];
     if (token.type === 'op') {
       if (token.value === '(') {
         const hit = flush(false);
         if (hit) return hit;
-        groupPipes.push(inheritedPipe() || piped);
+        const closeIndex = findGroupClose(ti, 'paren');
+        const redir = groupRedirValue(trailingGroupRedir(closeIndex));
+        groupPipes.push({ pipe: piped, redir });
         scopeStack.push({ scopes, blockDepth, listScopes });
         listScopes = scopes;
         // Inside a subshell, commands run sequentially; a pipeline stage's subshell tracks its own cd.
@@ -486,8 +687,10 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         commandTokens.push(token);
       } else if (raw === '{' && atStart) {
         const stage = pipelineStage || piped;
+        const closeIndex = findGroupClose(ti, 'brace');
+        const redir = groupRedirValue(trailingGroupRedir(closeIndex));
         braceStack.push({ scopes, listScopes, blockDepth, stage });
-        groupPipes.push(inheritedPipe() || piped);
+        groupPipes.push({ pipe: piped, redir });
         if (stage) {
           pipelineStage = false;
           piped = false;
@@ -723,9 +926,10 @@ const recursiveLs = (arg) => arg.text === '--recursive' || (isShortCluster(arg.t
 const FD_VALUES = {
   short: 'CdtEeSojc',
   long: [
-    '--and', '--base-directory', '--changed-before', '--changed-within', '--color', '--exclude', '--extension', '--format',
-    '--ignore-file', '--max-buffer-time', '--max-depth', '--max-results', '--min-depth', '--or', '--owner', '--path-separator',
-    '--search-path', '--size', '--threads', '--type',
+    '--and', '--base-directory', '--change-newer-than', '--change-older-than', '--changed-after', '--changed-before',
+    '--changed-within', '--color', '--exact-depth', '--exclude', '--extension', '--format', '--ignore-file',
+    '--max-buffer-time', '--max-depth', '--max-results', '--min-depth', '--newer', '--older', '--or', '--owner',
+    '--path-separator', '--search-path', '--size', '--threads', '--type',
   ],
 };
 const VALUE_OPTIONS = {
@@ -957,7 +1161,9 @@ function optionPath(entry, ctx, cwd) {
   if (expanded === null) return null;
   const value = expanded.text.slice(entry.prefix.length);
   if (isAbsolute(value)) return value;
-  return cwd === null ? null : joinPath(cwd, value);
+  if (cwd === null) return null;
+  if (isUnknownTilde(cwd)) return cwd;
+  return joinPath(cwd, value);
 }
 
 // The root an fd or fdfind command searches: positional paths after the pattern, --search-path roots, or --base-directory
@@ -966,14 +1172,26 @@ function fdTarget(args, valued, ctx) {
   const { words, searchPaths, base } = fdRoots(args, valued);
   if (base === null) {
     const roots = words.slice(1);
-    if (roots.length > 0) return roots.map((entry) => rootAt(bashOperand(entry.word, ctx), ctx)).find(Boolean) ?? null;
+    if (roots.length > 0) {
+      for (const entry of roots) {
+        const hit = operandRoot(entry.word, ctx);
+        if (hit) return hit;
+      }
+      return null;
+    }
     if (searchPaths.length > 0) return searchPaths.map((entry) => rootAt(optionPath(entry, ctx, processCwd(ctx)), ctx)).find(Boolean) ?? null;
     return rootAt(processCwd(ctx), ctx);
   }
   const basePath = optionPath(base, ctx, processCwd(ctx));
   if (basePath === null) return null;
   const roots = words.slice(1);
-  if (roots.length > 0) return roots.map((entry) => rootAt(bashOperand(entry.word, ctx, basePath), ctx)).find(Boolean) ?? null;
+  if (roots.length > 0) {
+    for (const entry of roots) {
+      const hit = operandRoot(entry.word, ctx, basePath);
+      if (hit) return hit;
+    }
+    return null;
+  }
   if (searchPaths.length > 0) return searchPaths.map((entry) => rootAt(optionPath(entry, ctx, basePath), ctx)).find(Boolean) ?? null;
   return rootAt(basePath, ctx);
 }
@@ -999,21 +1217,48 @@ function wrapperEnd(values, at, spec) {
 function envContext(words, values, from, to, ctx) {
   let scope = ctx;
   const base = () => processCwd(scope);
-  for (let j = from + 1; j < to; j += 1) {
+  const envValues = ['-u', '-C', '-S', '-a', '--unset', '--chdir', '--argv0'];
+  for (let j = from + 1; j < to; ) {
     const text = values[j];
+    if (text === '--') break;
     let target;
-    if (text === '-C' || text === '--chdir') {
+    if (text === '-C') {
       if (j + 1 >= to) break;
       j += 1;
       target = bashOperand(words[j], scope, base());
-    } else if (text.startsWith('--chdir=') || (text.startsWith('-C') && text.length > 2)) {
+      j += 1;
+    } else if (text.startsWith('-C') && text.length > 2) {
       const expanded = bashWordText(words[j], scope);
       if (expanded === null) target = null;
       else {
-        const value = text.startsWith('--chdir=') ? expanded.text.slice('--chdir='.length) : expanded.text.slice(2);
+        const value = expanded.text.slice(2);
         target = isAbsolute(value) ? value : base() === null ? null : joinPath(base(), value);
       }
+      j += 1;
+    } else if (text.startsWith('--')) {
+      const eq = text.indexOf('=');
+      const name = eq === -1 ? text : text.slice(0, eq);
+      if (longOption(['--chdir'], name) === '--chdir') {
+        if (eq === -1) {
+          if (j + 1 >= to) break;
+          j += 1;
+          target = bashOperand(words[j], scope, base());
+          j += 1;
+        } else {
+          const expanded = bashWordText(words[j], scope);
+          if (expanded === null) target = null;
+          else {
+            const value = expanded.text.slice(eq + 1);
+            target = isAbsolute(value) ? value : base() === null ? null : joinPath(base(), value);
+          }
+          j += 1;
+        }
+      } else {
+        j += !text.includes('=') && wrapperTakesValue(envValues, text) ? 2 : 1;
+        continue;
+      }
     } else {
+      j += wrapperTakesValue(envValues, text) ? 2 : 1;
       continue;
     }
     scope = { ...scope, childCwd: typeof target === 'string' ? target : null };
@@ -1106,9 +1351,19 @@ function commandTarget(words, src, ctx, stdinInput) {
         k += 1;
       }
       if (!runsScript || k >= values.length) return null;
+      const scriptWord = bashWordText(words[k], ctx);
+      if (scriptWord === null) return null;
+      let scriptText = scriptWord.text;
+      if (scriptWord.tilde) {
+        const expanded = absolutePath(scriptText, ctx, true);
+        if (typeof expanded !== 'string') return null;
+        scriptText = expanded;
+      } else if (scriptWord.glob) {
+        return null;
+      }
       const nested = { ...ctx, cwd: processCwd(ctx) };
       delete nested.childCwd;
-      return bashTarget(values[k], nested, stdinInput);
+      return bashTarget(scriptText, nested, stdinInput);
     }
     if (name === 'fd' || name === 'fdfind') {
       if (allowed) return null;
@@ -1123,7 +1378,11 @@ function commandTarget(words, src, ctx, stdinInput) {
       const operands = SEARCHERS[name](args, VALUE_OPTIONS[name]);
       if (operands === null) return null;
       if (operands.length === 0) return stdinInput && stdinSearchesInput(name, args, VALUE_OPTIONS[name]) ? null : rootAt(processCwd(ctx), ctx);
-      return operands.map((arg) => rootAt(bashOperand(arg.word, ctx), ctx)).find(Boolean) ?? null;
+      for (const arg of operands) {
+        const hit = operandRoot(arg.word, ctx);
+        if (hit) return hit;
+      }
+      return null;
     }
     const spec = Object.hasOwn(GIT_WRAPPERS, name) ? GIT_WRAPPERS[name] : null;
     // A wrapper whose options are scanned (su, sg, strace...) is not read here: the command it runs is unknown.

@@ -171,6 +171,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('OMC_ALLOW_ROOT_SEARCH=1 find / -name x && find / -name y'))).toBe('deny');
   });
 
+  it('checks every literal brace-expansion search root', () => {
+    expect(verdictOf(bash('rg needle {"$HOME",.}', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('rg needle {src,.}', { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash('find {"$HOME",.} -name needle', { cwd: projectDir }))).toBe('deny');
+  });
+
   it('reads the operands of rg and grep past the values of their options', () => {
     expect(verdictOf(bash('rg -t py foo', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('rg foo -g "*.ts"', { cwd: homeDir }))).toBe('deny');
@@ -235,6 +241,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('rg needle 3< input.txt', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash("printf x | rg needle < /dev/null", { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash("printf x | rg needle < input.txt", { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg needle < input.txt 0<&-', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf x | rg needle 0<&-', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg needle 0<&- < input.txt', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg needle < input.txt 0<&0', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('printf x | rg needle 0<&0', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg needle < input.txt 0>&-', { cwd: homeDir }))).toBe('deny');
   });
 
   it('resolves symlink components before applying .. in path operands', () => {
@@ -322,6 +334,30 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
       expect(verdictOf(bash(`${name} -x echo --max-depth=1`, { cwd: homeDir })), name).toBe('deny');
       expect(verdictOf(bash(`${name} needle src -x echo`, { cwd: homeDir })), name).toBe('allow');
     }
+  });
+
+  it('resolves relative inline fd roots against cwd and base-directory', () => {
+    for (const name of ['fd', 'fdfind']) {
+      expect(verdictOf(bash(`${name} --search-path=../home needle`, { cwd: projectDir })), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --search-path=src needle`, { cwd: projectDir })), name).toBe('allow');
+      expect(verdictOf(bash(`${name} --base-directory=.. needle home`, { cwd: projectDir })), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --base-directory=.. needle project`, { cwd: projectDir })), name).toBe('allow');
+      expect(verdictOf(bash(`${name} --base-directory=.. --search-path=home needle`, { cwd: projectDir })), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --base-directory=.. --search-path=project needle`, { cwd: projectDir })), name).toBe('allow');
+    }
+  });
+
+  it('consumes fd exact-depth and date alias option values', () => {
+    for (const name of ['fd', 'fdfind']) {
+      expect(verdictOf(bash(`${name} --exact-depth 6 needle`, { cwd: homeDir })), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --newer yesterday needle`, { cwd: homeDir })), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --older yesterday needle`, { cwd: homeDir })), name).toBe('deny');
+    }
+  });
+
+  it('handles unresolved fd base-directory aliases without failing open', () => {
+    expect(verdictOf(bash('fdfind --base-directory ~- needle src "$HOME"', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('fdfind --base-directory ~- needle src', { cwd: projectDir }))).toBe('deny');
   });
 
   it('keeps hyphen-leading operands after the option terminator', () => {
@@ -420,6 +456,14 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('printf needle | (true; rg needle < /dev/null)', { cwd: homeDir }))).toBe('deny');
   });
 
+  it('applies group redirections before inherited stdin analysis', () => {
+    expect(verdictOf(bash('printf x | (rg needle) < /dev/null', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf x | { rg needle; } < /dev/null', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('(rg needle) < input.txt', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('printf x | (rg needle) < input.txt', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('printf x | { echo {; rg needle; } < /dev/null', { cwd: homeDir }))).toBe('deny');
+  });
+
   it('does not let function declaration bodies change cwd', () => {
     expect(verdictOf(bash(`f() { cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash(`function f { cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('deny');
@@ -440,6 +484,17 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`env -C ${projectDir} find ~+ -name needle`, { cwd: projectDir }))).toBe('allow');
   });
 
+  it('normalizes abbreviated env directory options and ignores unrelated options safely', () => {
+    expect(verdictOf(bash(`env --ch "${homeDir}" find . -name needle`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`env --ch ${projectDir} find . -name needle`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash(`env --ch=${projectDir} find . -name needle`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash(`env -i --ch "${homeDir}" find . -name needle`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`env --ignore-environment --ch ${projectDir} find . -name needle`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash(`env --unset FOO --ch "${homeDir}" find . -name needle`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`env --unset FOO --ch ${projectDir} find . -name needle`, { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash(`env -u FOO find "${homeDir}" -name needle`, { cwd: projectDir }))).toBe('deny');
+  });
+
   it('rebases the context for a shell launched by env', () => {
     expect(verdictOf(bash(`env -C ${homeDir} bash -c 'find ~+ -name needle'`, { cwd: projectDir }))).toBe('deny');
     expect(verdictOf(bash(`env -C ${projectDir} bash -c 'find ~+ -name needle'`, { cwd: homeDir }))).toBe('allow');
@@ -451,6 +506,11 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("printf needle | bash -c 'true; rg needle'", { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash("printf needle | bash -c 'rg needle < /dev/null'", { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash("printf needle | bash -c 'find . -name needle'", { cwd: homeDir }))).toBe('deny');
+  });
+
+  it('expands the outer script word before parsing a nested shell', () => {
+    expect(verdictOf(bash(`bash -c "rg needle '$HOME'"`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash(`bash -c "rg needle '$HOME'/projekty"`, { cwd: projectDir }))).toBe('allow');
   });
 
   it('reads the command of a shell -c string, of a control word and of a loop body', () => {
