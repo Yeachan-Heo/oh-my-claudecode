@@ -7,6 +7,9 @@ import { formatDirectoryGroups, groupByDirectory } from './grouped.mjs';
 
 const SECTION = /^(Changes to be committed|Changes not staged for commit|Untracked files|Unmerged paths|Ignored files):$/;
 const SECTION_PREFIX = { 'Changes to be committed': 'staged ', 'Changes not staged for commit': 'unstaged ' };
+const SECTION_KIND = { 'Untracked files': 'untracked', 'Unmerged paths': 'unmerged' };
+// The seven two-letter codes of an unmerged path (git status --short during a merge, rebase or conflicting stash pop).
+const UNMERGED_CODES = new Set(['DD', 'AA', 'AU', 'UD', 'UA', 'DU', 'UU']);
 const LONG_ENTRY = /^\t([a-z][a-z ]+?):\s+(.+)$/;
 const SHORT_ENTRY = /^([ MADRCTU?!]{2}) (.+)$/;
 const SHORT_LABEL = { M: 'modified', A: 'new file', D: 'deleted', R: 'renamed', C: 'copied', T: 'typechange', U: 'unmerged', '?': 'untracked' };
@@ -29,7 +32,7 @@ function gitStatus(text) {
   for (const line of text.split('\n')) {
     const heading = SECTION.exec(line);
     if (heading) {
-      section = heading[1] === 'Untracked files' ? 'untracked' : (SECTION_PREFIX[heading[1]] ?? '');
+      section = SECTION_KIND[heading[1]] ?? SECTION_PREFIX[heading[1]] ?? '';
       continue;
     }
     if (section === 'untracked' && line.startsWith('\t')) {
@@ -38,7 +41,7 @@ function gitStatus(text) {
     }
     const long = line.startsWith('\t') ? LONG_ENTRY.exec(line) : null;
     if (long) {
-      add(`${section}${long[1]}`, long[2]);
+      add(section === 'unmerged' ? 'unmerged' : `${section}${long[1]}`, long[2]);
       continue;
     }
     const short = SHORT_ENTRY.exec(line);
@@ -47,7 +50,7 @@ function gitStatus(text) {
       const [staged, worktree] = code;
       if (code === '??') add('untracked', short[2]);
       else if (code === '!!') add(code, short[2]);
-      else if (staged === 'U' || worktree === 'U') add('unmerged', short[2]);
+      else if (UNMERGED_CODES.has(code)) add('unmerged', short[2]);
       else {
         if (staged !== ' ') add(`staged ${SHORT_LABEL[staged] ?? staged}`, short[2]);
         if (worktree !== ' ') add(`unstaged ${SHORT_LABEL[worktree] ?? worktree}`, short[2]);
@@ -104,8 +107,8 @@ function gitDiff(text) {
   const inHunk = [];
   let hunk = false;
   for (const line of lines) {
-    if (line.startsWith('diff --git ')) hunk = false;
-    else if (line.startsWith('@@ ')) hunk = true;
+    if (line.startsWith('@@ ')) hunk = true;
+    else if (line.startsWith('diff --git ') || line.startsWith('diff --cc ') || line.startsWith('@@@ ') || COMMIT.test(line)) hunk = false;
     inHunk.push(hunk);
   }
   const changed = (i) => i >= 0 && i < lines.length && inHunk[i] && (lines[i].startsWith('+') || lines[i].startsWith('-'));
