@@ -52,6 +52,10 @@ const TOUCHED_ENV = [
   'FAKE_GH_PID_FILE',
   'FAKE_GH_TOKEN_FILE',
   'FAKE_GH_REPORT_TOKEN',
+  'CLICOLOR_FORCE',
+  'GH_FORCE_TTY',
+  'NO_COLOR',
+  'CLICOLOR',
 ] as const;
 const savedEnv = new Map<string, string | undefined>(TOUCHED_ENV.map((name) => [name, process.env[name]]));
 
@@ -59,6 +63,12 @@ const savedEnv = new Map<string, string | undefined>(TOUCHED_ENV.map((name) => [
 const FAKE_GH = `#!${process.execPath}
 const fs = require('fs');
 const args = process.argv.slice(2);
+const paint = (text) => {
+  const forced = (process.env.CLICOLOR_FORCE && process.env.CLICOLOR_FORCE !== '0') || process.env.GH_FORCE_TTY;
+  return forced && !process.env.NO_COLOR
+    ? String.fromCharCode(27) + '[36m' + text + String.fromCharCode(27) + '[0m'
+    : text;
+};
 fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
 const fail = (text) => { process.stderr.write(text + '\\n'); process.exit(1); };
 if (process.env.FAKE_GH_FAIL === '1' && args[0] !== 'repo') fail('gh: simulated failure');
@@ -81,7 +91,7 @@ if (process.env.FAKE_GH_HANG === mode) {
   if (!fs.existsSync('repo.txt')) fail('gh: no default repository for this directory');
   const nameWithOwner = fs.readFileSync('repo.txt', 'utf8').trim();
   const host = process.env.FAKE_GH_REPO_HOST || 'github.com';
-  process.stdout.write(JSON.stringify({ nameWithOwner, url: 'https://' + host + '/' + nameWithOwner }) + '\\n');
+  process.stdout.write(paint(JSON.stringify({ nameWithOwner, url: 'https://' + host + '/' + nameWithOwner }) + '\\n'));
 } else if (args[0] === 'issue' && args[1] === 'view') {
   const size = Number(process.env.FAKE_GH_BODY_BYTES || 0);
   const body = process.env.FAKE_GH_ISSUE_BODY || (size > 0 ? 'x'.repeat(size) : 'issue body');
@@ -113,8 +123,8 @@ if (process.env.FAKE_GH_HANG === mode) {
 } else if (args[0] === 'api') {
   // Two pages, each a JSON array, written one after the other as gh --paginate does.
   const firstBody = process.env.FAKE_GH_COMMENT_BODY || 'a][b';
-  process.stdout.write('[{"path":"f.ts","line":3,"user":{"login":"x"},"body":' + JSON.stringify(firstBody) + '}]');
-  process.stdout.write('[{"path":"g.ts","original_line":5,"user":{"login":"y"},"body":"c\\\\nd"}]');
+  process.stdout.write(paint('[{"path":"f.ts","line":3,"user":{"login":"x"},"body":' + JSON.stringify(firstBody) + '}]'));
+  process.stdout.write(paint('[{"path":"g.ts","original_line":5,"user":{"login":"y"},"body":"c\\\\nd"}]'));
 } else {
   fail('gh: unexpected call');
 }
@@ -188,6 +198,10 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       'FAKE_GH_PID_FILE',
       'FAKE_GH_TOKEN_FILE',
       'FAKE_GH_REPORT_TOKEN',
+      'CLICOLOR_FORCE',
+      'GH_FORCE_TTY',
+      'NO_COLOR',
+      'CLICOLOR',
     ]) {
       delete process.env[name];
     }
@@ -365,6 +379,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     ['single-quoted port key', "'ghe.example.com:8443':\n  user: enterprise\n"],
     ['root flow JSON', '{"ghe.example.com":{"user":"alice","oauth_token":"token"}}\n'],
     ['indented block root', '  ghe.example.com:\n    user: enterprise\n'],
+    ['document start JSON', '--- {"ghe.example.com":{"user":"alice"}}\n'],
   ])('uses gh default host for unqualified repositories with a %s hosts.yml', async (_label, hostsYml) => {
     writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), hostsYml);
     process.env.GH_TOKEN = 'public-token-one';
@@ -451,11 +466,13 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(textOf(result)).not.toContain('token=beta');
   });
 
-  it('disables the cache when hosts.yml is unsupported flow-style YAML', async () => {
-    writeFileSync(
-      join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'),
-      '{ghe.example.com: {user: alice, oauth_token: token}}\n',
-    );
+  it.each([
+    '{ghe.example.com: {user: alice, oauth_token: token}}\n',
+    '--- {ghe.example.com: {user: alice, oauth_token: token}}\n',
+    '&work github.com:\n  user: public\n',
+    '!!str github.com:\n  user: public\n',
+  ])('disables the cache when hosts.yml is unsupported YAML: %s', async (hostsYml) => {
+    writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), hostsYml);
     process.env.GH_TOKEN = 'public-token';
     process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token';
     const first = await tool.handler(issue1);
@@ -812,6 +829,40 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(Number.isInteger(pid)).toBe(true);
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5_000 });
   }, 40_000);
+
+  it('re-fetches and replaces malformed or structurally invalid cached records', async () => {
+    await tool.handler(issue1);
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    writeFileSync(path, '{not json');
+    const malformed = await tool.handler(issue1);
+    expect(firstLine(malformed)).toBe('Fetched live');
+    expect(textOf(malformed)).toContain('Issue 1');
+    expect(JSON.parse(readFileSync(path, 'utf8')).text).toContain('Issue 1');
+
+    writeFileSync(path, JSON.stringify({ fetchedAt: 1, text: 42 }));
+    const invalidShape = await tool.handler(issue1);
+    expect(firstLine(invalidShape)).toBe('Fetched live');
+    expect(textOf(invalidShape)).toContain('Issue 1');
+    expect(callsOf('issue')).toHaveLength(3);
+  });
+
+  it('clears forced coloring for machine-readable gh JSON', async () => {
+    process.env.CLICOLOR_FORCE = '1';
+    process.env.GH_FORCE_TTY = '80';
+    const inline = await tool.handler({ kind: 'pr', number: 2, repo: 'a/b', comments: true });
+    expect(firstLine(inline)).toBe('Fetched live');
+    expect(textOf(inline)).toContain('f.ts:3 x: a][b');
+
+    const work = join(root, 'color-work');
+    mkdirSync(work);
+    writeFileSync(join(work, 'repo.txt'), 'e/r\n');
+    process.chdir(work);
+    const resolved = await tool.handler({ kind: 'issue', number: 1 });
+    expect(firstLine(resolved)).toBe('Fetched live');
+    expect(textOf(resolved)).toContain('Issue 1');
+  });
 
   it('is an open-world tool', () => {
     expect(tool.annotations).toEqual({ openWorldHint: true });

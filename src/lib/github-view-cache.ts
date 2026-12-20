@@ -196,7 +196,7 @@ function yamlTopLevelKey(line: string): string | undefined {
     key = line.slice(0, separator).trimEnd();
     index = separator + 1;
   }
-  if (!key || key.startsWith('#')) return undefined;
+  if (!key || key.startsWith('#') || !/^[\w.-]+(?::\d+)?$/.test(key)) return undefined;
   return key;
 }
 
@@ -208,9 +208,11 @@ function configuredHosts(hosts: string): string[] | undefined {
   const text = hosts.replace(/^\uFEFF/, '');
   const trimmed = text.trim();
   if (!trimmed) return [];
-  if (trimmed.startsWith('{')) {
+  let flowText = trimmed;
+  while (/^---(\s|$)/.test(flowText)) flowText = flowText.slice(3).trimStart();
+  if (flowText.startsWith('{')) {
     try {
-      const parsed: unknown = JSON.parse(trimmed);
+      const parsed: unknown = JSON.parse(flowText);
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return [...new Set(Object.keys(parsed).map(normalizeGhHost))];
       }
@@ -219,7 +221,7 @@ function configuredHosts(hosts: string): string[] | undefined {
     }
     return undefined;
   }
-  if (trimmed.startsWith('[')) return undefined;
+  if (flowText.startsWith('[')) return undefined;
   const entries: Array<{ indent: number; text: string }> = [];
   for (const line of text.split(/\r?\n/)) {
     const trimmedStart = line.trimStart();

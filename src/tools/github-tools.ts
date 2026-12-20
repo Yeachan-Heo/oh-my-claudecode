@@ -50,12 +50,26 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
 
 const fail = (text: string): ToolResult => ({ content: [{ type: 'text', text }], isError: true });
 
-async function runGh(args: string[], credential?: ViewCredential): Promise<string> {
+function ghEnv(credential: ViewCredential | undefined, machine: boolean): NodeJS.ProcessEnv | undefined {
+  if (!credential && !machine) return undefined;
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (credential) env[credential.variable] = credential.token;
+  if (machine) {
+    delete env.CLICOLOR_FORCE;
+    delete env.GH_FORCE_TTY;
+    env.NO_COLOR = '1';
+    env.CLICOLOR = '0';
+  }
+  return env;
+}
+
+async function runGh(args: string[], credential?: ViewCredential, machine = false): Promise<string> {
   try {
+    const env = ghEnv(credential, machine);
     const { stdout } = await execFileAsync('gh', args, {
       timeout: GH_TIMEOUT_MS,
       maxBuffer: GH_MAX_BUFFER_BYTES,
-      ...(credential ? { env: { ...process.env, [credential.variable]: credential.token } } : {}),
+      ...(env ? { env } : {}),
     });
     return stdout;
   } catch (error) {
@@ -85,7 +99,7 @@ async function resolveRepo(): Promise<string> {
   const cwd = process.cwd();
   const known = resolvedRepos.get(cwd);
   if (known !== undefined) return known;
-  const output = await runGh(['repo', 'view', '--json', 'nameWithOwner,url']);
+  const output = await runGh(['repo', 'view', '--json', 'nameWithOwner,url'], undefined, true);
   let nameWithOwner: unknown;
   let url: unknown;
   try {
@@ -182,6 +196,7 @@ async function fetchGhView(
         const pages = await runGh(
           ['api', `repos/${nameWithOwner}/pulls/${n}/comments`, '--paginate', ...hostFlag],
           credential,
+          true,
         );
         const lines = reviewCommentLines(pages);
         if (lines.length > 0) text += `\n\nReview comments:\n${lines.join('\n')}`;
