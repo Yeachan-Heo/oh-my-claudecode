@@ -13,6 +13,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -234,6 +235,26 @@ describe.skipIf(!posix)('ssh file tools against a fake ssh', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('outside_root');
     expect(existsSync(join(base, 'newdir'))).toBe(false);
+  });
+
+  it('refuses a write whose missing part is climbed past through a link, and writes nothing outside the root', async () => {
+    const outside = join(base, 'outside');
+    mkdirSync(outside);
+    symlinkSync(outside, join(rootDir, 'link'));
+    const result = await tool('ssh_write').handler({ host: 'prod', path: 'nope/../link/f.txt', content: 'x\n' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('outside_root');
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it('refuses a write whose path resolves to the root itself, and leaves no temporary file beside the root', async () => {
+    for (const path of ['x/..', 'a/b/../..']) {
+      const result = await tool('ssh_write').handler({ host: 'prod', path, content: 'secret\n' });
+      expect(result.isError, path).toBe(true);
+      expect(result.content[0].text, path).toContain('outside_root');
+    }
+    expect(readdirSync(base).filter((name) => name.startsWith('.omc-ssh-'))).toEqual([]);
+    expect(readdirSync(rootDir)).toEqual([]);
   });
 
   it('keeps the LF lines of a file that has one CRLF line, and changes only the matched text', async () => {

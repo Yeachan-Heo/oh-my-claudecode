@@ -169,6 +169,16 @@ describe.skipIf(!posix)('omc ssh add --root', () => {
     expect(process.exitCode).toBe(1);
     expect(existsSync(userRegistryPath())).toBe(false);
   });
+
+  it('reports an untrusted host key as a connect failure, not as a bad root, when ssh exits 255', async () => {
+    installFake('ssh', "echo 'Host key verification failed.' >&2\nexit 255");
+    await run(['add', 'prod', 'example.com', '--root', '/home/u/app']);
+    expect(process.exitCode).toBe(1);
+    expect(errors.join('\n')).toContain('verify its host key');
+    expect(errors.join('\n')).toContain('Host key verification failed.');
+    expect(errors.join('\n')).not.toContain('is not a directory');
+    expect(existsSync(userRegistryPath())).toBe(false);
+  });
 });
 
 describe.skipIf(!posix)('omc ssh add --trust-host', () => {

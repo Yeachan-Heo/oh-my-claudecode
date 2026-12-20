@@ -156,16 +156,50 @@ describe('collectGithub', () => {
     expect(warnings.join('\n')).toContain('HTTP 410');
   });
 
-  it('pages pull requests by hand, stops at the first one updated before the window, and does not use --paginate', () => {
+  it.each([
+    ['a legal block (451)', 'gh: Repository access blocked (HTTP 451)'],
+    ['an access block that is not a rate limit (403)', 'gh: Resource not accessible by integration (HTTP 403)'],
+  ])('skips the org repository endpoint that answers with %s, and warns', (_label, stderr) => {
+    const routes = {
+      'repo list acme': '[{"name":"blocked"},{"name":"api"}]',
+      'repos/acme/blocked/pulls': '[]',
+      'repos/acme/blocked/issues': '[]',
+      'repos/acme/api/commits': JSON.stringify([COMMIT('alice', '2026-12-18T10:00:00Z')]),
+      'repos/acme/api/pulls': '[]',
+      'repos/acme/api/issues': '[]',
+    };
+    const { events, warnings } = collectGithub({ orgs: ['acme'], repos: [] }, window, fakeGhWithFailures(routes, { 'repos/acme/blocked/commits': stderr }));
+
+    expect(events.map((e) => e.repo)).toEqual(['acme/api']);
+    expect(warnings).toEqual([`acme/blocked commits skipped: ${stderr}`]);
+  });
+
+  it.each([
+    ['a server error (502)', 'gh: Server Error (HTTP 502)', 'HTTP 502'],
+    ['an auth failure (401)', 'gh: Bad credentials (HTTP 401)', 'HTTP 401'],
+    ['a rate limit (429)', 'gh: Too Many Requests (HTTP 429)', 'HTTP 429'],
+    ['a rate limit on a 403', 'gh: API rate limit exceeded for user ID 1. (HTTP 403)', 'rate limit'],
+    ['a timeout with no HTTP status', 'dial tcp: i/o timeout', 'i/o timeout'],
+  ])('fails the whole collection when an org repository answers with %s, so the report is not short', (_label, stderr, expected) => {
+    const routes = {
+      'repo list acme': '[{"name":"api"}]',
+      'repos/acme/api/pulls': '[]',
+      'repos/acme/api/issues': '[]',
+    };
+    expect(() => collectGithub({ orgs: ['acme'], repos: [] }, window, fakeGhWithFailures(routes, { 'repos/acme/api/commits': stderr }))).toThrow(expected);
+  });
+
+  it('pages pull requests by hand, stops at the first full page whose oldest item is before the window, and does not use --paginate', () => {
     const recent = Array.from({ length: 100 }, () => ({ user: { login: 'alice' }, created_at: '2026-12-18T10:00:00Z', updated_at: '2026-12-18T10:00:00Z' }));
-    const old = [{ user: { login: 'bob' }, created_at: '2026-11-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z' }];
+    const old = Array.from({ length: 100 }, () => ({ user: { login: 'bob' }, created_at: '2026-11-01T00:00:00Z', updated_at: '2026-11-01T00:00:00Z' }));
     const pullCalls: string[][] = [];
     const runner: IntakeRunner = (cmd, args) => {
       const endpoint = args.find((arg) => arg.startsWith('repos/')) ?? '';
       if (endpoint.startsWith('repos/acme/api/pulls')) {
         pullCalls.push(args);
         const page = new URLSearchParams(endpoint.split('?')[1]).get('page');
-        return ok(JSON.stringify(page === '2' ? old : recent));
+        // Page 3 is empty: without the early stop the reader asks for it, and the page list below fails instead of hanging.
+        return ok(JSON.stringify(page === '1' ? recent : page === '2' ? old : []));
       }
       return ok('[]');
     };

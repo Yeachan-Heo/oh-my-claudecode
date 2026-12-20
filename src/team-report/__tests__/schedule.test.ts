@@ -63,6 +63,24 @@ describe('scheduleTeamReport', () => {
     vi.unstubAllEnvs();
   });
 
+  it('writes no export PATH on win32, where the scheduled task keeps the user PATH, and still runs the node and CLI', () => {
+    vi.stubEnv('PATH', 'C:\\Windows\\system32;C:\\Program Files\\GitHub CLI');
+    const calls: string[] = [];
+    const runner: IntakeRunner = (cmd) => {
+      calls.push(cmd);
+      if (cmd !== 'schtasks') throw new Error(`unexpected host command in test: ${cmd}`);
+      return { status: 0, stdout: '', stderr: '' } satisfies IntakeExecResult;
+    };
+    const result = scheduleTeamReport({ cwd, period: 'day', orgs: ['acme'], repos: [] }, { ...env(), platform: 'win32', runner });
+
+    expect(result.exitCode).toBe(0);
+    expect(calls).toEqual(['schtasks']);
+    const script = readFileSync(join(cwd, '.omc', 'cron-scripts', 'team-report-day.sh'), 'utf8');
+    expect(script).not.toContain('export PATH');
+    expect(script).toContain("'/usr/bin/node' '/opt/omc/cli.js' team-report generate --period day --org acme");
+    vi.unstubAllEnvs();
+  });
+
   it('refuses a node path with a single quote and writes neither script nor crontab entry', () => {
     const result = scheduleTeamReport({ cwd, period: 'week', orgs: ['acme'], repos: [] }, { ...env(), execPath: "/opt/a'b/node" });
 
