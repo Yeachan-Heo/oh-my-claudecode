@@ -34,8 +34,6 @@ import type {
 export const SHADOW_LOG_MAX_RECORDS = 500;
 /** Hard cap on time spent observing; the legacy path is never delayed beyond this. */
 const SHADOW_OBSERVATION_BUDGET_MS = 200;
-/** Installed plugin root (this file lives in src/hooks/registry or dist/hooks/registry). */
-const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 /**
  * Bridge hook types whose installed entrypoint is not named `<hookType>.mjs`.
@@ -74,9 +72,27 @@ export function decisionDigest(output: ShadowDecisionInput | undefined): string 
   return createHash('sha256').update(JSON.stringify(shape)).digest('hex');
 }
 
+/**
+ * Nearest `hooks/hooks.json` at or above `moduleDir`. The depth to the plugin
+ * root differs per bundle (src/ and dist/ sit three levels below it, bridge/
+ * one level), so the search goes up instead of counting levels.
+ */
+export function findPluginHooksJson(moduleDir: string): string | null {
+  let dir = path.resolve(moduleDir);
+  for (;;) {
+    const candidate = path.join(dir, 'hooks', 'hooks.json');
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
+
 function loadHooksJson(): HooksJson | null {
   try {
-    const raw = fs.readFileSync(path.join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf-8');
+    const file = findPluginHooksJson(path.dirname(fileURLToPath(import.meta.url)));
+    if (file === null) return null;
+    const raw = fs.readFileSync(file, 'utf-8');
     const parsed = JSON.parse(raw) as { hooks?: HooksJson };
     return parsed.hooks ?? null;
   } catch {
