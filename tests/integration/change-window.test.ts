@@ -324,6 +324,26 @@ describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
     expect(refused.stderr).toContain('change window');
   });
 
+  it('a --no-verify commit in a linked worktree without config is refused by reference-transaction inside the window', () => {
+    const repo = makeRepo();
+    stageFile(repo, 'a.txt');
+    setNow(AFTER);
+    git(repo, ['commit', '-q', '-m', 'first']);
+
+    const worktree = join(mkdtempSync(join(tmpdir(), 'omc-change-window-linked-')), 'side');
+    dirs.push(join(worktree, '..'));
+    git(repo, ['worktree', 'add', '-q', '-b', 'side', worktree]);
+    writeFileSync(join(worktree, 'b.txt'), 'b');
+    git(worktree, ['add', 'b.txt']);
+    expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
+
+    // --no-verify skips pre-commit, so only the reference-transaction hook can refuse the new commit.
+    setNow(INSIDE);
+    const refused = gitResult(worktree, ['commit', '-q', '--no-verify', '-m', 'second']);
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).toContain('change window');
+  });
+
   it('git worktree add works with the window installed, inside the window and outside it', () => {
     const repo = makeRepo();
     stageFile(repo, 'a.txt');
