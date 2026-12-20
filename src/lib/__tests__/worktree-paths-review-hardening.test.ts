@@ -30,12 +30,14 @@ describe('worktree-paths review hardening', () => {
   let originalCwd: string;
   let originalHome: string | undefined;
   let originalTmpdir: string | undefined;
+  let originalConfigDir: string | undefined;
 
   beforeEach(() => {
     scratch = [];
     originalCwd = process.cwd();
     originalHome = process.env.HOME;
     originalTmpdir = process.env.TMPDIR;
+    originalConfigDir = process.env.CLAUDE_CONFIG_DIR;
     clearWorktreeCache();
     vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   });
@@ -44,6 +46,7 @@ describe('worktree-paths review hardening', () => {
     process.chdir(originalCwd);
     restoreEnv('HOME', originalHome);
     restoreEnv('TMPDIR', originalTmpdir);
+    restoreEnv('CLAUDE_CONFIG_DIR', originalConfigDir);
     vi.restoreAllMocks();
     clearWorktreeCache();
     for (const dir of scratch) {
@@ -104,6 +107,33 @@ describe('worktree-paths review hardening', () => {
     symlinkSync('/etc/passwd', link);
 
     expect(isValidTranscriptPath(link)).toBe(false);
+  });
+
+  it('accepts a transcript that does not exist yet under a symlinked config dir', () => {
+    // /var/tmp is outside every allowed prefix (temp dir, /tmp, ~/.omc), so only the config dir allows the path.
+    const base = realpathSync(mkdtempSync(join('/var/tmp', 'cfg-missing-')));
+    scratch.push(base);
+    const realConfig = join(base, 'config');
+    mkdirSync(realConfig);
+    const linkConfig = join(base, 'config-link');
+    symlinkSync(realConfig, linkConfig);
+    process.env.CLAUDE_CONFIG_DIR = linkConfig;
+
+    expect(isValidTranscriptPath(join(linkConfig, 'projects', '-foo', 'missing.jsonl'))).toBe(true);
+  });
+
+  it('rejects a transcript reached through a symlinked subdirectory whose target lies outside the allowed prefixes', () => {
+    const base = realpathSync(mkdtempSync(join('/var/tmp', 'cfg-subdir-')));
+    scratch.push(base);
+    const configDir = join(base, 'config');
+    const elsewhere = join(base, 'elsewhere');
+    mkdirSync(configDir);
+    mkdirSync(join(elsewhere, 'p'), { recursive: true });
+    writeFileSync(join(elsewhere, 'p', 's.jsonl'), '');
+    symlinkSync(elsewhere, join(configDir, 'projects'));
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+
+    expect(isValidTranscriptPath(join(configDir, 'projects', 'p', 's.jsonl'))).toBe(false);
   });
 
   it('expands only "~" and "~/" as the home directory, not "~name"', () => {
