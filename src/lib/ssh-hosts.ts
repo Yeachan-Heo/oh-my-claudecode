@@ -7,25 +7,58 @@
  * wins and the project entry is skipped.
  */
 
-import { closeSync, fstatSync, readFileSync, statSync } from 'fs';
+import { closeSync, fstatSync, readSync, statSync } from 'fs';
 import { isAbsolute, join } from 'path';
+import { z } from 'zod';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { getGlobalOmcConfigRoot } from '../utils/paths.js';
 import { resolveOmcPath, validateWorkingDirectory } from './worktree-paths.js';
 
-// A registry file is small; a larger one is refused before it is read.
+// A registry file is small; reading stops after MAX_REGISTRY_BYTES + 1 bytes.
 const MAX_REGISTRY_BYTES = 64 * 1024;
+
+const NAME_MESSAGE = 'name must be 1 to 64 characters: letters, digits, "_" or "-"';
+const ADDRESS_MESSAGE =
+  'host must be 1 to 253 characters: letters, digits, ".", ":", "[", "]" or "-", and not start with "-"';
+const USER_MESSAGE = 'user has the same form as host';
+const PORT_MESSAGE = 'port must be an integer from 1 to 65535';
+const KEY_MESSAGE = 'key must be an absolute path to an existing file';
 
 export type SshHostScope = 'user' | 'project';
 
-/** A registry entry as written in a registry file. */
-export interface SshHostEntry {
-  name: string;
-  host: string;
-  user?: string;
-  port?: number;
-  key?: string;
+const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
+
+function addressSchema(message: string) {
+  return z
+    .string({ required_error: message, invalid_type_error: message })
+    .regex(ADDRESS_PATTERN, message)
+    .refine((value) => !value.startsWith('-'), message);
 }
+
+const sshHostEntrySchema = z.object(
+  {
+    name: z
+      .string({ required_error: NAME_MESSAGE, invalid_type_error: NAME_MESSAGE })
+      .regex(NAME_PATTERN, NAME_MESSAGE),
+    host: addressSchema(ADDRESS_MESSAGE),
+    user: addressSchema(USER_MESSAGE).optional(),
+    port: z
+      .number({ required_error: PORT_MESSAGE, invalid_type_error: PORT_MESSAGE })
+      .int(PORT_MESSAGE)
+      .min(1, PORT_MESSAGE)
+      .max(65535, PORT_MESSAGE)
+      .optional(),
+    key: z
+      .string({ required_error: KEY_MESSAGE, invalid_type_error: KEY_MESSAGE })
+      .refine((value) => isAbsolute(value) && isKeyFile(value), KEY_MESSAGE)
+      .optional(),
+  },
+  { required_error: 'the entry is not an object', invalid_type_error: 'the entry is not an object' },
+);
+
+/** A registry entry as written in a registry file. */
+export type SshHostEntry = z.infer<typeof sshHostEntrySchema>;
 
 /** A valid entry together with the registry file it came from. */
 export interface SshHost extends SshHostEntry {
@@ -34,15 +67,7 @@ export interface SshHost extends SshHostEntry {
 
 export type SshEntryCheck = { ok: true; entry: SshHostEntry } | { ok: false; reason: string };
 
-const NAME_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
-const ADDRESS_PATTERN = /^[A-Za-z0-9._:\[\]-]{1,253}$/;
-
-function isAddress(value: unknown): value is string {
-  return typeof value === 'string' && ADDRESS_PATTERN.test(value) && !value.startsWith('-');
-}
-
-function isKeyFile(value: unknown): value is string {
-  if (typeof value !== 'string' || !isAbsolute(value)) return false;
+function isKeyFile(value: string): boolean {
   try {
     return statSync(value).isFile();
   } catch {
@@ -52,35 +77,11 @@ function isKeyFile(value: unknown): value is string {
 
 /** Checks one raw registry entry. A valid entry comes back with only the known fields. */
 export function validateSshHostEntry(value: unknown): SshEntryCheck {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return { ok: false, reason: 'the entry is not an object' };
+  const result = sshHostEntrySchema.safeParse(value);
+  if (!result.success) {
+    return { ok: false, reason: result.error.issues[0]?.message ?? 'the entry is not valid' };
   }
-  const { name, host, user, port, key } = value as Record<string, unknown>;
-  if (typeof name !== 'string' || !NAME_PATTERN.test(name)) {
-    return { ok: false, reason: 'name must be 1 to 64 characters: letters, digits, "_" or "-"' };
-  }
-  if (!isAddress(host)) {
-    return {
-      ok: false,
-      reason: 'host must be 1 to 253 characters: letters, digits, ".", ":", "[", "]" or "-", and not start with "-"',
-    };
-  }
-  const entry: SshHostEntry = { name, host };
-  if (user !== undefined) {
-    if (!isAddress(user)) return { ok: false, reason: 'user has the same form as host' };
-    entry.user = user;
-  }
-  if (port !== undefined) {
-    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
-      return { ok: false, reason: 'port must be an integer from 1 to 65535' };
-    }
-    entry.port = port;
-  }
-  if (key !== undefined) {
-    if (!isKeyFile(key)) return { ok: false, reason: 'key must be an absolute path to an existing file' };
-    entry.key = key;
-  }
-  return { ok: true, entry };
+  return { ok: true, entry: result.data };
 }
 
 /** The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command. */
@@ -113,12 +114,29 @@ function projectSshHostsPathOrWarn(): string | undefined {
   }
 }
 
-/** The text of a registry file that is a regular file no larger than MAX_REGISTRY_BYTES. Fails as openRegularFile does. */
+/**
+ * The text of a registry file that is a regular file no larger than MAX_REGISTRY_BYTES. Fails as openRegularFile does.
+ * At most MAX_REGISTRY_BYTES + 1 bytes are read, so a pseudo-file whose reported size is zero is still bounded.
+ */
 function readRegistryText(path: string): string {
   const fd = openRegularFile(path);
   try {
     if (fstatSync(fd).size > MAX_REGISTRY_BYTES) throw new Error(`the file is larger than ${MAX_REGISTRY_BYTES} bytes`);
-    return readFileSync(fd, 'utf8');
+    const buffer = Buffer.alloc(MAX_REGISTRY_BYTES + 1);
+    let total = 0;
+    while (total <= MAX_REGISTRY_BYTES) {
+      let bytesRead: number;
+      try {
+        bytesRead = readSync(fd, buffer, total, buffer.length - total, null);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EINTR') continue;
+        throw error;
+      }
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > MAX_REGISTRY_BYTES) throw new Error(`the file is larger than ${MAX_REGISTRY_BYTES} bytes`);
+    return buffer.subarray(0, total).toString('utf8');
   } finally {
     closeSync(fd);
   }

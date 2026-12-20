@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { loadSshHosts, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
@@ -75,6 +75,11 @@ describe('validateSshHostEntry', () => {
   ])('rejects %s', (_label, value) => {
     const result = validateSshHostEntry(value);
     expect(result.ok).toBe(false);
+  });
+
+  it('returns only the known fields of an accepted entry', () => {
+    const result = validateSshHostEntry({ name: 'prod', host: 'example.com', extra: 'ignored' });
+    expect(result).toEqual({ ok: true, entry: { name: 'prod', host: 'example.com' } });
   });
 });
 
@@ -184,6 +189,17 @@ describe('loadSshHosts', () => {
     expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
     expect(warnings).toEqual(['ssh host registry (project) is ignored: the file is larger than 65536 bytes']);
   });
+
+  it.skipIf(process.platform !== 'linux' || !existsSync('/proc/kallsyms'))(
+    'refuses a registry symlink to a size-zero pseudo-file that yields more than 64 KiB',
+    () => {
+      writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+      mkdirSync(join(repo, '.omc'), { recursive: true });
+      symlinkSync('/proc/kallsyms', join(repo, '.omc', 'ssh-hosts.json'));
+      expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+      expect(warnings).toEqual(['ssh host registry (project) is ignored: the file is larger than 65536 bytes']);
+    },
+  );
 
   it('refuses a registry path that is not a regular file', () => {
     writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
