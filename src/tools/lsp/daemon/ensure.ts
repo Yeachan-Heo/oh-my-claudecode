@@ -67,12 +67,17 @@ function ownerOf(): string {
 
 /**
  * Socket and pid paths for this user. The daemon directory and the file name carry the user, the protocol version and a hash of
- * the settings read by the LSP tools (OMC_LSP_*, OMC_DEVCONTAINER* and OMC_PYTHON_LSP), so users on one host do not share a
- * daemon directory, and clients with different settings use different daemons.
+ * the settings read by the LSP tools (OMC_LSP_*, OMC_DEVCONTAINER* and OMC_PYTHON_LSP) plus the executable-search environment,
+ * so users on one host do not share a daemon directory, and clients with different settings use different daemons.
  */
 export function resolveLspDaemonPaths(): LspDaemonPaths {
+  const executableEnvKeys = new Set(['PATH', 'PATHEXT', 'COMSPEC']);
   const settings = Object.keys(process.env)
-    .filter((key) => key.startsWith('OMC_LSP_') || key.startsWith('OMC_DEVCONTAINER') || key === 'OMC_PYTHON_LSP')
+    .filter((key) =>
+      key.startsWith('OMC_LSP_') ||
+      key.startsWith('OMC_DEVCONTAINER') ||
+      key === 'OMC_PYTHON_LSP' ||
+      executableEnvKeys.has(key.toUpperCase()))
     .sort()
     .map((key) => `${key}=${process.env[key] ?? ''}`);
   const owner = ownerOf();
@@ -252,6 +257,8 @@ const RETRY_AFTER_FAILURE_MS = 60_000;
 export class SharedLspDaemon {
   private sharedConnection: LspDaemonConnection | null = null;
   private connecting: Promise<LspDaemonConnection> | null = null;
+  // Bumped whenever close() supersedes in-flight starts, so an old start cannot publish a connection over a newer one.
+  private generation = 0;
   // The last failed start, and the time before which the daemon is not tried again.
   private failure: LspDaemonUnavailableError | null = null;
   private retryAt = 0;
@@ -265,7 +272,8 @@ export class SharedLspDaemon {
     if (this.sharedConnection && !this.sharedConnection.isClosed) return Promise.resolve(this.sharedConnection);
     if (this.failure && this.now() < this.retryAt) return Promise.reject(this.failure);
     if (this.connecting) return this.connecting;
-    const attempt = this.open();
+    const generation = this.generation;
+    const attempt = this.open(generation);
     this.connecting = attempt;
     // Clears only its own attempt: close() or a newer connect() may have replaced it while it ran.
     const clear = (): void => {
@@ -275,16 +283,22 @@ export class SharedLspDaemon {
     return attempt;
   }
 
-  private async open(): Promise<LspDaemonConnection> {
+  private async open(generation: number): Promise<LspDaemonConnection> {
     try {
       const connection = await ensureLspDaemonConnection(this.options());
+      if (generation !== this.generation) {
+        connection.close();
+        throw new LspDaemonUnavailableError('LSP daemon start was superseded by close');
+      }
       this.sharedConnection = connection;
       this.failure = null;
       return connection;
     } catch (error) {
       const unavailable = error instanceof LspDaemonUnavailableError ? error : new LspDaemonUnavailableError(messageOf(error));
-      this.failure = unavailable;
-      this.retryAt = this.now() + RETRY_AFTER_FAILURE_MS;
+      if (generation === this.generation) {
+        this.failure = unavailable;
+        this.retryAt = this.now() + RETRY_AFTER_FAILURE_MS;
+      }
       throw unavailable;
     }
   }
@@ -297,6 +311,7 @@ export class SharedLspDaemon {
 
   /** Detaches this process from the daemon. The daemon stops once its last lease is gone. */
   async close(): Promise<void> {
+    this.generation += 1;
     const pending = this.connecting;
     this.connecting = null;
     const connection = this.sharedConnection;

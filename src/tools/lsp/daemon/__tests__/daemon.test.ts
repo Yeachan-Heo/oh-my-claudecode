@@ -717,6 +717,16 @@ describe('LSP daemon ensure', () => {
     expect(resolveLspDaemonPaths().socketPath).not.toBe(defaultPath);
   });
 
+  it('the socket path changes with the executable-search environment', () => {
+    const defaultPath = resolveLspDaemonPaths().socketPath;
+    process.env.PATH = `${process.env.PATH ?? ''}${path.delimiter}${path.join(scratch, 'bin')}`;
+    const withPath = resolveLspDaemonPaths().socketPath;
+    expect(withPath).not.toBe(defaultPath);
+
+    process.env.PATHEXT = '.EXE;.CMD';
+    expect(resolveLspDaemonPaths().socketPath).not.toBe(withPath);
+  });
+
   it.runIf(process.platform === 'linux')('the fallback runtime root, daemon files and start lock are per user', () => {
     delete process.env.XDG_RUNTIME_DIR;
     const getuid = vi.spyOn(process, 'getuid').mockReturnValue(4242);
@@ -882,6 +892,51 @@ describe('LSP daemon failure memo', () => {
 
     expect(servers).toHaveLength(1);
     await until(() => servers[0].leaseCount() === 0);
+  }, 20_000);
+
+  it('a start superseded by close cannot overwrite the connection of a newer start', async () => {
+    const oldPaths = pathsIn('superseded-old');
+    const newPaths = pathsIn('superseded-new');
+    const entryPath = fileURLToPath(import.meta.url);
+    let attempts = 0;
+    let releaseFirstSpawn: () => void = () => undefined;
+    const firstSpawned = new Promise<void>((resolve) => {
+      releaseFirstSpawn = resolve;
+    });
+
+    const shared = new SharedLspDaemon(() => {
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          paths: oldPaths,
+          entryPath,
+          spawnDaemon: (endpoint) => {
+            releaseFirstSpawn();
+            setTimeout(() => {
+              void serve({ ...oldPaths, socketPath: endpoint }, [hoverTool()]);
+            }, 300);
+          },
+        };
+      }
+      return {
+        paths: newPaths,
+        entryPath,
+        spawnDaemon: (endpoint) => {
+          void serve({ ...newPaths, socketPath: endpoint }, [hoverTool()]);
+        },
+      };
+    });
+
+    const first = shared.call('lsp_hover', { file: 'a.ts' }, '/work').catch((error: unknown) => error);
+    await firstSpawned;
+    const closing = shared.close();
+    const second = shared.call('lsp_hover', { file: 'b.ts' }, '/work');
+
+    await expect(second).resolves.toEqual({ content: [{ type: 'text', text: 'hover /work/b.ts' }] });
+    await closing;
+    await shared.close();
+    await expect(first).resolves.toBeInstanceOf(LspDaemonUnavailableError);
+    await until(() => servers.length === 2 && servers.every((server) => server.leaseCount() === 0));
   }, 20_000);
 
   it('a daemon whose pid is alive but whose socket does not answer fails at once on the next call, with no spawn', async () => {

@@ -261,7 +261,7 @@ export const lspServersTool: ToolDefinition<Record<string, never>> = {
   description: 'List all known language servers and their installation status. Shows which servers are available and how to install missing ones.',
   schema: {},
   handler: async () => {
-    const servers = getAllServers();
+    const servers = await getAllServers();
 
     const installed = servers.filter(s => s.installed);
     const notInstalled = servers.filter(s => !s.installed);

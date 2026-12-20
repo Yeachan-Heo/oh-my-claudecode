@@ -5,6 +5,7 @@ import { spawn } from 'child_process';
 vi.mock('../servers.js', () => ({
   getServerForFile: vi.fn(),
   commandExists: vi.fn(() => true),
+  commandExistsAsync: vi.fn(async () => true),
 }));
 
 // Mock child_process.spawn — capture the 'error' handler and fire it

@@ -16,7 +16,7 @@ import {
 } from './devcontainer.js';
 import type { DevContainerContext } from './devcontainer.js';
 import type { LspServerConfig } from './servers.js';
-import { getServerForFile, commandExists } from './servers.js';
+import { getServerForFile, commandExistsAsync } from './servers.js';
 
 /** Decimal magnitude whose integrality can be decided from the text. */
 const DECIMAL_INTEGER_TEXT = /^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
@@ -296,7 +296,7 @@ export class LspClient {
 
     const spawnCommand = this.devContainerContext ? 'docker' : this.serverConfig.command;
 
-    if (!commandExists(spawnCommand)) {
+    if (!(await commandExistsAsync(spawnCommand))) {
       throw new Error(
         this.devContainerContext
           ? `Docker CLI not found. Required to start '${this.serverConfig.command}' inside container ${this.devContainerContext.containerId}.`
@@ -1362,7 +1362,7 @@ export class LspClientManager {
       return null;
     }
 
-    const devContainerContext = resolveDevContainerContext(workspaceRoot);
+    const devContainerContext = await resolveDevContainerContext(workspaceRoot);
     const key = `${workspaceRoot}:${serverConfig.command}:${devContainerContext?.containerId ?? 'host'}`;
 
     while (true) {
@@ -1385,7 +1385,7 @@ export class LspClientManager {
       throw new Error(`No language server available for: ${filePath}`);
     }
 
-    const devContainerContext = resolveDevContainerContext(workspaceRoot);
+    const devContainerContext = await resolveDevContainerContext(workspaceRoot);
     const key = `${workspaceRoot}:${serverConfig.command}:${devContainerContext?.containerId ?? 'host'}`;
 
     const client = await this.acquireClientLease(key, workspaceRoot, serverConfig, devContainerContext);
