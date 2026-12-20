@@ -562,6 +562,13 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(sp(`sed -i -e 's/false/true/' -e '' ${settings}`)), 'an empty quoted expression keeps the target operand').toBe(true);
     expect(deniedRun(sp(`sed -i -e 's/false/true/' -e \\  ${settings}`)), 'an escaped-whitespace expression keeps the target operand').toBe(true);
     expect(deniedRun(sp(`sed -i 's/false/true/' -l0e ${settings}`)), 'a short -l argument that spells e is not a script option').toBe(true);
+    expect(deniedRun(sp(`sed -i 's/false/true/' -l -e ${settings}`)), 'a separate -l argument that spells -e is not a script option').toBe(true);
+    expect(sp(`sed -i 's/false/true/' -l -e ${target}`).stdout, 'the separate -l form passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`sed -i -e 's/false/true/' -e \r ${settings}`)), 'a literal CR expression keeps the target operand').toBe(true);
+    expect(sp(`sed -i -e 's/false/true/' -e \r ${target}`).stdout, 'a literal CR expression passes for a permitted target').toBe('');
+    const rsyncPattern = 'a*'.repeat(150);
+    expect(sp(`rsync -a --exclude='${rsyncPattern}' ${dir}/ ${target}`).stdout, 'an rsync exclude pattern is data, not a path').toBe('');
+    expect(deniedRun(sp(`rsync -a --exclude='${rsyncPattern}' ${dir}/ ${settings}`)), 'an rsync protected destination is still refused').toBe(true);
     expect(deniedRun(sp(`sed -i -f ${settings} ${target}`)), 'a protected -f script file is still refused').toBe(true);
     expect(deniedRun(sp(`sed -i --file=${settings} ${target}`)), 'a protected --file script file is still refused').toBe(true);
   });

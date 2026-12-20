@@ -777,6 +777,34 @@ function writeCheckText(command) {
   }
   return out.replace(/["'\\]/g, '');
 }
+const RSYNC_DATA_OPTIONS = new Set(['--exclude', '--include', '--filter', '--out-format', '--log-format', '--chmod', '--usermap', '--groupmap', '--suffix', '--rsync-path', '--remote-option', '--max-size', '--min-size', '--bwlimit', '--timeout', '--contimeout', '--compress-level', '--block-size', '--port', '--sockopts', '--max-delete', '--modify-window', '--checksum-choice', '--compress-choice', '--iconv', '--info', '--debug']);
+function rsyncPathOperands(args) {
+  const operands = [];
+  let afterOptions = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!afterOptions && arg === '--') { afterOptions = true; continue; }
+    if (!afterOptions && arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const option = arg.slice(0, eq < 0 ? undefined : eq);
+      if (RSYNC_DATA_OPTIONS.has(option)) { if (eq < 0 && i + 1 < args.length) i++; continue; }
+      continue;
+    }
+    if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
+      for (let j = 1; j < arg.length; j++) {
+        if (arg[j] === 'f') { if (j + 1 === arg.length && i + 1 < args.length) i++; break; } // -f takes a filter rule, not a path
+      }
+      continue;
+    }
+    operands.push(arg);
+  }
+  return operands;
+}
+function writeCommandPathOperands(name, args) {
+  if (name === 'sed') return sedPathOperands(args);
+  if (name === 'rsync') return rsyncPathOperands(args);
+  return args;
+}
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 function bashWritesSupervision(command, config = guardConfig()) {
@@ -784,12 +812,12 @@ function bashWritesSupervision(command, config = guardConfig()) {
   const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {
-    const t = segment.trim().split(/\s+/).filter(Boolean).map((word) => word.split(EMPTY_QUOTE).join('').split(GLUE).join(' '));
+    const t = segment.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]+/).filter(Boolean).map((word) => word.split(EMPTY_QUOTE).join('').split(GLUE).join(' '));
     if (!t.length) continue;
     const name = base(t[0]);
     const args = t.slice(1);
     const writes = WRITE_COMMANDS.has(name) || (name === 'sed' && args.some((x) => /^-{1,2}i/.test(x)));
-    const pathArgs = name === 'sed' ? sedPathOperands(args) : args;
+    const pathArgs = writeCommandPathOperands(name, args);
     if (writes && pathArgs.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
     if (writes && pathArgs.some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
     for (let i = 0; i < t.length; i++) {
