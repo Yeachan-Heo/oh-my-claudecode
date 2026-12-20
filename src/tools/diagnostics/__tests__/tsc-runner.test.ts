@@ -15,8 +15,8 @@ describe('tsc-runner', () => {
     rmSync(testDir, { recursive: true, force: true });
   });
 
-  it('handles missing tsconfig.json gracefully', () => {
-    const result = runTscDiagnostics(testDir);
+  it('handles missing tsconfig.json gracefully', async () => {
+    const result = await runTscDiagnostics(testDir);
     
     expect(result.success).toBe(true);
     expect(result.diagnostics).toHaveLength(0);
@@ -24,7 +24,7 @@ describe('tsc-runner', () => {
     expect(result.warningCount).toBe(0);
   });
 
-  it('finds tsc in local node_modules/.bin', () => {
+  it('finds tsc in local node_modules/.bin', async () => {
     // Setup: create a minimal TypeScript project with local tsc
     const tsconfig = {
       compilerOptions: {
@@ -49,7 +49,7 @@ describe('tsc-runner', () => {
     
     // This test verifies the tsc resolution logic works without actually calling tsc
     // In a real integration test, we would have TypeScript installed
-    const result = runTscDiagnostics(testDir);
+    const result = await runTscDiagnostics(testDir);
     
     // The actual result depends on whether system tsc is available,
     // but we're primarily testing that it doesn't throw ENOENT errors
@@ -58,7 +58,7 @@ describe('tsc-runner', () => {
     expect(result.warningCount).toBeDefined();
   });
 
-  it('parses tsc error output correctly', () => {
+  it('parses tsc error output correctly', async () => {
     const tsconfig = {
       compilerOptions: {
         target: 'ES2020',
@@ -77,7 +77,7 @@ describe('tsc-runner', () => {
       'const x: number = "string";\n'
     );
     
-    const result = runTscDiagnostics(testDir);
+    const result = await runTscDiagnostics(testDir);
     
     // When tsc finds an error, it should parse it correctly
     if (!result.success) {
@@ -93,7 +93,7 @@ describe('tsc-runner', () => {
     }
   });
 
-  it('handles tsc execution with shell option on Windows', () => {
+  it('handles tsc execution with shell option on Windows', async () => {
     // This test verifies that the shell option is correctly set on Windows
     // In the actual code, shell: true is set on Windows to handle .cmd shims
     const tsconfig = {
@@ -111,9 +111,6 @@ describe('tsc-runner', () => {
     writeFileSync(join(testDir, 'empty.ts'), '');
     
     // This should not throw an error
-    expect(() => {
-      const result = runTscDiagnostics(testDir);
-      expect(result).toBeDefined();
-    }).not.toThrow();
+    await expect(runTscDiagnostics(testDir)).resolves.toBeDefined();
   });
 });

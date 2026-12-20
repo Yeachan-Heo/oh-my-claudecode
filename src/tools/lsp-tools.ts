@@ -515,11 +515,17 @@ let daemonFallbackReported = false;
 /** The longest delay a timer accepts; a longer timeout would fire at once. */
 const MAX_TIMER_MS = 2_147_483_647;
 
+/** Whole-scan bound for lsp_diagnostics_directory, which can start one server and check every file in a directory. */
+export const LSP_DIRECTORY_DIAGNOSTICS_TIMEOUT_MS = 30 * 60 * 1000;
+
 /**
- * Client-side bound for one routed call. A local call starts its server (up to the longest initialize timeout) and then makes one
- * request, so the daemon call gets the same bound.
+ * Client-side bound for one routed call. Other local calls start their server (up to the longest initialize timeout) and then make
+ * one request, so the daemon call gets the same bound. Directory diagnostics scans many files and gets its own whole-scan bound.
  */
-function daemonCallTimeoutMs(): number {
+function daemonCallTimeoutMs(toolName: string): number {
+  if (toolName === 'lsp_diagnostics_directory') {
+    return Math.min(LSP_DIRECTORY_DIAGNOSTICS_TIMEOUT_MS, MAX_TIMER_MS);
+  }
   const longestStart = Math.max(
     DEFAULT_LSP_REQUEST_TIMEOUT_MS,
     ...Object.values(LSP_SERVERS).map((server) => server.initializeTimeoutMs ?? 0),
@@ -533,7 +539,7 @@ function daemonCallTimeoutMs(): number {
  */
 function routeThroughDaemon<T extends { name: string; handler: (args: any) => Promise<LspToolResult> }>(tool: T): T {
   const localHandler = tool.handler;
-  const timeoutMs = daemonCallTimeoutMs();
+  const timeoutMs = daemonCallTimeoutMs(tool.name);
   const routed = {
     ...tool,
     handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {

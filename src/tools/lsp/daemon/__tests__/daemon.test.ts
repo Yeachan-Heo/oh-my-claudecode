@@ -744,6 +744,14 @@ describe('LSP daemon ensure', () => {
     process.env.OMC_LSP_IDLE_TIMEOUT_MS = '2000';
     expect(resolveLspDaemonPaths().socketPath).not.toBe(first);
   });
+
+  it('the socket path changes with OMC_PYTHON_LSP, so sessions with different Python backends use different daemons', () => {
+    delete process.env.OMC_PYTHON_LSP;
+    const tyBackend = resolveLspDaemonPaths().socketPath;
+
+    process.env.OMC_PYTHON_LSP = 'basedpyright';
+    expect(resolveLspDaemonPaths().socketPath).not.toBe(tyBackend);
+  });
 });
 
 describe('LSP daemon shared connection', () => {
@@ -1042,6 +1050,21 @@ describe('LSP tools routed through the daemon', () => {
 
     // A local fallback would answer here; a rejection shows the error came from the daemon and was not retried locally.
     await expect(hover.handler({ file: 'a.ts', line: 1, character: 0 })).rejects.toThrow('tool failed in the daemon');
+  });
+
+  it('gives lsp_diagnostics_directory its own whole-scan timeout', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    vi.resetModules();
+    const callLspDaemon = vi.fn<CallLspDaemon>(async () => ({ content: [] }));
+    vi.doMock('../ensure.js', () => ({ callLspDaemon }));
+    const lsp = await import('../../../lsp-tools.js');
+    const directory = (lsp.lspTools as unknown as Handled[]).find((tool) => tool.name === 'lsp_diagnostics_directory');
+    expect(directory).toBeDefined();
+
+    await directory!.handler({ directory: '/work' });
+
+    expect(callLspDaemon).toHaveBeenCalledTimes(1);
+    expect(callLspDaemon.mock.calls[0][3]).toBe(30 * 60 * 1000);
   });
 });
 
