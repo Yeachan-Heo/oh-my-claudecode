@@ -262,6 +262,24 @@ describe('stage-router resolveRoleAssignment', () => {
       expect(out.provider).toBe('claude');
       expect(out.agent).toBe('omc');
     });
+
+    it('does not pass an external provider model id to the pinned orchestrator', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { orchestrator: { provider: 'codex', model: 'gpt-5.3-codex' } } },
+      };
+      const out = resolveRoleAssignment('orchestrator', cfg);
+      expect(out.provider).toBe('claude');
+      expect(out.model).toBe(resolveRoleAssignment('orchestrator', EMPTY).model);
+    });
+
+    it('does not pass an external provider model id to the orchestrator fallback', () => {
+      const cfg: PluginConfig = {
+        team: { roleRouting: { orchestrator: { provider: 'gemini', model: 'gemini-2.5-pro' } } },
+      };
+      const snap = buildResolvedRoutingSnapshot(cfg);
+      expect(snap.orchestrator.fallback.provider).toBe('claude');
+      expect(snap.orchestrator.fallback.model).toBe(buildResolvedRoutingSnapshot(EMPTY).orchestrator.fallback.model);
+    });
   });
 
   describe('alias normalization', () => {
