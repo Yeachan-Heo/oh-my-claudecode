@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (97 Total)](#skills-97-total)
+|- [Skills (99 Total)](#skills-99-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -155,7 +155,9 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_JEV_LOCAL_MODEL` | `gemma3:1b` | Model the local Jev server asks the engine for. |
 | `DISABLE_OMC`              | _(unset)_            | Set to `1` or `true` to disable all OMC hooks |
 | `OMC_SKIP_HOOKS`           | _(unset)_            | Comma-separated list of hook names to skip                                                                                                                                                                                                                                  |
-| `OMC_GIT_GUARDRAILS`       | _(unset)_            | `1` force-enables the destructive-git PreToolUse guard in any session; `0` always disables it (immediate exit, wins over everything). With the variable unset, the guard is on by default while an active unattended mode (ralph/autopilot/team/ultragoal) is detected.      |
+| `OMC_GIT_GUARDRAILS`       | _(unset)_            | `1` force-enables the destructive-git PreToolUse guard in any session; `0` disables it (immediate exit), except for a team worker under `OMC_TEAM_PR_FLOW=1`, whose PR flow check runs whatever this says (see [Team worktree mode](TEAM-WORKTREE-MODE.md)). With the variable unset, the guard is on by default while an active unattended mode (ralph/autopilot/team/ultragoal) is detected. |
+| `OMC_READ_DEDUP`           | _(unset)_            | `1` refuses a Read of a file whose content the agent still holds, unchanged since its last Read; the identical repeat goes through. See [Read dedup](HOOKS.md#read-dedup-scriptslibread-dedupmjs-omc_read_dedup1). |
+| `OMC_FORMATTER`            | _(unset)_            | `1` runs the configured formatters on the file that an Edit, Write or MultiEdit changed, and adds a note to the model context when the formatter changed it. Off by default. The probes and runs of one edit share a 2 s budget, inside the 3 s hook timeout. See [Formatter](HOOKS.md#formatter-scriptspost-tool-formattermjs-scriptslibformattermjs). |
 | `OMC_PRESERVE_DIRTY`       | _(unset)_            | `1` copies a dirty worktree into `<git common dir>/omc-preserve/` before a destructive git command (`reset --hard`, `clean`, `checkout .`, `restore .`, `branch -D` keeps the branch tips) and before `omc teleport remove --force` and team worktree cleanup. The copy keeps tracked changes as a stash commit under `refs/omc/preserve/`, plus the untracked and ignored files. `require` also refuses the destructive step when the copy is incomplete. Snapshots older than 14 days are pruned. Off by default. |
 | `OMC_PRESERVE_MAX_BYTES`   | `104857600`          | Total size in bytes of the file copies in one snapshot (default 100 MB). A file over the limit leaves the snapshot incomplete. Invalid values use the default. |
 | `OMC_RUN_BUDGET_TOKENS`    | _(unset)_            | Opt-in session token budget for unattended modes. Ralph and autopilot compare spend at iteration/phase boundaries (via the `trace_summary` tool): warn at 90%, stop with a resumable budget report at 100%. Advisory today — the model reads the tool output.               |
@@ -873,6 +875,22 @@ node scripts/record-pane-frames.mjs extract --from <frames.txt> --state <working
 
 The operate manifest also needs `alive`, `pane_unchanged_ms`, `transcript_unchanged_ms` and `last_entry` for each recorded frame; `class` replaces `state`.
 
+### `omc tool-policy`
+
+Named policies that decide one tool call in the PreToolUse hook. A policy is enabled by a switch file: `.omc/tool-policies.json` (project), `.omc/tool-policies.local.json` (local, meant for git ignore) or `~/.omc/tool-policies.json` (user), each with a non-empty `enabledPolicies` list. The files add up; `policyParams` come from the first file that defines a policy. `mode` is `enforce` (default) or `observe`; `OMC_TOOL_POLICIES=0` turns the whole catalog off. Default off: no file, no decision.
+
+```bash
+omc tool-policy list
+omc tool-policy show block-rm-rf
+omc tool-policy enable block-sudo [--scope local|user]
+omc tool-policy disable block-sudo
+omc tool-policy status
+omc tool-policy review      # decisions per policy from the hit log
+```
+
+- The thirteen policies and their categories are in `docs/HOOKS.md` (Tool Policy Catalog).
+- `observe` logs each hit as `would-deny` (or `would-ask`, `would-instruct`) to `tool-policy-log.jsonl` in the state directory and lets the call through.
+
 ### `omc lookout`
 
 Pre-flight danger scan for autonomous runs. Before an unattended effort starts (graph run, autopilot, launch, a multi-agent team), lookout scans the task briefing and the workspace state and reports machine-readable findings. Advisory by design: it never blocks, never mutates, and has no skip-file backdoor.
@@ -1216,7 +1234,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (97 Total)
+## Skills (99 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1254,6 +1272,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `debug`                   | Diagnose the current OMC session or repository state                           | `/oh-my-claudecode:debug`                   |
 | `deep-interview`          | Socratic deep interview with ambiguity gating                                  | `/oh-my-claudecode:deep-interview`                |
 | `deepinit`                | Generate hierarchical AGENTS.md documentation                                  | `/oh-my-claudecode:deepinit`                |
+| `discipline`              | Turn discipline mode on or off: plan, check, review and root-cause gates           | `/oh-my-claudecode:discipline`             |
 | `diagram`                 | Model-invoked visual explanations — smallest view (pseudocode, tree, Mermaid, diff) that carries the point | `/oh-my-claudecode:diagram`                |
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
 | `execute`                 | Carry an approved task through to working, verified code                       | `/oh-my-claudecode:execute`                |
@@ -1263,6 +1282,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
 | `goal-draft`              | Turn a fuzzy intention into a /goal condition the Goal evaluator can judge; writes it for the user to apply | `/oh-my-claudecode:goal-draft`              |
+| `guard`                   | Session guard: careful Bash asks; freeze blocks writes outside a directory     | `/oh-my-claudecode:guard`                   |
 | `hillclimb`                 | Sustained single-metric climbing loop: hypothesis, measurement, one commit per verified win | `/oh-my-claudecode:hillclimb`               |
 | `harbor`                  | Shipyard intake gate: verify external issues and PRs, hand a signature docket  | `/oh-my-claudecode:harbor`                  |
 | `handoff`                 | Write a handoff file that carries the session into a fresh one, loaded once after `/clear` | `/oh-my-claudecode:handoff`                 |
@@ -1466,12 +1486,12 @@ OMC registers hook scripts across Claude Code lifecycle events. For detailed doc
 | **SessionStart**       | `session-start.mjs`, `setup-init.mjs` (init), `setup-maintenance.mjs` (maintenance) | 5s, 30s, 60s |
 | **PreToolUse**         | `pre-tool-enforcer.mjs`                                                                                           | 60s trusted Worker |
 | **PermissionRequest**  | `permission-handler.mjs` (Bash only)                                                                              | 5s trusted Worker |
-| **PostToolUse**        | `post-tool-verifier.mjs`, `project-memory-posttool.mjs` (Read, Write, Edit, Glob, Grep, Bash), `post-tool-rules-injector.mjs` | 10s, 3s, 3s trusted Workers |
+| **PostToolUse**        | `post-tool-verifier.mjs`, `project-memory-posttool.mjs` (Read, Write, Edit, Glob, Grep, Bash), `post-tool-rules-injector.mjs`, `auto-check.mjs` (Write, Edit, MultiEdit) | 10s, 3s, 3s trusted Workers, 30s child |
 | **PostToolUseFailure** | `post-tool-use-failure.mjs`                                                                                       | 3s               |
 | **SubagentStart**      | `subagent-tracker.mjs start`                                                                                      | 3s               |
 | **SubagentStop**       | `subagent-tracker.mjs stop`                                                                                       | 5s               |
 | **PreCompact**         | `pre-compact.mjs`                                                                                                 | 10s trusted Worker |
-| **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`                | 5s, 3s, 20s, 10s; trusted Worker for `context-guard-stop` |
+| **Stop**               | `context-guard-stop.mjs`, `workflow-drift-guard.mjs`, `persistent-mode.mjs`, `code-simplifier.mjs`, `auto-check.mjs stop` | 5s, 3s, 20s, 10s, 130s; trusted Worker for `context-guard-stop` |
 | **SessionEnd**         | `session-end.mjs`                                                                                                 | 30s              |
 
 For each UserPromptSubmit command, 30s is the outer host fuse, including any launcher delay before `run.cjs`. Exact canonical targets use the trusted Worker branch only when their manifest event matches: the prompt hooks receive the 8s keyword-detector or 12s skill-injector execution caps, while the PreToolUse, PostToolUse, Stop, PreCompact and PermissionRequest hooks retain their manifest-derived inner budgets. Generic targets, untrusted paths, event mismatches, and invocations with extra arguments retain the isolated child-process path. A command that never starts the runner can take the entire 30s per-command fuse, and host scheduling does not imply an aggregate latency.

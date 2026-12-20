@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { claimsCompletion } from './completion-claim.mjs';
+import { DISCIPLINE_STATE_FILE, disciplineOn, disciplineStopBlock } from './discipline.mjs';
 import { gitHead } from './finalize-receipts.mjs';
 import { evaluateFinalizeFromReceipts } from './finalize-verdict.mjs';
 import { readProjectFinalizeSection } from './finalize-config.mjs';
@@ -57,6 +58,12 @@ function messageTail(data) {
 }
 
 function gate({ directory, omcRoot, sessionId, data, reentry, ultragoalActive }) {
+  if (sessionId && SESSION_ID_RE.test(sessionId) && disciplineOn()) {
+    try {
+      const block = disciplineStopBlock(join(sessionDir(omcRoot, sessionId), DISCIPLINE_STATE_FILE), messageTail(data));
+      if (block) return block;
+    } catch { /* the discipline gate never breaks the stop */ }
+  }
   if (process.env.OMC_FINALIZE !== '1' || !sessionId || !SESSION_ID_RE.test(sessionId)) return null;
   const dir = sessionDir(omcRoot, sessionId);
   if (!existsSync(join(dir, 'finalize-required.json')) && !ultragoalActive) return null;

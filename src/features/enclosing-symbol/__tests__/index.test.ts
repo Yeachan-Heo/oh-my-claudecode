@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { astGrepStatus, enclosingSymbols, MAX_FILE_BYTES } from '../index.js';
+import { astGrepStatus, enclosingSymbols, MAX_FILE_BYTES, syntaxErrorLines } from '../index.js';
 
 let dir: string;
 
@@ -76,5 +76,26 @@ describe('enclosingSymbols', () => {
   it('reports whether ast-grep loads in this process', () => {
     const status = astGrepStatus();
     expect(status.available).toBe(true);
+  });
+});
+
+describe('syntaxErrorLines', () => {
+  it('reports the line and column of an ERROR node', () => {
+    const file = fixture('bad.py', 'def f(:\n    pass\n');
+    const result = syntaxErrorLines(file);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.errors.length).toBeGreaterThan(0);
+    expect(result.errors[0].line).toBe(1);
+  });
+
+  it('reports no error for code that parses', () => {
+    const file = fixture('good.py', 'def f():\n    return 1\n');
+    expect(syntaxErrorLines(file)).toEqual({ status: 'ok', errors: [] });
+  });
+
+  it('skips a language it does not read', () => {
+    const file = fixture('notes.md', '# needle\n');
+    expect(syntaxErrorLines(file)).toEqual({ status: 'skipped', reason: 'unsupported' });
   });
 });

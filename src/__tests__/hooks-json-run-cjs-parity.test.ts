@@ -34,6 +34,8 @@ interface Scenario {
   payload: Record<string, unknown>;
   seed?: Seed[];
   env?: Record<string, string>;
+  // What the direct run must show, for a scenario whose parity alone would also hold when both runs fail the same way.
+  check?: (direct: Outcome) => void;
 }
 interface Outcome {
   status: number | null;
@@ -114,9 +116,21 @@ const SCENARIOS: Scenario[] = [
   { id: 'ptv-bash', script: 'post-tool-verifier.mjs', payload: post('Bash', { command: 'npm test' }, { stdout: 'Tests 3 passed', stderr: '', interrupted: false, isImage: false }) },
   { id: 'ptv-edit', script: 'post-tool-verifier.mjs', payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }) },
   { id: 'ptv-agent-remember', script: 'post-tool-verifier.mjs', payload: post('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix' }, { content: [{ type: 'text', text: 'Done. <remember>tests live in src</remember>' }], totalTokens: 12000, totalToolUseCount: 4, totalDurationMs: 9000 }) },
+  {
+    id: 'rules-edit-formatter-off',
+    script: 'post-tool-rules-injector.mjs',
+    payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }),
+    check: (direct) => {
+      // The module loads and runs with the formatter off: no error, and no formatter note in the context.
+      expect(direct.status).toBe(0);
+      expect(direct.stderr).toBe('');
+      expect(direct.stdout).not.toContain('formatted by');
+    },
+  },
   { id: 'pm-read', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
+  { id: 'ac-edit', script: 'auto-check.mjs', env: { OMC_AUTO_CHECK: '1' }, payload: post('Edit', { file_path: '$PROJ/src/a.ts', old_string: '1', new_string: '2' }, { filePath: '$PROJ/src/a.ts', oldString: '1', newString: '2', structuredPatch: [] }) },
   { id: 'il-session-start', script: 'instructions-loaded-journal.mjs', payload: { hook_event_name: 'InstructionsLoaded', file_path: '$PROJ/src/a.ts', load_reason: 'session_start' } },
   { id: 'grep-context-bash', script: 'post-tool-grep-context.mjs', env: { OMC_GREP_CONTEXT: '1' }, payload: post('Bash', { command: 'grep -rn export src' }, { stdout: 'src/a.ts:1:export const a = 1;', stderr: '', interrupted: false, isImage: false }) },
   { id: 'ptf-bash', script: 'post-tool-use-failure.mjs', payload: { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'toolu_x1', error: 'Command failed with exit code 1', is_interrupt: false } },
@@ -129,6 +143,7 @@ const SCENARIOS: Scenario[] = [
   { id: 'budget-stop', script: 'budget-guard.mjs', payload: stop('Partially done, more to do.') },
   { id: 'cs-stop', script: 'code-simplifier.mjs', payload: stop('Done.') },
   { id: 'stop-dispatch', script: 'stop-dispatch.mjs', payload: stop('Done.') },
+  { id: 'ac-stop', script: 'auto-check.mjs', args: ['stop'], env: { OMC_AUTO_CHECK: '1' }, payload: stop('Done.') },
   { id: 'se-exit', script: 'session-end.mjs', payload: { hook_event_name: 'SessionEnd', reason: 'prompt_input_exit' } },
 ];
 
@@ -338,6 +353,10 @@ describe.skipIf(process.platform === 'win32')('hooks/hooks.json through run.cjs 
     });
     expect(mismatched.map(scenario => scenario.id)).toEqual([]);
   });
+
+  it.each(SCENARIOS.filter(scenario => scenario.check).map(scenario => [scenario.id, scenario] as const))('%s: direct outcome meets its check', (_id, scenario) => {
+    scenario.check!(outcome(scenario, 'direct'));
+  }, 60_000);
 
   it.each(SCENARIOS.map(scenario => [scenario.id, scenario] as const))('%s: run.cjs matches direct execution', (_id, scenario) => {
     const run = outcome(scenario, 'run');

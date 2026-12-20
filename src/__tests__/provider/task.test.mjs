@@ -239,6 +239,14 @@ process.exit(code);
     check(!r.stdout.includes(KEY) && !r.stderr.includes(KEY), 'key in the output');
   });
 
+  // The doctor starts claude against the profile's model server: with a local service that does not start, the doctor takes no lease, so
+  // the server is not up and claude must not be called; the doctor fails instead.
+  it('(D9) doctor against a local model service that does not start: claude is not called and the doctor exits non-zero', () => {
+    const f = fixture({ localService: { command: process.execPath, args: ['-e', 'process.exit(1)'], readyTimeoutMs: 1000, idleStopMs: 60000 } });
+    const r = doctor(f, { FAKE_SCENARIO: 'ok' });
+    check(r.status !== 0 && r.called === false, js({ s: r.status, called: r.called, o: r.stdout.slice(0, 300), e: r.stderr.slice(0, 300) }));
+  }, 60000);
+
   it('(2) the --settings file as for a worker of a provider role: 0600, no mcpServers, subagents on the subagent model, OMC_JEV=off, the test address, PATH with the shims, the Bash guard; the key not in the file', () => {
     const f = fixture();
     const r = doctor(f, { FAKE_SCENARIO: 'ok' });

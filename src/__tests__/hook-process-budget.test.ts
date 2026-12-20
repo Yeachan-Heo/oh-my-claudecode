@@ -44,13 +44,13 @@ const EXPECTED_LINUX: Record<string, number> = {
   SessionStart: 6,
   PreToolUse: 2,
   PermissionRequest: 1,
-  PostToolUse: 5,
+  PostToolUse: 7,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
   PreCompact: 1,
   InstructionsLoaded: 2,
-  Stop: 11, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (2 processes)
+  Stop: 13, // workflow-drift-guard.mjs, code-simplifier.mjs, stop-dispatch.mjs and auto-check.mjs stop run as children so they can be killed on timeout (2 processes each); context-guard-stop.mjs is a Worker thread (1).
   SessionEnd: 1,
 };
 
@@ -59,13 +59,13 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   SessionStart: 9,
   PreToolUse: 2,
   PermissionRequest: 1,
-  PostToolUse: 6,
+  PostToolUse: 9,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
   PreCompact: 1,
   InstructionsLoaded: 3,
-  Stop: 16, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout; stop-dispatch.mjs (3 processes)
+  Stop: 19, // workflow-drift-guard.mjs, code-simplifier.mjs, stop-dispatch.mjs and auto-check.mjs stop run as children so they can be killed on timeout (3 processes each); context-guard-stop.mjs is a Worker thread (1).
   SessionEnd: 1,
 };
 
