@@ -141,13 +141,14 @@ describe('every Node entry point hardens the Windows executable search', () => {
     for (const name of readdirSync(join(ROOT, 'templates', 'hooks')).filter((n) => n.endsWith('.mjs'))) found.add(`templates/hooks/${name}`);
     found.add('scripts/run-provider-advisor.js'); // `omc ask` spawns it
     found.add('src/hud/index.ts'); // the HUD statusline wrapper imports dist/hud/index.js
+    found.add('src/features/watch-pr/capture-cli.ts'); // documented direct capture entry (skills/babysit)
     return [...found].sort();
   }
 
   it('finds the known entry points', () => {
     const found = entryPoints();
     for (const known of ['scripts/run.cjs', 'src/cli/index.ts', 'src/mcp/standalone-server.ts', 'src/mcp/team-server.ts',
-      'src/team/runtime-cli.ts', 'scripts/cleanup-orphans.mjs', 'templates/hooks/pre-tool-use.mjs']) {
+      'src/team/runtime-cli.ts', 'scripts/cleanup-orphans.mjs', 'templates/hooks/pre-tool-use.mjs', 'src/features/watch-pr/capture-cli.ts']) {
       expect(found).toContain(known);
     }
   });
@@ -156,4 +157,16 @@ describe('every Node entry point hardens the Windows executable search', () => {
     expect(entryPoints().filter((rel) => !hardens(rel))).toEqual([]);
   });
 
+});
+
+describe('scripts/omc-doctor.mjs sets the variable before its first spawn', () => {
+  // The doctor imports no plugin files, so it sets the variable inline. Every spawn it makes after that line, npm-latest included, inherits it.
+  it('sets NoDefaultCurrentDirectoryInExePath above the first spawn call', () => {
+    const lines = readFileSync(join(ROOT, 'scripts', 'omc-doctor.mjs'), 'utf8').split('\n');
+    const isCode = (line: string) => !/^\s*\/\//.test(line);
+    const setAt = lines.findIndex((line) => isCode(line) && /process\.env\.NoDefaultCurrentDirectoryInExePath\s*=\s*'1'/.test(line));
+    const spawnAt = lines.findIndex((line) => isCode(line) && /\b(spawnSync|spawn|execSync|execFileSync|execFile|exec)\(/.test(line));
+    expect(setAt).toBeGreaterThanOrEqual(0);
+    expect(spawnAt).toBeGreaterThan(setAt);
+  });
 });
