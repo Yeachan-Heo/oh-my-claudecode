@@ -3,12 +3,13 @@
  * The review artifacts are written by the test itself, in the shape that report_findings saves.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { reviewCommand } from '../../../cli/commands/review.js';
 import type { StoredFinding, ReviewVerdict } from '../../../tools/review-findings-tools.js';
-import { classifyNavDiff } from '../docs-nav.js';
+import { approachNote } from '../approach.js';
+import { classifyNavDiff, navGlobsSetting } from '../docs-nav.js';
 import { readRoundsState, recordRound, roundsStatePath, type RecordResult } from '../index.js';
 
 const SAVED = {
@@ -20,6 +21,7 @@ const ENV_KEYS = ['OMC_REVIEW_ROUNDS', 'OMC_REVIEW_APPROACH_ROUNDS', 'OMC_REVIEW
 
 let base: string;
 let artifact: string;
+let artifactWrites = 0;
 
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), 'review-rounds-'));
@@ -71,7 +73,8 @@ function writeArtifact(findings: StoredFinding[], verdict: ReviewVerdict = 'COMM
     JSON.stringify({
       schemaVersion: 1,
       reviewId: 'sess-1',
-      updatedAt: '2026-12-18T00:00:00.000Z',
+      // Each write has its own time, so two saved reviews with the same findings are different artifacts.
+      updatedAt: new Date(Date.parse('2026-12-18T00:00:00.000Z') + ++artifactWrites * 1000).toISOString(),
       verdict,
       openQuestions: [],
       findings,
@@ -223,13 +226,53 @@ describe('review rounds: the round state and the severity floor', () => {
   });
 });
 
+describe('review rounds: the round state and the severity floor, regressions', () => {
+  it('clean rounds in a row are not flat, so two of them do not engage the critical floor', () => {
+    record(85, batch(1, ['LOW', 'LOW']));
+    record(85, batch(2, ['LOW', 'LOW']));
+    const results = [record(85, []), record(85, []), record(85, [])];
+
+    expect(results.map((result) => result.flatRounds)).toEqual([0, 0, 0]);
+    expect(results[2].floor).toBe('suggestion');
+    expect(results[2].floorKind).toBe('auto');
+  });
+
+  it('a reused id is not the same finding: a different defect under it is fresh, the same defect again is not', () => {
+    const first = record(86, [finding('F1', 'LOW', { summary: 'Defect one.' })]);
+    const reused = record(86, [finding('F1', 'LOW', { summary: 'Defect two.' })]);
+    const repeated = record(86, [finding('F1', 'LOW', { summary: 'Defect two.' })]);
+
+    expect([first.fresh, reused.fresh, repeated.fresh]).toEqual([1, 1, 0]);
+  });
+
+  it('the same saved review is refused when it is recorded again, and the round count does not move', () => {
+    writeArtifact(batch(1, ['LOW']));
+    recordRound({ pr: 87, artifactFile: artifact, srcLines: 50, floor: 'auto', cwd: base });
+
+    expect(() => recordRound({ pr: 87, artifactFile: artifact, srcLines: 50, floor: 'auto', cwd: base })).toThrow('already recorded as round 1');
+    expect(readRoundsState(87, base).round).toBe(1);
+  });
+
+  it('without OMC_REVIEW_ROUNDS every rounds subcommand prints disabled, even with arguments that would fail', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await reviewCommand(['rounds', 'record', '--pr', '77', '--artifact', artifact, '--src-lines', '10', '--severity-floor', 'high'], base);
+    await reviewCommand(['rounds', 'status'], base);
+    await reviewCommand(['rounds', 'classify'], base);
+    await reviewCommand(['rounds'], base);
+
+    expect(log.mock.calls).toEqual([['disabled'], ['disabled'], ['disabled'], ['disabled']]);
+    expect(process.exitCode ?? 0).toBe(0);
+    expect(existsSync(roundsStatePath(77, base))).toBe(false);
+  });
+});
+
 describe('review rounds: the approach signal', () => {
   /** Rounds 1 to lastRound on one PR: round 1 has src0 lines, the last round has lastSrc lines and lastVerdict. */
   function reachRound(pr: number, src0: number, lastRound: number, lastSrc: number, lastVerdict: ReviewVerdict): RecordResult {
     let result: RecordResult | undefined;
     for (let round = 1; round <= lastRound; round++) {
       const last = round === lastRound;
-      result = record(pr, [], { srcLines: round === 1 ? src0 : last ? lastSrc : src0, verdict: last ? lastVerdict : 'REQUEST CHANGES' });
+      result = record(pr, batch(round, ['LOW']), { srcLines: round === 1 ? src0 : last ? lastSrc : src0, verdict: last ? lastVerdict : 'REQUEST CHANGES' });
     }
     if (result === undefined) throw new Error('no rounds recorded');
     return result;
@@ -256,6 +299,12 @@ describe('review rounds: the approach signal', () => {
   it('the round threshold is OMC_REVIEW_APPROACH_ROUNDS, default 5', () => {
     process.env.OMC_REVIEW_APPROACH_ROUNDS = '4';
     expect(reachRound(95, 120, 4, 360, 'REQUEST CHANGES').approachNote).toBeTypeOf('string');
+  });
+
+  it('gives no note for a round without findings, whatever the verdict', () => {
+    const input = { verdict: 'COMMENT' as const, round: 5, approachRounds: 5, src0: 120, srcLines: 360 };
+    expect(approachNote({ ...input, findings: 0 })).toBeUndefined();
+    expect(approachNote({ ...input, findings: 1 })).toBeTypeOf('string');
   });
 
   it('a damaged state file counts as round 1 with no signal', () => {
@@ -373,9 +422,69 @@ describe('review rounds: the docs-nav profile', () => {
     expect(classifyChange(OLD, LABELS_ONLY, 'src/guide/_meta.ts')).toBe('full');
   });
 
-  it('classifies a file that matches no navigation glob from OMC_REVIEW_NAV_GLOBS as full', () => {
+  it('classifies a file that matches no glob from OMC_REVIEW_NAV_GLOBS as full', () => {
     writeRepoFile(REL, LABELS_ONLY);
-    expect(classifyNavDiff(diffOf(REL, OLD, LABELS_ONLY), { cwd: base, globs: ['other/**/*.ts'] })).toBe('full');
+    process.env.OMC_REVIEW_NAV_GLOBS = 'other/**/*.ts';
+    expect(classifyNavDiff(diffOf(REL, OLD, LABELS_ONLY), { cwd: base, globs: navGlobsSetting() })).toBe('full');
+  });
+
+  it('reads OMC_REVIEW_NAV_GLOBS as trimmed comma-separated globs, and an unset or empty value means the default', () => {
+    expect(navGlobsSetting()).toEqual(['docs/**/_meta.ts']);
+    process.env.OMC_REVIEW_NAV_GLOBS = '';
+    expect(navGlobsSetting()).toEqual(['docs/**/_meta.ts']);
+    process.env.OMC_REVIEW_NAV_GLOBS = ' , ';
+    expect(navGlobsSetting()).toEqual(['docs/**/_meta.ts']);
+    process.env.OMC_REVIEW_NAV_GLOBS = ' a/**/_meta.ts , b/*.ts ';
+    expect(navGlobsSetting()).toEqual(['a/**/_meta.ts', 'b/*.ts']);
+  });
+
+  it('classifies 25 changed lines as full, one above the 24 that qualify', () => {
+    const labelled = (label: string) =>
+      ['export default {', ...Array.from({ length: 13 }, (_, i) => (i < 12 ? `  e${i}: '${label} ${i}',` : `  e${i}: 'Same ${i}',`)), '}', ''].join('\n');
+    expect(classifyChange(labelled('Old'), labelled('New'), 'docs/c/_meta.ts')).toBe('docs-nav');
+    expect(classifyChange(labelled('Old'), labelled('New').replace('export default {\n', 'export default {\n\n'), 'docs/d/_meta.ts')).toBe('full');
+  });
+
+  it('classifies a two-hunk edit with labels at the top and at the bottom as docs-nav', () => {
+    const tall = ['export default {', ...Array.from({ length: 20 }, (_, i) => `  e${i}: 'Label ${i}',`), '}', ''].join('\n');
+    writeRepoFile(REL, tall.replace("'Label 0'", "'Top'").replace("'Label 19'", "'Bottom'"));
+    const top = diffOf(REL, tall, tall.replace("'Label 0'", "'Top'"));
+    const bottom = diffOf(REL, tall, tall.replace("'Label 19'", "'Bottom'"));
+    const diff = `${top.slice(0, top.indexOf('@@'))}${top.slice(top.indexOf('@@'), -1)}\n${bottom.slice(bottom.indexOf('@@'))}`;
+    expect(classifyNavDiff(diff, { cwd: base, globs: ['docs/**/_meta.ts'] })).toBe('docs-nav');
+  });
+
+  it('classifies an edit made after the diff was taken as full', () => {
+    writeRepoFile(REL, LABELS_ONLY.replace("'API'", "'Edited later'"));
+    expect(classifyNavDiff(diffOf(REL, OLD, LABELS_ONLY), { cwd: base, globs: ['docs/**/_meta.ts'] })).toBe('full');
+  });
+
+  it('classifies a diff with the missing final newline marker as full', () => {
+    writeRepoFile(REL, LABELS_ONLY);
+    expect(classifyNavDiff(diffOf(REL, OLD, LABELS_ONLY), { cwd: base, globs: ['docs/**/_meta.ts'] })).toBe('docs-nav');
+    const marked = diffOf(REL, OLD, LABELS_ONLY).replace(/\n$/, '\n\\ No newline at end of file\n');
+    expect(classifyNavDiff(marked, { cwd: base, globs: ['docs/**/_meta.ts'] })).toBe('full');
+  });
+
+  it('classifies a navigation file reached through a symlink as full', () => {
+    expect(classifyChange(OLD, LABELS_ONLY, 'docs/real/_meta.ts')).toBe('docs-nav');
+    mkdirSync(join(base, 'docs/link'), { recursive: true });
+    symlinkSync(join(base, 'docs/real/_meta.ts'), join(base, 'docs/link/_meta.ts'));
+    expect(classifyNavDiff(diffOf('docs/link/_meta.ts', OLD, LABELS_ONLY), { cwd: base, globs: ['docs/**/_meta.ts'] })).toBe('full');
+  });
+
+  it('rounds classify prints the profile with the switch on, and disabled with it off', async () => {
+    writeRepoFile(REL, LABELS_ONLY);
+    writeFileSync(join(base, 'change.diff'), diffOf(REL, OLD, LABELS_ONLY));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    process.env.OMC_REVIEW_ROUNDS = '1';
+    await reviewCommand(['rounds', 'classify', '--diff', 'change.diff'], base);
+    expect(log).toHaveBeenLastCalledWith('docs-nav');
+
+    delete process.env.OMC_REVIEW_ROUNDS;
+    await reviewCommand(['rounds', 'classify', '--diff', 'change.diff'], base);
+    expect(log).toHaveBeenLastCalledWith('disabled');
   });
 
   it('classifies a mode change as full', () => {
