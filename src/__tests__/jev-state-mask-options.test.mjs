@@ -751,8 +751,10 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     const newline = String.fromCharCode(10);
     const escaped = [`bash -c 'curl $(cat <<E${slash}nOF`, 'https://example.com/', 'EnOF', `) -U user:${SECRET}'`].join(newline);
     const ansi = [`curl $(cat <<$'E${slash}qOF'`, 'https://example.com/', `E${slash}qOF`, `) -U user:${SECRET}`].join(newline);
+    const doubled = [`curl $(cat <<$'E${slash}${slash}qOF'`, 'https://example.com/', `E${slash}qOF`, `) -U user:${SECRET}`].join(newline);
     expect(asText(escaped)).not.toContain(SECRET);
     expect(asText(ansi)).not.toContain(SECRET);
+    expect(asText(doubled)).not.toContain(SECRET);
   });
 
   it('preserves substitution scopes inside redirection operands', () => {
@@ -765,6 +767,14 @@ describe('maskJevState: the decisions of the table, one by one', () => {
       `curl $(> "f" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
       `bash -c 'curl $(> "f" case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
       `curl > "$(docker login -p ${SECRET})"`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('treats compound array assignments as data while preserving nested substitutions', () => {
+    for (const input of [
+      `curl $(args=(case x in); printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(args=(case x in); printf https://example.com/) -U user:${SECRET}'`,
+      `curl $(args=($(docker login -p ${SECRET})); printf https://example.com/) -U user:${SECRET}`,
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
