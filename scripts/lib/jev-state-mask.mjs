@@ -340,7 +340,8 @@ function lexShell(text) {
   const regionParent = [];
   const regionClose = [];
   const stack = [];
-  // pairs of [index, what]: 0 a command ends, 1 a region of commands opens, 2 it closes
+  // pairs of [index, what]: 0 a command ends, 1 a region of commands opens, 2 it closes,
+  // 3 a command inside a quoted script ends, 4 a quoted script opens, 5 it closes
   const marks = [];
   let tooDeep = -1;
   const open = (kind, at) => {
@@ -354,13 +355,13 @@ function lexShell(text) {
     regionKind.push(kind);
     regionClose.push(-1);
     close[at] = -1;
-    if (kind >= SUB) marks.push(at, 1);
+    marks.push(at, kind >= SUB ? 1 : 4);
   };
   const shut = (at) => {
     const id = stack.pop();
     regionClose[id] = at;
     close[regionOpen[id]] = at + 1;
-    if (regionKind[id] >= SUB) marks.push(at, 2);
+    marks.push(at, regionKind[id] >= SUB ? 2 : 5);
   };
   let dollar = -2;
   let i = 0;
@@ -474,11 +475,16 @@ function lexShell(text) {
   // The shell words of a context, as the lexer reads them: quotes and escapes are removed from a word's value, a command of its own
   // ($( ), backticks, a group) is skipped here and scanned from its own region, and a quote of an outer shell is also scanned on its
   // own (flat, as the inner shell's text), so `docker 'login' -p x` and `'docker' login -p x` are the same two words.
-  const scanContext = (start, end, flat, onWord) => {
+  const scanContext = (start, end, flat, onWord, onBoundary) => {
     let i = start;
     while (i < end) {
       const c = text[i];
-      if (WHITE.test(c) || c === ';' || c === '&' || c === '|' || c === '\r' || c === ')') {
+      if (c === ';' || c === '&' || c === '|' || c === '\n') {
+        onBoundary?.(i);
+        i++;
+        continue;
+      }
+      if (WHITE.test(c) || c === '\r' || c === ')') {
         i++;
         continue;
       }
@@ -613,9 +619,13 @@ function lexShell(text) {
   // password kind) a login phrase of adjacent words separated by blanks, so quoted words (`docker 'login'`, `'docker' login`) count too.
   // The gap between two adjacent shell words: blanks only, with escaped newlines (line continuations) allowed in between.
   const blankBetween = (from, to) => /^(?:[ \t]|\\\n)+$/.test(text.slice(from, to));
+  // Command boundaries inside the quoted scripts that are scanned as flat contexts, added to the lexer's marks once.
+  const flatBoundaries = [];
+  let flatMarksAdded = false;
   const programEvents = (kind) => {
     const events = [];
     const word = PROGRAM_WORD[kind];
+    const allWords = new RegExp(word.source, 'gi');
     const scan = (start, end, flat) => {
       let prev = null;
       let prev2 = null;
@@ -623,19 +633,24 @@ function lexShell(text) {
         // a program of the kind at its source position in the raw word (a shell escape such as C:\\bin\\mysql.exe or
         // /opt/my\\ tools/curl keeps the program name there), or in the unescaped word when shell quoting split the name;
         // a quoted word is scanned from its region too, at the exact position of each of its words
-        const at = text.slice(from, to).search(word);
-        if (at !== -1) events.push(from + at);
-        else if (word.test(value)) events.push(from);
+        let foundRaw = false;
+        for (const match of text.slice(from, to).matchAll(allWords)) {
+          events.push([from + match.index, flat]);
+          foundRaw = true;
+        }
+        if (!foundRaw && word.test(value)) events.push([from, flat]);
         if (kind === 'password') {
           const blank = prev !== null && prev.to <= from && blankBetween(prev.to, from);
           if (blank && LOGIN_WORD.test(value)) {
-            if (LOGIN_TOOL_WORD.test(prev.value)) events.push(prev.from);
+            if (LOGIN_TOOL_WORD.test(prev.value)) events.push([prev.from, flat]);
             else if (REGISTRY_WORD.test(prev.value) && prev2 !== null && prev2.to <= prev.from
-              && blankBetween(prev2.to, prev.from) && HELM_WORD.test(prev2.value)) events.push(prev2.from);
+              && blankBetween(prev2.to, prev.from) && HELM_WORD.test(prev2.value)) events.push([prev2.from, flat]);
           }
           prev2 = prev;
           prev = { from, to, value };
         }
+      }, (at) => {
+        if (flat && !flatMarksAdded) flatBoundaries.push(at);
       });
     };
     scan(0, n, false);
@@ -644,8 +659,19 @@ function lexShell(text) {
       const end = regionClose[id] === -1 ? n : regionClose[id];
       if (start < end) scan(start, end, regionKind[id] <= DQ);
     }
-    events.sort((a, b) => a - b);
-    return events.filter((at, i) => i === 0 || at !== events[i - 1]);
+    if (!flatMarksAdded) {
+      flatMarksAdded = true;
+      if (flatBoundaries.length > 0) {
+        const pairs = [];
+        for (let k = 0; k < marks.length; k += 2) pairs.push([marks[k], marks[k + 1]]);
+        for (const at of flatBoundaries) pairs.push([at, 3]);
+        pairs.sort((a, b) => a[0] - b[0]);
+        marks.length = 0;
+        for (const [at, what] of pairs) marks.push(at, what);
+      }
+    }
+    events.sort((a, b) => a[0] - b[0] || Number(a[1]) - Number(b[1]));
+    return events.filter((event, i) => i === 0 || event[0] !== events[i - 1][0] || event[1] !== events[i - 1][1]);
   };
 
   return {
@@ -707,27 +733,38 @@ function lexShell(text) {
         programs = programEvents(kind);
         programIndexes.set(kind, programs);
       }
-      const seen = [false];
+      const outer = [false];
+      const quoted = [false];
       let p = 0;
       let m = 0;
       return (offset) => {
         if (tooDeep >= 0 && offset >= tooDeep) return true;
         for (;;) {
-          const nextProgram = p < programs.length ? programs[p] : Infinity;
+          const nextProgram = p < programs.length ? programs[p][0] : Infinity;
           const nextMark = m < marks.length ? marks[m] : Infinity;
           if (Math.min(nextProgram, nextMark) >= offset) break;
           if (nextMark < nextProgram) {
             const what = marks[m + 1];
-            if (what === 0) seen[seen.length - 1] = false;
-            else if (what === 1) seen.push(false);
-            else if (seen.length > 1) seen.pop();
+            if (what === 0) {
+              outer[outer.length - 1] = false;
+              quoted[quoted.length - 1] = false;
+            } else if (what === 1) {
+              outer.push(false);
+              quoted.push(false);
+            } else if (what === 2) {
+              if (outer.length > 1) outer.pop();
+              if (quoted.length > 1) quoted.pop();
+            } else if (what === 3) quoted[quoted.length - 1] = false;
+            else if (what === 4) quoted.push(false);
+            else if (quoted.length > 1) quoted.pop();
             m += 2;
           } else {
-            seen[seen.length - 1] = true;
+            const state = programs[p][1] ? quoted : outer;
+            state[state.length - 1] = true;
             p++;
           }
         }
-        return seen[seen.length - 1];
+        return outer[outer.length - 1] || quoted[quoted.length - 1];
       };
     },
   };
