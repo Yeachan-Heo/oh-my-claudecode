@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createThinkingBlockValidatorHook,
+  isExtendedThinkingModel,
   validateMessage,
 } from '../index.js';
 import type { MessageWithParts } from '../types.js';
@@ -63,5 +64,32 @@ describe('thinking-block-validator issue #1386 regression', () => {
       thinking: SYNTHETIC_THINKING_CONTENT,
     });
     expect((insertedPart as { thinking?: string }).thinking).not.toContain(staleThinking);
+  });
+});
+
+describe('thinking-block-validator current Claude model families', () => {
+  it.each(['claude-sonnet-5', 'claude-haiku-4-5', 'claude-fable-5'])(
+    'treats %s as an extended-thinking model',
+    (modelID) => {
+      expect(isExtendedThinkingModel(modelID)).toBe(true);
+    },
+  );
+
+  it('keeps non-Claude models outside the extended-thinking check', () => {
+    expect(isExtendedThinkingModel('gpt-4o')).toBe(false);
+  });
+
+  it('prepends a synthetic thinking block to a text-only assistant message on claude-sonnet-5', () => {
+    const messages: MessageWithParts[] = [
+      {
+        info: { id: 'assistant-1', role: 'assistant' },
+        parts: [{ type: 'text', text: 'Answer without thinking' }],
+      },
+    ];
+
+    const result = validateMessage(messages[0], messages, 0, 'claude-sonnet-5');
+
+    expect(result.fixed).toBe(true);
+    expect(messages[0].parts[0]).toMatchObject({ type: 'thinking', synthetic: true });
   });
 });
