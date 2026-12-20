@@ -265,7 +265,7 @@ const C_ESCAPES = { a: 0x07, b: 0x08, t: 0x09, n: 0x0a, v: 0x0b, f: 0x0c, r: 0x0
 
 // git quotes a path with control characters, quotes, backslashes or non-ASCII bytes as a C string: "a\"b", "nl\nname", "\303\251".
 // The text is latin1 (one character per byte), so the escapes give back the exact bytes of the name.
-function unquoteGitPath(text) {
+export function unquoteGitPath(text) {
   const raw = Buffer.from(text, 'latin1');
   if (raw[0] !== 0x22) return raw.toString('utf8');
   const bytes = [];
