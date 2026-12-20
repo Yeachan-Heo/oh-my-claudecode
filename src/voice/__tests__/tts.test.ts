@@ -58,6 +58,7 @@ describe("synthesizeToFile", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     process.env.PATH = savedPath;
     rmSync(dir, { recursive: true, force: true });
   });

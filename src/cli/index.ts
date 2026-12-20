@@ -1375,7 +1375,7 @@ tmpCmd
 
 tmpCmd
   .command('track <path> <category>')
-  .description('Track a file under the OS temp dir as test or temp (refused outside it, exit 1)')
+  .description('Track a file under the OS temp dir as test or temp (refused outside it, exit 1); clean never collects a test row, only forget or deep does')
   .action((filePath: string, category: string) => {
     printTmpResult(runTmpCommand('track', { cwd: process.cwd(), filePath, category }));
   });

@@ -51,6 +51,9 @@ child.on("error", () => { cleanup(); process.exit(1); });
 child.on("exit", (code) => { cleanup(); process.exit(code ?? 1); });
 `;
 
+/** A WAV render that runs longer than this is ended and rejected, so a hung engine cannot hold its caller. */
+const ENGINE_TIMEOUT_MS = 60_000;
+
 const SECRET_SUFFIX = /(_API_KEY|_TOKEN|_SECRET|_PASSWORD)$/;
 
 /** Environment for the engine: no OMC_* variables and no credential-looking names. */
@@ -230,7 +233,8 @@ export function speak(text: string, options: TtsOptions = {}): number | null {
 
 /**
  * Renders the text to a WAV file at wavPath with the engine and resolves once the engine has exited 0 and written the
- * file. The engine reads the text from a temporary directory, which is removed when the engine ends.
+ * file. The engine reads the text from a temporary directory, which is removed when the engine ends. The engine is ended
+ * and the promise rejected after ENGINE_TIMEOUT_MS; a template without {audio_path} is rejected before the engine runs.
  */
 export function synthesizeToFile(text: string, wavPath: string, options: TtsOptions = {}): Promise<void> {
   if (text.trim() === "") return Promise.reject(new Error("nothing to synthesize: the text is empty"));
@@ -240,6 +244,10 @@ export function synthesizeToFile(text: string, wavPath: string, options: TtsOpti
     template = engineTemplate(env, options.platform ?? process.platform, options.voice ?? "", true);
   } catch (error) {
     return Promise.reject(error);
+  }
+  // Checked before the engine runs: a template without {audio_path} would play the speech on this machine and then fail.
+  if (!template.some((token) => token.includes("{audio_path}"))) {
+    return Promise.reject(new Error("OMC_VOICE_TTS_CMD has no {audio_path}, so it cannot write the WAV file a voice note needs"));
   }
   const workDir = mkdtempSync(join(tmpdir(), "omc-tts-"));
   const textPath = join(workDir, "text.txt");
@@ -251,11 +259,18 @@ export function synthesizeToFile(text: string, wavPath: string, options: TtsOpti
   return new Promise((resolve, reject) => {
     const cleanup = () => rmSync(workDir, { recursive: true, force: true });
     const child = spawn(cmd, args, { stdio: "ignore", windowsHide: true, env: engineEnv(env) });
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      cleanup();
+      reject(new Error(`voice engine ${cmd} passed the time limit of ${ENGINE_TIMEOUT_MS} ms`));
+    }, ENGINE_TIMEOUT_MS);
     child.on("error", (error) => {
+      clearTimeout(timer);
       cleanup();
       reject(new Error(`voice engine ${cmd} failed to start: ${error.message}`));
     });
     child.on("close", (code) => {
+      clearTimeout(timer);
       cleanup();
       if (code !== 0) return reject(new Error(`voice engine ${cmd} ended with exit code ${code}`));
       if (!existsSync(wavPath)) return reject(new Error(`voice engine ${cmd} did not write ${wavPath}`));

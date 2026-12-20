@@ -40,6 +40,7 @@ export declare function recordTempFile(options: {
   filePath: string;
   tmpRoot?: string;
   scratchpadDir?: string;
+  projectDir?: string;
   category?: string;
   now?: Date;
 }): { ok: true; added: boolean; path: string } | { ok: false; rule: string };

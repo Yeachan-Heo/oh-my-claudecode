@@ -52,6 +52,7 @@ describe('omc tmp track on a Windows drive mount', () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.output).toContain('mnt-drive');
-    expect(runTmpCommand('status', { cwd: project }).output).toBe('No tracked temp files.');
+    // A directory that is not a git project shares one state root, so the check is for this file only.
+    expect(runTmpCommand('status', { cwd: project }).output).not.toContain('tmp_scratch.txt');
   });
 });

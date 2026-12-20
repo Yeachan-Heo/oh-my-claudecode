@@ -966,7 +966,7 @@ export async function sendWebhook(
  * Get the effective platform config for an event.
  * Event-level config overrides top-level defaults.
  */
-function getEffectivePlatformConfig<T>(
+export function getEffectivePlatformConfig<T>(
   platform: NotificationPlatform,
   config: NotificationConfig,
   event: NotificationEvent,

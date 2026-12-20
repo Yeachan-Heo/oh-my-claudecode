@@ -171,8 +171,14 @@ export interface ReplyListenerState {
   generation?: string;
   /** Platform-provided start identity that prevents PID-reuse signalling. */
   processStartIdentity?: string;
-  /** ISO time of the last Telegram voice message delivered to a session; enables voice replies for 10 minutes. */
-  voiceOriginAt?: string;
+  /** The last Telegram voice message delivered to a session; enables voice replies to that session for 10 minutes. */
+  voiceOrigin?: VoiceOrigin;
+}
+
+/** When a Telegram voice message reached a session (ISO time), and which session it was. */
+export interface VoiceOrigin {
+  at: string;
+  sessionId: string;
 }
 
 /** Daemon configuration (written to state file) */
@@ -319,9 +325,9 @@ function writeDaemonState(state: ReplyListenerState): void {
   writeSecureFile(STATE_FILE_PATH, JSON.stringify(state, null, 2));
 }
 
-/** When the last Telegram voice message reached a session (ISO time), or null. */
-export function getVoiceOriginAt(): string | null {
-  return readDaemonState()?.voiceOriginAt ?? null;
+/** The last Telegram voice message delivered to a session, or null. */
+export function getVoiceOrigin(): VoiceOrigin | null {
+  return readDaemonState()?.voiceOrigin ?? null;
 }
 
 /**
@@ -1434,7 +1440,7 @@ async function handleTelegramVoice(
     );
     if (success) {
       state.messagesInjected++;
-      state.voiceOriginAt = new Date().toISOString();
+      state.voiceOrigin = { at: new Date().toISOString(), sessionId: mapping.sessionId };
       writeDaemonState(state);
     } else {
       state.errors++;

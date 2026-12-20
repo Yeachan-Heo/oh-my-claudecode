@@ -16,8 +16,10 @@ import { tmpdir } from "os";
 import { join } from "path";
 import type { NotificationResult, TelegramNotificationConfig } from "./types.js";
 import { sendTelegramVoice } from "./dispatcher.js";
-import { toSpeech } from "../voice/speech-text.js";
+import { readVoiceConfig } from "../voice/config.js";
+import { speechText } from "../voice/speech-text.js";
 import { engineEnv, synthesizeToFile } from "../voice/tts.js";
+import type { VoiceOrigin } from "./reply-listener.js";
 
 /** Longest incoming voice message that is transcribed. */
 export const VOICE_MAX_SECONDS = 120;
@@ -29,11 +31,14 @@ export const VOICE_REPLY_WINDOW_MS = 10 * 60_000;
 const FFMPEG_TIMEOUT_MS = 60_000;
 const HTTP_TIMEOUT_MS = 10_000;
 
-/** True when an incoming voice message was delivered at most VOICE_REPLY_WINDOW_MS before `now`. */
-export function voiceReplyWindowOpen(voiceOriginAt: string | null | undefined, now: number = Date.now()): boolean {
-  if (!voiceOriginAt) return false;
-  const origin = Date.parse(voiceOriginAt);
-  return Number.isFinite(origin) && now >= origin && now - origin <= VOICE_REPLY_WINDOW_MS;
+/**
+ * True when the incoming voice message that opened the window was delivered to `sessionId` at most
+ * VOICE_REPLY_WINDOW_MS before `now`. Another session's voice message does not open it.
+ */
+export function voiceReplyWindowOpen(origin: VoiceOrigin | null | undefined, sessionId: string, now: number = Date.now()): boolean {
+  if (!origin || origin.sessionId !== sessionId) return false;
+  const at = Date.parse(origin.at);
+  return Number.isFinite(at) && now >= at && now - at <= VOICE_REPLY_WINDOW_MS;
 }
 
 /** Runs ffmpeg with the given arguments after the fixed options. Rejects with the reason; a missing binary is named. */
@@ -122,8 +127,9 @@ export async function downloadTelegramFile(botToken: string, fileId: string, des
 
 /**
  * Renders a reply as a voice note and sends it as a reply to `replyTo`. The text is the already redacted
- * last assistant message; it is reduced to speech with toSpeech. Throws when the speech or the conversion
- * fails (ffmpeg missing included); the caller logs the reason.
+ * last assistant message. It is turned into speech the same way as the local Stop speech (speechText), and read
+ * in the voice saved by `omc voice set`. Throws when the speech or the conversion fails (ffmpeg missing included);
+ * the caller logs the reason.
  */
 export async function sendVoiceReply(
   config: TelegramNotificationConfig,
@@ -131,13 +137,14 @@ export async function sendVoiceReply(
   replyTo: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<NotificationResult> {
-  const speech = toSpeech(text, env.OMC_VOICE_LANG?.trim() || "en");
+  const speech = await speechText(text, env.OMC_VOICE_LANG?.trim() || "en", { env });
   if (speech === "") return { platform: "telegram", success: false, error: "nothing to say" };
   const workDir = mkdtempSync(join(tmpdir(), "omc-voice-reply-"));
   try {
     const wavPath = join(workDir, "reply.wav");
     const oggPath = join(workDir, "reply.ogg");
-    await synthesizeToFile(speech, wavPath, { env });
+    const voiceId = readVoiceConfig().voiceId;
+    await synthesizeToFile(speech, wavPath, { env, voice: typeof voiceId === "string" ? voiceId : "" });
     await runFfmpeg(["-i", wavPath, "-c:a", "libopus", "-b:a", "32k", "-ac", "1", oggPath], env);
     return await sendTelegramVoice(config, { oggPath, replyTo });
   } finally {

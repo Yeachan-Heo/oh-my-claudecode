@@ -76,6 +76,7 @@ export function runTmpCommand(action: TmpAction, options: TmpCommandOptions): Tm
         sessionId: MANUAL_SESSION_ID,
         filePath: path,
         category: options.category,
+        projectDir: options.cwd,
       });
       if (!result.ok) return done(`Refused by rule ${result.rule}: ${path}`, 1);
       return done(result.added ? `Tracked ${result.path} as ${options.category}.` : `Already tracked: ${result.path}`);

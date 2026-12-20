@@ -94,12 +94,14 @@ export type {
 export { redactTokens } from "./redact.js";
 
 import type {
-  NotificationConfig,
   NotificationEvent,
   NotificationPlatform,
   NotificationPayload,
+  NotificationResult,
   DispatchResult,
+  TelegramNotificationConfig,
 } from "./types.js";
+import type { SessionMapping } from "./session-registry.js";
 import {
   getNotificationConfig,
   isEventEnabled,
@@ -109,7 +111,7 @@ import {
   shouldIncludeTmuxTail,
 } from "./config.js";
 import { formatNotification } from "./formatter.js";
-import { dispatchNotifications } from "./dispatcher.js";
+import { dispatchNotifications, getEffectivePlatformConfig } from "./dispatcher.js";
 import { getCurrentTmuxSession } from "./tmux.js";
 import { getHookConfig, resolveEventTemplate } from "./hook-config.js";
 import { interpolateTemplate } from "./template-engine.js";
@@ -117,27 +119,57 @@ import { redactReplyTokens, redactTokens } from "./redact.js";
 import { basename, join } from "path";
 import { getOmcRoot } from "../lib/worktree-paths.js";
 
+/** Records a message this notification sent, so a reply to that message reaches the session that sent it. */
+async function registerReplyMessage(
+  payload: NotificationPayload,
+  platform: SessionMapping["platform"],
+  messageId: string,
+): Promise<void> {
+  const { registerMessage } = await import("./session-registry.js");
+  registerMessage({
+    platform,
+    messageId,
+    sessionId: payload.sessionId,
+    tmuxPaneId: payload.tmuxPaneId ?? "",
+    tmuxSessionName: payload.tmuxSession || "",
+    event: payload.event,
+    createdAt: new Date().toISOString(),
+    projectPath: payload.projectPath,
+    ...(payload.approval ? { approvalRef: payload.approval } : {}),
+    ...(payload.event === "ask-user-question" && payload.askUserQuestionPrompts?.[0]
+      ? {
+          askUserQuestionOptionCount: payload.askUserQuestionPrompts[0].options.length,
+          askUserQuestionAllowOther: payload.askUserQuestionPrompts[0].allowOther !== false,
+        }
+      : {}),
+  });
+}
+
 /**
- * Sends the reply as a Telegram voice note when the last incoming voice message is within the reply window.
- * Nothing is sent without a voice message before. Failures (ffmpeg missing included) are logged, never thrown.
+ * Sends the reply as a Telegram voice note to the chat of the event's Telegram config, when the last incoming voice
+ * message reached this session within the reply window. Nothing is sent otherwise. Failures (ffmpeg missing included)
+ * are logged, never thrown. Returns the send result, or null when nothing was sent.
  */
 async function replyByVoice(
-  telegram: NonNullable<NotificationConfig["telegram"]>,
+  telegram: TelegramNotificationConfig,
   text: string,
+  sessionId: string,
   replyTo: string | undefined,
-): Promise<void> {
+): Promise<NotificationResult | null> {
   try {
-    const { getVoiceOriginAt } = await import("./reply-listener.js");
+    const { getVoiceOrigin } = await import("./reply-listener.js");
     const { voiceReplyWindowOpen, sendVoiceReply } = await import("./telegram-voice.js");
-    if (!voiceReplyWindowOpen(getVoiceOriginAt())) return;
+    if (!voiceReplyWindowOpen(getVoiceOrigin(), sessionId)) return null;
     const result = await sendVoiceReply(telegram, text, replyTo);
     if (!result.success) {
       console.error(`[notifications] voice reply not sent: ${redactTokens(result.error ?? "unknown error")}`);
     }
+    return result;
   } catch (error) {
     console.error(
       `[notifications] voice reply not sent: ${redactTokens(error instanceof Error ? error.message : String(error))}`,
     );
+    return null;
   }
 }
 
@@ -310,32 +342,13 @@ export async function notify(
       (payload.tmuxPaneId || payload.event === "approval-request")
     ) {
       try {
-        const { registerMessage } = await import("./session-registry.js");
         for (const r of result.results) {
           if (
             r.success &&
             r.messageId &&
             (r.platform === "discord-bot" || r.platform === "telegram" || r.platform === "slack-bot" || r.platform === "feishu")
           ) {
-            registerMessage({
-              platform: r.platform,
-              messageId: r.messageId,
-              sessionId: payload.sessionId,
-              tmuxPaneId: payload.tmuxPaneId ?? "",
-              tmuxSessionName: payload.tmuxSession || "",
-              event: payload.event,
-              createdAt: new Date().toISOString(),
-              projectPath: payload.projectPath,
-              ...(payload.approval
-                ? { approvalRef: payload.approval }
-                : {}),
-              ...(payload.event === "ask-user-question" && payload.askUserQuestionPrompts?.[0]
-                ? {
-                    askUserQuestionOptionCount: payload.askUserQuestionPrompts[0].options.length,
-                    askUserQuestionAllowOther: payload.askUserQuestionPrompts[0].allowOther !== false,
-                  }
-                : {}),
-            });
+            await registerReplyMessage(payload, r.platform, r.messageId);
           }
         }
       } catch {
@@ -343,15 +356,21 @@ export async function notify(
       }
     }
 
-    // Voice note after the text message: only for a session-idle reply, and only when the switch is on
-    const telegramReply = result.results.find((r) => r.platform === "telegram" && r.success);
-    if (
-      event === "session-idle" &&
-      process.env.OMC_VOICE_TELEGRAM_REPLY === "1" &&
-      payload.lastAssistantMessage &&
-      config.telegram
-    ) {
-      await replyByVoice(config.telegram, payload.lastAssistantMessage, telegramReply?.messageId);
+    // Voice note after the text message: only for a session-idle reply with the switch on. It goes to the chat and bot of
+    // this event's Telegram config, and only when that config is enabled and its text send was attempted.
+    if (event === "session-idle" && process.env.OMC_VOICE_TELEGRAM_REPLY === "1" && payload.lastAssistantMessage) {
+      const telegram = getEffectivePlatformConfig<TelegramNotificationConfig>("telegram", config, event);
+      const telegramText = result.results.find((r) => r.platform === "telegram");
+      if (telegram?.enabled && telegramText && telegramText.error !== "Not configured") {
+        const voice = await replyByVoice(telegram, payload.lastAssistantMessage, payload.sessionId, telegramText.messageId);
+        if (voice?.success && voice.messageId && payload.tmuxPaneId) {
+          try {
+            await registerReplyMessage(payload, "telegram", voice.messageId);
+          } catch {
+            // Non-fatal: reply correlation is best-effort
+          }
+        }
+      }
     }
 
     return result;

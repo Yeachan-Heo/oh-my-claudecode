@@ -75,7 +75,8 @@ describe('omc tmp', () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.output).toContain('project-dir');
-    expect(runTmpCommand('status', { cwd: app }).output).toBe('No tracked temp files.');
+    // A directory that is not a git project shares one state root, so the check is for this file only.
+    expect(runTmpCommand('status', { cwd: app }).output).not.toContain('test_main.py');
   });
 
   it('track refuses a file inside a git tree with the git-tree rule', () => {
