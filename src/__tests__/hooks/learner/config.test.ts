@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync, rmSync, unlinkSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 
@@ -53,5 +53,20 @@ describe("learner config defaults", () => {
     unlinkSync(join(configDir, "omc", "learner.json"));
 
     expect(loadConfig().enabled).toBe(true);
+  });
+
+  it("loadConfig does not share defaults after a corrupt learner.json", async () => {
+    const { loadConfig } = await import("../../../hooks/learner/config.js");
+    mkdirSync(join(configDir, "omc"), { recursive: true });
+    writeFileSync(join(configDir, "omc", "learner.json"), "{bad");
+
+    const first = loadConfig();
+    first.enabled = false;
+    first.quality.minScore = 99;
+
+    unlinkSync(join(configDir, "omc", "learner.json"));
+    const second = loadConfig();
+    expect(second.enabled).toBe(true);
+    expect(second.quality.minScore).toBe(50);
   });
 });

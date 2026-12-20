@@ -78,7 +78,7 @@ export function loadConfig(): LearnerConfig {
     if (DEBUG_ENABLED) {
       console.error('[learner] Error loading config:', error);
     }
-    return mergeConfig(DEFAULT_CONFIG, {});
+    return DEFAULT_CONFIG;
   }
 }
 
