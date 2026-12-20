@@ -13,7 +13,7 @@ const SHA_C = 'c'.repeat(40);
 function layer(overrides: Partial<StackLayerEvidence> = {}): StackLayerEvidence {
   return {
     child: { state: 'OPEN', headRefName: 'feat/two', baseRefName: 'feat/one', headRefOid: SHA_B },
-    parent: { state: 'OPEN', headRefName: 'feat/one', headRefOid: SHA_A },
+    parent: { state: 'OPEN', headRefName: 'feat/one', baseRefName: 'main', headRefOid: SHA_A },
     mergeBaseOid: SHA_A,
     blockers: [],
     ...overrides,
@@ -23,14 +23,14 @@ function layer(overrides: Partial<StackLayerEvidence> = {}): StackLayerEvidence 
 describe('deriveStackLifecycle', () => {
   it('asks for a retarget when the parent merged and the child still targets its branch', () => {
     const result = deriveStackLifecycle(layer({
-      parent: { state: 'MERGED', headRefName: 'feat/one', headRefOid: SHA_A },
+      parent: { state: 'MERGED', headRefName: 'feat/one', baseRefName: 'main', headRefOid: SHA_A },
     }));
     expect(result).toMatchObject({ state: 'upstream-merged-retarget', actionable: true });
   });
 
   it('asks for an update when the parent head moved past the child base', () => {
     const result = deriveStackLifecycle(layer({
-      parent: { state: 'OPEN', headRefName: 'feat/one', headRefOid: SHA_C },
+      parent: { state: 'OPEN', headRefName: 'feat/one', baseRefName: 'main', headRefOid: SHA_C },
     }));
     expect(result).toMatchObject({ state: 'upstream-updated-stale', actionable: true });
   });
@@ -55,14 +55,23 @@ describe('deriveStackLifecycle', () => {
   it('never gives an action state to a closed child layer', () => {
     const merged = deriveStackLifecycle(layer({
       child: { state: 'MERGED', headRefName: 'feat/two', baseRefName: 'feat/one', headRefOid: SHA_B },
-      parent: { state: 'MERGED', headRefName: 'feat/one', headRefOid: SHA_C },
+      parent: { state: 'MERGED', headRefName: 'feat/one', baseRefName: 'main', headRefOid: SHA_C },
     }));
     expect(merged).toMatchObject({ state: 'unknown', actionable: false });
     const closed = deriveStackLifecycle(layer({
       child: { state: 'CLOSED', headRefName: 'feat/two', baseRefName: 'feat/one', headRefOid: SHA_B },
-      parent: { state: 'OPEN', headRefName: 'feat/one', headRefOid: SHA_C },
+      parent: { state: 'OPEN', headRefName: 'feat/one', baseRefName: 'main', headRefOid: SHA_C },
     }));
     expect(closed).toMatchObject({ state: 'unknown', actionable: false });
+  });
+
+  it('answers unknown when the parent PR was closed without merging', () => {
+    expect(deriveStackLifecycle(layer({
+      parent: { state: 'CLOSED', headRefName: 'feat/one', baseRefName: 'main', headRefOid: SHA_C },
+    }))).toMatchObject({ state: 'unknown', actionable: false });
+    expect(deriveStackLifecycle(layer({
+      parent: { state: 'CLOSED', headRefName: 'feat/one', baseRefName: 'main', headRefOid: SHA_A },
+    }))).toMatchObject({ state: 'unknown', actionable: false });
   });
 
   it('answers unknown when the parent layer is missing', () => {

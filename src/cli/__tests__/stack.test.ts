@@ -139,6 +139,21 @@ describe('omc stack status', () => {
     expect(text).toContain('actionable: true');
   });
 
+  it('prints a retarget prompt that rebases onto the parent base branch and retargets to it', async () => {
+    const base = commit('a.txt', 'one');
+    git(['branch', 'feat/one']);
+    git(['checkout', '-q', '-b', 'feat/two']);
+    const childHead = commit('b.txt', 'two');
+    fakePr('feat/two', {
+      title: 'Second', state: 'OPEN', baseRefName: 'feat/one', headRefName: 'feat/two', headRefOid: childHead,
+    });
+    fakePr('feat/one', { title: 'First', state: 'MERGED', baseRefName: 'main', headRefName: 'feat/one', headRefOid: base });
+
+    const text = await runStatus(['--branch', 'feat/two', '--prompt']);
+    expect(text).toContain('Rebase feat/two onto origin/main and retarget its PR from feat/one to main.');
+    expect(text).not.toContain('to feat/one.');
+  });
+
   it('answers unknown when the parent branch was deleted and the child was retargeted to main', async () => {
     commit('a.txt', 'one');
     git(['checkout', '-q', '-b', 'feat/two']);
