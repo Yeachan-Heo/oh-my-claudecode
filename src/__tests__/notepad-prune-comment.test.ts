@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -95,5 +95,34 @@ describe('pruneOldEntries with a comment marker inside an old note', () => {
     expect(memory).toContain('kept note with');
     expect(memory).toContain('keep this text');
     expect(memory).not.toContain('old note with');
+  });
+
+  it('keeps text after a comment that opens in a recent entry and spans a recent and an old heading', () => {
+    expect(initNotepad(testDir)).toBe(true);
+    const now = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, 16)
+      .replace('T', ' ');
+    const notepad = [
+      '# Notepad',
+      '',
+      '## Priority Context',
+      '',
+      '## Working Memory',
+      `### ${now}`,
+      'note <!--',
+      `### ${twoDaysAgo}`,
+      '### 2020-01-01 00:00',
+      '-->',
+      'keep this text',
+      '',
+      '## MANUAL',
+      '',
+    ].join('\n');
+    writeFileSync(getNotepadPath(testDir), notepad);
+
+    expect(pruneOldEntries(testDir, 7)).toEqual({ pruned: 0, remaining: 1 });
+    expect(readFileSync(getNotepadPath(testDir), 'utf-8')).toBe(notepad);
   });
 });
