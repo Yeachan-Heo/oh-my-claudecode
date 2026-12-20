@@ -1152,6 +1152,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `remember`                | Save and retrieve durable session memory                                        | `/oh-my-claudecode:remember`                |
 | `research`                | Investigate an open question and return grounded findings                       | `/oh-my-claudecode:research`               |
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
+| `session-audit`           | Audit the session premises in a fresh context (critic verdict)                 | `/oh-my-claudecode:session-audit`          |
 | `session-flow`            | Reorient in the current session with an evidence-backed map of its flow        | `/oh-my-claudecode:session-flow`           |
 | `sharpen`                 | Aim a task at its real objective: consumer, expert lens, done-check, non-goals | `/oh-my-claudecode:sharpen`                 |
 | `stacked-delivery`         | Deliver a queue as one linear stacked PR chain, bottom-up landing              | `/oh-my-claudecode:stacked-delivery`        |
