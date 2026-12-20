@@ -76,6 +76,7 @@ interface FakePrForGraphql {
   mergeable?: string;
   mergeStateStatus?: string;
   statusCheckRollup?: Array<{ conclusion?: string; state?: string }>;
+  statusCheckRollupState?: string;
 }
 
 /** GraphQL stand-in for the takeover PR query: serves 100 PRs per page and follows the cursor. */
@@ -106,7 +107,10 @@ function fakeFleetGraphql(prs: FakePrForGraphql[]): GhRunner {
                 commits: {
                   nodes: [{
                     commit: {
-                      statusCheckRollup: { contexts: { nodes: pr.statusCheckRollup ?? [{ conclusion: 'SUCCESS' }] } },
+                      statusCheckRollup: {
+                        state: pr.statusCheckRollupState ?? 'SUCCESS',
+                        contexts: { nodes: (pr.statusCheckRollup ?? [{ conclusion: 'SUCCESS' }]).slice(0, 100) },
+                      },
                     },
                   }],
                 },
@@ -467,6 +471,16 @@ describe('PR fleet list', () => {
     const rows = listFleetPrs(ctxWith(listRunner(prs, seen)), 'o/r');
     expect(rows.map((row) => row.pr)).toEqual(prs.map((item) => item.number));
     expect(seen.filter((args) => args[0] === 'api' && args[1] === 'graphql')).toHaveLength(3);
+  });
+
+  it('classifies a failing check past the first 100 contexts from the rollup state', () => {
+    writeRegistry({ 'o/r#9': { lastVerdict: 'progress' } });
+    const contexts = Array.from({ length: 101 }, (_, index) => ({ conclusion: index === 100 ? 'FAILURE' : 'SUCCESS', state: '' }));
+    const rows = listFleetPrs(ctxWith(listRunner([
+      pr(9, { statusCheckRollup: contexts, statusCheckRollupState: 'FAILURE' }),
+    ])), 'o/r');
+
+    expect(rows.map((row) => [row.pr, row.state])).toEqual([[9, 'ci-red']]);
   });
 });
 

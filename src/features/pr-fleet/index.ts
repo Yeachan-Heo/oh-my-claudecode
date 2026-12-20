@@ -333,6 +333,7 @@ interface TakeoverPrNode {
     nodes?: Array<{
       commit?: {
         statusCheckRollup?: {
+          state?: string | null;
           contexts?: { nodes?: Array<{ conclusion?: string | null; state?: string | null }> } | null;
         } | null;
       } | null;
@@ -363,7 +364,10 @@ function takeoverPrsQuery(includeListFields: boolean): string {
         commits(last: 1) {
           nodes {
             commit {
-              statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { conclusion } ... on StatusContext { state } } } }
+              statusCheckRollup {
+                state
+                contexts(first: 100) { nodes { ... on CheckRun { conclusion } ... on StatusContext { state } } }
+              }
             }
           }
         }`
@@ -393,19 +397,22 @@ function splitRepo(repo: string): { owner: string; name: string } {
 }
 
 function toFleetPr(node: TakeoverPrNode): GhFleetPr {
-  const checks = node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
+  const rollup = node.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+  const checks = (rollup?.contexts?.nodes ?? []).flatMap((check) => {
+    const result: { conclusion?: string; state?: string } = {};
+    if (check.conclusion) result.conclusion = check.conclusion;
+    if (check.state) result.state = check.state;
+    return [result];
+  });
+  // The contexts connection above is capped at 100; the aggregate rollup state still covers the rest of a large matrix.
+  if (rollup?.state) checks.push({ state: rollup.state });
   return {
     number: node.number,
     title: node.title ?? '',
     labels: (node.labels?.nodes ?? []).flatMap((label) => (label.name ? [{ name: label.name }] : [])),
     mergeable: node.mergeable,
     mergeStateStatus: node.mergeStateStatus,
-    statusCheckRollup: checks.flatMap((check) => {
-      const result: { conclusion?: string; state?: string } = {};
-      if (check.conclusion) result.conclusion = check.conclusion;
-      if (check.state) result.state = check.state;
-      return [result];
-    }),
+    statusCheckRollup: checks,
   };
 }
 
