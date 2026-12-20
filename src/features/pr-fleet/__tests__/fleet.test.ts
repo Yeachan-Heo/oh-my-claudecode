@@ -463,6 +463,7 @@ describe('PR fleet sweep', () => {
 
 describe('PR fleet registry under concurrent writers', () => {
   const DAY = 24 * 3600_000;
+  const HOUR = 3600_000;
   const NOW = Date.UTC(2026, 11, 18, 12, 0, 0);
   let root: string;
   let stateDir: string;
@@ -525,6 +526,56 @@ describe('PR fleet registry under concurrent writers', () => {
 
     expect(outcomes).toEqual([expect.objectContaining({ pr: 7, action: 'released' })]);
     expect(Object.keys(readFleetState(stateDir).prs).sort()).toEqual(['o/r#7', 'o/r#9']);
+  });
+
+  /** Seven rounds, so the eighth record is the one that escalates. */
+  function sevenRounds(fake: ReturnType<typeof fakeGh>): void {
+    for (let round = 1; round <= 7; round++) {
+      recordFleetRound({ stateDir, gh: fake.runner, settings: SETTINGS, now: NOW }, { repo: 'o/r', pr: 5, round, verdict: 'progress' });
+    }
+  }
+
+  it('keeps a rearm another process made while an escalation was calling gh', () => {
+    const fake = fakeGh(() => NOW);
+    sevenRounds(fake);
+    let rearmed = false;
+    const runner: GhRunner = (args) => {
+      // The eighth record escalates; the rearm lands during its marker comment call.
+      if (args[0] === 'pr' && args[1] === 'comment' && !rearmed) {
+        rearmed = true;
+        rearmFleetPr({ stateDir, gh: fake.runner, settings: SETTINGS, now: NOW + HOUR }, 'o/r', 5);
+      }
+      return fake.runner(args);
+    };
+    recordFleetRound({ stateDir, gh: runner, settings: SETTINGS, now: NOW }, { repo: 'o/r', pr: 5, round: 8, verdict: 'progress' });
+
+    expect(readFleetState(stateDir).prs['o/r#5']).toMatchObject({
+      rounds: 0,
+      takeover: true,
+      needsHumanAt: null,
+      armedAt: new Date(NOW + HOUR).toISOString(),
+    });
+  });
+
+  it('keeps a round another process recorded while an escalation was calling gh', () => {
+    const fake = fakeGh(() => NOW);
+    sevenRounds(fake);
+    let recorded = false;
+    const runner: GhRunner = (args) => {
+      // The eighth record escalates; the ninth round is recorded by another process during its marker comment call.
+      if (args[0] === 'pr' && args[1] === 'comment' && !recorded) {
+        recorded = true;
+        recordFleetRound({ stateDir, gh: fake.runner, settings: SETTINGS, now: NOW }, { repo: 'o/r', pr: 5, round: 9, verdict: 'progress' });
+      }
+      return fake.runner(args);
+    };
+    recordFleetRound({ stateDir, gh: runner, settings: SETTINGS, now: NOW }, { repo: 'o/r', pr: 5, round: 8, verdict: 'progress' });
+
+    expect(readFleetState(stateDir).prs['o/r#5']).toMatchObject({
+      rounds: 9,
+      lastRound: 9,
+      needsHumanAt: new Date(NOW).toISOString(),
+    });
   });
 
   it('refuses a record while another process holds the registry lock, and writes nothing', () => {

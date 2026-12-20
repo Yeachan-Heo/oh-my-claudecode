@@ -10,7 +10,7 @@ import { fileURLToPath } from 'url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { EffectRule } from '../../../../scripts/lib/effect-accept.mjs';
 import { effectCommit, resolveEffectByOwner, type EffectCommitOptions } from '../commit.js';
-import { readEffectRecord } from '../journal.js';
+import { beginEffect, readEffectRecord, transitionEffect } from '../journal.js';
 import { effectResolveCommand } from '../../../cli/commands/effect.js';
 import { buildOptInTools } from '../../../tools/opt-in-tools.js';
 import { runEffectCommitTool } from '../../../tools/effect-tools.js';
@@ -220,6 +220,24 @@ describe('effect_commit', () => {
     });
     expect(await effectCommit(input, c.options())).toMatchObject({ ok: true, decision: 'rejected', replayed: true });
     expect(callCounts(c).accept).toBe(1);
+  });
+
+  it('refuses the owner settling an effect the provider may still be running on, and leaves its record alone', () => {
+    const c = freshCase();
+    beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e10', bindingSha256: 'binding' });
+    beginEffect({ stateDir: c.stateDir, scope: 'release', key: 'e11', bindingSha256: 'binding' });
+    transitionEffect({ stateDir: c.stateDir, scope: 'release', key: 'e11', to: 'dispatched' });
+
+    for (const [key, state] of [
+      ['e10', 'intent'],
+      ['e11', 'dispatched'],
+    ] as const) {
+      expect(resolveEffectByOwner({ stateDir: c.stateDir, effectId: key, decision: 'rejected', stdinIsTTY: true })).toMatchObject({
+        ok: false,
+        error: 'effect_in_flight',
+      });
+      expect(readEffectRecord(c.stateDir, 'release', key)).toMatchObject({ state });
+    }
   });
 
   it('exposes the owner command with the same rules and refuses it without a terminal', () => {
