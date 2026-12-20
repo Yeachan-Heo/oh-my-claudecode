@@ -129,6 +129,21 @@ describe('sandbox_run: a child process with a 30 s limit', () => {
     expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
   });
 
+  it('keeps the status and the sha of a failing program whose output is 2 995 bytes, within 3 000 bytes', async () => {
+    const reply = await call('sandbox_run', { language: 'python', code: "import sys\nprint('a' * 2995)\nsys.exit(1)" });
+    const text = replyText(reply);
+    expect(text).toMatch(SHA_IN_TEXT);
+    expect(text).toContain('[exit 1]');
+    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
+  it('answers an output of exactly 3 000 bytes whole, and one of 3 001 bytes with its sha', async () => {
+    const whole = replyText(await call('sandbox_run', { language: 'python', code: "print('b' * 3000)" }));
+    expect(whole).toContain('b'.repeat(3000));
+    expect(whole).not.toMatch(SHA_IN_TEXT);
+    expect(replyText(await call('sandbox_run', { language: 'python', code: "print('c' * 3001)" }))).toMatch(SHA_IN_TEXT);
+  });
+
   it('stops a program that runs longer than 30 s, below 32 s', async () => {
     const started = Date.now();
     const reply = await call('sandbox_run', { language: 'bash', code: 'sleep 60' });

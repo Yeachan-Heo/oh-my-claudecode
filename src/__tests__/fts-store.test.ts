@@ -280,6 +280,15 @@ describe('fts-store: schema 1 file', () => {
     expect(upsert(store, 'transcript', 'ref-a', [{ key: 'row1', pos: 1, text: 'fresh row', created: 1_000 }])).toEqual({ added: 1, removed: 0 });
     expect(getRow(store, 'row1')).toMatchObject({ key: 'row1', ref: 'ref-a', pos: 1, text: 'fresh row' });
     closeStore(store);
+
+    // The upgrade is kept: a second open finds schema 2 and does not add the columns again.
+    const reopened = openStore('mem', { stateRoot, retentionDays: null })!;
+    expect(search(reopened, 'legacy').map((hit) => hit.sha)).toEqual(['aaaaaaaaaaaa']);
+    expect(getRow(reopened, 'row1')).toMatchObject({ key: 'row1', ref: 'ref-a', pos: 1 });
+    closeStore(reopened);
+    const check = new Database(indexFile(stateRoot, 'mem'));
+    expect(check.pragma('user_version', { simple: true })).toBe(2);
+    check.close();
   });
 });
 

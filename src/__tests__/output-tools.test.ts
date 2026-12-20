@@ -204,6 +204,15 @@ describe('output_search: sources, limit and the bound of a reply', () => {
     expect(bytes(replyText(reply))).toBeLessThanOrEqual(REPLY_MAX_BYTES);
     expect((await call('output_search', { query: 'bulkword', limit: 9 })).isError).toBe(true);
   });
+
+  it('returns exactly the hits that limit asks for, and frames them as untrusted data', async () => {
+    for (let i = 0; i < 9; i += 1) indexEntry({ sourceKey: `short-${i}`, kind: 'tool:Grep', tool: 'Grep', text: `shortword line ${i}` });
+    const two = replyText(await call('output_search', { query: 'shortword', limit: 2 }));
+    expect(two.match(/sha=[0-9a-f]{12}/g)).toHaveLength(2);
+    expect(two).toContain('UNTRUSTED CLI RESPONSE');
+    const eight = replyText(await call('output_search', { query: 'shortword', limit: 8 }));
+    expect(eight.match(/sha=[0-9a-f]{12}/g)).toHaveLength(8);
+  });
 });
 
 describe('compressed tool results point at their original', () => {
