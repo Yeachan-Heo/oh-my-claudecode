@@ -1795,6 +1795,40 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     expect(readFileSync(join(fixture.projectRoot, '.claude', 'CLAUDE.md'), 'utf-8')).toContain('9.9.10');
   });
 
+  it('binds the repair to the doctor root outside the plugin cache instead of a registered cache install', () => {
+    const fixture = createIssue3743Fixture();
+    const registered = join(fixture.cacheBase, '9.9.8');
+    const canonicalOld = `<!-- OMC:START -->
+<!-- OMC:VERSION:9.9.8 -->
+# Issue 3743 registered cache
+<!-- OMC:END -->
+`;
+    mkdirSync(join(registered, 'docs'), { recursive: true });
+    mkdirSync(join(registered, 'scripts', 'lib'), { recursive: true });
+    copyFileSync(SETUP_SCRIPT, join(registered, 'scripts', 'setup-claude-md.sh'));
+    copyFileSync(CONFIG_DIR_HELPER, join(registered, 'scripts', 'lib', 'config-dir.sh'));
+    writeFileSync(join(registered, 'docs', 'CLAUDE.md'), canonicalOld);
+    buildCoordinatorFixture(registered, canonicalOld, '9.9.8');
+    writeInstalledPlugins(fixture.homeRoot, registered);
+
+    const result = spawnSync('bash', [join(fixture.checkoutRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+      cwd: fixture.projectRoot,
+      env: {
+        ...process.env,
+        HOME: fixture.homeRoot,
+        CLAUDE_CONFIG_DIR: join(fixture.homeRoot, '.claude'),
+        OMC_SETUP_DOCTOR_ROOT: fixture.checkoutRoot,
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(result.status).toBe(0);
+    const installed = readFileSync(join(fixture.homeRoot, '.claude', 'CLAUDE.md'), 'utf-8');
+    expect(installed).toContain('9.9.9');
+    expect(installed).not.toContain('9.9.8');
+  });
+
   it('keeps every node -e program in the setup script newline-free', () => {
     const source = readFileSync(SETUP_SCRIPT, 'utf-8');
     // Extract each `node -e` invocation argument from the script source and

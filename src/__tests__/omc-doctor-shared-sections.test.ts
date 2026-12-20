@@ -602,9 +602,18 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE-omc.md') });
         writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n# mine\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE-omc.md') });
-        // The coordinator receives the normalized configuration directory, not the raw CLAUDE_CONFIG_DIR.
+        // A CLAUDE.md that names a non-default companion is refused before mutation instead of loading two OMC blocks.
         rmSync(path.join(configDir, 'CLAUDE-omc.md'));
-        expect(styleOf(`${dir}/link/../profile`)).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc-custom.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        rmSync(path.join(configDir, 'CLAUDE.md'));
+        // The coordinator receives the normalized configuration directory, not the raw CLAUDE_CONFIG_DIR.
+        // POSIX only: a drive-letter path of Windows is kept as written by config-dir.sh.
+        if (posix) {
+          expect(styleOf(`${dir}/link/../profile`)).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        }
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

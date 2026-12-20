@@ -77,6 +77,26 @@ resolve_active_plugin_root() {
 
   local config_dir installed_plugins cache_base active_path latest newest
   config_dir="$(resolve_claude_config_dir)"
+  # The doctor's CLAUDE.md fix names the plugin root its diagnostics read. A root outside
+  # the managed omc cache is the install the runtime reads (its own package, not a registry
+  # cache entry), so bind the repair to it instead of re-execing a registered cache version.
+  local doctor_root="${OMC_SETUP_DOCTOR_ROOT:-}"
+  if [ -n "$doctor_root" ]; then
+    if ! is_valid_plugin_root "$doctor_root"; then
+      echo "ERROR: Doctor plugin root is not a complete OMC plugin install: ${doctor_root}; refusing setup." >&2
+      return 1
+    fi
+    local doctor_root_normalized cache_root_normalized
+    doctor_root_normalized="$(normalize_plugin_root "$doctor_root")"
+    cache_root_normalized="$(normalize_plugin_root "${config_dir}/plugins/cache/omc/oh-my-claudecode")"
+    case "${doctor_root_normalized}/" in
+      "${cache_root_normalized}/"*) ;;
+      *)
+        printf '%s\n' "$doctor_root_normalized"
+        return 0
+        ;;
+    esac
+  fi
   installed_plugins="${config_dir}/plugins/installed_plugins.json"
   cache_base="$(dirname "$SCRIPT_PLUGIN_ROOT")"
 
