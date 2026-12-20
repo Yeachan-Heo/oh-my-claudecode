@@ -1,0 +1,87 @@
+---
+name: merge-gate
+description: Decide whether an open pull request may be merged on the exact head that was reviewed and verified, record that decision as a review, and merge only when the owner runs it with OMC_PR_MERGE=1 and --execute. Holds the merge on any failed rule; never merges on its own.
+argument-hint: "<nr PR> [--execute] [--admin --owner-requested] [--maintainer-authorized]"
+level: 3
+disable-model-invocation: true
+---
+
+# Merge gate
+
+This skill is for a maintainer who has decided to merge a pull request. The
+script `scripts/merge-gate.mjs` checks the rules below and reports the reasons
+for a hold. It merges only when every rule holds, the owner set `OMC_PR_MERGE=1`,
+and `--execute` is given.
+
+## Order of work
+
+1. Check out the pull request head locally. `git rev-parse HEAD` must equal
+   the `headRefOid` of the pull request, or the gate reports `head_mismatch`.
+2. Run the decision without `--execute`:
+   `node ${CLAUDE_SKILL_DIR}/scripts/merge-gate.mjs <nr>`.
+   It prints `decision` and `reasons` as JSON. Exit 0 means `merge_ok`.
+3. Fix each reason, then run step 2 again:
+
+| Reason | Meaning | What to do |
+| --- | --- | --- |
+| `head_mismatch` | local HEAD differs from the remote head | push or fetch so both are the same commit |
+| `not_open` | the pull request is closed or merged | nothing to merge |
+| `not_mergeable` | GitHub reports conflicts or a blocked state | resolve it; see the owner override below |
+| `changes_requested` | a reviewer requested changes | address them with a new review |
+| `no_review_on_head` | no reviewer review is attached to this head | get a review on this head |
+| `base_moved` | the base branch moved after the gate's last decision | rebase or re-check, then record a new decision |
+| `no_verification` | the ledger has no passing row for this head, or the newest row failed | run verification and append its row |
+| `unresolved_threads` | a review thread is open, or there are more than 100 threads | resolve them |
+| `protected_surface` | a changed path is in the protected list | a maintainer decides; see below |
+| `delivery_check_<verdict>` | `omc delivery check --stage merge` did not accept | fix what the check reports |
+
+## Recording the decision
+
+Write the decision as a review on the exact head. The body file must contain
+the marker and the base the decision was made on:
+
+```
+omc-merge-gate decision for head <head sha>
+base: <baseRefOid>
+verdict: merge | hold
+reasons: <comma separated reason codes, or none>
+```
+
+Then run `gh pr review <nr> --comment --body-file <file>`. GitHub attaches the
+review to the head that is current when it is posted. The gate ignores its own
+decision reviews when it looks for a reviewer review on the head, so a decision
+alone does not satisfy `no_review_on_head`.
+
+After a rebase or any change to the head, the decision no longer applies: start
+again from step 1.
+
+## Merging
+
+- `--execute` runs `gh pr merge <nr> --match-head-commit <head sha> --<method>`.
+  The method comes from `mergeMethod` in `.omc/merge-gate.json` (`squash` by
+  default). Without `OMC_PR_MERGE=1` the script refuses with exit 3 and merges
+  nothing.
+- After a successful merge the script prints the commands that synchronize the
+  default branch. It does not run them; run them yourself.
+
+## Protected surface
+
+`protectedPaths` in `.omc/merge-gate.json` are glob patterns (`**` for any depth,
+`*` for one segment). Without that file, the authority-surface list of the plugin's
+`pr-safety-precheck.mjs` applies. A change to such a path is held until
+the maintainer passes `--maintainer-authorized` for this merge.
+
+## Owner override
+
+`--admin` makes the merge with GitHub's administrator rights. It needs
+`--owner-requested` in the same command, and it bypasses only the GitHub
+readiness state (`not_mergeable`). It never bypasses the review on the head,
+the verification row, or the review threads. Without `--owner-requested` the
+script refuses before it reads anything.
+
+## Never
+
+- Merge a head that differs from the one that was reviewed and verified.
+- Merge with an open review thread. The gate has no override for threads.
+- Add `--admin` without the owner's request in this session.
+- Run the default-branch sync commands from the script output for the owner.

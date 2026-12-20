@@ -253,7 +253,7 @@ function changedPaths(diffText) {
   return paths;
 }
 
-function isProtectedPath(path) {
+export function isProtectedPath(path) {
   return (
     PROTECTED_DIR_PREFIXES.some((prefix) => path.startsWith(prefix)) ||
     PROTECTED_FILE_NAMES.has(path.slice(path.lastIndexOf('/') + 1))
