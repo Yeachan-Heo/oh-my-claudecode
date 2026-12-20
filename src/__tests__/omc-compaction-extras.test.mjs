@@ -179,6 +179,18 @@ describe('the own threshold saves the facts before a compaction (OMC_MEMORY_FLUS
     expect(flushRecords(fake)).toMatchObject([{ result: 'saved', session_id: SESSION }]);
   });
 
+  it('saves neither a key nor a line that names a private path from the fork answer', async () => {
+    const answer = '- decision: keep the module\n- key: sk-abcdefghijklmnop1234\n- the keys sit in /home/u/vault-keys/notes.txt\n';
+    const fake = fakeDollar({ env: { ...ON, OMC_JEV_COMPACT_PRIVATE_PATHS: '/home/u/vault-keys' }, messages: withRows([]), usage: usageAt(96500), fork: () => ({ isAnswered: true, text: answer }) });
+    await turn(hooksWith(), fake);
+    await memoryFlushForTests.settled();
+    const saved = fake.files.get(FILE);
+    expect(saved).toContain('- decision: keep the module');
+    expect(saved).not.toMatch(/abcdefghijklmnop1234|vault-keys/);
+    expect(flushRecords(fake)).toMatchObject([{ result: 'saved' }]);
+    expect(JSON.stringify(flushRecords(fake))).not.toMatch(/abcdefghijklmnop1234|vault-keys/);
+  });
+
   it('asks no second time in the same cycle', async () => {
     const fake = fakeDollar({ env: ON, messages: withRows([]), usage: usageAt(96500) });
     const handlers = hooksWith();
