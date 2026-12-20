@@ -3380,21 +3380,52 @@ function planWriteTargets(data) {
     .filter((value) => typeof value === 'string' && value.trim() !== '');
 }
 
+// The judge of the Bash part of the hook integrity guard: a leading ~ is the home directory. A path the scanner cannot place keeps its text
+// (a variable leaves a NUL in it, a relative path after a cd it cannot follow stays relative), and the guard reads it as unread.
+const integrityJudge = {
+  ...anyPathJudge,
+  locate(raw, follow, resolve, cwd) {
+    const path = raw === '~' || raw.startsWith('~/') ? homedir() + raw.slice(1) : raw;
+    return anyPathJudge.locate(path, follow, resolve, cwd) ?? (path === '' ? null : path);
+  },
+};
+
+// One segment of a path against one segment of the baseline: a wildcard (* ? and [...]) matches the names it can match.
+function segmentMatches(pattern, name) {
+  if (!/[*?[]/.test(pattern)) return pattern === name;
+  const re = pattern.replace(/\[[^\]]*\]|[*?[]|[^*?[]+/g, (token) => {
+    if (token === '*') return '.*';
+    if (token === '?' || (token.length > 1 && token.startsWith('[') && token.endsWith(']'))) return '.';
+    return token === '[' ? '\\[' : token.replace(/[.+^${}()|\\\]]/g, '\\$&');
+  });
+  return new RegExp(`^${re}$`).test(name);
+}
+
+// True when a path names the baseline directory, one of its parents or a path inside it: every segment the path shares with the baseline
+// matches. Only an absolute path with no NUL is placed; any other text is decided by the unread check of the guard.
+function overlapsBaseline(path, baselineDir) {
+  if (!isAbsolute(path) || path.includes('\u0000')) return false;
+  const want = baselineDir.split(sep).filter(Boolean);
+  return path.split(sep).filter(Boolean).slice(0, want.length).every((segment, i) => segmentMatches(segment, want[i]));
+}
+
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <state root of the plugin>/hook-integrity is written by the hooks
-// and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory or into one of its parents (rm -rf
-// of the state root) is refused. So is a Bash command the scanner cannot read to its end when it names the baseline or .omc. Fail-open: an
-// error gives no refusal.
+// and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory, into one of its parents (rm -rf
+// of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
+// (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc. Fail-open: an error gives no refusal.
 async function evaluateHookIntegrityGuard(toolName, data, directory) {
   if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !PLAN_WRITE_TOOLS.has(toolName))) return null;
   try {
     const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const baselineDir = join(await resolveOmcStateRoot(join(dirname(fileURLToPath(import.meta.url)), '..')), 'hook-integrity');
-    const inside = absoluteWriteTargets(toolName, data, cwd).some((path) => (
-      path === baselineDir || path.startsWith(baselineDir + sep) || baselineDir.startsWith(path.endsWith(sep) ? path : path + sep)
-    ));
     const command = toolName === 'Bash' ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
-    const unreadNamed = typeof command === 'string' && /hook-integrity|\.omc/.test(command)
-      && bashWriteTargets(tokenizeBash(command), { cwd, judge: anyPathJudge }).some((target) => target.unread);
+    const scanned = typeof command === 'string' ? bashWriteTargets(tokenizeBash(command), { cwd, judge: integrityJudge }) : [];
+    const paths = toolName === 'Bash'
+      ? scanned.filter((target) => !target.unread).map((target) => target.path)
+      : absoluteWriteTargets(toolName, data, cwd);
+    const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
+    const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
+      && /hook-integrity|\.omc/.test(command);
     if (!inside && !unreadNamed) return null;
     return {
       hookSpecificOutput: {
