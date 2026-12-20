@@ -439,6 +439,7 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
   });
 
   it('refuses to push a worktree whose push remote is not the source project of the merge request', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
     await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
     setRoutes(baseRoutes());
     process.env.FAKE_GIT_REMOTE = 'https://gitlab.com/other/fork.git';
@@ -448,6 +449,7 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
   });
 
   it('pushes the worktree to the source branch when the push remote is the source project', async () => {
+    process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
     await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });
     setRoutes(baseRoutes());
     process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:g/s/p.git';
