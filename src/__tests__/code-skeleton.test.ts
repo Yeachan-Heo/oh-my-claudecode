@@ -129,7 +129,7 @@ describe('code skeleton of a large source file (OMC_READ_SKELETON)', () => {
   });
 
   it('skips a source over 1,000,000 characters', () => {
-    const huge = tsSource(400, 72);
+    const huge = tsSource(500, 72);
     expect(huge.length).toBeGreaterThan(1_000_000);
     expect(codeSkeleton('/work/huge.ts', huge, 'huge.ts')).toBeNull();
   });

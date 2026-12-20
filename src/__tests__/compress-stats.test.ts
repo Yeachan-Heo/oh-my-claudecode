@@ -130,8 +130,8 @@ describe('omc compress stats', () => {
 
     expect(result.code).toBe(0);
     expect(JSON.parse(result.out).groups).toEqual([
-      { key: 'a1', rows: 2, before: 80000, after: 24000, saved: 56000, pct: 70 },
-      { key: 'a2', rows: 1, before: 5000, after: 5000, saved: 0, pct: 0 },
+      { key: 'a1', rows: 2, before: 80000, after: 24000, saved: 56000, pct: 70, shadow: 0 },
+      { key: 'a2', rows: 1, before: 5000, after: 5000, saved: 0, pct: 0, shadow: 0 },
     ]);
   });
 
