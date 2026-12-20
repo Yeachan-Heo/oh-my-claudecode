@@ -1041,6 +1041,8 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
 // or a sentence that opens with "should I", "how do I" or "do I". "can/could/would/will you ..." is a request, as in the
 // autopilot grammar, and an explicit slash or "force:" prefix still counts.
 const KEYWORD_QUESTION_START = /^\s*["'(*_`]*(?:should\s+i|how\s+do\s+i|do\s+i)\b/i;
+// The text before the keyword in its sentence is only an imperative opener: a list marker, quotes, and "use", "run" or "start".
+const IMPERATIVE_KEYWORD_HEAD = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:(?:use|run|start)\s+)?$/i;
 // "can you run ..." before the keyword in the same sentence, e.g. "but can you run ralph now ...".
 const KEYWORD_REQUEST_BEFORE = /\b(?:can|could|would|will)\s+you\s+(?:\S+\s+){0,3}$/i;
 // The emergency stop is never disabled by a question about it.
@@ -1052,10 +1054,11 @@ function isQuestionAboutKeyword(text, position, keywordLength) {
   if (/(?:^|[\s"'(])[\/$!](?:oh-my-claudecode:|omc:)?$/i.test(head) || /\bforce:\s*$/i.test(head)) return false;
   const sentenceHead = head.replace(/^.*[.!?]\s*/, '');
   if (KEYWORD_REQUEST_BEFORE.test(sentenceHead)) return false;
-  // A '?' later on the line asks about the keyword only when no comma or semicolon comes first and no command verb
-  // follows the keyword: "ralph fix the bug, ok?" and "use ralplan to plan this, thoughts?" are requests.
-  const endsWithQuestion = /^[^.!?,;]*\?/.test(text.slice(position + keywordLength, end))
-    && !hasLeadingCommandVerb(text, position, keywordLength);
+  // A '?' later on the line asks about the keyword only when no comma or semicolon comes first. A command verb right
+  // after the keyword makes it a request only when the keyword opens an imperative: "ralph fix the bug ok?" is a request,
+  // "does ralph handle merge conflicts?" is a question. "ralph fix the bug, ok?" is a request by the comma.
+  const commandVerbRequest = hasLeadingCommandVerb(text, position, keywordLength) && IMPERATIVE_KEYWORD_HEAD.test(sentenceHead);
+  const endsWithQuestion = /^[^.!?,;]*\?/.test(text.slice(position + keywordLength, end)) && !commandVerbRequest;
   return endsWithQuestion || KEYWORD_QUESTION_START.test(sentenceHead);
 }
 
