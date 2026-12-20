@@ -22,9 +22,13 @@ function jobFileOf(omcRoot, id) {
   return join(jobsDirOf(omcRoot), `${id}.json`);
 }
 
-/** SHA-256 of the kind and the prompt: the same request has the same hash. */
-export function requestHashOf(kind, prompt) {
-  return createHash('sha256').update(JSON.stringify([kind, prompt])).digest('hex');
+/**
+ * SHA-256 of the kind and the prompt: the same request has the same hash. A request with an idempotency key hashes the key
+ * too, so the same prompt under another key is another request.
+ */
+export function requestHashOf(kind, prompt, idempotencyKey) {
+  const parts = idempotencyKey === undefined ? [kind, prompt] : [kind, prompt, idempotencyKey];
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 /** The job with this id, or null when there is none or its file cannot be parsed. An id that is not a UUID is never read. */
@@ -57,19 +61,24 @@ export function updateJob(omcRoot, id, patch) {
   return writeJob(omcRoot, { ...job, ...patch, updatedAt: Date.now() });
 }
 
-/** A new queued job. `candidates` is the provider chain in the order the worker tries it. */
-export function createJob(omcRoot, { kind, prompt, candidates }, now = Date.now()) {
+/**
+ * A new queued job. `candidates` is the provider chain in the order the worker tries it. `idempotencyKey` is the caller's
+ * key for this request, if it gave one.
+ */
+export function createJob(omcRoot, { kind, prompt, candidates, idempotencyKey }, now = Date.now()) {
   if (!MEDIA_KINDS.includes(kind)) throw new Error(`Unknown media kind: ${kind}`);
   return writeJob(omcRoot, {
     id: randomUUID(),
     kind,
     status: 'queued',
-    requestHash: requestHashOf(kind, prompt),
+    requestHash: requestHashOf(kind, prompt, idempotencyKey),
     prompt,
     candidates,
+    idempotencyKey: idempotencyKey ?? null,
     provider: null,
     attempts: [],
     outputPath: null,
+    artifact: null,
     error: null,
     delivered: false,
     createdAt: now,
@@ -106,19 +115,19 @@ export function undeliveredSummary(omcRoot, limit = 5) {
 }
 
 /**
- * A job that answers the same request now: a queued or running one, or for music a succeeded one that finished within
- * MUSIC_REUSE_WINDOW_MS. Undefined when there is none, so the caller creates a job.
+ * A job that answers the same request now: a queued or running one. A succeeded one is returned again for a keyed request at
+ * any time, and for music within MUSIC_REUSE_WINDOW_MS when there is no key. Undefined when there is none, so the caller
+ * creates a job.
  */
-export function findReusableJob(omcRoot, kind, prompt, now = Date.now()) {
-  const requestHash = requestHashOf(kind, prompt);
+export function findReusableJob(omcRoot, kind, prompt, now = Date.now(), idempotencyKey) {
+  const requestHash = requestHashOf(kind, prompt, idempotencyKey);
   return listJobs(omcRoot).find((job) => {
     if (job.requestHash !== requestHash) return false;
     if (job.status === 'queued' || job.status === 'running') return true;
+    if (job.status !== 'succeeded') return false;
+    if (idempotencyKey !== undefined) return true;
     return (
-      kind === 'music' &&
-      job.status === 'succeeded' &&
-      typeof job.finishedAt === 'number' &&
-      now - job.finishedAt < MUSIC_REUSE_WINDOW_MS
+      kind === 'music' && typeof job.finishedAt === 'number' && now - job.finishedAt < MUSIC_REUSE_WINDOW_MS
     );
   });
 }
