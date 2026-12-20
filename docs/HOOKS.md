@@ -521,13 +521,15 @@ A PreToolUse hook, so the limit applies while the model works, not only at Stop.
 
 #### Ultragoal Stop progress release (`scripts/lib/jev-progress.mjs`)
 
-Opt-in. Set `OMC_JEV_STOP_PROGRESS=1` to let the ultragoal Stop block release after a series of blocks without progress, instead of blocking until the reinforcement cap (`max_reinforcements`, default 50). Without the variable the Stop block, its counter and its output are exactly as before, and no progress state is written.
+Opt-in. Set `OMC_JEV_STOP_PROGRESS=1` to let the ultragoal Stop block release after a series of blocks without progress, instead of blocking until the reinforcement cap (`max_reinforcements`, default 50). Without the variable the Stop block, its counter and its output are exactly as before, and no progress state is written. The exception is a state that names its plan (`plan_id`, written by the CLI): its terminal judgement reads that plan's own `resolved` verdict, as written by the CLI, and ignores superseded goals.
 
 With the switch on, every Stop block of an active ultragoal session is judged in this order:
 
 1. **Acknowledged blocked exit**: a line of the last assistant message that starts with `BLOCKED:` (after optional markdown marks) followed by a reason of at least 20 characters releases the Stop. The reinforcement counter is not spent and the state file is not rewritten. Placeholder reasons (starting with `<`, or the template sentence) do not count. Every block message tells the model about this form.
-2. **Progress condition**: the calls since the previous Stop block are classified from the transcript tail (the last 2 MB). The work-state hash (`git status --porcelain` over only the paths this session saved, plus the number of rows in `.omc/ultragoal/ledger.jsonl`) is compared with the one saved at the previous block. Progress resets the series. A failed or timed-out `git` call keeps the previous part of the hash.
-3. **Release**: more than 6 consecutive blocks without progress (the 7th) release the Stop with a system message that names the block count. The reinforcement counter is not bumped on a release, and the series stays saved, so later blocks release again until progress returns. The existing cap releases with a message when it is reached.
+2. **Capped review refusal**: while the last `final_review_failed` row of the plan ledger is the capped refusal of the review blocker ceiling and no later row resumed the work, the Stop is released with a system message that hands the remaining blockers to the user. This release writes no `denials.jsonl` row.
+3. **Human-blocked classification**: while the last `blocker_classified` row of the plan ledger is `human_blocked` for the active goal and no later row changed that goal's state, the Stop is released and a `stop-acknowledged-exit` row is written to `denials.jsonl`. The ledger is the one of the plan the state names (`plan_id`), or the legacy `.omc/ultragoal/ledger.jsonl` without one.
+4. **Progress condition**: the calls since the previous Stop block are classified from the transcript tail (the last 2 MB). The work-state hash (`git status --porcelain` over only the paths this session saved, plus the number of goal state-change rows in the ledger of the resolved plan (`.omc/ultragoal/ledger.jsonl` without a plan): `goal_started`, `goal_completed`, `goal_failed`, `goal_review_blocked`, and `steering_accepted` for a kind other than `annotate_ledger`; notes, rejected steering and blocker classifications do not count) is compared with the one saved at the previous block. Progress resets the series. A failed or timed-out `git` call keeps the previous part of the hash.
+5. **Release**: more than 6 consecutive blocks without progress (the 7th) release the Stop with a system message that names the block count. The reinforcement counter is not bumped on a release, and the series stays saved, so later blocks release again until progress returns. The existing cap releases with a message when it is reached.
 
 A call is judged once, from its result: a call whose result is not in the transcript yet is not counted. It counts as progress when it saves a path this session had not saved yet (Write, Edit, MultiEdit, NotebookEdit; a save that reports an error saved nothing), prints a test summary that beats the best passing or lowest failing count seen, fails with an error signature not seen before, succeeds after the same tool call with the same input failed, or runs for 60 seconds or longer. Reads, searches, todo-list edits, repeated errors, further edits of an already saved path and calls whose result carries a guard-denial marker (a bracketed token with `denied` or `denial`, a 16-hex-digit id and `#<counter>`) are not progress, and a denied save does not remember its path; a denial overrides every other sign.
 
@@ -783,6 +785,31 @@ The rules are found from the working directory up to the git root (outside git, 
 
 The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text. Reasons: `host-loaded-dir`, `invalid-field`, `invalid-condition`, `unsafe-condition`, `unreadable`, `timeout`, `call-budget`, `text-truncated` and `dist-missing`.
 
+#### Session Guard (`pre-tool-enforcer.mjs`, `session-guard-cli.mjs`)
+
+Opt-in guard for one Claude Code session, set with the `guard` skill (`/oh-my-claudecode:guard`), which runs `scripts/session-guard-cli.mjs`. With `OMC_SESSION_GUARD=1` and a state for the session, the hook applies two rules:
+
+- Freeze. A `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call whose target the kernel does not reach inside the frozen directory is denied. Links are followed the way the kernel follows them, and a path that cannot be resolved is denied. The reason names the frozen directory.
+- Careful mode. A `Bash` call that runs a destructive command gets `ask`, and the user decides. The commands: `rm` with a recursive flag; `git push` with `--force`, `--force-with-lease` or a short option cluster that holds `f` (`-f`, `-uf`); `git reset --hard`; `git clean` with `-f`; and SQL `DROP TABLE|DATABASE|SCHEMA`, `TRUNCATE` or `DELETE FROM` without `WHERE` in the same statement (statements are split at `;`), in the arguments or here-document of `psql`, `mysql`, `mariadb` or `sqlite3`. The same commands are checked inside a `sh -c` or `bash -c` text and inside a command substitution, and after the reserved words that lead a command (`do`, `then`, `else`, `{`, `!`, and the others of the shell's list), so a loop or a conditional does not hide them. A command the tokenizer cannot read, or whose name holds an expansion (`$RM -rf x`), gets `ask` too. Other Bash text, such as `echo "rm -rf x"`, is not a command.
+
+The state is `<state dir>/guard/<session id>.json` with `careful`, `freeze` and `since`, where the state dir is `<OMC_STATE_DIR or ~/.omc>/state`: the same folder whatever the working directory, so a `cd` into another repository keeps the state. The session id is `CLAUDE_CODE_SESSION_ID`, the `session_id` of the hook input. A call of another session, or a session without a state, is not judged.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_SESSION_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. It is read from the environment that starts Claude Code, so it is set before the session starts. |
+
+The CLI (`scripts/session-guard-cli.mjs`, run as `node scripts/session-guard-cli.mjs <command>`): `guard <dir>` turns on careful mode and freezes `<dir>` (a bare `<dir>` is the same); `careful`; `freeze <dir>`; `unfreeze` (lifts the freeze, keeps careful mode); `off`; `status`. It prints the resolved directory. When `OMC_SESSION_GUARD` is not `1` in its environment, it prints a `WARNING:` line, because the hook enforces nothing then. Without `CLAUDE_CODE_SESSION_ID`, or with a missing directory, it exits 2 and leaves the state as it was.
+
+Probe: whether the `ask` reaches the user under `bypassPermissions` and in a background subagent. Not run yet; it needs a logged-in Claude Code session. `scripts/session-guard-probe.sh` starts that session. Until the outcome is recorded, `ask` is the variant in both places. If the probe shows no prompt in a background subagent, the variant changes to `deny` there.
+
+Limits, by design. The guard protects against mistakes, not against the model: a model that runs the CLI can call `off` itself. The careful `ask` comes after the other PreToolUse guards of this hook that can refuse a call (planner, role Bash, content rules, shell checks), so their deny wins; a call they allow gets the `ask`. The freeze covers the four write tools only: a `Bash` command can still write outside the directory. Not read by the careful mode: SQL that reaches a client through a pipe or a file (`echo 'DROP TABLE t' | psql`, `psql -f x.sql`, `psql < x.sql`), a command run by `eval`, and a command run by `find -exec` or `find -delete`. A statement that reaches `psql` through a heredoc is read; one that comes from another command's output is not.
+
+#### Human Reward Record (`omc ultragoal reward`, `pre-tool-enforcer.mjs`)
+
+`omc ultragoal reward preview` checks a human judgment of one goal and prints a `preview_id`; it writes nothing. `omc ultragoal reward apply` with the same options and `--preview-id` appends one `human_reward` row to `decisions.jsonl` next to the ledger. The `--target` is the `ts` of that goal's `goal_started` row in the ledger, so the reward is bound to one run. `goals.json` and `ledger.jsonl` are never changed by it. `omc ultragoal status` lists each reward under its goal. The free-text fields (`--reason`, `--decision`, `--follow-up`) are checked with the public boundary rules and refused when they hold a credential, a local path or an organization marker, with no text echoed back.
+
+`apply` runs only in a terminal: it exits 2 and records nothing when `CLAUDE_CODE_CHILD_SESSION` is set or stdin is not a TTY. The hook refuses the agent route too, always and without a switch: a `Bash` command that runs `omc ultragoal reward apply`, and a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call whose target is a `decisions.jsonl` under `.omc/ultragoal/` (or `.omc/ultragoal/plans/<id>/`), are denied. The denial goes through the [denial counter](#denial-counter) under the guard name `reward-record-guard`.
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
@@ -857,6 +884,73 @@ A range is a number with an optional operator: `>`, `>=`, `<`, `<=`, `!=`, `=` (
 ##### Judges (`classifier`)
 
 A `classifier.<name>` block, an inline flow map, asks a judge about the call: `type: noul` (yes or no), `type: score` (0 to 4) or `type: choice` with `choices: [...]`, and the `question`. Example: `classifier.risky: { type: noul, question: "Does this call touch production data?" }`. The judge is the judgment point `content-rule-judge` (see the table in [JEV.md](JEV.md)): it is opted in with `OMC_JEV=content-rule-judge` (shadow: sent and recorded, no rule gets a fact) or `OMC_JEV=content-rule-judge:active` (the answer counts), and it needs `TYPESAFE_API_KEY` or a loopback `OMC_JEV_ENDPOINT`, as every point does. The judge sees the tool, the masked input and output (2000 characters each) and the intent; an off-record session sends nothing. An answer that does not come within 3 seconds, has a confidence below 0.5, or is missing gives no fact and writes a `judge-error` row (no text in it).
+
+#### Public Boundary (`OMC_PUBLIC_BOUNDARY`)
+
+An opt-in guard against private text leaving the machine. It is off unless `OMC_PUBLIC_BOUNDARY=1`. The same check runs as the command `omc public-check` (see below).
+
+What it checks before a write that sends text out:
+
+- `gh issue`, `gh pr`, `gh release` and `gh gist` writes (`create`, `edit`, `comment`, `review`): the values of `--body`, `--title`, `--notes`, the file of `--body-file` and the files of `gh gist create`, read up to 256 KiB each.
+- `git push`: the added lines and the commit messages of `@{push}..HEAD`, when the remote matches `publicBoundary.publicRemotes`. The git calls are bounded by 2000 ms. A push whose upstream or diff cannot be read in time is not denied. `git commit -m` is not checked: a local commit does not leave the machine, and `git push` checks its message.
+- GitHub MCP writes (`mcp__<server>__<tool>` where the server name holds `github` and the tool name starts with `create`, `add`, `update`, `push` or `merge`): the top-level `body`, `title`, `message`, `content` and `description` values.
+
+The categories, all from the text owner `scripts/lib/public-safe-text.mjs`:
+
+| Category | What it recognizes |
+|----------|--------------------|
+| `credential` | A credential label (`Bearer`, `token`, `password`, `secret`) with a value, an `Authorization` header or assignment, a `Basic` value, a provider token shape (a `gh_`, `sk-`, `AKIA` prefix and similar), URL userinfo, a `PRIVATE KEY` block. |
+| `local_path` | An absolute path under `/Users`, `/home`, `/private`, `/tmp`, `/var`, `/etc` and similar roots, a Windows drive path or a UNC share. A home-relative `~/` path and a `path:` locator are not recognized by default. |
+| `org_marker` | A configured expression from `publicBoundary.orgMarkers`. None by default. |
+| `remote_location` | An `https://` or `file://` address. Recognized by the owner, not part of the public-boundary policy. |
+| `credential_word` | A bare `Bearer`, `password` or `secret` word. Recognized by the owner, not part of the public-boundary policy. |
+
+The policy rejects the first three categories (`credential`, `local_path`, `org_marker`). A plain URL and a bare credential word are not private here, so a documentation link is not denied.
+
+The denial reason names the category and the line, for example `[PUBLIC BOUNDARY] pushed diff of notes.md holds local_path at line 3`. It never contains the matched text.
+
+Configuration (`.omc-config.json` in the Claude config directory, section `publicBoundary`):
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `orgMarkers` | `[]` | Regular expressions that mark organization-internal text. |
+| `allowPrivateDocUrls` | `[]` | Regular expressions of documentation URLs that are not private: a matching `http(s)` URL is not read by any rule. |
+| `publicRemotes` | `[]` | Address patterns (`*` matches any run of characters) of remotes that the `git push` check covers. An empty list covers every remote. |
+
+An invalid section (a key that is not a list of strings, or an expression that does not compile) makes every checked write deny with a reason that says so. `omc public-check` exits with code 2 instead.
+
+`omc public-check` reads the same rules without a write:
+
+- `omc public-check` (default `--tracked`): the tracked files of the repository, binary files skipped. A tracked file under `.omc/state/` is reported by its path, since OMC state is not meant to be committed.
+- `omc public-check --staged`: the added lines of the staged diff.
+- `omc public-check --range <rev>`: the added lines of the diff against a revision, including the working tree.
+- `--json` prints `{ ok, findings }` with the file, line, category and reason of each finding. Text output prints `file:line category`.
+
+Exit codes: `0` clean, `1` findings, `2` error (not a repository, unreadable file, invalid configuration, more than one source).
+
+Limits, all by design. The guard covers the commands above only; a private text sent by `curl`, another CLI or a plain `Bash` command is not checked. The `git push` check relies on the upstream (`@{push}`): a push without an upstream is not checked. The owner is pattern-based: a secret in a shape it does not know is not recognized. The guard does not depend on the other pre-tool switches.
+
+#### Standing Consents (`permission-handler`, `pre-tool-enforcer.mjs`, `omc consent`)
+
+Opt-in advance approval of one exact subject, for a `PermissionRequest` that the host would otherwise show the user. With `OMC_STANDING_CONSENTS=1`:
+
+- A `Bash` command whose full text equals a consent is allowed. Shell metacharacters or extra text make it a different command, so no consent covers it.
+- An `Edit`, `Write`, `MultiEdit` or `NotebookEdit` call whose resolved path equals an `edit` consent is allowed.
+- A `WebFetch` call whose URL host equals a `webfetch` consent is allowed.
+
+A consent is granted only from a terminal: `omc consent grant --bash <command> | --edit <path> | --webfetch <host>`, with `--max-uses N` (default 1), `--ttl 2h` (optional term) and `--global` (every project, not only the current one). The command needs an interactive stdin and a typed `yes`; without a TTY it exits 2 and records nothing. `omc consent list` shows each grant with its status and use count; `omc consent revoke <id>` ends a grant.
+
+A use is recorded under the consent-log lock before the allow is returned, so a failed or interrupted call still spends one use. A log that cannot be locked within one second decides nothing, and the normal permission flow asks. Deny rules still apply: a `PermissionRequest` exists only when the host would ask.
+
+The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`), never in a project. The model cannot write it: with the same switch, `pre-tool-enforcer.mjs` denies `Write`, `Edit`, `MultiEdit` and `NotebookEdit` to the log (links followed), and a `Bash` command that names the log or runs `omc consent grant`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_STANDING_CONSENTS` | (unset) | Only `1` enables consent use and the log protection. Any other value leaves them off. |
+
+The `PermissionRequest` matcher in `hooks/hooks.json` covers `Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch`.
+
+Limits: an `edit` consent names one path and a `webfetch` consent one host, with no patterns. The `edit` subject is the path as written under the working directory and is not resolved through links, unlike the log protection.
 
 #### Team Runtime Variables
 

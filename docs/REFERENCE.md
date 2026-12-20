@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (98 Total)](#skills-98-total)
+|- [Skills (100 Total)](#skills-100-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -357,7 +357,11 @@ Multi-plan layout, enabled by `--plan-id <id>` or `--auto-plan-id` on `omc ultra
 .omc/ultragoal/plans/{planId}/ledger.jsonl
 ```
 
-`--auto-plan-id` derives `{epochMs}-{slug}` from the brief title, so two parallel sessions running `omc ultragoal create-goals --auto-plan-id ...` never collide. Subsequent commands (`status`, `add-goal`, `complete-goals`, `checkpoint`, `record-review-blockers`) auto-resolve the plan when there is exactly one; when there are multiple, they require `--plan-id <id>`. `omc ultragoal list-plans` enumerates the available plan ids.
+`--auto-plan-id` derives `{epochMs}-{slug}` from the brief title, so two parallel sessions running `omc ultragoal create-goals --auto-plan-id ...` never collide. Subsequent commands (`status`, `add-goal`, `complete-goals`, `checkpoint`, `record-review-blockers`) auto-resolve the plan when there is exactly one; when there are multiple, they require `--plan-id <id>`. `omc ultragoal list-plans` enumerates the available plan ids. The plan a mutating command (`create-goals`, `add-goal`, `complete-goals`, `checkpoint`, `steer`, `classify-blocker`, `record-user-blocker`, `record-review-blockers`) resolves is recorded as `plan_id` in the session's ultragoal state once the command has succeeded (a refused command leaves `plan_id` unchanged), which the Stop hook reads to find the plan when several exist. `status` and `list-plans` do not record. The session is the first of `OMC_SESSION_ID` and `CLAUDE_CODE_SESSION_ID` (the session id Claude Code sets in Bash commands, with its aliases `CLAUDE_SESSION_ID` and `CLAUDECODE_SESSION_ID`) that has an active ultragoal state. Without either no `plan_id` is written, and with several plans the hooks fall back to the legacy directory, which holds no plan. `omc ralph afk` exports `OMC_SESSION_ID`.
+
+#### Ultragoal review blocker ceiling
+
+`OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` caps the goals a plan holds in `review_blocked` status; opt-in: unset (or `0`) means no ceiling. The count is cumulative over the plan, not consecutive rounds. Only digits are a valid value: anything else gives no ceiling with one warning line on stderr. A refused round is kept in `ledger.jsonl` as a `final_review_failed` row with `"capped":true`, and with `OMC_JEV_STOP_PROGRESS=1` the Stop hook releases the turn on it, for the plan the session resolves: the `plan_id` in its state, else the legacy layout or the only plan under `plans/`. See [docs/ultragoal.md](ultragoal.md#review-blocker-ceiling).
 
 ### When to Re-run Setup
 
@@ -845,6 +849,23 @@ omc finalize require --session <id>
 - With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked). It names the missing commands. It blocks at most 3 times per session and commit. A stop_hook_active re-entry never blocks: it releases the stop with a message. A message that ends with a question is not a claim.
 - `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept.
 
+### `omc rollback-packet`
+
+Writes and checks `rollback_packet_v0` compensation plans: which commits, todos or external resources a delivery step affected, and the steps that would undo, fix forward or clean them up. A packet is a plan, not permission to act: the command never reverts, rewrites or pushes.
+
+```bash
+omc rollback-packet create --goal-id G002-x --commit abcdef1 --trigger validation_regression --summary "tests red"
+omc rollback-packet check rollback_G002-x_20261218221200000_1a2b3c
+omc rollback-packet link --commit abcdef1 --goal-id G002-x
+omc rollback-packet show --commit abcdef1
+```
+
+- `create` writes `.omc/rollback-packets/<packet_id>.json` with a `git_revert` step and a `validation` step (`git diff --check`); `--commit` is resolved to the full sha
+- `--kind history_rewrite` makes a gated step and needs `--checkpoint <id>` from `omc checkpoint list`; the packet then names that checkpoint as its recovery point
+- `check` exits 1 with one line per finding: `no_link`, `history_rewrite_requires_gate`, `history_rewrite_requires_recovery_point`, `boundary_flag_not_false`, `absolute_path` and others; it reads text fields with the public boundary rules and prints no matched text
+- `link` records a commit against a goal in `.omc/rollback-packets/linkage.jsonl` (`--relation compensates|supersedes|validates`); a packet of that goal then passes `no_link`
+- `show --commit <sha>` prints the goal that the commit compensates, supersedes or validates
+
 ### `omc lookout`
 
 Pre-flight danger scan for autonomous runs. Before an unattended effort starts (graph run, autopilot, launch, a multi-agent team), lookout scans the task briefing and the workspace state and reports machine-readable findings. Advisory by design: it never blocks, never mutates, and has no skip-file backdoor.
@@ -1189,7 +1210,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (98 Total)
+## Skills (100 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1232,11 +1253,13 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
 | `execute`                 | Carry an approved task through to working, verified code                       | `/oh-my-claudecode:execute`                |
 | `external-context`        | Parallel document-specialist research                                          | `/oh-my-claudecode:external-context`       |
+| `extragoal`               | External review gate: a read-only reviewer from another model family judges the branch diff (`omc extragoal review`) | `/oh-my-claudecode:extragoal`              |
 | `figure-it-out`           | Design a bespoke playbook for tasks no bundled skill fits                      | `/oh-my-claudecode:figure-it-out`           |
 | `fix-ci`                  | Classify CI failures (real/flaky/environmental) and fix the real ones          | `/oh-my-claudecode:fix-ci`                  |
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
 | `get-pr-comments`         | Fetch and triage review threads: fix / dismiss / ask                           | `/oh-my-claudecode:get-pr-comments`         |
 | `goal-draft`              | Turn a fuzzy intention into a /goal condition the Goal evaluator can judge; writes it for the user to apply | `/oh-my-claudecode:goal-draft`              |
+| `guard`                   | Session guard: careful Bash asks; freeze blocks writes outside a directory     | `/oh-my-claudecode:guard`                   |
 | `hillclimb`                 | Sustained single-metric climbing loop: hypothesis, measurement, one commit per verified win | `/oh-my-claudecode:hillclimb`               |
 | `harbor`                  | Shipyard intake gate: verify external issues and PRs, hand a signature docket  | `/oh-my-claudecode:harbor`                  |
 | `handoff`                 | Write a handoff file that carries the session into a fresh one, loaded once after `/clear` | `/oh-my-claudecode:handoff`                 |
