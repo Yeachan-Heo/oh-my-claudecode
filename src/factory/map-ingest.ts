@@ -164,12 +164,13 @@ function isProcessLive(pid: number): boolean {
   return true;
 }
 
-function findTokenProcesses(token: string): number[] {
+function findTokenProcesses(token: string): number[] | null {
   let entries: string[];
   try {
     entries = readdirSync('/proc');
   } catch {
-    return [];
+    // Without procfs there is no way to enumerate processes by environment token.
+    return null;
   }
   const needle = `OMC_FLEET_GH_TOKEN=${token}`;
   const pids: number[] = [];
@@ -189,14 +190,16 @@ function findTokenProcesses(token: string): number[] {
 
 function killTokenProcesses(token: string): boolean {
   const deadline = Date.now() + 5000;
-  for (const pid of findTokenProcesses(token)) {
+  let processes = findTokenProcesses(token);
+  if (processes === null) return false;
+  for (const pid of processes) {
     try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
   }
-  while (findTokenProcesses(token).length > 0 && Date.now() < deadline) {
+  while ((processes = findTokenProcesses(token)) !== null && processes.length > 0 && Date.now() < deadline) {
     const until = Date.now() + 10;
     while (Date.now() < until) { /* wait for termination */ }
   }
-  return findTokenProcesses(token).length === 0;
+  return processes !== null && processes.length === 0;
 }
 
 /** Atomically update cleanup state without truncating the existing ownership fence. */
@@ -215,15 +218,23 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
   let pid: number | null = null;
   let start: string | null = null;
   let token: string | null = expectedToken;
+  let inspectionFailed = false;
   try {
-    const parsed = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid?: unknown; start?: unknown; token?: unknown } | null;
-    if (parsed && typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
-      pid = parsed.pid;
-      if (typeof parsed.start === 'string' && parsed.start.length > 0) start = parsed.start;
-      if (typeof parsed.token === 'string' && parsed.token.length > 0) token = parsed.token;
+    const raw = readFileSync(pidFile, 'utf8');
+    try {
+      const parsed = JSON.parse(raw) as { pid?: unknown; start?: unknown; token?: unknown } | null;
+      if (parsed && typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+        pid = parsed.pid;
+        if (typeof parsed.start === 'string' && parsed.start.length > 0) start = parsed.start;
+        if (typeof parsed.token === 'string' && parsed.token.length > 0) token = parsed.token;
+      }
+    } catch {
+      // The runner writes a `pending` marker before spawn; anything else is unreadable ownership state.
+      if (raw.trim() !== 'pending') inspectionFailed = true;
     }
-  } catch {
-    // Pending marker (or missing file): fall through to token fencing when requested.
+  } catch (err: unknown) {
+    const code = err && typeof err === 'object' && 'code' in err ? (err as { code?: string }).code : undefined;
+    if (code !== 'ENOENT') inspectionFailed = true;
   }
 
   let killedDirect = false;
@@ -271,21 +282,30 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
     }
   }
 
+  const confirmedByDirect = confirmed;
   const tokenToUse = token ?? expectedToken;
   if (scanToken && tokenToUse) {
     const tokenConfirmed = killTokenProcesses(tokenToUse);
     if (!tokenConfirmed) confirmed = false;
-    if (!killedDirect && !identityMismatch && !identityUnverified && process.platform === 'win32' && findTokenProcesses(tokenToUse).length === 0 && pid !== null) {
+    const remainingTokenProcesses = findTokenProcesses(tokenToUse);
+    if (!killedDirect && !identityMismatch && !identityUnverified && process.platform === 'win32' && pid !== null && (remainingTokenProcesses === null || remainingTokenProcesses.length === 0)) {
       const cmd = `$children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}"); foreach ($child in $children) { Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue }; foreach ($child in $children) { Wait-Process -Id $child.ProcessId -Timeout 5 -ErrorAction SilentlyContinue }`;
       try {
         const cleanup = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
           encoding: 'utf8', timeout: 5000, windowsHide: true,
         });
         if (cleanup.status !== 0 || cleanup.error || cleanup.signal) confirmed = false;
+        // Without procfs the token scan cannot prove absence; the successful descendant cleanup does.
+        else if (remainingTokenProcesses === null && confirmedByDirect) confirmed = true;
       } catch {
         confirmed = false;
       }
     }
+  }
+  if (inspectionFailed) {
+    // Unknown sidecar state is only cleared when termination was independently established.
+    const tokenIndependentlyConfirmed = scanToken && Boolean(tokenToUse) && confirmed && confirmedByDirect;
+    if (!tokenIndependentlyConfirmed) confirmed = false;
   }
   return confirmed;
 }

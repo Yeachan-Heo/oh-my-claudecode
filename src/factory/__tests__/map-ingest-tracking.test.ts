@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { ...actual, readdirSync: vi.fn(actual.readdirSync), rmSync: vi.fn(actual.rmSync) };
+  return { ...actual, readdirSync: vi.fn(actual.readdirSync), readFileSync: vi.fn(actual.readFileSync), rmSync: vi.fn(actual.rmSync) };
 });
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
@@ -420,6 +420,109 @@ describe('defaultGhRunner tracking', () => {
     }
   });
 
+  it.skipIf(process.platform !== 'linux')('fleet cleanup preserves the fence after a transient sidecar inspection failure on Windows without procfs', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-inspect-fail-'));
+    const stateDir = join(root, 'state');
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const childPidFile = join(root, 'gh-child.pid');
+    const marker = join(root, 'gh-ran');
+    const script = join(bin, 'gh');
+    writeFileSync(script, [
+      '#!/usr/bin/env node',
+      "const fs = require('fs');",
+      `fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));`,
+      "try { process.kill(process.ppid, 'SIGKILL'); } catch {}",
+      `setTimeout(() => { fs.writeFileSync(${JSON.stringify(marker)}, 'ran'); process.exit(0); }, 10000);`,
+    ].join('\n'));
+    chmodSync(script, 0o755);
+    const makeRunner = (calls: string[][]): GhRunner => (args) => {
+      calls.push(args);
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return { status: 0, stdout: JSON.stringify({ comments: [] }), stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const initialCalls: string[][] = [];
+    const baseCtx: FleetContext = {
+      stateDir, gh: makeRunner(initialCalls), settings: { maxRounds: 8 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
+    };
+    for (let round = 1; round <= 7; round++) {
+      recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round, verdict: 'progress' });
+    }
+    const digest = createHash('sha256').update('o/r#12').digest('hex').slice(0, 24);
+    const pidFile = join(stateDir, 'pr-fleet-locks', `${digest}.lock.child`);
+
+    const oldPath = process.env.PATH;
+    const oldDelay = process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS = '3000';
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+
+    const readdirMock = fsModule.readdirSync as unknown as ReturnType<typeof vi.fn>;
+    const actualReaddir = readdirMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    const readFileMock = fsModule.readFileSync as unknown as ReturnType<typeof vi.fn>;
+    const actualReadFile = readFileMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    readdirMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === '/proc') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return actualReaddir(...args);
+    });
+    let inspectionFailed = false;
+    readFileMock.mockImplementation((...args: unknown[]) => {
+      if (!inspectionFailed && args[0] === pidFile && existsSync(pidFile)) {
+        inspectionFailed = true;
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      return actualReadFile(...args);
+    });
+
+    let childPid: number | null = null;
+    try {
+      expect(() => rearmFleetPr({ ...baseCtx, gh: defaultGhRunner, now: Date.now() }, 'o/r', 12)).toThrow();
+      expect(inspectionFailed).toBe(true);
+      const sidecar = JSON.parse(actualReadFile(pidFile, 'utf8') as string) as { cleanupPending?: boolean };
+      expect(sidecar.cleanupPending).toBe(true);
+      childPid = Number((actualReadFile(childPidFile, 'utf8') as string).trim());
+      expect(isProcessAlive(childPid)).toBe(true);
+
+      readFileMock.mockImplementation(actualReadFile);
+      readdirMock.mockImplementation(actualReaddir);
+      Object.defineProperty(process, 'platform', originalPlatform);
+      delete process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
+
+      const blockedCalls: string[][] = [];
+      expect(() => rearmFleetPr({ ...baseCtx, gh: makeRunner(blockedCalls), stateLockTimeoutMs: 100 }, 'o/r', 12)).toThrow(/Failed to acquire file lock/);
+      expect(blockedCalls).toEqual([]);
+      expect(isProcessAlive(childPid)).toBe(true);
+
+      try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+      const deadline = Date.now() + 2000;
+      while (isRunning(childPid) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(isRunning(childPid)).toBe(false);
+
+      const retryCalls: string[][] = [];
+      const rearmed = rearmFleetPr({ ...baseCtx, gh: makeRunner(retryCalls), stateLockTimeoutMs: 100 }, 'o/r', 12);
+      expect(retryCalls.length).toBeGreaterThan(0);
+      expect(rearmed.rearmPendingAt).toBeNull();
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      if (childPid !== null) {
+        try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      readFileMock.mockImplementation(actualReadFile);
+      readdirMock.mockImplementation(actualReaddir);
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldDelay === undefined) delete process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
+      else process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS = oldDelay;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('releases the effects lock even when cleanup throws, allowing a subsequent rearm', () => {
     const root = mkdtempSync(join(tmpdir(), 'gh-tracked-fleet-release-retry-'));
     const stateDir = join(root, 'state');
@@ -639,6 +742,55 @@ describe('defaultGhRunner tracking', () => {
       const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number };
       expect(isProcessAlive(recorded.pid)).toBe(false);
     } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('Windows wrapper enforces its child deadline before returning, then retries', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-win-deadline-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const childPidFile = join(root, 'gh-child.pid');
+    const marker = join(root, 'gh-ran');
+    const script = join(bin, 'gh');
+    writeFileSync(script, [
+      '#!/usr/bin/env node',
+      "const fs = require('fs');",
+      `fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));`,
+      `setTimeout(() => { fs.writeFileSync(${JSON.stringify(marker)}, 'ran'); process.exit(0); }, 800);`,
+    ].join('\n'));
+    chmodSync(script, 0o755);
+    const pidFile = join(root, 'gh.pid');
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    try {
+      const started = Date.now();
+      const result = defaultGhRunner(['--version'], { timeoutMs: 300 });
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(result.status).not.toBe(0);
+      const childPid = Number(readFileSync(childPidFile, 'utf8').trim());
+      expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+      expect(isRunning(childPid)).toBe(false);
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number };
+      expect(recorded.pid).toBe(childPid);
+      expect(isProcessAlive(recorded.pid)).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(existsSync(marker)).toBe(false);
+
+      writeFileSync(script, '#!/bin/sh\nprintf retried\n');
+      chmodSync(script, 0o755);
+      const retry = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(retry).toMatchObject({ status: 0, stdout: 'retried' });
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
       if (oldPath === undefined) delete process.env.PATH;
       else process.env.PATH = oldPath;
       if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
