@@ -187,6 +187,8 @@ interface ClaimTaskDeps extends TaskReadDeps {
   taskFilePath: (teamName: string, taskId: string, cwd: string) => string;
   writeAtomic: (path: string, data: string) => Promise<void>;
   launchAttemptId?: string;
+  /** Re-checked under the claim lock on the locked task read; false refuses the claim. */
+  claimGate?: (task: TeamTaskV2) => Promise<boolean>;
 }
 
 export async function claimTask(
@@ -211,6 +213,9 @@ export async function claimTask(
     if (!current) return { ok: false as const, error: 'task_not_found' as const };
 
     const v = deps.normalizeTask(current);
+    if (deps.claimGate && !await deps.claimGate(v)) {
+      return { ok: false as const, error: 'blocked_dependency' as const, dependencies: ['approval-required'] };
+    }
     if (expectedVersion !== null && v.version !== expectedVersion) return { ok: false as const, error: 'claim_conflict' as const };
 
     const readinessAfterLock = await computeTaskReadiness(deps.teamName, taskId, deps.cwd, deps);
