@@ -1887,17 +1887,19 @@ export function startReplyListener(
       const generation = randomUUID();
       writePidFile({ pid, generation });
 
-      // Carry the polling cursors over, so a restart does not replay or drop replies.
-      const previous = readDaemonState();
+      // Cursors start from null unless OMC_REPLY_CARRY_CURSORS is exactly `1` (opt-in): a carried cursor
+      // replays the backlog of an older state, so the default keeps the reset.
+      const carried =
+        process.env.OMC_REPLY_CARRY_CURSORS === "1" ? readDaemonState() : null;
       const state: ReplyListenerState = {
         isRunning: true,
         pid,
         startedAt: new Date().toISOString(),
         lastPollAt: null,
-        telegramLastUpdateId: previous?.telegramLastUpdateId ?? null,
-        discordLastMessageId: previous?.discordLastMessageId ?? null,
-        feishuLastCreateTimeMs: previous?.feishuLastCreateTimeMs,
-        feishuLastMessageIds: previous?.feishuLastMessageIds,
+        telegramLastUpdateId: carried?.telegramLastUpdateId ?? null,
+        discordLastMessageId: carried?.discordLastMessageId ?? null,
+        feishuLastCreateTimeMs: carried?.feishuLastCreateTimeMs,
+        feishuLastMessageIds: carried?.feishuLastMessageIds,
         messagesInjected: 0,
         errors: 0,
         generation,
