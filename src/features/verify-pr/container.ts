@@ -89,39 +89,48 @@ export function startContainer(options: {
     providerArgv: ['sleep', 'infinity'],
   });
   const run = runtimeCall(runtime, argv);
-  if (run.status !== 0) throw new Error(`container start failed: ${run.stderr.trim()}`);
+  if (run.status !== 0) throw new Error(`container start failed: ${(run.stderr ?? run.error?.message ?? '').trim()}`);
 
-  const nonce = randomBytes(32).toString('hex');
-  const write = runtimeCall(
-    runtime,
-    ['exec', '-i', name, 'sh', '-c', `mkdir -p "$HOME" && umask 077 && cat > "$HOME/${NONCE_FILE}"`],
-    nonce,
-  );
-  if (write.status !== 0) throw new Error(`container nonce write failed: ${write.stderr.trim()}`);
+  try {
+    const nonce = randomBytes(32).toString('hex');
+    const write = runtimeCall(
+      runtime,
+      ['exec', '-i', name, 'sh', '-c', `mkdir -p "$HOME" && umask 077 && cat > "$HOME/${NONCE_FILE}"`],
+      nonce,
+    );
+    if (write.status !== 0) throw new Error(`container nonce write failed: ${(write.stderr ?? write.error?.message ?? '').trim()}`);
 
-  const gate: ContainerGate = { mode: 'container', runtime, name, image, nonceSha256: sha256Hex(nonce) };
-  writeFileSync(join(context.roundDir, 'boundary-gate.json'), `${JSON.stringify(gate, null, 2)}\n`);
-  writeFileSync(join(context.roundDir, 'boundary.json'), `${JSON.stringify({ mode: 'container', detail: 'boundary-gate.json' })}\n`);
-  return gate;
+    const gate: ContainerGate = { mode: 'container', runtime, name, image, nonceSha256: sha256Hex(nonce) };
+    writeFileSync(join(context.roundDir, 'boundary-gate.json'), `${JSON.stringify(gate, null, 2)}\n`);
+    writeFileSync(join(context.roundDir, 'boundary.json'), `${JSON.stringify({ mode: 'container', detail: 'boundary-gate.json' })}\n`);
+    return gate;
+  } catch (error) {
+    // The gate is not written yet, so removeContainer could not find this container: remove it here.
+    runtimeCall(runtime, ['rm', '-f', name]);
+    throw error;
+  }
 }
 
 /** Runs one command in the started container, in the PR clone, after checking the nonce. Output is wrapped in a log. */
 export function execInContainer(options: { roundDir: string; timeoutSec: number; argv: readonly string[] }): ExecResult {
   const gate = readGate(options.roundDir);
   const nonceRead = runtimeCall(gate.runtime, ['exec', gate.name, 'sh', '-c', `cat "$HOME/${NONCE_FILE}"`]);
-  if (nonceRead.status !== 0) throw new Error(`container nonce read failed: ${nonceRead.stderr.trim()}`);
+  if (nonceRead.status !== 0) throw new Error(`container nonce read failed: ${(nonceRead.stderr ?? nonceRead.error?.message ?? '').trim()}`);
   const nonce = nonceRead.stdout.trim();
   if (sha256Hex(nonce) !== gate.nonceSha256) throw new Error('container nonce does not match boundary-gate.json');
 
   const workspace = join(options.roundDir, 'clone');
+  // `timeout` runs inside the container, so the command itself is stopped; 124 is its timeout exit code. The host-side
+  // limit is only a backstop for a docker client that hangs.
   const result = runtimeCall(
     gate.runtime,
-    ['exec', '-w', workspace, gate.name, ...options.argv],
+    ['exec', '-w', workspace, gate.name, 'timeout', '-k', '5', String(options.timeoutSec), ...options.argv],
     undefined,
-    options.timeoutSec * 1000,
+    (options.timeoutSec + 10) * 1000,
   );
-  const timedOut = result.error !== undefined && (result.error as NodeJS.ErrnoException).code === 'ETIMEDOUT';
-  const exitCode = timedOut ? 124 : (result.status ?? 1);
+  const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' || result.status === 124;
+  const runtimeFailed = result.error !== undefined && !timedOut;
+  const exitCode = timedOut ? 124 : runtimeFailed ? 125 : (result.status ?? 1);
 
   const logsDir = join(options.roundDir, 'logs');
   mkdirSync(logsDir, { recursive: true });
@@ -130,6 +139,7 @@ export function execInContainer(options: { roundDir: string; timeoutSec: number;
     `container-nonce: ${nonce}`,
     `$ ${options.argv.join(' ')}`,
     ...(timedOut ? [`timed out after ${options.timeoutSec}s`] : []),
+    ...(runtimeFailed ? [`runtime error: ${result.error?.message ?? 'unknown'}`] : []),
     result.stdout ?? '',
     result.stderr ?? '',
     `exit ${exitCode}`,
@@ -158,15 +168,47 @@ function listFiles(dir: string, root: string): string[] {
   return files;
 }
 
+function gateNonceHash(roundDir: string): string | undefined {
+  const path = join(roundDir, 'boundary-gate.json');
+  if (!existsSync(path)) return undefined;
+  const gate = JSON.parse(readFileSync(path, 'utf8')) as { nonceSha256?: unknown };
+  return typeof gate.nonceSha256 === 'string' ? gate.nonceSha256 : undefined;
+}
+
+/** Every string value of a structured file, one per line; keys are left out. Text that is not JSON is returned as it is. */
+function structuredStrings(raw: string): string {
+  const values: string[] = [];
+  const walk = (value: unknown): void => {
+    if (typeof value === 'string') values.push(value);
+    else if (Array.isArray(value)) value.forEach((item) => walk(item));
+    else if (value && typeof value === 'object') Object.values(value).forEach((item) => walk(item));
+  };
+  try {
+    walk(JSON.parse(raw));
+  } catch {
+    return raw;
+  }
+  return values.join('\n');
+}
+
 /** Names (relative to the round) of PR-produced artifacts in which maskSecrets changes the text. PNG files are skipped. */
 export function scanArtifacts(roundDir: string): string[] {
+  const nonceHash = gateNonceHash(roundDir);
   const flagged: string[] = [];
   for (const path of listFiles(roundDir, roundDir)) {
     const name = relative(roundDir, path);
-    if (HOST_FILES.has(name) || STRUCTURED_FILES.has(name) || path.endsWith('.png')) continue;
-    // The nonce line is the host's own record of the round; a 64-hex value is not a secret the PR could leak.
-    const text = readFileSync(path, 'utf8').split('\n').filter((line) => !line.startsWith('container-nonce: ')).join('\n');
+    if (HOST_FILES.has(name) || path.endsWith('.png')) continue;
+    const raw = readFileSync(path, 'utf8');
+    // Only the host's own nonce line is left out: a line whose value hashes to the gate's nonce hash.
+    const text = STRUCTURED_FILES.has(name)
+      ? structuredStrings(raw)
+      : raw.split('\n').filter((line) => !isGateNonceLine(line, nonceHash)).join('\n');
     if (maskSecrets(text) !== text) flagged.push(name);
   }
   return flagged.sort();
+}
+
+function isGateNonceLine(line: string, nonceHash: string | undefined): boolean {
+  const match = /^container-nonce: (\S+)$/.exec(line);
+  return match !== null && nonceHash !== undefined && sha256Hex(match[1]) === nonceHash;
 }

@@ -30,7 +30,9 @@ const SUMMARY_ESCAPES: Record<string, string> = { '<': '&lt;', '>': '&gt;', '&':
 /** Terminal output as a collapsed block of plain text. The fence is longer than any backtick run in the output. */
 export function renderTerminalDetails(name: string, output: string): string {
   const text = output.replace(ANSI, '').replace(/\n+$/, '');
-  const longestRun = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  // A loop, not Math.max(...runs): spreading one argument per run overflows the call stack on very large output.
+  let longestRun = 0;
+  for (const run of text.match(/`+/g) ?? []) longestRun = Math.max(longestRun, run.length);
   const fence = '`'.repeat(Math.max(3, longestRun + 1));
   const summary = name.replace(/[<>&@]/g, (char) => SUMMARY_ESCAPES[char]);
   return `<details>\n<summary>${summary}</summary>\n\n${fence}text\n${text}\n${fence}\n</details>\n`;
@@ -50,7 +52,12 @@ function uploadPng(roundDir: string, pr: number, name: string, target: AssetsTar
     content: readFileSync(join(roundDir, 'evidence', name)).toString('base64'),
     branch: target.branch,
   });
-  runGh(['api', '-X', 'PUT', `repos/${target.repo}/contents/${path}`, '--input', '-'], body);
+  try {
+    runGh(['api', '-X', 'PUT', `repos/${target.repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, '--input', '-'], body);
+  } catch (error) {
+    // The path carries the round's own timestamp: a 422 from the contents API means this file is already on the branch.
+    if (!(error instanceof Error && /HTTP 422/.test(error.message))) throw error;
+  }
   return `https://raw.githubusercontent.com/${target.repo}/${target.branch}/${path}`;
 }
 

@@ -38,6 +38,9 @@ export interface PrFacts {
 const SHA = /^[0-9a-f]{40}$/;
 const NONCE = /^[0-9a-f]{64}$/;
 
+/** A state body that cannot be used. Polling again reads the same body, so the gate does not retry it. */
+export class WatchStateError extends Error {}
+
 /** Shape guard: a state body must carry every field with its type. A body of identity keys only is refused. */
 export function assertWatchState(value: unknown, pr: number): WatchState {
   const state = value as Partial<WatchState> | null;
@@ -46,7 +49,7 @@ export function assertWatchState(value: unknown, pr: number): WatchState {
     && typeof state.registrationNonce === 'string' && NONCE.test(state.registrationNonce)
     && Number.isInteger(state.seq) && (state.seq as number) >= 0
     && isShaList(state.verifiedHeads) && isShaList(state.inFlightHeads) && isShaList(state.deferredHeads);
-  if (!shapeOk) throw new Error(`watch state for PR ${pr} has an invalid shape`);
+  if (!shapeOk) throw new WatchStateError(`watch state for PR ${pr} has an invalid shape`);
   return state as WatchState;
 }
 
@@ -148,8 +151,9 @@ export function fetchPrFacts(pr: number, repo: string): PrFacts {
 /**
  * The gate loop. Holds the owner lock for its lifetime; a second gate for the same PR gets null from
  * acquireFileLockSync and the caller exits with OWNER_EXIT_CODE. `once` polls a single time (for tests and the skill).
- * A failed poll is reported on stderr and the loop goes on; WATCH_MAX_FAILURES in a row, or a failed `once` poll, exit
- * with WATCH_FAILED_EXIT_CODE.
+ * A failed poll is reported on stderr and the loop goes on. WATCH_MAX_FAILURES in a row, a failed `once` poll, or a
+ * state body of the wrong shape exit with WATCH_FAILED_EXIT_CODE; each of those first prints `stop failed <reason>` on
+ * stdout, so a Monitor-driven gate that has died wakes the session.
  */
 export async function runWatchGate(options: {
   stateDir: string;
@@ -167,17 +171,21 @@ export async function runWatchGate(options: {
   let failures = 0;
   try {
     for (;;) {
+      let line: string | undefined;
       try {
-        const line = pollWatchGate(options.stateDir, options.pr, readFacts(options.pr, options.repo));
+        line = pollWatchGate(options.stateDir, options.pr, readFacts(options.pr, options.repo));
         failures = 0;
-        if (line) options.print(line);
-        if (options.once || line?.startsWith('stop ')) return 0;
       } catch (error) {
         failures += 1;
-        const message = error instanceof Error ? error.message : String(error);
+        const message = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ');
         process.stderr.write(`watch poll failed (${failures} of ${WATCH_MAX_FAILURES}): ${message}\n`);
-        if (options.once || failures >= WATCH_MAX_FAILURES) return WATCH_FAILED_EXIT_CODE;
+        if (options.once || failures >= WATCH_MAX_FAILURES || error instanceof WatchStateError) {
+          options.print(`stop failed: ${message}`);
+          return WATCH_FAILED_EXIT_CODE;
+        }
       }
+      if (line) options.print(line);
+      if (options.once || line?.startsWith('stop ')) return 0;
       await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? WATCH_INTERVAL_MS));
     }
   } finally {

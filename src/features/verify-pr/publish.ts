@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { appendLedgerEntry, type VerificationVerdict } from '../verification-ledger/ledger.js';
 import { checkRound, type RoundVerdict } from './check.js';
 import { commentIds } from './prepare.js';
+import { fetchPrFacts } from './watch.js';
 import { assertRepo, runGh } from './gh.js';
 
 export interface PublishOptions {
@@ -58,13 +59,20 @@ export async function publishRound(options: PublishOptions): Promise<PublishResu
   const checked = checkRound(options.roundDir, { contextPath: options.contextPath, contextSha256: options.digest });
   if (checked.code !== 0) return { code: 1, lines: [...checked.lines, 'publish: refused'] };
 
+  // The verdict is for the head the round checked: a PR that merged, closed or moved since prepare is not posted to.
+  const context = readContext(options.contextPath);
+  const facts = fetchPrFacts(options.pr, repo);
+  if (facts.state !== 'OPEN') return { code: 1, lines: [`error: PR ${options.pr} is ${facts.state}, not OPEN`, 'publish: refused'] };
+  if (facts.headRefOid !== context.headSha) {
+    return { code: 1, lines: [`error: PR head moved since the round: ${context.headSha} -> ${facts.headRefOid}`, 'publish: refused'] };
+  }
+
   const verdict = readFileSync(join(options.roundDir, 'verdict.txt'), 'utf8').trim() as RoundVerdict;
   const report = readFileSync(join(options.roundDir, 'report.md'), 'utf8');
   const commentPath = join(options.roundDir, 'comment.md');
   writeFileSync(commentPath, commentBody(report, options.omcVersion, options.skillDigest));
   runGh(['pr', 'comment', String(options.pr), '--repo', repo, '--body-file', commentPath]);
 
-  const context = readContext(options.contextPath);
   const now = options.now ?? new Date();
   await appendLedgerEntry(options.ledgerPath, {
     ts: now.toISOString(),

@@ -7,9 +7,9 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { assertRepo, ghApiJson, runGh } from './gh.js';
-import { loadWatchState, registerRound, type WatchState } from './watch.js';
+import { ensureWatchState, loadWatchState, registerRound, type WatchState } from './watch.js';
 
 export const EXECUTION_MODES = ['container', 'vm', 'host'] as const;
 export type ExecutionMode = (typeof EXECUTION_MODES)[number];
@@ -102,12 +102,16 @@ function checkApprovalPermalink(
   if (!match || match[1] !== repo || Number(match[2]) !== pr) {
     throw new Error(`approval must be a permalink to a comment on ${repo} PR ${pr}`);
   }
-  const comment = ghApiJson<{ body: string; user: { login: string } }>(`repos/${repo}/issues/comments/${match[3]}`);
+  const comment = ghApiJson<{ body: string; user: { login: string }; issue_url?: string }>(`repos/${repo}/issues/comments/${match[3]}`);
+  // The permalink names the PR, but the comment may sit on any issue; its own issue_url must be this PR.
+  if (!comment.issue_url?.endsWith(`/issues/${pr}`)) throw new Error(`approval comment is not on ${repo} PR ${pr}`);
   const marker = MARKER.exec(comment.body ?? '');
   if (!marker) throw new Error('approval comment has no omc-verify-approval marker');
   const [, mode, head, round, nonce] = marker;
   if (mode !== expected.mode || head !== expected.head || Number(round) !== expected.round || nonce !== expected.nonce) {
-    throw new Error('approval marker does not match this mode, head, round and registration nonce');
+    throw new Error(
+      `approval marker does not match: expected mode=${expected.mode} head=${expected.head} round=${expected.round} nonce=${expected.nonce}`,
+    );
   }
   const login = comment.user.login;
   const access = ghApiJson<{ permission: string }>(`repos/${repo}/collaborators/${login}/permission`);
@@ -117,9 +121,15 @@ function checkApprovalPermalink(
   return { by: login, permission: access.permission };
 }
 
+/** A clone URL is https, a git@ address or an existing local path. Anything else could be read by git as an option or a helper. */
+function assertCloneUrl(url: string): void {
+  if (/^(https:\/\/|git@)/.test(url) || (isAbsolute(url) && existsSync(url))) return;
+  throw new Error(`clone URL must be https://, git@ or an existing local path: ${url}`);
+}
+
 function ensureCache(cloneUrl: string, cacheDir: string, pr: number): void {
-  if (!existsSync(cacheDir)) git(['clone', '--bare', '-q', cloneUrl, cacheDir]);
-  git(['-C', cacheDir, 'fetch', '-q', cloneUrl, `+refs/pull/${pr}/head:refs/omc/pr/${pr}`]);
+  if (!existsSync(cacheDir)) git(['clone', '--bare', '-q', '--', cloneUrl, cacheDir]);
+  git(['-C', cacheDir, 'fetch', '-q', '--', cloneUrl, `+refs/pull/${pr}/head:refs/omc/pr/${pr}`]);
 }
 
 function cloneRound(cacheDir: string, clone: string, pr: number, head: string): void {
@@ -152,7 +162,9 @@ function resolveApproval(options: PrepareOptions, head: string, round: number, s
   }
   if (trustPrHead) {
     const by = runGh(['api', 'user', '--jq', '.login']).trim();
-    return { mode: execution, source: 'local-trusted-head', basis: 'maintainer-local-run', by, permission: 'write', head, round, reason: 'trusted head (--trust-pr-head)' };
+    const access = ghApiJson<{ permission: string }>(`repos/${repo}/collaborators/${by}/permission`);
+    if (!WRITE_PERMISSIONS.includes(access.permission)) throw new Error(`operator ${by} has no write permission on ${repo}`);
+    return { mode: execution, source: 'local-trusted-head', basis: 'maintainer-local-run', by, permission: access.permission, head, round, reason: 'trusted head (--trust-pr-head)' };
   }
   if (approval) {
     const nonce = state?.registrationNonce ?? 'none';
@@ -167,23 +179,29 @@ export function prepareRound(options: PrepareOptions): PrepareResult {
   const repo = assertRepo(options.repo);
   const now = options.now ?? new Date();
   const stateDir = watchStateDir(options.omcRoot);
-  const state = options.watch
-    ? registerRound(stateDir, options.pr)
-    : loadWatchState(stateDir, options.pr);
-  const round = options.watch ? (state as WatchState).seq : (state?.seq ?? 0) + 1;
+  const cloneUrl = options.cloneUrl ?? `https://github.com/${repo}.git`;
+  assertCloneUrl(cloneUrl);
+  // The round number is only taken once the approval is accepted, so a refused round consumes none.
+  const pending = options.watch ? ensureWatchState(stateDir, options.pr) : loadWatchState(stateDir, options.pr);
+  const round = (pending?.seq ?? 0) + 1;
+  // Snapshot before the PR is read and the clone is made, so a comment posted during either is not taken as seen.
+  const commentsBefore = commentIds(repo, options.pr);
   const pr = readPr(options.pr, repo);
   if (pr.state !== 'OPEN') throw new Error(`PR ${options.pr} is ${pr.state}, not OPEN`);
   // Approval is checked before any clone or write: a refused round leaves nothing behind.
-  const approval = resolveApproval(options, pr.headRefOid, round, state, repo);
+  const approval = resolveApproval(options, pr.headRefOid, round, pending, repo);
+  const registered = options.watch ? registerRound(stateDir, options.pr) : undefined;
+  if (registered && registered.seq !== round) {
+    throw new Error(`watch round moved from ${round} to ${registered.seq} during prepare; run prepare again`);
+  }
   const roundDir = join(roundsRoot(options.omcRoot), `pr${options.pr}-verify-${utcStamp(now)}`);
   const cacheDir = join(options.cacheRoot, `${repo.replace('/', '__')}.git`);
-  const cloneUrl = options.cloneUrl ?? `https://github.com/${repo}.git`;
   mkdirSync(roundDir, { recursive: true });
   mkdirSync(options.cacheRoot, { recursive: true });
   ensureCache(cloneUrl, cacheDir, options.pr);
   const clone = join(roundDir, 'clone');
   cloneRound(cacheDir, clone, options.pr, pr.headRefOid);
-  writeFileSync(join(roundDir, 'comments-before.json'), `${JSON.stringify({ ids: commentIds(repo, options.pr) })}\n`);
+  writeFileSync(join(roundDir, 'comments-before.json'), `${JSON.stringify({ ids: commentsBefore })}\n`);
   const context: PrepareContext = {
     schema: 1,
     repo,
@@ -192,7 +210,7 @@ export function prepareRound(options: PrepareOptions): PrepareResult {
     roundDir,
     headSha: pr.headRefOid,
     baseSha: pr.baseRefOid,
-    registrationNonce: state?.registrationNonce ?? 'none',
+    registrationNonce: pending?.registrationNonce ?? 'none',
     productionCommits: productionCommits(clone, pr.baseRefOid, pr.headRefOid),
     executionApproval: approval,
   };

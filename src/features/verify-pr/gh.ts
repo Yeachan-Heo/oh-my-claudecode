@@ -4,10 +4,13 @@
  */
 import { execFileSync } from 'node:child_process';
 
-const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+/** GitHub owners carry no dots; a repository name may, but never leads with one or ends in `.git`. `.` and `..` fail both. */
+const REPO = /^[A-Za-z0-9_][A-Za-z0-9_-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const GH_TIMEOUT_MS = 300_000;
+const GH_MAX_BUFFER = 64 * 1024 * 1024;
 
 export function assertRepo(repo: string): string {
-  if (!REPO.test(repo)) throw new Error(`repository must be owner/name, got: ${repo}`);
+  if (!REPO.test(repo) || repo.endsWith('.git')) throw new Error(`repository must be owner/name, got: ${repo}`);
   return repo;
 }
 
@@ -17,6 +20,8 @@ export function runGh(args: readonly string[], input?: string): string {
     return execFileSync('gh', [...args], {
       encoding: 'utf8',
       input,
+      timeout: GH_TIMEOUT_MS,
+      maxBuffer: GH_MAX_BUFFER,
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     });
   } catch (error) {

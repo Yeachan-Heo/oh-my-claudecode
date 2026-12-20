@@ -9,7 +9,9 @@
  * - the first line of report.md carries the verdict word that verdict.txt names;
  * - assertions.json counts are consistent and every failure has an attribution;
  * - merge-ready needs no failure; findings and blocked need a `pr` failure; a harness or environment failure forces inconclusive;
- * - boundary.json matches the host-held approval, or, for a container round, the gate holds a nonce hash that the logs prove;
+ * - boundary.json matches the host-held approval, or, for a container round, the gate holds a nonce hash and at least one
+ *   exec log starts with a nonce that hashes to it. That shows only that exec ran in the gate's container; it does not tie
+ *   each A/B result to an exec log;
  * - a per-commit coverage claim lists exactly the non-merge commits of base..head.
  */
 import { createHash } from 'node:crypto';
@@ -70,7 +72,10 @@ function logFiles(dir: string): string[] {
   return files;
 }
 
-/** Counts `container-nonce:` lines and returns those whose value does not hash to the gate, or an error. */
+/**
+ * Counts the nonce lines and returns how many there are; a line whose value does not hash to the gate is an error.
+ * Only the first line of each log is a nonce line: exec writes it there, and a later line of that form is PR output.
+ */
 function scanNonceLines(roundDir: string, nonceSha256: string, errors: string[]): number {
   let bytes = 0;
   let lines = 0;
@@ -82,13 +87,13 @@ function scanNonceLines(roundDir: string, nonceSha256: string, errors: string[])
       errors.push(`logs exceed ${NONCE_SCAN_MAX_BYTES} bytes; nonce scan refused`);
       return found;
     }
-    for (const line of text.split('\n')) {
+    for (const [index, line] of text.split('\n').entries()) {
       lines += 1;
       if (lines > NONCE_SCAN_MAX_LINES) {
         errors.push(`logs exceed ${NONCE_SCAN_MAX_LINES} lines; nonce scan refused`);
         return found;
       }
-      const match = /^container-nonce: (\S+)$/.exec(line);
+      const match = index === 0 ? /^container-nonce: (\S+)$/.exec(line) : null;
       if (!match) continue;
       found += 1;
       if (sha256Hex(match[1]) !== nonceSha256) errors.push(`container-nonce in ${file} does not match boundary-gate.json`);
@@ -97,7 +102,9 @@ function scanNonceLines(roundDir: string, nonceSha256: string, errors: string[])
   return found;
 }
 
-function checkAssertions(roundDir: string, errors: string[]): { failures: Failure[]; fail: number } | undefined {
+interface AssertionCounts { pass: number; fail: number; total: number; failures: Failure[] }
+
+function checkAssertions(roundDir: string, errors: string[]): AssertionCounts | undefined {
   const path = join(roundDir, 'assertions.json');
   if (!existsSync(path)) {
     errors.push('assertions.json is missing');
@@ -124,7 +131,15 @@ function checkAssertions(roundDir: string, errors: string[]): { failures: Failur
       return undefined;
     }
   }
-  return { failures, fail };
+  return { failures, pass, fail, total };
+}
+
+/** The first line of report.md repeats the counts of assertions.json; a figure the files do not show is refused. */
+function checkReportCounts(firstLine: string, counts: AssertionCounts, errors: string[]): void {
+  const match = /(\d+)\/(\d+) scripted assertions passed, (\d+) failed/.exec(firstLine);
+  if (!match || Number(match[1]) !== counts.pass || Number(match[2]) !== counts.total || Number(match[3]) !== counts.fail) {
+    errors.push('the first line of report.md must state the pass, total and fail counts of assertions.json');
+  }
 }
 
 function checkVerdictRules(verdict: RoundVerdict, failures: Failure[], errors: string[]): void {
@@ -168,11 +183,12 @@ function checkCommitCoverage(roundDir: string, context: Record<string, unknown>,
   const mutations = readJson(path) as { coverageClaim?: string; productionCommits?: unknown; rows?: Array<{ commit?: string }> };
   if (mutations.coverageClaim !== 'per-commit') return;
   // The list is the one prepare took before any PR code ran. The round clone is PR-writable and is never read here.
-  if (!Array.isArray(context.productionCommits)) {
+  const listed = context.productionCommits;
+  if (!Array.isArray(listed) || !listed.every((item) => typeof item === 'string')) {
     errors.push('per-commit coverage needs the commit list that prepare recorded in the context');
     return;
   }
-  const expected = [...(context.productionCommits as string[])].sort();
+  const expected = [...(listed as string[])].sort();
   const claimed = Array.isArray(mutations.productionCommits) ? [...mutations.productionCommits].sort() : undefined;
   if (!claimed || canonical(claimed) !== canonical(expected)) {
     errors.push('productionCommits does not match git log --no-merges base..head');
@@ -203,7 +219,11 @@ export function checkRound(roundDir: string, options: CheckOptions): CheckResult
   }
 
   const assertions = checkAssertions(roundDir, errors);
-  if (verdict && assertions) checkVerdictRules(verdict, assertions.failures, errors);
+  if (verdict && assertions) {
+    checkVerdictRules(verdict, assertions.failures, errors);
+    if (verdict === 'merge-ready' && assertions.total === 0) errors.push('merge-ready needs at least one scripted assertion');
+  }
+  if (assertions) checkReportCounts(firstLine, assertions, errors);
   checkBoundary(roundDir, context, errors);
   checkCommitCoverage(roundDir, context, errors);
 
