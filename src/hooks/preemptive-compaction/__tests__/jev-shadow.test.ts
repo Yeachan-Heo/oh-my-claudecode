@@ -11,6 +11,7 @@ import {
 import { recordContextPruningShadow, stalenessLabelOf } from '../jev-shadow.js';
 import type { PruningCandidate } from '../jev-shadow.js';
 import { resetJevResolverState } from '../../jev/index.js';
+import { CONTEXT_CRITICAL_MESSAGE } from '../constants.js';
 
 const ENV_KEYS = [
   'TYPESAFE_API_KEY',
@@ -259,5 +260,30 @@ describe('context-pruning active mapping of the staleness score', () => {
       fetchFn: captureFetch(99).fetchFn,
     });
     expect(outOfRange).toEqual({ answer: 'warn', source: 'jev', mode: 'active' });
+  });
+});
+
+describe('hook wiring: context-pruning active mode decides the warning', () => {
+  async function postToolUseActive(score: number, sessionId: string): Promise<string | null> {
+    process.env.TYPESAFE_API_KEY = 'test-key-123';
+    process.env.OMC_JEV = 'context-pruning:active';
+    const { fetchFn } = captureFetch(score);
+    clearRapidFireDebounce(sessionId);
+    const hook = createPreemptiveCompactionHook({ jevFetchFn: fetchFn, warningThreshold: 0.1 });
+    return hook.postToolUse({
+      tool_name: 'Read',
+      session_id: sessionId,
+      tool_input: {},
+      // 400k chars -> ~100k tokens -> usageRatio 0.5: a warning by the heuristic, not critical at the default threshold.
+      tool_response: 'x'.repeat(400_000),
+    });
+  }
+
+  it('an active Jev answer of none returns no warning, although the heuristic warns', async () => {
+    expect(await postToolUseActive(0, 'jev-active-none')).toBeNull();
+  });
+
+  it('an active Jev answer of compact returns the critical message, although the heuristic is only a warning', async () => {
+    expect(await postToolUseActive(3, 'jev-active-compact')).toBe(CONTEXT_CRITICAL_MESSAGE);
   });
 });
