@@ -36,7 +36,11 @@ export class LineReader {
     const lines: string[] = [];
     let newline = this.buffered.indexOf('\n');
     while (newline !== -1) {
-      lines.push(this.buffered.slice(0, newline));
+      const line = this.buffered.slice(0, newline);
+      if (line.length > LSP_DAEMON_MAX_LINE_LENGTH) {
+        throw new Error(`LSP daemon message exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`);
+      }
+      lines.push(line);
       this.buffered = this.buffered.slice(newline + 1);
       newline = this.buffered.indexOf('\n');
     }

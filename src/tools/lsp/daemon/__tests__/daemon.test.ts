@@ -376,6 +376,14 @@ describe('LSP daemon wire protocol', () => {
     expect(reader.push(bytes.subarray(0, 1))).toEqual([]);
     expect(reader.push(bytes.subarray(1))).toEqual(['ż']);
   });
+
+  it('LineReader rejects an oversized complete line', () => {
+    const reader = new LineReader();
+
+    expect(() => reader.push(Buffer.from('a'.repeat(LSP_DAEMON_MAX_LINE_LENGTH + 1) + '\n'))).toThrow(
+      `LSP daemon message exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`,
+    );
+  });
 });
 
 describe('LSP daemon start and attach failures', () => {
@@ -700,6 +708,12 @@ describe('LSP daemon ensure', () => {
 
     process.env.OMC_LSP_IDLE_TIMEOUT_MS = '2000';
     expect(resolveLspDaemonPaths().socketPath).not.toBe(first);
+  });
+
+  it('the socket path changes with OMC_PYTHON_LSP', () => {
+    const defaultPath = resolveLspDaemonPaths().socketPath;
+    process.env.OMC_PYTHON_LSP = 'basedpyright';
+    expect(resolveLspDaemonPaths().socketPath).not.toBe(defaultPath);
   });
 });
 

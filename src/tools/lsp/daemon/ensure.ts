@@ -67,12 +67,12 @@ function ownerOf(): string {
 
 /**
  * Socket and pid paths for this user. The daemon directory and the file name carry the user, the protocol version and a hash of
- * the OMC_LSP_* and OMC_DEVCONTAINER* settings, so users on one host do not share a daemon directory, and clients with
- * different settings use different daemons.
+ * the settings read by the LSP tools (OMC_LSP_*, OMC_DEVCONTAINER* and OMC_PYTHON_LSP), so users on one host do not share a
+ * daemon directory, and clients with different settings use different daemons.
  */
 export function resolveLspDaemonPaths(): LspDaemonPaths {
   const settings = Object.keys(process.env)
-    .filter((key) => key.startsWith('OMC_LSP_') || key.startsWith('OMC_DEVCONTAINER'))
+    .filter((key) => key.startsWith('OMC_LSP_') || key.startsWith('OMC_DEVCONTAINER') || key === 'OMC_PYTHON_LSP')
     .sort()
     .map((key) => `${key}=${process.env[key] ?? ''}`);
   const owner = ownerOf();
