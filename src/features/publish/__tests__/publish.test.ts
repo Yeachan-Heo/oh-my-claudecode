@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import type { SessionTarget } from '../../session-artifacts.js';
+import { encodeProjectPath } from '../../../utils/encode-project-path.js';
+import { listProjectTranscripts, type SessionTarget } from '../../session-artifacts.js';
 import { redactSession, renderSessionPage, type PublishSession } from '../render-html.js';
 import { publishSession } from '../publish-session.js';
 
@@ -37,17 +38,61 @@ const CLOUD_ENV = {
   CLOUDFLARE_PAGES_PROJECT_NAME: 'omc-demo',
 };
 
-/** A session summary with three messages: one with a script tag, one with an Anthropic key, one plain. */
-function sessionTarget(): SessionTarget {
-  const filePath = join(fixtures, 'abc.json');
+/** Writes JSON lines the way Claude Code writes a transcript: one record per line. */
+function writeJsonl(filePath: string, records: unknown[]): void {
+  writeFileSync(filePath, records.map((record) => JSON.stringify(record)).join('\n') + '\n');
+}
+
+/**
+ * The Claude transcript of session `abc`: a user text with a script tag, an assistant text with an Anthropic key and a
+ * tool call, the tool result (no text, so no message), and a plain user text. That gives three messages.
+ */
+function transcriptTarget(): SessionTarget {
+  const filePath = join(fixtures, 'abc.jsonl');
+  writeJsonl(filePath, [
+    { type: 'user', sessionId: 'abc', cwd: root, message: { role: 'user', content: '<script>alert(1)</script>' } },
+    {
+      type: 'assistant',
+      sessionId: 'abc',
+      cwd: root,
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'key sk-ant-api03-AAAAAAAAAAAAAAAAAAAA' },
+          { type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls' } },
+        ],
+      },
+    },
+    { type: 'user', sessionId: 'abc', cwd: root, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+    { type: 'user', sessionId: 'abc', cwd: root, message: { role: 'user', content: 'plain' } },
+  ]);
+  return { filePath, sourceType: 'project-transcript', fileSessionId: 'abc' };
+}
+
+/** The SessionMetrics summary the SessionEnd hook writes to `.omc/sessions/abc.json`. It has no messages. */
+function summaryTarget(): SessionTarget {
+  const filePath = join(fixtures, 'summary-abc.json');
   writeFileSync(filePath, JSON.stringify({
-    messages: [
-      { role: 'user', content: '<script>alert(1)</script>' },
-      { role: 'assistant', content: [{ type: 'text', text: 'key sk-ant-api03-AAAAAAAAAAAAAAAAAAAA' }] },
-      { role: 'user', content: 'plain' },
-    ],
+    session_id: 'abc',
+    started_at: '2026-12-20T10:00:00.000Z',
+    ended_at: '2026-12-20T10:30:00.000Z',
+    reason: 'other',
+    duration_ms: 1800000,
+    agents_spawned: 0,
+    agents_completed: 0,
+    modes_used: [],
   }));
   return { filePath, sourceType: 'omc-session-summary', fileSessionId: 'abc' };
+}
+
+/** A transcript that holds only a tool result and a summary line: nothing to publish. */
+function emptyTranscriptTarget(): SessionTarget {
+  const filePath = join(fixtures, 'empty-abc.jsonl');
+  writeJsonl(filePath, [
+    { type: 'user', sessionId: 'abc', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+    { type: 'summary', summary: 'nothing said' },
+  ]);
+  return { filePath, sourceType: 'project-transcript', fileSessionId: 'abc' };
 }
 
 /** A fetch that fails the test when anything calls it. */
@@ -86,7 +131,7 @@ describe('T2 local record without Cloudflare credentials', () => {
     const result = await publishSession({
       projectRoot: root,
       sessionId: 'abc',
-      targets: [sessionTarget()],
+      targets: [transcriptTarget()],
       confirm: true,
       env: { OMC_PUBLISH: '1' },
       fetchFn: refusedFetch(),
@@ -130,7 +175,7 @@ describe('T3 Direct Upload with a fake Cloudflare API', () => {
     const result = await publishSession({
       projectRoot: root,
       sessionId: 'abc',
-      targets: [sessionTarget()],
+      targets: [transcriptTarget()],
       confirm: true,
       env: { ...CLOUD_ENV, OMC_PUBLISH_CREATE_PROJECT: '1' },
       fetchFn,
@@ -163,7 +208,7 @@ describe('T4 consent', () => {
     const result = await publishSession({
       projectRoot: root,
       sessionId: 'abc',
-      targets: [sessionTarget()],
+      targets: [transcriptTarget()],
       confirm: false,
       env: CLOUD_ENV,
       fetchFn: refusedFetch(),
@@ -183,7 +228,7 @@ describe('switch', () => {
     const result = await publishSession({
       projectRoot: root,
       sessionId: 'abc',
-      targets: [sessionTarget()],
+      targets: [transcriptTarget()],
       confirm: true,
       env: { ...CLOUD_ENV, OMC_PUBLISH: '' },
       fetchFn: refusedFetch(),
@@ -197,7 +242,7 @@ describe('switch', () => {
     const result = await publishSession({
       projectRoot: root,
       sessionId: 'missing',
-      targets: [sessionTarget()],
+      targets: [transcriptTarget()],
       confirm: true,
       env: { OMC_PUBLISH: '1' },
       fetchFn: refusedFetch(),
@@ -206,4 +251,43 @@ describe('switch', () => {
     expect(result.lines.join('\n')).toContain('No session missing');
   });
 
+});
+
+describe('T5 the messages come from the Claude transcript', () => {
+  it('finds the transcript in the Claude folder of the project and lists no summary', () => {
+    const claudeDir = join(root, '.claude', 'projects', encodeProjectPath(root));
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(join(claudeDir, 'abc.jsonl'), '');
+    writeFileSync(join(claudeDir, 'notes.txt'), '');
+    const targets = listProjectTranscripts(root);
+    expect(targets.map((target) => [target.sourceType, target.fileSessionId])).toEqual([['project-transcript', 'abc']]);
+  });
+
+  it('refuses a session whose only file is the summary, which has no messages, and sends nothing', async () => {
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [summaryTarget()],
+      confirm: true,
+      env: { OMC_PUBLISH: '1' },
+      fetchFn: refusedFetch(),
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.lines.join('\n')).toContain('No session abc is recorded');
+    expect(existsSync(join(root, '.omc', 'artifacts'))).toBe(false);
+  });
+
+  it('refuses a transcript with no message, exit 1 even without --yes, and sends nothing', async () => {
+    const result = await publishSession({
+      projectRoot: root,
+      sessionId: 'abc',
+      targets: [emptyTranscriptTarget()],
+      confirm: false,
+      env: CLOUD_ENV,
+      fetchFn: refusedFetch(),
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.lines.join('\n')).toContain('has no messages to publish');
+    expect(existsSync(join(root, '.omc', 'artifacts'))).toBe(false);
+  });
 });

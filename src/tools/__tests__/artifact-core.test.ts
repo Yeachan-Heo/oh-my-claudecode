@@ -241,6 +241,18 @@ describe('artifact_publish, artifact_list, artifact_delete', () => {
     expect(listed.text).toContain('demo\tfake');
   });
 
+  it('reads a receipt written before the status field as published, so it lists and deletes', async () => {
+    mkdirSync(join(root, '.omc', 'artifacts'), { recursive: true });
+    const legacy = { id: 'demo', provider: 'fake', target: 'fake:one', url: 'https://fake.test/demo/index.html', objects: ['index.html'], state: null, updated: '2026-12-01T00:00:00.000Z' };
+    writeFileSync(join(root, '.omc', 'artifacts', 'demo.json'), JSON.stringify(legacy));
+    const listed = await call('artifact_list', {});
+    expect(listed.text).toContain('demo\tfake');
+    expect(listed.text).not.toContain('unreadable');
+    const deleted = await call('artifact_delete', { id: 'demo' });
+    expect(deleted.isError).toBe(false);
+    expect(calls).toContain('remove:demo');
+  });
+
   it('refuses an id that is not an artifact ID before it reads or deletes any file', async () => {
     mkdirSync(join(root, 'notes'));
     const receipt = { id: 'x', provider: 'fake', target: 'fake:one', url: 'https://fake.test/x', objects: ['a'], state: null, updated: 'now' };
