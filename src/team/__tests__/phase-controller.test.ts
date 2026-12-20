@@ -51,4 +51,18 @@ describe('inferPhase', () => {
   it('single in_progress → executing', () => {
     expect(inferPhase([task('in_progress')])).toBe('executing');
   });
+
+  it('one completed + one failed with retries exhausted → failed (not stuck executing)', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('failed', { retryCount: 3, maxRetries: 3 }),
+    ])).toBe('failed');
+  });
+
+  it('one completed + one permanentlyFailed with retries exhausted → failed (not stuck executing)', () => {
+    expect(inferPhase([
+      task('completed'),
+      task('completed', { permanentlyFailed: true, retryCount: 3, maxRetries: 3 }),
+    ])).toBe('failed');
+  });
 });
