@@ -66,9 +66,9 @@ function serve(state) {
       }
       const one = path.match(/^\/v1\/batches\/([^/]+)$/);
       if (req.method === 'GET' && one && state.batches[one[1]]) {
-        // delayNextStatus holds the next status answer for that many milliseconds (a slow provider).
-        const wait = state.delayNextStatus;
-        state.delayNextStatus = 0;
+        // delayStatus[id] holds the next status answer of that batch for that many milliseconds (a slow provider).
+        const wait = state.delayStatus[one[1]] ?? 0;
+        delete state.delayStatus[one[1]];
         if (wait > 0) setTimeout(() => send(200, batchView(one[1])), wait);
         else send(200, batchView(one[1]));
         return;
@@ -200,7 +200,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     project = join(tmp.dir, 'project');
     mkdirSync(project, { recursive: true });
     for (const name of ['a', 'b', 'c']) writeFileSync(join(project, `${name}.md`), `source ${name}\n`);
-    state = { upload: 'accept', create: 'accept', nextId: 1, files: {}, batches: {}, outputs: {}, hits: [], origin: null, delayNextStatus: 0 };
+    state = { upload: 'accept', create: 'accept', nextId: 1, files: {}, batches: {}, outputs: {}, hits: [], origin: null, delayStatus: {} };
     closeServer = await serve(state);
     // batch.baseUrl is the API root, as OpenAI-compatible endpoints are configured: the wire appends /files and /batches.
     const { file } = writeProfile(tmp.dir, { batch: { baseUrl: `${state.origin}/v1`, wireApi: 'openai-compatible', apiKeyEnv: KEY_ENV } });
@@ -380,7 +380,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     delete slowEnv.OMC_BATCH_AUTOCOLLECT;
     // The status answer comes 2.5 s after the request: the collect outlives the 2 s budget, and it ends inside the child's hard bound
     // (3 budgets from the message).
-    state.delayNextStatus = 2500;
+    state.delayStatus[lastBatch()] = 2500;
     const hook = await sessionStart(payload, { cwd: project, env: slowEnv });
     expect(String(hook?.systemMessage ?? '')).not.toContain('delivered');
     const target = join(project, 'slow/z.md');
@@ -437,7 +437,7 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     complete(batchId, [outputLine('x#1', { content: 'X-OUT' })]);
     // The status answer comes twenty seconds late. The child has a 4 s budget, so its hard exit is 12 s after the message. The
     // test waits for the child's status request, then requires the child to exit well before the late answer.
-    state.delayNextStatus = 20000;
+    state.delayStatus[batchId] = 20000;
     const mark = state.hits.length;
     const statusPath = `/v1/batches/${batchId}`;
     const statusSeen = () => state.hits.slice(mark).some((h) => h.method === 'GET' && h.path === statusPath);
