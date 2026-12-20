@@ -1091,7 +1091,7 @@ function ingress(): IngressQueue {
   return ingressQueue;
 }
 
-/** Queues a reply after its platform offset is persisted, so the platform never returns it again. */
+/** Queues a reply; the caller saves the platform offset only after this returns. */
 function enqueueInjection(payload: IngressPayload): void {
   ingress().enqueue(payload.platform, payload);
   log(`Queued ${payload.platform} reply for pane ${payload.paneId}`);
@@ -1257,8 +1257,12 @@ function noteStartupFailure(
   );
 }
 
-/** The platforms the poll cycle and the Slack listener act on, under the same conditions. */
-function configuredPlatforms(
+/**
+ * The platforms the poll cycle and the Slack listener act on, under the same conditions. Feishu and X are
+ * included so that the daemon exits 1 only when every poller failed, not when the platforms above did.
+ * @internal Exported for testing only.
+ */
+export function configuredPlatforms(
   config: ReplyListenerDaemonConfig,
 ): StartupPlatform[] {
   const platforms: StartupPlatform[] = [];
@@ -1273,6 +1277,15 @@ function configuredPlatforms(
   if (config.slackAppToken && config.slackBotToken && config.slackChannelId) {
     platforms.push("slack");
   }
+  if (
+    config.feishuAppId &&
+    config.feishuAppSecret &&
+    config.feishuChatId &&
+    (config.authorizedFeishuOpenIds ?? []).length > 0
+  ) {
+    platforms.push("feishu");
+  }
+  if (config.x) platforms.push("x");
   return platforms;
 }
 
@@ -1466,11 +1479,8 @@ async function pollDiscord(
         continue;
       }
 
-      // AT-MOST-ONCE: persist offset BEFORE injection
-      state.discordLastMessageId = msg.id;
-      writeDaemonState(state);
-
       if (channelOpsEnabled()) {
+        // Queued before the offset is saved: when the queue refuses the reply, the offset stays and the message is fetched again
         enqueueInjection({
           paneId: mapping.tmuxPaneId,
           text: msg.content,
@@ -1478,8 +1488,14 @@ async function pollDiscord(
           mapping,
           messageRef: msg.id,
         });
+        state.discordLastMessageId = msg.id;
+        writeDaemonState(state);
         continue;
       }
+
+      // AT-MOST-ONCE: persist offset BEFORE injection
+      state.discordLastMessageId = msg.id;
+      writeDaemonState(state);
 
       // Inject reply
       const success = await injectReply(
@@ -1693,11 +1709,8 @@ export async function pollTelegram(
         continue;
       }
 
-      // AT-MOST-ONCE: persist offset BEFORE injection
-      state.telegramLastUpdateId = update.update_id;
-      writeDaemonState(state);
-
       if (channelOpsEnabled()) {
+        // Queued before the offset is saved: when the queue refuses the reply, the offset stays and the update is fetched again
         enqueueInjection({
           paneId: mapping.tmuxPaneId,
           text,
@@ -1705,8 +1718,14 @@ export async function pollTelegram(
           mapping,
           messageRef: String(msg.message_id),
         });
+        state.telegramLastUpdateId = update.update_id;
+        writeDaemonState(state);
         continue;
       }
+
+      // AT-MOST-ONCE: persist offset BEFORE injection
+      state.telegramLastUpdateId = update.update_id;
+      writeDaemonState(state);
 
       // Inject reply
       const success = await injectReply(
@@ -1966,6 +1985,28 @@ async function handleFeishuMessage(
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
+ * The state a daemon starts from: the saved state, or a fresh one, with this process as the pid. Failures saved by
+ * an earlier run describe credentials that may since have been fixed, so they are cleared here.
+ * @internal Exported for testing only.
+ */
+export function resumeDaemonState(saved: ReplyListenerState | null): ReplyListenerState {
+  const state: ReplyListenerState = saved || {
+    isRunning: true,
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    lastPollAt: null,
+    telegramLastUpdateId: null,
+    discordLastMessageId: null,
+    messagesInjected: 0,
+    errors: 0,
+  };
+  state.isRunning = true;
+  state.pid = process.pid;
+  state.startupFailures = [];
+  return state;
+}
+
+/**
  * Main daemon polling loop
  */
 async function pollLoop(): Promise<void> {
@@ -1979,21 +2020,7 @@ async function pollLoop(): Promise<void> {
 
   if (config.x) startXPolling(config.x);
 
-  const state = readDaemonState() || {
-    isRunning: true,
-    pid: process.pid,
-    startedAt: new Date().toISOString(),
-    lastPollAt: null,
-    telegramLastUpdateId: null,
-    discordLastMessageId: null,
-    messagesInjected: 0,
-    errors: 0,
-  };
-
-  state.isRunning = true;
-  state.pid = process.pid;
-  // Failures saved by an earlier run describe credentials that may since have been fixed
-  state.startupFailures = [];
+  const state = resumeDaemonState(readDaemonState());
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
@@ -2197,7 +2224,6 @@ async function pollLoop(): Promise<void> {
       await pollTelegram(config, state, rateLimiter);
       await pollFeishu(config, state, rateLimiter);
       await deliverRoutedMessages(config, state, rateLimiter);
-      if (channelOpsEnabled()) await drainIngressQueue(config, state);
 
       if (startingUp) {
         startingUp = false;
@@ -2211,6 +2237,19 @@ async function pollLoop(): Promise<void> {
           writeDaemonState(state);
           removePidFile();
           process.exit(1);
+        }
+      }
+
+      if (channelOpsEnabled()) {
+        // A failing queue must not stop the poll cycle, the verdict or the prune below
+        try {
+          await drainIngressQueue(config, state);
+        } catch (drainError) {
+          state.errors++;
+          state.lastError = redactTokens(
+            drainError instanceof Error ? drainError.message : String(drainError),
+          );
+          log(`Ingress drain error: ${state.lastError}`);
         }
       }
 

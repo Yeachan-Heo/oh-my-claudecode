@@ -9,7 +9,8 @@ import { redactTokens } from "./redact.js";
 export const MAX_STARTUP_FAILURES = 64;
 const MAX_REASON_CODE_POINTS = 512;
 
-export type StartupPlatform = "telegram" | "discord" | "slack";
+/** feishu and x never record a failure: they only keep the daemon up when the other platforms fail. */
+export type StartupPlatform = "telegram" | "discord" | "slack" | "feishu" | "x";
 
 export interface StartupFailure {
   platform: StartupPlatform;

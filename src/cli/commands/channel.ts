@@ -202,6 +202,8 @@ function livenessDeps(): LivenessDeps {
       return { pid: state?.isRunning === true ? state.pid : null, lastPollAt: state?.lastPollAt ?? null };
     },
     sample: (pid) => sampleProcess(pid, process.platform === 'linux' ? '/proc' : null),
+    // Without ps (Windows) no sample is possible; the probe reports that rather than calling the daemon stopped
+    available: () => process.platform === 'linux' || sampleProcess(process.pid, null) !== null,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: () => Date.now(),
     log: logReplyListener,
@@ -210,6 +212,7 @@ function livenessDeps(): LivenessDeps {
 
 function describeLiveness(liveness: LivenessResult): string {
   if (liveness.verdict === 'ok' || liveness.verdict === 'stopped') return liveness.verdict;
+  if (liveness.verdict === 'unavailable') return 'not available on this platform';
   const { evidence } = liveness;
   return `${liveness.verdict} (pid ${evidence.pid}, state ${evidence.state ?? '?'}, wchan ${evidence.wchan ?? '-'}, CPU delta ${evidence.cpuDelta}, RSS ${evidence.rssKb ?? '?'} kB, last poll ${evidence.lastPollAgeMs} ms ago)`;
 }
