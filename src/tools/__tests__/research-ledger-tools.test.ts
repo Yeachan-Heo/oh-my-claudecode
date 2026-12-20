@@ -1,9 +1,22 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { researchLedgerPath, researchLedgerTool } from '../research-ledger-tools.js';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
+
+const readControl = vi.hoisted(() => ({ failWith: undefined as NodeJS.ErrnoException | undefined }));
+
+vi.mock('fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs/promises')>();
+  return {
+    ...actual,
+    readFile: async (...args: Parameters<typeof actual.readFile>) => {
+      if (readControl.failWith) throw readControl.failWith;
+      return actual.readFile(...args);
+    },
+  };
+});
 
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 
@@ -172,6 +185,20 @@ describe('research_ledger claim and evidence', () => {
     const result = await call({ op: 'status', researchSessionID: 'run-1' });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain(message);
+  });
+
+  it('reports a non-ENOENT ledger read failure and leaves the ledger unchanged', async () => {
+    await call(claimArgs('run-1', 'first'));
+    const before = readFileSync(researchLedgerPath('run-1'), 'utf-8');
+    readControl.failWith = Object.assign(new Error('EIO: i/o error, read'), { code: 'EIO' });
+    try {
+      const result = await call(claimArgs('run-1', 'second'));
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('EIO');
+    } finally {
+      readControl.failWith = undefined;
+    }
+    expect(readFileSync(researchLedgerPath('run-1'), 'utf-8')).toBe(before);
   });
 });
 
