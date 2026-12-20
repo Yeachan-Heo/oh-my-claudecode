@@ -437,7 +437,14 @@ export function getSuggestedSkills(
   state: AutoLearnerState,
   threshold: number = DEFAULT_SUGGESTION_THRESHOLD,
 ): PatternDetection[] {
-  return state.suggestedSkills
+  // suggestedSkills holds only patterns at the default threshold; a lower
+  // threshold also needs the other recorded patterns. Keeping suggestedSkills
+  // first preserves the order of ties at the default threshold.
+  const candidates = new Set<PatternDetection>([
+    ...state.suggestedSkills,
+    ...state.patterns.values(),
+  ]);
+  return [...candidates]
     .filter((p) => p.confidence >= threshold)
     .sort((a, b) => b.confidence - a.confidence);
 }
