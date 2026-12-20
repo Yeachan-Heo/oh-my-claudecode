@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -60,11 +60,15 @@ describe('memoryFlushFileName and memoryFlushPrompt', () => {
 });
 
 describe('memoryFlushText and memoryFlushBlock', () => {
-  it('keeps at most 1 200 characters and never cuts a character in two', () => {
-    expect([...memoryFlushText('x'.repeat(2000))]).toHaveLength(1200);
-    const emoji = memoryFlushText('\u{1F600}'.repeat(1300));
-    expect(emoji).toHaveLength(2400);
-    expect(emoji).toBe('\u{1F600}'.repeat(1200));
+  it('keeps the text within 1 200 bytes with the header, and never cuts a character in two', () => {
+    const room = 1200 - Buffer.byteLength(`${MEMORY_FLUSH_HEADER}\n`, 'utf8');
+    expect(memoryFlushText('x'.repeat(2000))).toBe('x'.repeat(room));
+    expect(memoryFlushText('\u{1F600}'.repeat(1300))).toBe('\u{1F600}'.repeat(Math.floor(room / 4)));
+  });
+
+  it('keeps every character of the saved text in the block, whatever its byte length', () => {
+    const saved = memoryFlushText('\u0105'.repeat(2000));
+    expect(memoryFlushBlock('\u0105'.repeat(2000))).toBe(`${MEMORY_FLUSH_HEADER}\n${saved}`);
   });
 
   it('builds one block with the header of at most 1 200 bytes, cut in whole characters', () => {
@@ -105,6 +109,12 @@ describe('memoryFlushRestoreBlock', () => {
     } finally {
       rmSync(logDir, { recursive: true, force: true });
     }
+  });
+
+  it('removes the file once it is read, so a later compaction does not get the same facts again', () => {
+    const file = join(home, '.omc', 'state', 'jev', 'memory-flush', `${SESSION}.md`);
+    expect(memoryFlushRestoreBlock({ OMC_MEMORY_FLUSH: 'active' }, home, SESSION)).toBe(`${MEMORY_FLUSH_HEADER}\n- decision: use the fork`);
+    expect([existsSync(file), memoryFlushRestoreBlock({ OMC_MEMORY_FLUSH: 'active' }, home, SESSION)]).toEqual([false, null]);
   });
 
   it('returns null with the switch off or in shadow, without a file, or without a session id', () => {
@@ -246,5 +256,43 @@ describe('the own threshold saves the facts before a compaction (OMC_MEMORY_FLUS
     await turn(hooksWith(noPoint), noPoint);
     await memoryFlushForTests.settled();
     expect([off.calls.fork.length, noPoint.calls.fork.length, off.files.size, noPoint.files.size]).toEqual([0, 0, 0, 0]);
+  });
+
+  it('asks again after a compaction the host summary skips, so the cycle is not left marked', async () => {
+    const messages = withRows([]);
+    const fake = fakeDollar({ env: { ...ACTIVE_ENV, OMC_JEV: 'compaction:shadow', OMC_MEMORY_FLUSH: 'active' }, messages, usage: usageAt(96500) });
+    const handlers = hooksWith();
+    await turn(handlers, fake);
+    await memoryFlushForTests.settled();
+    await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'manual', messages }), async () => ({ skip: 'host summary' }));
+    await turn(handlers, fake);
+    await memoryFlushForTests.settled();
+    expect(fake.calls.fork).toHaveLength(2);
+  });
+
+  it('writes no file when a compaction starts while the fork answers, since the answer would be restored one cycle late', async () => {
+    const messages = withRows([]);
+    let answer;
+    const fake = fakeDollar({ env: { ...ACTIVE_ENV, OMC_JEV: 'compaction', OMC_MEMORY_FLUSH: 'active' }, messages, usage: usageAt(96500), fork: () => new Promise((resolve) => { answer = resolve; }) });
+    const handlers = hooksWith();
+    await turn(handlers, fake);
+    for (let i = 0; i < 100 && fake.calls.fork.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    await handlers['session.compact'](fake.$, Object.freeze({ trigger: 'manual', messages }), async () => ({ messages: [{ role: 'user', text: 'SUMMARY', toolUses: [] }] }));
+    answer({ isAnswered: true, text: '- decision: keep the module' });
+    await memoryFlushForTests.settled();
+    expect([fake.files.has(FILE), flushRecords(fake)]).toMatchObject([false, [{ result: 'late' }]]);
+  });
+
+  it('does nothing on a host without model.fork: no request, no record, and the cycle is not marked', async () => {
+    const fake = fakeDollar({ env: ON, messages: withRows([]), usage: usageAt(96500) });
+    delete fake.$.model.fork;
+    const handlers = hooksWith();
+    await turn(handlers, fake);
+    await memoryFlushForTests.settled();
+    expect([fake.files.has(FILE), flushRecords(fake)]).toEqual([false, []]);
+    fake.$.model.fork = async (opts) => { fake.calls.fork.push(opts); return { isAnswered: true, text: '- decision: keep the module' }; };
+    await turn(handlers, fake);
+    await memoryFlushForTests.settled();
+    expect([fake.calls.fork, fake.files.has(FILE)]).toMatchObject([[{ prompt: expect.stringMatching(/At most 8 points/) }], true]);
   });
 });
