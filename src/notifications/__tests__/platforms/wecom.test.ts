@@ -66,7 +66,7 @@ describe("WeCom callback", () => {
     vi.useRealTimers();
   });
 
-  it("rejects a signed POST whose timestamp is more than five minutes old, so a captured callback cannot be replayed", () => {
+  it("rejects a signed POST whose timestamp is more than five minutes old (the age limit alone)", () => {
     const encrypt = encryptForTest(innerXml({ FromUserName: "zhangsan", MsgType: "text", Content: "replay", MsgId: "9" }));
     const received: InboundMessage[] = [];
     const response = handleWecomCallback(
@@ -92,6 +92,37 @@ describe("WeCom callback", () => {
       () => {},
     );
     expect(response).toEqual({ status: 200, body: "echo-me" });
+  });
+
+  it("rejects a signed POST whose timestamp is more than five minutes in the future", () => {
+    const encrypt = encryptForTest(innerXml({ FromUserName: "zhangsan", MsgType: "text", Content: "later", MsgId: "10" }));
+    const received: InboundMessage[] = [];
+    const response = handleWecomCallback(
+      {
+        method: "POST",
+        query: callbackQuery("1700000601", "n10", encrypt),
+        body: `<xml><Encrypt><![CDATA[${encrypt}]]></Encrypt></xml>`,
+      },
+      crypto,
+      (message) => received.push(message),
+      () => {},
+    );
+    expect(response.status).toBe(403);
+    expect(received).toHaveLength(0);
+  });
+
+  it("a replayed signed POST carries the same message id, which the router's dedup drops", () => {
+    const encrypt = encryptForTest(innerXml({ FromUserName: "zhangsan", MsgType: "text", Content: "once", MsgId: "21" }));
+    const request = {
+      method: "POST",
+      query: callbackQuery("1700000001", "n21", encrypt),
+      body: `<xml><Encrypt><![CDATA[${encrypt}]]></Encrypt></xml>`,
+    };
+    const received: InboundMessage[] = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      handleWecomCallback(request, crypto, (message) => received.push(message), () => {});
+    }
+    expect(received.map((message) => message.messageId)).toEqual(["21", "21"]);
   });
 
   it("rejects a verification request whose signature does not match", () => {
@@ -243,6 +274,43 @@ describe("WeCom send", () => {
     );
   });
 
+  it("fetches a new token once the cached one is past its lifetime minus the margin", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(1700000001_000));
+    try {
+      const fetchImpl = fakeFetch();
+      const adapter = createWecomAdapter({ env, fetchImpl: fetchImpl as unknown as typeof fetch });
+      const tokenCalls = () => fetchImpl.mock.calls.filter(([url]) => String(url).includes("/gettoken")).length;
+      await adapter.send(payload);
+      vi.setSystemTime(new Date(1700000001_000 + (7200 - 300) * 1000 - 1000));
+      await adapter.send(payload);
+      expect(tokenCalls()).toBe(1);
+      vi.setSystemTime(new Date(1700000001_000 + (7200 - 300) * 1000 + 1000));
+      await adapter.send(payload);
+      expect(tokenCalls()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fetches a new token after WeCom refuses the cached one as invalid", async () => {
+    let tokens = 0;
+    let sends = 0;
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/gettoken?")) {
+        tokens++;
+        return new Response(JSON.stringify({ errcode: 0, errmsg: "ok", access_token: `at${tokens}`, expires_in: 7200 }));
+      }
+      sends++;
+      return new Response(JSON.stringify(sends === 1 ? { errcode: 40014, errmsg: "invalid access_token" } : { errcode: 0, errmsg: "ok" }));
+    });
+    const adapter = createWecomAdapter({ env, fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect((await adapter.send(payload)).success).toBe(false);
+    expect(await adapter.send(payload)).toEqual({ platform: "wecom", success: true });
+    expect(tokens).toBe(2);
+  });
+
   it("reports a WeCom error code as a failed send", async () => {
     const adapter = createWecomAdapter({
       env,
@@ -314,7 +382,49 @@ async function requestWhenListening(port: number, target: string): Promise<numbe
   }
 }
 
+/** Status of one POST; a connection the listener drops is reported as "dropped". */
+function postStatus(port: number, target: string, body: string): Promise<number | "dropped"> {
+  return new Promise((resolve) => {
+    const request = httpRequest({ host: "127.0.0.1", port, path: target, method: "POST", headers: { "Content-Length": Buffer.byteLength(body) } }, (response) => {
+      response.resume();
+      resolve(response.statusCode ?? 0);
+    });
+    request.setTimeout(3000, () => request.destroy());
+    request.on("error", () => resolve("dropped"));
+    request.end(body);
+  });
+}
+
 describe("WeCom callback listener", () => {
+  it("does not answer 400 to a valid callback whose message handler throws", async () => {
+    const port = await freePort();
+    const controller = new AbortController();
+    const adapter = createWecomAdapter({
+      env: {
+        OMC_WECOM_CORP_ID: CORP_ID,
+        OMC_WECOM_AGENT_ID: "1000002",
+        OMC_WECOM_SECRET: "secret",
+        OMC_WECOM_TOKEN: TOKEN,
+        OMC_WECOM_ENCODING_AES_KEY: AES_KEY,
+        OMC_WECOM_PORT: String(port),
+      },
+    });
+    const encrypt = encryptForTest(innerXml({ FromUserName: "zhangsan", MsgType: "text", Content: "hi", MsgId: "11" }));
+    const query = callbackQuery(String(Math.floor(Date.now() / 1000)), "n11", encrypt);
+    const running = adapter.startInbound!(
+      () => {
+        throw new Error("router failed");
+      },
+      controller.signal,
+      () => {},
+    );
+    expect(await requestWhenListening(port, "/")).toBe(400);
+    const status = await postStatus(port, `/?${query.toString()}`, `<xml><Encrypt><![CDATA[${encrypt}]]></Encrypt></xml>`);
+    expect(status).not.toBe(400);
+    controller.abort();
+    await running;
+  });
+
   it("answers an absolute-form request target with an invalid port 400 and keeps listening", async () => {
     const port = await freePort();
     const controller = new AbortController();

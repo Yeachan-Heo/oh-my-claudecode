@@ -1,6 +1,6 @@
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buzzSettings, nip10Parent, nip10Root, runBuzzInbound, sendBuzz } from "../../platforms/buzz.js";
 import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
@@ -160,6 +160,20 @@ describe("buzz send", () => {
     const missing = await sendBuzz(payload, { ...env(fake), PATH: "/nonexistent-buzz-dir" });
     expect(missing.success).toBe(false);
     expect(missing.error).not.toContain(SECRET);
+  });
+});
+
+describe("buzz send with a CLI that exits without reading its input", () => {
+  it("reports a failed send instead of an unhandled pipe error", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-buzz-exit-"));
+    const path = join(dir, "buzz");
+    writeFileSync(path, "#!/bin/sh\nexit 3\n");
+    chmodSync(path, 0o755);
+    const result = await sendBuzz(
+      { ...payload, message: "x".repeat(1024 * 1024) },
+      { ...env(fakeBuzz()), PATH: `${dir}${delimiter}${process.env.PATH ?? ""}` },
+    );
+    expect(result.success).toBe(false);
   });
 });
 

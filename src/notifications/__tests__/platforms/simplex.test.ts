@@ -23,6 +23,10 @@ interface SocketScript {
   replies?: boolean;
   /** resp.type of those answers; newChatItems when omitted. */
   replyType?: string;
+  /** Answer with the type at the top level of the frame, without the resp envelope. */
+  bareReply?: boolean;
+  /** Send a refusal for another corrId before the real answer. */
+  strayFirst?: boolean;
   /** Refuse the connection: the socket reports an error and closes before it opens. */
   refuse?: boolean;
 }
@@ -56,11 +60,14 @@ function installFakeSocket(script: SocketScript): { url: string; sent: string[] 
       if (!script.replies) return;
       const { corrId } = JSON.parse(data) as { corrId: string };
       queueMicrotask(() => {
-        this.dispatchEvent(
-          new MessageEvent("message", {
-            data: JSON.stringify({ corrId, resp: { type: script.replyType ?? "newChatItems", chatItems: [] } }),
-          }),
-        );
+        if (script.strayFirst) {
+          this.dispatchEvent(
+            new MessageEvent("message", { data: JSON.stringify({ corrId: "unrelated", resp: { type: "chatCmdError" } }) }),
+          );
+        }
+        const type = script.replyType ?? "newChatItems";
+        const reply = script.bareReply ? { corrId, type, chatItems: [] } : { corrId, resp: { type, chatItems: [] } };
+        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(reply) }));
       });
     }
     close(): void {
@@ -319,6 +326,42 @@ describe("SimpleX send", () => {
     );
     expect(result.success).toBe(false);
     expect(result.platform).toBe("simplex");
+  });
+
+  it("resolves on a singular newChatItem reply, as the inbound side accepts it", async () => {
+    installFakeSocket({ replies: true, replyType: "newChatItem" });
+    const result = await sendSimplex(
+      { event: "session-idle", sessionId: "s1", message: "x", timestamp: "t" },
+      { OMC_SIMPLEX_ALLOWED_USERS: "4" },
+    );
+    expect(result).toEqual({ platform: "simplex", success: true });
+  });
+
+  it("resolves on a reply whose type is at the top level of the frame, without the resp envelope", async () => {
+    installFakeSocket({ replies: true, bareReply: true });
+    const result = await sendSimplex(
+      { event: "session-idle", sessionId: "s1", message: "x", timestamp: "t" },
+      { OMC_SIMPLEX_ALLOWED_USERS: "4" },
+    );
+    expect(result).toEqual({ platform: "simplex", success: true });
+  });
+
+  it("ignores a refusal for another corrId and waits for the reply to its own command", async () => {
+    installFakeSocket({ replies: true, strayFirst: true });
+    const result = await sendSimplex(
+      { event: "session-idle", sessionId: "s1", message: "x", timestamp: "t" },
+      { OMC_SIMPLEX_ALLOWED_USERS: "4" },
+    );
+    expect(result).toEqual({ platform: "simplex", success: true });
+  });
+
+  it("reports a refusal given without the resp envelope as a failed send", async () => {
+    installFakeSocket({ replies: true, bareReply: true, replyType: "chatError" });
+    const result = await sendSimplex(
+      { event: "session-idle", sessionId: "s1", message: "x", timestamp: "t" },
+      { OMC_SIMPLEX_ALLOWED_USERS: "4" },
+    );
+    expect(result.success).toBe(false);
   });
 
   it("reports a failure when the daemon refuses the connection", async () => {

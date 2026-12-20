@@ -135,10 +135,14 @@ describe("Raft bridge environment", () => {
         ANTHROPIC_API_KEY: "sk-ant-test",
         OPENAI_API_KEY: "sk-test",
         GITHUB_TOKEN: "gh-test",
+        AWS_SECRET_ACCESS_KEY: "aws-test",
+        SLACK_TOKEN: "slack-test",
       },
       "agent-1",
       "bridge-token",
     );
+    // Exactly the allow-listed keys that were set, plus the profile and the token; nothing else reaches the binary.
+    expect(Object.keys(env).sort()).toEqual(["HOME", "PATH", "RAFT_CHANNEL_TOKEN", "RAFT_PROFILE"]);
     expect(Object.keys(env).filter((key) => key.startsWith("OMC_"))).toEqual([]);
     expect(env).not.toHaveProperty("ANTHROPIC_API_KEY");
     expect(env).not.toHaveProperty("OPENAI_API_KEY");
@@ -178,6 +182,7 @@ describe("Raft bridge process", () => {
         ANTHROPIC_API_KEY: "sk-ant-test",
         OPENAI_API_KEY: "sk-test",
         GITHUB_TOKEN: "gh-test",
+        AWS_SECRET_ACCESS_KEY: "aws-test",
       },
       onMessage,
       signal: controller.signal,
@@ -202,6 +207,7 @@ describe("Raft bridge process", () => {
     expect(bridgeEnv).not.toHaveProperty("ANTHROPIC_API_KEY");
     expect(bridgeEnv).not.toHaveProperty("OPENAI_API_KEY");
     expect(bridgeEnv).not.toHaveProperty("GITHUB_TOKEN");
+    expect(bridgeEnv).not.toHaveProperty("AWS_SECRET_ACCESS_KEY");
     expect(bridgeEnv.RAFT_PROFILE).toBe("agent-1");
     expect(argv.join(" ")).not.toContain(bridgeEnv.RAFT_CHANNEL_TOKEN);
 
@@ -212,6 +218,39 @@ describe("Raft bridge process", () => {
 
     controller.abort();
     await running;
+  });
+});
+
+describe("Raft bridge log", () => {
+  it("masks the bridge token in what the bridge writes to stderr, so the log never holds it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omc-raft-stderr-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const tokenFile = join(dir, "token.txt");
+    // Fake raft binary: writes the token it was given to stderr, records it, then waits until the adapter stops it.
+    writeFileSync(
+      join(dir, "raft"),
+      `#!/bin/sh\nprintf '%s\\n' "$RAFT_CHANNEL_TOKEN" > "${tokenFile}"\necho "bridge error with $RAFT_CHANNEL_TOKEN" >&2\nexec sleep 30\n`,
+    );
+    chmodSync(join(dir, "raft"), 0o755);
+
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const running = runRaftInbound({
+      profile: "agent-1",
+      env: { PATH: `${dir}${delimiter}${process.env.PATH ?? ""}`, HOME: dir, OMC_RAFT_PROFILE: "agent-1" },
+      onMessage: vi.fn(),
+      signal: controller.signal,
+      log: (message) => logs.push(message),
+    });
+
+    const token = (await waitFor(() => (existsSync(tokenFile) ? readFileSync(tokenFile, "utf-8").trim() : undefined))) as string;
+    const masked = await waitFor(() => logs.find((line) => line.startsWith("raft bridge:")));
+    controller.abort();
+    await running;
+
+    expect(token).not.toBe("");
+    expect(logs.some((line) => line.includes(token))).toBe(false);
+    expect(masked).toContain("***");
   });
 });
 

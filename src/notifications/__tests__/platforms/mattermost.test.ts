@@ -107,7 +107,7 @@ function connect(socket: FakeSocket): void {
 }
 
 /** Start one inbound run; every connection the adapter opens is recorded in `sockets`. */
-function startRunner(settingsOverride: Partial<MattermostSettings> = {}, fetchImpl: typeof fetch = fakeFetch()) {
+function startRunner(settingsOverride: Partial<MattermostSettings> = {}, fetchImpl: typeof fetch = fakeFetch(), idleMs?: number) {
   const settings: MattermostSettings = {
     serverUrl: SERVER,
     token: TOKEN,
@@ -126,6 +126,7 @@ function startRunner(settingsOverride: Partial<MattermostSettings> = {}, fetchIm
     signal: controller.signal,
     log: (message) => logs.push(message),
     fetchImpl,
+    idleMs,
     sleep: async (ms) => {
       delays.push(ms);
     },
@@ -157,6 +158,16 @@ describe("mattermost publish", () => {
     const result = await sendMattermost(payload, { ...env, OMC_MATTERMOST_CHANNEL: "" }, fetchImpl as unknown as typeof fetch);
     expect(result).toEqual({ platform: "mattermost", success: false, error: "OMC_MATTERMOST_CHANNEL is not set" });
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("posts a text longer than the post limit as several posts, in order", async () => {
+    const fetchImpl = vi.fn(async () => new Response("{}", { status: 201 }));
+    const result = await sendMattermost({ ...payload, message: "x".repeat(20000) }, env, fetchImpl as unknown as typeof fetch);
+    expect(result).toEqual({ platform: "mattermost", success: true });
+    const messages = fetchImpl.mock.calls.map((call) => JSON.parse((call as unknown as [string, RequestInit])[1].body as string).message as string);
+    expect(messages).toHaveLength(2);
+    expect(messages.every((message) => message.length <= 16000)).toBe(true);
+    expect(messages.join("")).toBe("x".repeat(20000));
   });
 
   it("reports a failed post", async () => {
@@ -269,6 +280,15 @@ describe("mattermost inbound", () => {
     run.sockets[0].emit("message", { data: postedEvent({ id: "p8", message: "@hermes ping" }) });
     await waitFor(() => run.received.length === 1);
     expect(run.received[0].text).toBe("[Channel instructions: Answer briefly.] ping");
+    run.controller.abort();
+    await run.done;
+  });
+
+  it("closes a connection that stays silent past the idle limit, so the loop reconnects", async () => {
+    const run = startRunner({}, fakeFetch(), 30);
+    await waitFor(() => run.sockets.length === 1);
+    connect(run.sockets[0]);
+    await waitFor(() => run.sockets.length === 2);
     run.controller.abort();
     await run.done;
   });

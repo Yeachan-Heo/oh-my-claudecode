@@ -250,6 +250,58 @@ describe("matrix inbound", () => {
     expect(received.map((message) => message.messageId)).toEqual(["$d2"]);
   });
 
+  it("retries the m.direct read after a failed request, so a direct message after a restart still counts", async () => {
+    const controller = new AbortController();
+    const received: InboundMessage[] = [];
+    let directReads = 0;
+    const fetchImpl = fakeFetch((url) => {
+      if (url.pathname === "/_matrix/client/v3/account/whoami") return jsonResponse({ user_id: BOT });
+      if (url.pathname === `/_matrix/client/v3/user/${encodeURIComponent(BOT)}/account_data/m.direct`) {
+        directReads++;
+        return directReads === 1 ? jsonResponse({ errcode: "M_UNKNOWN" }, 502) : jsonResponse({ [ALICE]: [DM] });
+      }
+      if (url.pathname === "/_matrix/client/v3/sync") {
+        const since = url.searchParams.get("since");
+        controller.abort();
+        expect(since).toBe("s0");
+        return jsonResponse(syncBody("s1", { [DM]: [roomMessage("$d3", ALICE, "no mention needed")] }));
+      }
+      throw new Error(`unexpected request ${url.pathname}`);
+    });
+    await runMatrixInbound({
+      settings,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: asFetch(fetchImpl),
+      sleep: async () => {},
+      syncStore: memoryStore("s0"),
+      isApprovalTarget: () => false,
+      onMessage: (message) => received.push(message),
+    });
+    expect(directReads).toBe(2);
+    expect(received.map((message) => message.messageId)).toEqual(["$d3"]);
+  });
+
+  it("counts a mention only when the whole user id is named", async () => {
+    const events = [
+      roomMessage("$evil", ALICE, "ask @omc:matrix.example.evil.org"),
+      roomMessage("$longer", ALICE, "ask @omc:matrix.examples"),
+      roomMessage("$sentence", ALICE, "ask @omc:matrix.example."),
+      roomMessage("$plain", ALICE, "ask @omc:matrix.example please"),
+    ];
+    const { received } = await drive([syncBody("s1", { [ROOM]: events })], memoryStore("s0"));
+    expect(received.map((message) => message.messageId)).toEqual(["$sentence", "$plain"]);
+  });
+
+  it("passes a thumbs up from a shared room on to the sender gate with the sender's id", async () => {
+    const { received } = await drive([syncBody("s1", { [ROOM]: [reaction("$rx4", ALICE, "$approval", "👍")] })], memoryStore("s0"), {
+      isApprovalTarget: (id) => id === "$approval",
+    });
+    expect(received).toEqual([
+      { platform: "matrix", chat: ROOM, senderId: ALICE, sender: ALICE, messageId: "$rx4", text: "approve", replyTo: "$approval" },
+    ]);
+  });
+
   it("reports the replied-to event as replyTo", async () => {
     const store = memoryStore("s0");
     const body = syncBody(

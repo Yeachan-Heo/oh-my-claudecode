@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  NTFY_MAX_MESSAGE_CHARS,
+  NTFY_MAX_MESSAGE_BYTES,
   ntfyAuthorization,
   runNtfyInbound,
   sendNtfy,
@@ -38,10 +38,17 @@ function streamResponse(lines: string[]): Response {
 }
 
 describe("ntfy publish", () => {
-  it("splits text longer than 4096 characters into two publications", () => {
-    expect(NTFY_MAX_MESSAGE_CHARS).toBe(4096);
+  it("splits text longer than 4096 bytes into two publications", () => {
+    expect(NTFY_MAX_MESSAGE_BYTES).toBe(4096);
     expect(splitForNtfy("x".repeat(5000))).toHaveLength(2);
     expect(splitForNtfy("short")).toEqual(["short"]);
+  });
+
+  it("splits by UTF-8 bytes, since the limit counts bytes: 3000 two-byte letters are two publications", () => {
+    const parts = splitForNtfy("ż".repeat(3000));
+    expect(parts).toHaveLength(2);
+    expect(parts.every((part) => Buffer.byteLength(part, "utf8") <= 4096)).toBe(true);
+    expect(parts.join("")).toBe("ż".repeat(3000));
   });
 
   it("uses Bearer for a token and Basic for user:password", () => {
@@ -109,7 +116,7 @@ describe("ntfy inbound", () => {
     });
     expect(received).toEqual([{ text: "continue", senderId: "omc-topic" }]);
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("https://ntfy.example/omc-topic/json");
+    expect(url).toMatch(/^https:\/\/ntfy\.example\/omc-topic\/json\?since=\d+$/);
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer tk_x");
   });
 
@@ -149,6 +156,31 @@ describe("ntfy inbound", () => {
     });
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(log).toHaveBeenCalledWith(expect.stringContaining("OMC_NTFY_TOKEN"));
+  });
+
+  it("reconnects from the last message it saw, so a message published during a gap is not lost", async () => {
+    const controller = new AbortController();
+    const received: string[] = [];
+    const urls: string[] = [];
+    const fetchImpl = vi.fn(async (input: string) => {
+      urls.push(String(input));
+      return urls.length === 1
+        ? streamResponse([`{"id":"m2","time":2,"event":"message","topic":"omc-topic","message":"first"}\n`])
+        : streamResponse([`{"id":"m3","time":3,"event":"message","topic":"omc-topic","message":"gap"}\n`]);
+    });
+    await runNtfyInbound({
+      settings,
+      signal: controller.signal,
+      log: () => {},
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleep: async () => {},
+      onMessage: (message) => {
+        received.push(message.text);
+        if (received.length === 2) controller.abort();
+      },
+    });
+    expect(received).toEqual(["first", "gap"]);
+    expect(urls[1]).toBe("https://ntfy.example/omc-topic/json?since=m2");
   });
 
   it("stops at 401 after one log line and never delivers", async () => {

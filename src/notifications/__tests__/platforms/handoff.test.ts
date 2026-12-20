@@ -48,6 +48,8 @@ describe("handoff gate", () => {
     expect(handoffAllows("fake-chat", sensor(false), IDLE_ENV, stateFile, 10_000)).toBe(false);
     expect(handoffAllows("fake-chat", sensor(true), IDLE_ENV, stateFile, 20_000)).toBe(false);
     expect(handoffAllows("fake-chat", sensor(true), IDLE_ENV, stateFile, 50_000)).toBe(false);
+    // Locked since 20 s: 50 s is under the 60 s limit. Without the reset the lock would count from 0 and pass here.
+    expect(handoffAllows("fake-chat", sensor(true), IDLE_ENV, stateFile, 70_000)).toBe(false);
   });
 
   it("sends when the presence command exits 0, even while unlocked", () => {

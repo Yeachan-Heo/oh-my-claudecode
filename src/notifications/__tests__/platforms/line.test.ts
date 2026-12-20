@@ -188,6 +188,35 @@ describe("LINE webhook", () => {
     expect(received).toHaveLength(1);
   });
 
+  it("answers 401 to a request without X-Line-Signature and 404 to a GET", async () => {
+    const { received, port } = await start();
+    const { body } = signed([userMessage("m3", "rt3", "unsigned")]);
+    const unsigned = await fetch(`http://127.0.0.1:${port}/line/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    expect(unsigned.status).toBe(401);
+    expect((await fetch(`http://127.0.0.1:${port}/line/webhook`)).status).toBe(404);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(received).toHaveLength(0);
+  });
+
+  it("answers 400 to a signed body that is not JSON, and still delivers the next message", async () => {
+    const { received, port, post } = await start();
+    const body = "not json";
+    const signature = createHmac("sha256", SECRET).update(body).digest("base64");
+    const broken = await fetch(`http://127.0.0.1:${port}/line/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Line-Signature": signature },
+      body,
+    });
+    expect(broken.status).toBe(400);
+    expect((await post([userMessage("m4", "rt4", "after")])).status).toBe(200);
+    await until(() => received.length === 1);
+    expect(received[0].text).toBe("after");
+  });
+
   it("accepts a group only when it is in OMC_LINE_ALLOWED_GROUPS", async () => {
     const { received, post } = await start();
     await post([{ type: "message", replyToken: "rt1", source: { type: "group", groupId: "C2", userId: OWNER }, message: { id: "g2", type: "text", text: "no" } }]);
@@ -307,6 +336,21 @@ describe("sendLine", () => {
     expect(line.calls[0].path).toBe("/v2/bot/message/push");
     expect(line.calls[0].body.to).toBe(OWNER);
     expect(JSON.parse(readFileSync(file, "utf-8")).entries.m5.state).toBe("DELIVERED");
+  });
+
+  it("marks the answer as being delivered before the Push, so the listener does not push it a second time", async () => {
+    const line = fakeLine();
+    const file = join(dir, "e.json");
+    const t0 = 1_000_000;
+    writeFileSync(file, JSON.stringify({ entries: { m6: { to: OWNER, createdAt: t0, state: "PENDING", buttonShown: false } } }));
+    const statesDuringPush: string[] = [];
+    const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url).endsWith("/push")) statesDuringPush.push(JSON.parse(readFileSync(file, "utf-8")).entries.m6.state);
+      return line.fetchImpl(url, init);
+    }) as typeof fetch;
+    await sendLine(answer, env, fetchImpl, file, () => t0 + 60_000);
+    expect(statesDuringPush).toEqual(["DELIVERING"]);
+    expect(JSON.parse(readFileSync(file, "utf-8")).entries.m6.state).toBe("DELIVERED");
   });
 
   it("uses the default webhook port 8646", () => {

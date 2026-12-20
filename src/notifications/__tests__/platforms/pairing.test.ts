@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -110,5 +110,31 @@ describe("pairing", () => {
 
     expect(await requestPairing(adapter, "dave", paths)).toBeNull();
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("forgets a code the owner was not sent, so the sender can ask again", async () => {
+    const send = vi.fn(async (_payload: NotificationPayload) => ({ platform: "fake-chat", success: false, error: "down" }));
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+    expect((await requestPairing(adapter, "gina", paths, T0))?.success).toBe(false);
+    send.mockResolvedValueOnce({ platform: "fake-chat", success: true });
+    expect((await requestPairing(adapter, "gina", paths, T0 + 60_000))?.success).toBe(true);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("forgets a code when the adapter throws, and passes the error on", async () => {
+    const send = vi.fn(async (_payload: NotificationPayload) => {
+      throw new Error("network down");
+    });
+    const adapter: PlatformAdapter = { id: "fake-chat", send };
+    await expect(requestPairing(adapter, "ivy", paths, T0)).rejects.toThrow("network down");
+    expect(issuePairingCode("fake-chat", "ivy", paths, T0)?.created).toBe(true);
+  });
+
+  it("refuses to approve over an allow file that does not parse, and leaves it unchanged", () => {
+    const { code } = issuePairingCode("fake-chat", "hal", paths, T0)!;
+    writeFileSync(paths.allowFile, '{"senders": ["amy",]}');
+    const result = approvePairing("fake-chat", code, paths, T0);
+    expect(result.ok).toBe(false);
+    expect(readFileSync(paths.allowFile, "utf-8")).toBe('{"senders": ["amy",]}');
   });
 });

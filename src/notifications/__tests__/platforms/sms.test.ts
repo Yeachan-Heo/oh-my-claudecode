@@ -85,7 +85,11 @@ describe("sms settings and text", () => {
   });
 
   it("strips markdown and keeps identifiers with underscores", () => {
-    expect(stripMarkdownForSms("**bold** and `code` and [link](https://x.test)")).toBe("bold and code and link");
+    expect(stripMarkdownForSms("**bold** and `code` and [link](https://x.test)")).toBe("bold and code and link (https://x.test)");
+    expect(stripMarkdownForSms("Review requested: [PR #12](https://github.com/o/r/pull/12)")).toBe(
+      "Review requested: PR #12 (https://github.com/o/r/pull/12)",
+    );
+    expect(stripMarkdownForSms("edited src/*.ts and lib/*.ts")).toBe("edited src/*.ts and lib/*.ts");
     expect(stripMarkdownForSms("# Title\nmy_var_name stays")).toBe("Title\nmy_var_name stays");
   });
 });
@@ -106,6 +110,7 @@ describe("sms send", () => {
     expect(sent.get("From")).toBe(OWN_NUMBER);
     expect(sent.get("To")).toBe(SENDER);
     expect(sent.get("Body")).toHaveLength(1600);
+    expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
   it("stops at the first failed chunk", async () => {

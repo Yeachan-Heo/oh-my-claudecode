@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createDingtalkAdapter, DINGTALK_ROBOT_TOPIC } from "../../platforms/dingtalk.js";
 import { decideAdapterMessage, senderAllowed, type AdapterInboundContext } from "../../platforms/inbound.js";
 import type { InboundMessage } from "../../inbound-router.js";
@@ -58,7 +58,7 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-function robotFrame(messageId: string, content: string, expiresAt = Date.now() + 60_000, senderId = "staff-1"): string {
+function robotFrame(messageId: string, content: string, expiresAt = Date.now() + 60_000, senderId = "staff-1", conversationType = "1"): string {
   return JSON.stringify({
     specVersion: "1.0",
     type: "CALLBACK",
@@ -68,6 +68,7 @@ function robotFrame(messageId: string, content: string, expiresAt = Date.now() +
       msgtype: "text",
       text: { content },
       conversationId: "cid-1",
+      conversationType,
       senderStaffId: senderId,
       senderNick: "Ann",
       sessionWebhook: SESSION_WEBHOOK,
@@ -208,6 +209,87 @@ describe("DingTalk Stream adapter", () => {
 
     controller.abort();
     await running;
+  });
+
+  it("does not take a group conversation as the reply target, even when an allowed sender writes in it", async () => {
+    sockets.length = 0;
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const adapter = createDingtalkAdapter({
+      env,
+      fetchImpl: fakeFetch(calls),
+      webSocketImpl: FakeSocket as never,
+      sleep: async () => {},
+    });
+    const controller = new AbortController();
+    const received: InboundMessage[] = [];
+    const running = adapter.startInbound!((message) => received.push(message), controller.signal, () => {});
+    await until(() => sockets.length === 1);
+    sockets[0].emit("message", { data: robotFrame("m5", "in a group", Date.now() + 60_000, "staff-1", "2") });
+    await until(() => sockets[0].sent.length === 1);
+
+    const result = await adapter.send(payload);
+    expect(result.success).toBe(false);
+    expect(calls.some((call) => call.url === SESSION_WEBHOOK)).toBe(false);
+    expect(received.map((message) => message.messageId)).toEqual(["m5"]);
+
+    controller.abort();
+    await running;
+  });
+
+  it("logs one error and does not connect when the runtime has no WebSocket", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const logs: string[] = [];
+    const controller = new AbortController();
+    // The sleep stops the loop, so a version that keeps retrying ends the test instead of spinning.
+    const adapter = createDingtalkAdapter({ env, fetchImpl: fakeFetch(calls), sleep: async () => controller.abort() });
+    vi.stubGlobal("WebSocket", undefined);
+    try {
+      await adapter.startInbound!(() => {}, controller.signal, (message) => logs.push(message));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(logs.filter((line) => line.startsWith("ERROR"))).toHaveLength(1);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("starts the reconnect pause from the shortest again after a connection that opened", async () => {
+    let attempts = 0;
+    const pauses: number[] = [];
+    const controller = new AbortController();
+    class ScriptedSocket {
+      private readonly listeners = new Map<string, Array<(event: FakeEvent) => void>>();
+
+      constructor(readonly url: string) {
+        const attempt = ++attempts;
+        queueMicrotask(() => {
+          if (attempt === 3) this.fire("open", {});
+          this.fire("close", {});
+        });
+      }
+
+      addEventListener(type: string, listener: (event: FakeEvent) => void): void {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+      }
+
+      send(): void {}
+
+      close(): void {}
+
+      private fire(type: string, event: FakeEvent): void {
+        for (const listener of this.listeners.get(type) ?? []) listener(event);
+      }
+    }
+    const adapter = createDingtalkAdapter({
+      env,
+      fetchImpl: fakeFetch([]),
+      webSocketImpl: ScriptedSocket as never,
+      sleep: async (ms) => {
+        pauses.push(ms);
+        if (pauses.length === 4) controller.abort();
+      },
+    });
+    await adapter.startInbound!(() => {}, controller.signal, () => {});
+    expect(pauses).toEqual([2000, 5000, 2000, 5000]);
   });
 
   it("gates senders: only names in OMC_DINGTALK_ALLOWED_USERS reach the router", () => {
