@@ -18,6 +18,7 @@
  */
 
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -181,10 +182,87 @@ function pidIsAlive(pid) {
   }
 }
 
+function readLockOwner(lockDir) {
+  try {
+    const owner = JSON.parse(readFileSync(join(lockDir, 'owner.json'), 'utf8'));
+    return owner !== null && typeof owner === 'object' ? owner : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLockOwner(lockDir, token) {
+  writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ token, pid: process.pid, createdAt: new Date().toISOString() }));
+}
+
+function removeOwnedLockDir(lockDir, token) {
+  const owner = readLockOwner(lockDir);
+  if (owner?.token !== token) return false;
+  try {
+    rmSync(lockDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isStaleLockDir(lockDir) {
+  const owner = readLockOwner(lockDir);
+  if (owner === null) {
+    try {
+      return Date.now() - statSync(lockDir).mtimeMs > LOCK_ORPHAN_MS;
+    } catch {
+      return false;
+    }
+  }
+  return Number.isSafeInteger(owner.pid) && owner.pid > 0 && !pidIsAlive(owner.pid);
+}
+
+/** Serializes stale-lock reclamation so two processes cannot remove one another's fresh lock. */
+async function reclaimStaleWatchLock(lockDir, waitStarted) {
+  const reclaimDir = `${lockDir}.reclaim`;
+  while (true) {
+    try {
+      mkdirSync(reclaimDir);
+      break;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      if (isStaleLockDir(reclaimDir)) {
+        const owner = readLockOwner(reclaimDir);
+        if (owner?.token) removeOwnedLockDir(reclaimDir, owner.token);
+        else {
+          try {
+            rmSync(reclaimDir, { recursive: true, force: true });
+          } catch {}
+        }
+        continue;
+      }
+      if (Date.now() - waitStarted > LOCK_WAIT_MAX_MS) {
+        throw new Error(`timed out waiting for release-watch reclaim lock: ${reclaimDir}`);
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, LOCK_RETRY_MS));
+    }
+  }
+  const reclaimToken = randomUUID();
+  try {
+    writeLockOwner(reclaimDir, reclaimToken);
+    if (isStaleLockDir(lockDir)) {
+      const owner = readLockOwner(lockDir);
+      if (owner?.token) removeOwnedLockDir(lockDir, owner.token);
+      else {
+        try {
+          rmSync(lockDir, { recursive: true, force: true });
+        } catch {}
+      }
+    }
+  } finally {
+    removeOwnedLockDir(reclaimDir, reclaimToken);
+  }
+}
+
 /** Serializes read-modify-write state changes for one watch across concurrent sweep and triage processes. */
 async function withWatchLock(filePath, callback) {
   const lockDir = `${filePath}.lock`;
-  const ownerFile = join(lockDir, 'owner.json');
   mkdirSync(dirname(lockDir), { recursive: true });
   const waitStarted = Date.now();
   while (true) {
@@ -193,22 +271,9 @@ async function withWatchLock(filePath, callback) {
       break;
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
-      let owner = null;
-      try {
-        owner = JSON.parse(readFileSync(ownerFile, 'utf8'));
-      } catch {}
-      const ownerGone = owner !== null && Number.isSafeInteger(owner?.pid) && owner.pid > 0 && !pidIsAlive(owner.pid);
-      let ownerMissingTooLong = false;
-      if (owner === null) {
-        try {
-          ownerMissingTooLong = Date.now() - statSync(lockDir).mtimeMs > LOCK_ORPHAN_MS;
-        } catch {}
-      }
-      if (ownerGone || ownerMissingTooLong) {
-        try {
-          rmSync(lockDir, { recursive: true, force: true });
-          continue;
-        } catch {}
+      if (isStaleLockDir(lockDir)) {
+        await reclaimStaleWatchLock(lockDir, waitStarted);
+        continue;
       }
       if (Date.now() - waitStarted > LOCK_WAIT_MAX_MS) {
         throw new Error(`timed out waiting for release-watch lock: ${lockDir}`);
@@ -216,13 +281,12 @@ async function withWatchLock(filePath, callback) {
       await new Promise((resolveWait) => setTimeout(resolveWait, LOCK_RETRY_MS));
     }
   }
+  const token = randomUUID();
   try {
-    try {
-      writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }));
-    } catch {}
+    writeLockOwner(lockDir, token);
     return await callback();
   } finally {
-    rmSync(lockDir, { recursive: true, force: true });
+    removeOwnedLockDir(lockDir, token);
   }
 }
 

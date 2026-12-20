@@ -243,6 +243,19 @@ describe('plan-clusters issues-snapshot: search cap', () => {
 });
 
 describe('plan-clusters issues-snapshot: --check-end-state', () => {
+  it.each([
+    { name: 'empty backlog', items: [] },
+    { name: 'only plan masters', items: [issue(1, ['plan']), issue(2, ['plan'])] },
+  ])('exits 0 with the clean message for an $name and writes no snapshot', ({ items }) => {
+    const fixture: Fixture = { items, comments: {} };
+    const r = run(['--repo', 'octo/demo', '--check-end-state'], fixture);
+
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe('no open issues without the plan label\n');
+    expect(r.calls.some((c) => (c[0] === 'issue' || c[0] === 'pr') && c[1] === 'view')).toBe(false);
+    expect(existsSync(join(r.stateRoot, 'plan-clusters'))).toBe(false);
+  });
+
   it('exits 1 and lists the open issues without the plan label', () => {
     const fixture: Fixture = {
       items: [issue(1, ['plan']), issue(2, ['plan']), issue(5)],

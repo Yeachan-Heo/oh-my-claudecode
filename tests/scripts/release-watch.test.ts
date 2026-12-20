@@ -419,6 +419,21 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(out.done).toBe(false);
   });
 
+  it('recovers a watch lock left by a dead process and removes it after the operation', () => {
+    writeState({});
+    const lockDir = `${statePathOf(TAG)}.lock`;
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(
+      join(lockDir, 'owner.json'),
+      JSON.stringify({ token: 'dead-owner', pid: 2_147_483_647, createdAt: new Date(0).toISOString() }),
+    );
+
+    const r = runScript(['triage', TAG, '7']);
+    expect(r.status, r.stderr).toBe(0);
+    expect(existsSync(lockDir)).toBe(false);
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8')).triaged_issues).toEqual([7]);
+  });
+
   it('serializes triage with an in-flight sweep so triage updates are not overwritten', async () => {
     fakeGh({ runs: GREEN_RUNS });
     const probeStarted = join(work, 'probe-started.txt');
