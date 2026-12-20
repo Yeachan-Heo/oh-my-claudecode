@@ -92,6 +92,8 @@ esac
 STUB
 
 # omc stands for the verify-pr modes exec and vm: OMC_HAS_EXEC=1 / OMC_HAS_VM=1 make `verify-pr <mode> --help` succeed.
+# This is a stand-in: the real command ships outside this skill (omc verify-pr, src/cli/commands/verify-pr.ts).
+# Once omc has it, add checks on the real `omc verify-pr exec --help` and `omc verify-pr vm --help`.
 cat > "${BIN}/omc" << 'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$OMC_LOG"
