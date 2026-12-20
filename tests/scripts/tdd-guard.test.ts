@@ -110,6 +110,13 @@ const START_BACKGROUND_BASH = (command: string, taskId: string, env: Record<stri
   tool_input: { command, run_in_background: true },
   tool_response: `Command running in background with ID: ${taskId}. Output is being written to: /tmp/${taskId}.output.`,
 }, env);
+/** A PostToolUse of a Read call, for example reading a background task's output file. */
+const READ_FILE = (filePath: string, response: string, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
+  hook_event_name: 'PostToolUse',
+  tool_name: 'Read',
+  tool_input: { file_path: filePath },
+  tool_response: response,
+}, env);
 /** A PostToolUse of a TaskOutput call retrieving the background task result. */
 const READ_BACKGROUND_OUTPUT = (taskId: string, response: string, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
   hook_event_name: 'PostToolUse',
@@ -283,6 +290,15 @@ describe('TDD guard, green and red runs recorded by the PostToolUse hooks (order
     expect(PRE_EDIT('src/a.ts').denied, 'no green run: the source file is still allowed').toBe(false);
   });
 
+  it('a passing background result read from its output file records green over an earlier red', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'red allows the source file').toBe(false);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-read-pass', TDD_ALWAYS);
+    READ_FILE('/tmp/bg-read-pass.output', PASS, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the green result from the output file refuses the source file').toBe(true);
+  });
+
   it('a structured Bash failure object records red, not green', () => {
     editTest();
     POST_BASH_STRUCTURED('npx vitest run', { stdout: '', stderr: FAILED_OUTPUT, interrupted: false }, TDD_ALWAYS);
@@ -397,6 +413,22 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     editTest();
     POST_BASH('npx vitest run', FAILED_OUTPUT, STRICT);
     expect(preEditSource().denied, 'the red run from the output is newer than the test edit').toBe(false);
+  });
+
+  it('a failed background result read from its output file records red', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-read-fail', STRICT);
+    READ_FILE('/tmp/bg-read-fail.output', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the failure from the output file records red').toBe(false);
+  });
+
+  it('an unrelated Read does not consume the background mapping', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-read-other', STRICT);
+    READ_FILE('/tmp/unrelated.log', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the unmatched read records nothing').toBe(true);
+    READ_FILE('/tmp/bg-read-other.output', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the mapping survived for the real output file').toBe(false);
   });
 
   it('a structured Bash failure object records red rather than green', () => {

@@ -221,6 +221,35 @@ describe('session audit bundle', () => {
     expect(text).not.toContain('abcdefghijklmnop');
   });
 
+  it('excludes generated audit files from the untracked evidence budget', () => {
+    const repo = join(root, 'repo-generated-audit');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'base.txt'), 'base\n');
+    git('add', 'base.txt');
+    git('commit', '-q', '-m', 'base');
+    const oldAudit = join(repo, '.omc', 'audits', 'sess-old');
+    mkdirSync(oldAudit, { recursive: true });
+    writeFileSync(join(oldAudit, 'bundle.json'), 'a'.repeat(40000));
+    writeFileSync(join(oldAudit, 'pending.json'), 'b'.repeat(40000));
+    const sid = 'sess-generated-audit';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Dodaj plik.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: 'src/new.js' } }] } }),
+    ].join('\n') + '\n');
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'src', 'new.js'), 'export const implementationMarker = 1;\n');
+    const r = run(['--session', sid, '--cwd', repo]);
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    const paths = bundle.workspace.untracked.map((entry) => textOf(entry.path));
+    expect(paths).toContain('src/new.js');
+    expect(paths.some((path) => path.startsWith('.omc/audits/'))).toBe(false);
+    const file = bundle.workspace.untracked.find((entry) => textOf(entry.path) === 'src/new.js');
+    expect(textOf(file.content)).toContain('implementationMarker');
+  });
+
   it('keeps task notifications out of user requests and retains them as evidence', () => {
     const sid = 'sess-notify';
     const notification = '<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n<summary>Background agent finished.</summary>\n</task-notification>';

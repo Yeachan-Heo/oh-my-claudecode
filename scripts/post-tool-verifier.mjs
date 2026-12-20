@@ -17,7 +17,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { isTestCommand, recordTddBackgroundTest, recordTddFields, tddBackgroundTaskIdOfLaunch, tddFieldsOfBash, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
+import { isTestCommand, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -474,27 +474,37 @@ export function detectBashFailure(output) {
     .some(line => linePatterns.some(pattern => pattern.test(line)));
 }
 
-// Result of a Bash PostToolUse call for the TDD guard: structured Claude Code responses carry stdout, stderr and
-// `interrupted`; a failed exit code is inside stderr rather than in one JSON-stringified line.
+function tddResponseText(rawResponse, fallbackText) {
+  const object = rawResponse && typeof rawResponse === 'object' && !Array.isArray(rawResponse) ? rawResponse : null;
+  if (!object) return typeof rawResponse === 'string' ? rawResponse : fallbackText;
+  const parts = [];
+  if (typeof object.stderr === 'string' && object.stderr) parts.push(object.stderr);
+  if (typeof object.error === 'string' && object.error) parts.push(object.error);
+  parts.push(...extractTextFromKnownToolResponseField(object));
+  if (typeof object.content === 'string' && object.content) parts.push(object.content);
+  return parts.length > 0 ? parts.join('\n') : fallbackText;
+}
+
+// Result of a Bash (or background output-file Read) PostToolUse call for the TDD guard: structured Claude Code responses
+// carry stdout, stderr and `interrupted`; a failed exit code is inside stderr rather than in one JSON-stringified line.
 function tddBashOutcome(rawResponse, fallbackText) {
   const object = rawResponse && typeof rawResponse === 'object' && !Array.isArray(rawResponse) ? rawResponse : null;
+  const text = tddResponseText(rawResponse, fallbackText);
+  // Read tool output may prefix every line with its line number and an arrow; strip it only for failure matching.
+  const failureText = text.replace(/^\s*\d+→/gm, '');
   if (!object) {
-    return { interrupted: false, failed: isNonZeroExitWithOutput(fallbackText) || CLAUDE_FAILED_EXIT_LINE.test(fallbackText) };
+    return { interrupted: false, failed: isNonZeroExitWithOutput(failureText) || CLAUDE_FAILED_EXIT_LINE.test(failureText), text };
   }
-  if (object.interrupted === true || object.is_interrupt === true) return { interrupted: true, failed: false };
-  const text = ['stdout', 'stderr', 'output', 'error']
-    .filter((key) => typeof object[key] === 'string')
-    .map((key) => object[key])
-    .join('\n');
+  if (object.interrupted === true || object.is_interrupt === true) return { interrupted: true, failed: false, text };
   const rawCode = object.exitCode ?? object.exit_code ?? object.exit_status;
   const code = typeof rawCode === 'number' ? rawCode : typeof rawCode === 'string' && /^-?\d+$/.test(rawCode.trim()) ? Number(rawCode) : null;
   const failed = (code !== null && code !== 0)
     || object.is_error === true
     || object.isError === true
-    || isNonZeroExitWithOutput(text)
-    || CLAUDE_FAILED_EXIT_LINE.test(text)
-    || /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(text);
-  return { interrupted: false, failed };
+    || isNonZeroExitWithOutput(failureText)
+    || CLAUDE_FAILED_EXIT_LINE.test(failureText)
+    || /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(failureText);
+  return { interrupted: false, failed, text };
 }
 
 // Detect whether a tool call was actually backgrounded.
@@ -1481,14 +1491,19 @@ async function main() {
       try {
         const isBashTool = /^bash$/i.test(toolName);
         const isTaskOutputTool = /^taskoutput$/i.test(toolName);
+        const isReadTool = /^read$/i.test(toolName);
         let fields = [];
         let backgroundLaunch = null;
         let backgroundResult = null;
+        let backgroundRead = null;
         if (isBashTool) {
           const command = typeof toolInput.command === 'string' ? toolInput.command : '';
           if (isBackgroundToolInvocation(toolInput)) {
-            const taskId = tddBackgroundTaskIdOfLaunch(clippedToolOutput);
-            if (taskId && isTestCommand(command)) backgroundLaunch = { taskId, command };
+            const launchText = tddResponseText(rawResponse, clippedToolOutput);
+            const taskId = tddBackgroundTaskIdOfLaunch(launchText);
+            if (taskId && isTestCommand(command)) {
+              backgroundLaunch = { taskId, command, outputPath: tddBackgroundOutputPathOfLaunch(launchText) };
+            }
           } else {
             const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
             if (!outcome.interrupted) fields = tddFieldsOfBash(toolInput.command, { failed: outcome.failed });
@@ -1500,13 +1515,21 @@ async function main() {
             const failed = tddTaskOutputFailed(toolOutput, status) || isNonZeroExitWithOutput(toolOutput) || CLAUDE_FAILED_EXIT_LINE.test(toolOutput);
             backgroundResult = { taskId, failed };
           }
+        } else if (isReadTool) {
+          const filePath = [toolInput.file_path, toolInput.filePath, toolInput.path]
+            .find((value) => typeof value === 'string' && value.trim() !== '');
+          if (filePath) {
+            const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
+            if (!outcome.interrupted && outcome.text.trim()) backgroundRead = { filePath, failed: outcome.failed };
+          }
         } else if (TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse)) {
           fields = tddFieldsOfWrite(data, directory);
         }
-        if (fields.length > 0 || backgroundLaunch || backgroundResult) {
+        if (fields.length > 0 || backgroundLaunch || backgroundResult || backgroundRead) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
-          if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command);
+          if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command, backgroundLaunch.outputPath);
           if (backgroundResult) fields = tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
+          if (backgroundRead) fields = tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory });
           if (fields.length > 0) recordTddFields(writePath, fields);
         }
       } catch { /* never breaks the hook */ }

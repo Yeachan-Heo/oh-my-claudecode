@@ -12,7 +12,7 @@
 // state lock and is atomic. Each stamp is a millisecond time that is strictly greater than every stamp already in the file,
 // so two events in the same millisecond keep their order. The decision reads the file only. Every failure lets the call through.
 import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
@@ -20,14 +20,18 @@ export const TDD_STATE_NAME = 'tdd-guard';
 export const TDD_STATE_FILE = 'tdd-guard.json';
 export const TDD_FIELDS = ['skillAt', 'lastTestEditAt', 'lastRedAt', 'lastGreenAt'];
 
-// Background test commands started with run_in_background are kept until the TaskOutput call reports their completion.
-// The map lives beside the stamps in tdd-guard.json and is bounded so a long session cannot grow it without limit.
+// Background test commands started with run_in_background are kept until a TaskOutput result or a read of their output file
+// reports completion. The map lives beside the stamps in tdd-guard.json and is bounded so a long session cannot grow it without limit.
 const BACKGROUND_TESTS_FIELD = 'backgroundTests';
 const BACKGROUND_TESTS_MAX = 20;
 const BACKGROUND_TASK_ID_PATTERN = /(?:background.*?\b(?:id|ID)\b|bash_id|task_id)[:=]\s*([a-zA-Z0-9_-]+)/i;
 const TASK_OUTPUT_TASK_ID_PATTERN = /<task[-_]id>\s*([^<\s]+)\s*<\/task[-_]id>/i;
 const TASK_OUTPUT_STATUS_PATTERN = /<status>\s*([^<\s]+)\s*<\/status>/i;
 const TASK_OUTPUT_NON_TERMINAL = new Set(['running', 'pending', 'in_progress', 'in-progress', 'queued', 'starting', 'created']);
+const BACKGROUND_OUTPUT_PATH_PATTERNS = [
+  /Output is being written to:\s*(?:"([^"]+)"|'([^']+)'|([^\s"'<>]+))/i,
+  /(?:output[-_ ]?file|output path)\s*[:=]\s*(?:"([^"]+)"|'([^']+)'|(\S+))/i,
+];
 
 const MODES = new Map([
   ['1', { strict: false, needsSkill: true }],
@@ -205,6 +209,18 @@ function parseObject(text) {
   }
 }
 
+/** The output file announced by a Bash background launch, or null when the output names none. */
+export function tddBackgroundOutputPathOfLaunch(output) {
+  const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
+  for (const pattern of BACKGROUND_OUTPUT_PATH_PATTERNS) {
+    const match = text.match(pattern);
+    if (!match) continue;
+    const value = (match[1] ?? match[2] ?? match[3] ?? '').trim().replace(/[.,;:)\]}]+$/, '');
+    if (value) return value;
+  }
+  return null;
+}
+
 /** The background task id announced by a Bash launch, or null when the output names none. */
 export function tddBackgroundTaskIdOfLaunch(output) {
   const text = typeof output === 'string' ? output : '';
@@ -257,8 +273,8 @@ export function tddTaskOutputFailed(output, status) {
   return Boolean(nestedStatus && /^(?:fail(?:ed|ure)?|error)$/i.test(nestedStatus));
 }
 
-/** Stores a background test command under its task id for the later TaskOutput call. */
-export function recordTddBackgroundTest(path, taskId, command) {
+/** Stores a background test command under its task id for a later TaskOutput or output-file read. */
+export function recordTddBackgroundTest(path, taskId, command, outputPath = null) {
   if (!taskId || !isTestCommand(command)) return false;
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -272,6 +288,7 @@ export function recordTddBackgroundTest(path, taskId, command) {
         testRevision: isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null,
         redRevision: isStamp(state.lastRedAt) ? state.lastRedAt : null,
         greenRevision: isStamp(state.lastGreenAt) ? state.lastGreenAt : null,
+        outputPath: typeof outputPath === 'string' && outputPath.trim() ? outputPath.trim() : null,
       };
       const keys = Object.keys(tests);
       for (const stale of keys.slice(0, Math.max(0, keys.length - BACKGROUND_TESTS_MAX))) delete tests[stale];
@@ -284,6 +301,27 @@ export function recordTddBackgroundTest(path, taskId, command) {
   }
 }
 
+function backgroundEntry(entry) {
+  if (typeof entry === 'string') return { command: entry, testRevision: null, redRevision: null, greenRevision: null, outputPath: null };
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.command !== 'string') return null;
+  return {
+    command: entry.command,
+    testRevision: isStamp(entry.testRevision) ? entry.testRevision : null,
+    redRevision: isStamp(entry.redRevision) ? entry.redRevision : null,
+    greenRevision: isStamp(entry.greenRevision) ? entry.greenRevision : null,
+    outputPath: typeof entry.outputPath === 'string' && entry.outputPath.trim() ? entry.outputPath.trim() : null,
+  };
+}
+
+function backgroundEntryIsFresh(entry, state) {
+  const currentTestRevision = isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null;
+  const currentRedRevision = isStamp(state.lastRedAt) ? state.lastRedAt : null;
+  const currentGreenRevision = isStamp(state.lastGreenAt) ? state.lastGreenAt : null;
+  return entry.testRevision === currentTestRevision
+    && entry.redRevision === currentRedRevision
+    && entry.greenRevision === currentGreenRevision;
+}
+
 /** The state fields of a terminal TaskOutput call for a mapped background test, and consumes the mapping. */
 export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
   if (!taskId) return [];
@@ -294,21 +332,51 @@ export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
       const state = readTddState(path);
       const tests = state[BACKGROUND_TESTS_FIELD];
       if (!tests || typeof tests !== 'object' || Array.isArray(tests) || !(taskId in tests)) return;
-      const entry = tests[taskId];
-      const storedCommand = typeof entry === 'string' ? entry : entry && typeof entry === 'object' && typeof entry.command === 'string' ? entry.command : null;
-      if (!storedCommand) return;
-      const storedTestRevision = entry && typeof entry === 'object' && isStamp(entry.testRevision) ? entry.testRevision : null;
-      const storedRedRevision = entry && typeof entry === 'object' && isStamp(entry.redRevision) ? entry.redRevision : null;
-      const storedGreenRevision = entry && typeof entry === 'object' && isStamp(entry.greenRevision) ? entry.greenRevision : null;
-      const currentTestRevision = isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null;
-      const currentRedRevision = isStamp(state.lastRedAt) ? state.lastRedAt : null;
-      const currentGreenRevision = isStamp(state.lastGreenAt) ? state.lastGreenAt : null;
-      command = storedCommand;
-      fresh = storedTestRevision === currentTestRevision
-        && storedRedRevision === currentRedRevision
-        && storedGreenRevision === currentGreenRevision;
+      const entry = backgroundEntry(tests[taskId]);
+      if (!entry) return;
+      command = entry.command;
+      fresh = backgroundEntryIsFresh(entry, state);
       const rest = { ...tests };
       delete rest[taskId];
+      if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];
+      else state[BACKGROUND_TESTS_FIELD] = rest;
+      atomicWriteFileSync(path, JSON.stringify(state, null, 2));
+    });
+    return locked.acquired && command && fresh ? tddFieldsOfBash(command, { failed }) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The state fields of a Read of a tracked background test's output file, and consumes the matching mapping. */
+export function tddFieldsOfBackgroundRead(path, filePath, { failed, cwd = process.cwd() }) {
+  if (!filePath) return [];
+  try {
+    let command = null;
+    let fresh = false;
+    const locked = withStateFileLockSync(path, () => {
+      const state = readTddState(path);
+      const tests = state[BACKGROUND_TESTS_FIELD];
+      if (!tests || typeof tests !== 'object' || Array.isArray(tests)) return;
+      const absoluteRead = resolve(cwd, filePath);
+      const readBase = basename(filePath);
+      let matchedId = null;
+      let matchedEntry = null;
+      for (const [taskId, raw] of Object.entries(tests)) {
+        const entry = backgroundEntry(raw);
+        if (!entry) continue;
+        const byPath = entry.outputPath !== null && resolve(cwd, entry.outputPath) === absoluteRead;
+        const byName = readBase === `${taskId}.output` || readBase === `${taskId}.out`;
+        if (!byPath && !byName) continue;
+        matchedId = taskId;
+        matchedEntry = entry;
+        break;
+      }
+      if (!matchedId || !matchedEntry) return;
+      command = matchedEntry.command;
+      fresh = backgroundEntryIsFresh(matchedEntry, state);
+      const rest = { ...tests };
+      delete rest[matchedId];
       if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];
       else state[BACKGROUND_TESTS_FIELD] = rest;
       atomicWriteFileSync(path, JSON.stringify(state, null, 2));

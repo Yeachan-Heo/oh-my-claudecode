@@ -1,12 +1,14 @@
 // The /clear pointer to the last premise audit: a start with source `clear` shows the verdict once.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 const SESSION_START = fileURLToPath(new URL('../../scripts/session-start.mjs', import.meta.url));
+const require = createRequire(import.meta.url);
 const STATE_ROOT = fileURLToPath(new URL('../../scripts/lib/state-root.mjs', import.meta.url));
 
 let tempDir: string;
@@ -78,6 +80,24 @@ describe('session audit pointer after /clear', () => {
     expect(context).toContain('[SESSION AUDIT]');
     expect(context).toContain(join(auditsRoot, 'sess-audited', 'verdict.md'));
     expect(JSON.parse(readFileSync(latestPath(), 'utf8')).consumed).toBe(true);
+  });
+
+  it('does not consume or overwrite a newer pointer published before commit', () => {
+    writeLatest(false);
+    const { prepareAuditPointer } = require('../../scripts/lib/session-audit-pointer.mjs') as {
+      prepareAuditPointer: (root: string) => { text: string; commit: () => boolean } | null;
+    };
+    const prepared = prepareAuditPointer(join(auditsRoot, '..'));
+    expect(prepared).toBeTruthy();
+    const newer = {
+      sessionId: 'sess-newer',
+      verdictPath: join(auditsRoot, 'sess-newer', 'verdict.md'),
+      verdict: 'REJECT',
+      consumed: false,
+    };
+    writeFileSync(latestPath(), JSON.stringify(newer));
+    expect(prepared?.commit()).toBe(false);
+    expect(JSON.parse(readFileSync(latestPath(), 'utf8'))).toEqual(newer);
   });
 
   it('keeps the pointer unconsumed when the block does not survive the context budget', () => {

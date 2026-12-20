@@ -15,6 +15,7 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { atomicWriteFileSync, withStateFileLockSync } from './lib/atomic-write.mjs';
 
 const require = createRequire(import.meta.url);
 const verdictLib = require('./provider/lib/advisor-verdict.cjs');
@@ -37,7 +38,14 @@ export async function judgeAnswer({ sessionId, cwd, answer }) {
   const verdictPath = join(auditDir, 'verdict.md');
   mkdirSync(auditDir, { recursive: true, mode: 0o700 });
   writeFileSync(verdictPath, `${text}\n`, { mode: 0o600 });
-  writeFileSync(join(stateRoot, 'audits', 'latest.json'), `${JSON.stringify({ sessionId, verdictPath, verdict: parsed.verdict, consumed: false })}\n`, { mode: 0o600 });
+  const latestPath = join(stateRoot, 'audits', 'latest.json');
+  const published = withStateFileLockSync(latestPath, () => {
+    atomicWriteFileSync(latestPath, `${JSON.stringify({ sessionId, verdictPath, verdict: parsed.verdict, consumed: false })}\n`);
+    return true;
+  });
+  if (!published.value || (!published.acquired && !published.callbackRan)) {
+    throw new Error('session audit: could not publish latest.json');
+  }
   return { status: 'ok', verdict: parsed.verdict, verdictPath };
 }
 

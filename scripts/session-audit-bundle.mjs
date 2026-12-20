@@ -21,7 +21,7 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
@@ -121,9 +121,16 @@ function readPrefix(filePath, maxBytes) {
   }
 }
 
-// Contents of untracked files in a git workspace: `git diff HEAD` omits them. Capped by file count and total characters,
-// masked like every other text of the bundle.
-function untrackedOf(cwd) {
+function isInsideDirectory(cwd, relPath, dir) {
+  const full = resolve(cwd, relPath);
+  const target = resolve(dir);
+  const inside = relative(target, full);
+  return inside === '' || (inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside));
+}
+
+// Contents of untracked files in a git workspace: `git diff HEAD` omits them. Generated audit files under the excluded
+// audit directory never consume this budget. Capped by file count and total characters, masked like every other text.
+function untrackedOf(cwd, excludeDirs = []) {
   const listed = gitOut(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
   if (listed === null) return { files: [], droppedFiles: 0 };
   const files = [];
@@ -131,6 +138,7 @@ function untrackedOf(cwd) {
   let droppedFiles = 0;
   for (const rel of listed.split('\0')) {
     if (!rel) continue;
+    if (excludeDirs.length > 0 && excludeDirs.some((dir) => isInsideDirectory(cwd, rel, dir))) continue;
     if (files.length >= LIMITS.untrackedFiles || used >= LIMITS.untrackedChars) {
       droppedFiles += 1;
       continue;
@@ -207,11 +215,11 @@ function artifactSnapshotsOf(cwd, entries, workspace) {
 
 // Git state of the workspace: `git status --porcelain`, `git diff HEAD` and the contents of untracked files, all limited.
 // Outside git: { kind: 'not_git' }.
-export function workspaceOf(cwd) {
+export function workspaceOf(cwd, { excludeDirs = [] } = {}) {
   if (gitOut(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return { kind: 'not_git' };
   const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', LIMITS.statusChars);
   const diff = capped(gitOut(cwd, ['diff', 'HEAD']) ?? '', LIMITS.diffChars);
-  const untracked = untrackedOf(cwd);
+  const untracked = untrackedOf(cwd, excludeDirs);
   return {
     kind: 'git',
     status: chunks(status.text),
@@ -323,10 +331,10 @@ function artifactPathsOf(entries) {
 }
 
 // The bundle object. entries: the entries of the main transcript and of its subagent transcripts.
-export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus = '', token = controlToken() }) {
+export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus = '', token = controlToken(), excludeDirs = [] }) {
   const focusText = capped(focus, LIMITS.focusChars).text;
   const { requests, dropped: droppedRequests } = requestsOf(entries);
-  const workspace = workspaceOf(cwd);
+  const workspace = workspaceOf(cwd, { excludeDirs });
   const artifactPaths = artifactPathsOf(entries);
   const artifactSnapshots = artifactSnapshotsOf(cwd, entries, workspace);
   const { notifications: taskNotifications, dropped: droppedTaskNotifications } = taskNotificationsOf(entries);
@@ -424,9 +432,10 @@ export async function writeAuditBundle(opts, env = process.env) {
   }
 
   const cwd = resolve(opts.cwd);
-  const auditDir = join(await resolveOmcStateRoot(cwd), 'audits', sessionId);
+  const auditsRoot = join(await resolveOmcStateRoot(cwd), 'audits');
+  const auditDir = join(auditsRoot, sessionId);
   const bundlePath = join(auditDir, 'bundle.json');
-  const bundle = buildBundle({ entries, skippedLines, sessionId, cwd, focus: opts.focus });
+  const bundle = buildBundle({ entries, skippedLines, sessionId, cwd, focus: opts.focus, excludeDirs: [auditsRoot] });
   // Angle brackets as JSON escapes: a bundle line cannot close a tag of the prompt that wraps it.
   const text = `${JSON.stringify(bundle, null, 2).replace(/</g, '\\u003c').replace(/>/g, '\\u003e')}\n`;
   mkdirSync(auditDir, { recursive: true, mode: 0o700 });
