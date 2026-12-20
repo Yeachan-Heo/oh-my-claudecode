@@ -2,12 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -144,6 +146,35 @@ describe('trackTempFile', () => {
     expect(entriesOf('sA')[0]).toMatchObject({ size: content.length });
 
     sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it('drops a tracked row without deleting the file when the size stays the same and the mtime changes', () => {
+    const file = makeFile('test_work.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    writeFileSync(file, 'y');
+    const past = new Date(Date.now() - 60 * 60 * 1000);
+    utimesSync(file, past, past);
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([]);
+    expect(readFileSync(file, 'utf8')).toBe('y');
+    expect(entriesOf('sA')).toHaveLength(0);
+  });
+
+  it('deletes a legacy row without mtimeMs when the size still matches', () => {
+    const file = makeFile('test_legacy.py');
+    const { ino, size } = lstatSync(file);
+    const path = realpathSync(file);
+    writeTempTracked(sessionFile('sA'), {
+      endedAt: null,
+      entries: [{ path, inode: ino, size, category: 'test', trackedAt: new Date().toISOString(), sessionId: 'sA' }],
+    });
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([path]);
     expect(existsSync(file)).toBe(false);
   });
 
