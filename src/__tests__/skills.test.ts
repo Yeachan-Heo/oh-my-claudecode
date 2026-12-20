@@ -199,6 +199,7 @@ describe('Builtin Skills', () => {
         'omc-review',
         'omc-setup',
         'pathfinder',
+        'one-three-one',
         'pr',
         'perf-diagnosis',
         'pr-program',

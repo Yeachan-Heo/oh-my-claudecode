@@ -62,3 +62,4 @@ are summarized once per upstream source here rather than file-by-file.
 | `actions-audit` skill | text | [gemini-cli](https://github.com/google-gemini/gemini-cli) `tools/gemini-cli-bot/.gemini/skills/critique/SKILL.md`, Apache-2.0 | 18-point checklist wording carried over; scope and approval contract are OMC's |
 | `repo-health` skill | text | [gemini-cli](https://github.com/google-gemini/gemini-cli) `tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md`, Apache-2.0 | report wording carried over; the collector script is OMC's own |
 | `co-change` skill and `skills/co-change/scripts/check.mjs` | text | loom `.claude/skills/loom-change/SKILL.md` (Apache-2.0, Copyright 2026 ClickHouse, Inc.) | companion-file table layout and procedure wording |
+| `one-three-one` skill | idea | hermes-agent `optional-skills/communication/one-three-one-rule/SKILL.md` (MIT) | 1-3-1 brief structure (problem, three options, recommendation, DoD, plan); wording rewritten |
