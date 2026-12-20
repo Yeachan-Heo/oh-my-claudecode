@@ -3,7 +3,7 @@
 /**
  * PostToolUse warning about repeated successful tool calls and call cycles.
  *
- * Opt-in (OMC_JEV_LOOP_WARNING=1; off by default). When enabled, a PostToolUse
+ * Opt-in (OMC_JEV_LOOP_WARNING=1, or OMC_LOOP_GUARD=warn|stop; off by default). When enabled, a PostToolUse
  * call whose (tool name, tool input) signature and normalized response repeat
  * in a row warns the agent that it may be in a loop; a cycle of 2-6 call
  * signatures repeating in short succession warns too. The hook is advisory
@@ -64,7 +64,8 @@
  * Environment (defaults are starting values, meant to be measured against
  * real data; a non-positive value disables that detection):
  *   OMC_JEV_LOOP_WARNING            "1" enables the hook; anything else keeps
- *                                   it off (default).
+ *                                   it off (default). OMC_LOOP_GUARD=warn or
+ *                                   stop enables it too (see lib/loop-guard.mjs).
  *   OMC_JEV_LOOP_WARNING_STATE_DIR  directory for the state files instead of
  *                                   the session state path (see context); the
  *                                   JSONL journal sits next to it
@@ -126,7 +127,10 @@ function intFromEnv(value, fallback) {
   return /^-?\d+$/.test(text) ? Number(text) : fallback;
 }
 
-export const loopWarningEnabled = (env = process.env) => flag(env.OMC_JEV_LOOP_WARNING);
+// The warning is on with its own switch, and also in the warn and stop modes of the loop guard (lib/loop-guard.mjs).
+const loopWarningOn = (env) => flag(env.OMC_JEV_LOOP_WARNING) || ['warn', 'stop'].includes(String(env.OMC_LOOP_GUARD ?? '').trim());
+
+export const loopWarningEnabled = (env = process.env) => loopWarningOn(env);
 
 export function loopWarningConfig(env = process.env) {
   const explicitStateDir = String(env.OMC_JEV_LOOP_WARNING_STATE_DIR ?? '').trim();
@@ -135,7 +139,7 @@ export function loopWarningConfig(env = process.env) {
       try { return join(homedir(), '.omc', 'state', 'tool-loop'); } catch { return '.omc/state/tool-loop'; }
     })();
   return {
-    enabled: flag(env.OMC_JEV_LOOP_WARNING),
+    enabled: loopWarningOn(env),
     explicitStateDir: Boolean(explicitStateDir),
     stateDir,
     journalPath: join(dirname(stateDir), 'tool-loop-warnings.jsonl'),

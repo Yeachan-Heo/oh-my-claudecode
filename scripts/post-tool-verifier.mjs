@@ -1212,6 +1212,19 @@ function listReplyOutput(text) {
   return { updatedToolOutput: [{ type: 'text', text }] };
 }
 
+// The repeat and cycle warnings of tool-loop-warning.mjs, on with OMC_JEV_LOOP_WARNING=1 or OMC_LOOP_GUARD=warn|stop. Fail-open.
+async function loopWarningText(data) {
+  try {
+    const hook = await import('./tool-loop-warning.mjs');
+    const config = hook.loopWarningConfig();
+    if (!config.enabled) return '';
+    const { warnings } = hook.processCall(data, config, await hook.resolveStatePath(config, data));
+    return warnings.join('\n\n');
+  } catch {
+    return '';
+  }
+}
+
 const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
 
 /**
@@ -1418,6 +1431,8 @@ async function main() {
     // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
 
+    const loopWarning = await loopWarningText(data);
+
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
       const command = typeof toolInput === 'string' ? toolInput : (toolInput.command || '');
@@ -1512,6 +1527,7 @@ async function main() {
           toolInput,
         }),
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
+        loopWarning,
       ),
       { contentRules },
     );
