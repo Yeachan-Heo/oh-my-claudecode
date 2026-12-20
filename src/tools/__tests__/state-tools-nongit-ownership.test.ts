@@ -356,11 +356,15 @@ describe('#3873 real non-git state ownership', () => {
 
     const beforeCwd = process.cwd();
     process.chdir(sourceRoot);
-    const outcome = await stateMigrateTool.handler({ mode: 'ralph', workingDirectory: sourceRoot, session_id: 'link-a' })
-      .then((result) => result, () => ({ isError: true }));
-    process.chdir(beforeCwd);
+    let result;
+    try {
+      result = await stateMigrateTool.handler({ mode: 'ralph', workingDirectory: sourceRoot, session_id: 'link-a' });
+    } finally {
+      process.chdir(beforeCwd);
+    }
 
-    expect(outcome.isError).toBe(true);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('symlinked migration roots');
     expect(existsSync(join(realCentral, 'non-git'))).toBe(false);
   });
 });

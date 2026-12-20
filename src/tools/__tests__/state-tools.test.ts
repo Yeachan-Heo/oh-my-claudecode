@@ -1605,8 +1605,7 @@ describe('state-tools', () => {
       expect(readFileSync(statePath)).toEqual(before);
     });
 
-    it('applies the named pause owner and active checks on the emergency path without a session id', async () => {
-      if (process.platform !== 'linux' || (!existsSync('/usr/bin/flock') && !existsSync('/bin/flock'))) return;
+    it.skipIf(process.platform !== 'linux')('applies the named pause owner and active checks on the emergency path without a session id', async () => {
       const sessionId = 'named-owner-no-session';
       const statePath = join(TEST_DIR, '.omc', 'state', 'autopilot-state.json');
       const configDir = mkdtempSync(join(tmpdir(), 'state-tools-claude-'));
@@ -1653,7 +1652,23 @@ describe('state-tools', () => {
           workingDirectory: TEST_DIR,
         });
         expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('autopilot run changed before deactivation');
         expect(readFileSync(statePath)).toEqual(before);
+
+        const inactiveStatePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'autopilot-state.json');
+        mkdirSync(dirname(inactiveStatePath), { recursive: true });
+        writeFileSync(inactiveStatePath, JSON.stringify({ ...state, active: false }));
+        const inactiveBefore = readFileSync(inactiveStatePath);
+        const inactive = await stateWriteTool.handler({
+          mode: 'autopilot',
+          active: false,
+          state: { workflowRunId: state.workflowRunId },
+          session_id: sessionId,
+          workingDirectory: TEST_DIR,
+        });
+        expect(inactive.isError).toBe(true);
+        expect(inactive.content[0].text).toContain('autopilot run changed before deactivation');
+        expect(readFileSync(inactiveStatePath)).toEqual(inactiveBefore);
       } finally {
         if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
         else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
