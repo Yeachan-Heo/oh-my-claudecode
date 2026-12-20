@@ -127,4 +127,30 @@ describe('preference tuner', () => {
     expect(readCalls(box)).toHaveLength(0);
     expect((await directives())[0].provisional).toBeUndefined();
   });
+
+  it('does not ask again about a directive that has no user message after its last check', async () => {
+    setTunerMode(box.project, 'on');
+    await memoryWithDirective('Use tabs', NOW - 2 * HOUR);
+    writeTranscript(box, 'sess-later', [{ role: 'user', text: 'Please fix the lint errors.', ts: new Date(NOW - HOUR).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: '', evidence: '' }));
+
+    await tunePreferences({ directory: box.project, now: NOW });
+    const again = await tunePreferences({ directory: box.project, now: NOW + HOUR });
+
+    expect(readCalls(box)).toHaveLength(1);
+    expect(again.calls).toBe(0);
+  });
+
+  it('a rejected correction is not proposed again when a later message says it once more', async () => {
+    await setUpCorrection('we use spaces now');
+    await tunePreferences({ directory: box.project, now: NOW });
+    const id = (await directives())[0].provisional!.id;
+    await rejectCorrection({ directory: box.project, id });
+
+    writeTranscript(box, 'sess-next', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW + HOUR / 2).toISOString() }]);
+    const report = await tunePreferences({ directory: box.project, now: NOW + HOUR });
+
+    expect(report.lines.join('\n')).toContain('rejected before');
+    expect((await directives())[0].provisional).toBeUndefined();
+  });
 });
