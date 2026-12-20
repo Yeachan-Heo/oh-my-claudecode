@@ -18,6 +18,7 @@ const calls: string[] = [];
 let target = 'fake:one';
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
+let status: 'published' | 'local' = 'published';
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'artifact-core-'));
@@ -28,6 +29,7 @@ beforeEach(() => {
   process.env.USERPROFILE = root;
   calls.length = 0;
   target = 'fake:one';
+  status = 'published';
 });
 
 afterEach(() => {
@@ -48,7 +50,8 @@ function fakeProvider(capabilities: ArtifactCapability[] = ['static', 'spa']): A
       calls.push(`publish:${request.id}:${request.entry}:${request.files.map((file) => file.path).join(',')}`);
       calls.push(request.previous === undefined ? 'previous:none' : 'previous:yes');
       return {
-        url: `https://fake.test/${request.id}/${request.entry}`,
+        status,
+        url: status === 'local' ? '' : `https://fake.test/${request.id}/${request.entry}`,
         objects: request.files.map((file) => file.path),
         state: { files: request.files.length },
       };
@@ -254,6 +257,32 @@ describe('artifact_publish, artifact_list, artifact_delete', () => {
     const deleted = await call('artifact_delete', { id: 'demo' });
     expect(deleted.isError).toBe(false);
     expect(calls).toContain('remove:demo');
+    expect(existsSync(join(root, '.omc', 'artifacts', 'demo.json'))).toBe(false);
+  });
+
+  it('writes a local receipt that pins nothing, so a later publish may move to another destination', async () => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok' });
+    status = 'local';
+    await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    const local = JSON.parse(readFileSync(join(root, '.omc', 'artifacts', 'demo.json'), 'utf8')) as ArtifactReceipt;
+    expect(local.status).toBe('local');
+    expect(local.url).toBe('');
+
+    status = 'published';
+    target = 'fake:two';
+    const moved = await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    expect(moved.isError).toBe(false);
+    expect(calls).toContain('previous:yes');
+  });
+
+  it('deletes a local receipt without asking the provider', async () => {
+    writeFiles(join(root, 'site'), { 'index.html': 'ok' });
+    status = 'local';
+    await call('artifact_publish', { dir: 'site', provider: 'fake', confirm_public: true, id: 'demo' });
+    calls.length = 0;
+    const deleted = await call('artifact_delete', { id: 'demo' });
+    expect(deleted.isError).toBe(false);
+    expect(calls).toEqual([]);
     expect(existsSync(join(root, '.omc', 'artifacts', 'demo.json'))).toBe(false);
   });
 

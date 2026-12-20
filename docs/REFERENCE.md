@@ -1548,6 +1548,15 @@ tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
 ```
 
+### Publish a Session (opt-in)
+
+`omc publish <session-id>` renders a session as one static page (`index.html` and `_headers`) and publishes it to Cloudflare Pages. It is off by default: set `OMC_PUBLISH=1`. Without `--yes` nothing is sent and the exit code is 2, so the command first shows the message count, the masked count and the destination.
+
+- Credentials: `CLOUDFLARE_ACCOUNT_ID` (or `CF_ACCOUNT_ID`), `CLOUDFLARE_API_TOKEN` (or `CF_API_TOKEN`, Pages write permission), `CLOUDFLARE_PAGES_PROJECT_NAME`, optional `CLOUDFLARE_PAGES_BRANCH` (default `main`).
+- `OMC_PUBLISH_CREATE_PROJECT=1` creates the Pages project when it does not exist.
+- Without credentials the publish keeps a local record in `.omc/artifacts/session-<id>.json` (`status: local`) and sends nothing.
+- The page is public: tokens are masked before rendering, and a folder that still holds a credential is refused.
+
 ### HUD Presets
 
 Enable a supported preset for agent and context visibility in your status line:
