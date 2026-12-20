@@ -354,6 +354,20 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
   });
 
+  it('reports a missing shared helper when neither layout exists', () => {
+    const config = join(root, 'broken-install');
+    const skillRoot = join(config, 'skills', 'repo-health');
+    cpSync(join(SKILLS_DIR, 'repo-health'), skillRoot, { recursive: true });
+    const out = join(root, 'missing-helper.csv');
+    const result = spawnSync(process.execPath, [join(skillRoot, 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'], {
+      encoding: 'utf8',
+      env: { ...process.env, GH_REPO: '', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('shared helper not found: atomic-write.mjs');
+    expect(existsSync(out)).toBe(false);
+  });
+
   it('replaces the row of a date that is already recorded', () => {
     const out = join(root, 'rerun.csv');
     const first = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
