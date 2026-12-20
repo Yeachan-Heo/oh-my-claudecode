@@ -1,0 +1,258 @@
+/**
+ * Effect journal: one record per effect key, written under a lock before the provider is called.
+ */
+
+import { spawn } from 'child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  beginEffect,
+  effectRecordPath,
+  findEffectRecordsByKey,
+  readEffectRecord,
+  sha256Hex,
+  transitionEffect,
+} from '../journal.js';
+
+const BINDING_A = sha256Hex('binding-a');
+const BINDING_B = sha256Hex('binding-b');
+const RECEIPT = { receipt_id: 'r-1', decision: 'accepted' as const, projection: { tag: 'v1' }, source: 'provider' as const };
+const JOURNAL_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'journal.ts')).href;
+// One process: wait until START_AT, then begin the key once and print the status.
+const RACE_CHILD = `
+const { beginEffect } = await import(process.env.JOURNAL_URL);
+await new Promise((resolve) => setTimeout(resolve, Number(process.env.START_AT) - Date.now()));
+process.stdout.write(beginEffect({ stateDir: process.env.STATE_DIR, scope: 'release', key: 'race', bindingSha256: process.env.BINDING_SHA256 }).status);
+`;
+
+function beginInChild(env: Record<string, string>): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', RACE_CHILD], {
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`child exited with ${code}: ${stderr}`));
+    });
+  });
+}
+
+let tmp = '';
+let stateDir = '';
+
+beforeAll(() => {
+  tmp = mkdtempSync(join(tmpdir(), 'effect-journal-'));
+  stateDir = join(tmp, 'state');
+});
+
+afterAll(() => {
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+describe('effect journal records', () => {
+  it('writes the first begin as intent under state/effects/<scope>/<sha256(key)>.json with hashes only', () => {
+    const first = beginEffect({ stateDir, scope: 'release', key: 'e1', bindingSha256: BINDING_A });
+    expect(first.status).toBe('created');
+    expect(first.record.state).toBe('intent');
+
+    const file = effectRecordPath(stateDir, 'release', 'e1');
+    expect(file).toBe(join(stateDir, 'effects', 'release', `${sha256Hex('e1')}.json`));
+    const onDisk = JSON.parse(readFileSync(file, 'utf8'));
+    expect(onDisk).toEqual({
+      scope: 'release',
+      key: 'e1',
+      binding_sha256: BINDING_A,
+      state: 'intent',
+      updated_at: expect.any(String),
+    });
+  });
+
+  it('returns the stored record to a second begin with the same key and binding', () => {
+    const second = beginEffect({ stateDir, scope: 'release', key: 'e1', bindingSha256: BINDING_A });
+    expect(second.status).toBe('existing');
+    expect(second.record.state).toBe('intent');
+    expect(second.record.binding_sha256).toBe(BINDING_A);
+  });
+
+  it('reports binding_conflict for the same key with another binding and changes nothing', () => {
+    const conflict = beginEffect({ stateDir, scope: 'release', key: 'e1', bindingSha256: BINDING_B });
+    expect(conflict.status).toBe('binding_conflict');
+    expect(conflict.record.binding_sha256).toBe(BINDING_A);
+    expect(readEffectRecord(stateDir, 'release', 'e1')?.binding_sha256).toBe(BINDING_A);
+  });
+
+  it('creates one record when two begins for one key run in turn', () => {
+    const results = [1, 2].map(() => beginEffect({ stateDir, scope: 'release', key: 'e2', bindingSha256: BINDING_A }));
+    expect(results.filter((result) => result.status === 'created')).toHaveLength(1);
+    expect(results.every((result) => result.record.state === 'intent')).toBe(true);
+  });
+
+  it('creates one record when several processes begin one key at the same time', async () => {
+    const raceDir = join(tmp, 'race-state');
+    const env = {
+      JOURNAL_URL,
+      STATE_DIR: raceDir,
+      BINDING_SHA256: BINDING_A,
+      START_AT: String(Date.now() + 5_000),
+    };
+    const statuses = await Promise.all(Array.from({ length: 6 }, () => beginInChild(env)));
+    expect(statuses.filter((status) => status === 'created')).toHaveLength(1);
+    expect(statuses.filter((status) => status === 'existing')).toHaveLength(5);
+    expect(readEffectRecord(raceDir, 'release', 'race')?.state).toBe('intent');
+  }, 60_000);
+
+  it('moves a non-terminal record forward with its receipt and keeps a terminal record unchanged', () => {
+    const dispatched = transitionEffect({ stateDir, scope: 'release', key: 'e1', bindingSha256: BINDING_A, to: 'dispatched' });
+    expect(dispatched.record.state).toBe('dispatched');
+
+    const accepted = transitionEffect({
+      stateDir,
+      scope: 'release',
+      key: 'e1',
+      bindingSha256: BINDING_A,
+      to: 'accepted',
+      receipt: RECEIPT,
+    });
+    expect(accepted.changed).toBe(true);
+    expect(accepted.record.receipt).toEqual(RECEIPT);
+
+    const later = transitionEffect({ stateDir, scope: 'release', key: 'e1', bindingSha256: BINDING_A, to: 'outcome_unknown' });
+    expect(later.changed).toBe(false);
+    expect(later.record.state).toBe('accepted');
+    expect(later.record.receipt).toEqual(RECEIPT);
+  });
+
+  it('refuses a transition that carries another binding', () => {
+    const other = transitionEffect({ stateDir, scope: 'release', key: 'e2', bindingSha256: BINDING_B, to: 'dispatched' });
+    expect(other.status).toBe('binding_conflict');
+    expect(readEffectRecord(stateDir, 'release', 'e2')?.state).toBe('intent');
+  });
+
+  it('finds every record of a key across scopes and nothing for an unknown key', () => {
+    beginEffect({ stateDir, scope: 'merge', key: 'e1', bindingSha256: BINDING_A });
+    expect(findEffectRecordsByKey(stateDir, 'e1').map((record) => record.scope).sort()).toEqual(['merge', 'release']);
+    expect(findEffectRecordsByKey(stateDir, 'missing')).toEqual([]);
+    expect(existsSync(effectRecordPath(stateDir, 'merge', 'missing'))).toBe(false);
+  });
+
+  it('skips scope directories that do not hold the key', () => {
+    beginEffect({ stateDir, scope: 'release', key: 'idle-key', bindingSha256: BINDING_A });
+    mkdirSync(join(stateDir, 'effects', 'idle'));
+    expect(findEffectRecordsByKey(stateDir, 'idle-key').map((record) => record.scope)).toEqual(['release']);
+  });
+
+  it('transitions a record without a binding, as the owner command does', () => {
+    beginEffect({ stateDir, scope: 'release', key: 'cov-1', bindingSha256: BINDING_A });
+    const result = transitionEffect({ stateDir, scope: 'release', key: 'cov-1', to: 'dispatched' });
+    expect(result).toMatchObject({ status: 'updated', changed: true });
+    expect(result.record).toMatchObject({ state: 'dispatched', binding_sha256: BINDING_A });
+  });
+
+  it('throws when the transition names a key with no record', () => {
+    expect(() =>
+      transitionEffect({ stateDir, scope: 'release', key: 'cov-missing', bindingSha256: BINDING_A, to: 'dispatched' }),
+    ).toThrow('effect record not found for scope release');
+  });
+
+  it.each(['rejected', 'no_change'] as const)('keeps a record that ended as %s', (decision) => {
+    const key = `cov-${decision}`;
+    beginEffect({ stateDir, scope: 'release', key, bindingSha256: BINDING_A });
+    transitionEffect({ stateDir, scope: 'release', key, bindingSha256: BINDING_A, to: 'dispatched' });
+    transitionEffect({ stateDir, scope: 'release', key, bindingSha256: BINDING_A, to: decision, receipt: { ...RECEIPT, decision } });
+    const later = transitionEffect({ stateDir, scope: 'release', key, bindingSha256: BINDING_A, to: 'accepted', receipt: RECEIPT });
+    expect(later).toMatchObject({ status: 'unchanged', changed: false });
+    expect(later.record).toMatchObject({ state: decision, receipt: { decision } });
+  });
+
+  it('reports binding_conflict before the terminal check on a terminal record', () => {
+    beginEffect({ stateDir, scope: 'release', key: 'cov-3', bindingSha256: BINDING_A });
+    transitionEffect({ stateDir, scope: 'release', key: 'cov-3', bindingSha256: BINDING_A, to: 'dispatched' });
+    transitionEffect({ stateDir, scope: 'release', key: 'cov-3', bindingSha256: BINDING_A, to: 'accepted', receipt: RECEIPT });
+    const other = transitionEffect({ stateDir, scope: 'release', key: 'cov-3', bindingSha256: BINDING_B, to: 'dispatched' });
+    expect(other).toMatchObject({ status: 'binding_conflict', changed: false });
+    expect(other.record.state).toBe('accepted');
+  });
+
+  it('refuses a terminal transition without a receipt of that decision', () => {
+    beginEffect({ stateDir, scope: 'release', key: 'sm-1', bindingSha256: BINDING_A });
+    transitionEffect({ stateDir, scope: 'release', key: 'sm-1', bindingSha256: BINDING_A, to: 'dispatched' });
+    expect(() =>
+      transitionEffect({ stateDir, scope: 'release', key: 'sm-1', bindingSha256: BINDING_A, to: 'accepted' }),
+    ).toThrow('terminal state accepted needs a receipt with decision accepted');
+    expect(() =>
+      transitionEffect({
+        stateDir,
+        scope: 'release',
+        key: 'sm-1',
+        bindingSha256: BINDING_A,
+        to: 'accepted',
+        receipt: { ...RECEIPT, decision: 'rejected' },
+      }),
+    ).toThrow('terminal state accepted needs a receipt with decision accepted');
+    expect(readEffectRecord(stateDir, 'release', 'sm-1')?.state).toBe('dispatched');
+  });
+
+  it('refuses a receipt on a non-terminal transition', () => {
+    beginEffect({ stateDir, scope: 'release', key: 'sm-2', bindingSha256: BINDING_A });
+    expect(() =>
+      transitionEffect({ stateDir, scope: 'release', key: 'sm-2', bindingSha256: BINDING_A, to: 'dispatched', receipt: RECEIPT }),
+    ).toThrow('state dispatched takes no receipt');
+    expect(readEffectRecord(stateDir, 'release', 'sm-2')?.state).toBe('intent');
+  });
+
+  it('never moves a record back to intent', () => {
+    beginEffect({ stateDir, scope: 'release', key: 'sm-3', bindingSha256: BINDING_A });
+    transitionEffect({ stateDir, scope: 'release', key: 'sm-3', bindingSha256: BINDING_A, to: 'dispatched' });
+    expect(() =>
+      transitionEffect({ stateDir, scope: 'release', key: 'sm-3', bindingSha256: BINDING_A, to: 'intent' }),
+    ).toThrow('no transition from dispatched to intent');
+    expect(readEffectRecord(stateDir, 'release', 'sm-3')?.state).toBe('dispatched');
+  });
+
+  it('refuses a terminal decision straight from intent', () => {
+    beginEffect({ stateDir, scope: 'release', key: 'sm-4', bindingSha256: BINDING_A });
+    expect(() =>
+      transitionEffect({ stateDir, scope: 'release', key: 'sm-4', bindingSha256: BINDING_A, to: 'accepted', receipt: RECEIPT }),
+    ).toThrow('no transition from intent to accepted');
+    expect(readEffectRecord(stateDir, 'release', 'sm-4')?.state).toBe('intent');
+  });
+
+  it('does not move outcome_unknown back to dispatched, and accepts a receipt from it', () => {
+    beginEffect({ stateDir, scope: 'release', key: 'sm-5', bindingSha256: BINDING_A });
+    transitionEffect({ stateDir, scope: 'release', key: 'sm-5', bindingSha256: BINDING_A, to: 'dispatched' });
+    transitionEffect({ stateDir, scope: 'release', key: 'sm-5', bindingSha256: BINDING_A, to: 'outcome_unknown' });
+    expect(() =>
+      transitionEffect({ stateDir, scope: 'release', key: 'sm-5', bindingSha256: BINDING_A, to: 'dispatched' }),
+    ).toThrow('no transition from outcome_unknown to dispatched');
+    expect(readEffectRecord(stateDir, 'release', 'sm-5')?.state).toBe('outcome_unknown');
+
+    const resolved = transitionEffect({
+      stateDir,
+      scope: 'release',
+      key: 'sm-5',
+      bindingSha256: BINDING_A,
+      to: 'accepted',
+      receipt: RECEIPT,
+    });
+    expect(resolved).toMatchObject({ status: 'updated', changed: true });
+    expect(resolved.record.state).toBe('accepted');
+  });
+
+  it.each(['../../x', '..', '.', '', 'a/b'])('refuses the scope %j and writes nothing', (scope) => {
+    expect(() => beginEffect({ stateDir, scope, key: 'scope-1', bindingSha256: BINDING_A })).toThrow('invalid effect scope');
+    expect(existsSync(join(stateDir, '..', 'x'))).toBe(false);
+  });
+});

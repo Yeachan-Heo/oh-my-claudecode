@@ -99,6 +99,8 @@ describe('account-pool gateway rule in the hook copies', () => {
       }),
       encoding: 'utf-8',
       timeout: 10000,
+      // the enforcer reads the project of the call from the working directory: the repository is not the project of the case
+      cwd: project,
       env: {
         PATH: process.env.PATH,
         HOME: home,

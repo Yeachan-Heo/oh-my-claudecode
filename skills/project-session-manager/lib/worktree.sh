@@ -52,12 +52,14 @@ psm_bootstrap_review_dependencies() {
 }
 
 # Create a worktree for PR review
-# Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch>
+# Usage: psm_create_pr_worktree <local_repo> <alias> <pr_number> <pr_branch> [skip_deps 0|1]
+# skip_deps 1 leaves the source node_modules out of the worktree (PR code must not reach host dependencies).
 psm_create_pr_worktree() {
     local local_repo="$1"
     local alias="$2"
     local pr_number="$3"
     local pr_branch="$4"
+    local skip_deps="${5:-0}"
 
     local worktree_root=$(psm_get_worktree_root)
     local worktree_path="${worktree_root}/${alias}/pr-${pr_number}"
@@ -84,7 +86,9 @@ psm_create_pr_worktree() {
         return 1
     }
 
-    psm_bootstrap_review_dependencies "$local_repo" "$worktree_path"
+    if [[ "$skip_deps" != "1" ]]; then
+        psm_bootstrap_review_dependencies "$local_repo" "$worktree_path"
+    fi
 
     echo "created|$worktree_path"
     return 0
