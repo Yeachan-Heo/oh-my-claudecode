@@ -17,6 +17,30 @@ export function savingsLogPath(stateRoot) {
   return join(stateRoot, 'state', 'compress', 'savings.jsonl');
 }
 
+/**
+ * The rows of the savings log written at or after `sinceMs` (epoch milliseconds), in file order. A missing log has no rows. A line
+ * that does not parse, or a row without a time or with non-numeric sizes, is skipped.
+ */
+export function readSavingsRows(file, sinceMs) {
+  if (!existsSync(file)) return [];
+  const rows = [];
+  for (const line of readRegularFile(file).split('\n')) {
+    if (line === '') continue;
+    const row = parseSavingsRow(line);
+    if (row && Date.parse(row.ts) >= sinceMs) rows.push(row);
+  }
+  return rows;
+}
+
+function parseSavingsRow(line) {
+  try {
+    const row = JSON.parse(line);
+    return Number.isFinite(Date.parse(row.ts)) && Number.isFinite(row.before) && Number.isFinite(row.after) ? row : null;
+  } catch {
+    return null;
+  }
+}
+
 // A line is kept when its `ts` is within the retention. A line that does not parse is dropped with the old ones.
 function isRecent(line, cutoff) {
   try {
