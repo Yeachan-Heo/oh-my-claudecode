@@ -260,6 +260,17 @@ describe('errorSeriesKey', () => {
     const globHeredocChild = "cat <<'EOF'\na" + bs + "\nb\nEOF\n";
     const globHeredocJoined = "cat <<'EOF'\nab\nEOF\n";
     expect(exit(globWrap(globHeredocChild))).not.toBe(exit(globWrap(globHeredocJoined)));
+    const globBacktickChild = 'a=(@("`printf ")  abc"`")); test -f "${a[0]}"';
+    expect(exit(globBacktickChild)).not.toBe(exit(globBacktickChild.replace(')  abc', ') abc')));
+    expect(exit(globBacktickChild)).toBe(exit(globBacktickChild.replace('; test -f', ';   test   -f')));
+    const globChildBlank = globWrap('printf abc');
+    expect(exit(globChildBlank)).toBe(exit(globWrap('printf  abc')));
+    const globCommentChild = globWrap("printf abc # don't\n");
+    expect(exit(globCommentChild)).toBe(exit(globCommentChild.replace('; test -f', ';   test   -f')));
+    const globContinuation = 'a=(@(a' + bs + '\n' + 'b)); test -f /__omc_missing__';
+    expect(exit(globContinuation)).toBe(exit('a=(@(ab)); test -f /__omc_missing__'));
+    const globSingleContinuation = "a=(@('a" + bs + "\nb')); test -f /__omc_missing__";
+    expect(exit(globSingleContinuation)).not.toBe(exit("a=(@('ab')); test -f /__omc_missing__"));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -411,6 +422,24 @@ describe('errorSeriesKey', () => {
     // Array-element separator newlines normalize like blanks.
     const arrayBlankSep = 'a=(/__omc_missing__ x); test -f "${a[0]}"';
     expect(exit(arrayBlankSep)).toBe(exit(arrayBlankSep.replace('__ x', '__\nx')));
+    const regexUnquotedBacktick = 'echo banner; [[ "&&  x" =~ `printf "&&  x"` ]] && echo matched; false';
+    expect(exit(regexUnquotedBacktick)).not.toBe(exit(regexUnquotedBacktick.replace('printf "&&  x"', 'printf "&& x"')));
+    expect(exit(regexUnquotedBacktick)).toBe(exit(regexUnquotedBacktick.replace(']] && echo', ']]   &&   echo')));
+    const regexCaseChild = String.raw`echo banner; [[ "&&  x" =~ "$(case x in x) printf "&&  x" ;; esac)" ]] && echo matched; false`;
+    expect(exit(regexCaseChild)).not.toBe(exit(regexCaseChild.replace('printf "&&  x"', 'printf "&& x"')));
+    expect(exit(regexCaseChild)).toBe(exit(regexCaseChild.replace(']] && echo', ']]   &&   echo')));
+    const recursiveRegexChild = String.raw`echo banner; [[ yes =~ "$(printf %s "$( [[ 'aa  b' =~ a(a  b) ]] && printf yes || printf no )")" ]] && echo matched; false`;
+    expect(exit(recursiveRegexChild)).not.toBe(exit(recursiveRegexChild.replace('a(a  b)', 'a(a b)')));
+    expect(exit(recursiveRegexChild)).toBe(exit(recursiveRegexChild.replace(']] && echo', ']]   &&   echo')));
+    const regexTrailingNewline = 'echo banner; [[ abc =~ abc\n]]; false';
+    expect(exit(regexTrailingNewline)).toBe(exit('echo banner; [[ abc =~ abc ]]; false'));
+    const regexInnerNewline = 'echo banner; [[ x =~ (a\nb) ]] && echo matched; false';
+    expect(exit(regexInnerNewline)).not.toBe(exit(regexInnerNewline.replace('\n', ' ')));
+    const regexCommentChild = "echo banner; [[ abc =~ \"$(printf abc # don't\n)\" ]]; test -f /__omc_review_missing__";
+    expect(exit(regexCommentChild)).toBe(exit(regexCommentChild.replace('test -f', 'test  -f')));
+    const regexChildSubshellNewline = 'echo banner; [[ x =~ "$(\n(true)\n)" ]] && echo matched; false';
+    const regexChildSubshellSpace = 'echo banner; [[ x =~ "$( (true) )" ]] && echo matched; false';
+    expect(exit(regexChildSubshellNewline)).not.toBe(exit(regexChildSubshellSpace));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
