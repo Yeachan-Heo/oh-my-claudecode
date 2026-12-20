@@ -414,6 +414,10 @@ export function buildProviderEnvironment(
     baseline[key] = value;
   }
 
+  for (const value of Object.values(baseline)) {
+    if (value.includes('\0')) throw new Error('worker_launch_env_baseline_value_invalid');
+  }
+
   if (platform === 'win32') {
     for (const key of Object.keys(normalized)) deleteCaseInsensitiveKeys(baseline, key);
     // cmd.exe and a bare-name spawn search the cwd (the worktree) before
