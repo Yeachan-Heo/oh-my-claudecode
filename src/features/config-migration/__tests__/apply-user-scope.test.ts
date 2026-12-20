@@ -1,0 +1,59 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+
+import { applyMigrationPlan, rollbackMigration } from '../apply.js';
+import { buildMigrationPlan } from '../plan.js';
+
+// User-scope migrations: the manifest lives in the global state root, so rollback works from any directory, and a
+// user registry that cannot be parsed is refused rather than replaced by the imported servers.
+describe('config migration user scope', () => {
+  let testRoot: string;
+  let codexDir: string;
+  let registryPath: string;
+  let originalEnv: NodeJS.ProcessEnv;
+
+  beforeEach(() => {
+    originalEnv = { ...process.env };
+    testRoot = mkdtempSync(join(tmpdir(), 'omc-migrate-user-'));
+    codexDir = join(testRoot, '.codex');
+    mkdirSync(codexDir, { recursive: true });
+    mkdirSync(join(testRoot, 'registry'), { recursive: true });
+    registryPath = join(testRoot, 'registry', 'mcp-registry.json');
+    writeFileSync(join(codexDir, 'config.toml'), '[mcp_servers.alpha]\ncommand = "alpha-bin"\n');
+    writeFileSync(join(testRoot, '.claude.json'), JSON.stringify({ numStartups: 1 }));
+
+    process.env.HOME = testRoot;
+    process.env.CODEX_HOME = codexDir;
+    process.env.CLAUDE_CONFIG_DIR = join(testRoot, '.claude');
+    process.env.CLAUDE_MCP_CONFIG_PATH = join(testRoot, '.claude.json');
+    process.env.OMC_HOME = join(testRoot, '.omc');
+    process.env.OMC_MCP_REGISTRY_PATH = registryPath;
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+    rmSync(testRoot, { recursive: true, force: true });
+  });
+
+  it('rolls back a user-scope apply from a directory other than the one it ran in', () => {
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: join(testRoot, 'proj-a') });
+    const { id } = applyMigrationPlan(plan, { overwrite: false });
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).toHaveProperty('alpha');
+
+    const result = rollbackMigration(id, join(testRoot, 'proj-b'));
+
+    expect(result.refused).toEqual([]);
+    expect(result.removed).toEqual(['alpha']);
+    expect(JSON.parse(readFileSync(registryPath, 'utf-8'))).not.toHaveProperty('alpha');
+  });
+
+  it('refuses to plan a user-scope import over a registry file that is not valid JSON, and leaves the file as it was', () => {
+    const corrupt = '{ "beta": { "command": "beta-bin" },, }\n';
+    writeFileSync(registryPath, corrupt);
+
+    expect(() => buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: testRoot })).toThrow();
+    expect(readFileSync(registryPath, 'utf-8')).toBe(corrupt);
+  });
+});

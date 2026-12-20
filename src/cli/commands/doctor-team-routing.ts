@@ -4,6 +4,7 @@ import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
 import { probeTeamCli } from '../../team/cli-detection.js';
 import { getCliBinaryName } from '../../team/model-contract.js';
+import { parseWorkerPermissionSwitch, type WorkerPermissionSwitch } from '../../team/worker-permissions.js';
 import type { TeamRoleProvider } from '../../shared/types.js';
 
 interface ProviderProbe {
@@ -17,6 +18,23 @@ interface ProviderProbe {
 
 function probeProvider(provider: TeamRoleProvider): ProviderProbe {
   return { provider, binary: getCliBinaryName(provider), ...probeTeamCli(provider) };
+}
+
+/** Providers that have a permission profile under the guarded and probe switches. */
+const PROFILE_PROVIDERS: readonly TeamRoleProvider[] = ['claude', 'codex'];
+
+/**
+ * Permission posture of the team workers: the switch, the providers with a profile and the configured providers that
+ * keep the bypass. The guarded profile of Claude uses acceptEdits until the owner host probe confirms auto mode.
+ */
+export function permissionPostureLines(
+  mode: WorkerPermissionSwitch,
+  providers: ReadonlySet<TeamRoleProvider>,
+): string[] {
+  if (mode === 'bypass') return ['permissions: bypass (all providers)'];
+  const bypassed = [...providers].filter((provider) => !PROFILE_PROVIDERS.includes(provider)).sort();
+  const line = `permissions: ${mode} (${PROFILE_PROVIDERS.join(', ')})${bypassed.length > 0 ? `; bypass: ${bypassed.join(', ')}` : ''}`;
+  return mode === 'guarded' ? [line, 'claude guarded: acceptEdits, auto mode not probed'] : [line];
 }
 
 function collectConfiguredProviders(): Set<TeamRoleProvider> {
@@ -36,6 +54,14 @@ function collectConfiguredProviders(): Set<TeamRoleProvider> {
 }
 
 export async function doctorTeamRoutingCommand(options: { json?: boolean }): Promise<number> {
+  let mode: WorkerPermissionSwitch;
+  try {
+    mode = parseWorkerPermissionSwitch(process.env.OMC_TEAM_WORKER_PERMISSIONS);
+  } catch (err) {
+    console.error(`[OMC] ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+
   let providers: Set<TeamRoleProvider>;
   try {
     providers = collectConfiguredProviders();
@@ -46,6 +72,7 @@ export async function doctorTeamRoutingCommand(options: { json?: boolean }): Pro
 
   const probes = [...providers].map(probeProvider);
   const missing = probes.filter((p) => !p.found);
+  const permissionLines = permissionPostureLines(mode, providers);
 
   if (options.json) {
     console.log(
@@ -53,6 +80,7 @@ export async function doctorTeamRoutingCommand(options: { json?: boolean }): Pro
         {
           probes,
           missing: missing.map((p) => p.provider),
+          permissions: { mode, lines: permissionLines },
         },
         null,
         2,
@@ -79,6 +107,9 @@ export async function doctorTeamRoutingCommand(options: { json?: boolean }): Pro
           `\n${missing.length} unavailable provider${missing.length === 1 ? '' : 's'}. Team startup fails if a worker selects an unavailable provider. Check its CLI setup or update team.roleRouting.`,
         ),
       );
+    }
+    for (const line of permissionLines) {
+      console.log(line);
     }
   }
 

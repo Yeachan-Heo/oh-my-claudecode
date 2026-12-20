@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/* global console, process */
 // Launcher of background Claude Code sessions with the model and effort chosen by Jev (opt-in by use: nothing runs unless it is called).
 //   node scripts/jev-session.mjs --role coordinator|worker --brief <file> --name "<name>" [--coordinator <id>] [--cwd <dir>]
 //        [--mode shadow|active|off] [--starter <command>] [--prompt <text>] [--dry-run] [--no-advisor]
@@ -37,12 +38,11 @@
 // The session pool (OMC_JEV_POOL=1, OMC_JEV_POOL_MAX_SESSIONS, scripts/lib/jev-pool.mjs): at the ceiling the start is refused; off by default.
 // The ceiling covers the launches in flight: a launch takes a reservation under the pool lock before the Jev query and gives it back when it is
 // over, so two launchers that counted the sessions at the same time do not both start.
-import { existsSync, lstatSync, mkdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { maskSecrets } from './lib/jev-mask.mjs';
 import { PRIVATE_PATH_MARKER as SHARED_PATH_MARKER, privatePathMask as sharedPrivatePathMask } from './lib/jev-private-paths.mjs';
 import { capEffort, decideRoutingFromAnswers, getModelRoutingQuestions, parseUseMarker, resolveMaxEffort, ROUTING_TIERS } from './lib/jev-routing.mjs';
@@ -50,6 +50,7 @@ import { recordJevShadow, setJevHookContext } from './lib/jev-shadow.mjs';
 import { resolveJevLogDir, resolveJevLogMaxBytes, rotateJevLog } from './jev-resolve.mjs';
 import { countSessions, poolEnabled, releaseSession, reserveSession, sessionLimit } from './lib/jev-pool.mjs';
 import { appendRegularFile, readRegularFile } from './lib/regular-file.mjs';
+import { checkTrust, parseBackgroundId, quote, resolveStartDir, runBackgroundCommand, settingsPathFor, writeSettings } from './lib/bg-session.mjs';
 
 const POINT = 'session-routing';
 const ROLES = ['coordinator', 'worker'];
@@ -122,63 +123,6 @@ export function resolveLauncherMode({ mode: modeArg }, env = process.env) {
   return MODES.includes(wanted) ? wanted : 'shadow'; // a bad value never turns active on
 }
 
-// Default start directory: --cwd, then CLAUDE_PROJECT_DIR, then the working directory of the process CLAUDE_PID (Linux: /proc/<pid>/cwd; other systems skip it), then process.cwd().
-// Claude Code does not export CLAUDE_PROJECT_DIR to the Bash tool, but exports CLAUDE_PID: the launcher called from a session inherits that session's project, not whatever `cd` the caller made.
-export function resolveStartDir({ cwdArg, env = process.env, platform = process.platform } = {}) {
-  const isDir = (p) => { try { return statSync(p).isDirectory(); } catch { return false; } };
-  if (cwdArg) return { dir: resolve(cwdArg), source: 'argument' };
-  if (env.CLAUDE_PROJECT_DIR && isDir(env.CLAUDE_PROJECT_DIR)) return { dir: resolve(env.CLAUDE_PROJECT_DIR), source: 'CLAUDE_PROJECT_DIR' };
-  if (platform === 'linux' && /^[1-9][0-9]*$/.test(String(env.CLAUDE_PID || ''))) {
-    try {
-      const target = readlinkSync(`/proc/${env.CLAUDE_PID}/cwd`);
-      if (!target.endsWith(' (deleted)') && isDir(target)) return { dir: resolve(target), source: 'CLAUDE_PID' };
-    } catch { /* no such process, no access, or not Linux procfs: next link of the chain */ }
-  }
-  return { dir: resolve(process.cwd()), source: 'process' };
-}
-
-// Trust check before the start. Source of the rule: the Claude Code binary, the trust predicate and its helpers:
-//   the trust is the flag projects[<path>].hasTrustDialogAccepted of the global config <CLAUDE_CONFIG_DIR or home>/.claude.json; <path> is the repository root of the directory (else the directory);
-//   when there is no exact hit the ancestors are walked (inside a repository only up to its root; outside one up to /), so trust of a parent covers its subdirectories;
-//   CLAUDE_CODE_SANDBOXED means always trusted, CLAUDE_CODE_IGNORE_PERSISTED_TRUST means no persisted flag counts; the trust of the home directory is session-only in the host.
-// This check is deliberately more permissive than the host: it answers `untrusted` only when the config file is readable AND neither the directory, nor any ancestor, nor the main repository
-// of a linked worktree has the flag. Anything unclear (no or unreadable file, a legacy .config.json, a custom OAuth config, a worktree whose main repository cannot be resolved) answers `unknown` and the start goes on.
-export function checkTrust(dir, env = process.env) {
-  try {
-    if (env.CLAUDE_CODE_SANDBOXED || env.CLAUDE_CODE_IGNORE_PERSISTED_TRUST || env.CLAUDE_CODE_CUSTOM_OAUTH_URL) return { verdict: 'unknown', reason: 'host-env' };
-    const configDir = env.CLAUDE_CONFIG_DIR || homedir();
-    for (const legacy of [join(configDir, '.config.json'), join(homedir(), '.config.json')]) if (existsSync(legacy) && statSync(legacy).size > 0) return { verdict: 'unknown', reason: 'legacy-config' };
-    const configFile = join(configDir, '.claude.json');
-    if (!existsSync(configFile)) return { verdict: 'unknown', reason: 'no-config', configFile };
-    const config = JSON.parse(readRegularFile(configFile));
-    if (!config || typeof config !== 'object' || !config.projects || typeof config.projects !== 'object') return { verdict: 'unknown', reason: 'no-projects', configFile };
-    const norm = (p) => String(p).replace(/\\/g, '/');
-    const candidates = new Set();
-    const forms = new Set([resolve(dir)]);
-    try { forms.add(realpathSync(dir)); } catch { /* the form without symlinks is only an addition */ }
-    for (const form of forms) {
-      for (let current = form; ; current = dirname(current)) {
-        candidates.add(norm(current));
-        const gitEntry = join(current, '.git');
-        let gitStat = null;
-        try { gitStat = lstatSync(gitEntry); } catch { /* no .git here */ }
-        if (gitStat && gitStat.isFile()) { // a linked worktree (or a submodule): the trust key may be the main repository, which is not an ancestor
-          const gitdir = /^gitdir:\s*(.+)$/m.exec(readRegularFile(gitEntry))?.[1]?.trim();
-          if (!gitdir) return { verdict: 'unknown', reason: 'worktree-unresolved', configFile };
-          const gitdirAbs = resolve(current, gitdir);
-          const common = resolve(gitdirAbs, readRegularFile(join(gitdirAbs, 'commondir')).trim());
-          candidates.add(norm(dirname(common)));
-        }
-        if (dirname(current) === current) break;
-      }
-    }
-    const trustedAt = [...candidates].find((p) => config.projects[p]?.hasTrustDialogAccepted);
-    return trustedAt ? { verdict: 'trusted', trustedAt, configFile } : { verdict: 'untrusted', configFile };
-  } catch (error) {
-    return { verdict: 'unknown', reason: `error: ${String(error?.message || error).slice(0, 80)}` };
-  }
-}
-
 function writeRow(logDir, row, env) { // a failing log never stops the start
   try {
     mkdirSync(logDir, { recursive: true });
@@ -222,18 +166,6 @@ export function decideSession({ brief, name, role, ask = recordJevShadow, env = 
   return result;
 }
 
-function settingsPathFor({ logDir, name }) { // a durable directory: `env` of a settings file is read live, a deleted file could take the role away mid-session
-  const slug = String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'session';
-  return join(logDir, 'session-settings', `${slug}-${Date.now()}-${randomUUID().slice(0, 8)}.json`); // a unique name, two starts of one name in one millisecond never share a file
-}
-function writeSettings(path, { name, role, coordinator, noAdvisor }) { // a resume calls with noAdvisor only; JSON.stringify leaves out undefined keys
-  mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 });
-  const sessionEnv = { OMC_SESSION_ROLE: role, OMC_SESSION_NAME: name, ...(coordinator ? { OMC_SESSION_COORDINATOR: coordinator } : {}), ...(noAdvisor ? { CLAUDE_CODE_DISABLE_ADVISOR_TOOL: '1' } : {}) };
-  writeFileSync(path, JSON.stringify({ env: sessionEnv }, null, 2) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' }); // never overwrites a file of another session
-  return path;
-}
-
-const quote = (a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a);
 // OMC_JEV_SESSION_PROVIDER=1 adds the provider to every row: the profile name of the OMC_PROVIDER marker the launcher runs with (and passes to the
 // starter), `claude` without it. Without the switch the rows have no such field.
 const providerField = (env) => (String(env?.OMC_JEV_SESSION_PROVIDER ?? '').trim() === '1' ? { provider: String(env.OMC_PROVIDER ?? '').trim() || 'claude' } : {});
@@ -319,7 +251,7 @@ async function launch(argv, env, held) {
     const starter = args.starter || env.OMC_JEV_SESSION_STARTER || 'claude';
     const starterArgv = ['--bg', '--resume', String(args.resume), args.prompt]; // no --model/--effort; --settings only with --no-advisor
     if (args.noAdvisor) { // a resume with --no-advisor gets a settings file of its own (the env of the launching process does not reach a background session)
-      let resumeSettings = settingsPathFor({ logDir, name }); // the same directory as the role file of a regular start
+      let resumeSettings = settingsPathFor({ dir: join(logDir, 'session-settings'), name }); // the same directory as the role file of a regular start
       if (!args.dryRun) { // a dry run writes nothing
         try { writeSettings(resumeSettings, { noAdvisor: true }); } catch (error) { resumeSettings = null; advisorField = { advisor: 'settings-error' }; console.error(`jev-session: warning: the settings file that disables the advisor was not created (${error.message}); the resume starts without --settings`); }
       }
@@ -331,9 +263,9 @@ async function launch(argv, env, held) {
       return 0;
     }
     const startedAt = Date.now();
-    const started = spawnSync(starter, starterArgv, { cwd, encoding: 'utf8', timeout: 120_000, env });
-    const output = `${started.stdout || ''}${started.stderr || ''}`;
-    const id = /backgrounded\s*[·.]\s*([0-9a-f]{6,})\b/i.exec(output)?.[1] ?? null;
+    const started = runBackgroundCommand({ starter, argv: starterArgv, cwd, env });
+    const output = started.output;
+    const id = parseBackgroundId(output);
     writeRow(logDir, { mode: 'resume', resume: maskedResume, name, ...advisorField, ...providerField(env), ...(maskedCwd ? { cwd: maskedCwd } : {}), cwd_source: cwdSource, result: 'resume', ...(gate.pool ? { pool: gate.pool } : {}), started_with: { model: null, effort: null }, queryMs: 0, session_id: id, starter_exit: started.status ?? (started.error ? `error:${started.error.code || started.error.message}` : null), totalMs: Date.now() - startedAt }, env);
     if (started.error || started.status !== 0) {
       if (/not trusted/i.test(output)) console.error(`jev-session: directory ${cwd} (source: ${cwdSource}) is not trusted by Claude Code: run \`claude\` once in this directory, accept the trust and repeat.`);
@@ -403,7 +335,7 @@ async function launch(argv, env, held) {
   const jevPasses = mode === 'active' && !decision.degraded;
   const passModel = decision.model && (decision.source?.model === 'marker' || (jevPasses && decision.source?.model === 'jev')) ? decision.model : undefined;
   const passEffort = decision.effort && (decision.source?.effort === 'marker' || (jevPasses && decision.source?.effort === 'jev')) ? decision.effort : undefined;
-  const settingsFile = settingsPathFor({ logDir, name: loggedName });
+  const settingsFile = settingsPathFor({ dir: join(logDir, 'session-settings'), name: loggedName });
   const buildArgs = (withFlags, withSettings) => {
     const a = ['--bg', '--name', args.name];
     if (withFlags && passModel) a.push('--model', passModel);
@@ -423,16 +355,16 @@ async function launch(argv, env, held) {
   }
   let withSettings = true;
   try { writeSettings(settingsFile, { name: args.name, role: args.role, coordinator: args.coordinator, noAdvisor: args.noAdvisor }); } catch (error) { withSettings = false; if (args.noAdvisor) row.advisor = 'settings-error'; console.error(`jev-session: warning: the role settings file was not created (${error.message}); the session starts without a role`); }
-  let started = spawnSync(starter, buildArgs(true, withSettings), { cwd, encoding: 'utf8', timeout: 120_000, env });
-  let output = `${started.stdout || ''}${started.stderr || ''}`;
+  let started = runBackgroundCommand({ starter, argv: buildArgs(true, withSettings), cwd, env });
+  let output = started.output;
   let fallback = false;
   // claude may refuse the flags of Jev's choice (a model and effort pair it does not accept): the start is repeated once without them, never lost.
   if ((started.error || started.status !== 0) && (passModel || passEffort) && !/not trusted/i.test(output)) {
     fallback = true;
-    started = spawnSync(starter, buildArgs(false, withSettings), { cwd, encoding: 'utf8', timeout: 120_000, env });
-    output = `${started.stdout || ''}${started.stderr || ''}`;
+    started = runBackgroundCommand({ starter, argv: buildArgs(false, withSettings), cwd, env });
+    output = started.output;
   }
-  const id = /backgrounded\s*[·.]\s*([0-9a-f]{6,})\b/i.exec(output)?.[1];
+  const id = parseBackgroundId(output);
   writeRow(logDir, { ...row, ...(fallback ? { fallback: true, started_with: { model: null, effort: null } } : {}), session_id: id ?? null, starter_exit: started.status ?? (started.error ? `error:${started.error.code || started.error.message}` : null), totalMs: Date.now() - startedAt }, env);
   if (started.error || started.status !== 0) {
     if (/not trusted/i.test(output)) console.error(`jev-session: directory ${cwd} (source: ${cwdSource}) is not trusted by Claude Code: run \`claude\` once in this directory, accept the trust and repeat.`);
