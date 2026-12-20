@@ -10,6 +10,7 @@
 5. [Task List](#task-list)
 6. [Team Task Escalation Marker](#team-task-escalation-marker)
 7. [Provider Session Slots and the Pool Hold](#provider-session-slots-and-the-pool-hold)
+8. [Sandbox Provider API](#sandbox-provider-api)
 
 ---
 
@@ -535,3 +536,57 @@ starts), `provider-task.cjs` (read-only start check); operator documentation in
 - Markers of dead holders, of holders past the age limit that name no identity, and of holders whose start names another life of their pid are cleaned up by the next taker: every marker is validated on its own freshly read content at cleanup time, so the pool unlocks itself after a holder that died without its release, and the live set a taker reads back is scanned after that cleanup, so a marker published while the taker read the directory refuses it instead of being missed.
 - A marker or a slot file may name the start identity of its process (field 22 of `/proc/<pid>/stat` on Linux, the start time `ps` reports on macOS, the .NET start time ticks on Windows; null where no identity is readable): it stands until an identity read at the named pid names another start, so a recycled pid neither keeps a dead pause in force nor inherits the exemption of its previous life, and a slot of a recycled pid frees the capacity again. An identity the reader cannot read back (a probe that fails or times out, a procfs that hides the pid) proves nothing: the record is then judged by the pid alone, so a failed probe never deletes the marker of a live holder or frees the slot of a live session. A scan reads the identities of all records it judges with one probe of the platform (`startIdentities`), so the critical section under the slot lock stays within a few probe timeouts however many slots stand. Records without the field, from an older writer or a host where no identity is readable, are judged by the pid alone, and only they by the slot age limit: a record that names the start of its owner stands as long as the owner lives in that life, however old it is, so a pause held for weeks (the weekly pause the guard extends at successive resets) does not age out under a holder that keeps running.
 - The holder command (`provider-slot-hold`) is in the default blocked commands of the worker Bash guard (`guard.blockedCommands`), so a worker cannot run the holder and keep the pool blocked with a live stdin.
+
+---
+
+## Sandbox Provider API
+
+Provider-neutral sandbox snapshot/fork SPI (`src/features/sandbox/spi.ts`) and the `local_worktree` provider (`src/features/sandbox/local-worktree.ts`). The `omc sandbox` CLI and its `OMC_SANDBOX=1` switch are documented in [REFERENCE.md](./REFERENCE.md#omc-sandbox).
+
+### Types
+
+- `SandboxProviderId`: `'local_worktree'`.
+- `FidelityTier` and `FIDELITY_TIERS`, least to most faithful: `filesystem_only`, `filesystem_and_env`, `process_tree_quiesced`, `microvm_memory_exact`.
+- `SandboxHandle`: `{ sandbox_id, provider_id }`.
+- `SandboxSnapshotDescriptor`: `snapshot_id`, `parent_sandbox_id`, `fidelity_tier`, `rootfs_digest`, `byte_size`.
+- `SandboxBranchHandle`: `branch_isolation_id`, `snapshot_id`, `provider_id`, `location`, `egress_policy_id` (null when the provider enforces no egress policy), `achieved_fidelity`.
+- `SnapshotRequest`: `{ target_tier }`.
+- `SandboxListing`: `{ snapshots, branches }`.
+- `SandboxError`: an `Error` with a stable `code` in `snapshot_not_found`, `snapshot_ambiguous`, `fidelity_unavailable`, `git_failed`, `registry_invalid`, `unsafe_branch_location`. The message is for people; the code is for callers and tests.
+
+### Provider contract
+
+- `SandboxProvider.snapshot(handle, request)`: captures the working tree as a snapshot descriptor. `assertSnapshotRequest` rejects a `target_tier` above the provider's `peakTier` with `fidelity_unavailable`.
+- `SandboxProvider.fork(snapshotId)`: creates a branch from a snapshot by short id or native-ref prefix. An unknown id throws `snapshot_not_found`; a prefix matching more than one snapshot throws `snapshot_ambiguous`.
+- `SandboxProvider.destroy(branchIsolationId)`: removes a branch and drops its hold on the snapshot. Returns false when no such branch exists.
+- `SandboxProvider.release(snapshotId)`: drops the parent's hold on a snapshot. Returns false when the snapshot is unknown or the parent does not hold it. The snapshot and its provider copy go once no holder remains.
+- `SandboxProvider.list()`: returns the snapshots and branches of the provider.
+- `isTierAchievable(requested, peak)`: whether a provider whose most faithful tier is `peak` reaches `requested` (tiers are ordered as in `FIDELITY_TIERS`).
+
+### `local_worktree` provider
+
+- `createLocalWorktreeProvider(cwd)`: builds the provider for the repository at `cwd`; throws `git_failed` outside a git repository. Use `LOCAL_WORKTREE_HANDLE` as the parent handle.
+- A snapshot is an OMC checkpoint (`createCheckpoint`): a git shadow commit under `refs/omc/checkpoints/` holding tracked, modified, and untracked non-ignored files. The sandbox's own paths `.omc/sandboxes/` and `.omc/state/sandbox/` are left out, so a fork never restores them into a branch.
+- A branch is a detached git worktree under `.omc/sandboxes/<branch_isolation_id>`. Filesystem only (`peakTier: 'filesystem_only'`): no process state is captured and no egress policy is enforced.
+- Snapshots are held by holder tokens: `PARENT_HOLDER` (`'parent'`) while the parent holds the snapshot and `branchHolder(branchIsolationId)` while a branch lives. A snapshot record and its shadow ref are removed only when the last holder is dropped.
+- `destroy` refuses with `unsafe_branch_location` when the registry records a branch location outside `.omc/sandboxes/`; registry branch locations are never trusted without that check.
+
+### Registry
+
+- `registryPathFor(root)`: `.omc/state/sandbox/registry-<key>.json`, where `key` is the first 16 hex characters of the SHA-256 of the repository root. Sub-repositories sharing a workspace `.omc/` thus keep separate registries.
+- `readRegistry(path)` / `writeRegistry(path, registry)`: reads and atomically rewrites the whole file. A damaged JSON file or one missing fields the provider reads throws `registry_invalid`; the snapshot descriptor, holder list, and branch fields are all validated on read.
+- `findSnapshot(registry, id)`, `dropHolder(registry, ref, holder)`, `listProvider(registry, providerId)`: pure helpers for lookup, holder dropping, and filtering a registry to one provider.
+- Read-modify-write updates run under the registry file lock (`withFileLockSync(lockPathFor(registryPath))`), so concurrent sandbox commands do not lose updates.
+
+### Usage Example
+
+```typescript
+import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from './src/features/sandbox/local-worktree.js';
+
+const provider = createLocalWorktreeProvider(process.cwd());
+const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+const branch = provider.fork(snapshot.snapshot_id);
+
+provider.destroy(branch.branch_isolation_id);
+provider.release(snapshot.snapshot_id);
+```

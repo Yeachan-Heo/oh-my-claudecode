@@ -214,6 +214,18 @@ describe('local_worktree sandbox provider', () => {
 
     writeFileSync(registryPath, JSON.stringify({ snapshots: { abc: { holders: 'parent' } }, branches: {} }));
     expect(codeOf(() => provider.list())).toBe('registry_invalid');
+
+    // A descriptor without its required fields must fail validation instead of crashing findSnapshot.
+    const ref = 'abcd1111' + '0'.repeat(32);
+    writeFileSync(
+      registryPath,
+      JSON.stringify({
+        snapshots: { [ref]: { provider_id: 'local_worktree', native_ref: ref, descriptor: {}, holders: ['parent'] } },
+        branches: {},
+      }),
+    );
+    expect(codeOf(() => provider.fork('ffff'))).toBe('registry_invalid');
+    expect(codeOf(() => provider.release('ffff'))).toBe('registry_invalid');
   });
 
   it('reports git_failed outside a git repository', () => {

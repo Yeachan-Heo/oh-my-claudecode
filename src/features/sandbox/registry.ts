@@ -10,6 +10,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { dirname } from 'path';
 import {
+  FIDELITY_TIERS,
   SandboxError,
   type FidelityTier,
   type SandboxListing,
@@ -49,13 +50,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isFidelityTier(value: unknown): value is FidelityTier {
+  return typeof value === 'string' && (FIDELITY_TIERS as readonly string[]).includes(value);
+}
+
+function isSnapshotDescriptor(value: unknown): value is SandboxSnapshotDescriptor {
+  return (
+    isRecord(value) &&
+    typeof value.snapshot_id === 'string' &&
+    typeof value.parent_sandbox_id === 'string' &&
+    isFidelityTier(value.fidelity_tier) &&
+    typeof value.rootfs_digest === 'string' &&
+    typeof value.byte_size === 'number' &&
+    Number.isFinite(value.byte_size)
+  );
+}
+
 /** Checks the fields the provider reads, so a damaged file fails with a clear error instead of a crash later. */
 function isRegistryShape(value: unknown): value is SandboxRegistry {
   if (!isRecord(value) || !isRecord(value.snapshots) || !isRecord(value.branches)) return false;
   const snapshotsValid = Object.values(value.snapshots).every(
     (record) =>
       isRecord(record) &&
-      isRecord(record.descriptor) &&
+      typeof record.provider_id === 'string' &&
+      typeof record.native_ref === 'string' &&
+      isSnapshotDescriptor(record.descriptor) &&
       Array.isArray(record.holders) &&
       record.holders.every((holder) => typeof holder === 'string'),
   );
@@ -66,7 +85,9 @@ function isRegistryShape(value: unknown): value is SandboxRegistry {
       typeof branch.provider_id === 'string' &&
       typeof branch.snapshot_id === 'string' &&
       typeof branch.snapshot_ref === 'string' &&
-      typeof branch.location === 'string',
+      typeof branch.location === 'string' &&
+      (branch.egress_policy_id === null || typeof branch.egress_policy_id === 'string') &&
+      isFidelityTier(branch.achieved_fidelity),
   );
   return snapshotsValid && branchesValid;
 }
