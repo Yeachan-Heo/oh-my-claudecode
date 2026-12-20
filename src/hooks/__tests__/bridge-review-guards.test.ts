@@ -53,6 +53,10 @@ describe('team-worker Bash guard cannot be bypassed by quoting or bare tmux', ()
     "t''mux split-window -h",
     'echo ok; tmux new-session -d',
     'omc "team" 3:executor "do work"',
+    `bash -c "'omc' team 2:codex --task x"`,
+    `sh -c '"tmux" kill-server'`,
+    `echo "$(t''mux new)"`,
+    `eval "'omc' team 3:executor"`,
   ])('blocks %s', async (command) => {
     const result = await processHook('pre-tool-use', {
       toolName: 'Bash',
@@ -152,6 +156,17 @@ describe('explicit workflow slash prompts seed state only when the mode survives
     expect(readSlot(sessionId).autopilot).toBeUndefined();
     expect((await readAutopilotState(tempDir, sessionId))?.active).not.toBe(true);
   });
+
+  it('does not arm ralph for an explicit slash redirected by the ralplan gate', async () => {
+    const sessionId = 'slash-ralph-gate-session';
+    await processHook('keyword-detector', {
+      sessionId,
+      prompt: '/ralph build a dashboard',
+      directory: tempDir,
+    });
+
+    expect(readSlot(sessionId).ralph).toBeUndefined();
+  });
 });
 
 describe('mission cleanup removes only the session own missions', () => {
@@ -161,7 +176,7 @@ describe('mission cleanup removes only the session own missions', () => {
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'bridge-review-mission-'));
     execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
-    process.env = { ...originalEnv, OMC_TEST_BOOT_ID: 'new-boot' };
+    process.env = { ...originalEnv, OMC_TEST_BOOT_ID: 'new-boot', OMC_NOTIFY: '0' };
   });
 
   afterEach(() => {
@@ -238,6 +253,8 @@ describe('Agent tool calls get the same delegation guards as Task', () => {
     });
 
     expect(result.continue).toBe(false);
+    expect(result.reason).toContain('Background process limit reached (5/5)');
+    expect(mockedGetRunningTaskCount).toHaveBeenCalledWith(expect.any(String), 'agent-limit-session');
   });
 });
 
@@ -291,7 +308,7 @@ describe('SessionStart budget keeps the closing untrusted-content delimiter', ()
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'bridge-review-budget-'));
     execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
-    process.env = { ...originalEnv };
+    process.env = { ...originalEnv, OMC_NOTIFY: '0' };
     delete process.env.OMX_TEAM_WORKER;
     delete process.env.OMC_TEAM_WORKER;
     delete process.env.OMC_SESSION_START_CONTEXT_BUDGET;
@@ -303,6 +320,7 @@ describe('SessionStart budget keeps the closing untrusted-content delimiter', ()
   });
 
   it('keeps the untrusted AGENTS.md closer and the session-restore tag when the budget cuts it', async () => {
+    process.env.OMC_SESSION_START_CONTEXT_BUDGET = '3000';
     writeFileSync(join(tempDir, 'AGENTS.md'), `# Project\n${'a'.repeat(8000)}\n`);
 
     const result = await processHook('session-start', {
@@ -311,6 +329,8 @@ describe('SessionStart budget keeps the closing untrusted-content delimiter', ()
     });
 
     const message = result.message ?? '';
+    expect(message.length).toBeLessThanOrEqual(3000);
+    expect(message).toContain('truncated to preserve SessionStart context budget');
     expect(message).toContain('[ROOT AGENTS.md LOADED]');
     expect(message).toContain('--- END UNTRUSTED FILE CONTENT ---');
     expect(message).toContain('</session-restore>');
@@ -325,7 +345,7 @@ describe('AskUserQuestion tolerates null question and option entries', () => {
     tempDir = mkdtempSync(join(tmpdir(), 'bridge-review-askuser-'));
     // A git root keeps worktree resolution quiet, so the console.error spy only sees hook failures.
     execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
-    process.env = { ...originalEnv };
+    process.env = { ...originalEnv, OMC_NOTIFY: '0' };
     delete process.env.OMX_TEAM_WORKER;
     delete process.env.OMC_TEAM_WORKER;
   });
