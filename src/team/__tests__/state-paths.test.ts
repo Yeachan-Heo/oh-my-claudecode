@@ -41,6 +41,8 @@ describe('canonicalTeamStatePath with a symlinked cwd', () => {
       mkdirSync(real);
       writeFileSync(join(real, '.omc-workspace'), '');
       symlinkSync(real, link);
+      // Red: an inherited OMC_STATE_DIR (developer or CI shell) must not change the result.
+      process.env.OMC_STATE_DIR = join(base, 'centralized');
       const rawRoot = teamStateRoot(link, 'demo');
       expect(canonicalTeamStatePath(link, rawRoot)).toBe(canonicalTeamStateRoot(link, 'demo'));
       expect(() => assertTeamStatePathSafeSync(link, rawRoot)).not.toThrow();
