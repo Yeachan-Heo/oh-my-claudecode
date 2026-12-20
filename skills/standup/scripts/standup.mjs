@@ -85,6 +85,7 @@ function run(file, args) {
       cwd: process.cwd(),
       stdio: ["ignore", "pipe", "ignore"],
       encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
     });
   } catch {
     return null;

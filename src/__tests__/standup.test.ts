@@ -294,6 +294,20 @@ describe('standup skill: worktrees and prs', () => {
     expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
   });
 
+  posixIt('--since reads large status output instead of dropping activity at the default buffer limit', () => {
+    const { repo, wtA } = makeWorktreeRepo();
+    const suffix = 'x'.repeat(200);
+    for (let i = 0; i < 5_000; i++) {
+      writeFileSync(join(wtA, `f${String(i).padStart(5, '0')}${suffix}`), '');
+    }
+
+    const result = standup(repo, ['worktrees', '--since', '1h', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{ branch: string }>;
+    expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
+  }, 30_000);
+
   posixIt('--since handles cyclic untracked symlinks without recursing forever', () => {
     const { repo, wtA } = makeWorktreeRepo();
     symlinkSync('.', join(wtA, 'a'));
