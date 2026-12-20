@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChildProcess, spawn } from 'child_process';
 import * as fs from 'fs';
+import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 
@@ -8,6 +9,7 @@ import { ensureBridge, killBridgeWithEscalation, spawnBridgeServer } from '../br
 import {
   getBridgeMetaPath,
   getBridgePortPath,
+  getBridgeSocketPath,
   getRuntimeDir,
   getSessionDir,
 } from '../paths.js';
@@ -118,6 +120,65 @@ describe('bridge-manager hardening', () => {
     await killWithSocketPath(sessionId, `${sessionDir}/../../victim.txt`);
 
     expect(fs.existsSync(victim)).toBe(true);
+  });
+
+  it('accepts tcp: metadata only on the TCP fallback and only for the port the port file holds', async () => {
+    const sessionId = 'tcp-accept-session';
+    fs.mkdirSync(getSessionDir(sessionId), { recursive: true });
+    const meta: BridgeMeta = {
+      pid: startLiveChild(),
+      socketPath: 'tcp:9999',
+      startedAt: new Date().toISOString(),
+      sessionId,
+      pythonEnv: { pythonPath: 'python3', type: 'venv' },
+    };
+    fs.writeFileSync(getBridgeMetaPath(sessionId), JSON.stringify(meta), 'utf-8');
+
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      // The TCP fallback flag is read when the module loads, so load a copy that runs as win32.
+      vi.resetModules();
+      const tcpBridge = await import('../bridge-manager.js');
+
+      fs.writeFileSync(getBridgePortPath(sessionId), '9999', 'utf-8');
+      await expect(tcpBridge.ensureBridge(sessionId)).resolves.toMatchObject({ socketPath: 'tcp:9999', pid: meta.pid });
+
+      // A port file that holds another port does not confirm this bridge: the orphan is killed and the respawn fails.
+      fs.writeFileSync(getBridgePortPath(sessionId), '9998', 'utf-8');
+      process.env.OMC_BRIDGE_SCRIPT = path.join(tmpRuntimeRoot, 'missing', 'gyoshu_bridge.py');
+      await expect(tcpBridge.ensureBridge(sessionId)).rejects.toThrow(/OMC_BRIDGE_SCRIPT file not found/);
+    } finally {
+      if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+      vi.resetModules();
+    }
+  });
+
+  it('removes the session own socket on kill', async () => {
+    const sessionId = 'own-socket-session';
+    fs.mkdirSync(getSessionDir(sessionId), { recursive: true });
+    const ownSocket = getBridgeSocketPath(sessionId);
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(ownSocket, () => resolve()));
+    try {
+      await killWithSocketPath(sessionId, ownSocket);
+
+      expect(fs.existsSync(ownSocket)).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(ownSocket, { force: true });
+    }
+  });
+
+  it('leaves a regular file at the session own socket path alone on kill', async () => {
+    const sessionId = 'own-regular-file-session';
+    fs.mkdirSync(getSessionDir(sessionId), { recursive: true });
+    const ownSocket = getBridgeSocketPath(sessionId);
+    fs.writeFileSync(ownSocket, 'keep me', 'utf-8');
+
+    await killWithSocketPath(sessionId, ownSocket);
+
+    expect(fs.existsSync(ownSocket)).toBe(true);
   });
 
   it.skipIf(process.platform === 'win32')(
