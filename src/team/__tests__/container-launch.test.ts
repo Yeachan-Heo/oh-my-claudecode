@@ -171,6 +171,16 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(descriptor.args).not.toContain('sekret123');
     });
 
+    it('forwards the worker identity by name, never with a value in argv', () => {
+      const env = { ...process.env, ...CONTAINER_ENV, OMC_TEAM_WORKER: 't1/worker-1' };
+      const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
+      const flag = descriptor.args.indexOf('OMC_TEAM_WORKER');
+      expect(flag).toBeGreaterThan(0);
+      expect(descriptor.args[flag - 1]).toBe('-e');
+      expect(flag).toBeLessThan(descriptor.args.indexOf('img:1'));
+      expect(descriptor.args.join('\n')).not.toContain('t1/worker-1');
+    });
+
     it('writes the git directory read-write at the same path so workers can commit', () => {
       const repo = join(ROOT, 'repo');
       mkdirSync(repo, { recursive: true });
