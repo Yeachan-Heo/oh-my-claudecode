@@ -62,6 +62,20 @@ export function recordSkillInvoked(directory, sessionId, skillName) {
     });
 }
 /**
+ * Record a failed tool call (tool_error event). errorClass comes from scripts/lib/tool-error-class.mjs,
+ * shellClass is the shell-checks subclass of a Bash or PowerShell error, when there is one.
+ */
+export function recordToolError(directory, sessionId, tool, errorClass, errorExcerpt, shellClass) {
+    appendReplayEvent(directory, sessionId, {
+        agent: 'system',
+        event: 'tool_error',
+        tool,
+        error_class: errorClass,
+        error_excerpt: errorExcerpt,
+        shell_class: shellClass,
+    });
+}
+/**
  * Record a mode change event
  */
 export function recordModeChange(directory, sessionId, fromMode, toMode) {
