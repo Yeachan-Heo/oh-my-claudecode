@@ -5,6 +5,7 @@
  * Handles server lifecycle, message buffering, and request/response matching.
  */
 
+import { AsyncLocalStorage } from 'async_hooks';
 import { spawn, ChildProcess } from 'child_process';
 import { readFileSync, existsSync, realpathSync } from 'fs';
 import { basename, resolve, dirname, parse, join } from 'path';
@@ -279,6 +280,8 @@ export class LspClient {
   private openTexts = new Map<string, string>();
   private documentOpenPromises = new Map<string, Promise<void>>();
   private documentOperationTails = new Map<string, Promise<void>>();
+  // Document keys whose queue slot the current async operation holds (see queueDocumentOperation).
+  private heldDocumentKeys = new AsyncLocalStorage<ReadonlySet<string>>();
   private documentQueueCancellation = createCancellationSignal();
   private diagnostics = new Map<string, Diagnostic[]>();
   private diagnosticWaiters = new Map<string, Array<(error?: Error) => void>>();
@@ -312,6 +315,7 @@ export class LspClient {
     this.documentQueueCancellation = createCancellationSignal();
     this.buffer = Buffer.alloc(0);
     this.openDocuments.clear();
+    this.openTexts.clear();
     this.persistentDocuments.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
@@ -435,6 +439,7 @@ export class LspClient {
     }
     this.cancelDiagnosticWaiters(error);
     this.openDocuments.clear();
+    this.openTexts.clear();
     this.persistentDocuments.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
@@ -485,6 +490,7 @@ export class LspClient {
         this.initialized = false;
         this.rejectPendingRequests(new Error('Client disconnected'));
         this.openDocuments.clear();
+        this.openTexts.clear();
         this.persistentDocuments.clear();
         this.documentOpenPromises.clear();
         this.documentOperationTails.clear();
@@ -526,6 +532,7 @@ export class LspClient {
     }
     this.initialized = false;
     this.openDocuments.clear();
+    this.openTexts.clear();
     this.persistentDocuments.clear();
     this.documentOpenPromises.clear();
     this.documentOperationTails.clear();
@@ -1000,6 +1007,13 @@ export class LspClient {
   }
 
   private async queueDocumentOperation<T>(key: string, operation: () => Promise<T>): Promise<T> {
+    // An operation on this document may call back into it (hover runs openDocument). That call already holds the
+    // queue slot through the outer operation, so waiting for the slot would wait for the caller: run it now.
+    const heldKeys = this.heldDocumentKeys.getStore();
+    if (heldKeys?.has(key)) {
+      this.throwIfTerminal();
+      return operation();
+    }
     const connectionGeneration = this.connectionGeneration;
     const cancellation = this.documentQueueCancellation.promise;
     const previous = this.documentOperationTails.get(key) ?? Promise.resolve();
@@ -1020,7 +1034,7 @@ export class LspClient {
         throw this.terminalError ?? new Error('LSP connection was replaced');
       }
       this.throwIfTerminal();
-      return await operation();
+      return await this.heldDocumentKeys.run(new Set(heldKeys).add(key), operation);
     } finally {
       release();
       if (this.documentOperationTails.get(key) === tail) {
@@ -1404,9 +1418,17 @@ export class LspClientManager {
     process.on('exit', forceKillAll);
 
     // For signals, force-kill LSP servers but do NOT call process.exit()
-    // to allow other signal handlers (e.g., Python bridge cleanup) to run
+    // to allow other signal handlers (e.g., Python bridge cleanup) to run.
+    // When no other listener is left, re-send the signal so the default action ends the process.
     for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
-      process.on(sig, forceKillAll);
+      const onSignal = () => {
+        forceKillAll();
+        process.off(sig, onSignal);
+        if (process.listenerCount(sig) === 0) {
+          process.kill(process.pid, sig);
+        }
+      };
+      process.on(sig, onSignal);
     }
   }
 
