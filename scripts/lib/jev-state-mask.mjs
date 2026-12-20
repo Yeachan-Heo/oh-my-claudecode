@@ -489,12 +489,15 @@ function lexShell(text) {
     let depth = 1;
     let j = open + 1;
     const cases = [];
-    const pendingHeredocs = [];
+    // Pending heredocs belong to the shell parsing level that opened them: a newline inside a nested
+    // substitution consumes only that level's heredocs, not the outer command's.
+    const pendingHeredocs = [[]];
+    const currentHeredocs = () => pendingHeredocs[pendingHeredocs.length - 1];
     let commandStart = true;
     let atWordStart = true;
     const consumeHeredocs = (at, serialized) => {
       let k = at;
-      for (const { delim, stripTabs, quoted } of pendingHeredocs) {
+      for (const { delim, stripTabs, quoted } of currentHeredocs()) {
         while (k < end) {
           let line = '';
           for (;;) {
@@ -517,7 +520,7 @@ function lexShell(text) {
           if ((stripTabs ? line.replace(/^\t+/, '') : line) === delim) break;
         }
       }
-      pendingHeredocs.length = 0;
+      currentHeredocs().length = 0;
       return k;
     };
     const skipArithmetic = (start, nesting) => {
@@ -660,7 +663,7 @@ function lexShell(text) {
         if (text[j + 1] === 'n' || text[j + 1] === 'r') {
           commandStart = true;
           atWordStart = true;
-          j = pendingHeredocs.length > 0 ? consumeHeredocs(j + 2, true) : j + 2;
+          j = currentHeredocs().length > 0 ? consumeHeredocs(j + 2, true) : j + 2;
           continue;
         }
         if (text[j + 1] !== '\n' && text[j + 1] !== '\r') {
@@ -673,7 +676,7 @@ function lexShell(text) {
       if (/\s/.test(c)) {
         if (c === '\n' || c === '\r') {
           commandStart = true;
-          if (pendingHeredocs.length > 0) {
+          if (currentHeredocs().length > 0) {
             atWordStart = true;
             j = consumeHeredocs(j + 1, false);
             continue;
@@ -715,7 +718,7 @@ function lexShell(text) {
         while (j < end && text[j] !== '\n' && text[j] !== '\r' && !(text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r'))) j++;
         const serializedNewline = j < end && text[j] === '\\';
         if (j < end) j += serializedNewline ? 2 : 1;
-        if (pendingHeredocs.length > 0) j = consumeHeredocs(j, serializedNewline);
+        if (currentHeredocs().length > 0) j = consumeHeredocs(j, serializedNewline);
         commandStart = true;
         atWordStart = true;
         continue;
@@ -887,23 +890,36 @@ function lexShell(text) {
           }
         }
         if (hasDelim) {
-          pendingHeredocs.push({ delim, stripTabs, quoted });
+          currentHeredocs().push({ delim, stripTabs, quoted });
           j = k;
           atWordStart = false;
           continue;
         }
       }
-      if (/[A-Za-z_]/.test(c) && (j === open + 1 || /[\s;&|(){}<>]/.test(text[j - 1]))) {
+      if (cases.length > 0) {
+        const top = cases[cases.length - 1];
+        if (top.state === 'pattern' && top.depth === depth && top.patternStart && !/\s/.test(c) && c !== '(') top.patternStart = false;
+      }
+      if (/[A-Za-z_]/.test(c) && (j === open + 1 || /[\s;&|()<>]/.test(text[j - 1]))) {
         let k = j + 1;
         while (k < end && /[A-Za-z0-9_]/.test(text[k])) k++;
+        if (k < end && !/[\s;&|()<>]/.test(text[k])) {
+          // The run is only part of a shell word (`case-helper`, `in-x`): consume it as an ordinary word.
+          commandStart = false;
+          atWordStart = false;
+          j = k;
+          continue;
+        }
         const token = text.slice(j, k);
         if (cases.length > 0) {
           const top = cases[cases.length - 1];
-          if (top.state === 'start' && token === 'in') top.state = 'pattern';
-          else if (token === 'esac' && (top.state === 'pattern' || (top.state === 'body' && commandStart))) cases.pop();
+          if (top.state === 'start' && token === 'in') {
+            top.state = 'pattern';
+            top.patternStart = true;
+          } else if (token === 'esac' && (top.state === 'pattern' || (top.state === 'body' && commandStart))) cases.pop();
         }
         const wasCommandStart = commandStart;
-        if (token === 'case' && wasCommandStart) cases.push({ state: 'start', depth });
+        if (token === 'case' && wasCommandStart) cases.push({ state: 'start', depth, patternStart: false });
         commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until)$/.test(token);
         if (cases.length > 0 && cases[cases.length - 1].state === 'pattern') commandStart = false;
         atWordStart = false;
@@ -917,14 +933,29 @@ function lexShell(text) {
         j++;
         continue;
       }
+      if (cases.length > 0 && cases[cases.length - 1].state === 'pattern' && c === '(' && depth === cases[cases.length - 1].depth && cases[cases.length - 1].patternStart) {
+        cases[cases.length - 1].patternStart = false;
+        commandStart = false;
+        atWordStart = false;
+        j++;
+        continue;
+      }
       if ((c === ';' && (text[j + 1] === ';' || text[j + 1] === '&')) && cases.length > 0 && cases[cases.length - 1].state === 'body') {
         cases[cases.length - 1].state = 'pattern';
+        cases[cases.length - 1].patternStart = true;
         atWordStart = true;
         j += 2;
         continue;
       }
+      if (c === '{' && commandStart && (j + 1 >= end || /[\s;&|(){}<>]/.test(text[j + 1]))) {
+        // A standalone `{` opens a brace group: the next word is still in command position.
+        atWordStart = false;
+        j++;
+        continue;
+      }
       if (c === '(' || (c === '$' && text[j + 1] === '(')) {
         depth++;
+        pendingHeredocs.push([]);
         commandStart = true;
         atWordStart = true;
         j += c === '$' ? 2 : 1;
@@ -932,6 +963,7 @@ function lexShell(text) {
       }
       if (c === ')') {
         depth--;
+        if (pendingHeredocs.length > 1) pendingHeredocs.pop();
         if (depth === 0) return j;
         commandStart = true;
         atWordStart = true;

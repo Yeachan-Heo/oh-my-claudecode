@@ -398,6 +398,33 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('does not recognize a reserved word that is only part of a shell word', () => {
+    const input = `bash -c 'curl $(case-helper x in; printf https://example.com) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('isolates pending heredocs between nested command substitutions', () => {
+    const input = [
+      `bash -c 'curl $(cat <<A $(cat <<B`,
+      'B',
+      ')',
+      'https://example.com/',
+      'A',
+      `) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps command position after a brace-group opener', () => {
+    const input = `bash -c 'command $({ case x in x) :;; esac; }; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('recognizes optional opening parentheses in case patterns', () => {
+    const input = `bash -c 'command $(case x in (x) echo esac >&2;; y) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('keeps literal backslash-n in multiline heredoc delimiters and bodies', () => {
     const slash = String.fromCharCode(92);
     const input = [
