@@ -204,7 +204,9 @@ const RALPH_GATE_BYPASS_PREFIXES = ['force:', '!'];
 const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\b[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx|vue|svelte|rb|c|cpp|h|css|scss|html|json|yaml|yml|toml)\b/,
   /(?:src|lib|test|spec|app|pages|components|hooks|utils|services|api|dist|build|scripts)\/\w+/,
-  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+\w{2,}/i,
+  // The declaration word counts only before an identifier-shaped token (snake_case or with a digit); "let me" or
+  // "type the summary" are prose. A camelCase name is caught by the camelCase signal below.
+  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?=\w*[_\d])\w{2,}/i,
   /\b[a-z]+(?:[A-Z][a-z]+)+\b/,
   /\b[A-Z][a-z]+(?:[A-Z][a-z0-9]*)+\b/,
   /\b[a-z]+(?:_[a-z]+)+\b/,
@@ -283,7 +285,8 @@ function isAntiSlopCleanupRequest(text) {
 
 // Skills that edit code; never auto-routed when the prompt forbids implementation.
 const CODE_EDITING_SKILLS = new Set(['ai-slop-cleaner', 'autopilot', 'ralph', 'ultragoal', 'tdd']);
-const NO_IMPLEMENT_PATTERN = /\b(?:do\s+not|don'?t|never|without)\s+(?:begin\s+|start\s+)?implement(?:ing|ation)?\b|\bno\s+(?:code\s+)?(?:changes|edits)\b|\bread[\s-]only\s+(?:review|audit|investigation)\b/i;
+// The apostrophe in "don't" may be typographic (U+2019, U+02BC) and the hyphen in "read-only" a Unicode dash (U+2010, U+2011).
+const NO_IMPLEMENT_PATTERN = /\b(?:do\s+not|don['\u2019\u02BC]?t|never|without)\s+(?:begin\s+|start\s+)?implement(?:ing|ation)?\b|\bno\s+(?:code\s+)?(?:changes|edits)\b|\bread[\s\-\u2010\u2011]only\s+(?:review|audit|investigation)\b/i;
 
 /** Review-outcome labels that appear together in seeded review instruction text. */
 const REVIEW_SEED_OUTCOME_RES = [
@@ -351,6 +354,9 @@ const ROLE_BOUNDARY_PATTERN =
 const SKILL_TRANSCRIPT_LINE_PATTERN =
   /^\s*Skill:\s+oh-my-(?:claudecode|codex):/i;
 const USER_REQUEST_LINE_PATTERN = /^\s*User request(?:\s*\([^)]*\))?:\s*$/i;
+// The template footer after a pasted request, and a typed emergency stop that ends a pasted block.
+const MAGIC_KEYWORD_FOOTER_PATTERN = /^IMPORTANT: (?:Start the \S.* workflow immediately\.|Complete ALL skills listed above in order\.)/;
+const MAGIC_BLOCK_STOP_LINE_PATTERN = /^(?:cancelomc|stopomc)[.!]?$/i;
 const SHELL_TRANSCRIPT_LINE_PATTERN = /^\s*[$%❯]\s+/;
 const GIT_DIFF_START_PATTERNS = [
   /^diff\s+--git\s+a\//,
@@ -376,10 +382,24 @@ function stripPastedCommandPayloads(text) {
   let insideMagicKeywordBlock = false;
   let magicBlockSawUserRequest = false;
   let magicBlockSawRequestPayload = false;
+  let magicBlockPayloadEnded = false;
   let previousLineWasUserRequest = false;
 
   for (const line of lines) {
     const trimmed = line.trim();
+
+    // A typed emergency stop, or the first text line after the payload's blank line, ends the pasted block.
+    // The template footer closes it silently; any other line is the user's own and stays visible.
+    if (insideMagicKeywordBlock && trimmed && (magicBlockPayloadEnded || MAGIC_BLOCK_STOP_LINE_PATTERN.test(trimmed))) {
+      const isTemplateFooter = magicBlockPayloadEnded && MAGIC_KEYWORD_FOOTER_PATTERN.test(trimmed);
+      insideMagicKeywordBlock = false;
+      magicBlockSawUserRequest = false;
+      magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
+      if (isTemplateFooter) {
+        continue;
+      }
+    }
 
     if (insideMagicKeywordBlock) {
       if (ROLE_BOUNDARY_PATTERN.test(trimmed)) {
@@ -403,9 +423,7 @@ function stripPastedCommandPayloads(text) {
         }
 
         if (magicBlockSawRequestPayload) {
-          insideMagicKeywordBlock = false;
-          magicBlockSawUserRequest = false;
-          magicBlockSawRequestPayload = false;
+          magicBlockPayloadEnded = true;
           sanitized.push(line);
           continue;
         }
@@ -418,6 +436,7 @@ function stripPastedCommandPayloads(text) {
       insideMagicKeywordBlock = true;
       magicBlockSawUserRequest = false;
       magicBlockSawRequestPayload = false;
+      magicBlockPayloadEnded = false;
       continue;
     }
 
@@ -1012,6 +1031,22 @@ function isInformationalKeywordContext(text, position, keywordLength, keywordTex
   return hasInformationalIntent;
 }
 
+// A keyword in a question asks about the mode; it does not start it. The question is the keyword's clause ending in "?"
+// or a sentence that opens with "should I", "how do I" or "do I". "can/could/would/will you ..." is a request, as in the
+// autopilot grammar, and an explicit slash or "force:" prefix still counts.
+const KEYWORD_QUESTION_START = /^\s*["'(*_`]*(?:should\s+i|how\s+do\s+i|do\s+i)\b/i;
+// "can you run ..." before the keyword in the same sentence, e.g. "but can you run ralph now ...".
+const KEYWORD_REQUEST_BEFORE = /\b(?:can|could|would|will)\s+you\s+(?:\S+\s+){0,3}$/i;
+function isQuestionAboutKeyword(text, position, keywordLength) {
+  const { start, end } = getLineBounds(text, position);
+  const head = text.slice(start, position);
+  if (/(?:^|[\s"'(])\/(?:oh-my-claudecode:)?$/i.test(head) || /\bforce:\s*$/i.test(head)) return false;
+  const sentenceHead = head.replace(/^.*[.!?]\s*/, '');
+  if (KEYWORD_REQUEST_BEFORE.test(sentenceHead)) return false;
+  const endsWithQuestion = /^[^.!?]*\?/.test(text.slice(position + keywordLength, end));
+  return endsWithQuestion || KEYWORD_QUESTION_START.test(sentenceHead);
+}
+
 function hasActionableKeyword(text, pattern) {
   // Strip system-generated echo blocks (persistent-mode/keyword-detector
   // outputs, Stop-hook wrappers) BEFORE searching for keywords. Otherwise
@@ -1032,6 +1067,10 @@ function hasActionableKeyword(text, pattern) {
     }
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1070,6 +1109,10 @@ function hasExplicitActionableKeyword(text, pattern) {
       continue;
     }
 
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
+      continue;
+    }
+
     if (!hasExplicitWorkflowInvocationContext(searchText, match.index, match[0].length, match[0])) {
       continue;
     }
@@ -1094,6 +1137,10 @@ function hasActionableRalphKeyword(text, pattern) {
     }
 
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
@@ -1344,6 +1391,10 @@ function hasActionableRalplanKeyword(text, pattern) {
     // match.index is relative to searchText — use searchText for all
     // downstream context lookups to keep indices aligned.
     if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+      continue;
+    }
+
+    if (isQuestionAboutKeyword(searchText, match.index, match[0].length)) {
       continue;
     }
 
