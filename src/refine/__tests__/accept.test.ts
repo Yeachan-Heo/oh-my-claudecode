@@ -190,6 +190,14 @@ describe('recording an assessment', () => {
 
   const ok = (score: number) => ({ provider: 'claude', ok: true as const, criteria: allScores(score), blockers: [] });
   const okPair = (score: number) => [ok(score), { ...ok(score), provider: 'codex' }];
+  // Scores of 3 and 4 alternate: above the baseline of 75, below the goal of 95, so a kept copy is not a target_met stop.
+  const mixed = () => ({
+    provider: 'claude',
+    ok: true as const,
+    criteria: names().map((name, index) => ({ id: name, score: index % 2 === 0 ? 4 : 3, evidence: 'e', reason: 'r' })),
+    blockers: [],
+  });
+  const mixedPair = () => [mixed(), { ...mixed(), provider: 'codex' }];
   const writeDraft = (name: string, text: string) => {
     const path = join(root, name);
     writeFileSync(path, text);
@@ -208,12 +216,12 @@ describe('recording an assessment', () => {
     const dir = initRun({ runsRoot: join(root, 'limit'), target: candidate, profile: 'plan', maxRounds: 2 }).dir;
     record({ runDir: dir, round: 0, candidatePath: candidate, assessment: { pairId: 'limit-0', sha256: sha(candidate), judges: okPair(3) }, guardsPassed: true });
     const first = writeDraft('limit-1.md', 'first\n');
-    record({ runDir: dir, round: 1, candidatePath: first, assessment: { pairId: 'limit-1', sha256: sha(first), judges: okPair(4) }, guardsPassed: true });
+    record({ runDir: dir, round: 1, candidatePath: first, assessment: { pairId: 'limit-1', sha256: sha(first), judges: mixedPair() }, guardsPassed: true });
     const second = writeDraft('limit-2.md', 'second\n');
     const incomplete: Assessment = {
       pairId: 'limit-2',
       sha256: sha(second),
-      judges: [ok(4), { provider: 'codex', ok: false, error: 'timeout' }],
+      judges: [mixed(), { provider: 'codex', ok: false, error: 'timeout' }],
     };
     record({ runDir: dir, round: 2, candidatePath: second, assessment: incomplete, guardsPassed: true });
     expect(loadRun(dir).stop?.reason).toBe('rounds');
@@ -230,7 +238,7 @@ describe('recording an assessment', () => {
 
   it('refuses a candidate until the original and the kept best are rescored after a correction', () => {
     const kept = writeDraft('kept.md', 'kept text\n');
-    record({ runDir, round: 1, candidatePath: kept, assessment: { pairId: 'kept-1', sha256: sha(kept), judges: okPair(4) }, guardsPassed: true });
+    record({ runDir, round: 1, candidatePath: kept, assessment: { pairId: 'kept-1', sha256: sha(kept), judges: mixedPair() }, guardsPassed: true });
     const current = loadRunRubric(runDir);
     correctRubric(runDir, {
       prevSha256: loadRun(runDir).rubricSha256,
@@ -240,12 +248,12 @@ describe('recording an assessment', () => {
     expect(loadRun(runDir).rescoreRequired).toEqual(['original', 'best']);
 
     const next = writeDraft('next.md', 'next draft\n');
-    const nextAssessment: Assessment = { pairId: 'next-2', sha256: sha(next), judges: okPair(4) };
+    const nextAssessment: Assessment = { pairId: 'next-2', sha256: sha(next), judges: mixedPair() };
     expect(() => record({ runDir, round: 2, candidatePath: next, assessment: nextAssessment, guardsPassed: true })).toThrow(/rescore first/);
 
     record({ runDir, round: 0, candidatePath: candidate, assessment: { pairId: 'orig-3', sha256: sha(candidate), judges: okPair(3) }, guardsPassed: true });
     expect(loadRun(runDir).rescoreRequired).toEqual(['best']);
-    const bestRow = record({ runDir, round: 1, kind: 'best', candidatePath: kept, assessment: { pairId: 'best-4', sha256: sha(kept), judges: okPair(4) }, guardsPassed: true });
+    const bestRow = record({ runDir, round: 1, kind: 'best', candidatePath: kept, assessment: { pairId: 'best-4', sha256: sha(kept), judges: mixedPair() }, guardsPassed: true });
     expect(bestRow.kind).toBe('best');
     expect(loadRun(runDir).rescoreRequired).toEqual([]);
     // A rescored best is a baseline, not a round: the round count stays at the one candidate that was tried.
