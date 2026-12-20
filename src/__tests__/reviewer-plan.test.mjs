@@ -293,6 +293,49 @@ describe('reviewer-plan domain evidence', () => {
   });
 });
 
+describe('reviewer-plan domain evidence stays below the CODEOWNERS weight', () => {
+  const HEAVY_EMAIL = 'heavy@example.test';
+  const heavyIdentityPath = join(tmp, 'heavy-identity.json');
+  writeFileSync(heavyIdentityPath, JSON.stringify({ [HEAVY_EMAIL]: 'heavy' }));
+  const heavyDomainFilesPath = join(tmp, 'heavy-domain-files.txt');
+  writeFileSync(heavyDomainFilesPath, 'src/slash/a.ts\n');
+
+  let repo;
+  beforeAll(() => {
+    // Heavy has 90 domain commits; alice owns src/auth/ in CODEOWNERS and nobody else has history there.
+    repo = join(tmp, 'domain-cap');
+    mkdirSync(join(repo, 'src', 'slash'), { recursive: true });
+    mkdirSync(join(repo, 'src', 'auth'), { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    const commitAs = (email, name, message, files) => {
+      const env = { ...process.env, GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email };
+      execFileSync('git', ['-C', repo, 'add', '--', ...files], { env });
+      execFileSync('git', ['-C', repo, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message], { env });
+    };
+    writeFileSync(join(repo, 'CODEOWNERS'), 'src/auth/ @alice\n');
+    writeFileSync(join(repo, 'src', 'auth', 'x.ts'), 'export const x = 1;\n');
+    commitAs('eve@example.test', 'Eve', 'add auth', ['CODEOWNERS', 'src/auth/x.ts']);
+    for (let i = 0; i < 90; i += 1) {
+      writeFileSync(join(repo, 'src', 'slash', 'a.ts'), `h${i}\n`);
+      commitAs(HEAVY_EMAIL, 'Heavy', `heavy ${i}`, ['src/slash/a.ts']);
+    }
+    gitIn(repo, ['checkout', '-q', '-b', 'feat']);
+    writeFileSync(join(repo, 'src', 'auth', 'x.ts'), 'export const x = 2;\n');
+    commitAs('eve@example.test', 'Eve', 'change auth', ['src/auth/x.ts']);
+  }, 60000);
+
+  it('a domain author with 90 commits does not outrank the CODEOWNERS owner', () => {
+    const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', '--domain-files', heavyDomainFilesPath, '--identity-map-json', heavyIdentityPath]);
+    expect(result.status).toBe(0);
+    const json = JSON.parse(result.stdout);
+    expect(json.candidates[0].login).toBe('alice');
+    expect(json.candidates[0].reasons).toEqual(['repository_codeowners_match']);
+    const heavy = json.candidates.find((candidate) => candidate.login === 'heavy');
+    expect(heavy.reasons).toEqual(['domain_history']);
+    expect(heavy.score).toBeLessThan(json.candidates[0].score);
+  });
+});
+
 // gh stub: a stateful script that logs each call and answers pr view, pr edit and pr comment
 // from a state file. GH_STUB_EDIT_STDERR makes pr edit fail with that stderr text.
 const GH_STUB = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';

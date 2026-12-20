@@ -18,9 +18,19 @@ describe('issue-create skill contract', () => {
   });
 
   it('asks the user to agree to the draft before gh issue create runs', () => {
-    const create = text.indexOf('gh issue create');
+    const create = text.lastIndexOf('gh issue create --title');
+    const gate = text.indexOf('**Show and wait.**');
     expect(create).toBeGreaterThan(0);
-    expect(text.slice(0, create)).toMatch(/agree|consent|approve/i);
+    expect(gate).toBeGreaterThan(0);
+    expect(text.slice(gate, create)).toMatch(/do not create it until the user agrees/);
+    expect(text).toContain('Never create an issue without the agreement');
+  });
+
+  it('passes the title and labels so the shell does not expand them', () => {
+    expect(text).toContain("<<'ISSUE_TITLE'");
+    expect(text).toContain('--title "$(cat "$title_file")"');
+    expect(text).not.toMatch(/--title "<agreed title>"/);
+    expect(text).toContain("--label '<label>'");
   });
 
   it('does not carry the gemini-cli maintainer-only label', () => {
