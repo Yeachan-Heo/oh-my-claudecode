@@ -60,7 +60,14 @@ export interface GuestJoinOptions {
   /** The name the guest shows in the meeting. */
   name: string;
   mic: 'on' | 'off';
+  /** How long the flow waits after the click for the join to settle. */
+  confirmTimeoutMs?: number;
 }
+
+const JOIN_CONFIRM_TIMEOUT_MS = 20_000;
+const JOIN_POLL_MS = 500;
+/** Polls in a row with the join button gone and no admission or blocking state before the join counts as done. */
+const JOIN_SETTLE_POLLS = 4;
 
 /** A state before the form that the person must handle, or null when the form can be filled. */
 async function blockingState(driver: PageDriver, selectors: GuestSelectors): Promise<ManualAction | null> {
@@ -84,6 +91,34 @@ export async function joinAsGuest(driver: PageDriver, provider: GuestProvider, o
   await setToggle(driver, 'microphone', selectors.mic, options.mic === 'on');
   if (!(await driver.exists(selectors.join))) throw new Error(`${provider} join form not found: no join button`);
   await driver.click(selectors.join);
-  if (ADMISSION_TEXT.test(await driver.text())) return { status: 'manual', manualAction: 'admission-required' };
-  return { status: 'joined' };
+  return confirmJoin(driver, provider, selectors, options.confirmTimeoutMs ?? JOIN_CONFIRM_TIMEOUT_MS);
+}
+
+/**
+ * Polls after the click, because the page changes later than the click returns. An admission or blocking state is
+ * returned for the person to handle. The join counts as done once the pre-join join button has stayed off the page for
+ * JOIN_SETTLE_POLLS polls. The in-meeting controls are not known for these providers, so this settle window stands in
+ * for them, and the owner probe checks it on the live pages. Throws when the button is still there at the timeout.
+ */
+async function confirmJoin(
+  driver: PageDriver,
+  provider: GuestProvider,
+  selectors: GuestSelectors,
+  timeoutMs: number,
+): Promise<JoinResult> {
+  const deadline = Date.now() + timeoutMs;
+  let gone = 0;
+  for (;;) {
+    if (ADMISSION_TEXT.test(await driver.text())) return { status: 'manual', manualAction: 'admission-required' };
+    const blocked = await blockingState(driver, selectors);
+    if (blocked) return { status: 'manual', manualAction: blocked };
+    if (await driver.exists(selectors.join)) {
+      gone = 0;
+      if (Date.now() >= deadline) throw new Error(`${provider} join not confirmed: the join button is still on the page`);
+    } else {
+      gone += 1;
+      if (gone >= JOIN_SETTLE_POLLS) return { status: 'joined' };
+    }
+    await new Promise((resolve) => setTimeout(resolve, JOIN_POLL_MS));
+  }
 }

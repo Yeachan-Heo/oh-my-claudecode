@@ -271,7 +271,11 @@ export async function startDiscordVoice(
       conn.listen(
         userId,
         (packet) => {
-          pcm.push(decode(packet));
+          try {
+            pcm.push(decode(packet));
+          } catch (error) {
+            deps.log(`discord voice packet dropped: ${error instanceof Error ? error.message : String(error)}`);
+          }
         },
         () => {
           active.delete(userId);
@@ -375,6 +379,7 @@ export async function startDiscordVoice(
       adapters.get(data.guild_id)?.onVoiceServerUpdate(data);
     } else if (event.t === 'VOICE_STATE_UPDATE') {
       const data = event.d as VoiceStateUpdate;
+      const previous = data.guild_id ? voiceStates.get(data.guild_id)?.get(data.user_id) : undefined;
       if (data.guild_id) rememberVoiceState(data.guild_id, data.user_id, data.channel_id);
       if (data.user_id === botUserId) {
         adapters.get(data.guild_id ?? '')?.onVoiceStateUpdate(data);
@@ -383,7 +388,9 @@ export async function startDiscordVoice(
         followed.has(data.user_id) &&
         data.guild_id &&
         data.channel_id &&
-        allowed.has(data.channel_id)
+        data.channel_id !== previous &&
+        allowed.has(data.channel_id) &&
+        connections.get(data.guild_id)?.channelId !== data.channel_id
       ) {
         void joinChannel(data.guild_id, data.channel_id);
       }
@@ -471,8 +478,19 @@ async function loadDiscordLibs(): Promise<DiscordLibs> {
             const stream = connection.receiver.subscribe(userId, {
               end: { behavior: voice.EndBehaviorType.AfterSilence, duration: SILENCE_END_MS },
             });
+            // A failed stream ends the utterance like silence does; the guard keeps the end from running twice.
+            let ended = false;
+            const finish = (): void => {
+              if (ended) return;
+              ended = true;
+              onEnd();
+            };
             stream.on('data', (packet: Buffer) => onPacket(packet));
-            stream.once('end', onEnd);
+            stream.once('end', finish);
+            stream.on('error', (error: Error) => {
+              process.stderr.write(`discord voice receive failed: ${error.message}\n`);
+              finish();
+            });
           },
           destroy: () => connection.destroy(),
         };
