@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import Ajv2020 from 'ajv/dist/2020';
+import { Ajv } from 'ajv';
 
 const SKILL_DIR = join(process.cwd(), 'skills', 'visual-qa');
 const read = (...parts: string[]): string => readFileSync(join(SKILL_DIR, ...parts), 'utf-8');
@@ -57,7 +57,9 @@ describe('visual-qa skill contract', () => {
   });
 
   it('enforces the evidence rules: a capture for PASS and FAIL, a reason for UNVERIFIED and N/A, no FAIL under GOOD', () => {
-    const validate = new Ajv2020({ allErrors: true }).compile(JSON.parse(read('references', 'verdict-schema.json')));
+    const schema = JSON.parse(read('references', 'verdict-schema.json'));
+    delete schema.$schema; // the default Ajv class is draft-07; the if/then rules read the same in both drafts
+    const validate = new Ajv({ allErrors: true }).compile(schema);
     const verdict = (checklist: unknown[], assessment = 'NEEDS WORK') => ({ assessment, checklist, findings: [] });
 
     expect(
