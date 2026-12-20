@@ -1156,12 +1156,13 @@ describe('state mutation lock review fixes (SQLite backend)', () => {
       expect(releaseStateFileLockSync(held)).toBe(false);
       await longHolder.exited;
 
-      const shortHolder = holdWriteTransaction(databasePath, 40);
-      await shortHolder.ready;
+      // Outlasts the 50 ms budget of the first acquisition: a release that kept that budget gets busy_timeout = 0 and fails.
+      const secondHolder = holdWriteTransaction(databasePath, 300);
+      await secondHolder.ready;
       const recovered = acquireStateFileLockAtPathSync(lockPath, 1, true, false, 1000, 3000, Infinity);
       expect(recovered).toBe(held);
       expect(releaseStateFileLockSync(recovered)).toBe(true);
-      await shortHolder.exited;
+      await secondHolder.exited;
     } finally {
       errorSpy.mockRestore();
     }

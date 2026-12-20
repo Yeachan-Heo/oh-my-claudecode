@@ -562,11 +562,6 @@ function acquireStateFileLockAtPathWithDeadline(lockPath, attempts, requireExclu
   const key = canonicalKey(lockPath);
   const held = localLocks.get(key);
   if (held) {
-    if (held.depth === 0) {
-      // Retained after a deferred release: its budgets belong to the call that deferred it.
-      held.busyTimeoutMs = Number.isFinite(busyTimeoutMs) ? Math.max(0, Math.floor(busyTimeoutMs)) : 2000;
-      held.operationDeadline = operationDeadline;
-    }
     held.depth += 1;
     return held;
   }
