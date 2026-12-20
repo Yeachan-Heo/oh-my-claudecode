@@ -27,6 +27,16 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
+// Windows executable search (the same as hardenWindowsExeSearch in src/utils/windows-search.ts, inline so that the doctor
+// does not depend on plugin files): cmd.exe, which runs the shell:true spawns below, searches the current directory before PATH
+// unless this variable is set. It is set here, before the first spawn of the script.
+if (process.platform === 'win32') {
+  for (const key of Object.keys(process.env)) {
+    if (key.toUpperCase() === 'NODEFAULTCURRENTDIRECTORYINEXEPATH') delete process.env[key];
+  }
+  process.env.NoDefaultCurrentDirectoryInExePath = '1';
+}
+
 // == config dir ==
 // CLAUDE_CONFIG_DIR expanded like getClaudeConfigDir() in scripts/lib/config-dir.mjs: surrounding spaces are
 // ignored, an empty value means the .claude directory of the home directory, a value that is ~ or starts with ~/ or
@@ -1714,6 +1724,8 @@ const cacheRepair = (kind) => {
 // The details that the skill leaves out are in omc-doctor-guide.md beside this script, one section per `## name` heading.
 // `guide <name>` prints that section. A file that cannot be read ends with exit code 1 and a message, a name that is no
 // section with 2 (naming the sections), so that a shell block that must have the guide can stop on it.
+// The host substitutes ${CLAUDE_SKILL_DIR} and ${CLAUDE_PLUGIN_ROOT} only in the skill's own text, and the shell does not export
+// them, so a block printed here would run with them empty. The printed text names the plugin this script belongs to instead.
 const guide = () => {
   const file = path.join(path.dirname(fileURLToPath(import.meta.url)), 'omc-doctor-guide.md');
   let text;
@@ -1736,7 +1748,13 @@ const guide = () => {
     process.exitCode = 2;
     return;
   }
-  console.log(found.trimEnd());
+  const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..').split(path.sep).join('/');
+  console.log(
+    found
+      .trimEnd()
+      .split('${CLAUDE_SKILL_DIR}').join(pluginRoot + '/skills/omc-doctor')
+      .split('${CLAUDE_PLUGIN_ROOT}').join(pluginRoot),
+  );
 };
 
 // == contained-fs native module ==
