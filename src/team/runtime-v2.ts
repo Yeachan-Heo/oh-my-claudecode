@@ -99,6 +99,7 @@ import {
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
 } from "./model-contract.js";
+import { parseWorkerPermissionSwitch } from "./worker-permissions.js";
 import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
   createTeamSession,
@@ -6576,6 +6577,8 @@ function resolveWorkerBootstrapInstructions(
 export async function startTeamV2(
   config: StartTeamV2Config,
 ): Promise<TeamRuntimeV2> {
+  // An invalid permission switch fails before any pane exists, not in the middle of the launches.
+  parseWorkerPermissionSwitch(process.env.OMC_TEAM_WORKER_PERMISSIONS);
   if (!Array.isArray(config.agentTypes) || config.agentTypes.length === 0) {
     throw new Error("Invalid agent types. Expected at least one provider.");
   }

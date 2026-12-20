@@ -86,8 +86,9 @@ export function readOnlyAgentRoles(): ReadonlySet<string> {
 
 export function parseWorkerPermissionSwitch(value: string | undefined): WorkerPermissionSwitch {
   const trimmed = value?.trim() ?? '';
-  if (trimmed === '' || trimmed === 'bypass') return 'bypass';
-  if (trimmed === 'guarded' || trimmed === 'probe') return trimmed;
+  const normalized = trimmed.toLowerCase();
+  if (normalized === '' || normalized === 'bypass') return 'bypass';
+  if (normalized === 'guarded' || normalized === 'probe') return normalized;
   throw new Error(`Invalid OMC_TEAM_WORKER_PERMISSIONS value "${trimmed}": use bypass, guarded or probe`);
 }
 
@@ -161,16 +162,31 @@ function probeProfile(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv):
   const outcome = request.agentType === 'claude' ? probeClaudeSettings(request) : probeCodexConfig(env);
   if (outcome.status === 'unreadable') {
     logUnreadablePolicy(request, outcome.reason);
-    return { mode: 'native', flags: [], reason: `permission policy unreadable (${outcome.reason}): no bypass, host mode kept` };
+    return {
+      mode: 'native',
+      flags: nativeFlags(request, env),
+      reason: `permission policy unreadable (${outcome.reason}): no bypass, host mode kept`,
+    };
   }
   if (outcome.status === 'configured') {
     return {
       mode: 'native',
-      flags: request.agentType === 'claude' ? ['--settings', DENY_INSTEAD_OF_PROMPTING_SETTINGS] : [],
+      flags: nativeFlags(request, env),
       reason: 'permission policy configured: no bypass, host mode kept',
     };
   }
   return { mode: 'bypass', flags: [], reason: 'no permission policy configured: provider bypass' };
+}
+
+/**
+ * Flags of a native launch. The host mode stays, so the flags only deny prompts and let a Claude worker reach the
+ * team API and its state root. Codex gets no flag: its approval policy is the host's.
+ */
+function nativeFlags(request: WorkerPermissionRequest, env: NodeJS.ProcessEnv): string[] {
+  if (request.agentType !== 'claude') return [];
+  const prefix = resolveOmcCliPrefix({ env, omcAvailable: request.omcAvailable });
+  const addDir = request.stateRoot ? ['--add-dir', request.stateRoot] : [];
+  return ['--settings', DENY_INSTEAD_OF_PROMPTING_SETTINGS, ...addDir, '--allowedTools', `Bash(${prefix} team api:*)`];
 }
 
 function probeClaudeSettings(request: WorkerPermissionRequest): ProbeOutcome {
@@ -186,7 +202,8 @@ function probeClaudeSettings(request: WorkerPermissionRequest): ProbeOutcome {
 
 /**
  * Reads the top-level keys of `$CODEX_HOME/config.toml`. Tables are skipped, so an approval key in a profile table does
- * not count. A line that is neither a comment, a table header nor a `key = value` line makes the file unreadable here.
+ * not count, but a top-level `profile` selects one of those tables, so it counts as configured. A line that is neither
+ * a comment, a table header nor a `key = value` line makes the file unreadable here.
  */
 function probeCodexConfig(env: NodeJS.ProcessEnv): ProbeOutcome {
   const home = env.CODEX_HOME?.trim() || join(homedir(), '.codex');
@@ -209,7 +226,7 @@ function probeCodexConfig(env: NodeJS.ProcessEnv): ProbeOutcome {
     if (!topLevel) continue;
     const key = /^([A-Za-z0-9_-]+)\s*=/.exec(line)?.[1];
     if (key === undefined) return { status: 'unreadable', reason: 'codex config.toml has a line outside the key form' };
-    if (key === 'approval_policy' || key === 'sandbox_mode') return { status: 'configured' };
+    if (key === 'approval_policy' || key === 'sandbox_mode' || key === 'profile') return { status: 'configured' };
   }
   return { status: 'unconfigured' };
 }
