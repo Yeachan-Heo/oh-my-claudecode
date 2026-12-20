@@ -232,6 +232,11 @@ describe('parseRuleFrontmatter content conditions', () => {
     expect(metadata.conditionFlags).toBeUndefined();
   });
 
+  it('keeps the other keys of a rule whose flow value is nested too deep', () => {
+    const deep = `${'['.repeat(10_000)}${']'.repeat(10_000)}`;
+    expect(parse(`alwaysApply: true\nwhen: ${deep}`).alwaysApply).toBe(true);
+  });
+
   it('leaves the metadata of a path rule without content keys unchanged', () => {
     expect(parse('globs: "*.ts"\nalwaysApply: false')).toEqual({ globs: '*.ts', alwaysApply: false });
   });

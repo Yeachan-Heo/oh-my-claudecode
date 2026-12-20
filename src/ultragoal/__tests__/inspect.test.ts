@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { ultragoalCommand } from '../../cli/commands/ultragoal.js';
-import { checkpointUltragoal, createUltragoalPlan, startNextUltragoal } from '../artifacts.js';
+import { checkpointUltragoal, createUltragoalPlan, startNextUltragoal, UltragoalError } from '../artifacts.js';
 import { inspectUltragoal, type UltragoalInspection } from '../inspect.js';
 
 const T0 = '2026-05-04T10:00:00.000Z';
@@ -175,6 +175,102 @@ describe('inspectUltragoal', () => {
     });
   });
 
+  it('reports an active goal that is complete, and an active goal id that is missing, as R1', async () => {
+    await withSandbox(async (cwd) => {
+      await writeState(
+        cwd,
+        goalsFile([goal(FIRST, 'complete', { evidence: 'tests passed', completedAt: T2, updatedAt: T2 })], { activeGoalId: FIRST, updatedAt: T2 }),
+        [
+          entry(T0, 'plan_created', { message: '1 goal(s) created' }),
+          entry(T1, 'goal_started', { goalId: FIRST, status: 'in_progress', message: 'Attempt 1' }),
+          entry(T2, 'goal_completed', { goalId: FIRST, status: 'complete', message: 'done' }),
+        ],
+      );
+      expect((await inspectUltragoal(cwd)).findings).toEqual([{ code: 'R1', goalId: FIRST, expected: 'in_progress', actual: 'complete' }]);
+    });
+
+    await withSandbox(async (cwd) => {
+      await writeState(cwd, goalsFile([goal(FIRST, 'pending')], { activeGoalId: 'G009-missing', updatedAt: T0 }), [
+        entry(T0, 'plan_created', { message: '1 goal(s) created' }),
+      ]);
+      expect((await inspectUltragoal(cwd)).findings).toEqual([{ code: 'R1', goalId: 'G009-missing', expected: 'in_progress', actual: 'missing' }]);
+    });
+  });
+
+  it('accepts a second in_progress goal after aggregate_completed only for the aggregate goal, and reports the others as R2', async () => {
+    await withSandbox(async (cwd) => {
+      await writeState(
+        cwd,
+        goalsFile([goal(FIRST, 'in_progress'), goal(SECOND, 'in_progress')], { updatedAt: T3 }),
+        [
+          entry(T0, 'plan_created', { message: '2 goal(s) created' }),
+          entry(T1, 'goal_started', { goalId: FIRST, status: 'in_progress', message: 'Attempt 1' }),
+          entry(T2, 'goal_started', { goalId: SECOND, status: 'in_progress', message: 'Attempt 1' }),
+          entry(T3, 'aggregate_completed', { goalId: FIRST, message: 'aggregate' }),
+        ],
+      );
+
+      const report = await inspectUltragoal(cwd);
+
+      expect(report.findings).toContainEqual({ code: 'R2', goalId: SECOND, expected: 'no in_progress goal', actual: 'in_progress' });
+      expect(report.findings.some((finding) => finding.code === 'R2' && finding.goalId === FIRST)).toBe(false);
+    });
+  });
+
+  it('decides manual, not append-ledger, when the plan is not newer than the ledger', async () => {
+    await withSandbox(async (cwd) => {
+      const { ledger } = completedWithoutLedger();
+      await writeState(cwd, goalsFile([goal(FIRST, 'complete', { evidence: 'tests passed', completedAt: T2, updatedAt: T3 })], { updatedAt: T0 }), ledger);
+
+      const report = await inspectUltragoal(cwd);
+
+      expect(report.findings).toEqual([{ code: 'R3', goalId: FIRST, expected: 'in_progress', actual: 'complete' }]);
+      expect(report.recovery_decision).toBe('manual');
+    });
+  });
+
+  it('decides manual when two goals disagree, when a finding is not R3, and when the status has no ledger event', async () => {
+    await withSandbox(async (cwd) => {
+      await writeState(
+        cwd,
+        goalsFile([goal(FIRST, 'complete', { evidence: 'a' }), goal(SECOND, 'complete', { evidence: 'b' })], { updatedAt: T3 }),
+        [
+          entry(T0, 'plan_created', { message: '2 goal(s) created' }),
+          entry(T1, 'goal_started', { goalId: FIRST, status: 'in_progress', message: 'Attempt 1' }),
+          entry(T2, 'goal_started', { goalId: SECOND, status: 'in_progress', message: 'Attempt 1' }),
+        ],
+      );
+      expect((await inspectUltragoal(cwd)).recovery_decision).toBe('manual');
+    });
+
+    await withSandbox(async (cwd) => {
+      const { ledger } = completedWithoutLedger();
+      await writeState(cwd, goalsFile([goal(FIRST, 'complete', { updatedAt: T3 })], { updatedAt: T3 }), ledger);
+      const report = await inspectUltragoal(cwd);
+      expect(report.findings.map((finding) => finding.code).sort()).toEqual(['R3', 'R4']);
+      expect(report.recovery_decision).toBe('manual');
+    });
+
+    await withSandbox(async (cwd) => {
+      const { ledger } = completedWithoutLedger();
+      await writeState(cwd, goalsFile([goal(FIRST, 'blocked', { updatedAt: T3 })], { updatedAt: T3 }), ledger);
+      const report = await inspectUltragoal(cwd);
+      expect(report.findings).toEqual([{ code: 'R3', goalId: FIRST, expected: 'in_progress', actual: 'blocked' }]);
+      expect(report.recovery_decision).toBe('manual');
+    });
+  });
+
+  it('throws an UltragoalError, not a raw parse error, when goals.json is truncated', async () => {
+    await withSandbox(async (cwd) => {
+      const dir = join(cwd, '.omc', 'ultragoal');
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'goals.json'), '{"version":1,"goals":[{"id":"G001"');
+      await writeFile(join(dir, 'ledger.jsonl'), '');
+
+      await expect(inspectUltragoal(cwd)).rejects.toBeInstanceOf(UltragoalError);
+    });
+  });
+
   it('flags a corrupt ledger line and still reports the rest of the ledger', async () => {
     await withSandbox(async (cwd) => {
       await writeState(
@@ -321,6 +417,21 @@ describe('omc ultragoal inspect (CLI)', () => {
       expect(payload.findings).toHaveLength(1);
       expect(payload.recovery_decision).toBe(`append-ledger:${FIRST}:goal_completed`);
       expect(run.exitCode).toBe(1);
+    });
+  });
+
+  it('prints an error and exits 1, not a stack trace, when goals.json is truncated', async () => {
+    await withSandbox(async (cwd) => {
+      const dir = join(cwd, '.omc', 'ultragoal');
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'goals.json'), '{"version":1,"goals":[{"id":"G001"');
+      await writeFile(join(dir, 'ledger.jsonl'), '');
+
+      const run = await runCli(cwd, ['inspect', '--json'], '1');
+
+      expect(run.exitCode).toBe(1);
+      expect(run.err).toContain('goals.json');
+      expect(run.err).not.toContain('SyntaxError');
     });
   });
 

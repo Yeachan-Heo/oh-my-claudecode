@@ -220,6 +220,23 @@ describe('post-tool-rules-injector context dedup', () => {
     expect(out.hookSpecificOutput?.additionalContext).toBeUndefined();
   });
 
+  it('keeps a stored rule whose header is in the transcript when the block was written with other text', () => {
+    const root = rulesProject();
+    const { text, env, input } = firstRead(root);
+    const cleaned = text.replace('Use tabs for indentation.', 'Use tabs for indentation, as cleaned.');
+    const transcript = writeTranscript('rules-cleaned.jsonl', boundary + attachment(cleaned, 'PostToolUse'));
+    const { out } = runHook(RULES_SCRIPT, { ...input, transcript_path: transcript }, { ...env, OMC_CONTEXT_DEDUP: '1' });
+    expect(out.hookSpecificOutput?.additionalContext).toBeUndefined();
+  });
+
+  it('injects a stored rule again when the transcript holds neither its block nor its header', () => {
+    const root = rulesProject();
+    const { env, input } = firstRead(root);
+    const transcript = writeTranscript('rules-absent.jsonl', boundary + attachment('Unrelated hook context that is long enough to be read.', 'PostToolUse'));
+    const { out } = runHook(RULES_SCRIPT, { ...input, transcript_path: transcript }, { ...env, OMC_CONTEXT_DEDUP: '1' });
+    expect(out.hookSpecificOutput?.additionalContext).toContain('Use tabs for indentation.');
+  });
+
   it('keeps the stored rule without the switch even when a compact_boundary follows its block', () => {
     const root = rulesProject();
     const { text, env, input } = firstRead(root);
