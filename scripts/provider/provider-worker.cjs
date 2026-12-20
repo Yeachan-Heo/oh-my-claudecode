@@ -551,10 +551,10 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       const filled = (name) => typeof env[name] === 'string' && env[name].trim() !== '';
       const credential = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].find(filled);
       if (credential) refuse(`${credential} is set in the environment and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
-      // The settings sources the child loads: the user settings of its config directory and the project settings of the worker directory (the child
-      // runs with the default setting sources). A credential there takes precedence over the account token, and a base URL outside Anthropic there would
-      // receive it (Claude Code applies the env block over the process environment).
-      for (const [label, file] of [['the user settings', join(configDir, 'settings.json')], ['the project settings', join(gitCwd, '.claude', 'settings.json')], ['the project local settings', join(gitCwd, '.claude', 'settings.local.json')]]) {
+      // The settings sources the child loads: the user settings of its config directory, the project settings of the worker directory (the child
+      // runs with the default setting sources) and the managed settings file of the host (it applies above every other level). A credential there takes
+      // precedence over the account token, and a base URL outside Anthropic there would receive it (Claude Code applies the env block over the process environment).
+      for (const [label, file] of [['the user settings', join(configDir, 'settings.json')], ['the managed settings', settingsLib.managedSettingsFile(env)], ['the project settings', join(gitCwd, '.claude', 'settings.json')], ['the project local settings', join(gitCwd, '.claude', 'settings.local.json')]]) {
         let found;
         try { found = settingsCredential(file); } catch { refuse(`${label} cannot be read to check for a credential`, RESULT.ABORTED_BAD_CONFIG, 2); }
         if (found) refuse(`${label} has ${found}; the process transport would hand the account token to it`, RESULT.ABORTED_BAD_CONFIG, 2);
@@ -611,11 +611,15 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // this start's id. Reads continue from the last position; rows of other workers and rows with a session id that is not valid are skipped.
   const failuresFile = accountsStateDir ? join(accountsStateDir, 'failures.jsonl') : null;
   let failureOffset = 0;
+  // The rows of this start already handed out, by line text and count. A file that got smaller was rewritten (the writer keeps the newest half of its
+  // rows): the rows are read again from the top, and the ones already handed out are skipped, so a decided failure is not decided twice.
+  let consumed = new Map();
+  let rewritten = false;
   const readFailureRows = () => {
     if (!failuresFile) return [];
     let size;
     try { size = statSync(failuresFile).size; } catch { return []; }
-    if (size < failureOffset) failureOffset = 0; // the file was replaced
+    if (size < failureOffset) { failureOffset = 0; rewritten = true; } // the file was replaced or cut down
     if (size <= failureOffset) return [];
     const data = Buffer.alloc(size - failureOffset);
     const fd = openSync(failuresFile, 'r');
@@ -625,10 +629,16 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     failureOffset += end;
     const lines = data.subarray(0, end).toString('utf8').split('\n');
     const rows = [];
+    const skip = rewritten ? consumed : new Map();
+    if (rewritten) consumed = new Map();
+    rewritten = false;
     for (const line of lines) {
       let row = null;
       try { row = JSON.parse(line); } catch { continue; }
-      if (row && row.worker_id === accountsWorkerId && accountsLib.sessionName(row.session_id)) rows.push(row);
+      if (!(row && row.worker_id === accountsWorkerId && accountsLib.sessionName(row.session_id))) continue;
+      consumed.set(line, (consumed.get(line) ?? 0) + 1);
+      if (skip.get(line) > 0) { skip.set(line, skip.get(line) - 1); continue; }
+      rows.push(row);
     }
     return rows;
   };

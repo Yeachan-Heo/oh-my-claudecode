@@ -146,12 +146,13 @@ function startProcessResume(profile) {
   for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) {
     if ((process.env[name] ?? '').trim() !== '') fail(2, `${name} is set and would take precedence over the account token; start aborted`);
   }
-  // The child loads these files too: the user settings, the --settings file and the project settings of the working directory (the local file of its main
-  // checkout included). Claude Code applies their env blocks over the process environment, so a credential or a base URL outside Anthropic in one of them
+  // The child loads these files too: the user settings, the --settings file, the managed settings file of the host (it applies above every other level) and
+  // the project settings of the working directory (the local file of its main checkout included). Claude Code applies their env blocks over the process environment, so a credential or a base URL outside Anthropic in one of them
   // takes or receives the account token. The names of the settings are printed, the values never.
   const checked = [
     ['the user settings file', userSettings],
     ['the --settings file', settings],
+    ['the managed settings file', readSettingsObject(settingsLib.managedSettingsFile(process.env), 'the managed settings file')],
     ...settingsLib.projectSettingSources(process.cwd()).map(({ file }) => ['a project settings file of the working directory', readSettingsObject(file, 'a project settings file')]),
   ];
   for (const [label, data] of checked) {
