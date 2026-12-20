@@ -70,7 +70,7 @@ const POSIX_TRACKED_GH_SCRIPT = [
   'node_bin="$2"',
   'helper="$3"',
   'shift 3',
-  '"$node_bin" -e "$helper" "$$" "$pid_file"',
+  '"$node_bin" -e "$helper" "$$" "$pid_file" || exit 1',
   'exec gh "$@"',
 ].join('\n');
 
