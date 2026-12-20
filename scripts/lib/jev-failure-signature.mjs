@@ -446,7 +446,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       }
       if (top.paramQuote === 'double') {
         if (ch === escapeChar && i + 1 < command.length) {
-          out += command[++i];
+          const next = command[i + 1];
+          if (next === '\n' || (shell === 'PowerShell' && next === '\r' && command[i + 2] === '\n')) {
+            out = out.slice(0, -1); // a line continuation is removed inside the operand
+            i += next === '\r' ? 2 : 1;
+          } else {
+            out += command[++i];
+          }
         } else if (ch === '"') {
           top.paramQuote = null;
         } else if (ch === '`' && escapeChar === '\\') {
@@ -469,7 +475,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         continue;
       }
       if (ch === escapeChar && i + 1 < command.length) {
-        out += command[++i];
+        const next = command[i + 1];
+        if (next === '\n' || (shell === 'PowerShell' && next === '\r' && command[i + 2] === '\n')) {
+          out = out.slice(0, -1); // a line continuation is removed inside the operand
+          i += next === '\r' ? 2 : 1;
+        } else {
+          out += command[++i];
+        }
       } else if (ch === '$' && command[i + 1] === "'" && escapeChar === '\\') {
         out += "'";
         i++;

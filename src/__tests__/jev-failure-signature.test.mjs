@@ -405,6 +405,8 @@ describe('errorSeriesKey', () => {
     const escapedQuotedParam = 'x=${v:-"a\\"q\\\\  b"}; test -f "$x"';
     expect(exit(escapedQuotedParam)).not.toBe(exit(escapedQuotedParam.replace('  b', ' b')));
     expect(exit(escapedQuotedParam)).toBe(exit(escapedQuotedParam.replace('; test', ';   test')));
+    const paramContinuation = `v=; x="\${v:-"a\\\nb"}"; false`;
+    expect(exit(paramContinuation)).toBe(exit('v=; x="${v:-"ab"}"; false'));
     // Escaped quotes and braces inside the operand are retained, including at EOF.
     expect(exit("echo ${v:-\\'}; test -f /missing")).toBe(exit("echo ${v:-\\'}; test  -f /missing"));
     expect(exit('echo ${v:-\\}}; test -f /missing')).toBe(exit('echo ${v:-\\}}; test  -f /missing'));
