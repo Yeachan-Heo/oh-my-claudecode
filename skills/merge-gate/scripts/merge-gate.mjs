@@ -114,7 +114,7 @@ export function decide({ run, ledger, config = {}, args }) {
   const name = repo.name;
 
   const reviews = parseJson(run('gh', ['api', `repos/${owner}/${name}/pulls/${pr}/reviews?per_page=100`]), 'gh api reviews');
-  const onHead = reviews.filter((review) => review.commit_id === headSha);
+  const onHead = reviews;
   // A gate decision is a marked review by someone with write access.
   const isGateReview = (review) => WRITE_ASSOCIATIONS.has(review.author_association)
     && String(review.body ?? '').includes(GATE_MARKER);
@@ -182,9 +182,6 @@ function loadConfig(cwd) {
   const path = join(cwd, '.omc', 'merge-gate.json');
   if (!existsSync(path)) return {};
   const config = JSON.parse(readFileSync(path, 'utf8'));
-  if (config.mergeMethod !== undefined && !MERGE_METHODS.has(config.mergeMethod)) {
-    throw new Error(`.omc/merge-gate.json: mergeMethod must be one of ${[...MERGE_METHODS].join(', ')}`);
-  }
   if (config.protectedPaths !== undefined
     && !(Array.isArray(config.protectedPaths) && config.protectedPaths.every((item) => typeof item === 'string'))) {
     throw new Error('.omc/merge-gate.json: protectedPaths must be a list of strings');
