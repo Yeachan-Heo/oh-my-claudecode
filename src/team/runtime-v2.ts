@@ -2973,6 +2973,19 @@ async function paneProvenDead(ownership: WorkerPaneOwnership | null): Promise<bo
  * names none. Null when the markers cannot be read, which keeps the caller's failure transient.
  */
 const recoveryPaneSplitSchema = z.object({ pane_id: z.string().min(1) });
+const recoveryGateRefusalTerminalSchema = z.object({
+  recovery_id: z.string().min(1),
+  worker_name: z.string().min(1),
+  replacement_generation: z.number().int(),
+  pane_attempt_id: z.string().min(1),
+  launch_attempt_id: z.string().min(1),
+  launch_nonce: z.string().min(1),
+  outcome: z.literal("binary_attestation_failed"),
+  cleanup_verified: z.literal(true),
+  provider_pid: z.null(),
+  error: z.string().regex(/^worker_binary_attestation_failed:[^:]+:[a-z_]+$/),
+  written_at: z.string().refine((value) => Number.isFinite(Date.parse(value))),
+});
 
 async function readRecoveryPaneSplits(
   input: RecoverDeadWorkerOwnerInput,
@@ -6441,18 +6454,22 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           if (!(await isWorkerLaunchAttemptCurrent(startupContext.attempt)))
             throw new Error("worker_activation_failed");
           if (launched === "stopped") {
-            const terminal = await readFile(
+            const rawTerminal = await readFile(
               `${pending.gate.runPath}.terminal`,
               "utf8",
-            ).then(
-              (raw) =>
-                JSON.parse(raw) as {
-                  outcome?: unknown;
-                  error?: unknown;
-                },
-              () => null,
-            );
-            if (terminal?.outcome === "binary_attestation_failed") {
+            ).catch(() => null);
+            let terminal: z.infer<typeof recoveryGateRefusalTerminalSchema> | null = null;
+            if (rawTerminal !== null) {
+              try {
+                const parsed = recoveryGateRefusalTerminalSchema.safeParse(
+                  JSON.parse(rawTerminal),
+                );
+                if (parsed.success) terminal = parsed.data;
+              } catch {
+                terminal = null;
+              }
+            }
+            if (terminal) {
               const stopped = await withTeamInstanceLifecycleLock(
                 instance.cwd,
                 instance.team_name,
@@ -6477,12 +6494,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 );
                 if (!released.ok) throw new Error("worker_cleanup_incomplete");
               }
-              const message =
-                typeof terminal.error === "string" &&
-                terminal.error.startsWith("worker_binary_attestation_failed:")
-                  ? terminal.error
-                  : `worker_binary_attestation_failed:${pending.agentType}:binary_replaced`;
-              throw new Error(message);
+              throw new Error(terminal.error);
             }
           }
           // Only the gate's terminal record proves the provider ended; a plain timeout stays transient.

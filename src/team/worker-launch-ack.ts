@@ -2431,13 +2431,23 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
   // the actual provider receives its environment.
   const providerEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
   const publishBinaryAttestationFailure = async (message: string): Promise<void> => {
-    await atomicWriteJson(`${spec.started_path}.binary-attestation-failed`, {
+    const record = {
       ...identityOf(spec),
       kind: 'worker_launch_binary_attestation_failed',
       error: message,
       authority_digest: spec.authority_digest,
       written_at: new Date().toISOString(),
-    }).catch(() => undefined);
+    };
+    // The bootstrap must not exit without proof that no provider was created;
+    // a transient write failure here would otherwise wedge launch retirement.
+    for (;;) {
+      try {
+        await atomicWriteJson(`${spec.started_path}.binary-attestation-failed`, record);
+        return;
+      } catch {
+        await sleep(25);
+      }
+    }
   };
   try {
     const launched = await withFileLock(lockPathFor(spec.current_path), async () => {

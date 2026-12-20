@@ -2306,6 +2306,38 @@ describe('worker launch acknowledgement', () => {
     }
   });
 
+  it('does not trust malformed or foreign bootstrap refusal receipts as cleanup proof', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    await writeFile(launchAttempt.decisionPath, JSON.stringify({
+      ...expected,
+      kind: 'worker_launch_decision',
+      decision: 'accepted',
+      reason: 'fixture_provider_authority',
+      written_at: new Date().toISOString(),
+    }), 'utf8');
+    const receiptPath = `${launchAttempt.startedPath}.binary-attestation-failed`;
+    const validReceipt = {
+      ...expected,
+      kind: 'worker_launch_binary_attestation_failed',
+      error: 'worker_binary_attestation_failed:codex:binary_replaced',
+      authority_digest: 'a'.repeat(64),
+      written_at: new Date().toISOString(),
+    };
+    const invalidReceipts = [
+      { ...validReceipt, error: 42 },
+      { ...validReceipt, authority_digest: 'not-a-digest' },
+      { ...validReceipt, nonce: randomUUID() },
+      { ...validReceipt, attempt_id: randomUUID() },
+    ];
+    for (const receipt of invalidReceipts) {
+      await writeFile(receiptPath, JSON.stringify(receipt), 'utf8');
+      await expect(readWorkerLaunchBinaryAttestationFailure(launchAttempt)).resolves.toBeNull();
+      await expect(observeWorkerLaunchProvider(launchAttempt)).resolves.toBe('unknown');
+      await expect(terminateWorkerLaunchProvider(launchAttempt)).resolves.toBe(false);
+    }
+  });
+
   it('reloads an accepted attempt only for the exact pane and provider identity', async () => {
     const launchAttempt = await attempt();
     const spec = buildWorkerLaunchBootstrapSpec(
