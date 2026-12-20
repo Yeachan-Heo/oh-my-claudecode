@@ -21,8 +21,9 @@ export function frameCustomResult(text: string, tool: string): string {
   return frameUntrusted(capToolText(text, CUSTOM_RESULT_LIMIT_BYTES - overhead), meta);
 }
 
-export function errorResult(text: string): Awaited<ReturnType<ToolDef['handler']>> {
-  return { content: [{ type: 'text', text }], isError: true };
+/** An error result. With `tool`, the text is capped and framed as untrusted: use it for a text that can carry the call's arguments or a tool's own message. */
+export function errorResult(text: string, tool?: string): Awaited<ReturnType<ToolDef['handler']>> {
+  return { content: [{ type: 'text', text: tool === undefined ? text : frameCustomResult(text, tool) }], isError: true };
 }
 
 /** Rejects a call that runs past the call limit. The handler's own work is not stopped. */

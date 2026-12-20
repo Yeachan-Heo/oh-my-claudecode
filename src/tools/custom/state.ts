@@ -31,11 +31,17 @@ export function getCustomTools(): ToolDef[] {
   return loaded;
 }
 
-/** Loads the custom tools again and returns their names. Throws when no source is configured. */
+/**
+ * Loads the custom tools again and returns the names of the tools on offer. Throws when no source is configured. A load that
+ * finishes after a newer one has started (or after a new configuration) does not replace the tools: the newer load wins.
+ */
 export async function reloadCustomTools(): Promise<string[]> {
   if (!config) throw new Error('custom tools are not configured');
+  const started = config;
   version += 1;
-  loaded = await loadCustomTools({ ...config, version });
+  const mine = version;
+  const tools = await loadCustomTools({ ...started, version: mine });
+  if (config === started && version === mine) loaded = tools;
   return loaded.map((tool) => tool.name);
 }
 

@@ -1090,7 +1090,7 @@ Opt-in group `document`: register it with `OMC_ENABLE_TOOLS=document`.
 
 #### `document_read`
 
-Reads the text of a docx, xlsx or pptx file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. A paragraph whose style is a built-in heading (`heading 1` to `heading 6`, under its style id in `word/styles.xml`, so `berschrift1` or `Nagwek1` work too) becomes `#` to `######`; a style with an outline level is read from its level. Tables become Markdown tables. A tab or a line break becomes a space, and the Choice of an `AlternateContent` block is read without its Fallback. Each sheet of a workbook is a table under its name, and each slide is a section with its text and its notes. In a workbook a styled cell with no value takes no column; a value far to the right widens its table, and a table whose header is over 64 KB is not shown. A table over 64 KB ends with a count of the rows not shown. The text is capped at 32 KB.
+Reads the text of a docx, xlsx or pptx file without unpacking it to disk. A file is read from its zip package: each part is checked against the archive limits, and a part that declares more than 16 MB is refused before it is read. A paragraph whose style is a built-in heading (`heading 1` to `heading 6`, under its style id in `word/styles.xml`, so `berschrift1` or `Nagwek1` work too) becomes `#` to `######`; a style with an outline level is read from its level. Tables become Markdown tables. A tab, a positional tab, a carriage return or a line break becomes a space, a non-breaking hyphen becomes a hyphen, and the Choice of an `AlternateContent` block is read without its Fallback (the same holds for one at the top level of the body, and a `customXml` block is read like its content). The source of a tracked move (`moveFrom`) is not read, so a moved text appears once. Each sheet of a workbook is a table under its name, and each slide is a section with its text and its notes. In a workbook a styled cell with no value takes no column; a value far to the right widens its table, and a table whose header is over 64 KB is not shown. A table over 64 KB ends with a count of the rows not shown. The text is capped at 32 KB.
 
 ```
 document_read(path="reports/q4.docx")
@@ -1264,7 +1264,7 @@ The exported `allCustomTools` aggregate is not filtered by `OMC_DISABLE_TOOLS`.
 
 A user adds tools by putting files into the custom tool directories. They are registered on the standalone MCP server only while `OMC_ENABLE_TOOLS` names the `custom` group. They are read after the host has initialized the session, and the server then sends `notifications/tools/list_changed`, so a slow or broken file does not delay the built-in tools. The directories are:
 
-- the global tools directory, `tools/` under the OMC config root (`~/.omc/tools`, or `OMC_HOME/tools`);
+- the global tools directory, `tools/` under the OMC config root: `OMC_HOME/tools` when `OMC_HOME` is set, otherwise `${XDG_CONFIG_HOME:-~/.config}/omc/tools` on Linux and `~/.omc/tools` on macOS and Windows;
 - each directory in `OMC_CUSTOM_TOOLS_PATHS`, separated like `PATH`;
 - `tools/` in the project's OMC state directory (`.omc/tools/` of the git worktree, or under `OMC_STATE_DIR`), only when `OMC_TRUST_PROJECT_TOOLS=1`.
 

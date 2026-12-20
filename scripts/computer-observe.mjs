@@ -14,6 +14,8 @@ export const TREE_BUDGET_BYTES = 12000;
 
 const TREE_ROW = /^[\s+\-~]*\[\d+\]/;
 const QUOTED = /"(?:[^"\\]|\\.)*"/g;
+// The same pattern with a capture group: split() puts the quoted strings at the odd indexes.
+const QUOTED_SPLIT = /("(?:[^"\\]|\\.)*")/;
 const FOCUSED = /\bfocused\b/;
 
 const bytes = (text) => Buffer.byteLength(text, 'utf8');
@@ -31,6 +33,21 @@ function cutToBytes(text, budget) {
     else high = mid - 1;
   }
   return text.slice(0, low);
+}
+
+// A row cut to `allowed` bytes by shortening its quoted strings, the longest first. The text outside the quotes, where the bare
+// word `focused` stands, is kept.
+function shrinkRow(line, allowed) {
+  const parts = line.split(QUOTED_SPLIT);
+  const quoted = parts.flatMap((part, index) => (index % 2 === 1 ? [index] : [])).sort((a, b) => parts[b].length - parts[a].length);
+  for (const index of quoted) {
+    const excess = bytes(parts.join('')) - allowed;
+    if (excess <= 0) break;
+    const inner = parts[index].slice(1, -1);
+    const room = bytes(inner) - excess;
+    parts[index] = `"${room > bytes('…') ? `${cutToBytes(inner, room - bytes('…'))}…` : ''}"`;
+  }
+  return parts.join('');
 }
 
 /**
@@ -59,7 +76,13 @@ export function trimTree(text, budget = TREE_BUDGET_BYTES) {
   const omitted = lines.length - end - tail.length;
   const out = lines.slice(0, end);
   if (omitted > 0) out.push(marker(omitted));
-  for (const index of tail) out.push(lines[index]);
+  const rows = tail.map(index => lines[index]);
+  // When the marker and the focused rows alone are over the budget, the quoted values of those rows are shortened, so the cut
+  // at the end of the text never removes the word `focused` at the end of a row.
+  const prefix = out.reduce((sum, line) => sum + bytes(line), 0) + out.length;
+  const rowBytes = rows.reduce((sum, row) => sum + bytes(row), 0) + rows.length - 1;
+  const allowed = rows.length > 0 ? Math.floor((budget - prefix - (rows.length - 1)) / rows.length) : 0;
+  out.push(...(prefix + rowBytes > budget && allowed > 0 ? rows.map(row => shrinkRow(row, allowed)) : rows));
   const result = out.join('\n');
   return bytes(result) > budget ? cutToBytes(result, budget) : result;
 }
