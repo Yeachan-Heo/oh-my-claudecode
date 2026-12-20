@@ -493,8 +493,10 @@ function lexShell(text) {
     // substitution consumes only that level's heredocs, not the outer command's.
     const pendingHeredocs = [[]];
     const currentHeredocs = () => pendingHeredocs[pendingHeredocs.length - 1];
+    const parenStates = [];
     let commandStart = true;
     let atWordStart = true;
+    let timePrefix = false;
     const consumeHeredocs = (at, serialized) => {
       let k = at;
       for (const { delim, stripTabs, quoted } of currentHeredocs()) {
@@ -653,6 +655,13 @@ function lexShell(text) {
     };
     while (j < end) {
       const c = text[j];
+      if (c === '-' && commandStart && timePrefix && text[j + 1] === 'p' && (j + 2 >= end || /[\s;&|()<>]/.test(text[j + 2]))) {
+        timePrefix = false;
+        atWordStart = false;
+        j += 2;
+        continue;
+      }
+      if (timePrefix && !/\s/.test(c)) timePrefix = false;
       if (c === '\\') {
         if (escapedQuotes && text[j + 1] === '"') {
           atWordStart = false;
@@ -713,6 +722,12 @@ function lexShell(text) {
         j = skipDoubleQuote(j + 1);
         continue;
       }
+      if (c === '`') {
+        atWordStart = false;
+        commandStart = false;
+        j = Math.min(flatCloseBacktick(j, end, false) + 1, end);
+        continue;
+      }
       if (c === '#' && atWordStart) {
         j++;
         while (j < end && text[j] !== '\n' && text[j] !== '\r' && !(text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r'))) j++;
@@ -769,7 +784,9 @@ function lexShell(text) {
               }
               if (text[k] === '\\' && k + 1 < end) {
                 const next = text[k + 1];
-                if (next === '$' || next === '`' || next === '"' || next === '\\') {
+                if (next === '\n' || next === '\r') {
+                  k += 2;
+                } else if (next === '$' || next === '`' || next === '"' || next === '\\') {
                   delim += next;
                   k += 2;
                 } else {
@@ -789,7 +806,9 @@ function lexShell(text) {
             while (k < end && text[k] !== '"') {
               if (text[k] === '\\' && k + 1 < end) {
                 const next = text[k + 1];
-                if (next === '$' || next === '`' || next === '"' || next === '\\') {
+                if (next === '\n' || next === '\r') {
+                  k += 2;
+                } else if (next === '$' || next === '`' || next === '"' || next === '\\') {
                   delim += next;
                   k += 2;
                 } else {
@@ -871,7 +890,9 @@ function lexShell(text) {
             while (k < end && text[k] !== q) {
               if (q === '"' && text[k] === '\\' && k + 1 < end) {
                 const next = text[k + 1];
-                if (next === '$' || next === '`' || next === '"' || next === '\\') {
+                if (next === '\n' || next === '\r') {
+                  k += 2;
+                } else if (next === '$' || next === '`' || next === '"' || next === '\\') {
                   delim += next;
                   k += 2;
                 } else {
@@ -920,7 +941,8 @@ function lexShell(text) {
         }
         const wasCommandStart = commandStart;
         if (token === 'case' && wasCommandStart) cases.push({ state: 'start', depth, patternStart: false });
-        commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until)$/.test(token);
+        commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until|time)$/.test(token);
+        if (token === 'time' && wasCommandStart) timePrefix = true;
         if (cases.length > 0 && cases[cases.length - 1].state === 'pattern') commandStart = false;
         atWordStart = false;
         j = k;
@@ -954,6 +976,7 @@ function lexShell(text) {
         continue;
       }
       if (c === '(' || (c === '$' && text[j + 1] === '(')) {
+        parenStates.push({ commandStart, atWordStart });
         depth++;
         pendingHeredocs.push([]);
         commandStart = true;
@@ -964,9 +987,15 @@ function lexShell(text) {
       if (c === ')') {
         depth--;
         if (pendingHeredocs.length > 1) pendingHeredocs.pop();
+        const saved = parenStates.pop();
         if (depth === 0) return j;
-        commandStart = true;
-        atWordStart = true;
+        if (saved) {
+          commandStart = saved.commandStart;
+          atWordStart = saved.atWordStart;
+        } else {
+          commandStart = true;
+          atWordStart = true;
+        }
         j++;
         continue;
       }

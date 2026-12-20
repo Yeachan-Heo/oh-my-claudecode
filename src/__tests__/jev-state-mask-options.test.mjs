@@ -425,6 +425,32 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('restores the enclosing parser state after nested substitutions', () => {
+    const input = `bash -c 'curl $(echo $(printf if) case x in >&2; printf https://example.com) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves command position after the time pipeline prefix', () => {
+    const input = `bash -c 'command $(time case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('skips backtick regions while balancing flat parentheses', () => {
+    const input = `bash -c 'command $(printf %s \`case x in x) :;; esac\`; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('removes continuations inside double-quoted heredoc delimiters', () => {
+    const input = [
+      `bash -c 'curl $(cat <<"EO\\`,
+      'F"',
+      'https://example.com/',
+      'EOF',
+      `) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('keeps literal backslash-n in multiline heredoc delimiters and bodies', () => {
     const slash = String.fromCharCode(92);
     const input = [
