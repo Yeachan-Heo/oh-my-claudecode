@@ -67,6 +67,26 @@ function socketAnswers(socketPath: string): Promise<boolean> {
   });
 }
 
+/** A staging socket pathname in the same directory that fits whenever the target path fits. */
+function stagingSocketPath(socketPath: string): string {
+  const dir = path.dirname(socketPath);
+  const base = path.basename(socketPath);
+  const length = Math.max(1, Math.min(13, base.length));
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let name: string;
+    if (length === 1) {
+      const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
+      name = alphabet[randomBytes(1)[0] % alphabet.length];
+      if (name === base) continue;
+    } else {
+      name = `.${randomBytes(8).toString('hex').slice(0, length - 1)}`;
+    }
+    const candidate = path.join(dir, name);
+    if (!fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error(`cannot choose a staging socket path for ${socketPath}`);
+}
+
 /** Whether the pid file names this process, so this daemon may remove the files of its paths. */
 function ownsPidFile(pidPath: string): boolean {
   try {
@@ -257,7 +277,6 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       });
     });
   let stagedSocketPath: string | undefined;
-  let published = false;
   try {
     if (process.platform !== 'win32') {
       if (await socketAnswers(options.socketPath)) {
@@ -266,13 +285,12 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       fs.rmSync(options.socketPath, { force: true });
       // Node unlinks the pathname passed to listen() when the server closes. Bind a private staging name and publish it
       // only after setup, so closing this listener can never remove a replacement socket that another daemon published.
-      stagedSocketPath = path.join(path.dirname(options.socketPath), `.${randomBytes(6).toString('hex')}`);
+      stagedSocketPath = stagingSocketPath(options.socketPath);
       await listen(stagedSocketPath);
       server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
       fs.chmodSync(stagedSocketPath, 0o600);
       fs.renameSync(stagedSocketPath, options.socketPath);
       stagedSocketPath = undefined;
-      published = true;
     } else {
       await listen(options.socketPath);
       server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
@@ -283,7 +301,6 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
     if (stagedSocketPath !== undefined) fs.rmSync(stagedSocketPath, { force: true });
-    if (published && process.platform !== 'win32') fs.rmSync(options.socketPath, { force: true });
     if (ownsPidFile(options.pidPath)) fs.rmSync(options.pidPath, { force: true });
     throw error;
   }

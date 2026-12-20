@@ -410,6 +410,26 @@ describe('LSP daemon start and attach failures', () => {
     }
   }, 30_000);
 
+  it.skipIf(process.platform === 'win32')('a socket near the Unix pathname limit starts and serves calls', async () => {
+    const paths = pathsIn('long-socket');
+    let longDir = paths.dir;
+    const targetParentLength = 96;
+    while (longDir.length < targetParentLength) {
+      const segmentLength = Math.min(50, targetParentLength - longDir.length - 1);
+      if (segmentLength <= 0) break;
+      longDir = path.join(longDir, 'a'.repeat(segmentLength));
+    }
+    fs.mkdirSync(longDir, { recursive: true });
+    const socketPath = path.join(longDir, 'd.sock');
+    expect(Buffer.byteLength(socketPath)).toBeLessThan(104);
+
+    await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()]);
+    const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
   it.skipIf(process.platform === 'win32')('closing preserves a replacement pid file and socket path', async () => {
     const paths = pathsIn('replaced-ownership');
     const server = await serve(paths, [hoverTool()]);
