@@ -687,6 +687,23 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(secondAdvice).not.toContain('answer from ref-a for private');
   });
 
+  it('(40) reserializing the same prefix with object keys in another order reuses the turn advice', async () => {
+    const c = await startMoa('m40');
+    tagAnswers(c.fake, () => 'order');
+    const firstMessages = [{ role: 'user', content: [{ type: 'text', text: 'ordered plan' }] }];
+    const reorderedMessages = [{ content: [{ text: 'ordered plan', type: 'text' }], role: 'user' }];
+
+    const first = await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', firstMessages) });
+    expect(first.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+
+    const second = await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', reorderedMessages) });
+    expect(second.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+    const advice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(advice).toContain('answer from ref-a for order');
+  });
+
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {
     const c = await startMoa('m7');
     const body = moaBody('sonnet', [user('hello')]);

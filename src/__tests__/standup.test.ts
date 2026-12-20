@@ -693,6 +693,24 @@ describe('standup skill: room protocol', () => {
     expect(tail.stdout).not.toContain('m3');
   });
 
+  it('does not treat markdown headings inside a post as speaker turns', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+
+    const posted = standup(repo, [
+      'post', '--agent', 'alice',
+      '--message', 'Please check:\n### Concern — compatibility\nbody',
+      '--agree', 'merge plan',
+    ]);
+    expect(posted.status, posted.stderr).toBe(0);
+
+    const status = standup(repo, ['status']);
+    expect(status.status, status.stderr).toBe(0);
+    expect(status.stdout).toContain('turns   : 1');
+    expect(status.stdout).toContain('alice  AGREE: merge plan');
+    expect(status.stdout).not.toContain('Concern');
+  });
+
   it('exits 3 and leaves the room untouched when a fresh lock outlasts the wait time', () => {
     const { repo } = makeWorktreeRepo();
     openRoom(repo);

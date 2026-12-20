@@ -345,10 +345,11 @@ function yamlList(yaml, key) {
     .filter(Boolean);
 }
 
-// Parse chat turns: each starts with "### <agent> — <iso>".
+// Parse chat turns: each starts with "### <agent> — <iso>". The timestamp must match nowIso(), so an ordinary Markdown
+// heading inside a post is not read as a speaker turn.
 function parseTurns(body) {
   const turns = [];
-  const re = /^###\s+(.+?)\s+—\s+(\S+)\s*$/gm;
+  const re = /^###\s+(.+?)\s+—\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\s*$/gm;
   let m;
   const heads = [];
   while ((m = re.exec(body))) {

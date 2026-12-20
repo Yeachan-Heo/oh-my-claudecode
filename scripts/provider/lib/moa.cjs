@@ -158,6 +158,22 @@ function stripCacheControl(messages) {
   });
 }
 
+// Canonical JSON with object keys sorted at every depth, keeping array order. Two equivalent reserializations of the same
+// conversation prefix must hash the same.
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item) ?? 'null').join(',')}]`;
+  if (value && typeof value === 'object') {
+    const parts = [];
+    for (const key of Object.keys(value).sort()) {
+      const serialized = stableStringify(value[key]);
+      if (serialized === undefined) continue;
+      parts.push(`${JSON.stringify(key)}:${serialized}`);
+    }
+    return `{${parts.join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
 // Key of the turn a request belongs to inside one conversation: a hash of the stable conversation prefix through its
 // latest opening user message (a message without tool_result) and the number of user turns up to it. Tool iterations
 // after that opening message share the key; different earlier context cannot reuse another turn's advice. Null without a user turn.
@@ -173,7 +189,7 @@ function turnKeyOf(messages) {
   }
   if (openingIndex === -1) return null;
   const prefix = stripCacheControl(messages.slice(0, openingIndex + 1));
-  const digest = createHash('sha256').update(JSON.stringify(prefix)).digest('hex');
+  const digest = createHash('sha256').update(stableStringify(prefix)).digest('hex');
   return `${digest}:${turns}`;
 }
 

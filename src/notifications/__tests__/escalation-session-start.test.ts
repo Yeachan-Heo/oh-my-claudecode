@@ -38,6 +38,20 @@ function entry(id: string, severity: string, minutesAgo = 1): Record<string, unk
   };
 }
 
+function pendingMarker(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    token: "token",
+    pid: process.pid,
+    started_at: new Date().toISOString(),
+    before: {
+      severity: "MEDIUM",
+      reescalation_count: 0,
+      last_escalated_at: new Date(Date.now() - 300 * 60_000).toISOString(),
+    },
+    ...overrides,
+  };
+}
+
 function writeEscalations(escalations: Array<Record<string, unknown>>): void {
   const stateDir = join(project, ".omc", "state");
   mkdirSync(stateDir, { recursive: true });
@@ -176,19 +190,7 @@ describe("SessionStart re-escalation of stale entries", () => {
     writeEscalations([
       entry("esc-fresh", "HIGH", 1),
       entry("esc-critical", "CRITICAL", 300),
-      {
-        ...entry("esc-pending", "HIGH", 300),
-        pending_raise: {
-          token: "token",
-          pid: process.pid,
-          started_at: new Date().toISOString(),
-          before: {
-            severity: "MEDIUM",
-            reescalation_count: 0,
-            last_escalated_at: new Date(Date.now() - 300 * 60_000).toISOString(),
-          },
-        },
-      },
+      { ...entry("esc-pending", "HIGH", 300), pending_raise: pendingMarker() },
     ]);
     const marker = join(project, "reescalated.txt");
 
@@ -207,5 +209,36 @@ describe("SessionStart re-escalation of stale entries", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 1500));
     expect(existsSync(marker)).toBe(false);
+  });
+
+  it("starts a recovery child for orphaned pending raises with a dead owner, including a pending CRITICAL", async () => {
+    writeStubDist();
+    writeEscalations([
+      { ...entry("esc-orphan", "HIGH", 300), pending_raise: pendingMarker({ pid: 0 }) },
+      { ...entry("esc-orphan-critical", "CRITICAL", 300), pending_raise: pendingMarker({ pid: 0 }) },
+    ]);
+    const marker = join(project, "reescalated.txt");
+
+    sessionStart({ OMC_ESCALATION: "1", OMC_TEST_REESCALATE_MARKER: marker }, pluginRoot);
+
+    expect(await waitFor(() => existsSync(marker))).toBe(true);
+  });
+
+  it("starts a recovery child when a pending raise lease has expired even with a live pid", async () => {
+    writeStubDist();
+    writeEscalations([
+      {
+        ...entry("esc-expired", "HIGH", 300),
+        pending_raise: pendingMarker({
+          pid: process.pid,
+          started_at: new Date(Date.now() - 2 * 3600_000).toISOString(),
+        }),
+      },
+    ]);
+    const marker = join(project, "reescalated.txt");
+
+    sessionStart({ OMC_ESCALATION: "1", OMC_TEST_REESCALATE_MARKER: marker }, pluginRoot);
+
+    expect(await waitFor(() => existsSync(marker))).toBe(true);
   });
 });
