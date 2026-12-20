@@ -141,6 +141,18 @@ describe('scanMailboxOutstanding', () => {
     expect(result).toEqual({ 'worker-1': { undeliveredInbound: 0, undeliveredOutbound: 0 } });
   });
 
+  it('reads the legacy JSONL when the canonical JSON is malformed or has no messages array', async () => {
+    const nowIso = new Date().toISOString();
+    const legacyRows = `${JSON.stringify({ message_id: 'j1', from_worker: 'leader-fixed', to_worker: 'worker-1', body: 'a', created_at: nowIso })}\n${JSON.stringify({ message_id: 'j2', from_worker: 'leader-fixed', to_worker: 'worker-1', body: 'b', created_at: nowIso })}\n`;
+    writeFileSync(join(dir, 'worker-1.jsonl'), legacyRows);
+
+    writeFileSync(join(dir, 'worker-1.json'), '{}');
+    expect((await scanMailboxOutstanding(dir))['worker-1']).toEqual({ undeliveredInbound: 2, undeliveredOutbound: 0 });
+
+    writeFileSync(join(dir, 'worker-1.json'), '{"worker":"worker-1","messages":[');
+    expect((await scanMailboxOutstanding(dir))['worker-1']).toEqual({ undeliveredInbound: 2, undeliveredOutbound: 0 });
+  });
+
   it('counts a message present in both mailbox files once', async () => {
     const nowIso = new Date().toISOString();
     const undelivered = { message_id: 'm1', from_worker: 'leader-fixed', to_worker: 'worker-1', body: 'hi', created_at: nowIso };
