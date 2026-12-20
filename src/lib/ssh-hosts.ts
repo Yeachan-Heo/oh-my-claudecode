@@ -96,9 +96,13 @@ export function validateSshHostEntry(value: unknown): SshEntryCheck {
   return { ok: true, entry };
 }
 
-/** The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command. */
-export function sshTargetArgs(entry: SshHostEntry): string[] {
+/**
+ * The ssh arguments that name a host: connection options, then "--" and the target. The caller appends the command.
+ * `knownHostsFile` replaces the user's known_hosts for this call only.
+ */
+export function sshTargetArgs(entry: SshHostEntry, knownHostsFile?: string): string[] {
   const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
+  if (knownHostsFile !== undefined) args.push('-o', `UserKnownHostsFile=${knownHostsFile}`);
   if (entry.port !== undefined) args.push('-p', String(entry.port));
   if (entry.key !== undefined) args.push('-i', entry.key);
   args.push('--', entry.user !== undefined ? `${entry.user}@${entry.host}` : entry.host);

@@ -6,7 +6,7 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { addCronJob, type CronEnv, type CronResult, listCronJobs } from '../cli/commands/cron.js';
+import { addCronJob, type CronEnv, type CronResult, defaultCronEnv, listCronJobs } from '../cli/commands/cron.js';
 import type { ReportPeriod } from './collect-github.js';
 import { validateScope } from './generate.js';
 
@@ -33,8 +33,21 @@ export function jobNameFor(period: ReportPeriod): string {
   return `team-report-${period}`;
 }
 
-/** The script holds only validated values (names, digits), so nothing needs shell quoting. */
-export function teamReportScript(options: Omit<ScheduleOptions, 'cwd' | 'cron'>): string {
+/** The node, CLI and PATH of the scheduling shell, which the job script runs with. The job starts with a bare environment. */
+export interface ScriptRuntime {
+  execPath: string;
+  cliPath: string;
+  path: string;
+}
+
+/** A single-quoted word in the script cannot hold a quote or a line break. */
+const UNQUOTABLE = /['\r\n]/;
+
+/**
+ * The script holds only validated values: names and digits from the options, and the runtime paths, which are single-quoted
+ * and checked here. It runs the same node and CLI that registered the job, so cron finds them without its own PATH.
+ */
+export function teamReportScript(options: Omit<ScheduleOptions, 'cwd' | 'cron'>, runtime: ScriptRuntime): string {
   const args = [`--period ${options.period}`];
   for (const org of options.orgs) args.push(`--org ${org}`);
   for (const repo of options.repos) args.push(`--repo ${repo}`);
@@ -43,10 +56,15 @@ export function teamReportScript(options: Omit<ScheduleOptions, 'cwd' | 'cron'>)
     '#!/usr/bin/env bash',
     '# Written by omc team-report schedule. Run schedule again to change it.',
     'set -euo pipefail',
+    `export PATH='${runtime.path}'`,
     'export OMC_TEAM_REPORT=1',
-    `omc team-report generate ${args.join(' ')}`,
+    `'${runtime.execPath}' '${runtime.cliPath}' team-report generate ${args.join(' ')}`,
     '',
   ].join('\n');
+}
+
+function unquotable(label: string, value: string): string | undefined {
+  return UNQUOTABLE.test(value) ? `${label} contains characters that cannot be written into a scheduler entry: ${value}` : undefined;
 }
 
 export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<CronEnv> = {}): CronResult {
@@ -58,10 +76,18 @@ export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<
     return { exitCode: 1, message: `${name} is already scheduled; remove it first with omc cron remove ${name}` };
   }
 
+  const env = { ...defaultCronEnv(), ...overrides };
+  if (!env.cliPath) return { exitCode: 1, message: 'cannot determine the omc CLI path for the scheduler entry' };
+  const runtime: ScriptRuntime = { execPath: env.execPath, cliPath: env.cliPath, path: process.env.PATH ?? '' };
+  for (const [label, value] of [['node path', runtime.execPath], ['omc CLI path', runtime.cliPath], ['PATH', runtime.path]] as const) {
+    const refused = unquotable(label, value);
+    if (refused) return { exitCode: 1, message: refused };
+  }
+
   const script = `.omc/cron-scripts/${name}.sh`;
   const absolute = join(options.cwd, script);
   mkdirSync(dirname(absolute), { recursive: true });
-  writeFileSync(absolute, teamReportScript(options));
+  writeFileSync(absolute, teamReportScript(options, runtime));
 
   return addCronJob(
     {

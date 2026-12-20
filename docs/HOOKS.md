@@ -675,6 +675,7 @@ Opt-in rules for `Bash` calls, default off. `OMC_BASH_INTERCEPT` is a comma-sepa
 |----------|---------|-------------|
 | `OMC_BASH_INTERCEPT` | unset (off) | `cat`, `sed`, `tail`, `tail-strip`, `head`, `search`. The suggested starting set is `cat,sed,tail`. |
 | `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `bash-intercept.jsonl`. |
+| `OMC_RTK` | unset (off) | Set to `1` to rewrite a `Bash` command through rtk (`rtk rewrite`), so the output the model reads is shorter. Needs rtk 0.25.0 or newer on `PATH`. Off in auto permission mode, on the Codex path, and for a command that carries a secret placeholder. `RTK_DISABLED` set to any value turns it off. Every rtk call runs with `RTK_REWRITE_HOST=claude`; an rtk release that reads it leaves a command that an ask rule decides unrewritten. An older rtk ignores it and can rewrite such a command past its ask rule. |
 
 Refusing rules stop the call with a reason that names the tool to use instead:
 

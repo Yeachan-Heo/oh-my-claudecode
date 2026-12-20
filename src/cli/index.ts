@@ -1838,7 +1838,7 @@ program.addCommand(factoryCommand());
 program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
-program.addCommand(mobileCommand());
+if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 
 /**
  * Returns the fully-configured commander program.

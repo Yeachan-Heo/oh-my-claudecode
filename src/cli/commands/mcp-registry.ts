@@ -24,8 +24,10 @@ import {
 import { isRemoteMcpDisabled } from '../../lib/security-config.js';
 import {
   addUnifiedMcpRegistryEntry,
+  claudeMcpConfigHasServer,
+  getClaudeMcpConfigPath,
   getUnifiedMcpRegistryEntry,
-  readUnifiedMcpRegistry,
+  hasUnifiedMcpRegistryEntry,
   removeUnifiedMcpRegistryEntry,
   type UnifiedMcpRegistryEntry,
 } from '../../installer/mcp-registry.js';
@@ -214,8 +216,35 @@ function projectMcpServers(): Record<string, unknown> {
 
 /** Whether the scope already holds a server with this name. */
 export function hasMcpServer(scope: McpServerScope, name: string): boolean {
-  const servers = scope === 'user' ? readUnifiedMcpRegistry() : projectMcpServers();
-  return Object.hasOwn(servers, name);
+  return scope === 'user' ? hasUnifiedMcpRegistryEntry(name) : Object.hasOwn(projectMcpServers(), name);
+}
+
+/**
+ * Writes one server entry in the scope, replacing the entry with this name when `replaces` is set. A project entry is
+ * removed before its replacement is added, so the previous entry is added back when the new one cannot be added.
+ */
+export async function setMcpServer(
+  scope: McpServerScope,
+  name: string,
+  config: UnifiedMcpRegistryEntry,
+  replaces: boolean,
+): Promise<string> {
+  if (scope === 'user' || !replaces) return writeMcpServer(scope, name, config, replaces);
+  const previous = projectMcpServers()[name] as UnifiedMcpRegistryEntry | undefined;
+  await removeMcpServer('project', name);
+  try {
+    await addToClaudeProjectScope(name, config);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (previous === undefined) throw error;
+    try {
+      await addToClaudeProjectScope(name, previous);
+    } catch {
+      throw new McpCommandError(`${message} The previous ${name} entry was removed and could not be restored; add it again by hand.`);
+    }
+    throw new McpCommandError(`${message} The previous ${name} entry was restored.`);
+  }
+  return `Replaced ${name} in the Claude Code project scope.`;
 }
 
 /** Writes one server entry in the scope and returns the line to print. */
@@ -249,7 +278,9 @@ export async function removeMcpServer(scope: McpServerScope, name: string): Prom
     return `Removed ${name} from the Claude Code project scope.`;
   }
   const sync = removeUnifiedMcpRegistryEntry(name);
-  return `Removed ${name} from the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`;
+  const line = `Removed ${name} from the OMC MCP registry (${sync.registryPath}) and synced Claude and Codex config.`;
+  if (!claudeMcpConfigHasServer(name)) return line;
+  return `${line}\n${name} is still in the Claude config (${getClaudeMcpConfigPath()}). OMC does not manage it, so remove it there by hand.`;
 }
 
 /** Adds a Smithery server to the user scope (OMC registry) or the project scope (Claude Code); returns the exit code. */

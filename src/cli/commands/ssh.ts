@@ -6,8 +6,8 @@
 
 import { Command } from 'commander';
 import { spawn } from 'child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
-import { homedir } from 'os';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { homedir, tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { createInterface } from 'readline/promises';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -21,7 +21,7 @@ import {
   type SshHostEntry,
   type SshHostScope,
 } from '../../lib/ssh-hosts.js';
-import { quotePosix, runSsh } from '../../tools/ssh/transport.js';
+import { quotePosix, runSsh, SSH_CONNECT_FAILED } from '../../tools/ssh/transport.js';
 import { integerOption } from '../utils/integer-option.js';
 
 export type ConfirmTrust = (question: string) => Promise<boolean>;
@@ -155,20 +155,35 @@ async function guard(task: () => Promise<number>): Promise<void> {
   if (code !== 0) process.exitCode = code;
 }
 
-/** The canonical form of a remote directory: the physical path that the host's shell reports after `cd`. */
+/**
+ * The canonical form of a remote directory: the physical path that the host's shell reports after `cd`. With a confirmed
+ * host key line, ssh checks the host against that line only, so the root is resolved before known_hosts is written.
+ */
 async function resolveRemoteRoot(
   entry: SshHostEntry,
   root: string,
+  trustedLine: string | undefined,
 ): Promise<{ ok: true; root: string } | { ok: false; message: string }> {
-  const run = await runSsh([...sshTargetArgs(entry), `cd -- ${quotePosix(root)} && pwd -P`], COMMAND_TIMEOUT_MS);
-  if (run.failure !== undefined || run.timedOut) {
-    return { ok: false, message: `ssh did not answer for "${entry.name}"` };
+  const dir = trustedLine === undefined ? undefined : mkdtempSync(join(tmpdir(), 'omc-ssh-root-'));
+  try {
+    const knownHostsFile = dir === undefined ? undefined : join(dir, 'known_hosts');
+    if (dir !== undefined && trustedLine !== undefined) writeFileSync(join(dir, 'known_hosts'), `${trustedLine}\n`, { mode: 0o600 });
+    const run = await runSsh([...sshTargetArgs(entry, knownHostsFile), `cd -- ${quotePosix(root)} && pwd -P`], COMMAND_TIMEOUT_MS);
+    if (run.failure !== undefined || run.timedOut) {
+      return { ok: false, message: `ssh did not answer for "${entry.name}"` };
+    }
+    if (run.exitCode === SSH_CONNECT_FAILED) {
+      const reason = run.stderr.trim().split('\n').pop() ?? '';
+      return { ok: false, message: `ssh could not connect to "${entry.name}" or verify its host key (exit code ${SSH_CONNECT_FAILED})${reason ? `: ${reason}` : ''}` };
+    }
+    const canonical = run.stdout.trim().split('\n').pop()?.trim() ?? '';
+    if (run.exitCode !== 0 || !canonical.startsWith('/')) {
+      return { ok: false, message: `root "${root}" is not a directory on "${entry.name}" (exit code ${run.exitCode})` };
+    }
+    return { ok: true, root: canonical };
+  } finally {
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
   }
-  const canonical = run.stdout.trim().split('\n').pop()?.trim() ?? '';
-  if (run.exitCode !== 0 || !canonical.startsWith('/')) {
-    return { ok: false, message: `root "${root}" is not a directory on "${entry.name}" (exit code ${run.exitCode})` };
-  }
-  return { ok: true, root: canonical };
 }
 
 function describeEntry(host: SshHostEntry & { scope: SshHostScope }): string {
@@ -272,17 +287,9 @@ async function addHost(name: string, host: string, options: AddOptions, confirm:
   };
   if (nameTaken(readSshHostFileEntries(path))) return refuseTaken();
 
-  if (check.entry.root !== undefined) {
-    const resolved = await resolveRemoteRoot(check.entry, check.entry.root);
-    if (resolved.ok === false) {
-      console.error(`host not added: ${resolved.message}`);
-      return 1;
-    }
-    check.entry.root = resolved.root;
-  }
-
-  // The key is confirmed before anything is written. The registry is read again after the prompt, which can wait for
-  // a long time, so an entry added meanwhile is kept. known_hosts changes only after the registry is written.
+  // The key is confirmed before the host is contacted again or anything is written. The registry is read again after the
+  // prompt, which can wait for a long time, so an entry added meanwhile is kept. known_hosts changes only after the
+  // registry is written.
   let trustedLine: string | undefined;
   if (options.trustHost === true) {
     trustedLine = await confirmHostKey(check.entry, confirm);
@@ -290,6 +297,15 @@ async function addHost(name: string, host: string, options: AddOptions, confirm:
       console.error('host key not trusted; nothing was added');
       return 1;
     }
+  }
+
+  if (check.entry.root !== undefined) {
+    const resolved = await resolveRemoteRoot(check.entry, check.entry.root, trustedLine);
+    if (resolved.ok === false) {
+      console.error(`host not added: ${resolved.message}`);
+      return 1;
+    }
+    check.entry.root = resolved.root;
   }
 
   const entries = readSshHostFileEntries(path);

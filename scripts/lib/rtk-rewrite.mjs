@@ -6,6 +6,11 @@
 // output leaves the original command. rtk must be 0.25.0 or newer. Its version is probed at most once per PROBE_TTL_MS, cached in
 // the state directory, because each hook run is a new process.
 //
+// Every `rtk rewrite` call runs with RTK_REWRITE_HOST=claude, in place of any value the parent set. An rtk that reads the variable
+// (rtk-ai/rtk#4646) leaves a command that one of the user's ask rules decides unrewritten, so Claude Code still prompts on the
+// original command. An older rtk ignores the variable and keeps rewriting such a command, so an ask rule on the original command can
+// be bypassed there. MIN_VERSION is not raised for this, because the first release that reads the variable is not confirmed.
+//
 // Exports:
 //   classifyWithRtk(command, { run, env }) -> { code, rewritten }: the exit code of `rtk rewrite`, or null when rtk cannot run, and the
 //     printed command, or null when it printed nothing. No OMC_RTK gate and no version probe.
@@ -79,7 +84,7 @@ function compareVersions(a, b) {
 // Classifies a command with `rtk rewrite -- <command>`: the exit code (null when rtk cannot run) and the printed command (null when the
 // output is empty). The caller decides what an exit code means.
 export function classifyWithRtk(command, { run = defaultRun, env = process.env } = {}) {
-  const result = run(['rewrite', '--', command], env);
+  const result = run(['rewrite', '--', command], { ...env, RTK_REWRITE_HOST: 'claude' });
   if (!result) return { code: null, rewritten: null };
   const rewritten = result.stdout.replace(/\r?\n$/, '');
   return { code: result.status, rewritten: rewritten.trim() === '' ? null : rewritten };
