@@ -561,6 +561,15 @@ function checkPipelineAutopilot(
   const tracking = readPipelineTracking(state);
   if (!tracking) return null;
 
+  // A failed stage is neither complete nor active: report it, never as complete.
+  if (tracking.stages[tracking.currentStageIndex]?.status === "failed") {
+    return {
+      shouldBlock: false,
+      message: "[AUTOPILOT FAILED] Pipeline stage failed.",
+      phase: "failed",
+    };
+  }
+
   const currentAdapter = getCurrentStageAdapter(tracking);
   if (!currentAdapter) {
     // No more stages — pipeline is complete
