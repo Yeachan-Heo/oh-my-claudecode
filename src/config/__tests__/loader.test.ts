@@ -10,7 +10,7 @@ import {
   validateTeamConfig,
 } from "../loader.js";
 import type { PluginConfig } from "../../shared/types.js";
-import { registerCustomProviders } from "../../team/custom-providers.js";
+import { getCustomProviderContract, registerCustomProviders } from "../../team/custom-providers.js";
 import { saveAndClear, restore } from "./test-helpers.js";
 
 const ALL_KEYS = [
@@ -1329,6 +1329,15 @@ describe("loadConfig() — team.customProviders is defined only in the user conf
     writeFileSync(join(tempDir, ".claude", "omc.jsonc"), JSON.stringify({ team: { customProviders } }));
 
     expect(() => loadConfig()).toThrow(/project team\.customProviders/);
+  });
+
+  it("leaves the project section ignored while the switch is off", () => {
+    vi.stubEnv("OMC_TEAM_CUSTOM_PROVIDERS", "0");
+    mkdirSync(join(tempDir, ".claude"), { recursive: true });
+    writeFileSync(join(tempDir, ".claude", "omc.jsonc"), JSON.stringify({ team: { customProviders } }));
+
+    expect(() => loadConfig()).not.toThrow();
+    expect(getCustomProviderContract("mycli")).toBeUndefined();
   });
 
   it("accepts team.customProviders in the user config", () => {
