@@ -8,13 +8,15 @@ const ROOT = join(import.meta.dirname, '..', '..');
 // sorted by name. `maxBytes` caps the SKILL.md size.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'actions-audit', maxBytes: 7000 },
+  { name: 'api-debug', maxBytes: 7000 },
+  { name: 'attach-debugger', maxBytes: 7000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'bot-webhook-ui', maxBytes: 4000 },
   { name: 'co-change', maxBytes: 6000 },
-  { name: 'goal-draft', maxBytes: 9500 },
   { name: 'curate-skills', maxBytes: 3000 },
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'eval-integrity', maxBytes: 5000 },
+  { name: 'goal-draft', maxBytes: 9500 },
   { name: 'moonshot', maxBytes: 3000 },
   { name: 'pr-program', maxBytes: 8192 },
   { name: 'repo-health', maxBytes: 6000 },
@@ -28,9 +30,10 @@ function linksIn(text: string): string[] {
 }
 
 describe('manual skill contract', () => {
-  it('lists skills sorted by name', () => {
+  it('lists skills sorted by name with unique names', () => {
     const names = MANUAL_SKILLS.map((skill) => skill.name);
     expect(names).toEqual([...names].sort());
+    expect(new Set(names).size).toBe(names.length);
   });
 
   for (const { name, maxBytes } of MANUAL_SKILLS) {

@@ -1,0 +1,62 @@
+---
+name: attach-debugger
+description: Attach a debugger to a running or freshly started Node or Python process when console output does not explain the bug. Manual only; loopback only; never attaches to production without consent.
+disable-model-invocation: true
+---
+
+# Attach Debugger
+
+Use this when a bug needs the live state at one point: a value at a breakpoint, a stack at the moment of failure, or an expression evaluated in a frame. Skip it when `console.log` or a failing test already shows the cause in a minute.
+
+Do not use this for production processes. Attach only to a process the operator started for this investigation, and only after the operator agrees in the current conversation.
+
+## Choose the tool
+
+| Target | Tool | Notes |
+| --- | --- | --- |
+| Node, scripted probe | `node "{skill_dir}/scripts/cdp-break.mjs"` | Breakpoint, locals, evaluated expressions, heap snapshot, CPU profile. Needs Node 22. |
+| Node, interactive | `node inspect` inside `tmux` | Only in a tmux pane; the agent shell cannot drive an interactive REPL. See [node inspect](references/node-inspect.md). |
+| Node, DAP client | `debug` tool, when this session exposes it | Needs `js-debug-adapter`; use it when the adapter is installed. |
+| Python | `python3 -m pdb -c ...` | Non-interactive command form. See [Python fragment](references/python-pdb-debugpy.md). |
+| Python, remote | `debugpy --listen 127.0.0.1:PORT --wait-for-client` plus the `debug` tool | Without the tool, say a DAP client is needed. |
+
+Prefer the script before tmux: it needs no terminal and its output is JSON you can quote.
+
+## Start the target
+
+- `node --inspect-brk=0 app.js` pauses before the first line and prints the chosen port on stderr: `Debugger listening on ws://127.0.0.1:PORT/`. Use `--inspect-brk` when the bug happens at startup.
+- `node --inspect=0 app.js` starts without pausing. Use it when the bug needs a warm process.
+- `--inspect=0` asks the OS for a free port, which avoids a collision with another process on 9229.
+- Attach to a process already running with `kill -USR1 <pid>`, which makes Node open the inspector on the default port; then `node inspect -p <pid>` connects to it.
+
+Inspector ports must bind to `127.0.0.1` only. The inspector gives code execution to anyone who can reach its port. Do not pass `--inspect=0.0.0.0:...`, and do not forward the port.
+
+## Probe with the script
+
+```bash
+node "{skill_dir}/scripts/cdp-break.mjs" --port PORT --break 'app\.js$:42' --eval 'user.id' --timeout 30
+```
+
+`--break` takes a URL regex and a 1-based line. The output is JSON with `reason`, `frames`, `locals` (top frame, local scope), and `eval` (one value per `--eval`). The target resumes after the probe. The script refuses any host other than loopback.
+
+## Checklist
+
+1. Write the question first: which value, at which line, in which request.
+2. Reproduce with the smallest input. Note the command, the commit, and the Node or Python version.
+3. Start the target with the inspector flag and record the port.
+4. Probe one breakpoint, read locals, and evaluate only read-only expressions. A probe that writes state changes the bug; do not run one.
+5. Map the transpiled location back to source. Breakpoints and frames show compiled lines unless the sourcemap is loaded; start Node with `--enable-source-maps` to map stack traces.
+6. Remove breakpoints and stop the target. Report the observed values and what they do not prove.
+
+## Pitfalls
+
+- Vitest or Jest workers: run one file with `--no-file-parallelism` (Vitest) so the breakpoint is hit in the process you probe.
+- tsx: start the script with `node --inspect-brk --import tsx ./file.ts` so the inspector attaches to the process that runs the code.
+- Ports in use: use `--inspect=0` and read the chosen port from stderr. Do not kill another process to free a port.
+- Paused process: a paused target does not serve requests. Resume it or stop it when the probe ends.
+
+## Boundaries
+
+- Do not attach to a process you did not start without the operator's agreement.
+- Do not print tokens, cookies, or personal data from locals into a report. Name the field and say it was redacted.
+- Debugging ends at observation. A code fix goes through the bug-fix route.

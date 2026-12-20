@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (110 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (112 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 112 entries: 110 canonical skills (88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(112);
+      // 114 entries: 112 canonical skills (88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session + api-debug + attach-debugger) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(114);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -128,12 +128,14 @@ describe('Builtin Skills', () => {
         'actions-audit',
         'agent-doc-discipline',
         'ai-slop-cleaner',
+        'api-debug',
         'architect',
         'architecture-survey',
         'arena',
         'ask',
         'aside',
         'ask-navigator',
+        'attach-debugger',
         'autopilot',
         'autoresearch',
         'babysit',
@@ -981,8 +983,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session = 110 canonical
-      expect(names).toHaveLength(110);
+      // 88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session + api-debug + attach-debugger = 112 canonical
+      expect(names).toHaveLength(112);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1025,10 +1027,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program and the eleven layer-1 skills added as real skill directories (103 canonical + 2 aliases)
-      expect(names).toHaveLength(105);
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; km added with the work context mode; doc-delivery added with the docs export; whats-new added with the decision ledger
-      expect(names).toHaveLength(100); // 98 canonical + 2 aliases
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, the eleven layer-1 skills, km, doc-delivery, whats-new, session-audit, aside, ui-design-qa, import-session, api-debug and attach-debugger added as real skill directories (112 canonical + 2 aliases)
+      expect(names).toHaveLength(114);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
