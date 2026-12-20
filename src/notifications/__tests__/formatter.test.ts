@@ -55,6 +55,22 @@ describe("formatSessionIdle", () => {
   });
 });
 
+describe("formatCronOutput", () => {
+  it("fences script output so Markdown punctuation cannot break the Telegram message", () => {
+    const text = "cpu_load 91%\n*bold* and `code` and ```fence```";
+    const result = formatNotification({
+      event: "cron-output",
+      sessionId: "cron:disk",
+      message: "",
+      timestamp: new Date().toISOString(),
+      projectPath: "/tmp/test",
+      cronOutput: text,
+    });
+    expect(result).toContain("**cron disk**");
+    expect(result).toContain("```\ncpu_load 91%\n*bold* and `code` and '''fence'''\n```");
+  });
+});
+
 describe("formatNotification routing", () => {
   const basePayload: NotificationPayload = {
     event: "session-idle",

@@ -5,7 +5,7 @@
  * Regression guard for duplicate command registration (e.g. 'team' registered twice).
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { readFileSync } from 'fs';
 import { join, dirname } from 'path';
@@ -66,6 +66,51 @@ describe('CLI runtime boot', () => {
 
     // Should output a semver-like version string
     expect(result.trim()).toMatch(/^\d+\.\d+\.\d+/);
+  });
+});
+
+describe('scheduled-cron and plans command switches', () => {
+  const SWITCHES = ['OMC_CRON', 'OMC_PLANS'] as const;
+  const saved = new Map<string, string | undefined>();
+
+  beforeEach(() => {
+    for (const name of SWITCHES) saved.set(name, process.env[name]);
+  });
+
+  afterEach(() => {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    vi.unstubAllEnvs();
+  });
+
+  /** Builds a fresh program with only the given switches set, and returns its top-level command names. */
+  async function commandNames(env: Partial<Record<(typeof SWITCHES)[number], string>>): Promise<string[]> {
+    for (const name of SWITCHES) delete process.env[name];
+    Object.assign(process.env, env);
+    vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
+    vi.resetModules();
+    const { buildProgram } = await import('../index.js');
+    return buildProgram().commands.map((command) => command.name());
+  }
+
+  it('registers neither cron nor plans when no switch is set', async () => {
+    const names = await commandNames({});
+    expect(names).not.toContain('cron');
+    expect(names).not.toContain('plans');
+  });
+
+  it('registers cron only when OMC_CRON is exactly 1', async () => {
+    expect(await commandNames({ OMC_CRON: '1' })).toEqual(expect.arrayContaining(['cron']));
+    expect(await commandNames({ OMC_CRON: '1' })).not.toContain('plans');
+    expect(await commandNames({ OMC_CRON: '0' })).not.toContain('cron');
+  });
+
+  it('registers plans only when OMC_PLANS is exactly 1', async () => {
+    expect(await commandNames({ OMC_PLANS: '1' })).toEqual(expect.arrayContaining(['plans']));
+    expect(await commandNames({ OMC_PLANS: '1' })).not.toContain('cron');
+    expect(await commandNames({ OMC_PLANS: '0' })).not.toContain('plans');
   });
 });
 
