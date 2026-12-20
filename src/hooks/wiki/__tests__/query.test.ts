@@ -172,4 +172,39 @@ describe('Wiki Query', () => {
     expect(results.length).toBe(1);
     expect(results[0].score).toBeGreaterThan(0);
   });
+
+  it('returns no matches for an empty query text', () => {
+    writePage(tempDir, makePage('plain.md', {
+      title: 'Plain Page',
+      content: '\n# Plain\n\nSome ordinary content.\n',
+    }));
+
+    expect(queryWiki(tempDir, '')).toEqual([]);
+  });
+
+  it('scores an empty query text only by the tag filter', () => {
+    writePage(tempDir, makePage('secured.md', {
+      title: 'Secured Page',
+      tags: ['security'],
+      content: '\n# Secured\n\nSome ordinary content.\n',
+    }));
+
+    const results = queryWiki(tempDir, '', { tags: ['security'] });
+    expect(results.length).toBe(1);
+    expect(results[0].score).toBe(3);
+  });
+
+  it('counts a repeated query term once', () => {
+    writePage(tempDir, makePage('notes.md', {
+      title: 'Notes',
+      content: '\n# Notes\n\nSetup of auth here.\n',
+    }));
+
+    const single = queryWiki(tempDir, 'auth');
+    const repeated = queryWiki(tempDir, 'auth auth auth');
+    expect(single.length).toBe(1);
+    expect(single[0].score).toBe(1);
+    expect(repeated.length).toBe(1);
+    expect(repeated[0].score).toBe(single[0].score);
+  });
 });
