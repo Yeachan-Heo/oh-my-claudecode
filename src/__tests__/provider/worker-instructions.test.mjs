@@ -65,7 +65,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(carried(r).indexOf(join(deep, 'a', 'b', 'CLAUDE.local.md'))).toBeLessThan(carried(r).indexOf(join(deep, 'a', 'b', 'cwd', 'AGENTS.md')));
   });
 
-  it('(WI-3) a chain file of a directory above the task directory needs no area; an import target outside the task directory and the config directory is refused with one line', () => {
+  it('(WI-3) a chain file of a directory above the task directory is bounded by its own directory, not by the task area; an import target outside the task directory and the config directory is refused with one line', () => {
     const task = work({ 'task/CLAUDE.md': 'MARKER-TASK-wi3\n' });
     const dir = join(task, 'task');
     writeFileSync(join(task, 'above.md'), 'MARKER-ABOVE-wi3\n');
@@ -75,7 +75,7 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     // The chain file of the task directory imports ../above.md: outside the task directory, refused.
     expect(carried(r)).not.toContain(join(task, 'above.md'));
     expect(r.warnings.some((w) => w.includes(join(task, 'above.md')) && w.includes('outside the task working directory'))).toBe(true);
-    // A chain file above the task directory is the machine rules chain and passes without the area.
+    // A chain file above the task directory is bounded by its own directory and passes when it lies there.
     // It is planted beside the task directory (an ancestor of the working directory, above the task
     // directory, no ancestor of any other case) and removed before the case ends.
     writeFileSync(join(task, 'CLAUDE.md'), 'MARKER-MACHINE-wi3\n');
@@ -635,12 +635,49 @@ describe.skipIf(process.platform === 'win32')('provider worker project instructi
     expect(() => read(join(base, 'alias', 'dangling'))).not.toThrow();
     expect(texts(read(join(base, 'alias', 'dangling')))).toContain('MARKER-ALIAS-PARENT-wi62'); // the parent of a dangling link is a real directory and stays in the chain
     // The area boundary follows the physical layout: a chain file above the physical task directory
-    // is the machine rules chain, an import of it from inside is refused, whichever route names it.
+    // is bounded by its own directory, an import of it from inside is refused, whichever route names it.
     const viaLink = work({ 'real/CLAUDE.md': 'MARKER-OUT-wi62\n', 'real/proj/CLAUDE.md': '- @../CLAUDE.md\n' });
     symlinkSync(join(viaLink, 'real', 'proj'), join(viaLink, 'door'));
     const r = read(join(viaLink, 'door'));
     expect(carried(r)).toContain(join(viaLink, 'real', 'CLAUDE.md')); // as a chain file above the task directory
     expect(carried(r).filter((f) => f === join(viaLink, 'real', 'CLAUDE.md')).length).toBe(1);
+  });
+  it('(WI-62b) a chain file above the task directory that is a link to a file outside its directory is not carried; the refusal names the directory the link sits in', () => {
+    const base = work({ 'other.md': 'MARKER-OTHER-wi62b\n', 'proj/.keep': '' });
+    const outside = work({ 'finances-2026.txt': 'MARKER-FINANCE-wi62b\n' });
+    symlinkSync(join(outside, 'finances-2026.txt'), join(base, 'CLAUDE.md'));
+    const r = read(join(base, 'proj'));
+    expect(carried(r)).not.toContain(join(base, 'CLAUDE.md'));
+    expect(r.entries.map((e) => e.text).join('\n')).not.toContain('MARKER-FINANCE-wi62b');
+    expect(r.warnings.some((w) => w.includes(join(base, 'CLAUDE.md')) && w.includes(`lies outside the directory the link sits in (${base})`))).toBe(true);
+  });
+  it('(WI-62c) a chain file named .claude/CLAUDE.md whose directory is a link to a directory outside the task directory is not carried', () => {
+    const base = work({ 'proj/.keep': '' });
+    const outside = work({ 'docs/CLAUDE.md': 'MARKER-DOCS-wi62c\n' });
+    symlinkSync(join(outside, 'docs'), join(base, '.claude'));
+    const r = read(join(base, 'proj'));
+    expect(carried(r)).not.toContain(join(base, '.claude', 'CLAUDE.md'));
+    expect(r.entries.map((e) => e.text).join('\n')).not.toContain('MARKER-DOCS-wi62c');
+    expect(r.warnings.some((w) => w.includes(join(base, '.claude', 'CLAUDE.md')) && w.includes(`lies outside the directory the link sits in (${base})`))).toBe(true);
+  });
+  it('(WI-62d) a chain file above the task directory that is a link to a file inside its own directory is still carried', () => {
+    const base = work({ 'other.md': 'MARKER-INSIDE-wi62d\n', 'proj/.keep': '' });
+    symlinkSync(join(base, 'other.md'), join(base, 'CLAUDE.md'));
+    const r = read(join(base, 'proj'));
+    expect(carried(r)).toContain(join(base, 'CLAUDE.md'));
+    expect(r.warnings).toEqual([]);
+  });
+  it('(WI-62e) a chain file above the task directory that links to a file outside its directory is refused without marking the target settled: the same file imported from inside the task directory is still carried', () => {
+    const base = work({ 'proj/.keep': '' });
+    const cfg = work({ 'rules.md': 'MARKER-RULES-wi62e\n' });
+    const target = join(cfg, 'rules.md');
+    symlinkSync(target, join(base, 'CLAUDE.md'));
+    writeFileSync(join(base, 'proj', 'CLAUDE.md'), `- @${target}\n`);
+    const r = read(join(base, 'proj'), { configDir: cfg });
+    expect(carried(r)).not.toContain(join(base, 'CLAUDE.md'));
+    expect(r.warnings.some((w) => w.includes(join(base, 'CLAUDE.md')) && w.includes(`lies outside the directory the link sits in (${base})`))).toBe(true);
+    expect(carried(r)).toEqual([join(base, 'proj', 'CLAUDE.md'), target]);
+    expect(r.entries.map((e) => e.text).join('\n')).toContain('MARKER-RULES-wi62e');
   });
   it('(WI-63) a candidate import path is judged once before any disk work: a file that repeats one import hundreds of thousands of times is one candidate, in bounded time, and one beyond the depth limit counts once', () => {
     const imports = (text) => instructions.instructionImports(text, '/d', '/h');
@@ -1066,9 +1103,13 @@ describe('provider worker project instructions: platform-aware path judgments', 
   it('(WI-34) the containment of one root judges through a separator boundary: a root equals its file area, a name that only extends the root is outside, on both platforms', () => {
     expect(instructions.pathWithin('C:\\repo\\n.md', 'C:\\repo', 'win32')).toBe(true);
     expect(instructions.pathWithin('C:\\repo', 'C:\\repo', 'win32')).toBe(true);
+    expect(instructions.pathWithin('C:\\REPO\\n.md', 'C:\\repo', 'win32')).toBe(true);
+    expect(instructions.pathWithin('C:\\REPO\\n.md', 'C:\\repo', 'win32', { caseInsensitive: false })).toBe(false);
     expect(instructions.pathWithin('C:\\rep\\n.md', 'C:\\repo', 'win32')).toBe(false);
     expect(instructions.pathWithin('C:\\repox\\n.md', 'C:\\repo', 'win32')).toBe(false);
     expect(instructions.pathWithin('/t/n.md', '/t', 'linux')).toBe(true);
+    expect(instructions.pathWithin('/t/n.md', '/', 'linux')).toBe(true);
+    expect(instructions.pathWithin('/', '/', 'linux')).toBe(true);
     expect(instructions.pathWithin('/t/n.md', '/t/', 'linux')).toBe(false); // the POSIX branch keeps its own spelling rules
     expect(instructions.pathWithin('/t2/n.md', '/t', 'linux')).toBe(false);
   });
