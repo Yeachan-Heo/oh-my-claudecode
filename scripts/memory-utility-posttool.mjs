@@ -9,7 +9,9 @@
 
 import { createRequire } from 'module';
 import { readStdin } from './lib/stdin.mjs';
-import { detectBashFailure } from './post-tool-verifier.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map(token => token.trim());
 const isDisabled = process.env.OMC_MEMORY_UTILITY !== '1' ||
@@ -39,14 +41,18 @@ function parsePayload(input) {
 }
 
 async function main() {
+  // The verifier module graph loads only when the hook is on: a switch-off call exits before any heavy import.
   if (isDisabled) return console.log(SILENT);
   const bridge = loadBridge();
   if (!bridge) return console.log(SILENT);
+  const { detectBashFailure } = await import('./post-tool-verifier.mjs');
 
   const data = parsePayload(await readStdin());
   const toolName = typeof data.tool_name === 'string' ? data.tool_name : '';
   // A failed Bash call arrives as PostToolUseFailure, with its output in the error field and no tool_response.
+  // A call the user interrupted (Esc) arrives the same way with is_interrupt true: it did not fail.
   const failed = data.hook_event_name === 'PostToolUseFailure';
+  const interrupted = data.is_interrupt === true;
   const raw = failed ? (data.error ?? '') : (data.tool_response ?? '');
   const responseText = typeof raw === 'string' ? raw : JSON.stringify(raw);
   await bridge.recordPostToolEvent({
@@ -57,7 +63,7 @@ async function main() {
     toolName,
     toolInput: data.tool_input ?? {},
     responseText,
-    bashFailed: toolName === 'Bash' && (failed || detectBashFailure(responseText)),
+    bashFailed: toolName === 'Bash' && !interrupted && (failed || detectBashFailure(responseText)),
   });
   console.log(SILENT);
 }

@@ -186,6 +186,9 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   let freeItems: MemoryItem[] = [];
   let verdicts: Array<{ id: string; verdict: string }> = [];
   let pointers: PointerItem[] = [];
+  // The external service is searched once per eligible prompt, and only where it injects (the on mode). It starts
+  // beside the wiki step, so the judge and the search share the hook's time instead of adding to each other.
+  const externalSearch = mode === 'on' && pastOK ? externalRecallText(input.root, query, env).catch(() => null) : null;
   if (pastOK && !strong) {
     const freeFound = (await freeHits(input.root, query)).filter(hit => !attenuated.has(hit.id));
     if (judge || !rerank) {
@@ -203,8 +206,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
 
   const items = [...approvedItems, ...freeItems].slice(0, MAX_ITEMS);
   const approvedIds = new Set(approvedItems.map(item => item.id));
-  // The external service is searched once per eligible prompt, and only where it injects (the on mode).
-  const external = mode === 'on' && pastOK ? await externalRecallText(input.root, query, env) : null;
+  const external = externalSearch === null ? null : await externalSearch;
 
   let hint: string | null = null;
   if (mode === 'on' && judge && judge.mode === 'select' && judgeOpen && state.seenReady) {

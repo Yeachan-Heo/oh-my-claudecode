@@ -154,12 +154,13 @@ export async function recordPostTool(root: string, event: PostToolEvent): Promis
   writeUtilityState(root, event.sessionId, state);
 }
 
-/** A reference to an injected item in the prompt: its id, or for a wiki page its slug as a whole word. */
+/**
+ * A reference to an injected item in the prompt: its id as a whole word, or for a wiki page its slug as a whole word.
+ * A longer id that starts with the same characters (wiki:deploy-old for wiki:deploy) is a different item.
+ */
 function pointsAt(prompt: string, id: string): boolean {
-  if (prompt.includes(id)) return true;
-  if (!id.startsWith('wiki:')) return false;
-  const slug = id.slice('wiki:'.length).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(^|[^\\p{L}\\p{N}_-])${slug}($|[^\\p{L}\\p{N}_-])`, 'iu').test(prompt);
+  const term = (id.startsWith('wiki:') ? id.slice('wiki:'.length) : id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^\\p{L}\\p{N}_-])${term}($|[^\\p{L}\\p{N}_-])`, 'iu').test(prompt);
 }
 
 /**

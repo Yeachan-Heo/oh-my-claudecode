@@ -6,7 +6,8 @@
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteJsonSync } from '../atomic-write.js';
-import { readObservations, utilityDir } from './observations.js';
+import { withFileLockSync } from '../file-lock.js';
+import { observationsPath, readObservations, utilityDir } from './observations.js';
 import { PROJECTION_SCHEMA } from './types.js';
 import { rankFactor, reduceObservations, reducerIdentity, type UtilityProjection } from './reducer.js';
 
@@ -14,11 +15,16 @@ export function projectionPath(root: string): string {
   return join(utilityDir(root), 'projection.json');
 }
 
-/** Reduce every stored observation and write the projection. */
+/**
+ * Reduce every stored observation and write the projection. The read and the write run under one lock, so a rebuild
+ * that read the rows before another rebuild's write cannot overwrite that write with the older rows.
+ */
 export function rebuildProjection(root: string): UtilityProjection {
-  const projection = reduceObservations(readObservations(root));
-  atomicWriteJsonSync(projectionPath(root), projection);
-  return projection;
+  return withFileLockSync(`${projectionPath(root)}.lock`, () => {
+    const projection = reduceObservations(readObservations(root));
+    atomicWriteJsonSync(projectionPath(root), projection);
+    return projection;
+  }, { timeoutMs: 2000 });
 }
 
 /** The stored projection, or null when it is missing, unreadable or built by another reducer. */
@@ -41,10 +47,21 @@ export interface UtilityEffect {
   attenuated: boolean;
 }
 
-/** The effect of each item subject, by memory id. Set subjects are reported, never applied to an item. */
+/**
+ * The effect of each item subject, by memory id. Set subjects are reported, never applied to an item. A projection that
+ * another reducer wrote is rebuilt from the stored observations, so the effects do not stay empty until the next row.
+ */
 export function utilityEffects(root: string): Map<string, UtilityEffect> {
   const effects = new Map<string, UtilityEffect>();
-  for (const subject of loadProjection(root)?.subjects ?? []) {
+  let projection = loadProjection(root);
+  if (projection === null && existsSync(observationsPath(root))) {
+    try {
+      projection = rebuildProjection(root);
+    } catch {
+      projection = null; // A lock that is not free in time leaves the effects empty for this call, as before.
+    }
+  }
+  for (const subject of projection?.subjects ?? []) {
     if (subject.kind !== 'item') continue;
     effects.set(subject.memory_ids[0], {
       factor: rankFactor(subject.utility, subject.confidence),

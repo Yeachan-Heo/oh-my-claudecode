@@ -66,7 +66,10 @@ async function promptTurn(bridge, data) {
   if (!prompt.trim()) return console.log(SILENT);
   // Off-record: nothing of this turn leaves the process, the search and the judge included.
   if (await isOffRecordEgress({ directory: cwd, sessionId, prompt })) return console.log(SILENT);
-  if (process.env.OMC_MEMORY_UTILITY === '1') loadUtilityBridge()?.recordOwnerCorrectionEvent({ cwd, sessionId, prompt });
+  // The skip token of the utility hook (memory-utility-posttool) turns off the owner-correction record as well.
+  if (process.env.OMC_MEMORY_UTILITY === '1' && !skipHooks.includes('memory-utility-posttool')) {
+    loadUtilityBridge()?.recordOwnerCorrectionEvent({ cwd, sessionId, prompt });
+  }
 
   const text = await bridge.recallForPrompt({ prompt, cwd, sessionId });
   if (!text) return console.log(SILENT);

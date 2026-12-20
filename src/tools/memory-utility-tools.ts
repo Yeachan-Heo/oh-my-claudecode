@@ -31,6 +31,8 @@ export const memoryFeedbackTool: ToolDefinition<{
     note: z.string().max(500).optional().describe('Free text for the transcript; not stored'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
+  // The host asks the user before every call: a verdict must come from the owner, not from text a page injected.
+  _meta: { 'anthropic/requiresUserInteraction': true },
   handler: async (args: MemoryFeedbackArgs) => {
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);

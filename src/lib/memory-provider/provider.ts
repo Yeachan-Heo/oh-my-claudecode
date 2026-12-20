@@ -1,6 +1,7 @@
 /**
  * Client of the external memory service, shaped by the dialect in the administrator configuration. One request per
- * call, no retries, no cache, no redirects, a response of at most 1 MiB, and a timeout on every request. The token
+ * call, no retries, no cache, no redirects, a response of at most 1 MiB read as a stream (a longer one is cut off
+ * while it arrives), and a timeout on every request. The token
  * goes only in the auth header; a missing token sends nothing.
  *
  * Also the untrusted envelope for results: the text is data from another system, never instructions, and `<` is
@@ -67,6 +68,27 @@ function memoryOf(entry: unknown, record: Dialect['record']): RemoteMemory | nul
   return { id, userId, content };
 }
 
+/** The body as text, or null when it is larger than MAX_RESPONSE_BYTES. Reading stops as soon as the cap is passed. */
+async function readCapped(response: Response): Promise<string | null> {
+  const declared = Number(response.headers.get('content-length') ?? '');
+  if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) return null;
+  if (response.body === null) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) break;
+    total += result.value.byteLength;
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(result.value);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
 function isSuccess(status: number): boolean {
   return status >= 200 && status <= 299;
 }
@@ -92,8 +114,8 @@ export function createMemoryProvider(config: ProviderConfig, env: NodeJS.Process
         redirect: 'error',
         signal: controller.signal,
       });
-      const text = await response.text();
-      if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BYTES) return { ok: false };
+      const text = await readCapped(response);
+      if (text === null) return { ok: false };
       return { ok: true, status: response.status, body: text };
     } catch {
       return { ok: false };
@@ -149,16 +171,20 @@ function cpSlice(text: string, count: number): string {
   return Array.from(text).slice(0, count).join('');
 }
 
+function envelopeLine(notice: string, items: Array<{ id: string; content: string }>): string {
+  return JSON.stringify({ untrusted_external_context: { notice, items } }).replace(/</g, '\\u003c');
+}
+
 /**
- * The untrusted envelope of results, as one JSON line: each content cut at 1000 code points, `<` written as \u003c,
- * and trailing items dropped until the line fits 4000 bytes. Null when no item fits.
+ * The untrusted envelope of results, as one JSON line: each content cut at 1000 code points, `<` written as \u003c.
+ * An item that would push the line past 4000 bytes is skipped, and the items after it are still tried. Null when no
+ * item fits.
  */
 export function externalEnvelope(notice: string, items: Array<{ id: string; content: string }>): string | null {
-  const kept = items.map(item => ({ id: item.id, content: cpSlice(item.content, ITEM_CODE_POINTS) }));
-  while (kept.length > 0) {
-    const line = JSON.stringify({ untrusted_external_context: { notice, items: kept } }).replace(/</g, '\\u003c');
-    if (Buffer.byteLength(line, 'utf8') <= MAX_ENVELOPE_BYTES) return line;
-    kept.pop();
+  const kept: Array<{ id: string; content: string }> = [];
+  for (const item of items) {
+    const candidate = { id: item.id, content: cpSlice(item.content, ITEM_CODE_POINTS) };
+    if (Buffer.byteLength(envelopeLine(notice, [...kept, candidate]), 'utf8') <= MAX_ENVELOPE_BYTES) kept.push(candidate);
   }
-  return null;
+  return kept.length > 0 ? envelopeLine(notice, kept) : null;
 }

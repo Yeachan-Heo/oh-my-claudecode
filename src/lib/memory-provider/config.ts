@@ -47,6 +47,7 @@ const dialectSchema = z.object({
 
 const configSchema = z.object({
   provider: z.object({
+    // Informational only: no code path branches on it. The wire format comes from the dialect file.
     type: z.enum(['mem0', 'http']),
     baseUrl: z.string().min(1).max(512),
     tokenEnv: envName,
@@ -66,6 +67,7 @@ const configSchema = z.object({
 export type Dialect = z.infer<typeof dialectSchema>;
 
 export interface ProviderConfig {
+  /** Informational only: the behaviour comes from the dialect, never from this value. */
   type: 'mem0' | 'http';
   /** Origin of the service (scheme, host, port). Paths come from the dialect. */
   baseUrl: string;
