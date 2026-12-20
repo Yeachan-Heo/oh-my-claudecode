@@ -93,6 +93,31 @@ function checkSyntax(shell: string, script: string): void {
   expect(result.status, result.stderr).toBe(0);
 }
 
+function writeFakeOmc(): void {
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(
+    join(bin, 'omc'),
+    `#!/bin/sh
+if [ -n "$HISTFILE" ] && [ -f "$HISTFILE" ] && grep -q pending-cmd "$HISTFILE"; then echo history-flushed; fi
+echo "omc $*"
+`,
+  );
+  chmodSync(join(bin, 'omc'), 0o755);
+}
+
+function runShellInit(
+  shell: 'bash' | 'zsh',
+  body: string,
+  envExtra: NodeJS.ProcessEnv = {},
+): { stdout: string; stderr: string; status: number | null } {
+  const shellPath = spawnSync('sh', ['-c', `command -v ${shell}`], { encoding: 'utf8' }).stdout.trim();
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${bin}:/usr/bin:/bin`, HOME: root, SHELL: `/bin/${shell}` };
+  delete env.HISTFILE;
+  Object.assign(env, envExtra);
+  const args = shell === 'zsh' ? ['-fic', body] : ['-c', body];
+  return spawnSync(shellPath, args, { encoding: 'utf8', timeout: 15_000, env });
+}
+
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'omc-term-'));
   bin = join(root, 'bin');
@@ -152,6 +177,26 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     await omc('run', '--name', '../escape', '--', 'hi');
     expect(process.exitCode).toBe(2);
     expect(calls()).toEqual([]);
+  });
+
+  it('refuses whitespace-only text with exit 2 and no state', async () => {
+    await omc('run', '--name', 'rev', '--', '   ');
+    expect(process.exitCode).toBe(2);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('give the text to send');
+    expect(calls()).toEqual([]);
+    expect(existsSync(join(root, 'state', 'term', 'sessions.json'))).toBe(false);
+  });
+
+  it.each(['not json', '[]', 'null'])('exits 1 without launching claude when sessions.json is invalid (%s)', async (content) => {
+    mkdirSync(join(root, 'state', 'term'), { recursive: true });
+    const file = join(root, 'state', 'term', 'sessions.json');
+    writeFileSync(file, content);
+    await omc('run', '--name', 'rev', '--', 'x');
+    expect(process.exitCode).toBe(1);
+    expect(stdout).toBe('');
+    expect(calls()).toEqual([]);
+    expect(readFileSync(file, 'utf8')).toBe(content);
   });
 
   it('sends the shell history only with --include-history, and warns', async () => {
@@ -250,7 +295,7 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     ['/bin/bash', 'echo from-bash', 'echo from-zsh'],
     ['/bin/zsh', 'echo from-zsh', 'echo from-bash'],
   ])('uses the active shell history (%s) when HISTFILE is not exported', async (shell, expected, other) => {
-    vi.stubEnv('HISTFILE', '');
+    vi.stubEnv('HISTFILE', undefined);
     vi.stubEnv('HOME', root);
     vi.stubEnv('SHELL', shell);
     writeFileSync(join(root, '.bash_history'), 'echo from-bash\n');
@@ -262,7 +307,7 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
   });
 
   it('reads fish history when the active shell is fish', async () => {
-    vi.stubEnv('HISTFILE', '');
+    vi.stubEnv('HISTFILE', undefined);
     vi.stubEnv('HOME', root);
     vi.stubEnv('SHELL', '/usr/bin/fish');
     vi.stubEnv('XDG_DATA_HOME', '');
@@ -277,6 +322,15 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     expect(prompt).toContain('echo from-fish');
     expect(prompt).toContain('echo multi');
     expect(prompt).not.toContain('echo from-bash');
+  });
+
+  it.each(['missing', 'empty'])('does not fall back to default history when HISTFILE is %s', async (kind) => {
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('SHELL', '/bin/bash');
+    vi.stubEnv('HISTFILE', kind === 'missing' ? join(root, 'custom-history') : '');
+    writeFileSync(join(root, '.bash_history'), 'echo from-bash-history\n');
+    await omc('run', '--name', 'hist', '--include-history', '--', 'why?');
+    expect(calls()[0].argv.at(-1)).toBe('why?');
   });
 
   it('records the directory of the first run and resumes the session in that directory', async () => {
@@ -504,6 +558,41 @@ describe('omc term init', () => {
   it.skipIf(!hasShell('fish'))('fish --default parses with fish -n', () => {
     checkSyntax('fish', termInitScript('fish', { name: 'rev', default: true }));
   });
+
+  for (const shell of ['bash', 'zsh'] as const) {
+    const setup = shell === 'bash' ? 'set -o history' : 'HISTSIZE=10; SAVEHIST=10';
+    const seed = shell === 'bash' ? 'history -s pending-cmd' : 'print -s pending-cmd';
+    const body = (init: string, extra = ''): string => `${setup}\n${init}\n${seed}\n${extra}@omc hi\n`;
+
+    it.skipIf(!hasShell(shell))(`${shell} @omc flushes history before dispatch`, () => {
+      writeFakeOmc();
+      const init = termInitScript(shell, { name: 'rev', default: false });
+      const result = runShellInit(shell, body(init));
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('history-flushed');
+      expect(result.stdout).toContain('omc term run -- hi');
+    });
+
+    it.skipIf(!hasShell(shell))(`${shell} @omc leaves explicitly disabled history unwritten`, () => {
+      writeFakeOmc();
+      const init = termInitScript(shell, { name: 'rev', default: false });
+      const result = runShellInit(shell, body(init), { HISTFILE: '' });
+      expect(result.status).toBe(0);
+      expect(result.stdout).not.toContain('history-flushed');
+      expect(result.stdout).toContain('omc term run -- hi');
+      expect(existsSync(join(root, '.bash_history'))).toBe(false);
+      expect(existsSync(join(root, '.zsh_history'))).toBe(false);
+    });
+
+    it.skipIf(!hasShell(shell))(`${shell} @omc still dispatches when flushing history fails`, () => {
+      writeFakeOmc();
+      const init = termInitScript(shell, { name: 'rev', default: false });
+      const failFlush = shell === 'bash' ? 'history() { return 1; };' : 'fc() { return 1; }';
+      const result = runShellInit(shell, body(init, `${failFlush}\n`));
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('omc term run -- hi');
+    });
+  }
 
   it('prints the script to stdout, and refuses a name that is not a plain file name', async () => {
     await omc('init', 'bash', '--name', 'rev');

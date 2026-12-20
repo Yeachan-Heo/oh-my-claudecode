@@ -93,8 +93,9 @@ function shellHistory(): string {
     'fish_history',
   );
   const candidates: string[] = [];
-  if (process.env.HISTFILE) candidates.push(process.env.HISTFILE);
-  if (shell === 'zsh') candidates.push(join(home, '.zsh_history'));
+  if (process.env.HISTFILE !== undefined) {
+    if (process.env.HISTFILE) candidates.push(process.env.HISTFILE);
+  } else if (shell === 'zsh') candidates.push(join(home, '.zsh_history'));
   else if (shell === 'bash') candidates.push(join(home, '.bash_history'));
   else if (shell === 'fish') candidates.push(fishHistory);
   else candidates.push(join(home, '.bash_history'), join(home, '.zsh_history'), fishHistory);
