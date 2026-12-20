@@ -592,6 +592,9 @@ function commandStart(tokens) {
   return text === undefined ? null : { executable: 'text', index: tokens.length, text };
 }
 
+// The config keys that name the work tree or the repository a git command acts on (git reads config keys without regard to case).
+const LOCATION_CONFIG = /^core\.(worktree|bare)(=|$)/i;
+
 // Git global options that take their value as the next word. Every other
 // word before the subcommand that starts with "-" is a global option too
 // (--no-pager, -P, --bare, --git-dir=<path>, -C<path>, ...), so it is
@@ -624,13 +627,19 @@ function gitInvocation(tokens) {
   const chdirs = [];
   // --git-dir names a repository apart from the directory: the directory read for the target is not the repository that runs.
   let gitDir = false;
-  // --work-tree names the tree that reset --hard, clean and checkout . act on, which the directory does not show.
+  // --work-tree names the tree that reset --hard, clean, checkout . and restore . act on, which the directory does not show. A core.worktree or
+  // core.bare config value, given by -c or --config-env, names the same tree or repository, so it sets the same flag.
   let workTree = false;
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
     if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
     if (tokens[index] === '--git-dir' || tokens[index].startsWith('--git-dir=')) gitDir = true;
     if (tokens[index] === '--work-tree' || tokens[index].startsWith('--work-tree=')) workTree = true;
+    if (tokens[index] === '-c' || tokens[index] === '--config-env') {
+      if (LOCATION_CONFIG.test(tokens[index + 1] ?? '')) workTree = true;
+    } else if (tokens[index].startsWith('--config-env=') && LOCATION_CONFIG.test(tokens[index].slice('--config-env='.length))) {
+      workTree = true;
+    }
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
@@ -1076,6 +1085,9 @@ function gitTarget(tokens) {
   return invocation && invocation.subcommand !== undefined ? invocation : null;
 }
 
+// The labels that discard or rewrite the work tree: a --work-tree or core.worktree option moves the tree they act on.
+const WORK_TREE_LABELS = new Set([LABELS.hardReset, LABELS.clean, LABELS.checkout, LABELS.restore]);
+
 function destructiveTarget(label, tokens, location) {
   const command = commandStart(tokens);
   // An omc command has no git -C: it runs in the directory of the shell, which the guard tracks. Only an xargs input can make that uncertain.
@@ -1085,8 +1097,8 @@ function destructiveTarget(label, tokens, location) {
   let dir = location.dir;
   // Under xargs the input can add words to the command (its arguments, a clean option): the arguments read here may not be the ones that run.
   let uncertain = location.uncertain || invocation.xargs === true || invocation.gitDir === true;
-  // A push reads the repository, not the work tree, so --work-tree leaves its target certain (see gitInvocation).
-  if (invocation.workTree === true && label !== LABELS.push) uncertain = true;
+  // A push and a branch deletion read the repository, not the work tree, so --work-tree leaves their target certain (see gitInvocation).
+  if (invocation.workTree === true && WORK_TREE_LABELS.has(label)) uncertain = true;
   if (setsGitLocation(tokens, command)) uncertain = true;
   for (const value of invocation.chdirs) {
     if (LITERAL_PATH.test(value)) dir = resolve(dir, value);

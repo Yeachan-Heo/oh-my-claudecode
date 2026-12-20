@@ -104,10 +104,14 @@ function readUsageCacheSnapshot(now) {
  */
 export function readUsageSnapshot({ omcRoot, sessionId = sessionIdFromEnv(), now = Date.now() }) {
   const hud = readHudSnapshot(omcRoot, sessionId, now);
-  // A HUD reading with the five-hour figure wins. One with only the week figure yields to a fresh usage cache, which holds both figures,
-  // and is kept when there is no usage cache to read.
+  // A HUD reading with the five-hour figure wins.
   if (hud !== null && hud.fiveHourPct !== null) return hud;
-  return readUsageCacheSnapshot(now) ?? hud;
+  const usage = readUsageCacheSnapshot(now);
+  if (hud === null || usage === null) return usage ?? hud;
+  // A HUD reading with only the week figure keeps it, and the usage cache supplies the five-hour figure. The week is the higher of the two,
+  // so a critical week from the session is not replaced by a calmer or older one from the cache.
+  const weeks = [hud.weekPct, usage.weekPct].filter((pct) => pct !== null);
+  return { ...usage, weekPct: Math.max(...weeks), source: hud.source };
 }
 
 /** The ultragoal goals of the legacy layout, `.omc/ultragoal/goals.json`. A missing or unreadable file has no goals. */
