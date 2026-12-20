@@ -11,6 +11,16 @@ import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { binaryTools } from './binary/tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
+import { sqliteTools } from './sqlite-tools.js';
+import { createRenderMermaidTool } from './mermaid-tools.js';
+import { archiveTools } from './archive-tools.js';
+import { githubTools } from './github-tools.js';
+import { telegramTools } from './telegram-tools.js';
+import { codegraphTool } from './codegraph-tools.js';
+import { hindsightTools } from './hindsight-tools.js';
+import { researchLedgerTool } from './research-ledger-tools.js';
+import { sshFileTools } from './ssh-file-tools.js';
+import { sshTools } from './ssh-tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 import { conflictTools } from './conflict-tools.js';
@@ -28,8 +38,9 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph answers questions about the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_ledger.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
+  [TOOL_CATEGORIES.SSH_FILES]: 'ssh-files: ssh_read, ssh_write, ssh_edit and ssh_search work on files under a host root.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
   [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
@@ -46,8 +57,35 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
     ...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SQLITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sqliteTools as unknown as ToolDef[], TOOL_CATEGORIES.SQLITE)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(binaryTools as unknown as ToolDef[], TOOL_CATEGORIES.BINARY) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MERMAID, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.ARCHIVE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(archiveTools as unknown as ToolDef[], TOOL_CATEGORIES.ARCHIVE)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.CODEGRAPH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([codegraphTool], TOOL_CATEGORIES.CODEGRAPH)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.HINDSIGHT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(hindsightTools, TOOL_CATEGORIES.HINDSIGHT)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.RESEARCH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory([researchLedgerTool as unknown as ToolDef], TOOL_CATEGORIES.RESEARCH)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.MEMORY_DIRECTIVES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? [{ ...(projectMemoryRemoveDirectiveTool as unknown as ToolDef), category: TOOL_CATEGORIES.MEMORY_DIRECTIVES }]
       : []),
@@ -56,6 +94,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH_FILES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(sshFileTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH_FILES)
       : []),
   ];
 }

@@ -44,6 +44,7 @@ import { openContentRules, preToolContentDecision } from './lib/content-rules.mj
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { absoluteWriteTargets, bashWriteRels, isGuardedSource, isTddSkill, isTddStatePath, readTddRules, readTddState, recordTddFields, relativeWritePath, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS, tddGuardMode, tddModelOn, tddStateOn, tddWriteRefusal } from './lib/tdd-guard.mjs';
+import { rewriteBashCommand as rtkRewriteBashCommand } from './lib/rtk-rewrite.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -4251,6 +4252,14 @@ async function main() {
         updatedToolInput = { ...bashInput, command: rewrite.command };
         rewriteNote = rewrite.note;
       }
+    }
+
+    // Opt-in rtk rewrite (OMC_RTK, rtk-rewrite.mjs): rtk shortens the command text that the model reads. One updatedInput per call, so it
+    // is skipped after an intercept rewrite. Not in auto mode (a changed input may be rejected there) and not on the Codex path (its
+    // updatedInput gets an allow decision).
+    if (toolName === 'Bash' && !updatedToolInput && data.permission_mode !== 'auto' && !isCodexPreToolUse(data)) {
+      const rtkCommand = rtkRewriteBashCommand(bashCommand, { stateDir });
+      if (rtkCommand !== null) updatedToolInput = { ...bashInput, command: rtkCommand };
     }
 
     // Carry any per-agent model injection (issue #3242) even when the advisory
