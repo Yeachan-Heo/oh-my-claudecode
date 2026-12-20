@@ -139,9 +139,10 @@ function hitsOf(text) {
   return hits;
 }
 
-// The functions come from dist modules already shipped on dev, which re-export them (src/tools/ast-tools.ts and
-// src/tools/opt-in-tools.ts). Until the next release build carries the re-exports, the function is absent and the
-// hook degrades as when a module is missing.
+// The functions come from dist modules already shipped on dev, which re-export them (src/tools/ast-tools.ts). The
+// CodeGraph loader uses the module the enclosing loader already imported: the opt-in tools module pulls in every
+// opt-in tool and does not fit the hook's 2.5 s budget. Until the next release build carries the re-exports, the
+// function is absent and the hook degrades as when a module is missing.
 async function loadEnclosingSymbols() {
   try {
     const mod = await import(pathToFileURL(join(pluginRoot, 'dist', 'tools', 'ast-tools.js')).href);
@@ -153,7 +154,7 @@ async function loadEnclosingSymbols() {
 
 async function loadCodegraphTools() {
   try {
-    const mod = await import(pathToFileURL(join(pluginRoot, 'dist', 'tools', 'opt-in-tools.js')).href);
+    const mod = await import(pathToFileURL(join(pluginRoot, 'dist', 'tools', 'ast-tools.js')).href);
     return typeof mod.codegraphExecutable === 'function' ? mod : null;
   } catch {
     return null;

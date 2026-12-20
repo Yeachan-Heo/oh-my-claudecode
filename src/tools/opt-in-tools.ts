@@ -14,7 +14,6 @@ import { archiveTools } from './archive-tools.js';
 import { githubTools } from './github-tools.js';
 import { telegramTools } from './telegram-tools.js';
 import { codegraphTool } from './codegraph-tools.js';
-export { codegraphExecutable } from './codegraph-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { sshTools } from './ssh-tools.js';
