@@ -1696,7 +1696,7 @@ function checkKeys(opts, env) {
   return true;
 }
 
-async function commandStart(opts, env) {
+export async function commandStart(opts, env) {
   if (!checkKeys(opts, env)) return EXIT.MISSING;
   const dir = opts.stateDir;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -1755,7 +1755,7 @@ async function commandStart(opts, env) {
   }
 }
 
-async function commandStop(dir) {
+export async function commandStop(dir) {
   const state = runningServer(dir);
   if (!state) {
     removeStateFiles(dir);
