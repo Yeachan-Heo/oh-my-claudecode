@@ -93,6 +93,30 @@ describe('render_mermaid output', () => {
     expect(result.content[0].text).not.toMatch(/\n\s+at /);
   });
 
+  it('keeps the rendered diagram when the artifact cannot be saved', async () => {
+    vi.resetModules();
+    vi.doMock('fs', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('fs')>()),
+      writeFileSync: () => {
+        throw new Error('disk full');
+      },
+    }));
+    try {
+      const { buildOptInTools: buildWithUnwritableState } = await import('../opt-in-tools.js');
+      const tool = buildWithUnwritableState({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
+      const result = await tool?.handler({ mermaid: FLOW });
+      const text = result?.content[0].text ?? '';
+      expect(result?.isError).toBeFalsy();
+      expect(text).toContain('A');
+      expect(text).toContain('B');
+      expect(text.split('\n').at(-1)).toBe('Artifact not saved: disk full');
+      expect(text).not.toContain('Saved artifact:');
+    } finally {
+      vi.doUnmock('fs');
+      vi.resetModules();
+    }
+  });
+
   it('reports a render that passes the time limit, and the next render still works', async () => {
     const { createRenderMermaidTool } = await import('../mermaid-tools.js');
     const late = await createRenderMermaidTool(1).handler({ mermaid: FLOW });
@@ -134,7 +158,7 @@ describe('render_mermaid handler checks its arguments', () => {
 });
 
 describe('render_mermaid without a built worker bundle', () => {
-  it('loads the package in this process', async () => {
+  it('runs the renderer in a fallback worker', async () => {
     vi.resetModules();
     vi.doMock('../run-in-worker.js', async (importOriginal) => ({
       ...(await importOriginal<typeof import('../run-in-worker.js')>()),
@@ -155,7 +179,7 @@ describe('render_mermaid without a built worker bundle', () => {
     }
   });
 
-  it('loads the package in this process when the worker bundle lacks the mermaid task', async () => {
+  it('runs the renderer in a fallback worker when the worker bundle lacks the mermaid task', async () => {
     vi.resetModules();
     const runInWorker = vi.fn(async () => {
       throw new Error('Unknown tool task: mermaid');
@@ -177,6 +201,25 @@ describe('render_mermaid without a built worker bundle', () => {
       vi.resetModules();
     }
   });
+
+  it('enforces the time limit on the fallback worker', async () => {
+    vi.resetModules();
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      toolWorkerScriptPath: () => {
+        throw new Error('Tool worker script not found');
+      },
+    }));
+    try {
+      const { createRenderMermaidTool } = await import('../mermaid-tools.js');
+      const late = await createRenderMermaidTool(1).handler({ mermaid: FLOW });
+      expect(late.isError).toBe(true);
+      expect(late.content[0].text).toMatch(/timed out/);
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  }, 20_000);
 });
 
 describe('Mermaid renderer bundles', () => {

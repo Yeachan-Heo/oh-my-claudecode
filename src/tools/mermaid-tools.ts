@@ -10,7 +10,7 @@ import { writeFileSync } from 'fs';
 import { z } from 'zod';
 import { ensureOmcDir, resolveOmcPath } from '../lib/worktree-paths.js';
 import { capToolText } from './tool-output.js';
-import { runInWorker, toolWorkerScriptPath } from './run-in-worker.js';
+import { runInEvalWorker, runInWorker, toolWorkerScriptPath } from './run-in-worker.js';
 import type { ToolDefinition } from './types.js';
 
 /** Time limit of one render, in milliseconds. */
@@ -42,8 +42,25 @@ const renderMermaidShape = {
 const renderMermaidInput = z.object(renderMermaidShape);
 
 /**
- * Renders in the tool worker. Without a worker bundle (the sources run without a build) the package is loaded in this
- * process. The package name is joined at run time, so esbuild does not bundle it into bridge/mcp-server.cjs.
+ * The fallback worker: loads the renderer from the resolved module URL and answers with the worker message protocol of
+ * runInWorker, so a slow fallback render is stopped by the same time limit and never blocks the MCP server.
+ */
+const FALLBACK_WORKER_SOURCE = `
+(async () => {
+  const { parentPort, workerData } = await import('node:worker_threads');
+  try {
+    const { renderMermaidASCII } = await import(workerData.rendererUrl);
+    parentPort.postMessage({ ok: true, value: await renderMermaidASCII(workerData.mermaid, workerData.options) });
+  } catch (error) {
+    parentPort.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
+  }
+})();
+`;
+
+/**
+ * Renders in the tool worker. Without a worker bundle, or with a bundle built before the mermaid task existed (the
+ * sources run without a build), the renderer runs in a fallback worker under the same time limit. The package name is
+ * joined at run time, so esbuild does not bundle it into bridge/mcp-server.cjs.
  */
 async function renderDiagram(mermaid: string, options: RenderOptions, timeoutMs: number): Promise<string> {
   let workerBuilt = true;
@@ -56,19 +73,23 @@ async function renderDiagram(mermaid: string, options: RenderOptions, timeoutMs:
     try {
       return (await runInWorker('mermaid', { mermaid, options }, timeoutMs)) as string;
     } catch (error) {
-      // A worker bundle built before the mermaid task existed cannot run it: use the package in this process instead.
+      // A worker bundle built before the mermaid task existed cannot run it: fall back to the isolated worker below.
       if (!(error instanceof Error) || error.message !== 'Unknown tool task: mermaid') throw error;
     }
   }
   const name = 'beautiful-' + 'mermaid';
-  let renderer: typeof import('beautiful-mermaid');
+  const meta = import.meta as ImportMeta & { resolve?: (specifier: string) => string };
+  if (typeof meta.resolve !== 'function') {
+    throw new Error('Mermaid renderer is not available; run \`npm run build\` (module resolution is unavailable)');
+  }
+  let rendererUrl: string;
   try {
-    renderer = await import(name);
+    rendererUrl = meta.resolve(name);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`Mermaid renderer is not available; run \`npm run build\` (${reason})`);
   }
-  return renderer.renderMermaidASCII(mermaid, options);
+  return (await runInEvalWorker(FALLBACK_WORKER_SOURCE, { rendererUrl, mermaid, options }, 'mermaid', timeoutMs)) as string;
 }
 
 /** Writes the full text to .omc/artifacts/mermaid/<sha256 of { mermaid, config }, 12 hex characters>.txt. */
