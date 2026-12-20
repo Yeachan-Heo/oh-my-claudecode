@@ -148,6 +148,26 @@ describe('effect journal records', () => {
     expect(existsSync(effectRecordPath(stateDir, 'merge', 'missing'))).toBe(false);
   });
 
+  it('refuses a key with an unpaired surrogate instead of aliasing the replacement character', () => {
+    const replacement = `alias-${String.fromCodePoint(0xfffd)}`;
+    const lone = 'alias-\uD800';
+    // Both strings have the same UTF-8 bytes, so a hash of the key alone would give them one record.
+    expect(sha256Hex(lone)).toBe(sha256Hex(replacement));
+
+    expect(beginEffect({ stateDir, scope: 'release', key: replacement, bindingSha256: BINDING_A }).status).toBe('created');
+    expect(() => beginEffect({ stateDir, scope: 'release', key: lone, bindingSha256: BINDING_A })).toThrow('invalid effect key');
+    expect(() => readEffectRecord(stateDir, 'release', lone)).toThrow('invalid effect key');
+    expect(() => findEffectRecordsByKey(stateDir, lone)).toThrow('invalid effect key');
+    expect(() => transitionEffect({ stateDir, scope: 'release', key: lone, to: 'dispatched' })).toThrow('invalid effect key');
+    expect(readEffectRecord(stateDir, 'release', replacement)).toMatchObject({ key: replacement, state: 'intent' });
+  });
+
+  it('accepts a key with a well-formed surrogate pair', () => {
+    const key = 'pair-😀';
+    expect(beginEffect({ stateDir, scope: 'release', key, bindingSha256: BINDING_A }).status).toBe('created');
+    expect(readEffectRecord(stateDir, 'release', key)?.key).toBe(key);
+  });
+
   it('skips scope directories that do not hold the key', () => {
     beginEffect({ stateDir, scope: 'release', key: 'idle-key', bindingSha256: BINDING_A });
     mkdirSync(join(stateDir, 'effects', 'idle'));

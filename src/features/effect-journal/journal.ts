@@ -66,12 +66,34 @@ export function isTerminalState(state: EffectState): boolean {
   return state === 'accepted' || state === 'rejected' || state === 'no_change';
 }
 
+/**
+ * Hash of a record key. A lone UTF-16 surrogate is refused: UTF-8 text cannot carry it, so Buffer.from replaces it with
+ * U+FFFD and two distinct keys would hash to one record path, aliasing one effect to another.
+ */
+function effectKeyHash(key: string): string {
+  if (hasLoneSurrogate(key)) throw new Error('invalid effect key: unpaired UTF-16 surrogate');
+  return sha256Hex(key);
+}
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xdc00 && code <= 0xdfff) return true;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 1;
+    }
+  }
+  return false;
+}
+
 /** Path of the record of one key in one scope: state/effects/<scope>/<sha256(key)>.json. */
 export function effectRecordPath(stateDir: string, scope: string, key: string): string {
   if (!SCOPE_PATTERN.test(scope) || scope === '.' || scope === '..') {
     throw new Error(`invalid effect scope: ${JSON.stringify(scope)}`);
   }
-  return join(stateDir, 'effects', scope, `${sha256Hex(key)}.json`);
+  return join(stateDir, 'effects', scope, `${effectKeyHash(key)}.json`);
 }
 
 export function readEffectRecord(stateDir: string, scope: string, key: string): EffectRecord | undefined {
@@ -82,7 +104,7 @@ export function readEffectRecord(stateDir: string, scope: string, key: string): 
 export function findEffectRecordsByKey(stateDir: string, key: string): EffectRecord[] {
   const root = join(stateDir, 'effects');
   if (!existsSync(root)) return [];
-  const fileName = `${sha256Hex(key)}.json`;
+  const fileName = `${effectKeyHash(key)}.json`;
   const records: EffectRecord[] = [];
   for (const scope of readdirSync(root)) {
     const record = readRecordAt(join(root, scope, fileName));
