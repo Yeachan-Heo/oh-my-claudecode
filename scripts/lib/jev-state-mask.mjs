@@ -558,6 +558,12 @@ function lexShell(text) {
           i = Math.min(closeTick + 1, end);
           continue;
         }
+        if ((c === '<' || c === '>') && i + 1 < end && text[i + 1] === '(') {
+          const closeParen = flatCloseParen(i + 1, end);
+          onSub?.(i + 1, i + 2, closeParen, closeParen);
+          i = Math.min(closeParen + 1, end);
+          continue;
+        }
       } else {
         if (c === '$' && i + 1 < end && text[i + 1] === '(' && close[i + 1] !== 0) {
           i = afterRegion(i + 1, end);
@@ -601,6 +607,13 @@ function lexShell(text) {
             has = true;
             continue;
           }
+        }
+        if (flat && (ch === '<' || ch === '>') && i + 1 < end && text[i + 1] === '(') {
+          const closeParen = flatCloseParen(i + 1, end);
+          onSub?.(i + 1, i + 2, closeParen, closeParen);
+          i = Math.min(closeParen + 1, end);
+          has = true;
+          continue;
         }
         if (!flat && ch === '$' && i + 1 < end && text[i + 1] === "'" && close[i + 1] !== 0) {
           const closed = close[i + 1] > 0;
@@ -685,6 +698,11 @@ function lexShell(text) {
         }
         if (ch === '\\') {
           if (i + 1 < end) {
+            if (flat && (text[i + 1] === 'n' || text[i + 1] === 'r')) {
+              onBoundary?.(i);
+              i += 2;
+              break;
+            }
             if (text[i + 1] !== '\n') value += text[i + 1];
             i += 2;
           } else {
@@ -755,6 +773,42 @@ function lexShell(text) {
       const start = regionOpen[id] + 1;
       const end = regionClose[id] === -1 ? n : regionClose[id];
       if (start < end) scan(start, end, regionKind[id] <= DQ);
+    }
+    if (kind === 'password' && text.includes(',') && (text.includes('"') || text.includes("'"))) {
+      const tokens = [];
+      for (let i = 0; i < n;) {
+        const quote = text[i];
+        if (quote !== '"' && quote !== "'") {
+          i++;
+          continue;
+        }
+        let j = i + 1;
+        let value = '';
+        while (j < n) {
+          if (text[j] === '\\' && j + 1 < n) {
+            value += text[j + 1];
+            j += 2;
+          } else if (text[j] === quote) break;
+          else {
+            value += text[j];
+            j++;
+          }
+        }
+        if (j >= n) break;
+        tokens.push({ open: i, end: j + 1, value });
+        i = j + 1;
+      }
+      const separated = (a, b) => /^\s*,\s*$/.test(text.slice(a.end, b.open));
+      for (let k = 1; k < tokens.length; k++) {
+        if (!separated(tokens[k - 1], tokens[k]) || !LOGIN_WORD.test(tokens[k].value)) continue;
+        let tool = null;
+        if (LOGIN_TOOL_WORD.test(tokens[k - 1].value)) tool = tokens[k - 1];
+        else if (k >= 2 && REGISTRY_WORD.test(tokens[k - 1].value) && separated(tokens[k - 2], tokens[k - 1]) && HELM_WORD.test(tokens[k - 2].value)) tool = tokens[k - 2];
+        if (tool !== null) {
+          const region = innermost(tool.open);
+          events.push([tool.open, region !== -1 && regionKind[region] <= DQ]);
+        }
+      }
     }
     if (!flatMarksAdded) {
       flatMarksAdded = true;
