@@ -353,6 +353,16 @@ describe('native decision trail', () => {
     ]);
   });
 
+  it('documents an installed-package writer invocation that imports the compiled module', () => {
+    const skill = readFileSync(join(repositoryRoot, 'skills', 'show-me-your-work', 'SKILL.md'), 'utf8');
+    const installedSection = skill.slice(skill.indexOf('```bash'), skill.indexOf('For development'));
+    expect(installedSection).toContain('process.env.OMC_PLUGIN_ROOT || process.env.CLAUDE_PLUGIN_ROOT');
+    expect(installedSection).toContain('import.meta.resolve(name)');
+    expect(installedSection).toContain("join(root, 'dist/features/decision-trail/index.js')");
+    expect(installedSection).not.toContain('./src/features/decision-trail/index.ts');
+    expect(skill).toContain("import { appendDecisionTrail, defaultDecisionTrailPath } from './src/features/decision-trail/index.ts'");
+  });
+
   it('uses the checkout state root by default through the documented source invocation', async () => {
     const code = `
       const { defaultDecisionTrailPath } = await import(process.argv[1]);

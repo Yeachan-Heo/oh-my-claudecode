@@ -46,6 +46,12 @@ function isWordCharacter(char: string | undefined): boolean {
   return char !== undefined && /[\p{L}\p{N}_]/u.test(char);
 }
 
+// An apostrophe inside a word (don't, user's) is prose. A single quote next to
+// unquoted text but followed by whitespace or punctuation opens a quoted scope.
+function isProseApostrophe(text: string, index: number): boolean {
+  return text[index] === "'" && isWordCharacter(text[index - 1]) && isWordCharacter(text[index + 1]);
+}
+
 // Backslash pairs are literal; an odd remainder escapes the next item.
 // Escaped backtick runs stay whole, so a suffix cannot close the scope.
 export function maskInvocationScope(args: string): string {
@@ -60,8 +66,7 @@ export function maskInvocationScope(args: string): string {
       if (index < args.length && backslashes % 2 === 1) {
         index += args[index] === '`' ? countRun(args, index, '`') : 1;
       }
-    } else if (quote === "'" && isWordCharacter(args[index - 1])) {
-      // An apostrophe inside a word (don't, user's) is prose, not a quote.
+    } else if (isProseApostrophe(args, index)) {
       result += args[index++];
       continue;
     } else if (quote === '"' || quote === "'" || quote === '`') {
@@ -78,7 +83,7 @@ export function maskInvocationScope(args: string): string {
           }
         } else if (args[index] === quote) {
           const runLength = quote === '`' ? countRun(args, index, '`') : 1;
-          if (runLength === delimiterLength && !(quote === "'" && isWordCharacter(args[index + 1]))) {
+          if (runLength === delimiterLength && !(quote === "'" && isProseApostrophe(args, index))) {
             index += runLength;
             closed = true;
             break;
