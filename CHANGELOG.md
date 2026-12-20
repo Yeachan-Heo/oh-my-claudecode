@@ -1,21 +1,617 @@
-# oh-my-claudecode v5.25.0: Bug Fixes
+# oh-my-claudecode v5.26.0: Bug Fixes and New Features
 
 ## Release Notes
 
-Release with **1 bug fix** across **2 merged PRs**.
+Release with **5 new features** and **13 bug fixes** across **20 merged PRs**.
 
 ### Highlights
 
-- **fix(hooks): raise the workflow drift guard Stop timeout to 10s** (#5361)
+- **advisor-limit: a missing /proc is 'not recognised' (alive), not 'absent'** (#5754)
+- **feat(skills): add manual actions-audit skill** (#5756)
+- **feat(sandbox): add the sandbox provider SPI types and request checks** (#5759)
+- **feat(effect-accept): add the effect acceptance rules parser** (#5762)
+- **feat(effect-journal): add the locked effect journal** (#5761)
+
+### New Features
+
+- **advisor-limit: a missing /proc is 'not recognised' (alive), not 'absent'** (#5754)
+- **feat(skills): add manual actions-audit skill** (#5756)
+- **feat(sandbox): add the sandbox provider SPI types and request checks** (#5759)
+- **feat(effect-accept): add the effect acceptance rules parser** (#5762)
+- **feat(effect-journal): add the locked effect journal** (#5761)
 
 ### Bug Fixes
 
-- **fix(hooks): raise the workflow drift guard Stop timeout to 10s** (#5361)
+- **fix(omc-doctor): set NoDefaultCurrentDirectoryInExePath at the top of scripts/omc-doctor.mjs (inline, no import) and make the guard test notice it** (#5745)
+- **fix(omc-doctor): substitute ${CLAUDE_SKILL_DIR} in text printed by `guide`** (#5744)
+- **fix(shell-parse): give nested() its own here-document queue** (#5741)
+- **provider guard: decode short \u and \U ANSI-C escapes** (#5747)
+- **provider instructions: bound a symlinked chain file above the task directory to its own directory** (#5748)
+- **fix(provider-task): do not lose result_raw to the opportunistic sweep (DRAFT, ask the maintainer about the cleanup default)** (#5732)
+- **provider guard: bound the literal pid of the allowed kill form** (#5749)
+- **fix(skills): reopen the ralplan and plan review loops after an Architect BLOCK** (#5519)
+- **fix(settings-merge): keep secret-named OMC_* keys out of the --template-out file** (#5753)
+- **fix(provider-task): harden the Windows executable search before the sweep spawns git** (#5752)
+- **fix(hooks): remove the dead context-percent gate at agent spawn** (#5531)
+- **git guardrails: read the script after options that follow -c** (#5735)
+- **fix(provider): run untracked files through verifyPath in advisor input** (#5746)
+
+### Tests
+
+- **test(hooks): pin the host contract of the jev-compaction hooks module** (#5766)
 
 ### Documentation
 
-- **docs(i18n): add Arabic README** (#5730)
+- **docs(ci): add native fixtures, quality audit and CI wiring** (#5498)
 
 ### Stats
 
-- **2 PRs merged** | **0 new features** | **1 bug fix** | **0 security/hardening improvements** | **0 other changes**
+**20 PRs merged** | **5 new features** | **13 bug fixes**
+
+# oh-my-claudecode v5.26.0: add the effect, add the locked, add the sandbox
+
+## Release Notes
+
+Release with **175 new features**, **2 security improvements**, **226 bug fixes**, **46 other changes** across **403 merged PRs**.
+
+### Highlights
+
+- **feat(effect-accept): add the effect acceptance rules parser** (#5762)
+- **feat(effect-journal): add the locked effect journal**
+- **feat(sandbox): add the sandbox provider SPI types and request checks**
+- **perf(jev): anchor secret-path rules on their literal and steady the lexer timing test**
+- **perf(jev): anchor secret-path rules on their literal and steady the lexer timing test**
+- **fix(security): project omc.jsonc can only tighten user security settings**
+- **fix(deps): keep vulnerable fast-uri out of the bridge bundles (#5055)** (#5055)
+
+### New Features
+
+- **feat(effect-accept): add the effect acceptance rules parser** (#5762)
+- **feat(effect-journal): add the locked effect journal**
+- **feat(sandbox): add the sandbox provider SPI types and request checks**
+- **perf(jev): anchor secret-path rules on their literal and steady the lexer timing test**
+- **perf(jev): anchor secret-path rules on their literal and steady the lexer timing test**
+- **perf(jev): anchor secret-path rules on their literal and steady the lexer timing test**
+- **perf(jev): anchor secret-path rules on their literal and steady the lexer timing test**
+- **feat(skills): add manual actions-audit skill**
+- **perf(jev): anchor secret-path rules on their literal and steady the lexer timing test**
+- **perf(jev): anchor secret-path rules on their literal and steady the lexer timing test**
+- **perf(jev): anchor secret-path rules on their literal and steady the lexer timing test**
+- **perf(jev): anchor secret-path rules on their literal and steady the lexer timing test**
+- **feat(provider): send requests to a fallback profile when the account pool is exhausted**
+- **feat(plan): warn when an attested plan changes during a session**
+- **feat(plan): report whether a plan still matches its attested version**
+- **feat(plan): record attested plan versions with omc plan attest**
+- **feat(tools): Vercel server function, Blob stores and crons for artifacts**
+- **feat(tools): Cloudflare server code, bindings and crons for artifacts**
+- **feat(tools): Cloudflare static provider for artifact publishing**
+- **feat(tools): Vercel static provider for artifact publishing**
+- **feat(tools): S3 provider for artifact publishing**
+- **feat(tools): artifact tool group with publish, list and delete core**
+- **feat(skills): add explicit-only goal-draft skill**
+- **feat(goal): add omc goal check to validate goal-draft conditions**
+- **feat(pr-program): register the pr-program skill**
+- **feat(pr-program): persist baseline and monitor state for reconcile runs**
+- **feat(pr-program): diff PR snapshots into material changes**
+- **feat(pr-program): collect PR snapshots per repository**
+- **feat: register blue-green-deploy skill on the plugin and workflow surfaces**
+- **feat: add deny rules fragment for blue-green-deploy**
+- **feat: add blue-green-deploy skill with operator-run swap and rollback**
+- **feat(co-change): register the co-change skill**
+- **feat(co-change): add the manual co-change skill**
+- **feat(co-change): add the companion-file check script**
+- **feat(co-change): add the OMC companion-file rule table**
+- **feat(binary): shorten the binary tool descriptions to the list budget**
+- **feat(doctor): omc doctor binary checks Ghidra, the JDK and pyghidra**
+- **feat(binary): binary_edit and binary_script; read-only role refuses them**
+- **feat(binary): binary_list and binary_get for the current binary**
+- **feat(binary): Ghidra worker client and binary_open behind OMC_ENABLE_TOOLS=binary**
+- **feat: add lsp_replace_symbol behind OMC_LSP_APPLY**
+- **feat: apply LSP rename edits to disk behind OMC_LSP_APPLY**
+- **feat(trace): record a tool error class in the session trace**
+- **feat(agent): add the yielded result of a subagent to the parent's Agent result**
+- **feat(agent): send declared steps at SubagentStop and gate the structured result**
+- **feat(agent): take the declared steps, workpool and schema of an Agent call**
+- **feat(agent): check agent_yield calls against the declared schema and order**
+- **feat(agent): add the agent_yield tool behind OMC_AGENT_YIELD**
+- **feat(jev): declare the local Jev server exports for TypeScript callers**
+- **feat(jev): add a local Jev server on loopback for an OpenAI-compatible engine**
+- **feat(plans): omc plans command behind OMC_PLANS=1**
+- **feat(plans): plan inventory, archive and restore for planner and ultragoal plans**
+- **feat(hooks): let host background tasks decide the main Stop and name stalled waiters**
+- **feat(hooks): hold SubagentStop while the agent owns a running background job**
+- **feat(acp): doctor --reap stops adapters orphaned by a dead owner**
+- **feat(provider): strict and global account pins**
+- **feat(acp): acp_run tool in the acp group and a PreToolUse refusal**
+- **feat(provider): subagents take the account that declares their role**
+- **feat(acp): spawn, sessions, steer, cancel and close over a control socket**
+- **feat: omc toolprune status, propose, apply and restore**
+- **feat(acp): permission policy for session/request_permission**
+- **feat: add the repo_map tool with a ranked, budgeted repository map**
+- **feat(graph): file protocol, answer CLI and published artifacts for human-ask**
+- **feat(graph): human-ask node that waits without blocking other branches**
+- **feat(acp): omc acp run over a JSON-RPC stdio client**
+- **feat: add tool-result compression core with an original store**
+- **feat: apply tool pruning at SessionStart after a quiet window (OMC_TOOLPRUNE=apply)**
+- **feat: tool pruning proposals, deny rules and the quiet window (OMC_TOOLPRUNE)**
+- **feat: extract symbols for the repository map**
+- **feat: keep the project root with each session's tool statistics**
+- **feat(notifications): add Feishu and Lark reply channel behind OMC_FEISHU**
+- **feat(jev): checkpoint before a Jev compaction under OMC_JEV_CHECKPOINT**
+- **feat: track and clean temp files under OMC_TEMP_CLEANUP**
+- **feat(cli): scripted cron jobs without a model behind OMC_CRON**
+- **feat: add agent-quality manual skill for session quality diagnosis**
+- **feat: notify compaction start and end, off by default**
+- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active**
+- **feat(persistent-mode): add opt-in background-wait release and context output for ultragoal Stop**
+- **feat(jev): write resolver diagnostic rows under OMC_JEV_DIAG**
+- **feat(jev): add the diag writer behind OMC_JEV_DIAG**
+- **feat(task-list): register the task-list skill and update the installed counts**
+- **feat(ask): run agent roles read-only by default on claude, codex and gemini**
+- **feat(ask): add per-call --read-only mode for codex, gemini and claude**
+- **feat(task-list): omc tasks starts, removes, exports and imports the main list, and a task-list skill names it**
+- **feat(task-list): the user edits the main list with omc tasks (done, drop, append), and the agent is told of the edit once**
+- **feat(task-list): compact checkpoint, SessionStart and the PreToolUse prefix read the task list**
+- **feat(jev-compaction): add the inline row of the owner's prohibitions behind BINDING_INLINE**
+- **feat(task-list): the native start notice names the host task tool when the host gives it; SessionStart records the session model**
+- **feat(ralph): reuse verify results for an unchanged tree behind OMC_RALPH_VERIFY_REUSE**
+- **feat(subagent-tracker): a subagent that stops with open tasks on its list is blocked once, behind OMC_TASK_LIST_STOP**
+- **feat(jev): checkpoint stage replaces the summary when the text alone is over the threshold**
+- **feat(task-list): the first multi-step prompt of a session gets a notice to send the plan to task_list, behind OMC_TASK_LIST_EAGER**
+- **feat(lib): add a budgeted git tree binding helper**
+- **feat(jev): watch the calls that repeat a cut result after a compaction**
+- **feat(task-list): done, drop and start name a task by its text**
+- **feat(ultragoal): bind reviewer verdicts to the committed tree for the strict final gate**
+- **feat(task-list): a Stop with open tasks is blocked up to three times per list version, behind OMC_TASK_LIST_STOP**
+- **feat(provider): account session launcher through the local gateway**
+- **feat(task-list): marks module keeps per-session reminder state beside the lists**
+- **feat(task-list): open tasks go back into the context after compact and resume**
+- **feat(provider): account command for listing, session pins, resets and terminal-only add and remove**
+- **feat(jev): trace superseded stop-hook rows behind OMC_JEV_COMPACT_HOOK_ROWS**
+- **feat(skills): flag suspicious autoresearch iterations**
+- **feat(task-list): drop marks tasks abandoned, which count neither as open nor as done**
+- **feat(hooks): content rules behind OMC_CONTENT_RULES**
+- **feat(task-list): a task carries a phase and the answer heads the list with the phase in progress**
+- **feat(session-start): list the workspace layout in the start context behind a switch**
+- **feat(subagent-tracker): save the full subagent report and add the agent_result tool**
+- **feat(model-overlay): add the opt-in model behavior overlay**
+- **feat(session-start): remind of the project plan on startup and clear (opt-in)**
+- **feat(provider): gateway serves the account pool per request**
+- **feat(task-list): a list call the list does not take is refused and the answer says why**
+- **feat(provider): account pool refusals, null session and last quota store**
+- **feat(subagent-tracker): hold back SubagentStop of OMC agents with an incomplete report**
+- **feat(task-list): the task list tool answers with the list as it stands**
+- **feat(hooks): block main-session writes outside plan and state roots during planning**
+- **feat(team): preserve dirty worker worktrees before removal**
+- **feat(teleport): preserve a dirty worktree before forced removal**
+- **feat(task-list): start the first pending task when no task is in progress**
+- **feat(handoff): inject a requested handoff file once after clear**
+- **feat(lib): write in place on Windows when a replacement rename is refused**
+- **feat(lib): add identity-checked atomic replacement for user files**
+- **feat(hooks): Bash intercept rules behind OMC_BASH_INTERCEPT**
+- **feat(hooks): refuse ultragoal questions unless a blocker is recorded**
+- **feat(agents): let parallel executors hand build and test runs to the parent**
+- **feat(cli): add omc tasks to show the agent task lists**
+- **feat(hooks): mask credential patterns in tool results behind OMC_REDACT_TOOL_OUTPUT**
+- **feat(hooks): block plan-mode turns that end without a question or a plan**
+- **feat(guardrails): snapshot the dirty worktree before destructive git commands**
+- **feat(jev): keep the tail of a short copy of a shell result or an error**
+- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively**
+- **feat(provider): account pool core with sticky selection and soft pin**
+- **feat(session-start): add the shared start-block budget helper**
+- **feat(tools): group search, replace and LSP output by directory and file behind OMC_GROUPED_OUTPUT**
+- **feat(agents): add tools allowlist to read-only agents**
+- **feat(ultragoal): record a user blocker without changing the goal status**
+- **feat(hud): show the agent task list when the transcript has no todos**
+- **feat(provider): classify account responses for the gate**
+- **feat: opt-in guard against writes to generated files**
+- **feat(guardrails): snapshot dirty worktrees before destructive commands**
+- **feat(subagent-tracker): count transcript tokens per subagent at stop**
+- **feat(jev): task state for compaction scoring requests behind OMC_JEV_COMPACT_TASK_STATE**
+- **feat(hooks): role Bash guard in pre-tool-enforcer (shadow and deny)**
+- **feat(memory): add write-quality rules and remember-negative-claim eval**
+- **feat(provider): accounts list in the profile with strict entry validation**
+- **feat(jev-compaction): keep the owner's prohibitions through the host summary**
+- **feat(hooks): check AskUserQuestion content and deep-interview round rules**
+- **feat: add OMC_ENABLE_TOOLS opt-in tool groups and shared tool helpers**
+- **feat(evals): add plugin eval suite for skill triggering**
+- **feat(jev): keep marked owner blocks word for word behind a switch**
+- **feat(hooks): read-only and verify Bash profiles for agent roles**
+- **feat(task-list): save list calls from the PostToolUse verifier under OMC_TASK_LIST**
+- **feat(jev): add error digest to compaction traces behind OMC_JEV_COMPACT_ERROR_DIGEST**
+- **feat(provider): record retry and rate-limit headers of proxy answers**
+- **feat(hooks): split bash commands into simple commands for role guards**
+- **feat(statechart): run Lean inside the existing statechart command** (#5497)
+- **perf(ci): run the lint and path-gate jobs on Node 24** (#5353)
+- **feat(jev): retire the intent point now; its variables are removed two minor releases later** (#5474)
+- **feat(keywords): apply the RALPLAN gate for ralph: in the UserPromptSubmit script** (#5506)
+- **perf(hooks): run lightweight Stop, PreCompact and tool-event hooks in the trusted Worker** (#5486)
+- **perf(hooks): scope project-memory PostToolUse hook to tools it learns from** (#5397)
+- **feat(playbooks): read a block-list extends as one list of base skills** (#5181)
+- **feat(hooks): recognise Russian completion claims in the Stop drift guard** (#5235)
+- **feat(skills): sync why, how, reflect, architect to pstack's one-file semantics** (#5180)
+- **perf(hooks): read the changed lines for the Stop drift guard with one git diff** (#5233)
+- **perf(session): reuse file metadata when sorting session artifacts** (#5339)
+- **perf(ci): build once per package and upgrade job** (#5337)
+- **feat(session): distinguish matched and displayed sessions in friction reports** (#5342)
+- **perf(hud): inspect transcript record prefixes while scanning chunks** (#5335)
+- **feat(hooks): recognise Korean completion claims in the Stop drift guard** (#5320)
+- **feat(hud): opt-in short session ID in the session slot (#5293)** (#5293)
+- **feat(team): pass reasoningEffort to grok workers** (#5262)
+- **feat(jev): pin the served model and name it in every Jev log line** (#5250)
+- **feat(provider): project instructions and project settings of a provider worker** (#5222)
+- **feat(provider): hold the provider pool while a limit pause lasts** (#5220)
+
+### Security & Hardening
+
+- **fix(security): project omc.jsonc can only tighten user security settings**
+- **fix(deps): keep vulnerable fast-uri out of the bridge bundles (#5055)** (#5055)
+
+### Bug Fixes
+
+- **fix(effect-journal): reject Win32 device scopes and cover first-use lookup**
+- **fix(effect-journal): canonicalize scopes and validate keys with Zod**
+- **fix(effect-journal): reject unpaired surrogate keys and document the API**
+- **fix(skills): keep tracked generated companions staged during actions-audit**
+- **fix(skills): keep .omc/skills sources staged during actions-audit**
+- **fix(skills): preserve unstaged hunks and check the decision file itself**
+- **fix(provider): run untracked files through verifyPath in advisor input** (#5746)
+- **fix(hooks): document and announce the retired preflight threshold**
+- **fix(skills): reopen the ralplan and plan review loops after an Architect BLOCK** (#5519)
+- **fix(git-guardrails): bound the tail-scan work of expanded option suffixes**
+- **fix(git-guardrails): share option-scan budget across a command pass**
+- **fix(provider-accounts-launch): harden the Windows executable search before spawning claude**
+- **fix(settings-merge): keep OMC_WEBHOOK toggle in generated templates**
+- **fix(provider-task): do not lose result_raw to the opportunistic sweep (DRAFT, ask the maintainer about the cleanup default)** (#5732)
+- **fix(git-guardrails): charge raw option suffixes before scanning**
+- **fix(git-guardrails): bound option-scan candidates and cover corpus sandbox**
+- **fix(git-guardrails): bound script text accumulated by -c option scans**
+- **fix(git-guardrails): append readings iteratively and cover pre--c separators**
+- **fix(shell-parse): fail closed on unread nested here-document bodies**
+- **fix(git-guardrails): treat a bare - as end of shell options**
+- **fix(git-guardrails): scan -c options iteratively and honor --**
+- **fix(jev): match the no-input host line exactly**
+- **fix(hooks): raise the workflow drift guard Stop timeout to 10s** (#5361)
+- **fix: keep session_search unpruned now that the agent-quality skill names it**
+- **fix(effect-journal): guard transitions with a state graph, receipts and scope names**
+- **fix(hooks): the fail-closed refusal says the rule could not be checked, as its test expects**
+- **fix(provider): env options with an argument count as printing, file tools refuse parents of credential files, credential variables in settings env refused, background copies swept by age**
+- **fix(hooks): content rules state, scope, budget and refusal paths (round-4 medium findings)**
+- **fix(sandbox): derive the tier ranking from FIDELITY_TIERS and fix the header**
+- **fix(graph): drop the resume marker only before the first attempt, never over a commit**
+- **fix(settings-merge): filter template keys by secret-word suffix, list skipped names**
+- **fix(windows-search): list the provider scripts that still lack the hardening call**
+- **fix(graph,cli,notifications,jev): round-4 medium findings**
+- **fix(provider): skip hidden managed drop-ins, as the host does**
+- **fix(provider): name the allowed pid range in the kill refusal**
+- **fix(skills): gate actions-audit steps on --report-only and fix log path**
+- **fix(shell-parse): give nested() its own here-document queue**
+- **fix(provider): read managed-settings.d drop-ins as managed Read-rule source**
+- **fix(omc-doctor): harden the Windows executable search before the first spawn**
+- **fix(jev-compaction): hold the copies of withheld results over the quotation limit**
+- **fix(omc-doctor): guide substitutes the plugin variables its shell blocks need**
+- **fix(role-bash-guard): decode $'...' words before matching, refuse the ones that do not decode**
+- **fix(git-guardrails): read the script after options that follow -c**
+- **fix(jev): accept the full notification host frame whenever notifications are on**
+- **fix(settings-merge): keep secret-named OMC_* keys out of the --template-out file**
+- **fix(provider-task): harden the Windows executable search before the sweep spawns git**
+- **fix(provider-guard): decode short \u and \U ANSI-C escapes**
+- **fix(provider): bound the literal pid of the allowed kill form**
+- **fix(provider): account guard covers the gateway token, background copies are kept, the refusal needs the pool switch, drop OMC_ACCOUNTS_PROFILE**
+- **fix(graph,notifications,cli): fence human-ask questions, keep tmux panes out of them, count temp-named artifacts**
+- **fix: restore temp-tracker.mjs after the red check**
+- **fix: tool pruning keeps python_repl and lsp_goto_definition, restore says it is not sticky; test the hook payloads**
+- **fix(graph,notifications): refuse human-ask edges into a join, exclusive answer decisions, cron output as code**
+- **fix(hooks): content rules search up to the git root, and a condition file is a path rule when the switch is off**
+- **fix(jev): clamp local server probabilities to 0-1**
+- **fix(provider): block provider-accounts-launch in the default guard**
+- **fix: validate guard pause entries, score scales per question in replay, and macOS guard job paths**
+- **fix: jev compaction shared-state and budget edge cases**
+- **fix(jev): mask quoted header names in the series mask and cut long inputs before masking the sent input**
+- **fix(provider): keep the rescue error line out of the consultation command**
+- **fix(jev): mask quoted header keys, relative secret paths and quoted -u values in the sent input**
+- **fix(cron): resolve the project .omc directory through getProjectOmcDir**
+- **fix(hooks): resolve team mailbox paths from the canonical state root**
+- **fix(provider): keep strict pins off the fallback, give the fallback its own state, record pool answers**
+- **fix(tools): resolve artifact receipt dir through the state root helper**
+- **fix(acp): wait for the spawn outcome so a missing command reports its own error**
+- **fix(acp,hooks): reject a missing adapter command, hold host agents at SubagentStop, check agent_yield schemas without ajv**
+- **fix(graph,cron): resume only a suspended run, scheduled cron command sets OMC_CRON, per-project markers, human-ask events**
+- **fix: yield to the event loop between repo_map parses**
+- **fix(tests): declare the Node globals and drop an unused import in the agent_yield tests**
+- **fix(hooks): accept an unresolved session id in the owned-jobs check**
+- **fix(tools): default the opt-in group environment to process.env**
+- **fix: gate compaction notice before spawning, drop PostCompact, report and balance the repo_map cap**
+- **fix: temp tracking, tool pruning guidance names and stats project path (OMC_TEMP_CLEANUP, OMC_TOOLPRUNE)**
+- **fix(jev): render object-form questions and require application/json in the local Jev server**
+- **fix(goal-draft): name only real Goal bounds, drop model.goal* settings**
+- **fix(plan): fold the plan change notice into keyword-detector behind its switch**
+- **fix(artifact): normalize manifest paths, adopt Vercel projects on retry, keep the tool list buildable**
+- **fix(content-rules): review findings on the hooks**
+- **fix(provider): address the account session denial to the user**
+- **fix(git-guard): block omc graph rollback and the plugin script forms**
+- **fix(provider): narrow the environment rule of account sessions, refuse a non-Anthropic upstream, harden the settings copies**
+- **fix(run): keep synchronous-git Stop hooks on the killable child path**
+- **fix(uninstall): keep helpers and entrypoints that surviving registrations still use**
+- **fix: keep ultragoal and inline-code anchors in the ralplan gate**
+- **fix(provider): a fallback journal row that cannot be written does not fail the request**
+- **fix(plan): keep the attestation warning when the session marker cannot be written**
+- **fix(tools): pass the Cloudflare app module as a Uint8Array and type the test response**
+- **fix(tools): allow a server-only artifact without static files**
+- **fix(test): read manual skills with the installer listing helper**
+- **fix(installer): report context bytes for model-invocable plugin skills**
+- **fix: declare the apply parameter in the lsp_rename schema type**
+- **fix(binary): create the project directory before the worker opens a binary**
+- **fix(binary): a stopped worker's exit does not fail the next request**
+- **fix(task-list): keep newestListSession, which dev's test covers; import it in the test**
+- **fix(jev): the OMC_JEV_CHECKPOINT switch is its own config key, not the checkpoint mode of OMC_JEV_COMPACT_CHECKPOINT**
+- **fix(task-list): describe the list as this agent's, as dev does; pre-tool-enforcer subagent count follows the first pending task start**
+- **fix(git-guard): read the omc-cli bin and the omc test cases**
+- **fix(git-guard): block omc checkpoint rollback --force and omc undo**
+- **fix(keyword-detector): import process from node:process for the task list notice**
+- **fix(lint): import process explicitly in git guardrails and preserve worktree**
+- **fix(lint): import process, console and Buffer explicitly in content rules**
+- **fix(keyword-detector): import process from node:process for the task list notice**
+- **fix(lint): import process explicitly in bash intercept**
+- **fix(lint): import process explicitly in role bash guard**
+- **fix(jev): mask a secret value on the line after its name and key prefixes behind an underscore**
+- **fix(jev): declare the process global in precompact-restore**
+- **fix(lint): import process explicitly in post-tool verifier**
+- **fix(lint): import process explicitly in post-tool verifier**
+- **fix(lint): import process explicitly in ask contract script**
+- **fix(lint): declare the Node globals used by the generated-file guard**
+- **fix(lint): declare the process global in the pre-tool enforcer**
+- **fix(lint): declare the Node globals used by the tool worker scripts**
+- **fix(hooks): load journal recorder through the shipped rules-injector entry**
+- **fix(agents): restore the executor task list step and update prompt budgets**
+- **fix(prompts): keep TodoWrite out of the executor prompt**
+- **fix(jev): run the resolver main without top-level await**
+- **fix(hooks): run the content-rules Stop check inside existing Stop hooks**
+- **fix(provider): register the accounts skill and command in the workflow registry**
+- **fix(subagent-tracker): load the report source through the tracked index and document agent_result**
+- **fix(subagent-tracker): read the agents directory as data, not a module**
+- **fix(uninstall): remove the plan-turn guard and regular-file helpers with the rest**
+- **fix(session-start): keep the memory summary when the hot-path tracker is absent**
+- **fix(jev): run the resolver main without top-level await**
+- **fix(session-start): resolve plan reminder paths from the OMC state root**
+- **fix(hooks): name the project plans directory for the multi-repo path gate**
+- **fix(workflow): register the handoff skill in the registry and count tests**
+- **fix(jev): run the resolver main without top-level await**
+- **fix(lint): import process explicitly in ultragoal ask guard test**
+- **fix(hooks): load tokenizer from shell-parse so role Bash guard keeps shell checks lazy**
+- **fix(tools): harden the Windows exe search in the tool worker entry**
+- **fix(lint): import process explicitly in ask contract test**
+- **fix(lint): import process explicitly in tool output probe tests**
+- **fix(guardrails): copy a plain directory from its resolved path**
+- **fix(installer): ship regular-file.mjs with the standalone hook helpers**
+- **fix(handoff): claim only the handoff file recorded in the marker**
+- **fix(tools): replace ast_grep_replace targets through the identity-checked writer**
+- **fix(ultragoal): name the status output as the aggregate /goal completion proof**
+- **fix(tools): report ast_grep_replace write failures instead of swallowing them**
+- **fix(prompts): name the task_list tool in the executor and orchestrator prompts**
+- **fix(bridge): forward the subagent transcript path to the stop tracker**
+- **fix(project-memory): key non-git memory by directory and adopt legacy file once**
+- **fix(jev): keep the work-state registry after compactions that removed calls**
+- **fix(tools): resolve symlinks before checking the tool path root**
+- **fix(compaction): keep task_list calls with the task list**
+- **fix(ultragoal): point the final gate at an existing review path** (#5524)
+- **fix(skills): keep loop stop rules within the first 19,000 bytes** (#5521)
+- **fix(hooks): skip node_modules in rules and directory README injectors** (#5526)
+- **fix(hooks): treat Agent like Task in post-tool-verifier** (#5527)
+- **fix(hooks): remove PreCompact entries whose systemMessage Claude Code discards** (#5528)
+- **fix(hooks): record project-memory hot paths when run through run.cjs** (#5522)
+- **fix(hooks): honor OMC_SKIP_HOOKS for context-guard-stop (#5359)** (#5359)
+- **fix(session-start): read MachineGuid in the Windows occupancy batch** (#5500)
+- **fix(release): keep docs/jev/evidence out of the npm package**
+- **fix(hooks): correct context-guard-stop docs and a test name**
+- **fix(hooks): remove the dead context-percent gate at agent spawn**
+- **fix(keywords): drop colloquial trigger phrases without a reproduced report** (#5406)
+- **fix(setup): replace jq with node in omc-setup** (#5404)
+- **fix(keywords): route build-me phrases through the explicit autopilot gate** (#5417)
+- **fix(scripts): refresh uninstall.sh for the current install layout** (#5402)
+- **fix(agents): align security-reviewer md model and test md/registry consistency** (#5482)
+- **fix(pre-compact): stop opening the job database nothing writes to** (#5398)
+- **fix(hud): make "hud setup" install the same cached statusLine as the installer** (#5401)
+- **fix(stop): report a failed bridge delegation on stderr** (#5441)
+- **fix(cli): dispatch --hook=<type> before Commander, independent of OMC_CLI_SKIP_PARSE** (#5434)
+- **fix(session-start): show the HUD setup reminder once** (#5438)
+- **fix(session-start): do not send users without OMC CLAUDE.md to setup** (#5437)
+- **fix(jev): detach intent, learner-extraction and simplifier-trigger judgments when their answer is unused** (#5433)
+- **fix(hooks): stop advising the removed TaskOutput tool** (#5432)
+- **fix(keywords): stop injecting text on ultrathink, which Claude Code handles natively** (#5430)
+- **fix(agents): align security-reviewer model across md, registry and default config** (#5428)
+- **fix(hooks): stop printing pre-compact output that becomes a compaction instruction** (#5427)
+- **fix(installer): accept plugin manifests without a skills list** (#5421)
+- **fix(installer): stop requiring commands/omc-setup.md in plugin payload** (#5420)
+- **fix(setup): stop dumping settings.json into the conversation** (#5409)
+- **fix(wait): say when the daemon adds to Claude Code's own auto-continue** (#5405)
+- **fix(mcp): serve the standalone tool registry from the in-process server** (#5400)
+- **fix(hooks): honor DISABLE_OMC for every plugin hook in run.cjs** (#5394)
+- **fix(session): scan all project transcripts for named project filters in friction reports** (#5348)
+- **fix(frontmatter): ignore trailing YAML comments in skill, command and agent frontmatter** (#5121)
+- **fix(playbooks): read playbook frontmatter as YAML (pstack #455)** (#5067)
+- **fix(skills): sync statechart to pstack 0.15.48 - Windows line ends, SANY line and column, parent-border arrows** (#5178)
+- **fix(team): name known grok startup errors and stop waiting on exited workers** (#5292)
+- **fix(team): keep herdr workers in the pane foreground process group (#5070)** (#5070)
+- **fix(wiki): apply tag filters before ranking query results** (#5345)
+- **fix(project-memory): detect Bun lockfiles and run package scripts** (#5346)
+- **fix(persistent-mode): read the XDG/OMC_HOME config for the idle cooldown** (#5164)
+- **fix(wiki): keep long ASCII titles with the same prefix on separate pages** (#5344)
+- **fix(notepad): preserve indentation when pruning working memory** (#5343)
+- **fix(session): read local replay events and summaries with project isolation** (#5338)
+- **fix(cli): keep update checks quiet when a new version is available** (#5341)
+- **fix(teleport): respect explicit GitLab issue and merge request links** (#5336)
+- **fix(notepad): read and update sections in CRLF files** (#5334)
+- **fix(teleport): require the requested pull request head before checkout** (#5333)
+- **fix(wait): preserve the default poll interval on shortcut start** (#5332)
+- **fix(session): keep sidechain usage out of parent context estimates** (#5331)
+- **fix(hud): stop retrying rejected markers at chunk offset zero** (#5330)
+- **fix(hooks): continue active Autoresearch missions and release Stop at expiry** (#5328)
+- **fix(team): fail closed on Codex 0.177.3 resume picker** (#5327)
+- **fix(install): sync bun.lock and report the missing contained-fs module** (#5326)
+- **fix(team): reconcile unmerged worker commits after restart** (#5316)
+- **fix(precompact): preserve the current session autopilot phase** (#5312)
+- **fix(jev): dispatch unapplied slop warnings in the background** (#5319)
+- **fix(ralph): launch from successfully claimed map tickets** (#5317)
+- **fix(sdk): use the requested working directory for OMC sessions** (#5315)
+- **fix(notepad): read entry times as UTC in notepad_prune** (#5314)
+- **fix(factory): match the newly added intake label** (#5311)
+- **fix(mcp): preserve structured JSON tool input schemas** (#5310)
+- **fix(notepad): keep headings inside a note in their section (#5308)** (#5308)
+- **fix(hud): render copyable values as label:[value] so double-click copies only the value** (#5307)
+- **fix(doctor): use team startup preflight for routed providers** (#5306)
+- **fix(wiki): use SHA-256 for the names of titles without ASCII letters** (#5305)
+- **fix(wiki): give titles that mix ASCII and other letters their own page (#5302)** (#5302)
+- **fix(provider): name the quota guard's transcript directory the way Claude Code does** (#5300)
+- **fix(session-search): encode project paths over 200 chars the way Claude Code does** (#5296)
+- **fix(session-friction): read message.usage tokens; stop treating transcript bytes as context percent (#5279)** (#5279)
+- **fix(team): give a running grok worker the engaged startup recheck** (#5264)
+- **fix(team): name the absolute inbox path in prompt-mode startup prompts** (#5263)
+- **fix(team): finish idle worker recovery instead of retrying it forever (#5255)** (#5255)
+- **fix(team): point team hints at omc team commands that exist** (#5243)
+- **fix(windows): hide the console window of the remaining child-process spawns** (#5231)
+- **fix(omc-doctor): read .omc-version.json for an npm install's Installed** (#5229)
+- **fix(state-tools): memoize git probes for the aggregate state_read** (#5225)
+- **fix(hooks): remove undocumented reason field and 'ask' behavior from PermissionRequest decision** (#5223)
+- **fix: three dev bugs Codex found on the v5.8.10 release PR (#5209)** (#5209)
+- **fix(tmux): prevent shell routing on Windows (process.platform=win32)** (#5208)
+
+### Refactoring
+
+- **refactor(tools): type artifact settings as NodeJS.ProcessEnv**
+- **refactor: share globToRegExp through scripts/lib/glob.mjs**
+- **refactor(skills): split deep-interview into core and helper files**
+- **refactor(hooks): move omc CLI subcommand matching to a shared module**
+- **refactor(state): resolve state paths through resolveSessionStatePaths** (#5516)
+- **refactor(team): keep binary resolver un-deprecated and drop v1 runtime types from runtime-cli** (#5515)
+- **refactor(installer): read hook settings from HOOKS_SETTINGS_CONFIG_NODE** (#5514)
+- **refactor(team): stop building the unused second team CLI (src/cli/team.ts)** (#5242)
+- **refactor(doctor): deduplicate repeated blocks in the omc-doctor skill** (#5505)
+- **refactor(hooks): inject rules and directory context from one handler** (#5426)
+- **refactor(hooks): fold project-memory and wiki SessionStart hooks into session-start** (#5416)
+- **refactor(stop): remove TypeScript persistent-mode internals the Stop bridge no longer reaches** (#5507)
+- **refactor(notifications): remove custom integrations that no runtime path dispatches** (#5436)
+- **refactor(features): keep only shortId in agent-addressability** (#5478)
+- **refactor(learner): deprecate the detection-hook exports no hook path uses** (#5503)
+- **refactor(setup): remove setup steps without effect** (#5393)
+- **refactor: import feature modules directly and drop the features barrel** (#5468)
+- **refactor(hooks): make the TS learner bridge the only skill-injector source** (#5450)
+- **refactor(hud): drop the model probe after a 403 from the usage API** (#5463)
+- **refactor(setup): replace the npm install prompt with a hint** (#5459)
+- **refactor(tools): share one Zod to JSON Schema converter** (#5481)
+- **refactor(installer): copy shared hook libs from scripts/lib** (#5479)
+- **refactor(hooks): deprecate TS copy of precompact restore** (#5466)
+- **refactor(hooks): deprecate preemptive-compaction hook, keep the limit constant** (#5465)
+- **refactor(hud): the HUD does not refresh or write OAuth tokens** (#5462)
+- **refactor(hooks): deprecate six hook modules imported only by the hooks barrel** (#5461)
+- **refactor(hooks): deprecate recovery module, imported only by the hooks barrel** (#5456)
+- **refactor(cli): route install through setup** (#5453)
+- **refactor(notifications): deprecate stopHookCallbacks and omc config-stop-callback** (#5451)
+- **refactor(team): deprecate the runtime v1 module** (#5449)
+- **refactor(notifications): retire the session-stop event that no hook emits** (#5447)
+- **refactor(team): deprecate scaling entry points nothing calls** (#5446)
+- **refactor(team): deprecate ./team exports no runtime path reaches** (#5445)
+- **refactor(update): deprecate uncalled silent auto-update** (#5444)
+- **refactor: deprecate background-agent with its unused notification hook** (#5442)
+- **refactor(hooks): deprecate auto-slash-command, which no hook calls** (#5440)
+- **refactor(hooks): deprecate think-mode, which no hook calls** (#5435)
+- **refactor(hooks): seal wiki manifest from the session-end hook** (#5431)
+- **refactor(setup): drop the GitHub star question from the wizard** (#5413)
+- **refactor(mcp): honor agents.sharedMemory.enabled at registration** (#5411)
+- **refactor(hooks): report stale runs and reconciliation from session-start** (#5408)
+- **refactor(installer): remove dead mergeClaudeMd, empty command loop and unused hook template constants** (#5388)
+- **refactor(notifications): drop unused default templates and parity tests** (#5387)
+- **refactor(stop): drop ultrapilot, swarm and pipeline branches that have no state writer** (#5386)
+- **refactor(hud): drop the unreachable ultrawork branch from the skills element** (#5381)
+- **refactor(config): remove unpublished generateConfigSchema** (#5376)
+- **refactor(features): drop uncalled continuation-enforcement helpers** (#5366)
+- **refactor(team): remove team exports that nothing calls** (#5241)
+
+### Documentation
+
+- **docs(ci): add native fixtures, quality audit and CI wiring** (#5498)
+- **docs(i18n): add Arabic README**
+- **docs: sync repo-map group and hook manifest hardening**
+- **docs(pr-program): manual skill and snapshot contract**
+- **docs: tool pruning switches; owner probe script**
+- **docs(notifications): document Feishu and Lark environment variables**
+- **docs(hooks): document the Stop background-wait and context output switches**
+- **docs(jev): document OMC_JEV_DIAG**
+- **docs(skills): move rarely used omc-doctor and team sections out of SKILL.md**
+- **docs(agents): remove motivational prose and the duplicate executor checklist**
+- **docs(skills): add round rules for re-review in plan, ralplan and ultragoal**
+- **docs(hooks): describe the dirty worktree snapshot of the git guardrail**
+- **docs(tools): describe ast_grep_replace write refusals and Windows fallback**
+- **docs(readme): add Star History rank and trending badges**
+- **docs(agents): fix dead reference and contradiction in executor and git-master prompts** (#5525)
+- **docs(migration): list APIs deprecated in this minor** (#5483)
+- **docs(i18n): reduce nine outdated README translations to install steps and a pointer** (#5476)
+- **docs(team): move the omc team runtime reference into a supporting file** (#5460)
+- **docs(readme): mark one default workflow** (#5473)
+- **docs(keywords): single trigger list checked against the live detector** (#5399)
+- **docs(jev): move the Jev service reference to docs/JEV.md** (#5467)
+- **docs(team): drop scaling promises that no command supports** (#5422)
+- **docs: drop stale counts from prose and test the remaining headings** (#5392)
+- **docs(readme): list all requirements and shorten the path to the first example** (#5455)
+- **docs(skills): trim the 9 skill descriptions above the 240-char shim budget** (#5415)
+- **docs(team): drop stale and unreachable sections from the team skill** (#5418)
+- **docs: fix statements about retired modes and test command and link targets** (#5407)
+- **docs(migration): archive pre-4.0 migration notes** (#5396)
+- **docs(tools): sync TOOLS.md with registered tools and document OMC_DISABLE_TOOLS** (#5395)
+- **docs: remove orphaned notes and retired templates** (#5385)
+- **docs: remove agent tier templates for tiers deleted in 73d977fef** (#5363)
+- **docs(cli): point installation hints to the supported setup commands** (#5340)
+- **docs(i18n): sync README.ko.md with current README.md** (#5246)
+
+### Other Changes
+
+- **chore: refresh pull_request_target event after base main update**
+- **chore: keep the PR text out of the branch tree**
+- **chore(provider): name the agent id probe by its purpose**
+- **chore(provider): probe script for the subagent id match**
+- **build(hooks): drop committed InstructionsLoaded journal build output**
+- **build(hooks): commit generated InstructionsLoaded journal dist artifacts**
+- **chore(project-memory): mark three uncalled helpers @deprecated** (#5523)
+- **chore: rebuild coordinator handshake for v5.8.10 backmerge**
+- **chore: drop stale references left by the simplification series** (#5511)
+- **chore(features): remove model-routing and delegation-categories, imported only by tests** (#5477)
+- **chore: remove dist/bridge files from back-merge (dev PRs don't carry built artifacts)**
+- **chore(mcp): remove unreferenced prompt-injection and filesystem server helpers** (#5372)
+- **chore(jev): remove TypeScript shadow recorders with no runtime caller** (#5382)
+- **chore: stop projecting CLAUDE.md into .github** (#5475)
+- **chore: remove the SWE-bench harness** (#5458)
+- **chore(features): remove notepad-wisdom, imported only by its own test** (#5470)
+- **chore(features): remove state-manager, imported only by tests** (#5471)
+- **chore(team-pipeline): remove state writers nothing calls** (#5373)
+- **chore: remove scripts that nothing references** (#5365)
+- **chore(cli): deprecate the info, test-prompt and install commands** (#5504)
+- **chore(agents): remove prompt-sections nothing imports** (#5383)
+- **chore: remove seminar materials** (#5457)
+- **build: stop compiling tests and maps into dist** (#5414)
+- **chore(features): remove task-decomposer and verification, imported only by the removed barrel** (#5469)
+- **chore(autoresearch): remove the CLI runtime cluster, unreachable from any entry point** (#5384)
+- **ci: generated-artifact authorization schema v3 with deterministic hashing** (#5452)
+- **chore(cli): hide internal and unreferenced commands from help** (#5443)
+- **chore(plugin): expose omc on the plugin Bash PATH** (#5439)
+- **ci: select omc-doctor Windows tests by prefix** (#5429)
+- **ci: set timeout-minutes on CI jobs** (#5425)
+- **ci: drop expired generated-artifact authorization entries** (#5423)
+- **chore: stop tracking .omx/plans** (#5412)
+- **build: keep compiled tests, source maps and the statechart test corpus out of the npm package** (#5410)
+- **chore(scripts): remove uncalled plugin-setup.mjs** (#5424)
+- **chore(state): remove cleanup helpers with no callers** (#5389)
+- **build: remove the compose-docs step that composes nothing** (#5380)
+- **chore: remove one-off captures (shellmark, missions, research)** (#5379)
+- **chore(hooks): remove no-op verify-deliverables hook** (#5377)
+- **chore: remove risk-assess and review-gate scripts imported only by their test** (#5375)
+- **chore(paths): remove unreferenced OmcPaths keys and test-only path helpers** (#5371)
+- **chore(mcp): drop tool-less OMC_DISABLE_TOOLS groups** (#5370)
+- **chore: remove unused pnpm lockfile and release signoff marker** (#5369)
+- **chore: remove files and constants nothing references** (#5368)
+- **chore: untrack local tool state (.gjc, .clawhip, .codex)** (#5367)
+- **chore(cli): remove unwired postinstall command** (#5364)
+- **chore(scripts): remove demo-team.mjs, which always throws** (#5362)
+
+### Stats
+
+- **403 PRs merged** | **175 new features** | **226 bug fixes** | **2 security/hardening improvements** | **46 other changes**
