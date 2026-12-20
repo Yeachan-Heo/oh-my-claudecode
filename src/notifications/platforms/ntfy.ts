@@ -142,7 +142,7 @@ export interface NtfyInboundOptions {
 function readWithIdle(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   idleMs: number,
-): Promise<ReadableStreamReadResult<Uint8Array>> {
+): Promise<Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>>> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       reject(new Error(`no event for ${idleMs} ms`));
