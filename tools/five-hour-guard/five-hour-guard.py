@@ -1734,7 +1734,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     for ti, token in enumerate(tokens):
         if heredoc_at is not None and ti >= heredoc_at:
             break
-        if token in ('()', 'function'):
+        if token in ('()', 'function') or (token == '(' and ti + 1 < len(tokens) and tokens[ti + 1] == ')'):
             pending_function = True
         if token == '{' and pending_function and function_brace_depth == 0:
             pending_function = False
@@ -1781,6 +1781,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
     branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
     groups = []   # for each `{` group that is not closed yet: the names that have a value before it (a group that a pipe or `&` follows runs in a subshell, so what it sets is gone after it)
+    group_conditional = []   # whether each open `{` group is conditional: it stands after a pipe, `&&` or `||`, in a branch, or inside another conditional group, so no command inside it may settle a name
     subshell_groups = []
     readonly_names = set()
     builtins_disabled = False
@@ -1795,11 +1796,12 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         display_only = in_function or display_declaration(words, assigned, functions) or local_declaration(words, assigned, functions) or (assignment_builtin is not None and (has_redirection or builtins_disabled))
         branch = branch or next((w for w in words if not is_operator(w)), None) in BRANCH_WORDS
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
-        following = simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else ''
-        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch
+        following = (simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else '').strip('\n')   # a multiline pipeline operator is written `|\n`, `|&\n` or `&\n`
+        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1])
         first = next((w for w in words if not is_operator(w)), None)
         if first == '{':
             groups.append(set(settled))
+            group_conditional.append(not own)
         row = []
         for wi, word in enumerate(words):
             events = subshell_events.get(starts[k] + wi)
@@ -1827,6 +1829,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             builtins_disabled = True
         if first == '}' and groups:
             before = groups.pop()
+            group_conditional.pop()
             if following in ('|', '|&', '&'):   # the group ran in a subshell: the commands after it see the names they saw before it
                 settled = before
     code_later = defined or heredoc or any(token in ('while', 'until', 'for', 'select') for token in tokens) or any('()' in token or token in ('function', 'trap', 'alias') for token in tokens) or any(a == '(' and b == ')' for a, b in zip(tokens, tokens[1:]))   # code that the shell runs at a later point than its place in the text (a function body, a trap, an alias, a here-document's text): a bare name in such a command is looked up on a PATH that the text does not show; a loop (`while`, `until`, `for`, `select`) runs its text again, where a PATH or a directory that one pass changes is not the one of the next
