@@ -186,7 +186,7 @@ function findTokenProcesses(token: string): number[] {
   return pids;
 }
 
-function killTokenProcesses(token: string): void {
+function killTokenProcesses(token: string): boolean {
   const deadline = Date.now() + 5000;
   for (const pid of findTokenProcesses(token)) {
     try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
@@ -195,10 +195,11 @@ function killTokenProcesses(token: string): void {
     const until = Date.now() + 10;
     while (Date.now() < until) { /* wait for termination */ }
   }
+  return findTokenProcesses(token).length === 0;
 }
 
-/** After the Windows wrapper exits, terminate and wait for its actual gh child if it is still alive. */
-function drainTrackedChild(pidFile: string, expectedToken: string, scanToken: boolean): void {
+/** @internal After the Windows wrapper exits, terminate and wait for its actual gh child if it is still alive. */
+export function drainTrackedChild(pidFile: string, expectedToken: string, scanToken: boolean): boolean {
   let pid: number | null = null;
   let start: string | null = null;
   let token: string | null = expectedToken;
@@ -214,11 +215,16 @@ function drainTrackedChild(pidFile: string, expectedToken: string, scanToken: bo
   }
 
   let killedDirect = false;
+  let identityMismatch = false;
+  let confirmed = true;
   if (pid !== null && pid !== process.pid && isProcessLive(pid)) {
     let identityOk = true;
     if (start !== null) {
       const current = getProcessStartIdentitySync(pid);
-      if (current !== null && current !== start) identityOk = false;
+      if (current !== null && current !== start) {
+        identityOk = false;
+        identityMismatch = true;
+      }
     }
     if (identityOk) {
       try {
@@ -235,18 +241,26 @@ function drainTrackedChild(pidFile: string, expectedToken: string, scanToken: bo
       const until = Date.now() + 10;
       while (Date.now() < until) { /* wait for termination */ }
     }
+    if (isProcessLive(pid!)) confirmed = false;
   }
 
   const tokenToUse = token ?? expectedToken;
   if (scanToken && tokenToUse) {
-    killTokenProcesses(tokenToUse);
-    if (!killedDirect && process.platform === 'win32' && findTokenProcesses(tokenToUse).length === 0 && pid !== null) {
+    const tokenConfirmed = killTokenProcesses(tokenToUse);
+    if (!tokenConfirmed) confirmed = false;
+    if (!killedDirect && !identityMismatch && process.platform === 'win32' && findTokenProcesses(tokenToUse).length === 0 && pid !== null) {
       const cmd = `$children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}"); foreach ($child in $children) { Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue }; foreach ($child in $children) { Wait-Process -Id $child.ProcessId -Timeout 5 -ErrorAction SilentlyContinue }`;
-      spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
-        encoding: 'utf8', timeout: 5000, windowsHide: true,
-      });
+      try {
+        const cleanup = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+          encoding: 'utf8', timeout: 5000, windowsHide: true,
+        });
+        if (cleanup.status !== 0 || cleanup.error || cleanup.signal) confirmed = false;
+      } catch {
+        confirmed = false;
+      }
     }
   }
+  return confirmed;
 }
 
 export const defaultGhRunner: GhRunner = (args, options) => {
@@ -265,7 +279,19 @@ export const defaultGhRunner: GhRunner = (args, options) => {
         maxBuffer: 32 * 1024 * 1024,
         env: { ...process.env, OMC_FLEET_GH_TOKEN: token },
       });
-      drainTrackedChild(pidFile, token, result.status === null || Boolean(result.signal));
+      const drained = drainTrackedChild(pidFile, token, result.status === null || Boolean(result.signal));
+      if (!drained) {
+        try {
+          const parsed = JSON.parse(readFileSync(pidFile, 'utf8')) as Record<string, unknown> | null;
+          const payload: Record<string, unknown> = parsed && typeof parsed === 'object' ? { ...parsed } : { token };
+          payload.cleanupPending = true;
+          writeFileSync(pidFile, JSON.stringify(payload));
+        } catch {
+          // Best effort: the existing sidecar still fences recovery if it can be read.
+        }
+        const stderr = `${result.stderr ?? ''}${result.stderr ? '\n' : ''}gh child cleanup could not be confirmed`;
+        return { status: result.status && result.status !== 0 ? result.status : 1, stdout: result.stdout ?? '', stderr };
+      }
       return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
     }
     // On POSIX the shell publishes its own identity and then execs gh, so no gh child can outlive it.

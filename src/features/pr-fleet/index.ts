@@ -205,7 +205,14 @@ function withEffectTracking<T>(stateDir: string, key: string, fn: () => T): T {
 }
 
 function clearEffectChildPidFile(stateDir: string, key: string): void {
-  rmSync(effectsChildPidPath(stateDir, key), { force: true });
+  const pidFile = effectsChildPidPath(stateDir, key);
+  try {
+    const parsed = JSON.parse(readFileSync(pidFile, 'utf-8')) as { cleanupPending?: unknown } | null;
+    if (parsed && parsed.cleanupPending === true) return;
+  } catch {
+    // Missing or non-JSON markers are safe to clear.
+  }
+  rmSync(pidFile, { force: true });
 }
 
 /** Run one gh call; a non-zero status is an error carrying gh's own diagnostics. */

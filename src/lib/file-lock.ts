@@ -218,6 +218,9 @@ function tryAcquireSync(
 ): FileLockHandle | null {
   ensureDirSync(path.dirname(lockPath));
 
+  // A tracked effect child still owns this lock even if the lock file was released after an unconfirmed cleanup.
+  if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return null;
+
   try {
     const fd = openSync(
       lockPath,

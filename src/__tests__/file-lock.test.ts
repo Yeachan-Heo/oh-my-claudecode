@@ -257,6 +257,34 @@ describe('file-lock', () => {
       }
     });
 
+    it.skipIf(process.platform !== 'linux')('should refuse a new lock while a cleanup-pending child is alive, then recover', async () => {
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(childPidFile, JSON.stringify({
+          pid: child.pid,
+          start: getProcessStartIdentitySync(child.pid!),
+          cleanupPending: true,
+        }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+
+        child.kill('SIGKILL');
+        await new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) resolve();
+          else child.once('exit', () => resolve());
+        });
+        const handle = acquireFileLockSync(lockPath, opts);
+        expect(handle).not.toBeNull();
+        releaseFileLockSync(handle!);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+    });
+
     it.skipIf(process.platform !== 'linux')('should keep a lock held while a sidecar token process is alive', async () => {
       const token = `tok-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
