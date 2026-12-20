@@ -158,6 +158,13 @@ test('single-quoted scope adjacent to an unquoted prefix keeps playbook selector
   }
 });
 
+test('a closing single quote followed by an unquoted suffix ends the scope', () => {
+  const args = "'src/file.ts'backup --comments --playbook feature";
+  assert.equal(selectSkillInvocationMode('ai-slop-cleaner', args), 'comments', args);
+  assert.equal(parsePlaybookInvocation(args), 'feature', args);
+  assert.throws(() => selectSkillInvocationMode('ai-slop-cleaner', "'src/file.ts'backup --comments --agent-docs"), /Conflicting modes/);
+});
+
 test('quoted, escaped, embedded, and post-terminator flags remain task text', () => {
   const cases = [
     "'--playbook feature'",

@@ -52,6 +52,21 @@ function isProseApostrophe(text: string, index: number): boolean {
   return text[index] === "'" && isWordCharacter(text[index - 1]) && isWordCharacter(text[index + 1]);
 }
 
+const CONTRACTION_SUFFIXES = new Set(['s', 't', 'd', 'm', 're', 've', 'll']);
+
+// Inside an open single-quoted scope, a quote between word characters is an
+// internal apostrophe (don't, user's, l'équipe) only for contractions or
+// single-letter elisions. Otherwise, as in 'src/file.ts'backup, it closes the
+// scope despite the unquoted word suffix.
+function isInnerProseApostrophe(text: string, index: number): boolean {
+  if (!isProseApostrophe(text, index)) return false;
+  const suffix = /^[\p{L}\p{N}_]+/u.exec(text.slice(index + 1))?.[0] ?? '';
+  if (CONTRACTION_SUFFIXES.has(suffix.toLowerCase())) return true;
+  let start = index - 1;
+  while (start >= 0 && isWordCharacter(text[start])) start -= 1;
+  return index - 1 - start === 1;
+}
+
 // Backslash pairs are literal; an odd remainder escapes the next item.
 // Escaped backtick runs stay whole, so a suffix cannot close the scope.
 export function maskInvocationScope(args: string): string {
@@ -83,7 +98,7 @@ export function maskInvocationScope(args: string): string {
           }
         } else if (args[index] === quote) {
           const runLength = quote === '`' ? countRun(args, index, '`') : 1;
-          if (runLength === delimiterLength && !(quote === "'" && isProseApostrophe(args, index))) {
+          if (runLength === delimiterLength && !(quote === "'" && isInnerProseApostrophe(args, index))) {
             index += runLength;
             closed = true;
             break;
