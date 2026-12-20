@@ -52,6 +52,9 @@ function readOdtBlocks(container: XmlElement, out: Document): void {
     } else if (child.name === 'table') {
       const rows = tableRows(child);
       if (rows.length > 0) addText(out, markdownTable(rows));
+    } else if (child.name === 'tracked-changes') {
+      // The text of a tracked deletion is kept here, not in the document body: it is left out.
+      continue;
     } else {
       readOdtBlocks(child, out);
     }
@@ -89,10 +92,16 @@ function tableRows(table: XmlElement): string[][] {
     if (cells.length === 0) continue;
     const count = repeatCount(row, 'table:number-rows-repeated');
     if (rows.length + count > MAX_DOCUMENT_UNITS) throw tooManyUnits();
+    if ((rows.length + count) * cells.length > MAX_TABLE_CELLS) {
+      throw new Error(`A table has more than ${MAX_TABLE_CELLS} cells. Extract a part of it with a dedicated tool.`);
+    }
     for (let index = 0; index < count; index++) rows.push(cells);
   }
   return rows;
 }
+
+/** Most cells of one table. A row repeated many times costs its cells on every repeat, so rows alone do not bound the work. */
+const MAX_TABLE_CELLS = 1_000_000;
 
 /** The table-row elements of a table, in order. Row groups and header rows are entered. */
 function rowElements(el: XmlElement): XmlElement[] {

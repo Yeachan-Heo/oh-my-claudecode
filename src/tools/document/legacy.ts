@@ -7,6 +7,7 @@ import { execFile } from 'child_process';
 import { access, mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { basename, extname, join } from 'path';
+import { pathToFileURL } from 'url';
 import { promisify } from 'util';
 
 const execFileAsync = promisify(execFile);
@@ -44,7 +45,9 @@ export async function withConvertedLegacy<T>(
 
 async function convert(path: string, target: LegacyTarget, outdir: string): Promise<void> {
   try {
-    await execFileAsync('soffice', ['--headless', '--convert-to', target, '--outdir', outdir, path], {
+    // A profile of its own: a LibreOffice already running (the user's window, another read) would otherwise take the job or exit.
+    const profile = pathToFileURL(join(outdir, 'profile')).href;
+    await execFileAsync('soffice', [`-env:UserInstallation=${profile}`, '--headless', '--convert-to', target, '--outdir', outdir, path], {
       timeout: CONVERT_TIMEOUT_MS,
     });
   } catch (error) {

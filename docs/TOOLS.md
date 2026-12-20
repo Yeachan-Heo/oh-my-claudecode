@@ -1284,6 +1284,8 @@ Text (`body`) goes to glab on stdin, never into an argument list. The result is 
 
 Search and structure of the project code, answered from an index at `<omcRoot>/state/code-index/index.sqlite`. Opt-in group `code`: `OMC_ENABLE_TOOLS=code` registers the nine `code_*` tools. Before each answer the index is refreshed: a file whose mtime or size changed is parsed again in the tool worker, in batches of 200. The files are those git lists (tracked and untracked, not ignored), up to 1 MB each; binary files are skipped. Definitions come from the symbol rules of `src/lib/symbol-extract.ts`; any other text file is cut into 40-line windows. Each result has an `epistemic` field: `name-match` when a definition name matches the request or the symbol, `text` when only text does. Call edges match identifiers by name, so `ambiguous: true` means several definitions share the name. Answers are JSON capped to 24 KB and marked as untrusted data.
 
+Definitions, call edges and prompt pointers need the `@ast-grep/napi` package installed where the plugin runs, as for the AST Grep tools. Without it the index keeps text windows only, and the code tools find no definitions.
+
 ### Tools
 
 #### `code_search`

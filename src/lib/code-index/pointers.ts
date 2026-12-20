@@ -15,6 +15,11 @@ export const POINTER_HEADER =
   'Index pointers for this prompt, candidates: Read a line range to check one, search if none fits:';
 /** Time limit of one pointer block, in milliseconds. Past it, the prompt goes on without a block. */
 export const POINTER_DEADLINE_MS = 2500;
+/**
+ * Most names of the repository that a pointer block lists. A larger repository gets no block: its listing and stat-s run
+ * synchronously, so a limit on the deadline alone would not bound the hook.
+ */
+export const POINTER_MAX_FILES = 20_000;
 const REQUEST_MAX_CHARS = 2000;
 const MAX_POINTERS = 3;
 const CANDIDATE_LIMIT = 5;
@@ -46,10 +51,10 @@ export function promptQuery(prompt: string): string {
  * The pointer block for a prompt, or '' when there is none. Refreshes the index first, so it may parse changed files.
  * Throws when the project is not a git repository; pointerBlockWithin turns that into no block.
  */
-export async function pointerBlock(root: string, prompt: string): Promise<string> {
+export async function pointerBlock(root: string, prompt: string, maxFiles: number = POINTER_MAX_FILES): Promise<string> {
   const query = promptQuery(prompt);
   if (query === '' || !ACTION_WORD.test(query)) return '';
-  await refreshCodeIndex(root);
+  await refreshCodeIndex(root, maxFiles);
   const db = openCodeIndex(root);
   try {
     const wantsTests = /\btests?\b|\bspecs?\b/i.test(query);
@@ -78,14 +83,19 @@ function pointerLine(item: CodeItem): string {
  * checked as well as the timer: a refresh that only uses synchronous work (git ls-files, the database) never yields to the
  * timer, so it would otherwise finish first and be used after the deadline.
  */
-export async function pointerBlockWithin(root: string, prompt: string, deadlineMs: number = POINTER_DEADLINE_MS): Promise<string> {
+export async function pointerBlockWithin(
+  root: string,
+  prompt: string,
+  deadlineMs: number = POINTER_DEADLINE_MS,
+  maxFiles: number = POINTER_MAX_FILES,
+): Promise<string> {
   const started = Date.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<string>((resolve) => {
     timer = setTimeout(() => resolve(''), deadlineMs);
   });
   try {
-    const block = await Promise.race([pointerBlock(root, prompt), deadline]);
+    const block = await Promise.race([pointerBlock(root, prompt, maxFiles), deadline]);
     return Date.now() - started >= deadlineMs ? '' : block;
   } catch {
     return '';

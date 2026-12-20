@@ -31,6 +31,10 @@ const CODEPAGE_LABELS: ReadonlyMap<number, string> = new Map([
 const TEXT_WORDS: ReadonlyMap<string, string> = new Map([
   ['par', '\n'],
   ['line', '\n'],
+  ['cell', '\t'],
+  ['nestcell', '\t'],
+  ['row', '\n'],
+  ['nestrow', '\n'],
   ['page', '\n'],
   ['sect', '\n'],
   ['tab', '\t'],
@@ -176,8 +180,8 @@ function skipFallback(src: string, start: number, count: number): number {
   return i;
 }
 
+/** A code page that is not in CODEPAGE_LABELS is read as Windows-1252, so the rest of the text is still shown. */
 function decodeBytes(bytes: number[], codepage: number): string {
-  const label = CODEPAGE_LABELS.get(codepage);
-  if (label === undefined) throw new Error(`Unsupported RTF code page: ${codepage}`);
+  const label = CODEPAGE_LABELS.get(codepage) ?? 'windows-1252';
   return new TextDecoder(label).decode(Uint8Array.from(bytes));
 }

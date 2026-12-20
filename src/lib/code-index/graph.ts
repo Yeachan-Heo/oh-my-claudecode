@@ -79,12 +79,16 @@ function toItem(chunk: ChunkRow, score: number, epistemic: Epistemic): CodeItem 
  * Definitions and text windows whose words match the request, best first. An empty request, or one with only stop
  * words, finds nothing.
  */
-export function lexicalSearch(db: Database, query: string, options: { limit: number; defsOnly?: boolean }): CodeItem[] {
+export function lexicalSearch(
+  db: Database,
+  query: string,
+  options: { limit: number; defsOnly?: boolean; path?: string },
+): CodeItem[] {
   const terms = searchTerms(query);
   if (terms.length === 0) return [];
   const match = terms.map((term) => `"${term}"*`).join(' OR ');
   const scored: Array<{ chunk: ChunkRow; score: number; nameHit: boolean }> = [];
-  for (const chunk of searchChunks(db, match, CANDIDATE_POOL)) {
+  for (const chunk of searchChunks(db, match, CANDIDATE_POOL, options.path ?? null)) {
     if (options.defsOnly && chunk.kind !== 'def') continue;
     const { score, nameHit } = scoreChunk(chunk, terms);
     if (score > 0) scored.push({ chunk, score, nameHit });
@@ -142,7 +146,7 @@ export async function searchCode(
   const scope = { query: input.query, mode: input.mode, path: input.path ?? null };
   const inPath = (item: CodeItem): boolean => input.path === undefined || item.path.startsWith(input.path);
   const lexical =
-    input.mode === 'semantic' ? [] : lexicalSearch(db, input.query, { limit: CANDIDATE_POOL }).filter(inPath);
+    input.mode === 'semantic' ? [] : lexicalSearch(db, input.query, { limit: CANDIDATE_POOL, path: input.path }).filter(inPath);
   if (input.mode === 'lexical') {
     return { op: 'code_search', scope, data: lexical.slice(0, input.limit) };
   }

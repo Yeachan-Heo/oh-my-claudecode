@@ -10,9 +10,18 @@
  */
 
 import { readStdin } from './lib/stdin.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+// The pointer module runs git: the Windows executable search must not start from the working directory.
+hardenWindowsExeSearch();
 
 const SILENT = { continue: true, suppressOutput: true };
 const SUBAGENT_TOOLS = new Set(['Agent', 'Task']);
+// The switch that each event needs. Without it the pointer module is not loaded at all.
+const SWITCH_BY_EVENT = new Map([
+  ['UserPromptSubmit', 'OMC_CODE_POINTERS'],
+  ['PreToolUse', 'OMC_CODE_POINTERS_AGENTS'],
+]);
 
 const skipHooks = (process.env.OMC_SKIP_HOOKS || '').split(',').map((token) => token.trim());
 const isDisabled =
@@ -51,10 +60,11 @@ async function main() {
   } catch {
     return SILENT;
   }
+  const switchName = SWITCH_BY_EVENT.get(payload.hook_event_name);
+  if (switchName === undefined || process.env[switchName] !== '1') return SILENT;
   const pointers = await import('../dist/lib/code-index/pointers.js');
   if (payload.hook_event_name === 'UserPromptSubmit') return promptOutput(pointers, payload);
-  if (payload.hook_event_name === 'PreToolUse') return subagentOutput(pointers, payload);
-  return SILENT;
+  return subagentOutput(pointers, payload);
 }
 
 main().then(

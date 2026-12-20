@@ -8,6 +8,8 @@ import { z } from 'zod';
 
 /** The most handles one handle filter takes. */
 export const X_SEARCH_MAX_HANDLES = 10;
+/** The shape of an X username: 1 to 15 letters, digits or underscores. */
+const X_HANDLE = /^[A-Za-z0-9_]{1,15}$/;
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -92,7 +94,11 @@ function handleFilter(name: string, raw: string[] | undefined): Checked<string[]
   }
   const handles = raw.map((handle) => handle.trim().replace(/^@/, '').trim());
   if (handles.some((handle) => handle === '')) return { ok: false, error: `${name} has an empty handle` };
-  return { ok: true, value: handles };
+  const invalid = handles.find((handle) => !X_HANDLE.test(handle));
+  if (invalid !== undefined) {
+    return { ok: false, error: `${name} has a value that is not a valid handle: ${JSON.stringify(invalid)} (1 to 15 letters, digits or _)` };
+  }
+  return { ok: true, value: [...new Set(handles)] };
 }
 
 /** A YYYY-MM-DD date that exists in the calendar; undefined when the caller gave none. */

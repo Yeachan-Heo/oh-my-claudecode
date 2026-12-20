@@ -51,6 +51,8 @@ export type Evidence =
   | { kind: 'coverage'; file: string; symbol: string; covered: number };
 
 const MAX_DEPTH = 5;
+/** Time limit of one git call made by a code tool. The tools run on the MCP server thread, so a call cannot wait without one. */
+const GIT_TIMEOUT_MS = 30_000;
 
 function nodeOfDef(def: ChunkRow): GraphNode {
   return { kind: 'def', name: def.name, path: def.path, line: def.startLine, endLine: def.endLine, epistemic: 'name-match' };
@@ -210,12 +212,18 @@ export function testsFor(root: string, db: Database, name: string): GraphAnswer<
 /** Files changed in the working tree against HEAD, and untracked files. Empty when there is no commit yet. */
 function changedFiles(root: string): string[] {
   const files = new Set<string>();
-  for (const args of [['diff', '--name-only', 'HEAD'], ['ls-files', '--others', '--exclude-standard']]) {
+  // --relative makes the paths relative to root, as the index holds them; -z keeps names with special characters as they are.
+  for (const args of [['diff', '--name-only', '--relative', '-z', 'HEAD'], ['ls-files', '--others', '--exclude-standard', '-z']]) {
     try {
-      const output = execFileSync('git', ['-C', root, ...args], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] });
-      for (const file of output.split('\n')) if (file !== '') files.add(file);
+      const output = execFileSync('git', ['-C', root, ...args], {
+        encoding: 'utf-8',
+        maxBuffer: 64 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: GIT_TIMEOUT_MS,
+      });
+      for (const file of output.split('\0')) if (file !== '') files.add(file);
     } catch {
-      // No commit yet: the diff is empty.
+      // No commit yet, or git did not answer in time: the list is short by that part.
     }
   }
   return [...files].sort(comparePaths);
@@ -272,17 +280,22 @@ export function testGate(root: string, db: Database, files?: string[]): GraphAns
       add({ kind: 'changed_test', test: file });
       continue;
     }
+    // Each name of this file is looked up once: many definitions of one name would otherwise repeat the same queries.
+    const checked = new Set<string>();
     for (const def of defsInFile(db, file)) {
       const symbol = def.name ?? '';
-      for (const ref of refsNamed(db, symbol)) {
-        if (!isTestPath(ref.path)) continue;
-        tests.add(ref.path);
-        add({ kind: 'test_map', test: ref.path, symbol, file });
-      }
-      for (const node of impactOf(root, db, symbol, 2).data.nodes) {
-        if (node.kind !== 'file' || !isTestPath(node.path)) continue;
-        tests.add(node.path);
-        add({ kind: 'static_call', test: node.path, symbol });
+      if (symbol !== '' && !checked.has(symbol)) {
+        checked.add(symbol);
+        for (const ref of refsNamed(db, symbol)) {
+          if (!isTestPath(ref.path)) continue;
+          tests.add(ref.path);
+          add({ kind: 'test_map', test: ref.path, symbol, file });
+        }
+        for (const node of impactOf(root, db, symbol, 2).data.nodes) {
+          if (node.kind !== 'file' || !isTestPath(node.path)) continue;
+          tests.add(node.path);
+          add({ kind: 'static_call', test: node.path, symbol });
+        }
       }
       const lines = coverage.get(file);
       if (lines !== undefined) {
@@ -309,20 +322,26 @@ export function historyOf(root: string, db: Database, name: string): GraphAnswer
   const def = defsNamed(db, name)[0];
   if (def === undefined) throw new Error(`No definition named ${name} in the index`);
   // git log -L reads the committed file, but the lines come from the working tree: with uncommitted edits they can point elsewhere.
-  const pending = execFileSync('git', ['-C', root, 'status', '--porcelain', '--', def.path], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const pending = execFileSync('git', ['-C', root, 'status', '--porcelain', '--', def.path], {
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: GIT_TIMEOUT_MS,
+  });
   if (pending.trim() !== '') {
     throw new Error(`${def.path} has uncommitted edits or is untracked: code_history follows the committed lines, so commit the file first`);
   }
   let output: string;
   try {
     // The lines of the index, not a funcname regex: git cannot match an indented method or a name inside another one.
+    // -s drops the patch of every commit: only the commit lines are read.
     output = execFileSync(
       'git',
-      ['-C', root, 'log', `-L${def.startLine},${def.endLine}:${def.path}`, '--no-color', '--date=short', '--format=OMC_COMMIT%x09%h%x09%ad%x09%s'],
-      { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
+      ['-C', root, 'log', '-s', `-L${def.startLine},${def.endLine}:${def.path}`, '--no-color', '--date=short', '--format=OMC_COMMIT%x09%h%x09%ad%x09%s'],
+      { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], timeout: GIT_TIMEOUT_MS },
     );
-  } catch {
-    throw new Error(`git log cannot follow ${name} at ${def.path}:${def.startLine}-${def.endLine}: the file may be untracked or have no history`);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message.split('\n')[0] : String(error);
+    throw new Error(`git log cannot follow ${name} at ${def.path}:${def.startLine}-${def.endLine}: ${reason}`);
   }
   const commits = output
     .split('\n')

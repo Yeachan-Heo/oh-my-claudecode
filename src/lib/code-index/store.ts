@@ -176,12 +176,13 @@ const CHUNK_COLUMNS =
   'id, path, kind, start_line AS startLine, end_line AS endLine, name, signature, parent, body';
 
 /** FTS5 match over the bodies of the chunks, best matches first. `match` is an FTS5 expression. */
-export function searchChunks(db: Database, match: string, limit: number): ChunkRow[] {
+/** The best chunks that match; with a pathPrefix, only chunks whose path starts with it, before the limit applies. */
+export function searchChunks(db: Database, match: string, limit: number, pathPrefix: string | null = null): ChunkRow[] {
   return db
     .prepare(
-      'SELECT c.id, c.path, c.kind, c.start_line AS startLine, c.end_line AS endLine, c.name, c.signature, c.parent, c.body FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid WHERE chunks_fts MATCH ? ORDER BY bm25(chunks_fts) LIMIT ?',
+      'SELECT c.id, c.path, c.kind, c.start_line AS startLine, c.end_line AS endLine, c.name, c.signature, c.parent, c.body FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid WHERE chunks_fts MATCH ? AND (? IS NULL OR substr(c.path, 1, length(?)) = ?) ORDER BY bm25(chunks_fts) LIMIT ?',
     )
-    .all(match, limit) as ChunkRow[];
+    .all(match, pathPrefix, pathPrefix, pathPrefix, limit) as ChunkRow[];
 }
 
 export function defsNamed(db: Database, name: string): ChunkRow[] {

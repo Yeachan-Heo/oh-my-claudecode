@@ -31,12 +31,13 @@ async function parseBatch(root: string, paths: string[]): Promise<ParsedFile[]> 
 
 /**
  * Updates the index of the repository at root. Returns how many files were parsed again and how many were removed.
- * Throws when root is not a git repository or when a parse batch fails; the rows of earlier batches stay stored.
+ * Throws when root is not a git repository, when it lists more than maxFiles names, or when a parse batch fails; the rows
+ * of earlier batches stay stored.
  */
-export async function refreshCodeIndex(root: string): Promise<{ parsed: number; removed: number }> {
+export async function refreshCodeIndex(root: string, maxFiles?: number): Promise<{ parsed: number; removed: number }> {
   const db: Database = openStore(root);
   try {
-    const listed = listCodeFiles(root);
+    const listed = listCodeFiles(root, maxFiles);
     const states = fileStates(db);
     const listedPaths = new Set(listed.map((file) => file.path));
     const removed = [...states.keys()].filter((path) => !listedPaths.has(path));

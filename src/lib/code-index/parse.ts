@@ -50,10 +50,19 @@ export interface ParsedFile {
   windows: ParsedWindow[];
 }
 
-/** Parses each file of the batch. A file that cannot be read fails the batch: the caller decides what to skip. */
+/**
+ * Parses each file of the batch. A file that cannot be read or parsed is left out of the result, so one bad file does not
+ * stop the others; it is tried again by the next refresh, because its stored state does not change.
+ */
 export async function parseFileBatch(root: string, paths: string[]): Promise<ParsedFile[]> {
   const parsed: ParsedFile[] = [];
-  for (const path of paths) parsed.push(await parseOne(root, path));
+  for (const path of paths) {
+    try {
+      parsed.push(await parseOne(root, path));
+    } catch {
+      // Left out, see above.
+    }
+  }
   return parsed;
 }
 
