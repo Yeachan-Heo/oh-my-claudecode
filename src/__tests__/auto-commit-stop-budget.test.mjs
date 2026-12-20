@@ -75,7 +75,8 @@ describe('turn commit behaviour in a temporary repository', () => {
 
     expect(outcome).toEqual({ committed: false, failed: false });
     expect(git(dir, ['ls-files', '-s'])).toBe(before);
-    expect(git(dir, ['log', '--oneline']).split('\n')).toHaveLength(3);
+    // HEAD is main on top of init; the other branch is not in HEAD's history.
+    expect(git(dir, ['log', '--oneline']).split('\n')).toHaveLength(2);
   });
 
   it('stages and commits a file whose name has glob characters as that file only', () => {
