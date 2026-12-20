@@ -560,4 +560,11 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const no = ['echo hi >|/tmp/x', 'echo hi >& /tmp/x', 'echo hi 2>&1', 'echo hi >&-', 'echo hi <~/.claude/settings.json', 'cat ~/.claude/settings.json >|/tmp/x', 'dd if=~/.claude/settings.json of=/tmp/x', 'dd if=.git/config of=/tmp/x bs=1', 'echo hi >|.gitignore'];
     expect({ blocked: yes.filter((c) => !denied(respond(c))), passed: no.filter((c) => denied(respond(c))) }).toEqual({ blocked: [], passed: [] });
   });
+  it('(28b) a long run of digits with no redirect is answered in time, and a redirect after it is still denied: the redirect scan starts only at the beginning of a digit run', () => {
+    const digits = `echo ${'1'.repeat(16000)}`;
+    const started = Date.now();
+    expect(denied(respond(digits))).toBe(false);
+    expect(denied(respond(`${digits} >~/.claude/settings.json`))).toBe(true);
+    expect(Date.now() - started).toBeLessThan(500);
+  });
 });
