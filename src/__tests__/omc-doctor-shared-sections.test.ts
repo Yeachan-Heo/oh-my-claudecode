@@ -629,6 +629,18 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'See (@CLAUDE-omc.md).\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        // Nested imports are followed to any companion loaded through the chain.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@personal.md\n');
+        writeFileSync(path.join(configDir, 'personal.md'), '@CLAUDE-custom.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'personal.md'), 'personal notes\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        rmSync(path.join(configDir, 'personal.md'));
+        // A longer fence closes a shorter fence, so the import after it is live; an import inside the fence is not.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '```\ncode\n````\n@CLAUDE-custom.md\n```\ncode\n```\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '```\n@CLAUDE-custom.md\n````\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         // Prose that merely mentions a companion file name in a code span or at the end of a sentence is not an import.

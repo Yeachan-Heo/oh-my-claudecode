@@ -139,22 +139,66 @@ Write `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md` through the coordinator script
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/config-dir.sh" || exit 1
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
-if ! node - "$C/CLAUDE.md" <<'NODE'
+if ! node - "$C" "$C/CLAUDE.md" <<'NODE'
 const fs = require('node:fs');
-const file = process.argv[2];
-let text = '';
-try {
-  if (!fs.statSync(file).isFile()) process.exit(0);
-  text = fs.readFileSync(file, 'utf8');
-} catch { process.exit(0); }
-const prose = text
-  .replace(/^[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?^[ \t]*(?:```|~~~)[ \t]*$/gm, '')
-  .replace(/(`+)[\s\S]*?\1/g, '');
-for (const raw of prose.match(/\S+/g) || []) {
-  const token = raw.replace(/^[([{]+/, '').replace(/[()\[\]{}.,;:!?'"?]+$/, '');
-  if (!/CLAUDE-.*\.md$/i.test(token)) continue;
-  if (token === 'CLAUDE-omc.md' || token === '@CLAUDE-omc.md') continue;
-  process.exit(1);
+const os = require('node:os');
+const path = require('node:path');
+const [configDir, file] = process.argv.slice(2);
+const defaultCompanion = path.resolve(configDir, 'CLAUDE-omc.md');
+const stripCode = (text) => {
+  const lines = text.replace(/\r\n|\r/g, '\n').split('\n');
+  const kept = [];
+  let fence = null;
+  for (const line of lines) {
+    if (fence) {
+      const close = line.match(/^[ \t]*(`+|~+)[ \t]*$/);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
+      continue;
+    }
+    const open = line.match(/^[ \t]*(`{3,}|~{3,})/);
+    if (open) { fence = open[1]; continue; }
+    kept.push(line);
+  }
+  return kept.join('\n').replace(/(`+)[\s\S]*?\1/g, '');
+};
+const resolveImport = (baseDir, target) => target.startsWith('~')
+  ? path.join(process.env.HOME || os.homedir(), target.slice(1))
+  : path.resolve(baseDir, target);
+const queue = [{ file: path.resolve(file), baseDir: path.resolve(configDir), depth: 0 }];
+const seen = new Set();
+while (queue.length) {
+  const item = queue.shift();
+  let real = item.file;
+  try { real = fs.realpathSync(item.file); } catch {}
+  if (seen.has(real)) continue;
+  seen.add(real);
+  let text = '';
+  try {
+    if (!fs.statSync(item.file).isFile()) continue;
+    text = fs.readFileSync(item.file, 'utf8');
+  } catch { continue; }
+  const prose = stripCode(text);
+  for (const raw of prose.match(/\S+/g) || []) {
+    const token = raw.replace(/^[([{]+/, '').replace(/[()[\]{}.,;:!?'"?]+$/, '');
+    if (!/CLAUDE-.*\.md$/i.test(token)) continue;
+    if ((token === 'CLAUDE-omc.md' || token === '@CLAUDE-omc.md') && path.resolve(item.baseDir, 'CLAUDE-omc.md') === defaultCompanion) continue;
+    process.exit(1);
+  }
+  if (item.depth >= 4) continue;
+  for (const m of prose.matchAll(/(?:^|[\s(])@(\S+)/gm)) {
+    let end = m[1].length;
+    while (end > 0 && `)[].,;:!?'"?`.includes(m[1][end - 1])) end -= 1;
+    const target = m[1].slice(0, end);
+    if (!target) continue;
+    const base = target.split(/[\\/]/).pop();
+    if (/^CLAUDE-.*\.md$/i.test(base)) {
+      if (target === 'CLAUDE-omc.md' && path.resolve(item.baseDir, target) === defaultCompanion) continue;
+      process.exit(1);
+    }
+    if (!/\.(?:md|markdown|txt)$/i.test(target)) continue;
+    const targetPath = resolveImport(item.baseDir, target);
+    queue.push({ file: targetPath, baseDir: path.dirname(targetPath), depth: item.depth + 1 });
+  }
 }
 NODE
 then echo "Refusing CLAUDE.md: it imports a CLAUDE-*.md companion other than the direct CLAUDE-omc.md of this directory, which this repair cannot migrate; an inline OMC block would load beside that companion. Move the import to CLAUDE-omc.md or remove it, then retry." >&2; exit 1; fi
