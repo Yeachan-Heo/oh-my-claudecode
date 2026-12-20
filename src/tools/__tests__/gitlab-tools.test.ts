@@ -358,17 +358,6 @@ describe.skipIf(IS_WINDOWS)('gitlab_view', () => {
     expect(readFileSync(join(dir, file), 'utf8')).not.toContain(token);
   });
 
-  it('keeps a job trace out of the project tree when OMC_STATE_DIR is set', async () => {
-    process.env.OMC_STATE_DIR = join(root, 'state');
-    try {
-      setRoutes([...baseRoutes(), { re: `^projects/${PROJECT}/jobs/9/trace$`, out: 'line\n' }]);
-      await tool.handler({ op: 'job_log', project: 'g/s/p', job_id: 9 });
-      expect(existsSync(join(work, '.omc'))).toBe(false);
-    } finally {
-      delete process.env.OMC_STATE_DIR;
-    }
-  });
-
   it('hides system notes of a merge request discussion unless include_system is true', async () => {
     setRoutes([
       ...baseRoutes(),

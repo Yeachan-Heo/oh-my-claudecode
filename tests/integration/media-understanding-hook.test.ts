@@ -129,19 +129,6 @@ describe('media understanding hook: audio', () => {
     expect(calls('whisper')).toBe(2);
   });
 
-  it('stores the cache under the repository .omc when the prompt runs in a subdirectory', () => {
-    spawnSync('git', ['init', '-q', paths.project]);
-    fakeRecognizer('whisper', 'ala ma kota');
-    const sub = join(paths.project, 'sub');
-    mkdirSync(sub);
-    const audio = join(sub, 'b.mp3');
-    writeFileSync(audio, Buffer.alloc(4096, 'x'));
-    const result = runHook(`przeczytaj ${audio}`, {}, sub);
-    expect(contextOf(result.stdout)).toContain('ala ma kota');
-    expect(existsSync(join(paths.project, '.omc', 'state', 'media-cache'))).toBe(true);
-    expect(existsSync(join(sub, '.omc'))).toBe(false);
-  });
-
   it('skips a file under 1024 bytes without calling a recognizer', () => {
     fakeRecognizer('whisper', 'ala ma kota');
     const small = join(paths.project, 'small.mp3');

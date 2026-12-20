@@ -18,12 +18,11 @@
 
 import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
-import { dirname, join } from 'path';
+import { dirname, join, relative, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
 import { untrustedEnvelope } from './lib/context-text-sanitize.mjs';
 import { findMediaPaths } from './lib/media-paths.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -103,7 +102,7 @@ async function describeAudio(item, { settings, deadlineAt, omcRoot }) {
 }
 
 /** One video file: its contact sheet and duration, or the reason no sheet was made. */
-async function describeVideo(item, { media, deadlineAt, omcRoot }) {
+async function describeVideo(item, { media, deadlineAt, omcRoot, project }) {
   if (item.size > VIDEO_MAX_BYTES) return `[Video] ${item.path}: file is larger than 50 MB`;
   const sheetFile = join(omcRoot, 'artifacts', 'media', `${sha256(item.path).slice(0, 16)}.png`);
   let duration;
@@ -114,10 +113,11 @@ async function describeVideo(item, { media, deadlineAt, omcRoot }) {
     if (Date.now() >= deadlineAt) return DEADLINE_LINE;
     return `[Video] ${item.path}: ${oneLine(error)}`;
   }
+  const sheet = relative(project, sheetFile).split(sep).join('/');
   return [
     `[Video] ${item.path}`,
     `duration: ${duration === null ? 'unknown' : `${duration.toFixed(1)} s`}`,
-    `contact sheet (16 frames, 4x4): ${sheetFile}, read it with the Read tool`,
+    `contact sheet (16 frames, 4x4): ${sheet}, read it with the Read tool`,
     'for one frame at full size, use the media_frame tool with the path and a position',
   ].join('\n');
 }
@@ -158,7 +158,7 @@ async function main() {
       return;
     }
     const settings = media.mediaSettings(process.env);
-    const omcRoot = await resolveOmcStateRoot(project);
+    const omcRoot = join(project, '.omc');
     const deadlineAt = Date.now() + settings.deadlineMs;
     const blocks = [];
     for (const item of items) {
@@ -168,7 +168,7 @@ async function main() {
       }
       const block =
         item.kind === 'video'
-          ? await describeVideo(item, { media, deadlineAt, omcRoot })
+          ? await describeVideo(item, { media, deadlineAt, omcRoot, project })
           : await describeAudio(item, { settings, deadlineAt, omcRoot });
       blocks.push(block);
       if (block === DEADLINE_LINE) break;
