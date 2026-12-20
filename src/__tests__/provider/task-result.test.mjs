@@ -277,7 +277,7 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
     assert.equal(clean.status, 'success', js(clean));
   });
 
-  it('a finished success whose Summary opens with an announcement stays success (only the last line of the result is judged)', () => {
+  it('a finished success whose Summary opens with an announcement stays success (the Summary value is not judged for announcements)', () => {
     const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', 'Summary: I will do the port of the parser and the port is finished.') } });
     assert.equal(w.status, 'success', js(w));
     assert.deepEqual(w.errors, [], js(w.errors));
@@ -293,6 +293,18 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
     ].join('\n') } });
     assert.equal(w.status, 'unknown', js(w));
     assert.ok(w.errors.some((b) => b.includes('announcement')), js(w.errors));
+  });
+
+  it('a promise in Risks above the Status line of a canonically ordered valid result is not success', () => {
+    const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Risks: none', 'Risks: I still need to fix the tests and I will do it shortly') } });
+    assert.equal(w.status, 'unknown', js(w));
+    assert.ok(w.errors.some((b) => b.includes('announcement')), js(w.errors));
+  });
+
+  it('a permission question in the Summary of a valid result is not success', () => {
+    const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', 'Summary: Task done, should I continue with the docs?') } });
+    assert.equal(w.status, 'unknown', js(w));
+    assert.ok(w.errors.some((b) => b.includes('permission question')), js(w.errors));
   });
 
   it('(20) handoff: failed and capped from the payload give a handoff, budget_stopped and blocked from the payload do not; abandon forces a handoff even with success', () => {
