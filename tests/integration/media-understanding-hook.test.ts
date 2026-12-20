@@ -6,7 +6,7 @@
 
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -56,22 +56,27 @@ function calls(name: string): number {
   return existsSync(callsFile(name)) ? readFileSync(callsFile(name), 'utf8').split('\n').filter(Boolean).length : 0;
 }
 
-/** A fake recognizer that logs each call and prints `body`. */
-function fakeRecognizer(name: string, output: string, exit = 0): void {
-  fake(name, `echo call >> "${callsFile(name)}"\n${output}\nexit ${exit}`);
+/** The argument parsing of a recognizer stand-in: the directory of --output_dir or --output-dir becomes $out. */
+const PARSE_OUT = 'out=""; while [ $# -gt 0 ]; do case "$1" in --output_dir|--output-dir) out="$2"; shift;; esac; shift; done';
+
+/** A fake recognizer that logs each call and writes `text` as the transcript of the file it was given. */
+function fakeRecognizer(name: string, text: string, exit = 0): void {
+  fake(name, `echo call >> "${callsFile(name)}"\n${PARSE_OUT}\nprintf '%s' '${text}' > "$out/a.txt"\nexit ${exit}`);
 }
 
-function runHook(prompt: string, env: Record<string, string> = {}) {
+function runHook(prompt: string, env: Record<string, string> = {}, cwd = paths.project) {
   const started = Date.now();
   const result = spawnSync(process.execPath, [HOOK], {
-    cwd: paths.project,
-    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'media-test', cwd: paths.project, prompt }),
+    cwd,
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'media-test', cwd, prompt }),
     encoding: 'utf8',
     timeout: 30_000,
     env: {
       PATH: `${paths.bin}:${dirname(process.execPath)}`,
       HOME: paths.home,
       OMC_MEDIA_UNDERSTANDING: '1',
+      // The plugin root as in a real install: the hook takes its state root from the built dist.
+      CLAUDE_PLUGIN_ROOT: REPO,
       ...env,
     },
   });
@@ -99,7 +104,7 @@ afterEach(() => {
 
 describe('media understanding hook: audio', () => {
   it('transcribes the audio file once, frames the transcript as untrusted data and caches it', () => {
-    fakeRecognizer('whisper-cli', 'echo "ala ma kota"');
+    fakeRecognizer('whisper', 'ala ma kota');
     const first = runHook(`przeczytaj ${paths.audio}`);
     expect(first.status).toBe(0);
     const output = JSON.parse(first.stdout.trim());
@@ -111,29 +116,58 @@ describe('media understanding hook: audio', () => {
 
     const second = runHook(`przeczytaj ${paths.audio}`);
     expect(contextOf(second.stdout)).toContain('ala ma kota');
-    expect(calls('whisper-cli')).toBe(1);
+    expect(calls('whisper')).toBe(1);
+  });
+
+  it('does not cache an empty transcript, so a later prompt runs the recognizers again', () => {
+    fakeRecognizer('whisper', '');
+    runHook(`przeczytaj ${paths.audio}`);
+    runHook(`przeczytaj ${paths.audio}`);
+    const cacheDir = join(paths.project, '.omc', 'state', 'media-cache');
+    expect(existsSync(cacheDir) ? readdirSync(cacheDir) : []).toEqual([]);
+    expect(calls('whisper')).toBe(2);
+  });
+
+  it('stores the cache under the repository .omc when the prompt runs in a subdirectory', () => {
+    spawnSync('git', ['init', '-q', paths.project]);
+    fakeRecognizer('whisper', 'ala ma kota');
+    const sub = join(paths.project, 'sub');
+    mkdirSync(sub);
+    const audio = join(sub, 'b.mp3');
+    writeFileSync(audio, Buffer.alloc(4096, 'x'));
+    const result = runHook(`przeczytaj ${audio}`, {}, sub);
+    expect(contextOf(result.stdout)).toContain('ala ma kota');
+    expect(existsSync(join(paths.project, '.omc', 'state', 'media-cache'))).toBe(true);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
   it('skips a file under 1024 bytes without calling a recognizer', () => {
-    fakeRecognizer('whisper-cli', 'echo "ala ma kota"');
+    fakeRecognizer('whisper', 'ala ma kota');
     const small = join(paths.project, 'small.mp3');
     writeFileSync(small, Buffer.alloc(512, 'x'));
     const result = runHook(`przeczytaj ${small}`);
     expect(contextOf(result.stdout)).toContain('empty or corrupt');
-    expect(calls('whisper-cli')).toBe(0);
+    expect(calls('whisper')).toBe(0);
   });
 
   it('moves to the next recognizer when the first one fails', () => {
-    fakeRecognizer('whisper-cli', 'echo "nie"', 1);
-    fakeRecognizer('whisper', 'echo "z drugiej"');
+    fakeRecognizer('parakeet-mlx', 'nie', 1);
+    fakeRecognizer('whisper', 'z drugiej');
     const result = runHook(`przeczytaj ${paths.audio}`);
     expect(contextOf(result.stdout)).toContain('z drugiej');
-    expect(calls('whisper-cli')).toBe(1);
+    expect(calls('parakeet-mlx')).toBe(1);
+  });
+
+  it('moves to the next recognizer when the first one prints no text', () => {
+    fakeRecognizer('parakeet-mlx', '');
+    fakeRecognizer('whisper', 'z drugiej');
+    const result = runHook(`przeczytaj ${paths.audio}`);
+    expect(contextOf(result.stdout)).toContain('z drugiej');
   });
 
   it('reports one transcription failure line and still continues when every recognizer fails', () => {
-    fakeRecognizer('whisper-cli', 'echo "nie"', 1);
-    fakeRecognizer('whisper', 'echo "nie"', 1);
+    fakeRecognizer('parakeet-mlx', 'nie', 1);
+    fakeRecognizer('whisper', 'nie', 1);
     const result = runHook(`przeczytaj ${paths.audio}`);
     expect(result.status).toBe(0);
     const context = contextOf(result.stdout);
@@ -143,22 +177,23 @@ describe('media understanding hook: audio', () => {
 
   it('cuts the transcript to OMC_MEDIA_MAX_CHARS and says so', () => {
     writeFileSync(join(paths.dir, 'long.txt'), 'a'.repeat(10000));
-    fake('whisper-cli', `echo call >> "${callsFile('whisper-cli')}"\nexec ${CAT} "${join(paths.dir, 'long.txt')}"`);
+    fake('whisper', `echo call >> "${callsFile('whisper')}"\n${PARSE_OUT}\n${CAT} "${join(paths.dir, 'long.txt')}" > "$out/a.txt"`);
     const context = contextOf(runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_MAX_CHARS: '6000' }).stdout);
     expect(context).toContain('a'.repeat(6000));
     expect(context).not.toContain('a'.repeat(6001));
     expect(context).toContain('cut');
   });
 
-  it('refuses an audio file over OMC_MEDIA_MAX_BYTES before any recognizer runs', () => {
-    fakeRecognizer('whisper-cli', 'echo "ala ma kota"');
+  it('refuses an audio file over OMC_MEDIA_MAX_BYTES in one line, before any recognizer runs', () => {
+    fakeRecognizer('whisper', 'ala ma kota');
     const context = contextOf(runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_MAX_BYTES: '2000' }).stdout);
-    expect(context).toContain('transcription failed');
-    expect(calls('whisper-cli')).toBe(0);
+    expect(context).toContain('larger than OMC_MEDIA_MAX_BYTES');
+    expect(context).not.toContain('transcription failed');
+    expect(calls('whisper')).toBe(0);
   });
 
   it('stops at the deadline: prints the deadline line and exits 0 before the recognizer finishes', () => {
-    fake('whisper-cli', `${SLEEP} 2\necho "late"`);
+    fake('whisper', `${SLEEP} 2\n${PARSE_OUT}\nprintf 'late' > "$out/a.txt"`);
     const result = runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_DEADLINE_MS: '200' });
     expect(result.status).toBe(0);
     expect(contextOf(result.stdout)).toContain('deadline reached');
@@ -166,7 +201,7 @@ describe('media understanding hook: audio', () => {
   });
 
   it('skips a link that points outside the project and the home directory', () => {
-    fakeRecognizer('whisper-cli', 'echo "ala ma kota"');
+    fakeRecognizer('whisper', 'ala ma kota');
     const outsideDir = mkdtempSync(join(tmpdir(), 'omc-media-outside-'));
     try {
       const target = join(outsideDir, 'b.mp3');
@@ -175,26 +210,26 @@ describe('media understanding hook: audio', () => {
       symlinkSync(target, link);
       const result = runHook(`przeczytaj ${link}`);
       expect(result.stdout.trim()).toBe('{"continue":true}');
-      expect(calls('whisper-cli')).toBe(0);
+      expect(calls('whisper')).toBe(0);
     } finally {
       rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 
   it('skips a named pipe with a media extension', () => {
-    fakeRecognizer('whisper-cli', 'echo "ala ma kota"');
+    fakeRecognizer('whisper', 'ala ma kota');
     const fifo = join(paths.project, 'fifo.mp3');
     expect(spawnSync('mkfifo', [fifo]).status).toBe(0);
     const result = runHook(`przeczytaj ${fifo}`);
     expect(result.stdout.trim()).toBe('{"continue":true}');
-    expect(calls('whisper-cli')).toBe(0);
+    expect(calls('whisper')).toBe(0);
   });
 
   it('returns continue without reading files when the prompt names no media or the switch is off', () => {
-    fakeRecognizer('whisper-cli', 'echo "ala ma kota"');
+    fakeRecognizer('whisper', 'ala ma kota');
     expect(runHook('brak plikow tutaj').stdout.trim()).toBe('{"continue":true}');
     expect(runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_UNDERSTANDING: '' }).stdout.trim()).toBe('{"continue":true}');
-    expect(calls('whisper-cli')).toBe(0);
+    expect(calls('whisper')).toBe(0);
   });
 });
 
