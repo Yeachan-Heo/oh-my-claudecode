@@ -6,7 +6,9 @@
  */
 
 import { existsSync, realpathSync } from 'fs';
-import { resolve, sep } from 'path';
+import { homedir } from 'os';
+import { basename, dirname, join, resolve, sep } from 'path';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import type {
   FactcheckPolicy,
   Mismatch,
@@ -88,26 +90,45 @@ export function sourceFileCount(claims: Record<string, unknown>): number {
 // ---------------------------------------------------------------------------
 
 /**
- * Forms a claimed path is matched in: as written, resolved against the runtime
- * cwd, and (when it exists) with symlinks followed.
+ * Absolute path with symlinks followed in its longest existing ancestor, so a
+ * path that no longer exists still resolves through the links above it.
  */
-function pathForms(pathStr: string, baseDir: string): string[] {
-  const resolved = resolve(baseDir, pathStr);
-  const forms = [pathStr, resolved];
-  if (existsSync(resolved)) {
-    forms.push(realpathSync(resolved));
+function realPathOf(absPath: string): string {
+  let existing = absPath;
+  const rest: string[] = [];
+  while (!existsSync(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) return absPath;
+    rest.unshift(basename(existing));
+    existing = parent;
   }
-  return forms;
+  return join(realpathSync(existing), ...rest);
 }
 
 /**
- * Prefix match on the resolved prefix. A prefix written with a trailing slash
- * also matches the directory itself.
+ * Forms a claimed path is matched in: as written, resolved against the runtime
+ * cwd, and with symlinks followed.
+ */
+function pathForms(pathStr: string, baseDir: string): string[] {
+  const resolved = resolve(baseDir, pathStr);
+  return [pathStr, resolved, realPathOf(resolved)];
+}
+
+/**
+ * Prefix match on the resolved prefix and on its symlink-followed form. A
+ * prefix matches the directory itself and what is below it, never a sibling
+ * that only shares its name.
  */
 function matchesPrefix(candidate: string, prefix: string): boolean {
   const base = resolve(prefix);
-  const dirForm = /[\\/]$/.test(prefix) ? `${base}${sep}` : base;
-  return candidate === base || candidate.startsWith(dirForm);
+  return [base, realPathOf(base)].some(dir =>
+    candidate === dir || candidate.startsWith(dir.endsWith(sep) ? dir : `${dir}${sep}`),
+  );
+}
+
+/** Claimed list entries as strings; a malformed entry is reported, never thrown on. */
+function claimedStrings(value: unknown): string[] {
+  return Array.from((value ?? []) as ArrayLike<unknown>, String);
 }
 
 /**
@@ -123,12 +144,12 @@ export function checkPaths(
   const out: Mismatch[] = [];
   const baseDir = runtimeCwd ?? process.cwd();
 
-  const deletedPaths = (claims.files_deleted as string[]) ?? [];
+  const deletedPaths = claimedStrings(claims.files_deleted);
   const deleted = new Set(deletedPaths);
   const allPaths = new Set<string>([
-    ...((claims.files_modified as string[]) ?? []),
-    ...((claims.files_created as string[]) ?? []),
-    ...((claims.artifacts_expected as string[]) ?? []),
+    ...claimedStrings(claims.files_modified),
+    ...claimedStrings(claims.files_created),
+    ...claimedStrings(claims.artifacts_expected),
     ...deletedPaths,
   ]);
 
@@ -159,7 +180,10 @@ export function checkPaths(
 // ---------------------------------------------------------------------------
 
 /** Shell control, redirection and substitution: such a command is not one simple read. */
-const SHELL_CONTROL = /[;&|<>`\r\n]|\$\(/;
+const SHELL_CONTROL = /[;&<>`\r\n]|\$\(/;
+
+/** Redirections that cannot write a file: to /dev/null, or stderr into stdout. */
+const SAFE_REDIRECTION = /\s*\d?>\s*\/dev\/null(?=\s|$)|\s*\d?>&\d(?=\s|$)/g;
 
 /** `find` actions that delete, run a command or write a file. */
 const FIND_MUTATING_ACTIONS = new Set([
@@ -167,33 +191,63 @@ const FIND_MUTATING_ACTIONS = new Set([
 ]);
 
 /**
- * Whether a command names a forbidden prefix or fragment. Matching is textual;
- * the command is also tried with repeated and `/./` separators collapsed.
+ * The command text in the spellings a forbidden path may take: `~`, `$HOME`,
+ * `${HOME}`, `$CLAUDE_CONFIG_DIR` and `${CLAUDE_CONFIG_DIR}` are expanded, and
+ * repeated and `/./` separators are collapsed in a second form.
  */
-function referencesForbiddenPath(cmd: string, policy: FactcheckPolicy): boolean {
-  const forms = [cmd, cmd.replace(/\/{2,}/g, '/').replace(/\/\.\//g, '/')];
-  return forms.some(form =>
-    policy.forbidden_path_prefixes.some(prefix =>
-      form.includes(prefix.replace(/[\\/]+$/, '')),
-    ) ||
-    policy.forbidden_path_substrings.some(fragment => form.includes(fragment)),
-  );
+function commandForms(cmd: string): string[] {
+  const home = homedir();
+  const expanded = cmd
+    .replace(/\$\{HOME\}|\$HOME\b/g, () => home)
+    .replace(/\$\{CLAUDE_CONFIG_DIR\}|\$CLAUDE_CONFIG_DIR\b/g, () => getClaudeConfigDir())
+    .replace(/(^|[\s'"=:])~(?=\/|\s|$)/g, (_, before: string) => `${before}${home}`);
+  return [expanded, expanded.replace(/\/{2,}/g, '/').replace(/\/\.\//g, '/')];
+}
+
+/** Whether text contains needle followed by the end, a separator or a shell delimiter. */
+function containsAtBoundary(text: string, needle: string): boolean {
+  for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + 1)) {
+    const next = text.charAt(at + needle.length);
+    if (next === '' || /[\s/\\'"`;&|<>()]/.test(next)) return true;
+  }
+  return false;
 }
 
 /**
- * Whether a command is a single readonly command: no shell control or
- * redirection, a readonly prefix, and no mutating `find` action.
+ * Whether a command names a forbidden prefix or fragment. Matching is textual:
+ * symlinks and globs are not followed. A fragment is also tried without its
+ * leading slash, so a relative `.omc/` counts.
  */
-function isReadOnlyCommand(cmd: string, policy: FactcheckPolicy): boolean {
-  const stripped = cmd.trim().replace(/^\(/, '');
-  if (SHELL_CONTROL.test(stripped)) return false;
-  if (!policy.readonly_command_prefixes.some(prefix => stripped.startsWith(prefix))) {
+function referencesForbiddenPath(cmd: string, policy: FactcheckPolicy): boolean {
+  return commandForms(cmd).some(form =>
+    policy.forbidden_path_prefixes.some(prefix =>
+      containsAtBoundary(form, prefix.replace(/[\\/]+$/, '')),
+    ) ||
+    policy.forbidden_path_substrings.some(fragment =>
+      form.includes(fragment) || form.includes(fragment.replace(/^\//, '')),
+    ),
+  );
+}
+
+/** One pipeline stage: a readonly prefix and no mutating `find` action. */
+function isReadOnlyStage(stage: string, policy: FactcheckPolicy): boolean {
+  if (!policy.readonly_command_prefixes.some(prefix => stage.startsWith(prefix))) {
     return false;
   }
-  if (/^find\s/.test(stripped) && stripped.split(/\s+/).some(t => FIND_MUTATING_ACTIONS.has(t))) {
+  if (/^find\s/.test(stage) && stage.split(/\s+/).some(t => FIND_MUTATING_ACTIONS.has(t))) {
     return false;
   }
   return true;
+}
+
+/**
+ * Whether a command is a readonly pipeline: no shell control or redirection
+ * apart from SAFE_REDIRECTION, and every stage is a readonly command.
+ */
+function isReadOnlyCommand(cmd: string, policy: FactcheckPolicy): boolean {
+  const simple = cmd.trim().replace(/^\(/, '').replace(SAFE_REDIRECTION, '');
+  if (SHELL_CONTROL.test(simple)) return false;
+  return simple.split('|').every(stage => isReadOnlyStage(stage.trim(), policy));
 }
 
 /**
