@@ -383,7 +383,9 @@ function commandSubEnd(source, open) {
   let level = 0;
   let quote = null;
   let word = '';
+  let inWord = false;
   const cases = []; // a case pattern's closing ) does not close the command substitution
+  const heredocs = [];
   const flushWord = () => {
     if (!word) return;
     const c = cases[cases.length - 1];
@@ -401,21 +403,127 @@ function commandSubEnd(source, open) {
       if (d === quote) quote = null;
       continue;
     }
-    if (d === '\\') { j++; word = ''; continue; }
-    if (/[A-Za-z0-9_]/.test(d)) { word += d; continue; }
-    flushWord();
-    if (d === "'" || d === '"') { quote = d; continue; }
-    if (d === ';' && source[j + 1] === ';') { const c = cases[cases.length - 1]; if (c) c.phase = 'pattern'; j++; continue; }
-    if (d === '(') { level++; continue; }
-    if (d === ')') {
-      const c = cases[cases.length - 1];
-      if (c && c.phase === 'pattern') { c.phase = 'body'; continue; }
-      level--;
-      if (level === 0) return j;
+    if (d === '\n') {
+      flushWord();
+      inWord = false;
+      let bodyStart = j + 1;
+      while (heredocs.length) {
+        const h = heredocs.shift();
+        const scan = scanHeredoc(source, bodyStart, h);
+        if (!scan.found) return source.length;
+        j = scan.lineEnd;
+        bodyStart = scan.nextStart;
+      }
       continue;
     }
+    if (d === '\\') { if (source[j + 1] !== '\n') inWord = true; j++; word = ''; continue; }
+    if (/[A-Za-z0-9_]/.test(d)) { word += d; inWord = true; continue; }
+    if (d === ' ' || d === '\t' || d === '\r') { flushWord(); inWord = false; continue; }
+    flushWord();
+    if (d === "'" || d === '"') { quote = d; inWord = true; continue; }
+    if (!inWord && d === '#') { const nl = source.indexOf('\n', j); if (nl < 0) return source.length; j = nl - 1; continue; }
+    if (d === '<' && source[j + 1] === '<' && source[j + 2] === '<') { j += 2; inWord = false; continue; }
+    if (d === '<' && source[j + 1] === '<') {
+      const wordInfo = readHeredocWord(source, j + 2);
+      if (wordInfo.delim) heredocs.push({ delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
+      j = wordInfo.end - 1;
+      inWord = false;
+      continue;
+    }
+    if (d === ';' && source[j + 1] === ';') { const c = cases[cases.length - 1]; if (c) c.phase = 'pattern'; j++; inWord = false; continue; }
+    if (d === '(') { level++; inWord = false; continue; }
+    if (d === ')') {
+      const c = cases[cases.length - 1];
+      if (c && c.phase === 'pattern') { c.phase = 'body'; inWord = false; continue; }
+      level--;
+      if (level === 0) return j;
+      inWord = false;
+      continue;
+    }
+    inWord = !/[;&|{};]/.test(d);
   }
   return source.length;
+}
+function scanHeredoc(source, bodyStart, h) {
+  let p = bodyStart;
+  let logicalStart = p;
+  let logical = '';
+  while (p <= source.length) {
+    const q = source.indexOf('\n', p);
+    const lineEnd = q < 0 ? source.length : q;
+    const line = source.slice(p, lineEnd);
+    if (h.expand) {
+      let bs = 0;
+      while (bs < line.length && line[line.length - 1 - bs] === '\\') bs++;
+      if (bs % 2 === 1 && q >= 0) { logical += line.slice(0, -1); p = q + 1; continue; }
+    }
+    logical += line;
+    if ((h.stripTabs ? logical.replace(/^\t+/, '') : logical) === h.delim) return { found: true, bodyEnd: logicalStart, lineEnd, nextStart: lineEnd < source.length ? lineEnd + 1 : source.length };
+    if (q < 0) break;
+    logical = '';
+    logicalStart = lineEnd + 1;
+    p = logicalStart;
+  }
+  return { found: false, bodyEnd: source.length, lineEnd: source.length, nextStart: source.length };
+}
+function readHeredocWord(source, start) {
+  let j = start;
+  let stripTabs = false;
+  if (source[j] === '-') { stripTabs = true; j++; }
+  while (j < source.length && (source[j] === ' ' || source[j] === '\t')) j++;
+  let delim = '';
+  let quoted = false;
+  const readDouble = () => {
+    while (j < source.length && source[j] !== '"') {
+      if (source[j] === '\\' && j + 1 < source.length) {
+        const next = source[j + 1];
+        if (next === '\n') { j += 2; continue; }
+        if ('$`"\\'.includes(next)) delim += next;
+        else { delim += '\\'; delim += next; }
+        j += 2; continue;
+      }
+      delim += source[j]; j++;
+    }
+    if (j < source.length) j++;
+  };
+  while (j < source.length && !/[\s;&|<>()]/.test(source[j])) {
+    const c = source[j];
+    if (c === '$' && source[j + 1] === "'") {
+      quoted = true;
+      let k = j + 2;
+      while (k < source.length) {
+        if (source[k] === '\\') { k += 2; continue; }
+        if (source[k] === "'") break;
+        k++;
+      }
+      const inner = source.slice(j + 2, k < source.length ? k : source.length);
+      delim += decodeAnsiCBody(inner);
+      j = k < source.length ? k + 1 : source.length;
+      continue;
+    }
+    if (c === '$' && source[j + 1] === '"') { quoted = true; j += 2; readDouble(); continue; }
+    if (c === "'" || c === '"') {
+      quoted = true;
+      const qch = c;
+      j++;
+      if (qch === '"') readDouble();
+      else {
+        while (j < source.length && source[j] !== "'") { delim += source[j]; j++; }
+        if (j < source.length) j++;
+      }
+      continue;
+    }
+    if (c === '\\' && j + 1 < source.length) {
+      const next = source[j + 1];
+      if (next === '\n') { j += 2; continue; } // line continuation joins the word and does not quote it
+      quoted = true;
+      delim += next;
+      j += 2;
+      continue;
+    }
+    delim += c; j++;
+  }
+  return { delim, quoted, stripTabs, end: j };
 }
 function doubleQuoteEnd(source, start) {
   let end = start + 1;
@@ -919,7 +1027,7 @@ function sedPathOperands(args) {
 // Convert a Bash command to the text the heuristic scans: quoted whitespace stays in its word, empty quoted spans disappear
 // unless they are the whole word, escaped whitespace stays in its word, and unquoted redirect operators are separated from words.
 function doubleQuotedText(content, depth) {
-  if (depth >= 8) return protectQuoted(content);
+  if (depth >= 8) throw new Error('command substitution nesting limit reached');
   let out = '';
   for (let k = 0; k < content.length; k++) {
     const c = content[k];
@@ -963,35 +1071,19 @@ function writeCheckText(command, depth = 0) {
       let bodyStart = i + 1;
       while (heredocs.length) {
         const h = heredocs.shift();
-        let p = bodyStart;
-        let logicalStart = p;
-        let logical = '';
-        let found = false;
-        while (p <= source.length) {
-          const q = source.indexOf('\n', p);
-          const lineEnd = q < 0 ? source.length : q;
-          const line = source.slice(p, lineEnd);
-          if (h.expand) {
-            let bs = 0;
-            while (bs < line.length && line[line.length - 1 - bs] === '\\') bs++;
-            if (bs % 2 === 1 && q >= 0) { logical += line.slice(0, -1); p = q + 1; continue; }
-          }
-          logical += line;
-          if ((h.stripTabs ? logical.replace(/^\t+/, '') : logical) === h.delim) {
-            const body = source.slice(bodyStart, logicalStart);
-            out += h.expand ? doubleQuotedText(body, depth) : protectQuoted(body);
-            out += '\n';
-            i = lineEnd;
-            bodyStart = lineEnd < source.length ? lineEnd + 1 : source.length;
-            found = true;
-            break;
-          }
-          if (q < 0) break;
-          logical = '';
-          logicalStart = lineEnd + 1;
-          p = logicalStart;
+        const scan = scanHeredoc(source, bodyStart, h);
+        if (scan.found) {
+          const body = source.slice(bodyStart, scan.bodyEnd);
+          out += h.expand ? doubleQuotedText(body, depth) : protectQuoted(body);
+          out += '\n';
+          i = scan.lineEnd;
+          bodyStart = scan.nextStart;
+        } else {
+          const body = source.slice(bodyStart);
+          out += h.expand ? doubleQuotedText(body, depth) : protectQuoted(body);
+          i = source.length;
+          break;
         }
-        if (!found) { const body = source.slice(bodyStart); out += h.expand ? doubleQuotedText(body, depth) : protectQuoted(body); i = source.length; break; }
       }
       inWord = false;
       continue;
@@ -1012,52 +1104,10 @@ function writeCheckText(command, depth = 0) {
       continue;
     }
     if (ch === '<' && source[i + 1] === '<') {
-      let j = i + 2;
-      let stripTabs = false;
-      if (source[j] === '-') { stripTabs = true; j++; }
-      while (j < source.length && (source[j] === ' ' || source[j] === '\t')) j++;
-      let delim = '';
-      let quoted = false;
-      while (j < source.length && !/[\s;&|<>()]/.test(source[j])) {
-        const c = source[j];
-        if (c === '$' && source[j + 1] === "'") {
-          quoted = true;
-          let k = j + 2;
-          while (k < source.length) {
-            if (source[k] === '\\') { k += 2; continue; }
-            if (source[k] === "'") break;
-            k++;
-          }
-          const inner = source.slice(j + 2, k < source.length ? k : source.length);
-          delim += decodeAnsiCBody(inner);
-          j = k < source.length ? k + 1 : source.length;
-          continue;
-        }
-        if (c === "'" || c === '"') {
-          quoted = true;
-          const qch = c;
-          j++;
-          while (j < source.length && source[j] !== qch) {
-            if (qch === '"' && source[j] === '\\' && j + 1 < source.length) {
-              const next = source[j + 1];
-              if (next !== '\n') {
-                if ('$`"\\'.includes(next)) delim += next;
-                else { delim += '\\'; delim += next; }
-              }
-              j += 2;
-              continue;
-            }
-            delim += source[j]; j++;
-          }
-          if (j < source.length) j++;
-          continue;
-        }
-        if (c === '\\' && j + 1 < source.length) { quoted = true; delim += source[j + 1]; j += 2; continue; }
-        delim += c; j++;
-      }
-      if (delim) heredocs.push({ delim, stripTabs, expand: !quoted });
-      out += ` ${protectQuoted(source.slice(i, j))} `;
-      i = j - 1;
+      const wordInfo = readHeredocWord(source, i + 2);
+      if (wordInfo.delim) heredocs.push({ delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
+      out += ` ${protectQuoted(source.slice(i, wordInfo.end))} `;
+      i = wordInfo.end - 1;
       inWord = false;
       continue;
     }
@@ -1179,14 +1229,13 @@ function shellCommandString(args) {
     if (arg === '-' || arg === '+') continue;
     if (arg.startsWith('-') || arg.startsWith('+')) {
       const chars = arg.slice(1);
+      let optionArg = false;
       for (let j = 0; j < chars.length; j++) {
         const c = chars[j];
-        if (c === 'c') { hasC = true; continue; }
-        if (c === 'o' || c === 'O') {
-          if (j + 1 >= chars.length && i + 1 < args.length) i++;
-          break;
-        }
+        if (c === 'c') hasC = true;
+        else if (c === 'o' || c === 'O') optionArg = true; // keeps scanning the cluster; the option value is the next operand
       }
+      if (optionArg && i + 1 < args.length) i++;
       continue;
     }
     if (hasC) return arg;
@@ -1196,7 +1245,8 @@ function shellCommandString(args) {
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
-  const text = writeCheckText(command);
+  let text;
+  try { text = writeCheckText(command); } catch { return 'shell command nesting deeper than the analysis limit of the guard'; }
   const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {
