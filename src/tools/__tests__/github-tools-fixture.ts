@@ -43,6 +43,7 @@ export const TOUCHED_ENV = [
   'FAKE_GH_COMMENT_BODY',
   'FAKE_GH_HANG',
   'FAKE_GH_PID_FILE',
+  'FAKE_GH_HANG_CHILD_PID_FILE',
   'FAKE_GH_TOKEN_FILE',
   'FAKE_GH_REPORT_TOKEN',
   'FAKE_GH_REPO_BROKEN',
@@ -70,6 +71,11 @@ if (process.env.FAKE_GH_FAIL === '1' && args[0] !== 'repo') fail('gh: simulated 
 const mode = args[0] + (args[1] ? ' ' + args[1] : '');
 if (process.env.FAKE_GH_HANG === mode) {
   fs.writeFileSync(process.env.FAKE_GH_PID_FILE, String(process.pid));
+  if (process.env.FAKE_GH_HANG_CHILD_PID_FILE) {
+    const { spawn } = require('child_process');
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    fs.writeFileSync(process.env.FAKE_GH_HANG_CHILD_PID_FILE, String(child.pid));
+  }
   setInterval(() => {}, 1000);
 } else if (args[0] === 'auth' && args[1] === 'token') {
   if (args.includes('--no-refresh')) fail('gh: unknown flag: --no-refresh');
@@ -110,7 +116,10 @@ if (process.env.FAKE_GH_HANG === mode) {
       const fileToken = process.env.FAKE_GH_TOKEN_FILE && fs.existsSync(process.env.FAKE_GH_TOKEN_FILE)
         ? fs.readFileSync(process.env.FAKE_GH_TOKEN_FILE, 'utf8').trim()
         : '';
-      content = 'token=' + (envToken || fileToken || 'none') + ';host=' + (process.env.GH_HOST || '');
+      content =
+        'token=' + (envToken || fileToken || 'none') +
+        ';host=' + (process.env.GH_HOST || '') +
+        ';ghForceTty=' + (process.env.GH_FORCE_TTY || '');
     }
     return 'Issue ' + args[2] + '\\n' + content + '\\n';
   };

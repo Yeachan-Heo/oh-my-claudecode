@@ -6,16 +6,14 @@
  * freshness notes follow it. The store is JSON files, not SQLite, because the plugin may run without better-sqlite3.
  */
 
-import { execFile } from 'child_process';
 import { createHash } from 'crypto';
 import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
-import { promisify } from 'util';
+import { runGhProcess } from './gh-process.js';
 import { atomicWriteJsonSync } from './atomic-write.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 
-const execFileAsync = promisify(execFile);
 
 export type ViewKind = 'issue' | 'pr' | 'pr-diff';
 export type ViewStatus = 'fresh' | 'stale' | 'miss' | 'disabled';
@@ -110,9 +108,9 @@ function readHostsFile(): string | undefined {
  */
 async function activeGhToken(host: string): Promise<string | undefined> {
   try {
-    const { stdout } = await execFileAsync('gh', ['auth', 'token', '--hostname', host], {
-      timeout: GH_TOKEN_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
+    const stdout = await runGhProcess(['auth', 'token', '--hostname', host], {
+      timeoutMs: GH_TOKEN_TIMEOUT_MS,
+      maxBufferBytes: 1024 * 1024,
     });
     const token = stdout.trim();
     return token || undefined;
@@ -224,11 +222,28 @@ function configuredHosts(hosts: string): string[] | undefined {
     return undefined;
   }
   if (flowText.startsWith('[')) return undefined;
+  const lines = text.split(/\r?\n/);
   const entries: Array<{ indent: number; text: string }> = [];
-  for (const line of text.split(/\r?\n/)) {
+  let hasContent = false;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
     const trimmedStart = line.trimStart();
     if (!trimmedStart || trimmedStart.startsWith('#')) continue;
-    if (/^(---|\.\.\.)(\s|$)/.test(trimmedStart)) continue;
+    const marker = /^(---|\.\.\.)(?=\s|$)/.exec(trimmedStart);
+    if (marker) {
+      const rest = trimmedStart.slice(3).trim();
+      if (rest && !rest.startsWith('#')) return undefined;
+      if (hasContent) {
+        if (marker[1] === '---') return undefined;
+        const hasMore = lines.slice(index + 1).some((next) => {
+          const trimmedNext = next.trimStart();
+          return trimmedNext && !trimmedNext.startsWith('#');
+        });
+        if (hasMore) return undefined;
+      }
+      continue;
+    }
+    hasContent = true;
     entries.push({ indent: line.length - trimmedStart.length, text: trimmedStart });
   }
   if (entries.length === 0) return [];

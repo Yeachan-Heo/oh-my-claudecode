@@ -84,6 +84,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       'FAKE_GH_COMMENT_BODY',
       'FAKE_GH_HANG',
       'FAKE_GH_PID_FILE',
+      'FAKE_GH_HANG_CHILD_PID_FILE',
       'FAKE_GH_TOKEN_FILE',
       'FAKE_GH_REPORT_TOKEN',
       'CLICOLOR_FORCE',
@@ -693,29 +694,39 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(callsOf('issue')[1]).toEqual(['issue', 'view', '2', '--repo', 'ghe.example.com:8443/a/b']);
   });
 
-  it('times out a hanging gh auth token, disables cache and terminates gh', async () => {
+  it('times out a hanging gh auth token, disables cache and terminates the process tree', async () => {
     delete process.env.GH_TOKEN;
     process.env.FAKE_GH_HANG = 'auth token';
     const pidFile = join(root, 'auth.pid');
+    const childPidFile = join(root, 'auth-child.pid');
     process.env.FAKE_GH_PID_FILE = pidFile;
+    process.env.FAKE_GH_HANG_CHILD_PID_FILE = childPidFile;
     const result = await tool.handler(issue1);
     expect(firstLine(result)).toBe('Cache disabled; fetched live');
     expect(cachedFiles()).toEqual([]);
     const pid = Number(readFileSync(pidFile, 'utf8'));
+    const childPid = Number(readFileSync(childPidFile, 'utf8'));
     expect(Number.isInteger(pid)).toBe(true);
+    expect(Number.isInteger(childPid)).toBe(true);
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5_000 });
+    await vi.waitFor(() => expect(() => process.kill(childPid, 0)).toThrow(), { timeout: 5_000 });
   }, 15_000);
 
-  it('times out a hanging gh view without publishing cache and terminates gh', async () => {
+  it('times out a hanging gh view without publishing cache and terminates the process tree', async () => {
     process.env.FAKE_GH_HANG = 'issue view';
     const pidFile = join(root, 'view.pid');
+    const childPidFile = join(root, 'view-child.pid');
     process.env.FAKE_GH_PID_FILE = pidFile;
+    process.env.FAKE_GH_HANG_CHILD_PID_FILE = childPidFile;
     const result = await tool.handler(issue1);
     expect(result.isError).toBe(true);
     expect(cachedFiles()).toEqual([]);
     const pid = Number(readFileSync(pidFile, 'utf8'));
+    const childPid = Number(readFileSync(childPidFile, 'utf8'));
     expect(Number.isInteger(pid)).toBe(true);
+    expect(Number.isInteger(childPid)).toBe(true);
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5_000 });
+    await vi.waitFor(() => expect(() => process.kill(childPid, 0)).toThrow(), { timeout: 5_000 });
   }, 40_000);
 
   it('re-fetches and replaces malformed or structurally invalid cached records', async () => {

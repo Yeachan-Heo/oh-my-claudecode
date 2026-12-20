@@ -5,8 +5,6 @@
  * issue and pull request bodies are written by other people.
  */
 
-import { execFile } from 'child_process';
-import { promisify } from 'util';
 import { z } from 'zod';
 import {
   formatFreshnessNote,
@@ -15,6 +13,7 @@ import {
   type ViewCredential,
   type ViewKind,
 } from '../lib/github-view-cache.js';
+import { runGhProcess } from '../lib/gh-process.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 interface ToolResult {
@@ -22,7 +21,6 @@ interface ToolResult {
   isError?: boolean;
 }
 
-const execFileAsync = promisify(execFile);
 const GH_TIMEOUT_MS = 30_000;
 const GH_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 const RESULT_MAX_BYTES = 40 * 1024;
@@ -50,16 +48,16 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
 
 const fail = (text: string): ToolResult => ({ content: [{ type: 'text', text }], isError: true });
 
-function ghEnv(credential: ViewCredential | undefined, machine: boolean): NodeJS.ProcessEnv | undefined {
-  if (!credential && !machine) return undefined;
+function ghEnv(credential: ViewCredential | undefined, machine: boolean): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  // Forced TTY duplicates rendered views and corrupts machine-readable JSON; never pass it to gh.
+  delete env.GH_FORCE_TTY;
   if (credential) {
     env[credential.variable] = credential.token;
     env.GH_HOST = credential.host;
   }
   if (machine) {
     delete env.CLICOLOR_FORCE;
-    delete env.GH_FORCE_TTY;
     env.NO_COLOR = '1';
     env.CLICOLOR = '0';
   }
@@ -68,13 +66,11 @@ function ghEnv(credential: ViewCredential | undefined, machine: boolean): NodeJS
 
 async function runGh(args: string[], credential?: ViewCredential, machine = false): Promise<string> {
   try {
-    const env = ghEnv(credential, machine);
-    const { stdout } = await execFileAsync('gh', args, {
-      timeout: GH_TIMEOUT_MS,
-      maxBuffer: GH_MAX_BUFFER_BYTES,
-      ...(env ? { env } : {}),
+    return await runGhProcess(args, {
+      timeoutMs: GH_TIMEOUT_MS,
+      maxBufferBytes: GH_MAX_BUFFER_BYTES,
+      env: ghEnv(credential, machine),
     });
-    return stdout;
   } catch (error) {
     const stderr = (error as { stderr?: unknown }).stderr;
     const detail = typeof stderr === 'string' && stderr.trim() ? stderr.trim() : message(error);

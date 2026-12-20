@@ -81,6 +81,7 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
       'FAKE_GH_COMMENT_BODY',
       'FAKE_GH_HANG',
       'FAKE_GH_PID_FILE',
+      'FAKE_GH_HANG_CHILD_PID_FILE',
       'FAKE_GH_TOKEN_FILE',
       'FAKE_GH_REPORT_TOKEN',
       'FAKE_GH_REPO_BROKEN',
@@ -152,6 +153,34 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
     process.env.GH_TOKEN = 'public-token-two';
     expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+  });
+
+  it('disables the cache for a multi-document hosts.yml', async () => {
+    writeFileSync(
+      join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'),
+      'ghe.example.com:\n  user: enterprise\n---\ngithub.com:\n  user: public\n',
+    );
+    process.env.GH_TOKEN = 'public-token';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token';
+    const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cache disabled; fetched live');
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cache disabled; fetched live');
+    expect(cachedFiles()).toEqual([]);
+  });
+
+  it('clears GH_FORCE_TTY for text-rendering and cache-disabled gh calls', async () => {
+    process.env.GH_FORCE_TTY = '80';
+    process.env.FAKE_GH_REPORT_TOKEN = '1';
+    const cached = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', comments: true });
+    expect(textOf(cached)).toContain('ghForceTty=');
+    expect(textOf(cached)).not.toContain('ghForceTty=80');
+
+    rmSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'));
+    delete process.env.GH_TOKEN;
+    const disabled = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    expect(firstLine(disabled)).toBe('Cache disabled; fetched live');
+    expect(textOf(disabled)).toContain('ghForceTty=');
+    expect(textOf(disabled)).not.toContain('ghForceTty=80');
   });
 
   it('rejects malformed and invalid repository JSON with a diagnostic and no cache publication', async () => {
