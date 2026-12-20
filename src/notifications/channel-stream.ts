@@ -34,6 +34,8 @@ export const DRAFT_SILENCE_MS = 20000;
 export const TYPING_INTERVAL_MS = 4000;
 /** A turn's typing stops after this many failed actions in a row. */
 const TYPING_FAILURES_MAX = 5;
+/** Typing stops after this long without a row of its turn, so a turn whose session died never shows typing for ever. */
+const TYPING_SILENCE_MS = 10 * 60 * 1000;
 /** The transcript is read at most this often while a turn runs. */
 const TRANSCRIPT_POLL_MS = 1000;
 /** Completed text blocks wait this long for the next one, then go out together. */
@@ -141,6 +143,15 @@ function startOffset(path: string): number {
     position = end;
   }
   return offset;
+}
+
+/** True when the turn's progress file has not been written for TYPING_SILENCE_MS: the turn is left over from a dead session. */
+function progressIdle(turn: Turn, now: number): boolean {
+  try {
+    return now - statSync(turn.pointer.progressPath).mtimeMs >= TYPING_SILENCE_MS;
+  } catch {
+    return false;
+  }
 }
 
 /** The rows written since the turn's last read, complete lines only. */
@@ -284,6 +295,7 @@ export class ChannelStream {
       await this.closeDrafts(turn);
     }
     for (const row of rows) this.apply(turn, row, now);
+    if (first && progressIdle(turn, now)) turn.typingNextAt = null;
 
     if (turn.ended === null) {
       await this.syncDrafts(turn, now);
@@ -374,6 +386,10 @@ export class ChannelStream {
   /** Sends the typing action when it is due, while the turn runs and the platform has the action. */
   private async syncTyping(turn: Turn, now: number): Promise<void> {
     if (!this.options.flags.has('typing') || turn.typingNextAt === null || now < turn.typingNextAt) return;
+    if (now - turn.lastRowAt >= TYPING_SILENCE_MS) {
+      turn.typingNextAt = null;
+      return;
+    }
     turn.typingNextAt = now + this.typingInterval;
     for (const destination of this.options.destinations) {
       if (!destination.typing) continue;
