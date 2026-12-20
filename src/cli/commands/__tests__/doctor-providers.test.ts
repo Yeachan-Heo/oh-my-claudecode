@@ -92,6 +92,14 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
     expect(logs.join('\n')).not.toContain('sk-test-123');
   });
 
+  it('leaves the codex modelListed field null when the codex CLI gives no model list', async () => {
+    const code = await doctorProvidersCommand({ json: true });
+    const report = JSON.parse(logs.join('\n')) as Report;
+
+    expect(code).toBe(0);
+    expect(report.providers.find((p) => p.provider === 'codex')).toMatchObject({ kind: 'cli', modelListed: null });
+  });
+
   it('prints one header line and one row per provider in text mode', async () => {
     const code = await doctorProvidersCommand({ json: false });
     const text = logs.join('\n');

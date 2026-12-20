@@ -130,6 +130,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_CODEX_DISCOVERY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CODEX_DISCOVERY_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
       "name": "OMC_CONFIG_PATH",
       "class": "internal"
     },
