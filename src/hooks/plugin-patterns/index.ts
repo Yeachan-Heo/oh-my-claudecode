@@ -30,6 +30,9 @@ export function isValidFilePath(filePath: string): boolean {
   // Block shell metacharacters
   if (/[;&|`$()<>{}[\]*?~!#\n\r\t\0]/.test(normalized)) return false;
 
+  // Block option-like paths: a leading dash would be read as a tool flag (e.g. --config=...)
+  if (normalized.startsWith('-')) return false;
+
   // Block path traversal
   if (normalize(normalized).includes('..')) return false;
 
