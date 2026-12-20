@@ -1,3 +1,29 @@
+# oh-my-claudecode v5.22.0: content rules behind, opt-in LSP apply,
+
+## Release Notes
+
+Release with **2 new features**, **3 bug fixes** across **5 merged PRs**.
+
+### Highlights
+
+- **feat(hooks): content rules behind OMC_CONTENT_RULES** (#5621)
+- **feat(tools): opt-in LSP apply, tool error trace and binary analysis tools** (#5698)
+
+### New Features
+
+- **feat(hooks): content rules behind OMC_CONTENT_RULES** (#5621)
+- **feat(tools): opt-in LSP apply, tool error trace and binary analysis tools** (#5698)
+
+### Bug Fixes
+
+- **fix(jev): mask a secret value on the line after its name and key prefixes behind an underscore** (#5648)
+- **fix(git-guard): block omc checkpoint rollback --force and omc undo** (#5649)
+- **fix(ralph-gate): keep ultragoal out of the ralplan redirect and keep inline-code anchors** (#5678)
+
+### Stats
+
+- **5 PRs merged** | **2 new features** | **3 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+
 # oh-my-claudecode v5.21.0: notice to send, add co-change, blue-green-deploy, add a local
 
 ## Release Notes

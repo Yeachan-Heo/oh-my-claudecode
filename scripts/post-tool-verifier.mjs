@@ -29,6 +29,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
+import { toolPruneMode } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
@@ -273,7 +274,7 @@ function saveStats(stats) {
 }
 
 // Update stats for this session
-function updateStats(toolName, sessionId) {
+function updateStats(toolName, sessionId, projectRoot) {
   const stats = loadStats();
 
   if (!Object.hasOwn(stats.sessions, sessionId) || !isRecord(stats.sessions[sessionId])) {
@@ -290,6 +291,7 @@ function updateStats(toolName, sessionId) {
   session.last_tool = toolName;
   session.total_calls = (session.total_calls || 0) + 1;
   session.updated_at = Math.floor(Date.now() / 1000);
+  if (typeof projectRoot === 'string' && projectRoot.length > 0) session.project = projectRoot;
 
   const sessionEntries = Object.entries(stats.sessions);
   if (sessionEntries.length > MAX_SESSION_STATS) {
@@ -1254,6 +1256,38 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   return composed;
 }
 
+// Opt-in structured result (OMC_AGENT_YIELD=1): after an Agent call that returned, the value its subagent yielded through agent_yield is
+// added to the context of the parent, at most 4 KB, with the way to read the full value (agent_result with structured: true, OMC_AGENT_RESULT=1). The record is
+// the one the PreToolUse hook wrote (scripts/lib/agent-yield.mjs). Undefined when the subagent yielded nothing or the switch is off.
+const AGENT_YIELD_CONTEXT_MAX_BYTES = 4096;
+
+async function agentYieldMessage(toolName, data, rawResponse, directory) {
+  if (process.env.OMC_AGENT_YIELD !== '1' || (toolName !== 'Agent' && toolName !== 'Task')) return undefined;
+  const agentId = typeof rawResponse?.agentId === 'string' ? rawResponse.agentId : '';
+  if (!agentId) return undefined;
+  try {
+    const { hookSessionId } = await import('./lib/agent-result-store.mjs');
+    const { readYieldRecord, structuredOf, yieldRecordFile } = await import('./lib/agent-yield.mjs');
+    const file = yieldRecordFile(await resolveOmcStateRoot(directory), hookSessionId(data), agentId);
+    const structured = file === undefined ? undefined : structuredOf(readYieldRecord(file));
+    if (structured === undefined) return undefined;
+    // Masked as the rest of the context is with OMC_REDACT_TOOL_OUTPUT=1, before the cut: a token cut in half would not be masked.
+    const json = process.env.OMC_REDACT_TOOL_OUTPUT === '1' ? maskHighConfidenceSecrets(JSON.stringify(structured)) : JSON.stringify(structured);
+    const truncated = Buffer.byteLength(json, 'utf8') > AGENT_YIELD_CONTEXT_MAX_BYTES;
+    // The cut is by bytes; a character split by the cut decodes as U+FFFD at the end, and that is dropped.
+    const value = truncated
+      ? Buffer.from(json, 'utf8').subarray(0, AGENT_YIELD_CONTEXT_MAX_BYTES).toString('utf8').replace(/\uFFFD+$/, '')
+      : json;
+    // The full value is read back only through agent_result, which exists with OMC_AGENT_RESULT=1; without it the cut is final.
+    const saved = process.env.OMC_AGENT_RESULT === '1'
+      ? ` The full result is saved: read it with agent_result (id ${agentId}, structured: true).`
+      : '';
+    return `Structured result of agent ${agentId} (agent_yield): ${value}${truncated ? ' ...(cut)' : ''}${saved}`;
+  } catch {
+    return undefined;
+  }
+}
+
 async function main() {
   if (HOOK_DISABLED) {
     console.log(JSON.stringify({ continue: true }));
@@ -1357,8 +1391,21 @@ async function main() {
       } catch { /* best-effort: never breaks the hook */ }
     }
 
-    // Update session statistics
-    const toolCount = updateStats(toolName, sessionId);
+    // Opt-in temp tracking (OMC_TEMP_CLEANUP=track|clean): record the test and temp files this call created. The module loads only when the switch is set.
+    if (process.env.OMC_TEMP_CLEANUP && sessionId !== 'unknown') {
+      try {
+        const temp = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'lib', 'temp-tracker.mjs')).href);
+        if (temp.tempCleanupMode() !== 'off') {
+          const stateDir = join(await resolveOmcStateRoot(directory), 'state');
+          for (const filePath of temp.tempPathsOfToolCall(toolName, toolInput, data.tool_response)) {
+            temp.trackTempFile({ stateDir, sessionId, filePath, scratchpadDir: data.scratchpad_dir, projectDir: directory });
+          }
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
+    // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
+    const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
 
     // Append Bash commands to ~/.bash_history for terminal recall
     if ((toolName === 'Bash' || toolName === 'bash') && getBashHistoryConfig()) {
@@ -1434,10 +1481,12 @@ async function main() {
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse
+    const yieldMessage = await agentYieldMessage(toolName, data, rawResponse, directory);
     const response = { continue: true };
     const hookOutput = {};
-    const additionalContext = combineMessages(composed.message, listOutput?.additionalContext);
+    const additionalContext = [combineMessages(composed.message, listOutput?.additionalContext), yieldMessage].filter(Boolean).join('\n\n');
     if (additionalContext) hookOutput.additionalContext = additionalContext;
+
     if (composed.updatedToolOutput !== undefined) hookOutput.updatedToolOutput = composed.updatedToolOutput;
     if (listOutput) {
       const { additionalContext: _additionalContext, ...listFields } = listOutput;
