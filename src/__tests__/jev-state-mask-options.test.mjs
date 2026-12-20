@@ -202,6 +202,10 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     [`bash -c 'command < <(docker login --help) -p redis-cli -a ${SECRET}'`, `bash -c 'command < <(docker login --help) -p redis-cli -a ***'`],
     // a serialized newline ends the command scope
     [`{"command":"docker login --help\\ntime -p redis-cli -a ${SECRET}"}`, `{"command":"docker login --help\\ntime -p redis-cli -a ***"}`],
+    // an escaped substitution opener in a double-quoted wrapper is a substitution of the inner shell
+    [`bash -c "command \\$(docker login --help >/dev/null) -p redis-cli -a ${SECRET}"`, `bash -c "command \\$(docker login --help >/dev/null) -p redis-cli -a ***"`],
+    // a comment in a substitution does not close it early
+    [`bash -c $'command $(# check)\\ndocker login --help >/dev/null) -p redis-cli -a ${SECRET}'`, `bash -c $'command $(# check)\\ndocker login --help >/dev/null) -p redis-cli -a ***'`],
     [`{"command":"bash -c 'echo $(curl x);curl -U user:${SECRET}'"}`, `{"command":"bash -c 'echo $(curl x);curl -U user:***"}`],
     // a line continuation between the login tool and its subcommand keeps them adjacent shell words
     [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],

@@ -502,6 +502,12 @@ function lexShell(text) {
         }
         continue;
       }
+      if (c === '#' && (j === open + 1 || /[\s;|&()<>]/.test(text[j - 1]))) {
+        j++;
+        while (j < end && text[j] !== '\n' && text[j] !== '\r' && !(text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r'))) j++;
+        if (j < end) j += text[j] === '\\' ? 2 : 1;
+        continue;
+      }
       if (c === '(' || (c === '$' && text[j + 1] === '(')) {
         depth++;
         j += c === '$' ? 2 : 1;
@@ -612,6 +618,20 @@ function lexShell(text) {
           const closeParen = flatCloseParen(i + 1, end);
           onSub?.(i + 1, i + 2, closeParen, closeParen);
           i = Math.min(closeParen + 1, end);
+          has = true;
+          continue;
+        }
+        if (flat && ch === '\\' && i + 2 < end && text[i + 1] === '$' && text[i + 2] === '(') {
+          const closeParen = flatCloseParen(i + 2, end);
+          onSub?.(i + 2, i + 3, closeParen, closeParen);
+          i = Math.min(closeParen + 1, end);
+          has = true;
+          continue;
+        }
+        if (flat && ch === '\\' && i + 1 < end && text[i + 1] === '`') {
+          const closeTick = flatCloseBacktick(i + 1, end);
+          onSub?.(i + 1, i + 2, closeTick, closeTick);
+          i = Math.min(closeTick + 1, end);
           has = true;
           continue;
         }
