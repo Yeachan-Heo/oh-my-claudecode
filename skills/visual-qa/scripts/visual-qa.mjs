@@ -19,6 +19,16 @@ const IMAGE_DIFF_USAGE = 'usage: visual-qa.mjs image-diff <a.png> <b.png> [--thr
 const TUI_CHECK_USAGE = 'usage: visual-qa.mjs tui-check <terminal.txt> [--cols N] [--json]';
 const FRAME_CHARS = new Set(['│', '┃', '║']);
 const REPLACEMENT_CHAR = '\uFFFD';
+// Combining marks, kana combining marks, Hangul jungseong and jongseong, zero-width spaces and joiners,
+// variation selectors: no terminal cell each.
+const ZERO_WIDTH_RANGES = [
+  [0x0300, 0x036f],
+  [0x3099, 0x309a],
+  [0x1160, 0x11ff],
+  [0x200b, 0x200f],
+  [0x20d0, 0x20ff],
+  [0xfe00, 0xfe0f],
+];
 // East Asian Wide and Fullwidth ranges, plus emoji blocks: two terminal cells each.
 const WIDE_RANGES = [
   [0x1100, 0x115f],
@@ -259,9 +269,10 @@ function imageDiffCommand(argv) {
   return report.dimensionsMatch && report.diffPixels === 0 ? 0 : 1;
 }
 
-// Terminal cell width: 0 for combining marks, 2 for wide characters, 1 otherwise.
+// Terminal cell width: 0 for zero-width characters, 2 for wide characters, 1 otherwise. The zero-width
+// check runs first because some of these code points lie inside a wide range.
 function cellWidth(codePoint) {
-  if (codePoint >= 0x300 && codePoint <= 0x36f) return 0;
+  if (ZERO_WIDTH_RANGES.some(([low, high]) => codePoint >= low && codePoint <= high)) return 0;
   return WIDE_RANGES.some(([low, high]) => codePoint >= low && codePoint <= high) ? 2 : 1;
 }
 
@@ -276,21 +287,49 @@ function scanLine(line) {
   return { width, frame };
 }
 
-// Heuristic checks for a saved TUI pane. A frame column that was present on the previous line and is
-// missing on a framed line is reported once per line as a misaligned border.
+// The reference frame of each framed line: the most common frame column set of its block, where a block
+// is a run of consecutive lines that all have a frame character. One bad row therefore cannot make its
+// neighbours bad, and a bad row right after a border is compared with the rows that follow it.
+function blockReferences(scans) {
+  const references = new Array(scans.length).fill(null);
+  let start = 0;
+  while (start < scans.length) {
+    if (scans[start].frame.size === 0) {
+      start += 1;
+      continue;
+    }
+    let end = start;
+    while (end < scans.length && scans[end].frame.size > 0) end += 1;
+    const votes = new Map();
+    for (let i = start; i < end; i++) {
+      const key = [...scans[i].frame].sort((p, q) => p - q).join(',');
+      const vote = votes.get(key) ?? { count: 0, frame: scans[i].frame };
+      vote.count += 1;
+      votes.set(key, vote);
+    }
+    const reference = [...votes.values()].reduce((best, vote) => (vote.count > best.count ? vote : best)).frame;
+    for (let i = start; i < end; i++) references[i] = reference;
+    start = end;
+  }
+  return references;
+}
+
+// Heuristic checks for a saved TUI pane. A framed line that lacks a frame column of its block's reference
+// is reported once as a misaligned border.
 function tuiFindings(text, cols) {
   const findings = [];
-  let previous = new Set();
-  text.split('\n').forEach((raw, index) => {
-    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+  const lines = text.split('\n').map((raw) => (raw.endsWith('\r') ? raw.slice(0, -1) : raw));
+  const scans = lines.map(scanLine);
+  const references = blockReferences(scans);
+  lines.forEach((line, index) => {
     const number = index + 1;
-    const { width, frame } = scanLine(line);
+    const { width, frame } = scans[index];
     if (cols !== null && width > cols) findings.push({ line: number, rule: 'overflow' });
     if (line.includes(REPLACEMENT_CHAR)) findings.push({ line: number, rule: 'replacement-char' });
-    if (previous.size > 0 && frame.size > 0 && [...previous].some((column) => !frame.has(column))) {
+    const reference = references[index];
+    if (reference && [...reference].some((column) => !frame.has(column))) {
       findings.push({ line: number, rule: 'border-misaligned' });
     }
-    previous = frame;
   });
   return findings;
 }

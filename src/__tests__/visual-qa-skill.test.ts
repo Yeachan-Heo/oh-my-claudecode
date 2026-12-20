@@ -85,7 +85,8 @@ describe('visual-qa pointers', () => {
   });
 
   it('uses the skill directory variable in the commands, not the {skill_dir} placeholder', () => {
-    expect(skill).toContain('node "${CLAUDE_SKILL_DIR}/scripts/visual-qa.mjs image-diff');
+    expect(skill).toContain('node "${CLAUDE_SKILL_DIR}/scripts/visual-qa.mjs" image-diff');
+    expect(skill).toContain('node "${CLAUDE_SKILL_DIR}/scripts/visual-qa.mjs" tui-check');
     expect(skill).not.toContain('{skill_dir}');
   });
 });
