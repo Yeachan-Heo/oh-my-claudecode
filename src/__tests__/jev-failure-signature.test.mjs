@@ -226,6 +226,13 @@ describe('errorSeriesKey', () => {
     expect(exit("s='a  b'; echo ${s//  /_}")).not.toBe(exit("s='a  b'; echo ${s// /_}"));
     expect(exit("s='a  b'; echo ${s//  /_}")).toBe(exit("s='a  b';   echo   ${s//  /_}"));
     expect(exit("s='a  b'; echo ${s:-  }")).not.toBe(exit("s='a  b'; echo ${s:- }"));
+    // Literal braces inside quotes do not nest the expansion.
+    expect(exit("echo ${v:-'{'}; test -f /missing")).toBe(exit("echo ${v:-'{'}; test  -f /missing"));
+    expect(exit('echo ${v:-"{"}; test -f /missing')).toBe(exit('echo ${v:-"{"}; test  -f /missing'));
+    // Nested expansions and quoted operands stay intact.
+    expect(exit("echo ${v:-${w:-'{'}}; test -f /missing")).toBe(exit("echo ${v:-${w:-'{'}}; test  -f /missing"));
+    expect(exit("echo ${v:-'a  b'}")).not.toBe(exit("echo ${v:-'a b'}"));
+    expect(exit('echo ${v:-"a  b"}')).not.toBe(exit('echo ${v:-"a b"}'));
   });
 
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
@@ -273,6 +280,12 @@ describe('errorSeriesKey', () => {
     // Case delimiters inside a backtick use backtick-local offsets in the tokenizer.
     expect(exit('test -f "`echo "$(case x in x) pwd ;; esac)"`"/missing'))
       .toBe(exit('test -f "`echo "$(case x in x)   pwd ;; esac)"`"/missing'));
+    // Escapes before the case delimiter shift backtick-local offsets.
+    const escaped = "test -f \"`echo \\\\ \\$x \"$(case x in x) echo 'a  b' ;; esac)\"`\"/missing";
+    expect(exit(escaped)).toBe(exit(escaped.replace('x) echo', 'x)   echo')));
+    expect(exit(escaped)).not.toBe(exit(escaped.replace("'a  b'", "'a b'")));
+    const nestedBacktick = "test -f \"`echo \\`echo true\\` \"$(case x in x) pwd ;; esac)\"`\"/missing";
+    expect(exit(nestedBacktick)).toBe(exit(nestedBacktick.replace('x) pwd', 'x)   pwd')));
   });
 
   it('ignores shell comments when tracking quotes', () => {

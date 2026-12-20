@@ -197,15 +197,36 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     if (top.quote === 'param') {
       out += ch;
-      if (ch === '{') {
-        top.depth++;
-      } else if (ch === '}') {
-        top.depth--;
-        if (top.depth === 0) {
-          stack.pop();
-          wordStart = false;
-          afterListOperator = false;
+      if (top.paramQuote === 'single') {
+        if (ch === "'") top.paramQuote = null;
+        continue;
+      }
+      if (top.paramQuote === 'double') {
+        if (ch === escapeChar && i + 1 < command.length) {
+          out += command[++i];
+        } else if (ch === '"') {
+          top.paramQuote = null;
+        } else if (ch === '$' && command[i + 1] === '{') {
+          out += '{';
+          i++;
+          stack.push({ quote: 'param', paramQuote: null });
         }
+        continue;
+      }
+      if (ch === escapeChar && i + 1 < command.length) {
+        out += command[++i];
+      } else if (ch === "'") {
+        top.paramQuote = 'single';
+      } else if (ch === '"') {
+        top.paramQuote = 'double';
+      } else if (ch === '$' && command[i + 1] === '{') {
+        out += '{';
+        i++;
+        stack.push({ quote: 'param', paramQuote: null });
+      } else if (ch === '}') {
+        stack.pop();
+        wordStart = false;
+        afterListOperator = false;
       }
       continue;
     }
@@ -231,7 +252,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       } else if (ch === '$' && command[i + 1] === '{') {
         out += '${';
         i++;
-        stack.push({ quote: 'param', depth: 1 });
+        stack.push({ quote: 'param', paramQuote: null });
       } else if (ch === '$' && command[i + 1] === '(') {
         out += '$(';
         i++;
@@ -271,7 +292,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       flushSpace();
       out += '${';
       i++;
-      stack.push({ quote: 'param', depth: 1 });
+      stack.push({ quote: 'param', paramQuote: null });
       wordStart = false;
     } else if (ch === '$' && command[i + 1] === '(') {
       flushSpace();
