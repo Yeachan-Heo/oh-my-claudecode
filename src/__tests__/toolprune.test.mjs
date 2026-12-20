@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { dirname, join } from 'path';
+import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
 
@@ -237,6 +238,63 @@ describe('applyToolPruneAtSessionStart', () => {
       expect(applyToolPruneAtSessionStart(repo, { env: APPLY, statsFile, nowSec: NOW })).toBeNull();
       expect(existsSync(join(repo, '.claude'))).toBe(false);
     });
+  });
+});
+
+// Runs fn with OMC_STATE_DIR set to stateDir, then restores the variable.
+async function withStateDir(stateDir, fn) {
+  const previous = process.env.OMC_STATE_DIR;
+  process.env.OMC_STATE_DIR = stateDir;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previous;
+  }
+}
+
+async function withTempBase(fn) {
+  const base = mkdtempSync(join(tmpdir(), 'toolprune-location-'));
+  try {
+    return await fn(base);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+}
+
+describe('the ownership record location', () => {
+  it('two projects outside git keep separate records, also with OMC_STATE_DIR set', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), () => {
+      const one = join(base, 'one');
+      const two = join(base, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      expect(applyTools(one, ['NotebookEdit']).ok).toBe(true);
+      expect(applyTools(two, [SESSION_SEARCH]).ok).toBe(true);
+      expect(existsSync(join(one, '.omc', 'state', 'toolprune.json'))).toBe(true);
+      expect(existsSync(join(two, '.omc', 'state', 'toolprune.json'))).toBe(true);
+
+      expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      const twoSettings = JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8'));
+      expect(twoSettings.permissions.deny).toEqual([SESSION_SEARCH]);
+      expect(restoreTools(two)).toMatchObject({ ok: true, removed: [SESSION_SEARCH] });
+    }));
+  });
+
+  it('a project inside git keeps its record under the anchored state root, not in the project tree', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), async () => {
+      const project = join(base, 'app');
+      mkdirSync(project);
+      execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
+      expect(applyTools(project, ['NotebookEdit']).ok).toBe(true);
+
+      const { resolveOmcStateRoot } = await import('../../scripts/lib/state-root.mjs');
+      const record = join(await resolveOmcStateRoot(project), 'state', 'toolprune.json');
+      expect(existsSync(record)).toBe(true);
+      expect(existsSync(join(project, '.omc'))).toBe(false);
+      expect(restoreTools(project)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      expect(existsSync(record)).toBe(false);
+    }));
   });
 });
 
