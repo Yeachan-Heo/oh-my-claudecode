@@ -723,7 +723,7 @@ omc checkpoint rollback <id> --force
 
 ### `omc finalize`
 
-Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read; a `finalize` section in the user config is ignored.
+Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read, at the repository top-level (also when the command runs in a subdirectory), and the commands run there; a `finalize` section in the user config is ignored. A command `name` is the receipt file name, so it must be a plain identifier (letters, digits, `.`, `_`, `-`) and unique; `run` must be a non-empty string. A malformed config is reported as `cannot be read` by `check`, `run` and the ultragoal checkpoint (the Stop hook releases with that message).
 
 ```bash
 omc finalize init            # propose commands from package.json
@@ -738,7 +738,8 @@ omc finalize require --session <id>
 - A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit).
 - `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
 - With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked). It names the missing commands. It blocks at most 3 times per session and commit. A stop_hook_active re-entry never blocks: it releases the stop with a message. A message that ends with a question is not a claim.
-- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept.
+- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept. Its section is written to the repository top-level config.
+- A pull request receipt (`requirePr`) is kept only while `check` sees the PR open at HEAD; any other answer, including a failed `gh`, clears it.
 
 ### `omc lookout`
 
