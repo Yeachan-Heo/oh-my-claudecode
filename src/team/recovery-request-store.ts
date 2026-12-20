@@ -207,6 +207,7 @@ export function aliasActiveRecoveryRequest(cwd: string, requestId: string, paylo
   assertSafeRecoveryRequestId(requestId);
   assertSafeRecoveryRequestId(active.request_id);
   assertSafeRecoveryRequestId(active.recovery_id);
+  assertSafeRecoveryPayload(payload);
   const payloadHash = canonicalRecoveryPayloadHash(payload);
   if (active.operation !== payload.operation || active.payload_hash !== payloadHash || active.team_name !== payload.teamName
     || active.worker_name !== payload.workerName || active.workspace_hash !== payload.workspaceHash
@@ -247,8 +248,8 @@ export function readRecoveryRequestReservation(cwd: string, requestId: string): 
     || reservation.request_id !== requestId || reservation.operation !== 'recover-worker'
     || typeof reservation.payload_hash !== 'string' || !/^[a-f0-9]{64}$/.test(reservation.payload_hash)
     || typeof reservation.workspace_hash !== 'string' || !/^[a-f0-9]{64}$/.test(reservation.workspace_hash)
-    || typeof reservation.team_name !== 'string' || reservation.team_name.length === 0
-    || typeof reservation.worker_name !== 'string' || reservation.worker_name.length === 0
+    || typeof reservation.team_name !== 'string' || !isSafeRecoveryRequestId(reservation.team_name)
+    || typeof reservation.worker_name !== 'string' || !isSafeRecoveryRequestId(reservation.worker_name)
     || !isValidTeamInstanceId(reservation.instance_id)
     || reservation.payload_hash !== canonicalRecoveryPayloadHash({ operation: reservation.operation,
       workspaceHash: reservation.workspace_hash, teamName: reservation.team_name, workerName: reservation.worker_name,
