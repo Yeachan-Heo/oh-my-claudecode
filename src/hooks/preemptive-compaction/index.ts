@@ -312,6 +312,11 @@ export function createPreemptiveCompactionHook(
         usage.action = finalAction;
       }
 
+      // Jev's active 'none' means no warning for this output, whatever the heuristic said.
+      if (finalAction === 'none') {
+        return null;
+      }
+
       if (!shouldShowWarning(input.session_id, config)) {
         return null;
       }
@@ -328,7 +333,7 @@ export function createPreemptiveCompactionHook(
         return config.customMessage;
       }
 
-      return usage.isCritical
+      return finalAction === 'compact'
         ? CONTEXT_CRITICAL_MESSAGE
         : CONTEXT_WARNING_MESSAGE;
     },
