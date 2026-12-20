@@ -16,8 +16,8 @@ import { loadProfile } from './provider/lib/profile.cjs';
 const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 // The untrusted frame of frameUntrusted (src/tools/tool-output.ts). The hook runs without the compiled sources, so the same text is here.
-const CLI_END = '--- END UNTRUSTED CLI RESPONSE ---';
-const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
+export const CLI_END = '--- END UNTRUSTED CLI RESPONSE ---';
+export const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
 
 /**
  * The image of a Read result as { media_type, data } (the image block form), or null when the result has another shape.
