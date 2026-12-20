@@ -181,6 +181,12 @@ describe('effect journal records', () => {
     expect(readEffectRecord(stateDir, 'release', key)?.key).toBe(key);
   });
 
+  it('finds nothing for a key before the effects directory exists', () => {
+    const fresh = join(tmp, 'fresh-state');
+    expect(findEffectRecordsByKey(fresh, 'missing')).toEqual([]);
+    expect(existsSync(join(fresh, 'effects'))).toBe(false);
+  });
+
   it('skips scope directories that do not hold the key', () => {
     beginEffect({ stateDir, scope: 'release', key: 'idle-key', bindingSha256: BINDING_A });
     mkdirSync(join(stateDir, 'effects', 'idle'));
@@ -284,8 +290,11 @@ describe('effect journal records', () => {
     expect(resolved.record.state).toBe('accepted');
   });
 
-  it.each(['../../x', '..', '.', '', 'a/b', 'Release', 'release.'])('refuses the scope %j and writes nothing', (scope) => {
-    expect(() => beginEffect({ stateDir, scope, key: 'scope-1', bindingSha256: BINDING_A })).toThrow('invalid effect scope');
-    expect(existsSync(join(stateDir, '..', 'x'))).toBe(false);
-  });
+  it.each(['../../x', '..', '.', '', 'a/b', 'Release', 'release.', 'con', 'nul', 'aux', 'com1', 'lpt9'])(
+    'refuses the scope %j and writes nothing',
+    (scope) => {
+      expect(() => beginEffect({ stateDir, scope, key: 'scope-1', bindingSha256: BINDING_A })).toThrow('invalid effect scope');
+      expect(existsSync(join(stateDir, '..', 'x'))).toBe(false);
+    },
+  );
 });

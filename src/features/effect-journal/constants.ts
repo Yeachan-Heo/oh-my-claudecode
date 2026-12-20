@@ -16,3 +16,6 @@ export const EFFECT_TRANSITIONS: Record<EffectState, readonly EffectState[]> = {
 // Canonical and filesystem-stable: lower case, no dots (Windows strips a trailing dot), starting with a letter or digit.
 // `Release` and `release` would otherwise share a directory on a case-insensitive filesystem and alias scopes.
 export const EFFECT_SCOPE_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+
+// Win32 cannot use these as directory names, so a scope the API accepts must not resolve to one.
+export const EFFECT_RESERVED_SCOPE_PATTERN = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/;

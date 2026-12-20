@@ -41,9 +41,9 @@ export function readEffectRecord(stateDir: string, scope: string, key: string): 
 
 /** Every record of one key, across scopes. Used by the owner command, which gets the key without the scope. */
 export function findEffectRecordsByKey(stateDir: string, key: string): EffectRecord[] {
+  const fileName = `${effectKeyHash(key)}.json`;
   const root = join(stateDir, 'effects');
   if (!existsSync(root)) return [];
-  const fileName = `${effectKeyHash(key)}.json`;
   const records: EffectRecord[] = [];
   for (const scope of readdirSync(root)) {
     const record = readRecordAt(join(root, scope, fileName));

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { EFFECT_SCOPE_PATTERN } from './constants.js';
+import { EFFECT_RESERVED_SCOPE_PATTERN, EFFECT_SCOPE_PATTERN } from './constants.js';
 
 /**
  * A lone UTF-16 surrogate cannot be encoded as UTF-8: Buffer.from replaces it with U+FFFD, so two distinct keys would
@@ -19,7 +19,10 @@ function hasLoneSurrogate(text: string): boolean {
 }
 
 /** Canonical scope spelling: lower case, no dots, so every platform resolves it to the same directory. */
-export const EffectScopeSchema = z.string().regex(EFFECT_SCOPE_PATTERN, 'invalid effect scope');
+export const EffectScopeSchema = z
+  .string()
+  .regex(EFFECT_SCOPE_PATTERN, 'invalid effect scope')
+  .refine((scope) => !EFFECT_RESERVED_SCOPE_PATTERN.test(scope), 'invalid effect scope');
 
 export const EffectKeySchema = z
   .string()
