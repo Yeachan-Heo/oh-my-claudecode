@@ -278,4 +278,32 @@ describe('parseRuleFrontmatter quoted comma-separated lists', () => {
   it('splits single-quoted items', () => {
     expect(parseRuleFrontmatter("---\npaths: 'a/*.py', 'b/*.py'\n---\nbody").metadata.globs).toEqual(['a/*.py', 'b/*.py']);
   });
+
+  it('keeps an apostrophe inside a single quoted string as part of the value', () => {
+    expect(parseRuleFrontmatter("---\nglobs: 'docs/what's-new.md, src/*.ts'\n---\nbody").metadata.globs).toEqual([
+      "docs/what's-new.md",
+      'src/*.ts',
+    ]);
+  });
+
+  it('keeps an apostrophe inside a quoted list item', () => {
+    expect(parseRuleFrontmatter("---\nglobs: 'docs/what's', 'src/*.ts'\n---\nbody").metadata.globs).toEqual([
+      "docs/what's",
+      'src/*.ts',
+    ]);
+  });
+
+  it('keeps braces inside a quoted list item', () => {
+    expect(parseRuleFrontmatter('---\nglobs: "src/**/*.{ts,tsx}", "lib/*.ts"\n---\nbody').metadata.globs).toEqual([
+      'src/**/*.{ts,tsx}',
+      'lib/*.ts',
+    ]);
+  });
+
+  it('splits a list that mixes quoted and unquoted items', () => {
+    expect(parseRuleFrontmatter('---\nglobs: "src/*.ts", lib/*.ts\n---\nbody').metadata.globs).toEqual([
+      'src/*.ts',
+      'lib/*.ts',
+    ]);
+  });
 });
