@@ -370,9 +370,21 @@ describe("pruneCheckpoints and checkpointIdForTurn", () => {
     const removed = pruneCheckpoints(dir, { prefix: "auto ", keep: 2, maxAgeMs: Number.MAX_SAFE_INTEGER });
 
     expect(removed).toBe(1);
+    // The oldest auto checkpoint (t1) is the one removed; the newer two and the manual point stay.
     const labels = listCheckpoints(dir).map((entry) => entry.label);
-    expect(labels.filter((label) => label.startsWith("auto "))).toHaveLength(2);
-    expect(labels).toContain("manual");
+    expect([...labels].sort()).toEqual(["auto t2 main: task", "auto t3 main: task", "manual"]);
+  });
+
+  it("takes an automatic point when the latest point is a manual one with the same tree", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    createCheckpoint(dir, "auto t1 main: task");
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+    createCheckpoint(dir, "manual");
+
+    createCheckpoint(dir, "auto t2 main: task", { skipIfUnchanged: true });
+
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toContain("auto t2 main: task");
   });
 
   it("removes auto checkpoints older than maxAgeMs", () => {
