@@ -6,12 +6,14 @@
  *
  *   node diag.mjs                                 print the environment report as JSON
  *   node diag.mjs --log <file> --around <regex>   print up to 40 log lines around the first match, redacted
- *   node diag.mjs --lint-draft <file>             print each problem of the draft; exit 1 when there is one
+ *   node diag.mjs --lint-draft <file> [--type bug|feature]
+ *                                                 print each problem of the draft; exit 1 when there is one (default type: bug)
  *
  * Redaction is the sanitizer of `omc crash report` (scripts/lib/crash-sanitize.mjs), so both leave the machine with the same rules.
  */
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { sanitizeCrashText } from '../../../scripts/lib/crash-sanitize.mjs';
+import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { arch, homedir, platform, release } from 'node:os';
@@ -22,7 +24,17 @@ hardenWindowsExeSearch();
 
 const PLUGIN_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const EXCERPT_LINES = 40;
-const REQUIRED_SECTIONS = ['Summary', 'Environment', 'Reproduction', 'Expected', 'Actual'];
+const SECTIONS_BY_TYPE = {
+  bug: ['Summary', 'Environment', 'Reproduction', 'Expected', 'Actual'],
+  feature: ['Summary', 'Environment'],
+};
+// Fragments a draft may hold: a GitHub link to an issue, pull request or release, an OMC slash command, and the shell path that
+// the environment report prints. Each is replaced by a plain word before the sanitizer runs, so only the rest of the line is checked.
+const ALLOWED_FRAGMENTS = [
+  [/https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\/(?:issues|pull|releases)\/[\w.-]+)?(?![\w/-])/g, 'link'],
+  [/\/[a-z][\w-]*:[\w-]+(?![\w/-])/gi, 'command'],
+  [/\/(?:usr\/)?(?:local\/)?s?bin\/[\w.+-]+(?![\w/.+-])/g, 'shell'],
+];
 
 function defaultRun(command, args) {
   const result = spawnSync(command, args, { encoding: 'utf-8', timeout: 5000, windowsHide: true });
@@ -102,20 +114,31 @@ export function excerpt(text, around) {
   return clean.text;
 }
 
+// A text the sanitizer would change, or refuse, or a line holding a secret the masks would hide.
+function unredacted(text) {
+  let masked = text;
+  for (const [pattern, word] of ALLOWED_FRAGMENTS) masked = masked.replace(pattern, word);
+  const clean = sanitizeCrashText(masked);
+  return clean.refused || clean.text !== masked || maskSecrets(text) !== text;
+}
+
 /**
  * Problems of a draft, as short strings; an empty list means the draft may go to the user for agreement.
- * A draft needs the five sections, must come through the sanitizer unchanged, must not hold the home directory or TODO.
+ * A bug needs the five sections and a feature request the two common ones. Each line must come through the sanitizer
+ * unchanged, apart from the allowed fragments; a problem names the line and the fragment. The draft must not hold the home directory or TODO.
  */
-export function lintDraft(text) {
+export function lintDraft(text, type = 'bug') {
+  if (!Object.hasOwn(SECTIONS_BY_TYPE, type)) throw new Error(`unknown type: ${type}`);
   const draft = String(text);
   const problems = [];
-  for (const section of REQUIRED_SECTIONS) {
+  for (const section of SECTIONS_BY_TYPE[type]) {
     if (!new RegExp(`^#{1,6}\\s+${section}\\b`, 'mi').test(draft)) problems.push(`missing: ${section}`);
   }
-  const clean = sanitizeCrashText(draft);
-  if (clean.refused || clean.text !== draft) {
-    problems.push('unredacted: a token, an address, a host name or a private path is in the draft');
-  }
+  draft.split('\n').forEach((line, index) => {
+    if (!unredacted(line)) return;
+    const fragment = line.split(/\s+/).find((part) => unredacted(part)) ?? line.trim();
+    problems.push(`unredacted: line ${index + 1}: ${fragment}`);
+  });
   const home = homedir();
   if (home.length >= 2 && draft.includes(home)) problems.push('home-directory');
   if (/\bTODO\b/.test(draft)) problems.push('todo');
@@ -126,7 +149,7 @@ function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i += 2) {
     const flag = argv[i];
-    if (!['--log', '--around', '--lint-draft'].includes(flag)) throw new Error(`unknown argument: ${flag}`);
+    if (!['--log', '--around', '--lint-draft', '--type'].includes(flag)) throw new Error(`unknown argument: ${flag}`);
     if (argv[i + 1] === undefined) throw new Error(`${flag} needs a value`);
     args[flag.slice(2)] = argv[i + 1];
   }
@@ -136,7 +159,7 @@ function parseArgs(argv) {
 function main(argv) {
   const args = parseArgs(argv);
   if (args['lint-draft'] !== undefined) {
-    const problems = lintDraft(readFileSync(args['lint-draft'], 'utf-8'));
+    const problems = lintDraft(readFileSync(args['lint-draft'], 'utf-8'), args.type ?? 'bug');
     for (const problem of problems) process.stdout.write(`${problem}\n`);
     return problems.length === 0 ? 0 : 1;
   }
@@ -146,6 +169,7 @@ function main(argv) {
     return 0;
   }
   if (args.around !== undefined) throw new Error('--around needs --log <file>');
+  if (args.type !== undefined) throw new Error('--type needs --lint-draft <file>');
   process.stdout.write(`${JSON.stringify(collect(), null, 2)}\n`);
   return 0;
 }
