@@ -501,6 +501,39 @@ process.exit(code);
     check(w.status === 'unknown' && w.handoff === true && w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
     check(f.task(id).verdict && f.task(id).verdict.status === 'unknown', js(f.task(id).verdict));
   });
+  it('(L8c) result of a named-mode task whose worker branch was already merged into HEAD before the first result: the task-start SHA keeps committed work as success (not unknown)', async () => {
+    const f = fixture();
+    const git = (...args) => spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    check(git('init', '-q').status === 0, 'git init failed');
+    writeFileSync(join(f.cwd, 'a.txt'), 'base\n');
+    check(git('add', 'a.txt').status === 0, 'git add failed');
+    check(git('commit', '-q', '-m', 'base').status === 0, 'git commit base failed');
+    const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    const startSha = git('rev-parse', 'HEAD').stdout.trim();
+    const r = await f.start(['Test merged branch']);
+    check(r.status === 0 && await waitFor(() => (f.task(r.id) || {}).start_exit_code === 0), `start: ${js(f.task(r.id))}`);
+    const id = r.id;
+    const z = f.task(id);
+    check(z.start_sha === startSha, `start_sha: ${js(z)}`);
+    const branch = `omc-team/${z.team}/executor`;
+    check(git('checkout', '-q', '-b', branch).status === 0, 'git checkout branch failed');
+    writeFileSync(join(f.cwd, 'a.txt'), 'worker work\n');
+    check(git('commit', '-q', '-am', 'worker').status === 0, 'git commit worker failed');
+    check(git('checkout', '-q', main).status === 0, 'git checkout main failed');
+    check(git('merge', '-q', '--no-ff', '-m', 'merge worker', branch).status === 0, 'git merge failed');
+    const sessionId = '5e5e5e5e-0000-4000-8000-000000000041';
+    writeFileSync(join(f.state, 'workers.jsonl'), `${js({ ts: '2026-11-14T10:00:01.000Z', point: 'team-worker', role: 'executor', name: `${z.team}/executor`, team: z.team, session_id: sessionId, started_with: { model: 'haiku' } })}\n`);
+    const scenario = f.scenario({
+      listTasks: { ok: true, data: { count: 1, tasks: [{ id: 'task-1', subject: `ptask-${id} Test merged branch`, status: 'completed', owner: 'worker-1' }] } },
+      readTask: { 'task-1': { id: 'task-1', status: 'completed', owner: 'worker-1', result: 'Summary: changed a.txt.\nStatus: success' } },
+    });
+    const rr = f.run(['result', id], scenario, { OMC_PROVIDER_TASK_RESULT_MODULE: RESULT_MODULE, OMC_PROVIDER_TASK_LOG_MODULE: LOG_MODULE });
+    check(rr.status === 0, `result exit code ${rr.status}, err ${rr.stderr.slice(0, 300)}`);
+    const w = JSON.parse(rr.stdout);
+    check(w.status === 'success' && w.handoff === false && !w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
+    check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
+    check(typeof w.header === 'string' && w.header.includes('changes: 1 file(s), +1/-1 lines'), `header: ${js(w.header)}`);
+  });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();
     const stop = join(f.dir, 'stop-z9');

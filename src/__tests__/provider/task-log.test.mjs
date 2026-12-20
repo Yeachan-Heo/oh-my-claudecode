@@ -468,4 +468,35 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     assert.ok(writeBaseline(baselineFile(f.state, gone.team, 'executor'), join(f.dir, 'no-such-dir'), gitDigest(repo)), 'baseline of a vanished directory');
     assert.equal(taskRow(gone.id, { env: f.env, git: false }).class, null, 'no data is not a violation');
   });
+
+  it('(21) a worker branch already merged into HEAD: the task-start SHA is the diff base, so committed work is not read as zero changes', () => {
+    const f = fixture();
+    const { taskRow } = logModule();
+    const repo = join(f.dir, 'repo');
+    const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, 'git init');
+    writeFileSync(join(repo, 'a.txt'), 'base\n');
+    assert.equal(git('add', 'a.txt').status, 0, 'git add');
+    assert.equal(git('commit', '-q', '-m', 'base').status, 0, 'git commit base');
+    const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    const startSha = git('rev-parse', 'HEAD').stdout.trim();
+    const z = buildTask(f, {});
+    const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+    writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo, start_sha: startSha }));
+    const branch = `omc-team/${z.team}/executor`;
+    assert.equal(git('checkout', '-q', '-b', branch).status, 0, 'checkout branch');
+    writeFileSync(join(repo, 'a.txt'), 'worker work\n');
+    assert.equal(git('commit', '-q', '-am', 'worker').status, 0, 'worker commit');
+    const workerTip = git('rev-parse', 'HEAD').stdout.trim();
+    assert.equal(git('checkout', '-q', main).status, 0, 'back to main');
+    assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge worker', branch).status, 0, 'merge');
+    assert.equal(git('merge-base', branch, 'HEAD').stdout.trim(), workerTip, 'merge-base is the branch tip after the merge');
+    const w = taskRow(z.id, { env: f.env });
+    assert.equal(w.branch, branch);
+    assert.equal(w.base_sha, startSha.slice(0, 12), 'base is the task-start SHA, not the merged branch tip');
+    assert.equal(w.files_changed, 1, 'committed worker work is not read as zero changes');
+    assert.equal(w.added, 1);
+    assert.equal(w.removed, 1);
+    assert.ok(!w.warnings.includes('success_without_changes'), 'success_without_changes on a merged branch with work');
+  });
 });

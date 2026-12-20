@@ -23,7 +23,8 @@
 //
 // start [--cwd DIR] [--brief FILE] [--max-tool-calls N] [--] TEXT: quota gate (refusal: exit 4), a check of a free
 // session slot without taking it (none: exit 3), the task file, then a detached `_start` process; prints the id at
-// once. `_start` takes the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock (starts in one directory do
+// once. When the cwd is a git repository, the task file records start_sha (HEAD at start) for the journal's diff
+// base after a worker branch merge. `_start` takes the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock (starts in one directory do
 // not run in parallel), records omc_started_at, runs provider-team with `1:claude:executor --no-decompose TEXT`,
 // confirms the real team name from the team state directory (a state that appears after the name poll is looked up
 // again after provider-team ends: the record and the self-removal of a cancelled task use its actual name). The
@@ -570,7 +571,15 @@ async function startCommand(rest) {
   // confirms it from that directory after the start (poll OMC_PROVIDER_TASK_POLL_MS, 2000 ms by default).
   const team = await freeTeamName(fullText, o.cwd);
   const startIso = new Date().toISOString();
-  changeTask(id, env, (d) => ({ ...d, id, team, start: startIso, cwd: o.cwd, brief: o.brief, text: fullText, max_tool_calls: maxToolCalls, ...(o.model ? { model: String(o.model) } : {}) }));
+  // HEAD of the task cwd, so the journal can diff the worker branch against the task start when the lead already merged
+  // the branch before the first result (the merge-base is then the branch tip). Null outside a git repository.
+  let startSha = null;
+  try {
+    const r = spawnSync(env.OMC_PROVIDER_TASK_GIT_BIN || 'git', ['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: o.cwd, encoding: 'utf8', env });
+    const out = r.status === 0 ? String(r.stdout || '').trim() : '';
+    if (/^[0-9a-f]{40,}$/.test(out)) startSha = out;
+  } catch { /* no git: the journal falls back to the merge-base */ }
+  changeTask(id, env, (d) => ({ ...d, id, team, start: startIso, cwd: o.cwd, ...(startSha ? { start_sha: startSha } : {}), brief: o.brief, text: fullText, max_tool_calls: maxToolCalls, ...(o.model ? { model: String(o.model) } : {}) }));
   // Detached process: the internal `_start` runs provider-team, confirms the team name and after provider-team ends records start_exit_code and start_error.
   const log = openSync(join(dir, `${id}.log`), 'a');
   const child = spawn(process.execPath, [self, '_start', id], { detached: true, stdio: ['ignore', log, log], env: { ...env }, cwd: o.cwd });

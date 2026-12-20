@@ -22,8 +22,9 @@
 // assistant row has non-empty text), success_without_changes (git diff base..branch empty with status success;
 // without the branch or the repo the git fields stay null and there is no warning), model_mismatch. The failure
 // class comes from the worker event journal (the class field). Extra fields: branch, base_sha (12 characters, so
-// it survives the redaction of 40+ character blobs), files_changed/added/removed (numbers only, from git diff
-// --shortstat, no file paths) and the options of taskRow(id, opts) and writeRow(id, opts): { env, profile,
+// it survives the redaction of 40+ character blobs; the base is the merge-base with HEAD, or the task-start SHA
+// recorded in the task file when the worker branch is already an ancestor of HEAD), files_changed/added/removed
+// (numbers only, from git diff --shortstat, no file paths) and the options of taskRow(id, opts) and writeRow(id, opts): { env, profile,
 // git: false (skips git), gitBin }; the git binary is opts.gitBin, then OMC_PROVIDER_TASK_GIT_BIN, then 'git'.
 // Redaction (mask) is applied to every text field of the row and of the header: no task text, answers, paths or secrets.
 // Zero counted from the transcript stays zero in the row and the header ("failures 0", "turns 0"), and null means
@@ -190,25 +191,39 @@ const parseShortstat = (text) => {
   const m = /(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?/.exec(text || '');
   return m ? { files: Number(m[1]), added: Number(m[2] ?? 0), removed: Number(m[3] ?? 0) } : null;
 };
-// Branch of a worker in named mode (omc-team/<team>/<worker>), the base (merge-base with HEAD of the lead repo)
-// and the numeric diff statistics. Branch or repo missing: the fields stay null and there is no success_without_changes warning.
-// Limitation: the base is the merge-base with the current HEAD, so an empty diff also appears when the lead has already merged
-// the worker branch into HEAD (the base is then the branch tip). Git cannot tell that apart from a branch with no commits, so
-// files_changed 0 can be wrong for a merged branch. Recording the base sha when the task starts would remove the ambiguity.
-const gitPart = (team, worker, cwd, status, env, opts) => {
+// Branch of a worker in named mode (omc-team/<team>/<worker>), the base and the numeric diff statistics.
+// Branch or repo missing: the fields stay null and there is no success_without_changes warning.
+// The base is the merge-base with HEAD of the lead repo. When the lead has already merged the worker branch into HEAD
+// (or OMC_TEAMS_AUTO_MERGE did), the branch tip is an ancestor of HEAD and merge-base returns that tip, so the diff
+// would be empty despite committed work; the task-start SHA recorded in the task file (start_sha) is then the base.
+// Without start_sha (older task files or a non-git cwd at start) the merge-base stays the base.
+const SHA_RE = /^[0-9a-f]{40,}$/;
+const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const out = { branch: null, base_sha: null, files_changed: null, added: null, removed: null, success_without_changes: false };
   if (opts?.git === false || !worker || !cwd) return out;
   const branch = `omc-team/${team}/${worker}`;
   if (git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], cwd, env, opts).code !== 0) return out;
   out.branch = branch;
-  const base = git(['merge-base', branch, 'HEAD'], cwd, env, opts);
+  let baseSha = null;
+  const start = typeof startSha === 'string' && SHA_RE.test(startSha) ? startSha : null;
+  if (start) {
+    const verified = git(['rev-parse', '--verify', '--quiet', `${start}^{commit}`], cwd, env, opts);
+    if (verified.code === 0 && verified.out === start) {
+      const integrated = git(['merge-base', '--is-ancestor', branch, 'HEAD'], cwd, env, opts);
+      if (integrated.code === 0) baseSha = start;
+    }
+  }
+  if (!baseSha) {
+    const base = git(['merge-base', branch, 'HEAD'], cwd, env, opts);
+    if (base.code === 0 && SHA_RE.test(base.out)) baseSha = base.out;
+  }
   let diff = { code: null, out: '' };
-  if (base.code === 0 && /^[0-9a-f]{40,}$/.test(base.out)) {
-    out.base_sha = base.out.slice(0, 12);
-    diff = git(['diff', '--shortstat', `${base.out}..${branch}`], cwd, env, opts);
+  if (baseSha) {
+    out.base_sha = baseSha.slice(0, 12);
+    diff = git(['diff', '--shortstat', `${baseSha}..${branch}`], cwd, env, opts);
     const stat = parseShortstat(diff.out);
     if (stat) { out.files_changed = stat.files; out.added = stat.added; out.removed = stat.removed; }
-    else if (diff.code === 0 && !diff.out) { out.files_changed = 0; out.added = 0; out.removed = 0; } // git prints no shortstat for an empty diff: zero changes, not no data (unless the branch was merged, see above)
+    else if (diff.code === 0 && !diff.out) { out.files_changed = 0; out.added = 0; out.removed = 0; } // git prints no shortstat for an empty diff: zero changes, not no data
   }
   // success_without_changes: status success and an empty base..branch diff (the diff worked and printed nothing)
   if (status === 'success' && diff.code === 0 && !diff.out) out.success_without_changes = true;
@@ -265,7 +280,7 @@ const taskRow = (id, opts = {}) => {
   const windowPercent = analysis.model_used && analysis.fill_max > 0
     ? Math.round((analysis.fill_max / windowFor(profile, analysis.model_used, modelOrdered)) * 10000) / 100
     : null;
-  const gitInfo = gitPart(team, worker, taskFile.cwd, status, env, opts);
+  const gitInfo = gitPart(team, worker, taskFile.cwd, status, env, opts, taskFile.start_sha);
   if (gitInfo.success_without_changes) warnings.push(TASK_WARNINGS.SUCCESS_WITHOUT_CHANGES);
   const advisorLog = env.OMC_PROVIDER_ADVISOR_LOG_FILE || statePath(profile, env, 'advisor.jsonl');
   return redactRow({
