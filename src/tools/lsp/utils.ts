@@ -278,6 +278,19 @@ export function formatCodeActions(actions: CodeAction[] | null): string {
 }
 
 /**
+ * A WorkspaceEdit.documentChanges entry: a text edit, or a resource operation
+ * (create, rename, delete) that the client type does not describe.
+ */
+interface DocumentChange {
+  kind?: string;
+  uri?: string;
+  oldUri?: string;
+  newUri?: string;
+  textDocument?: { uri: string };
+  edits?: Array<{ range: Range; newText: string }>;
+}
+
+/**
  * Format workspace edit
  */
 export function formatWorkspaceEdit(edit: WorkspaceEdit | null): string {
@@ -300,10 +313,17 @@ export function formatWorkspaceEdit(edit: WorkspaceEdit | null): string {
   }
 
   if (edit.documentChanges) {
-    for (const docChange of edit.documentChanges) {
-      const path = uriToPath(docChange.textDocument.uri);
+    for (const docChange of edit.documentChanges as DocumentChange[]) {
+      if (docChange.kind !== undefined) {
+        const target = docChange.newUri !== undefined
+          ? `${uriToPath(docChange.oldUri ?? '')} -> ${uriToPath(docChange.newUri)}`
+          : uriToPath(docChange.uri ?? '');
+        lines.push(`${docChange.kind}: ${target}`);
+        continue;
+      }
+      const path = uriToPath(docChange.textDocument?.uri ?? '');
       lines.push(`File: ${path}`);
-      for (const change of docChange.edits) {
+      for (const change of docChange.edits ?? []) {
         const range = formatRange(change.range);
         const preview = change.newText.length > 50
           ? change.newText.slice(0, 50) + '...'
@@ -331,8 +351,10 @@ export function countEdits(edit: WorkspaceEdit | null): { files: number; edits: 
   }
 
   if (edit.documentChanges) {
-    files += edit.documentChanges.length;
-    edits += edit.documentChanges.reduce((sum, doc) => sum + doc.edits.length, 0);
+    for (const doc of edit.documentChanges as DocumentChange[]) {
+      files += 1;
+      edits += (doc.edits ?? []).length;
+    }
   }
 
   return { files, edits };
