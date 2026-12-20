@@ -86,8 +86,15 @@ describe('gradeGate — fails closed', () => {
   });
 
   it('escalates a tiered gate to human when mechanical checks are not declared as passed', () => {
-    const omitted = { irreversibleOrExternal: false, precedentSetting: false, valueJudgment: false } as unknown as GateFacts;
+    const risks = { irreversibleOrExternal: false, precedentSetting: false, valueJudgment: false };
+    const omitted = risks as unknown as GateFacts;
     expect(gradeGate('spec-approve', omitted)).toEqual({ kind: 'human', criterion: expect.stringContaining('机械验证项') });
+    // A truthy non-boolean is not a declaration that the checks passed.
+    for (const value of ['true', 1]) {
+      const truthy = { ...risks, mechanicalChecksPassed: value } as unknown as GateFacts;
+      expect(gradeGate('spec-approve', truthy)).toEqual({ kind: 'human', criterion: expect.stringContaining('机械验证项') });
+      expect(gradeGate('harbor-review', truthy)).toEqual({ kind: 'human', criterion: expect.stringContaining('机械验证项') });
+    }
   });
 });
 
