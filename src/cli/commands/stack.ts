@@ -38,12 +38,12 @@ interface PrView {
 }
 
 function git(args: string[]): string {
-  return execFileSync('git', args, { encoding: 'utf-8', stdio: 'pipe' }).trim();
+  return execFileSync('git', args, { encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
 }
 
 function viewPr(ref: string): PrView {
   if (ref.startsWith('-')) throw new Error('stack: branch must not start with "-"');
-  const raw = execFileSync('gh', ['pr', 'view', ref, '--json', PR_FIELDS], { encoding: 'utf-8', stdio: 'pipe' });
+  const raw = execFileSync('gh', ['pr', 'view', ref, '--json', PR_FIELDS], { encoding: 'utf-8', stdio: 'pipe', windowsHide: true });
   return JSON.parse(raw) as PrView;
 }
 

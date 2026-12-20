@@ -153,7 +153,7 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 15,
+            "timeout": 3,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/post-tool-rules-injector.mjs"
