@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, unlinkSync, mkdirSync, writeFileSync, renameSync, openSync, closeSync } from 'fs';
+import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, unlinkSync, mkdirSync, writeFileSync, renameSync, openSync, closeSync, writeSync } from 'fs';
 import { type as osType } from 'os';
 import { dirname, isAbsolute, join, resolve, sep } from 'path';
 import { createHash, randomUUID } from 'crypto';
@@ -161,28 +161,48 @@ const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
 // Renewal and expiry both change a record path; a short exclusive lock file keeps expiry from unlinking a record renewed after the scan.
 const RECORD_LOCK_MAX_AGE_MS = 30_000;
+function lockSnapshot(path) {
+  const stats = lstatSync(path);
+  return { stats, content: readFileSync(path, 'utf8') };
+}
+function sameLock(a, b) {
+  return a.stats.dev === b.stats.dev && a.stats.ino === b.stats.ino && a.stats.mtimeMs === b.stats.mtimeMs && a.content === b.content;
+}
 function withRecordLock(path, action) {
   const lock = `${path}.lock`;
+  const token = `${process.pid}:${randomUUID()}`;
   const deadline = Date.now() + 250;
   for (;;) {
+    let fd;
     try {
-      closeSync(openSync(lock, 'wx', 0o600));
-      break;
+      fd = openSync(lock, 'wx', 0o600);
     } catch (error) {
       if (error?.code !== 'EEXIST') return undefined;
-      let stale = false;
-      try {
-        stale = Date.now() - lstatSync(lock).mtimeMs > RECORD_LOCK_MAX_AGE_MS;
-      } catch (staleError) { if (staleError?.code === 'ENOENT') continue; }
-      if (stale) {
-        try { unlinkSync(lock); continue; } catch {}
+      let observed = null;
+      try { observed = lockSnapshot(lock); } catch (staleError) { if (staleError?.code === 'ENOENT') continue; }
+      if (observed && Date.now() - observed.stats.mtimeMs > RECORD_LOCK_MAX_AGE_MS) {
+        try {
+          if (sameLock(observed, lockSnapshot(lock))) { unlinkSync(lock); continue; }
+        } catch (staleError) { if (staleError?.code === 'ENOENT') continue; }
       }
       if (Date.now() >= deadline) return undefined;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      continue;
+    }
+    try {
+      writeSync(fd, token);
+      closeSync(fd);
+      break;
+    } catch {
+      try { closeSync(fd); } catch {}
+      try { unlinkSync(lock); } catch {}
+      return undefined;
     }
   }
   try { return action(); }
-  finally { try { unlinkSync(lock); } catch {} }
+  finally {
+    try { if (readFileSync(lock, 'utf8') === token) unlinkSync(lock); } catch {}
+  }
 }
 export function isForeignOwner(record) {
   return typeof record?.host !== 'string' || record.host === '' || machineId() === '' || record.host !== placeId();

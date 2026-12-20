@@ -10,8 +10,9 @@ import { pathIdentity, processStartIdentities, publishCacheOccupancy, readOccupi
 
 const readFailures = vi.hoisted(() => new Map<string, string>());
 const lstatFailures = vi.hoisted(() => new Map<string, string>());
-// One-shot hooks run right after a path is read, to interleave renewal with a reader scan.
+// One-shot hooks run right after a path is read or lstat'ed, to interleave workers.
 const readHooks = vi.hoisted(() => new Map<string, () => void>());
+const lstatHooks = vi.hoisted(() => new Map<string, () => void>());
 // Fault-injected write/rename/unlink prefixes for renewal failure and lock tests.
 const fsFailures = vi.hoisted(() => ({ write: '', rename: '', unlink: '' }));
 // What the machine id file holds while a test plays another machine; empty reads the real file.
@@ -50,9 +51,13 @@ vi.mock('fs', async () => {
       return actual.readlinkSync(...args);
     }) as typeof actual.readlinkSync,
     lstatSync: vi.fn((...args: Parameters<typeof actual.lstatSync>) => {
-      const code = lstatFailures.get(String(args[0]));
+      const file = String(args[0]);
+      const code = lstatFailures.get(file);
       if (code) throw Object.assign(new Error(code), { code });
-      return actual.lstatSync(...args);
+      const value = actual.lstatSync(...args);
+      const hook = lstatHooks.get(file);
+      if (hook) { lstatHooks.delete(file); hook(); }
+      return value;
     }),
     readFileSync: vi.fn((...args: Parameters<typeof actual.readFileSync>) => {
       const file = String(args[0]);
@@ -82,7 +87,7 @@ vi.mock('fs', async () => {
 describe('cache occupancy registry', () => {
   let dir: string;
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'omc-occupancy-')); });
-  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); readHooks.clear(); fsFailures.write = ''; fsFailures.rename = ''; fsFailures.unlink = ''; placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
+  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); readHooks.clear(); lstatHooks.clear(); fsFailures.write = ''; fsFailures.rename = ''; fsFailures.unlink = ''; placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
 
   it.each([
     ['typescript', null],
@@ -735,6 +740,94 @@ describe('cache occupancy registry', () => {
       expect(existsSync(lock)).toBe(true);
     } finally {
       fsFailures.unlink = '';
+      machineId.value = '';
+    }
+  });
+
+  // Valid JSON with an invalid schema found by the locked expiry reread also keeps the original occupied root and marks the registry unavailable.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ].flatMap(([name, path]) => [
+    [name, path, 'null'],
+    [name, path, 'invalid-schema'],
+  ]))('preserves occupancy when the locked expiry reread finds %s JSON, for %s', async (_name, path, kind) => {
+    const mod = path
+      ? await import(path)
+      : { publishCacheOccupancy, readOccupiedPluginRoots, pathIdentity };
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    const root = join(dir, 'checkout');
+    mkdirSync(root, { recursive: true });
+    const day = 24 * 60 * 60 * 1000;
+    machineId.value = 'id-of-this-machine';
+    try {
+      const published = path
+        ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+        : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+      expect(published).toBe(true);
+      const file = join(registry, readdirSync(registry)[0]);
+      const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * day).toISOString() }));
+      const replacement = kind === 'null' ? 'null' : JSON.stringify({ version: 1, pid: process.pid });
+      machineId.value = 'id-of-reader-machine';
+      readHooks.set(file, () => { writeFileSync(file, replacement); });
+      const result = mod.readOccupiedPluginRoots(dir);
+      expect(existsSync(file)).toBe(true);
+      expect(readFileSync(file, 'utf8')).toBe(replacement);
+      expect([...result.roots]).toEqual([mod.pathIdentity(root)]);
+      expect(result.unavailable).toBe(true);
+      expect(existsSync(`${file}.lock`)).toBe(false);
+    } finally {
+      readHooks.clear();
+      machineId.value = '';
+    }
+  });
+
+  // Reclaiming a stale lock must not unlink a fresh lock installed by another worker after the stale snapshot was observed.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ])('keeps a fresh lock installed by another worker while reclaiming a stale lock, for %s', async (_name, path) => {
+    const mod = path
+      ? await import(path)
+      : { publishCacheOccupancy, readOccupiedPluginRoots, pathIdentity };
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    const root = join(dir, 'checkout');
+    mkdirSync(root, { recursive: true });
+    const day = 24 * 60 * 60 * 1000;
+    const old = new Date(Date.now() - 60_000);
+    machineId.value = 'id-of-this-machine';
+    try {
+      const published = path
+        ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+        : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+      expect(published).toBe(true);
+      const file = join(registry, readdirSync(registry)[0]);
+      const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      writeFileSync(file, JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * day).toISOString() }));
+      const lock = `${file}.lock`;
+      writeFileSync(lock, 'stale');
+      utimesSync(lock, old, old);
+      let replaced = false;
+      lstatHooks.set(lock, () => {
+        rmSync(lock);
+        writeFileSync(lock, 'new-holder');
+        replaced = true;
+      });
+      machineId.value = 'id-of-reader-machine';
+      const start = Date.now();
+      const result = mod.readOccupiedPluginRoots(dir);
+      const elapsed = Date.now() - start;
+      expect(replaced).toBe(true);
+      expect(elapsed).toBeGreaterThanOrEqual(200);
+      expect(elapsed).toBeLessThan(3000);
+      expect(existsSync(lock)).toBe(true);
+      expect(readFileSync(lock, 'utf8')).toBe('new-holder');
+      expect(existsSync(file)).toBe(true);
+      expect([...result.roots]).toEqual([mod.pathIdentity(root)]);
+      expect(result.unavailable).toBe(true);
+    } finally {
+      lstatHooks.clear();
       machineId.value = '';
     }
   });

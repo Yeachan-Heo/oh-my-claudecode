@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync, openSync, closeSync } from 'fs';
+import { existsSync, readdirSync, lstatSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync, openSync, closeSync, writeSync } from 'fs';
 import { type as osType } from 'os';
 import { mkdir, writeFile, rename, rm } from 'fs/promises';
 import { createHash, randomUUID } from 'crypto';
@@ -117,28 +117,48 @@ const FOREIGN_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const RENEW_INTERVAL_MS = 24 * 60 * 60 * 1000;
 // Renewal and expiry both change a record path; a short exclusive lock file keeps expiry from unlinking a record renewed after the scan.
 const RECORD_LOCK_MAX_AGE_MS = 30_000;
+function lockSnapshot(path: string) {
+  const stats = lstatSync(path);
+  return { stats, content: readFileSync(path, 'utf8') };
+}
+function sameLock(a: ReturnType<typeof lockSnapshot>, b: ReturnType<typeof lockSnapshot>): boolean {
+  return a.stats.dev === b.stats.dev && a.stats.ino === b.stats.ino && a.stats.mtimeMs === b.stats.mtimeMs && a.content === b.content;
+}
 function withRecordLock<T>(path: string, action: () => T): T | undefined {
   const lock = `${path}.lock`;
+  const token = `${process.pid}:${randomUUID()}`;
   const deadline = Date.now() + 250;
   for (;;) {
+    let fd: number;
     try {
-      closeSync(openSync(lock, 'wx', 0o600));
-      break;
+      fd = openSync(lock, 'wx', 0o600);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return undefined;
-      let stale = false;
-      try {
-        stale = Date.now() - lstatSync(lock).mtimeMs > RECORD_LOCK_MAX_AGE_MS;
-      } catch (staleError) { if ((staleError as NodeJS.ErrnoException).code === 'ENOENT') continue; }
-      if (stale) {
-        try { unlinkSync(lock); continue; } catch { /* best effort */ }
+      let observed: ReturnType<typeof lockSnapshot> | null = null;
+      try { observed = lockSnapshot(lock); } catch (staleError) { if ((staleError as NodeJS.ErrnoException).code === 'ENOENT') continue; }
+      if (observed && Date.now() - observed.stats.mtimeMs > RECORD_LOCK_MAX_AGE_MS) {
+        try {
+          if (sameLock(observed, lockSnapshot(lock))) { unlinkSync(lock); continue; }
+        } catch (staleError) { if ((staleError as NodeJS.ErrnoException).code === 'ENOENT') continue; }
       }
       if (Date.now() >= deadline) return undefined;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      continue;
+    }
+    try {
+      writeSync(fd, token);
+      closeSync(fd);
+      break;
+    } catch {
+      try { closeSync(fd); } catch { /* best effort */ }
+      try { unlinkSync(lock); } catch { /* best effort */ }
+      return undefined;
     }
   }
   try { return action(); }
-  finally { try { unlinkSync(lock); } catch { /* best effort */ } }
+  finally {
+    try { if (readFileSync(lock, 'utf8') === token) unlinkSync(lock); } catch { /* best effort */ }
+  }
 }
 
 function isForeignOwner(record: CacheOccupancyRecord): boolean {
