@@ -6104,8 +6104,8 @@ function inputStrings(input) {
 // copy derived is held as well. Results are not compared: unrelated output shares runs with a withheld result too often (repeated lines, dates), and a copy of private text starts
 // in the input that writes it. Every call of the transcript is compared, the tail too (a call the tail keeps now is a candidate later, when the result it copied may be gone).
 // Each pass indexes only the texts the pass before it added and compares only the calls not held yet, so a chain of copies costs time linear in its texts and calls times its
-// length, never a new index of everything. Beyond QUOTE_MAX_CHARS of withheld text inputs are not compared (the index would take every input for a copy, and no call could be
-// scored). Returns {texts, copyHeld (the ids of the calls held), marks (`marks` with those calls among the held ones, for the candidates of the caller)}, or undefined when
+// length, never a new index of everything. A pass that indexes more than QUOTE_MAX_CHARS of new withheld text counts every input as a copy (quoteIndex fails closed): each
+// call is held, none is scored, and no copy goes out for want of an index. Returns {texts, copyHeld (the ids of the calls held), marks (`marks` with those calls among the held ones, for the candidates of the caller)}, or undefined when
 // `deadline` passed before the copies were all found.
 export function withheldWithCopies(messages, cfg, marks, deadline) {
   const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length, hookRows: cfg.hookRows, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest };
@@ -6122,7 +6122,6 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
     const all = findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: withCopies });
     const texts = withheldTexts(all, () => findCandidates(messages, [], cfg.notifications, search));
     const before = copyHeld.size;
-    let total = texts.reduce((n, x) => n + x.length, 0);
     let fresh = texts;
     // The calls still awaiting their result are compared too (findCandidates yields none of them): held now, their hold goes on to the
     // compaction that finds their result, when the text they copied may be gone.
@@ -6134,7 +6133,7 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
     // A call held for another reason (a secret path it names) is compared too: what it derives from a copy must join the withheld texts, so a later call that copies
     // that is held in turn.
     let left = [...all.filter((c) => !c.note && !copyHeld.has(c.id)).map((c) => ({ c, strings: inputStrings(c.use.input) })), ...pending];
-    while (fresh.length && left.length && total <= QUOTE_MAX_CHARS) {
+    while (fresh.length && left.length) {
       const copies = quoteIndex(fresh);
       if (!copies) break;
       const added = [];
@@ -6146,7 +6145,7 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
       fresh = [];
       for (const { c } of added) {
         copyHeld.add(c.id);
-        if (c.res?.text) { fresh.push(c.res.text); texts.push(c.res.text); total += c.res.text.length; }
+        if (c.res?.text) { fresh.push(c.res.text); texts.push(c.res.text); }
       }
       left = rest;
     }
