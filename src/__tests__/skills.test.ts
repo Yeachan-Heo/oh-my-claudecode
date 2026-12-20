@@ -198,7 +198,6 @@ describe('Builtin Skills', () => {
         'research',
         'sdd',
         'self-improve',
-        'session-audit',
         'session-flow',
         'sharpen',
         'stacked-delivery',
@@ -980,7 +979,6 @@ describe('Builtin Skills', () => {
       expect(names).toContain('configure-notifications');
       expect(names).toContain('execute');
       expect(names).toContain('self-improve');
-      expect(names).toContain('session-audit');
       expect(names).toContain('session-flow');
       expect(names).toContain('ultragoal');
       expect(names).toContain('omc-plan');
