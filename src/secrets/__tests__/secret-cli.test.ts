@@ -7,6 +7,7 @@ import { secretCommand } from '../../cli/commands/secret.js';
 let home: string;
 let savedEnv: Record<string, string | undefined>;
 let logged: string[];
+let errors: string[];
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'secret-cli-'));
@@ -14,11 +15,14 @@ beforeEach(() => {
   process.env.OMC_HOME = join(home, 'omc');
   process.env.OMC_ENABLE_TOOLS = 'secrets';
   logged = [];
+  errors = [];
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logged.push(args.join(' ')); });
+  vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.join(' ')); });
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  process.exitCode = undefined;
   for (const [key, value] of Object.entries(savedEnv)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -31,9 +35,12 @@ async function run(args: string[]): Promise<void> {
 }
 
 describe('omc secret', () => {
-  it('refuses to run unless the secrets group is enabled', async () => {
+  it('reports that the secrets group is off, with exit code 1 and no stack trace', async () => {
     delete process.env.OMC_ENABLE_TOOLS;
-    await expect(run(['list'])).rejects.toThrow(/OMC_ENABLE_TOOLS=secrets/);
+    await run(['list']);
+    expect(errors.join('\n')).toMatch(/OMC_ENABLE_TOOLS=secrets/);
+    expect(errors.join('\n')).not.toMatch(/\n\s+at /);
+    expect(process.exitCode).toBe(1);
   });
 
   it('set --value-file stores the value, and list prints the name and updatedAt but not the value', async () => {
@@ -49,8 +56,10 @@ describe('omc secret', () => {
     expect(output).not.toContain('sk-live-98765');
   });
 
-  it('set without --value-file on a non-terminal input fails and names --value-file', async () => {
-    await expect(run(['set', 'STRIPE_KEY'])).rejects.toThrow(/--value-file/);
+  it('set without --value-file on a non-terminal input reports the error and names --value-file', async () => {
+    await run(['set', 'STRIPE_KEY']);
+    expect(errors.join('\n')).toMatch(/--value-file/);
+    expect(process.exitCode).toBe(1);
   });
 
   it('delete removes the entry', async () => {

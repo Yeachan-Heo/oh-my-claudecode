@@ -53,6 +53,16 @@ const fakeTools: ToolDef[] = [
     },
   },
   {
+    name: 'fake_error',
+    description: 'answers an error result, idempotent',
+    schema: {},
+    annotations: { idempotentHint: true },
+    handler: async () => {
+      calls += 1;
+      return { isError: true, content: [{ type: 'text', text: `error ${calls}` }] };
+    },
+  },
+  {
     name: 'fake_plain',
     description: 'counts calls, not idempotent',
     schema: {},
@@ -141,6 +151,11 @@ describe('invokeTool', () => {
     }
   });
 
+  it('answers 400 for a sessionId, which the endpoint does not take', async () => {
+    const outcome = await invokeTool({ tool: 'notepad_read', sessionId: 'abc' }, policy());
+    expect(outcome.status).toBe(400);
+  });
+
   it('answers 500 with the message and without a stack when the handler throws', async () => {
     const outcome = await invokeTool({ tool: 'fake_crash' }, policy());
     expect(outcome).toEqual({ status: 500, body: { ok: false, error: 'tool failed: boom' } });
@@ -158,6 +173,33 @@ describe('invokeTool', () => {
     await invokeTool(plain, policy({ allow: new Set(['fake_plain']), replays }));
     await invokeTool(plain, policy({ allow: new Set(['fake_plain']), replays }));
     expect(calls).toBe(3);
+  });
+
+  it('runs the handler again for a repeated key with other arguments', async () => {
+    const replays = createReplayCache(() => 0);
+    const p = policy({ allow: new Set(['fake_count']), replays });
+    await invokeTool({ tool: 'fake_count', args: { workingDirectory: 'a' }, idempotencyKey: 'k3' }, p);
+    await invokeTool({ tool: 'fake_count', args: { workingDirectory: 'b' }, idempotencyKey: 'k3' }, p);
+    expect(calls).toBe(2);
+  });
+
+  it('does not replay an error result', async () => {
+    const replays = createReplayCache(() => 0);
+    const p = policy({ allow: new Set(['fake_error']), replays });
+    await invokeTool({ tool: 'fake_error', idempotencyKey: 'k4' }, p);
+    await invokeTool({ tool: 'fake_error', idempotencyKey: 'k4' }, p);
+    expect(calls).toBe(2);
+  });
+
+  it('keeps at most 256 stored results, so the oldest one is run again', async () => {
+    const replays = createReplayCache(() => 0);
+    const p = policy({ allow: new Set(['fake_count']), replays });
+    for (let i = 0; i <= 256; i += 1) {
+      await invokeTool({ tool: 'fake_count', idempotencyKey: `key-${i}` }, p);
+    }
+    const before = calls;
+    await invokeTool({ tool: 'fake_count', idempotencyKey: 'key-0' }, p);
+    expect(calls).toBe(before + 1);
   });
 
   it('runs the handler again once the replayed result is five minutes old', async () => {
