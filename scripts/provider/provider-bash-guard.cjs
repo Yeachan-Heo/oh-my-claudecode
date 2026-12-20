@@ -777,7 +777,10 @@ function writeCheckText(command) {
   }
   return out.replace(/["'\\]/g, '');
 }
-const RSYNC_DATA_OPTIONS = new Set(['--exclude', '--include', '--filter', '--out-format', '--log-format', '--chmod', '--usermap', '--groupmap', '--suffix', '--rsync-path', '--remote-option', '--max-size', '--min-size', '--bwlimit', '--timeout', '--contimeout', '--compress-level', '--block-size', '--port', '--sockopts', '--max-delete', '--modify-window', '--checksum-choice', '--compress-choice', '--iconv', '--info', '--debug']);
+const RSYNC_PATH_OPTIONS = new Set(['--backup-dir', '--compare-dest', '--copy-dest', '--early-input', '--exclude-from', '--files-from', '--include-from', '--link-dest', '--log-file', '--only-write-batch', '--partial-dir', '--password-file', '--read-batch', '--rsync-path', '--temp-dir', '--write-batch']);
+const RSYNC_DATA_OPTIONS = new Set(['--exclude', '--include', '--filter', '--out-format', '--log-file-format', '--log-format', '--chmod', '--usermap', '--groupmap', '--suffix', '--remote-option', '--max-size', '--min-size', '--bwlimit', '--timeout', '--contimeout', '--compress-level', '--block-size', '--port', '--sockopts', '--max-delete', '--modify-window', '--checksum-choice', '--compress-choice', '--iconv', '--info', '--debug', '--protocol', '--address', '--outbuf', '--stop-after', '--stop-at', '--time-limit', '--max-alloc']);
+const RSYNC_SHORT_PATH_OPTIONS = new Set(['T']);
+const RSYNC_SHORT_DATA_OPTIONS = new Set(['B', 'M', 'e', 'f']);
 function rsyncPathOperands(args) {
   const operands = [];
   let afterOptions = false;
@@ -787,12 +790,24 @@ function rsyncPathOperands(args) {
     if (!afterOptions && arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       const option = arg.slice(0, eq < 0 ? undefined : eq);
+      if (RSYNC_PATH_OPTIONS.has(option)) {
+        if (eq >= 0) operands.push(arg.slice(eq + 1));
+        else if (i + 1 < args.length) operands.push(args[++i]);
+        continue;
+      }
       if (RSYNC_DATA_OPTIONS.has(option)) { if (eq < 0 && i + 1 < args.length) i++; continue; }
+      if (eq >= 0) operands.push(arg.slice(eq + 1)); // an unknown option value is still checked as a possible path
       continue;
     }
     if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
       for (let j = 1; j < arg.length; j++) {
-        if (arg[j] === 'f') { if (j + 1 === arg.length && i + 1 < args.length) i++; break; } // -f takes a filter rule, not a path
+        const ch = arg[j];
+        if (RSYNC_SHORT_PATH_OPTIONS.has(ch)) {
+          if (j + 1 < arg.length) operands.push(arg.slice(j + 1));
+          else if (i + 1 < args.length) operands.push(args[++i]);
+          break;
+        }
+        if (RSYNC_SHORT_DATA_OPTIONS.has(ch)) { if (j + 1 === arg.length && i + 1 < args.length) i++; break; }
       }
       continue;
     }

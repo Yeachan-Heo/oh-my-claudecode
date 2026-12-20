@@ -567,8 +567,17 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(sp(`sed -i -e 's/false/true/' -e \r ${settings}`)), 'a literal CR expression keeps the target operand').toBe(true);
     expect(sp(`sed -i -e 's/false/true/' -e \r ${target}`).stdout, 'a literal CR expression passes for a permitted target').toBe('');
     const rsyncPattern = 'a*'.repeat(150);
+    const rsyncSource = join(dir, 'source.txt');
+    const gitConfig = join(dir, '.git', 'config');
+    mkdirSync(join(dir, '.git'), { recursive: true });
     expect(sp(`rsync -a --exclude='${rsyncPattern}' ${dir}/ ${target}`).stdout, 'an rsync exclude pattern is data, not a path').toBe('');
     expect(deniedRun(sp(`rsync -a --exclude='${rsyncPattern}' ${dir}/ ${settings}`)), 'an rsync protected destination is still refused').toBe(true);
+    expect(deniedRun(sp(`rsync ${rsyncSource} -ef ${settings}`)), 'an attached -e argument is not scanned for -f options').toBe(true);
+    expect(sp(`rsync ${rsyncSource} -ef ${target}`).stdout, 'the attached -e form passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`rsync --log-file=${settings} ${dir}/ ${target}`)), 'an rsync --log-file= path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync --log-file ${settings} ${dir}/ ${target}`)), 'a separate rsync --log-file path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync --log-file=${gitConfig} ${dir}/ ${target}`)), 'an rsync --log-file path in .git is still refused').toBe(true);
+    expect(deniedRun(sp(`rsync --backup-dir=${settings} ${dir}/ ${target}`)), 'an rsync --backup-dir path is still checked').toBe(true);
     expect(deniedRun(sp(`sed -i -f ${settings} ${target}`)), 'a protected -f script file is still refused').toBe(true);
     expect(deniedRun(sp(`sed -i --file=${settings} ${target}`)), 'a protected --file script file is still refused').toBe(true);
   });
