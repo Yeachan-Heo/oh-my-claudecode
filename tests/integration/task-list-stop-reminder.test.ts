@@ -273,13 +273,23 @@ describe('task-list Stop reminder', () => {
     expect(r).toContain('Reminder 1/3');
   }, SLOW);
 
-  it('does not count a timer gate whose time lies in the future as open work', () => {
+  it('waits for a timer gate whose time lies within the next 24 hours (23 h away)', () => {
     const f = makeFixture();
-    const sid = 'stop-gate-future';
-    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Publish', status: 'pending', gate: { type: 'timer', until: '2099-01-01T00:00:00Z' } }] });
+    const sid = 'stop-gate-timer-23h';
+    const until = new Date(Date.now() + 23 * 60 * 60 * 1000).toISOString();
+    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Publish', status: 'pending', gate: { type: 'timer', until } }] });
     const r = stop(f, sid, { last: PARTIAL });
     expect(r.decision).toBeUndefined();
     expect(r.continue).toBe(true);
+  }, SLOW);
+
+  it('counts a timer gate whose time lies beyond the 24-hour horizon as open work (25 h away)', () => {
+    const f = makeFixture();
+    const sid = 'stop-gate-timer-25h';
+    const until = new Date(Date.now() + 25 * 60 * 60 * 1000).toISOString();
+    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Publish', status: 'pending', gate: { type: 'timer', until } }] });
+    const r = String(stop(f, sid, { last: PARTIAL }).reason ?? '');
+    expect(r).toContain('Reminder 1/3');
   }, SLOW);
 
   it('counts a timer gate whose time has come without a gate check', () => {
