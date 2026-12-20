@@ -546,6 +546,49 @@ describe("escalate: stale re-escalation", () => {
     expect(readStore(file)[0]).toMatchObject({ severity: "CRITICAL", reescalation_count: 2, last_escalated_at: newer });
   });
 
+  it("a second stale run leaves a pending raise alone, so both failures restore the entry", async () => {
+    writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const raisedAt = new Date(Date.now() - 5 * HOUR_MS).toISOString();
+    writeStore(file, [
+      {
+        id: "esc-pending",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "pending",
+        created_at: raisedAt,
+        last_escalated_at: raisedAt,
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+    let finish: (result: { ok: boolean; status: number }) => void = () => {};
+    const gate = new Promise<{ ok: boolean; status: number }>((resolve) => {
+      finish = resolve;
+    });
+    fetchMock.mockImplementationOnce(() => gate);
+
+    const first = esc.reescalateStale(file);
+    for (let i = 0; i < 100 && fetchMock.mock.calls.length === 0; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(readStore(file)[0]).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
+
+    const second = await esc.reescalateStale(file, { now: new Date(Date.now() + 2 * HOUR_MS) });
+    expect(second).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    finish({ ok: false, status: 500 });
+    const changes = await first;
+    expect(changes).toMatchObject([{ from: "MEDIUM", to: "HIGH", delivered: false }]);
+    expect(readStore(file)[0]).toMatchObject({ severity: "MEDIUM", reescalation_count: 0, last_escalated_at: raisedAt });
+    expect(readStore(file)[0].pending_raise).toBeUndefined();
+  });
+
   it("an acknowledged old entry is left alone and sends nothing", async () => {
     writeConfig({ routes: { high: ["inbox", "webhook"] } });
     const { esc, cli } = await load();

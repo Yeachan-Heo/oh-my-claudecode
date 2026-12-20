@@ -173,7 +173,11 @@ describe("SessionStart re-escalation of stale entries", () => {
 
   it("starts no child when no entry is stale, so a fresh store costs no background process", async () => {
     writeStubDist();
-    writeEscalations([entry("esc-fresh", "HIGH", 1), entry("esc-critical", "CRITICAL", 300)]);
+    writeEscalations([
+      entry("esc-fresh", "HIGH", 1),
+      entry("esc-critical", "CRITICAL", 300),
+      { ...entry("esc-pending", "HIGH", 300), pending_raise: "token" },
+    ]);
     const marker = join(project, "reescalated.txt");
 
     sessionStart({ OMC_ESCALATION: "1", OMC_TEST_REESCALATE_MARKER: marker }, pluginRoot);

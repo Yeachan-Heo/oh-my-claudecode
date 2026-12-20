@@ -661,6 +661,32 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(advice).toContain('answer from ref-a for cache');
   });
 
+  it('(39) a cache_control argument inside a tool input still changes the advice key', async () => {
+    const c = await startMoa('m39');
+    let value = 'private';
+    tagAnswers(c.fake, () => value);
+    const history = (inputValue) => [
+      user('opening'),
+      { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Configure', input: { cache_control: inputValue } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'done' }] },
+      user('continue'),
+    ];
+
+    const first = await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', history('private')) });
+    expect(first.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+    const firstAdvice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(firstAdvice).toContain('answer from ref-a for private');
+
+    value = 'public';
+    const second = await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', history('public')) });
+    expect(second.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(4);
+    const secondAdvice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(secondAdvice).toContain('answer from ref-a for public');
+    expect(secondAdvice).not.toContain('answer from ref-a for private');
+  });
+
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {
     const c = await startMoa('m7');
     const body = moaBody('sonnet', [user('hello')]);

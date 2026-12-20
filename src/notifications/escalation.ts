@@ -45,6 +45,8 @@ export interface EscalationRecord {
   reescalation_count: number;
   closed_at: string | null;
   close_reason?: string;
+  /** Internal: token of a stale raise whose delivery is still running; pending raises are not raised again. */
+  pending_raise?: string;
 }
 
 export interface EscalationInput {
@@ -235,7 +237,7 @@ const NEXT_SEVERITY: Partial<Record<EscalationSeverity, EscalationSeverity>> = {
  * The raise and its write run under the store lock, so two runs cannot both raise one entry. The state is written before
  * anything is sent, so a send that is cut off is not repeated by the next run.
  * A raise that reaches neither a platform nor the inbox is undone: the severity, count and raise time go back, so a later run
- * tries again.
+ * tries again. A raise whose delivery is still running is marked pending in the store, so a later run cannot raise it again.
  * With dryRun, nothing is written or sent: the planned changes are returned.
  */
 export async function reescalateStale(
@@ -244,12 +246,13 @@ export async function reescalateStale(
 ): Promise<ReescalationChange[]> {
   const now = options.now ?? new Date();
   const settings = getEscalationSettings();
+  const token = randomBytes(8).toString("hex");
   const pending = withStoreLock(file, () => {
     const escalations = readEscalations(file);
     const raises: PendingRaise[] = [];
     escalations.forEach((record, index) => {
       const to = NEXT_SEVERITY[record.severity];
-      if (!to || record.acked_at || record.closed_at) return;
+      if (!to || record.acked_at || record.closed_at || record.pending_raise) return;
       if (record.reescalation_count >= settings.max_reescalations) return;
       if (!isStale(record, settings.stale_threshold_minutes, now)) return;
       const updated: EscalationRecord = {
@@ -258,7 +261,7 @@ export async function reescalateStale(
         reescalation_count: record.reescalation_count + 1,
         last_escalated_at: now.toISOString(),
       };
-      escalations[index] = updated;
+      escalations[index] = options.dryRun ? updated : { ...updated, pending_raise: token };
       raises.push({
         before: record,
         change: { record: updated, from: record.severity, to, delivered: options.dryRun ? null : false },
@@ -269,10 +272,13 @@ export async function reescalateStale(
   });
   if (options.dryRun || pending.length === 0) return pending.map((raise) => raise.change);
   for (const raise of pending) {
-    raise.change.delivered = await raiseReachedLevel(raise.change.record, settings);
+    try {
+      raise.change.delivered = await raiseReachedLevel(raise.change.record, settings);
+    } catch {
+      raise.change.delivered = false;
+    }
   }
-  const undone = pending.filter((raise) => raise.change.delivered === false);
-  if (undone.length > 0) undoRaises(file, undone);
+  settleRaises(file, pending, token);
   return pending.map((raise) => raise.change);
 }
 
@@ -284,18 +290,21 @@ async function raiseReachedLevel(record: EscalationRecord, settings: EscalationS
   return result?.anySuccess === true;
 }
 
-/** Puts back the severity, count and raise time of raises that reached no platform. Other fields, such as an acknowledgement made meanwhile, stay. */
-function undoRaises(file: string, undone: PendingRaise[]): void {
+/** Clears pending raises and puts back the severity, count and raise time of raises that reached no platform. Other fields, such as an acknowledgement made meanwhile, stay. */
+function settleRaises(file: string, raises: PendingRaise[], token: string): void {
   withStoreLock(file, () => {
     const escalations = readEscalations(file);
-    for (const raise of undone) {
+    for (const raise of raises) {
       const current = escalations.find((record) => record.id === raise.before.id);
-      if (!current || current.last_escalated_at !== raise.change.record.last_escalated_at) continue;
-      Object.assign(current, {
-        severity: raise.before.severity,
-        reescalation_count: raise.before.reescalation_count,
-        last_escalated_at: raise.before.last_escalated_at,
-      });
+      if (!current || current.pending_raise !== token) continue;
+      delete current.pending_raise;
+      if (raise.change.delivered === false && current.last_escalated_at === raise.change.record.last_escalated_at) {
+        Object.assign(current, {
+          severity: raise.before.severity,
+          reescalation_count: raise.before.reescalation_count,
+          last_escalated_at: raise.before.last_escalated_at,
+        });
+      }
     }
     writeEscalations(file, escalations);
   });

@@ -108,7 +108,7 @@ export function hasStaleEntry(file, config, now = Date.now()) {
     return false;
   }
   const list = Array.isArray(parsed?.escalations) ? parsed.escalations : [];
-  return list.some((entry) => entry && !entry.acked_at && !entry.closed_at && RAISABLE_SEVERITIES.includes(entry.severity)
+  return list.some((entry) => entry && !entry.acked_at && !entry.closed_at && !entry.pending_raise && RAISABLE_SEVERITIES.includes(entry.severity)
     && !(entry.reescalation_count >= maxRaises)
     && now - Date.parse(entry.last_escalated_at) > thresholdMs);
 }

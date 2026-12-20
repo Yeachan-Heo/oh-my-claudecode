@@ -131,21 +131,36 @@ function textOf(content) {
   return content.filter((block) => block && block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
 }
 
+// Removes one cache annotation from a message or content block, leaving nested application data (such as tool inputs)
+// untouched.
+function withoutCacheControl(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const copy = { ...value };
+  delete copy.cache_control;
+  return copy;
+}
+
+function stripBlockCacheControl(block) {
+  const clean = withoutCacheControl(block);
+  if (!clean || typeof clean !== 'object' || Array.isArray(clean)) return clean;
+  if (clean.type === 'tool_result' && Array.isArray(clean.content)) {
+    return { ...clean, content: clean.content.map(withoutCacheControl) };
+  }
+  return clean;
+}
+
+function stripCacheControl(messages) {
+  return messages.map((message) => {
+    const clean = withoutCacheControl(message);
+    if (!clean || typeof clean !== 'object' || Array.isArray(clean)) return clean;
+    if (!Array.isArray(clean.content)) return clean;
+    return { ...clean, content: clean.content.map(stripBlockCacheControl) };
+  });
+}
+
 // Key of the turn a request belongs to inside one conversation: a hash of the stable conversation prefix through its
 // latest opening user message (a message without tool_result) and the number of user turns up to it. Tool iterations
 // after that opening message share the key; different earlier context cannot reuse another turn's advice. Null without a user turn.
-function stripCacheControl(value) {
-  if (Array.isArray(value)) return value.map(stripCacheControl);
-  if (value && typeof value === 'object') {
-    const cleaned = {};
-    for (const [key, child] of Object.entries(value)) {
-      if (key === 'cache_control') continue;
-      cleaned[key] = stripCacheControl(child);
-    }
-    return cleaned;
-  }
-  return value;
-}
 
 function turnKeyOf(messages) {
   let turns = 0;
