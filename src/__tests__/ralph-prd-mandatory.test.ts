@@ -127,6 +127,28 @@ describe('Ralph PRD-Mandatory', () => {
     });
   });
 
+  describe('flag token boundaries', () => {
+    it('does not detect --no-prd inside --no-prd-check', () => {
+      expect(detectNoPrdFlag('ralph fix --no-prd-check in CLI')).toBe(false);
+    });
+
+    it('does not strip --no-prd inside --no-prd-check', () => {
+      expect(stripNoPrdFlag('ralph fix --no-prd-check in CLI')).toBe('ralph fix --no-prd-check in CLI');
+    });
+
+    it('keeps the task word after a space-form --critic that is not a mode', () => {
+      expect(stripCriticModeFlag('ralph --critic fix login bug')).toBe('ralph fix login bug');
+    });
+
+    it('does not detect a critic mode from a space-form --critic that is not a mode', () => {
+      expect(detectCriticModeFlag('ralph --critic fix login bug')).toBeNull();
+    });
+
+    it('detects a valid --critic=<mode> that follows an invalid one', () => {
+      expect(detectCriticModeFlag('ralph --critic=invalid --critic=codex fix bug')).toBe('codex');
+    });
+  });
+
   // ==========================================================================
   // Scaffold Auto-Generation
   // ==========================================================================
