@@ -554,6 +554,37 @@ process.exit(code);
     check(code === 0, `the result command did not exit on a closed stdout reader: ${js({ code })}`);
   });
 
+  it('(L7h) a transient EAGAIN and a partial stdout write are retried: the result line stays complete and parseable', () => {
+    const f = fixture();
+    const id = 'bbb88888';
+    const report = 'ok '.repeat(100);
+    f.put(id, { id, team: `ptask-${id}-x`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: `ptask-${id} x`, verdict: { status: 'completed', cause: null, gaps: null, required: null, unverified: null, evidence: null, points: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T00:00:01.000Z', result_saved: report });
+    const writesLog = join(f.dir, 'stdout-writes.log');
+    const preload = join(f.dir, 'eagain-write.cjs');
+    writeFileSync(preload, `const fs = require('node:fs');
+if (String(process.argv[1] || '').endsWith('provider-task.cjs')) {
+  const real = fs.writeSync;
+  const log = (s) => fs.appendFileSync(process.env.OMC_TEST_WRITE_LOG, s + '\\n');
+  let calls = 0;
+  fs.writeSync = function (fd, buf, offset, length, position) {
+    if (fd !== 1 || !Buffer.isBuffer(buf)) return real.apply(this, arguments);
+    calls += 1;
+    if (calls === 1 || calls === 3) { log('EAGAIN'); const err = new Error('EAGAIN'); err.code = 'EAGAIN'; throw err; }
+    if (calls === 2) { const part = Math.max(1, Math.floor(length / 2)); const n = real.call(fs, fd, buf, offset, part, position); log('PARTIAL:' + n); return n; }
+    log('WRITE');
+    return real.apply(this, arguments);
+  };
+}
+`);
+    const scenario = f.scenario({ listTasks: { ok: true, data: { count: 0, tasks: [] } } });
+    const r = f.run(['result', id], scenario, { NODE_OPTIONS: `--require=${preload}`, OMC_TEST_WRITE_LOG: writesLog });
+    check(r.status === 0, `result exit code ${r.status}, err ${r.stderr.slice(0, 300)}`);
+    const out = JSON.parse(r.stdout);
+    check(out.result_raw === report, `stdout length: ${r.stdout.length}`);
+    const events = readFileSync(writesLog, 'utf8').trim().split('\n');
+    check(events.filter((x) => x === 'EAGAIN').length === 2 && events.some((x) => x.startsWith('PARTIAL:')) && events.includes('WRITE'), js(events));
+  });
+
   it('(L8) result with a fake result module (OMC_PROVIDER_TASK_RESULT_MODULE): evaluation fields + result_raw; the verdict written without result_raw; no task journal module: stderr about the journal, the output without header', async () => {
     const f = fixture();
     const r = await f.start(['Test result with the module']);
