@@ -9,6 +9,7 @@ import { execFileSync } from 'child_process';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
+import process from 'node:process';
 
 import {
   TOOLPRUNE_CANDIDATES,
