@@ -290,7 +290,7 @@ export function parseJevEnv(point, env = process.env, permissionMode) {
       } else {
         sawAll = true;
         // The last `all` entry decides, as in parseJevCore: a bare `all` clears an earlier `all:active`.
-        if (isActive) activateAll = true;
+        activateAll = isActive;
       }
     } else if (name === point) {
       explicitShadow = modifier === "shadow"; // `point:shadow` wins over `all:active` and over an earlier `point:active` (last entry of the name wins)
