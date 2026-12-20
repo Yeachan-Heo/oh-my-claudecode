@@ -437,6 +437,57 @@ describe('native decision trail', () => {
     expect(result.legacyRows.map((row: { decision: string }) => row.decision)).toEqual(['Legacy choice']);
   });
 
+  it('does not reuse a superproject legacy trail for sibling submodules', async (t) => {
+    if (process.platform === 'win32') return t.skip('local submodule fixture uses POSIX paths');
+    const directory = tempDir();
+    const git = (...args: string[]) => {
+      const out = spawnSync('git', args, { cwd: directory, encoding: 'utf8' });
+      expect(out.status, out.stderr).toBe(0);
+    };
+    const makeRepo = (name: string) => {
+      const dir = join(directory, name);
+      mkdirSync(dir);
+      git('init', '-q', dir);
+      git('-C', dir, 'config', 'user.email', 'test@example.com');
+      git('-C', dir, 'config', 'user.name', 'Test');
+      writeFileSync(join(dir, `${name}.txt`), 'x');
+      git('-C', dir, 'add', '.');
+      git('-C', dir, 'commit', '-q', '-m', 'init');
+      return dir;
+    };
+    const superProject = join(directory, 'super');
+    mkdirSync(superProject);
+    git('init', '-q', superProject);
+    const firstRepo = makeRepo('sub1');
+    const secondRepo = makeRepo('sub2');
+    git('-C', superProject, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', firstRepo, 'sub1');
+    git('-C', superProject, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', secondRepo, 'sub2');
+    const first = join(superProject, 'sub1');
+    const second = join(superProject, 'sub2');
+    const legacyPath = join(superProject, '.omc', 'state', 'decision-trail-locked-trail.tsv');
+    mkdirSync(dirname(legacyPath), { recursive: true });
+    writeFileSync(legacyPath, `${DECISION_TRAIL_HEADER}\n2026-12-12T00:00:00Z\told\tLegacy choice\tNone considered\told evidence\n`);
+    const code = `
+      const { defaultDecisionTrailPath, legacyDecisionTrailPath, appendDecisionTrail, readDecisionTrail } = await import(process.argv[1]);
+      const [first, second] = process.argv.slice(2);
+      const paths = [first, second].map(root => defaultDecisionTrailPath('locked-trail', root));
+      for (const [i, path] of paths.entries()) {
+        await appendDecisionTrail(path, { taskSlug: 'locked-trail', runId: 'submodule-' + i,
+          event: 'run-start', decision: 'Begin', rejected: 'None considered', evidence: 'submodule fixture' });
+      }
+      const legacy = legacyDecisionTrailPath('locked-trail', first);
+      console.log(JSON.stringify({ paths, legacy, legacyRows: await readDecisionTrail(legacy) }));
+    `;
+    const result = JSON.parse(await runSource(code, [sourceUrl, first, second], {
+      OMC_STATE_DIR: '', OMC_DISABLE_MULTIREPO: '', GIT_CEILING_DIRECTORIES: resolve(directory),
+    }));
+    expect(result.legacy).toBe(legacyPath);
+    expect(result.paths[0]).not.toBe(legacyPath);
+    expect(result.paths[1]).not.toBe(legacyPath);
+    expect(result.paths[0]).not.toBe(result.paths[1]);
+    expect(result.legacyRows.map((row: { decision: string }) => row.decision)).toEqual(['Legacy choice']);
+  });
+
   it('does not reuse a shared workspace legacy trail as a sibling write target', async () => {
     // The isolated test home is outside the OS temp root, which native state guarding rejects.
     const workspace = tempDir(homedir());

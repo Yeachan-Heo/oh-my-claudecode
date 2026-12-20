@@ -71,7 +71,14 @@ export function defaultDecisionTrailPath(
   // A workspace state root is shared by sibling projects, and legacy rows do
   // not record project identity, so reopening that file would mix projects.
   const workspaceAnchor = findWorkspaceRoot(root, env);
-  const sharedStateRoot = (workspaceAnchor !== null && !isSensitiveStateLocation(workspaceAnchor)) || getGitTopLevel(root) === null;
+  const expectedPrivateStateRoot = env.OMC_STATE_DIR
+    ? join(env.OMC_STATE_DIR, getProjectIdentifier(root, env))
+    : join(root, '.omc');
+  // A workspace, non-Git fallback, or superproject-anchored (submodule) root is
+  // shared by sibling projects, and legacy rows carry no project identity.
+  const sharedStateRoot = (workspaceAnchor !== null && !isSensitiveStateLocation(workspaceAnchor))
+    || getGitTopLevel(root) === null
+    || resolve(stateRoot) !== resolve(expectedPrivateStateRoot);
   if (!sharedStateRoot && !existsSync(scoped)) {
     const legacy = join(stateRoot, 'state', `decision-trail-${taskSlug}.tsv`);
     if (existsSync(legacy)) return legacy;
