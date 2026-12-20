@@ -1560,8 +1560,19 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         path = msys_drive(variant)
                         if os.path.isabs(path) and not re.search(r'[$`~{}*?[\]]', path):
                             moves.append(path)
+            nested_current = {name: list(values) for name, values in current.items()}
+            for w in words:
+                name, equals, value = w.partition('=')
+                if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                    try:
+                        values = nested_current.setdefault(name, [])
+                        own = own_value(name, value)
+                        if own not in values:
+                            values.append(own)
+                    except Exception:
+                        pass
             for word in words:
-                moves.extend(nested_cwd_moves(word, depth + 1, current))
+                moves.extend(nested_cwd_moves(word, depth + 1, nested_current))
             plain_words = [w for w in words if not is_operator(w)]
             if run is not None and words[run] in ASSIGNMENT_BUILTINS:
                 assignment_words = [w for w in words[run + 1:] if not is_operator(w)]
@@ -1843,7 +1854,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             return []
         kept = [token for token in found or [] if token not in excluded and token.strip('\'"') not in excluded]
         is_nested = lambda token: depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token)
-        outer = kept[:budget - 256 if depth == 0 and any(is_nested(token) for token in kept) else budget]
+        outer = kept[:budget - 256 if depth < 2 and budget > 256 and any(is_nested(token) for token in kept) else budget]
         words = []
         expanded = set()
         while True:
@@ -1891,13 +1902,29 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             index = source_operand_index(words, command_word(words), redirect_words(words))
             if index is not None:
                 for variant in literal_parameter_variants(words[index], current):
-                    hits.extend(source_hits(variant, None))
-                    if re.search(r'[ \t\n]', variant):
-                        for candidate in variant.split():
-                            hits.extend(source_hits(candidate, None))
+                    try:
+                        expanded_variants = brace_variants(variant)
+                    except ScanIncomplete:
+                        expanded_variants = [variant]
+                    for grown in expanded_variants:
+                        hits.extend(source_hits(grown, None))
+                        if re.search(r'[ \t\n]', grown):
+                            for candidate in grown.split():
+                                hits.extend(source_hits(candidate, None))
+            nested_current = {name: list(values) for name, values in current.items()}
+            for w in words:
+                name, equals, value = w.partition('=')
+                if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                    try:
+                        values = nested_current.setdefault(name, [])
+                        own = own_value(name, value)
+                        if own not in values:
+                            values.append(own)
+                    except Exception:
+                        pass
             for token in words:
                 if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
-                    hits.extend(source_candidates(token, depth + 1, current))
+                    hits.extend(source_candidates(token, depth + 1, nested_current))
             plain_words = [w for w in words if not is_operator(w)]
             run = command_word(words)
             if run is not None and words[run] in ASSIGNMENT_BUILTINS:
