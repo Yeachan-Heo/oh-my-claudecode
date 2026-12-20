@@ -1882,15 +1882,19 @@ async function nativeIncompleteTaskIds(sessionId) {
   }
 }
 
-// A task behind a gate waits for its event: it is not open work while the event is still awaited. The state is written by `omc gate check --tasks`.
-// A timer waits until its time, unless the gate check has settled it (satisfied, failed or expired). A GitHub gate waits only once a check has
+// A task that waits for a gate is not open work while the event is still awaited. The state is written by `omc gate check --tasks`.
+// A timer waits until its time only when that time is within TIMER_WAIT_HORIZON_MS from now, unless the gate check has settled it (satisfied,
+// failed or expired). A later timer counts as open work, so a far-future timer cannot hide the task. A GitHub gate waits only once a check has
 // seen it open: a gate that nobody checked does not hide the task, so an agent cannot park its own work behind a gate no one evaluates.
 // The gate is read only with OMC_GRAPH_WAITS=1.
+const TIMER_WAIT_HORIZON_MS = 24 * 60 * 60 * 1000;
+
 function gateWaits(gate) {
   if (process.env.OMC_GRAPH_WAITS !== "1" || gate === undefined) return false;
   if (gate.type === "timer") {
     if (gate.state === "satisfied" || gate.state === "failed" || gate.state === "expired") return false;
-    return Date.parse(gate.until) > Date.now();
+    const remaining = Date.parse(gate.until) - Date.now();
+    return remaining > 0 && remaining <= TIMER_WAIT_HORIZON_MS;
   }
   return gate.state === "open";
 }
