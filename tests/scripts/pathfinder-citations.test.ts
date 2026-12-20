@@ -101,14 +101,18 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
-  it.each(['src/app/[slug]/page.tsx', 'src/app/(auth)/page.tsx'])('accepts a citation containing route path segments: %s', (routePath) => {
-    mkdirSync(join(repo, dirname(routePath)), { recursive: true });
-    writeFileSync(join(repo, routePath), 'export default function Page() { return null; }\n');
-    writeArtifacts({ features: `# Features\n\n- Route: \`${routePath}:1\`\n` });
-    const { status, report } = run();
-    expect(status).toBe(0);
-    expect(report).toEqual({ ok: true, problems: [] });
-  });
+  it.each(['src/app/[slug]/page.tsx', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts'])(
+    'accepts a citation containing route or leading-dot path segments: %s',
+    (routePath) => {
+      const fullPath = join(repo, routePath);
+      mkdirSync(dirname(fullPath), { recursive: true });
+      writeFileSync(fullPath, Array.from({ length: 10 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join('\n') + '\n');
+      writeArtifacts({ features: `# Features\n\n- Route: \`${routePath}:1\`\n` });
+      const { status, report } = run();
+      expect(status).toBe(0);
+      expect(report).toEqual({ ok: true, problems: [] });
+    },
+  );
 
   it.each([
     {

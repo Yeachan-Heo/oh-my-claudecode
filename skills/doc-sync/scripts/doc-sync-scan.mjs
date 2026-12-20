@@ -128,8 +128,8 @@ function readVersion(file, text) {
     }
   }
   if (file === 'VERSION') return text.trim() || null;
-  const match = text.match(/^version\s*=\s*"([^"]+)"/m);
-  return match ? match[1] : null;
+  const match = text.match(/^[ \t]*version\s*=\s*(?:"([^"]+)"|'([^']+)')/m);
+  return match ? (match[1] ?? match[2]) : null;
 }
 
 function dirtyDocs() {

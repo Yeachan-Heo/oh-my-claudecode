@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -59,6 +59,7 @@ function shippedStandaloneHookPayload(filename: string, location: 'hooks' | 'hoo
 // Shared helpers the installer copies from scripts/lib into hooks/lib.
 const STANDALONE_HOOK_LIB_FILES = [
   'atomic-write.mjs',
+  'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'config-dir.mjs',
@@ -159,6 +160,51 @@ describe('install() standalone hook reconciliation', () => {
       expect(readFileSync(join(testClaudeDir, 'hooks', 'lib', filename))).toEqual(
         readFileSync(join(process.cwd(), 'scripts', 'lib', filename)),
       );
+    }
+  });
+
+  it('wires the opt-in beads hint into the standalone SessionStart hook', async () => {
+    const { install } = await loadInstaller();
+    const result = install({ force: true, skipClaudeCheck: true, skipHud: true });
+    expect(result.success).toBe(true);
+    expect(existsSync(join(testClaudeDir, 'hooks', 'lib', 'beads-detect.mjs'))).toBe(true);
+
+    const repo = mkdtempSync(join(tmpdir(), 'omc-standalone-beads-'));
+    try {
+      mkdirSync(join(repo, '.beads'));
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      const runHook = (extraEnv: Record<string, string> = {}) => spawnSync(
+        process.execPath,
+        [join(testClaudeDir, 'hooks', 'session-start.mjs')],
+        {
+          cwd: repo,
+          input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'standalone-beads', cwd: repo }),
+          encoding: 'utf8',
+          timeout: 15_000,
+          env: {
+            ...process.env,
+            HOME: testHomeDir,
+            USERPROFILE: testHomeDir,
+            CLAUDE_CONFIG_DIR: testClaudeDir,
+            CLAUDE_PLUGIN_ROOT: '',
+            OMC_STATE_DIR: '',
+            OMC_NOTIFY: '0',
+            ...extraEnv,
+          },
+        },
+      );
+
+      const on = runHook({ OMC_BEADS_DETECT: '1' });
+      expect(on.status, on.stderr).toBe(0);
+      const onOutput = JSON.parse(on.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
+      expect(onOutput.hookSpecificOutput?.additionalContext ?? '').toContain('bd prime');
+
+      const off = runHook();
+      expect(off.status, off.stderr).toBe(0);
+      const offOutput = JSON.parse(off.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
+      expect(offOutput.hookSpecificOutput?.additionalContext ?? '').not.toContain('bd prime');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 

@@ -3,7 +3,9 @@
 // Restores persistent mode states when session starts
 // Cross-platform: Windows, macOS, Linux
 
+import { beadsDetectMessage } from './lib/beads-detect.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
 import { existsSync, readFileSync, readdirSync, writeFileSync, mkdirSync, renameSync, unlinkSync, rmSync, statSync, lstatSync } from 'fs';
 import { join, dirname, normalize, resolve } from 'path';
 import { homedir } from 'os';
@@ -1244,6 +1246,10 @@ ${agentsContent}
         // Skip if file can't be read
       }
     }
+
+    // Opt-in beads hint, kept last so the aggregate budget cuts it before earlier context.
+    const beadsContext = await beadsDetectMessage({ cwd: directory, env: process.env }).catch(() => null);
+    if (beadsContext) messages.push(beadsContext);
 
     let additionalContext = '';
     if (pendingRestore && pendingRestoreMessage) {

@@ -309,6 +309,7 @@ const OMC_HOOK_FILENAMES = new Set([
  */
 const STANDALONE_HOOK_LIB_FILES = [
   'atomic-write.mjs',
+  'beads-detect.mjs',
   'bounded-git-timeout.mjs',
   'cache-occupancy.mjs',
   'config-dir.mjs',

@@ -140,6 +140,34 @@ describe('doc-sync scan', () => {
     expect(scan(cwd).docs.map((d) => d.path)).not.toContain('NOTES.md');
   });
 
+  it.each([
+    {
+      file: 'pyproject.toml',
+      before: '[project]\n  version = \'1.2.3\'\n',
+      after: '[project]\n  version = \'1.2.4\'\n',
+    },
+    {
+      file: 'Cargo.toml',
+      before: '[package]\nname = "demo"\n\tversion = \'1.2.3\'\n',
+      after: '[package]\nname = "demo"\n\tversion = \'1.2.4\'\n',
+    },
+  ])('reads an indented or single-quoted TOML version from $file', ({ file, before, after }) => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n\nCurrent version v1.2.3.\n');
+    write(cwd, file, before);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    write(cwd, file, after);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'bump']);
+
+    const result = scan(cwd);
+    const readme = result.docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+  });
+
   it('adds a warning when the diff against the base is empty, because the base is HEAD', () => {
     const cwd = makeRepo();
     git(cwd, ['checkout', '-q', 'main']);
