@@ -1,0 +1,299 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { whatsNewList, whatsNewRecord } from '../../../cli/commands/whats-new.js';
+import { getRuntimePackageVersion } from '../../../lib/version.js';
+import { ledgerPath, readLedger, writeLedger } from '../ledger.js';
+import { WHATS_NEW_MANIFEST, type WhatsNewEntry } from '../manifest.js';
+import { whatsNewNotice } from '../notice.js';
+import { buildWhatsNewReport } from '../report.js';
+
+const REPO_ROOT = resolve(import.meta.dirname, '../../../..');
+const NOTICE_MODULE = join(REPO_ROOT, 'dist', 'features', 'whats-new', 'notice.js');
+const CURRENT = '5.13.0';
+const NO_TOKEN = () => false;
+
+const TEST_MANIFEST: WhatsNewEntry[] = [
+  { id: 'OMC_JEV', env: 'OMC_JEV', value: 'compaction', since: CURRENT, summary: 'Test switch A', decision: 'required' },
+  { id: 'OMC_TEST_B', env: 'OMC_TEST_B', value: '1', since: CURRENT, summary: 'Test switch B', decision: 'required' },
+  {
+    id: 'OMC_TEST_C',
+    env: 'OMC_TEST_C',
+    value: '1',
+    since: CURRENT,
+    summary: 'Test switch C',
+    decision: 'required',
+    requires: 'telegram-token',
+  },
+];
+
+function offerIds(output: string): string[] {
+  return (JSON.parse(output).offer as Array<{ id: string }>).map((entry) => entry.id);
+}
+
+// Source files of src/ and scripts/ that production code is made of: tests and this feature's own files do not count.
+function productionFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      return entry.name === '__tests__' || entry.name === 'whats-new' ? [] : productionFiles(path);
+    }
+    if (entry.name.includes('.test.')) return [];
+    return /\.(ts|tsx|mjs|cjs|js)$/.test(entry.name) ? [path] : [];
+  });
+}
+
+describe('whats-new manifest', () => {
+  it('names only switches that production code reads as literals in src/ or scripts/', () => {
+    const sources = ['src', 'scripts']
+      .flatMap((dir) => productionFiles(join(REPO_ROOT, dir)))
+      .map((file) => readFileSync(file, 'utf8'));
+    for (const entry of WHATS_NEW_MANIFEST) {
+      const literal = new RegExp(`\\b${entry.env}\\b`);
+      expect(sources.some((text) => literal.test(text)), entry.env).toBe(true);
+    }
+  }, 120_000);
+});
+
+describe('whats-new consent', () => {
+  beforeAll(() => {
+    // The session-start notice loads the compiled module from dist/; it is built here when missing.
+    if (!existsSync(NOTICE_MODULE)) {
+      execFileSync(process.execPath, [join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', join(REPO_ROOT, 'tsconfig.build.json')], {
+        cwd: REPO_ROOT,
+        stdio: 'pipe',
+        timeout: 600_000,
+      });
+    }
+  }, 600_000);
+
+  let home: string;
+  let config: string;
+  let saved: Record<string, string | undefined>;
+
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), 'omc-whats-new-'));
+    config = join(home, 'claude');
+    mkdirSync(config, { recursive: true });
+    saved = {
+      OMC_HOME: process.env.OMC_HOME,
+      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+      OMC_WHATS_NEW_NOTICE: process.env.OMC_WHATS_NEW_NOTICE,
+    };
+    process.env.OMC_HOME = join(home, 'omc');
+    process.env.CLAUDE_CONFIG_DIR = config;
+    delete process.env.OMC_WHATS_NEW_NOTICE;
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it('reads a missing ledger as version 0.0.0 with no answers', () => {
+    expect(existsSync(ledgerPath())).toBe(false);
+    expect(readLedger(ledgerPath())).toEqual({ seenVersion: '0.0.0', answered: {} });
+  });
+
+  it('writes the ledger and reads the same content back', () => {
+    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered: { OMC_JEV: 'on' } });
+    expect(readLedger(ledgerPath())).toEqual({ seenVersion: CURRENT, answered: { OMC_JEV: 'on' } });
+  });
+
+  it('refuses a corrupt ledger instead of treating it as empty', () => {
+    mkdirSync(dirname(ledgerPath()), { recursive: true });
+    writeFileSync(ledgerPath(), '{not json');
+    expect(() => readLedger(ledgerPath())).toThrow();
+  });
+
+  it('offers the switches without a requirement and blocks the one whose requirement is missing', () => {
+    const report = buildWhatsNewReport({
+      manifest: TEST_MANIFEST,
+      ledger: readLedger(ledgerPath()),
+      currentVersion: CURRENT,
+      requirementMet: NO_TOKEN,
+    });
+    expect(report.offer.map((entry) => entry.id)).toEqual(['OMC_JEV', 'OMC_TEST_B']);
+    expect(report.offer.every((entry) => entry.new)).toBe(true);
+    expect(report.blocked).toEqual([expect.objectContaining({ id: 'OMC_TEST_C', requires: 'telegram-token' })]);
+  });
+
+  it('omc whats-new --json: offer has 2 entries and blocked has 1 without the token', () => {
+    const result = whatsNewList({ json: true, manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(0);
+    const report = JSON.parse(result.output);
+    expect(report.offer).toHaveLength(2);
+    expect(report.blocked).toHaveLength(1);
+  });
+
+  it('record on writes the env switch into settings.json, keeps the earlier file as .bak, and removes the switch from offer', () => {
+    const settings = join(config, 'settings.json');
+    const before = '{\n  "theme": "dark"\n}\n';
+    writeFileSync(settings, before);
+
+    const recorded = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(recorded.exitCode).toBe(0);
+
+    const written = JSON.parse(readFileSync(settings, 'utf8'));
+    expect(written.env).toEqual({ OMC_JEV: 'compaction' });
+    expect(written.theme).toBe('dark');
+    expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
+
+    const listed = whatsNewList({ json: true, manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(offerIds(listed.output)).toEqual(['OMC_TEST_B']);
+  });
+
+  it('record on refuses a switch whose requirement is missing and leaves settings.json alone', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '{}\n');
+
+    const result = whatsNewRecord({ id: 'OMC_TEST_C', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain('telegram-token');
+    expect(readFileSync(settings, 'utf8')).toBe('{}\n');
+    expect(existsSync(`${settings}.bak`)).toBe(false);
+  });
+
+  it('record on reads the ledger before it changes settings.json, so a corrupt ledger leaves the settings alone', () => {
+    const settings = join(config, 'settings.json');
+    writeFileSync(settings, '{}\n');
+    mkdirSync(dirname(ledgerPath()), { recursive: true });
+    writeFileSync(ledgerPath(), '{not json');
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(1);
+    expect(readFileSync(settings, 'utf8')).toBe('{}\n');
+    expect(existsSync(`${settings}.bak`)).toBe(false);
+  });
+
+  it('record on names the --force hazard when the existing value is a list of points', () => {
+    const settings = join(config, 'settings.json');
+    const before = '{\n  "env": {\n    "OMC_JEV": "model-routing:active,skill-trigger"\n  }\n}\n';
+    writeFileSync(settings, before);
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain('lists other points');
+    expect(readFileSync(settings, 'utf8')).toBe(before);
+  });
+
+  it('record on refuses to overwrite a switch the user set to another value, and changes nothing', () => {
+    const settings = join(config, 'settings.json');
+    const before = '{\n  "env": {\n    "OMC_JEV": "all:active"\n  }\n}\n';
+    writeFileSync(settings, before);
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain('all:active');
+    expect(result.output).toContain('--force');
+    expect(readFileSync(settings, 'utf8')).toBe(before);
+    expect(existsSync(`${settings}.bak`)).toBe(false);
+    expect(offerIds(whatsNewList({ json: true, manifest: TEST_MANIFEST, requirementMet: NO_TOKEN }).output)).toContain('OMC_JEV');
+  });
+
+  it('record on --force overwrites the value and keeps the settings from before as .bak', () => {
+    const settings = join(config, 'settings.json');
+    const before = '{\n  "env": {\n    "OMC_JEV": "all:active"\n  }\n}\n';
+    writeFileSync(settings, before);
+
+    const result = whatsNewRecord({ id: 'OMC_JEV', decision: 'on', force: true, manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(settings, 'utf8')).env).toEqual({ OMC_JEV: 'compaction' });
+    expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
+  });
+
+  it('a second record on keeps the first .bak and writes the switch into the current settings', () => {
+    const settings = join(config, 'settings.json');
+    const before = '{\n  "theme": "dark"\n}\n';
+    writeFileSync(settings, before);
+
+    expect(whatsNewRecord({ id: 'OMC_JEV', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN }).exitCode).toBe(0);
+    expect(whatsNewRecord({ id: 'OMC_TEST_B', decision: 'on', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN }).exitCode).toBe(0);
+
+    const written = JSON.parse(readFileSync(settings, 'utf8'));
+    expect(written.env).toEqual({ OMC_JEV: 'compaction', OMC_TEST_B: '1' });
+    expect(written.theme).toBe('dark');
+    expect(readFileSync(`${settings}.bak`, 'utf8')).toBe(before);
+  });
+
+  it('record rejects an unknown switch id', () => {
+    const result = whatsNewRecord({ id: 'NOPE', decision: 'off', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN });
+    expect(result.exitCode).toBe(2);
+    expect(result.output).toContain('NOPE');
+  });
+
+  it('later keeps the switch on offer; off removes it and never writes settings.json', () => {
+    expect(whatsNewRecord({ id: 'OMC_JEV', decision: 'later', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN }).exitCode).toBe(0);
+    expect(offerIds(whatsNewList({ json: true, manifest: TEST_MANIFEST, requirementMet: NO_TOKEN }).output)).toContain('OMC_JEV');
+
+    expect(whatsNewRecord({ id: 'OMC_JEV', decision: 'off', manifest: TEST_MANIFEST, requirementMet: NO_TOKEN }).exitCode).toBe(0);
+    expect(offerIds(whatsNewList({ json: true, manifest: TEST_MANIFEST, requirementMet: NO_TOKEN }).output)).not.toContain('OMC_JEV');
+
+    expect(existsSync(join(config, 'settings.json'))).toBe(false);
+    const ledger = readLedger(ledgerPath());
+    expect(ledger.answered).toEqual({ OMC_JEV: 'off' });
+    expect(ledger.seenVersion).toBe(getRuntimePackageVersion());
+  });
+
+  it('session notice is empty unless OMC_WHATS_NEW_NOTICE=1, then counts the offered switches', () => {
+    // Only OMC_JEV stays undecided; OMC_REPLY_ENABLED is blocked here (no token), so it is not offered either.
+    const answered = Object.fromEntries(
+      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
+    );
+    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+
+    expect(whatsNewNotice()).toBe('');
+    process.env.OMC_WHATS_NEW_NOTICE = '1';
+    expect(whatsNewNotice()).toBe('1 new switch waits for a decision: /oh-my-claudecode:whats-new');
+  });
+
+  it('session start adds the notice to additionalContext only with OMC_WHATS_NEW_NOTICE=1', () => {
+    const answered = Object.fromEntries(
+      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
+    );
+    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+    const plugin = join(home, 'plugin');
+    const project = join(home, 'project');
+    mkdirSync(plugin, { recursive: true });
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(plugin, 'package.json'), JSON.stringify({ version: CURRENT }));
+
+    const run = (notice: boolean, dir: string = project): string => {
+      const env: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH ?? '',
+        HOME: home,
+        USERPROFILE: home,
+        CLAUDE_CONFIG_DIR: config,
+        CLAUDE_PLUGIN_ROOT: plugin,
+        OMC_HOME: join(home, 'omc'),
+        OMC_NOTIFY: '0',
+      };
+      if (notice) env.OMC_WHATS_NEW_NOTICE = '1';
+      const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'session-start.mjs')], {
+        cwd: dir,
+        input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'whats-new-notice', cwd: dir, source: 'startup' }),
+        encoding: 'utf8',
+        timeout: 60000,
+        env,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const output = JSON.parse(result.stdout.trim());
+      return output.hookSpecificOutput?.additionalContext ?? '';
+    };
+
+    expect(run(true)).toContain('1 new switch waits for a decision');
+    expect(run(false)).not.toContain('wait for a decision');
+
+    // Inside a repository the notice comes from the normal workspace path, not the no-workspace branch.
+    const workspace = join(home, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    expect(spawnSync('git', ['init', '-q'], { cwd: workspace }).status).toBe(0);
+    expect(run(true, workspace)).toContain('1 new switch waits for a decision');
+    expect(run(false, workspace)).not.toContain('wait for a decision');
+  }, 120000);
+});
