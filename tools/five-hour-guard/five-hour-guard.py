@@ -332,7 +332,7 @@ SHELL_KEYWORDS = frozenset({'if', 'then', 'else', 'elif', 'fi', 'while', 'until'
 BRANCH_WORDS = frozenset({'then', 'else', 'elif', 'do', 'case', 'for', 'select'})   # the words that start a branch, a case, a loop body, or the list of a `for` or `select` (its body may run zero times): what stands after them in the command may not run, so no assignment and no `cd` from there on settles anything
 SHELL_GROUPING = frozenset({'esac', 'function', 'time', 'coproc'})   # words that group or time a command, or define one: a simple command with one of them may run its cd in a way the scan does not follow (`case` and `!` are in BRANCH_WORDS and SHELL_KEYWORDS)
 RESERVED_SYNTAX_WORDS = SHELL_KEYWORDS | SHELL_GROUPING | BRANCH_WORDS | frozenset({'in'})   # reserved words that the shell recognises only as unquoted words (`'time'` runs a command named time instead of timing a pipeline)
-COMPOUND_COMMAND_STARTS = frozenset({'{', 'if', 'while', 'until', 'for', 'select', 'case', '((', '(', '[['})   # words that can begin the compound-command body of `coproc NAME`
+COMPOUND_COMMAND_STARTS = frozenset({'{', 'if', 'while', 'until', 'for', 'select', 'case', '((', '(', '[[', '!', 'time'})   # words that can begin the compound-command body of `coproc NAME`
 SHELL_WRAPPERS = frozenset({'exec', 'command', 'env', 'time', 'nohup'})   # words that run the word after them (and its options)
 OPERAND_RUNNERS = SHELL_WRAPPERS | {'timeout', 'sudo', 'nice', 'xargs', 'stdbuf', 'ionice'}   # programs whose operand is the program they run (`timeout 5 audit`, `sudo -u root audit`): every word after one is a program name too, as after a SHELL_WRAPPERS word; command_word reads them as the program word only
 CHDIR_WORDS = frozenset({'-C', '--directory', '--chdir'})   # options of a wrapper that change the working directory of the command it runs (`--directory=DIR` and `--chdir=DIR` too); `cd` and `pushd` change that of the shell: together the only constructs that tell where a relative path is run from
@@ -500,7 +500,7 @@ def command_word(words, functions=()):
             continue
         if isinstance(word, FdWord) and i + 1 < len(words) and is_operator(words[i + 1]) and ('<' in words[i + 1] or '>' in words[i + 1]) and not words[i + 1].endswith('('):
             continue
-        if is_operator(word) or (word in SHELL_KEYWORDS and not isinstance(word, QuotedWord)):
+        if is_operator(word) or (word in SHELL_KEYWORDS and not isinstance(word, QuotedWord) and (active_wrapper is None or active_wrapper in ('time', 'coproc'))):
             continue
         if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
             if active_wrapper == 'command':
@@ -2111,6 +2111,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     prefix_mode = token
                 elif prefix_mode == 'time' and token.startswith('-'):
                     pass
+                elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', token)
+                      and ti + 1 < len(tokens) and not isinstance(tokens[ti + 1], QuotedWord) and tokens[ti + 1] in COMPOUND_COMMAND_STARTS):
+                    prefix_mode = None
                 else:
                     at_command_start = False
                     prefix_mode = None
@@ -2218,7 +2221,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     else:
                         closer = {'if': 'fi', 'while': 'done', 'until': 'done', 'for': 'done', 'select': 'done', 'case': 'esac'}.get(word)
                         if closer is not None:
-                            compound_scopes.append((closer, (not own) or bool((group_conditional and group_conditional[-1]) or (compound_scopes and compound_scopes[-1][1])), set(settled)))
+                            scope_conditional = True if word == 'case' else ((not own) or bool((group_conditional and group_conditional[-1]) or (compound_scopes and compound_scopes[-1][1])))
+                            compound_scopes.append((closer, scope_conditional, set(settled)))
                         if word in SHELL_KEYWORDS:
                             pass
                         elif word in ('time', 'coproc'):
