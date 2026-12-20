@@ -2,6 +2,10 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNTS_STATE_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNT_POOL",
       "class": "public"
     },
@@ -98,11 +102,23 @@
       "class": "public"
     },
     {
+      "name": "OMC_AUTO_MEMORY",
+      "class": "public"
+    },
+    {
       "name": "OMC_BG_JOBS_GATE",
       "class": "public"
     },
     {
       "name": "OMC_BRIDGE_SCRIPT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_BUDGET_ENFORCE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
       "class": "public"
     },
     {
@@ -131,6 +147,10 @@
     },
     {
       "name": "OMC_COORDINATOR_MCP_WEBHOOK_URL",
+        "class": "public"
+      },
+      {
+      "name": "OMC_COPILOT_CLI",
       "class": "public"
     },
     {
@@ -366,10 +386,6 @@
       "class": "public"
     },
     {
-      "name": "OMC_JEV_ENDPOINT",
-      "class": "public"
-    },
-    {
       "name": "OMC_JEV_EXCERPT_CHARS",
       "class": "public"
     },
@@ -515,6 +531,10 @@
     },
     {
       "name": "OMC_NOTIFY_COMPACTION",
+        "class": "public"
+      },
+      {
+      "name": "OMC_NOTIFY_LAST_REPLY",
       "class": "public"
     },
     {
@@ -618,11 +638,27 @@
       "class": "public"
     },
     {
+      "name": "OMC_PRICING_FILE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PROJECT_MEMORY_FRAME",
       "class": "public"
     },
     {
       "name": "OMC_PROVIDER_MODEL_PREFIXES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_PROFILES_FILE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_PROXY_DIR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_STATE_DIR",
       "class": "public"
     },
     {
@@ -1031,6 +1067,10 @@
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
     },
     {

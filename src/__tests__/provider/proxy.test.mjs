@@ -5,6 +5,7 @@
 // listener address, profile layering and the opt-in behavior.
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -787,6 +788,82 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect(viaFlag.out).toContain('limit=5');
   });
 
+  it('(32) a keyless profile (apiKey none) on a private network address: the gateway starts without a key and sends no credential upstream', async () => {
+    const dir = join(tmp.dir, 'keyless-case');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, apiKey: { none: true }, proxy: { clientToken: 'none' } });
+    const started = await run(['start', '--profile', 'acme', '--port', '0'], { env });
+    expect(started.code, started.err).toBe(0);
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    const answer = await new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: info.port, method: 'POST', path: '/v1/messages', headers: { authorization: 'Bearer client-credential', 'x-api-key': 'client-credential' } }, (res) => {
+        res.resume();
+        res.on('end', () => done(res.statusCode));
+      });
+      req.end('{}');
+    });
+    expect(answer).toBe(200);
+    expect(fake.requests).toHaveLength(1);
+    expect(fake.requests[0].headers.authorization).toBeUndefined();
+    expect(fake.requests[0].headers['x-api-key']).toBeUndefined();
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('(32b) extraHeaders and extraBody of the profile reach the upstream request; the client model and messages stay', async () => {
+    const dir = join(tmp.dir, 'extra-case');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, extraHeaders: { 'x-team': 'alpha' }, extraBody: { top_k: 20 }, proxy: { clientToken: 'none' } });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env })).code).toBe(0);
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    const payload = JSON.stringify({ model: 'acme-large[1m]', max_tokens: 5, messages: [{ role: 'user', content: 'hi' }] });
+    const answer = await new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: info.port, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' } }, (res) => {
+        res.resume();
+        res.on('end', () => done(res.statusCode));
+      });
+      req.end(payload);
+    });
+    expect(answer).toBe(200);
+    expect(fake.requests[0].headers['x-team']).toBe('alpha');
+    const sent = JSON.parse(fake.requests[0].body);
+    expect(sent.top_k).toBe(20);
+    expect(sent.model).toBe('acme-large[1m]');
+    expect(sent.messages).toEqual([{ role: 'user', content: 'hi' }]);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
+  it('(32c) sessionAffinityHeader: the upstream gets a hash of the Claude Code session id only when the profile names the header', async () => {
+    const dir = join(tmp.dir, 'affinity-case');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, sessionAffinityHeader: 'x-litellm-session-id', proxy: { clientToken: 'none' } });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env })).code).toBe(0);
+    const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+    const send = (headers) => new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: info.port, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json', ...headers } }, (res) => {
+        res.resume();
+        res.on('end', () => done(res.statusCode));
+      });
+      req.end('{}');
+    });
+    expect(await send({ 'x-claude-code-session-id': 's1' })).toBe(200);
+    expect(await send({})).toBe(200);
+    expect(fake.requests[0].headers['x-litellm-session-id']).toBe(createHash('sha256').update('s1').digest('hex').slice(0, 16));
+    expect(fake.requests[1].headers['x-litellm-session-id']).toBeUndefined();
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+    const plain = writeProfile(join(tmp.dir, 'affinity-off'), { baseUrl: fake.url, proxy: { clientToken: 'none' } });
+    expect((await run(['start', '--profile', 'acme', '--port', '0'], { env: plain.env })).code).toBe(0);
+    const off = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env: plain.env })).out);
+    await new Promise((done) => {
+      const req = http.request({ host: '127.0.0.1', port: off.port, method: 'POST', path: '/v1/messages', headers: { 'x-claude-code-session-id': 's1' } }, (res) => { res.resume(); res.on('end', done); });
+      req.end('{}');
+    });
+    expect(fake.requests[2].headers['x-litellm-session-id']).toBeUndefined();
+    expect((await run(['stop', '--profile', 'acme'], { env: plain.env })).code).toBe(0);
+  });
+
   it('(33) retry parameters from the profile apply: a limit of one retry gives two upstream requests and the last 429 is passed on', async () => {
     const dir = join(tmp.dir, 'profile-retry');
     mkdirSync(dir, { recursive: true });
@@ -913,6 +990,43 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     await call(c, { headers: { 'x-claude-code-agent-id': 'agent-env' } });
     const rows = readFileSync(recordFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(rows.map((row) => [row.status, row.agentId])).toEqual([[200, 'agent-env']]);
+  });
+
+  it('a running server is replaced when extraBody, extraHeaders, the affinity header or the key mode changes; the same values leave it alone', async () => {
+    const dir = join(tmp.dir, 'values-restart');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const keyFile = fakeKeyFile(dir);
+    const models = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const write = (extra) => writeFileSync(file, `${JSON.stringify({ defaultProfile: 'acme', profiles: { acme: { baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models, proxy: { clientToken: 'none' }, apiKey: { file: keyFile }, ...extra } } })}\n`, { mode: 0o600 });
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
+    const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+    const values = { extraBody: { top_k: 20 }, extraHeaders: { 'x-team': 'alpha' }, sessionAffinityHeader: 'x-affinity' };
+
+    write(values);
+    expect((await boot()).code).toBe(0);
+    const first = await pidNow();
+
+    write(values);
+    expect((await boot()).out).toContain('already running');
+    expect(await pidNow()).toBe(first);
+
+    write({ ...values, extraBody: { think: false } });
+    expect((await boot()).out).not.toContain('already running');
+    const second = await pidNow();
+    expect(second).not.toBe(first);
+
+    write({ ...values, extraBody: { think: false }, sessionAffinityHeader: null, extraHeaders: {} });
+    expect((await boot()).out).not.toContain('already running');
+    const third = await pidNow();
+    expect(third).not.toBe(second);
+
+    write({ ...values, extraBody: { think: false }, sessionAffinityHeader: null, extraHeaders: {}, apiKey: { none: true } });
+    expect((await boot()).out).not.toContain('already running');
+    expect(await pidNow()).not.toBe(third);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
   it('(37) the owner probe script parses, and the proxy accepts the option set its start line passes', async () => {

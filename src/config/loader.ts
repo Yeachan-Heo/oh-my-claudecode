@@ -8,7 +8,7 @@
  */
 
 import { readFileSync, existsSync } from "fs";
-import { join, dirname } from "path";
+import { isAbsolute, join, dirname } from "path";
 import type {
   AutopilotWorkflowProfileV1,
   PluginConfig,
@@ -16,10 +16,14 @@ import type {
   DelegationProvider,
   TeamRoleAssignmentSpec,
   ModelType,
+  TeamRoleProvider,
 } from "../shared/types.js";
 import {
   CANONICAL_TEAM_ROLES,
+  CLI_HOME_VARIABLE_BY_PROVIDER,
   KNOWN_AGENT_NAMES,
+  TEAM_CLI_ACCOUNT_ID,
+  TEAM_ROLE_PROVIDERS,
 } from "../shared/types.js";
 import { getConfigDir } from "../utils/paths.js";
 import { parseJsonc } from "../utils/jsonc.js";
@@ -518,7 +522,7 @@ function warnOnDeprecatedDelegationRouting(config: PluginConfig): void {
 const CANONICAL_TEAM_ROLE_SET = new Set<string>(CANONICAL_TEAM_ROLES);
 const KNOWN_AGENT_NAME_SET = new Set<string>(KNOWN_AGENT_NAMES);
 // /team CLI workers — codex/gemini/grok/cursor here are CLI integrations, NOT the deprecated MCP delegationRouting providers.
-const TEAM_ROLE_PROVIDERS = new Set(["claude", "codex", "gemini", "grok", "cursor", "antigravity"]);
+const TEAM_ROLE_PROVIDER_SET = new Set<string>(TEAM_ROLE_PROVIDERS);
 const TEAM_ROLE_TIERS = new Set(["HIGH", "MEDIUM", "LOW"]);
 // Only providers whose CLI has a verified effort flag (see model-contract.ts buildLaunchArgs).
 // Grok lists its CLI-wide levels; each grok model accepts a subset and grok rejects the rest at launch.
@@ -529,21 +533,85 @@ const REASONING_EFFORT_BY_PROVIDER: Record<string, Set<string>> = {
   grok: new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
 };
 
+const TEAM_ACCOUNT_FIELDS = new Set(["id", "type", "key"]);
+
+/** Validates `team.accounts` (CLI accounts) and returns their ids. */
+function validateTeamAccounts(accounts: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (accounts === undefined) return ids;
+  if (!Array.isArray(accounts)) {
+    throw new Error(`[OMC] team.accounts: must be an array, got ${typeof accounts}`);
+  }
+  accounts.forEach((entry: unknown, index: number) => {
+    const at = `team.accounts.${index}`;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`[OMC] ${at}: must be an object`);
+    }
+    const account = entry as Record<string, unknown>;
+    for (const key of Object.keys(account)) {
+      if (!TEAM_ACCOUNT_FIELDS.has(key)) {
+        throw new Error(`[OMC] ${at}.${key}: field is not allowed (allowed: id, type, key)`);
+      }
+    }
+    if (typeof account.id !== "string" || !TEAM_CLI_ACCOUNT_ID.test(account.id)) {
+      throw new Error(`[OMC] ${at}.id: must be an id of 1 to 64 letters, digits, _ or -`);
+    }
+    if (ids.has(account.id)) {
+      throw new Error(`[OMC] ${at}.id: duplicate account "${account.id}"`);
+    }
+    ids.add(account.id);
+    if (account.type !== "cli") {
+      throw new Error(`[OMC] ${at}.type: must be "cli"`);
+    }
+    const key = account.key as Record<string, unknown> | undefined;
+    if (!key || typeof key !== "object" || Array.isArray(key) || Object.keys(key).length !== 1 || !("dir" in key)) {
+      throw new Error(`[OMC] ${at}.key: must be an object with exactly the field dir`);
+    }
+    if (typeof key.dir !== "string" || !isAbsolute(key.dir)) {
+      throw new Error(`[OMC] ${at}.key.dir: must be an absolute path`);
+    }
+  });
+  return ids;
+}
+
+// A `team` map keyed by provider (providerBilling, providerMinVersions): every key is a known provider and every value passes `check`.
+function validateTeamProviderMap(
+  team: Record<string, unknown>,
+  key: string,
+  check: (value: unknown) => boolean,
+  expected: string,
+): void {
+  const map = team[key];
+  if (map === undefined) return;
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    throw new Error(`[OMC] team.${key}: must be an object keyed by provider`);
+  }
+  for (const [provider, value] of Object.entries(map as Record<string, unknown>)) {
+    if (!TEAM_ROLE_PROVIDER_SET.has(provider)) {
+      throw new Error(`[OMC] team.${key}: unknown provider "${provider}". Allowed: ${TEAM_ROLE_PROVIDERS.join(", ")}`);
+    }
+    if (!check(value)) {
+      throw new Error(`[OMC] team.${key}.${provider}: must be ${expected}, got ${JSON.stringify(value)}`);
+    }
+  }
+}
+
 export function validateTeamConfig(config: PluginConfig): void {
   const team = (config as Record<string, unknown>).team as
     | Record<string, unknown>
     | undefined;
   if (!team || typeof team !== "object") return;
+  const accountIds = validateTeamAccounts(team.accounts);
 
   const ops = team.ops as Record<string, unknown> | undefined;
   if (ops && typeof ops === "object") {
     if (ops.defaultAgentType !== undefined) {
       if (
         typeof ops.defaultAgentType !== "string" ||
-        !TEAM_ROLE_PROVIDERS.has(ops.defaultAgentType)
+        !TEAM_ROLE_PROVIDER_SET.has(ops.defaultAgentType)
       ) {
         throw new Error(
-          `[OMC] team.ops.defaultAgentType: invalid value "${String(ops.defaultAgentType)}". Allowed: ${[...TEAM_ROLE_PROVIDERS].join(", ")}`,
+          `[OMC] team.ops.defaultAgentType: invalid value "${String(ops.defaultAgentType)}". Allowed: ${TEAM_ROLE_PROVIDERS.join(", ")}`,
         );
       }
     }
@@ -564,6 +632,14 @@ export function validateTeamConfig(config: PluginConfig): void {
       }
     }
   }
+
+  validateTeamProviderMap(team, "providerBilling", (value) => value === "included" || value === "paid", "included or paid");
+  validateTeamProviderMap(
+    team,
+    "providerMinVersions",
+    (value) => typeof value === "string" && /^\d+\.\d+\.\d+$/.test(value),
+    "an x.y.z version string",
+  );
 
   const roleRouting = team.roleRouting as Record<string, unknown> | undefined;
   if (!roleRouting || typeof roleRouting !== "object") return;
@@ -603,9 +679,9 @@ export function validateTeamConfig(config: PluginConfig): void {
     const provider = (spec.provider ?? "claude") as string;
 
     if (spec.provider !== undefined) {
-      if (typeof spec.provider !== "string" || !TEAM_ROLE_PROVIDERS.has(spec.provider)) {
+      if (typeof spec.provider !== "string" || !TEAM_ROLE_PROVIDER_SET.has(spec.provider)) {
         throw new Error(
-          `[OMC] team.roleRouting.${rawRoleKey}.provider: invalid value "${String(spec.provider)}". Allowed: ${[...TEAM_ROLE_PROVIDERS].join(", ")}`,
+          `[OMC] team.roleRouting.${rawRoleKey}.provider: invalid value "${String(spec.provider)}". Allowed: ${TEAM_ROLE_PROVIDERS.join(", ")}`,
         );
       }
     }
@@ -614,6 +690,19 @@ export function validateTeamConfig(config: PluginConfig): void {
       throw new Error(
         `[OMC] team.roleRouting.${rawRoleKey}.model: must be a tier name (HIGH|MEDIUM|LOW) or a non-empty model ID string`,
       );
+    }
+
+    if (spec.account !== undefined) {
+      if (CLI_HOME_VARIABLE_BY_PROVIDER[provider as TeamRoleProvider] === undefined) {
+        throw new Error(
+          `[OMC] team.roleRouting.${rawRoleKey}.account: provider "${provider}" has no CLI home variable. Allowed providers: ${Object.keys(CLI_HOME_VARIABLE_BY_PROVIDER).join(", ")}`,
+        );
+      }
+      if (typeof spec.account !== "string" || !accountIds.has(spec.account)) {
+        throw new Error(
+          `[OMC] team.roleRouting.${rawRoleKey}.account: unknown account "${String(spec.account)}". Define it in team.accounts`,
+        );
+      }
     }
 
     if (spec.agent !== undefined) {
@@ -866,6 +955,17 @@ function applyModelProfile(config: PluginConfig, envName: string | undefined): P
   return deepMerge(config, pickModelProfileOverlay(profile));
 }
 
+/**
+ * `team.accounts` names credential directories that become a worker's CODEX_HOME. The project file is part of the
+ * repository, so only the user config may define accounts.
+ */
+function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
+  const team = (projectConfig as Record<string, unknown>).team;
+  if (team && typeof team === "object" && (team as Record<string, unknown>).accounts !== undefined) {
+    throw new Error("[OMC] project team.accounts: not allowed in .claude/omc.jsonc; define CLI accounts in the user config");
+  }
+}
+
 export function loadConfig(workingDirectory?: string): PluginConfig {
   const paths = getConfigPaths(workingDirectory);
 
@@ -883,6 +983,7 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   const projectConfig = loadJsoncFile(paths.project);
   if (projectConfig) {
     validateAutopilotWorkflows(projectConfig, "project");
+    rejectProjectTeamAccounts(projectConfig);
     config = deepMerge(config, projectConfig);
   }
 
