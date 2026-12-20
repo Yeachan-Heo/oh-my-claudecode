@@ -703,4 +703,23 @@ describe("reply-listener", () => {
       expect(backoffMs).toBe(6000);
     });
   });
+
+  describe("Startup failures", () => {
+    it("clears failures saved by the previous run before this start records its own", () => {
+      const fs = require("fs");
+      const path = require("path");
+      const source: string = fs.readFileSync(
+        path.join(__dirname, "..", "reply-listener.ts"),
+        "utf-8",
+      );
+      // The state file survives restarts, so a platform that failed in an earlier run must not count against this one
+      const pollLoopStart = source.indexOf("async function pollLoop(");
+      const loaded = source.indexOf("state.isRunning = true;", pollLoopStart);
+      const reset = source.indexOf("state.startupFailures = [];", pollLoopStart);
+      const firstRecord = source.indexOf("noteStartupFailure(state", pollLoopStart);
+      expect(pollLoopStart).toBeGreaterThan(-1);
+      expect(reset).toBeGreaterThan(loaded);
+      expect(reset).toBeLessThan(firstRecord);
+    });
+  });
 });
