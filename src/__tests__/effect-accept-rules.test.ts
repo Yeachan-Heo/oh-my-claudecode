@@ -2,7 +2,7 @@
  * parseEffectAcceptRules: a rules file is loaded whole or refused whole, and every refusal names the rule it failed on.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -117,7 +117,10 @@ describe('effect acceptance rules file writes', () => {
     ['MultiEdit', { file_path: '/repo/.omc/effect-accept.json' }],
     ['NotebookEdit', { notebook_path: '/repo/.omc/effect-accept.json' }],
     ['Write', { path: '/repo/.omc/effect-accept.json' }],
+    ['Write', { file_path: '/repo/.omc/EFFECT-ACCEPT.JSON' }],
+    ['Edit', { file_path: '/repo/.omc/Effect-Accept.Json' }],
     ['Bash', { command: 'echo [] > .omc/effect-accept.json' }],
+    ['Bash', { command: 'echo [] > .omc/EFFECT-ACCEPT.JSON' }],
     ['PowerShell', { command: 'Set-Content .omc/effect-accept.json' }],
   ])('counts a %s call that writes the rules file', (tool, input) => {
     expect(isEffectRulesWrite(tool, input)).toBe(true);
@@ -127,6 +130,7 @@ describe('effect acceptance rules file writes', () => {
     expect(isEffectRulesWrite('Write', { file_path: '/repo/src/index.ts' })).toBe(false);
     expect(isEffectRulesWrite('Write', { file_path: '/repo/effect-accept.json/x.ts' })).toBe(false);
     expect(isEffectRulesWrite('Read', { file_path: '/repo/.omc/effect-accept.json' })).toBe(false);
+    expect(isEffectRulesWrite('Write', { file_path: '/repo/effect-accept.json.bak' })).toBe(false);
     expect(isEffectRulesWrite('Bash', { command: 'npm test' })).toBe(false);
     expect(isEffectRulesWrite('Write', null)).toBe(false);
     expect(isEffectRulesWrite('Bash', null)).toBe(false);
@@ -166,6 +170,23 @@ describe('effect acceptance rules loading', () => {
     mkdirSync(path);
     expect(loadEffectAcceptRules(path)).toStrictEqual({ rules: [], error: 'unreadable' });
   });
+
+  // An unsearchable parent makes the lookup fail with EACCES: that is not an absent file, so the policy must not be
+  // silently disabled. root ignores the mode bits, and Windows has no comparable check.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'reports a rules file under an inaccessible parent as unreadable',
+    () => {
+      const locked = join(dir, 'locked');
+      mkdirSync(locked);
+      writeFileSync(join(locked, 'effect-accept.json'), JSON.stringify([rule]));
+      chmodSync(locked, 0o000);
+      try {
+        expect(loadEffectAcceptRules(join(locked, 'effect-accept.json'))).toStrictEqual({ rules: [], error: 'unreadable' });
+      } finally {
+        chmodSync(locked, 0o700);
+      }
+    },
+  );
 
   it('loads a valid file and refuses an invalid one whole', () => {
     const good = join(dir, 'good.json');
