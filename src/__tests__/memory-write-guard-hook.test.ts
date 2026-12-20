@@ -3,7 +3,7 @@ import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { join } from 'path';
 
 import { getOmcRoot } from '../lib/worktree-paths.js';
 

@@ -2,8 +2,10 @@
  * The memory blacklist (OMC_MEMORY_GUARD=1): patterns that no memory write may contain.
  *
  * Entries live in .omc/memory/blacklist.json. A substring entry matches without regard to case;
- * a regex entry is compiled case-insensitively and must pass safe-regex, so a pattern that can run
- * in exponential time is refused when it is added and again when it is checked.
+ * a regex entry is compiled case-insensitively and must pass safe-regex when it is added and again
+ * when it is checked. safe-regex is a heuristic: it refuses nested repetition and too many
+ * quantifiers, but some overlapping alternations under a repetition (for example (a|aa)+$) pass it,
+ * so a regex entry can still run slowly. The pattern length is capped at MAX_REGEX_LENGTH.
  */
 
 import { createHash } from 'crypto';
@@ -36,7 +38,14 @@ function blacklistPath(root: string): string {
 export function readBlacklist(root: string): BlacklistEntry[] {
   const path = blacklistPath(root);
   if (!existsSync(path)) return [];
-  return JSON.parse(readFileSync(path, 'utf-8')) as BlacklistEntry[];
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf-8'));
+  } catch {
+    parsed = null;
+  }
+  if (!Array.isArray(parsed)) throw new Error(`${path} is not a JSON array of blacklist entries; repair or remove the file`);
+  return parsed as BlacklistEntry[];
 }
 
 function writeBlacklist(root: string, entries: BlacklistEntry[]): void {
@@ -110,6 +119,12 @@ export function removeBlacklistEntry(root: string, id: string): boolean {
 export function assertNotBlacklisted(root: string, texts: string[]): void {
   if (!memoryGuardEnabled()) return;
   for (const entry of readBlacklist(root)) {
-    if (texts.some(text => blacklistMatches(entry, text))) throw new Error(`BLACKLISTED:${entry.id}`);
+    let matched = false;
+    try {
+      matched = texts.some(text => blacklistMatches(entry, text));
+    } catch (error) {
+      throw new Error(`blacklist entry ${entry.id} cannot be checked: ${(error as Error).message}; repair or remove it`);
+    }
+    if (matched) throw new Error(`BLACKLISTED:${entry.id}`);
   }
 }

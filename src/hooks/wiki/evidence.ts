@@ -3,13 +3,17 @@
  *
  * A file descriptor stores the sha256 of the file. A read compares it with the file as it is now, so a changed
  * file shows as drift. A file of up to 1 MiB is also copied to evidence/files/<id>/, so the bytes that were
- * checked stay on disk. Only file evidence is hashed: no text is extracted from it, and no OCR is run.
+ * checked stay on disk, except a file with a secret-looking name (.env, *.pem, *.key, credentials, ...) and any
+ * file whose privacyTier is private: those are hashed but not copied. Only file evidence is hashed: no text is
+ * extracted from it, and no OCR is run. The lines and quote of a descriptor are free text, stored as given:
+ * they are not checked against the file, and the drift check hashes the whole file.
  */
 
-import { randomUUID } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'fs';
+import { createHash, randomUUID } from 'crypto';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync } from 'fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { CLAIM_ID_PATTERN, type ClaimConfidence } from './claims.js';
 import { sha256Hex } from './history.js';
 import { getWikiDir, withWikiLock } from './storage.js';
@@ -106,6 +110,24 @@ function copyInsideEvidence(id: string, copied: string | undefined): boolean {
   return name !== '' && name !== '.' && name !== '..' && !/[\\/]/.test(name);
 }
 
+/** Names that look like credentials: such a file is hashed but never copied into the wiki. */
+const SECRET_FILE_NAME = /^\.env(\..*)?$|secret|credential|\.(pem|key|p12|pfx)$|^id_(rsa|ed25519|ecdsa)$/i;
+
+/** sha256 of a file, read in chunks so the whole file is not held in memory. */
+function hashFileSync(abs: string): string {
+  const hash = createHash('sha256');
+  const fd = openSync(abs, 'r');
+  try {
+    const chunk = Buffer.alloc(64 * 1024);
+    for (let n = readSync(fd, chunk, 0, chunk.length, null); n > 0; n = readSync(fd, chunk, 0, chunk.length, null)) {
+      hash.update(chunk.subarray(0, n));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
 function writeDescriptorUnsafe(root: string, descriptor: EvidenceDescriptor): void {
   mkdirSync(evidenceDir(root), { recursive: true });
   atomicWriteFileSync(descriptorPath(root, descriptor.id), `${JSON.stringify(descriptor, null, 2)}\n`);
@@ -114,6 +136,8 @@ function writeDescriptorUnsafe(root: string, descriptor: EvidenceDescriptor): vo
 /** Attach a piece of evidence. A file is hashed and, up to MAX_COPY_BYTES, copied. */
 export function attachEvidence(root: string, input: EvidenceAttachInput): EvidenceDescriptor {
   return withWikiLock(root, () => {
+    // The quote and the reference are stored text: with the guard on, a blacklisted one is refused.
+    assertNotBlacklisted(root, [input.quote, input.ref].filter((text): text is string => typeof text === 'string'));
     const id = `ev-${randomUUID()}`;
     const descriptor: EvidenceDescriptor = {
       id,
@@ -129,13 +153,17 @@ export function attachEvidence(root: string, input: EvidenceAttachInput): Eviden
 
     if (input.kind === 'file') {
       const abs = projectFile(root, input.path);
-      const bytes = readFileSync(abs);
+      const name = basename(abs);
       descriptor.path = input.path;
-      descriptor.sha256 = sha256Hex(bytes);
-      if (bytes.length <= MAX_COPY_BYTES) {
-        const name = basename(abs);
-        atomicWriteFileSync(join(evidenceDir(root), FILES_DIR, id, name), bytes);
-        descriptor.copied = `${FILES_DIR}/${id}/${name}`;
+      if (statSync(abs).size <= MAX_COPY_BYTES) {
+        const bytes = readFileSync(abs);
+        descriptor.sha256 = sha256Hex(bytes);
+        if (descriptor.privacyTier !== 'private' && !SECRET_FILE_NAME.test(name)) {
+          atomicWriteFileSync(join(evidenceDir(root), FILES_DIR, id, name), bytes);
+          descriptor.copied = `${FILES_DIR}/${id}/${name}`;
+        }
+      } else {
+        descriptor.sha256 = hashFileSync(abs);
       }
     } else {
       if (!input.ref) throw new Error(`${input.kind} evidence needs ref`);
@@ -178,13 +206,14 @@ export function evidenceState(root: string, descriptor: EvidenceDescriptor): Evi
   if (descriptor.kind !== 'file' || descriptor.path === undefined || descriptor.sha256 === undefined) {
     return { state: 'not-hashed' };
   }
-  let abs: string;
+  // A file that is gone, is no longer a regular file inside the project, or cannot be read counts as missing.
+  let hash: string;
   try {
-    abs = projectFile(root, descriptor.path);
+    hash = hashFileSync(projectFile(root, descriptor.path));
   } catch {
     return { state: 'missing' };
   }
-  return { state: sha256Hex(readFileSync(abs)) === descriptor.sha256 ? 'ok' : 'drift' };
+  return { state: hash === descriptor.sha256 ? 'ok' : 'drift' };
 }
 
 /**

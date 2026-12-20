@@ -96,6 +96,22 @@ function hasTimeArgs(args: WikiTimeArgs): boolean {
 // wiki_ingest
 // ============================================================================
 
+/**
+ * Settle the guard decision of a page that is already stored. A failure is reported in the reply, and the page stays written.
+ */
+async function settleAfterWrite(
+  root: string,
+  filename: string,
+  decision: Awaited<ReturnType<typeof judgeMemoryWrite>>,
+): Promise<string> {
+  try {
+    await settleWikiWrite(root, filename, decision);
+    return '';
+  } catch (error) {
+    return `\nMemory guard: could not settle, ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
 export const wikiIngestTool: ToolDefinition<{
   title: z.ZodString;
   content: z.ZodString;
@@ -148,12 +164,12 @@ export const wikiIngestTool: ToolDefinition<{
         relations: args.relations,
         aliases: args.aliases,
       });
-      await settleWikiWrite(root, result.created[0] ?? result.updated[0], decision);
+      const settleNote = await settleAfterWrite(root, result.created[0] ?? result.updated[0], decision);
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}${guardLine(decision)}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -511,12 +527,12 @@ export const wikiAddTool: ToolDefinition<{
         category: (args.category || 'reference') as WikiCategory,
         aliases: args.aliases,
       });
-      await settleWikiWrite(root, result.created[0], decision);
+      const settleNote = await settleAfterWrite(root, result.created[0], decision);
 
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki page created: ${result.created[0]}\nPath: .omc/wiki/${result.created[0]}${guardLine(decision)}`,
+          text: `Wiki page created: ${result.created[0]}\nPath: .omc/wiki/${result.created[0]}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {

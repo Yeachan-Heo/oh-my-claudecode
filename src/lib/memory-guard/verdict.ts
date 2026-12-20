@@ -43,7 +43,9 @@ const DUPLICATE_COVERAGE = 0.9;
 /** Similarity of the words that are not numbers, needed for a conflict. */
 const CONFLICT_SIMILARITY = 0.6;
 /** Words whose change alters the meaning even when the rest of the sentence is the same. */
-const VALUE_WORDS = new Set(['on', 'off', 'true', 'false', 'tak', 'nie', 'not', 'never', 'nigdy', 'no']);
+// Words whose change flips a value. Prepositions and interjections are left out ('on', 'no', 'tak'): a change of
+// preposition is a rephrasing, not a new value.
+const VALUE_WORDS = new Set(['off', 'true', 'false', 'nie', 'not', 'never', 'nigdy']);
 
 /** The distinct words of a text: letters, digits, underscores, dots, slashes and dashes, lowercased. Paths and versions stay whole. */
 export function guardTokens(text: string): Set<string> {

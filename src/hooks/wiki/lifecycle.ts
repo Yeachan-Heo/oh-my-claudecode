@@ -326,6 +326,16 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
   if (target.undoneBy) throw new Error(`${targetId} was already undone by ${target.undoneBy}`);
 
   const wikiDir = getWikiDir(root);
+  // Preflight: a blacklisted text among the restored bytes refuses the undo before any effect is applied.
+  for (const effect of target.effects) {
+    if (effect.kind === 'archive') {
+      const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
+      if (existsSync(archived)) assertNotBlacklisted(root, [readFileSync(archived, 'utf-8')]);
+    } else if (effect.kind !== 'create') {
+      const bytes = readSnapshotBytes(wikiDir, effect.filename, effect.revisionBefore);
+      if (bytes) assertNotBlacklisted(root, [bytes.toString('utf-8')]);
+    }
+  }
   for (const effect of [...target.effects].reverse()) {
     if (effect.kind === 'archive') {
       const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
@@ -334,7 +344,6 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
         throw new Error(`${effect.filename} in the archive changed since ${targetId}; undo refused`);
       }
       if (existsSync(restored)) throw new Error(`a page named ${effect.filename} exists; undo refused`);
-      assertNotBlacklisted(root, [readFileSync(archived, 'utf-8')]);
       renameSync(archived, restored);
       continue;
     }
@@ -349,7 +358,6 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
     }
     const bytes = readSnapshotBytes(wikiDir, effect.filename, effect.revisionBefore);
     if (!bytes) throw new Error(`stored version ${effect.revisionBefore} of ${effect.filename} is gone; undo refused`);
-    assertNotBlacklisted(root, [bytes.toString('utf-8')]);
     atomicWriteFileSync(current, bytes);
     removeSnapshotUnsafe(wikiDir, effect.filename, effect.revisionBefore);
   }

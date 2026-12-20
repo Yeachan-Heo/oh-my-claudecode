@@ -161,6 +161,8 @@ export function settleMemoryWrite(
 /**
  * Judge the notes and directives of `next` that are new or changed against `previous` (project memory
  * written as a whole). Each one is settled in `next`, which the caller saves.
+ * Every refusal happens before any settlement: the changed items are all judged first, then settled, so a
+ * refused write leaves the wiki pages and the memory as they were.
  */
 export async function settleChangedMemoryItems(
   root: string,
@@ -168,17 +170,22 @@ export async function settleChangedMemoryItems(
   next: ProjectMemory,
 ): Promise<GuardDecision[]> {
   if (!memoryGuardEnabled()) return [];
-  // An item is unchanged only when the same id and text were stored before. Each item is judged as itself, so two
-  // items with one id (a caller-supplied timestamp) cannot stand in for each other: such a write is refused.
+  // An item is unchanged only when the same id and text were stored before.
   const before = new Set(previous ? memoryItemsOf(previous).map(({ id, item }) => `${id}\n${JSON.stringify(item)}`) : []);
-  const items = memoryItemsOf(next);
+  const changed = memoryItemsOf(next).filter(({ id, item }) => !before.has(`${id}\n${JSON.stringify(item)}`));
+  // Two changed items with one id (a caller-supplied timestamp) cannot be told apart later: such a write is refused.
+  // An unchanged item that already shares an id is left alone, so a store that holds one can still change its other items.
+  const changedPerId = new Map<string, number>();
+  for (const { id } of changed) changedPerId.set(id, (changedPerId.get(id) ?? 0) + 1);
+  const clash = [...changedPerId].find(([, count]) => count > 1);
+  if (clash) throw new Error(`two notes or directives share the id ${clash[0]}; give each one its own timestamp`);
+
+  const judged: Array<{ id: string; decision: GuardDecision | null }> = [];
+  for (const { id, item } of changed) {
+    judged.push({ id, decision: await judgeMemoryWrite(root, inputOf(item), next, id) });
+  }
   const decisions: GuardDecision[] = [];
-  for (const { id, item } of items) {
-    if (before.has(`${id}\n${JSON.stringify(item)}`)) continue;
-    if (items.filter(other => other.id === id).length > 1) {
-      throw new Error(`two notes or directives share the id ${id}; give each one its own timestamp`);
-    }
-    const decision = await judgeMemoryWrite(root, inputOf(item), next, id);
+  for (const { id, decision } of judged) {
     settleMemoryWrite(root, next, id, decision);
     if (decision) decisions.push(decision);
   }
