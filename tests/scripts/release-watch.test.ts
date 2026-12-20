@@ -74,6 +74,8 @@ interface FakeGh {
   tagRefError?: string;
   // The answer of `gh api repos/<owner>/<repo>/git/tags/<sha>`, read for an annotated tag.
   tagObject?: string;
+  // Per-sha answers for an annotated tag chain; falls back to tagObject.
+  tagObjects?: Record<string, string>;
 }
 
 function fakeGh(opts: FakeGh): void {
@@ -86,6 +88,11 @@ function fakeGh(opts: FakeGh): void {
   const tagRef = opts.tagRefError
     ? `printf '%s\\n' ${quote(opts.tagRefError)} >&2\nexit 1`
     : `printf '%s' ${quote(opts.tagRef ?? JSON.stringify({ object: { type: 'commit', sha: SHA } }))}`;
+  const tagObject = opts.tagObjects
+    ? `sha="\${2##*/}"; case "$sha" in ${Object.entries(opts.tagObjects)
+        .map(([sha, body]) => `${sha}) printf '%s' ${quote(body)} ;;`)
+        .join(' ')} *) printf '%s' ${quote(opts.tagObject ?? '{}')} ;; esac`
+    : `printf '%s' ${quote(opts.tagObject ?? '{}')}`;
   fakeBin('gh', [
     `printf '%s\\n' "$*" >> ${quote(join(work, 'gh.log'))}`,
     'if [ "$1" = "api" ] && [ "$2" = "--paginate" ]; then',
@@ -97,7 +104,7 @@ function fakeGh(opts: FakeGh): void {
     'elif [ "$1" = "api" ]; then',
     '  case "$2" in',
     `    repos/*/git/ref/tags/*) ${tagRef} ;;`,
-    `    repos/*/git/tags/*) printf '%s' ${quote(opts.tagObject ?? '{}')} ;;`,
+    `    repos/*/git/tags/*) ${tagObject} ;;`,
     '    *) echo "unexpected gh $*" >&2; exit 9 ;;',
     '  esac',
     'else',
@@ -236,6 +243,22 @@ describe('start', () => {
     expect(runScript(['start', '--repo', 'o/r', '--tag', TAG, '--probe-json', '"not-an-array"']).status).toBe(2);
     expect(runScript(['start', '--repo', 'o/r', '--tag', TAG, '--bogus']).status).toBe(2);
     expect(existsSync(statePathOf(TAG))).toBe(false);
+  });
+
+  it('peels an annotated tag chain to its commit', () => {
+    const outerTag = 'c'.repeat(40);
+    const innerTag = 'd'.repeat(40);
+    fakeGh({
+      tagRef: JSON.stringify({ object: { type: 'tag', sha: outerTag } }),
+      tagObjects: {
+        [outerTag]: JSON.stringify({ object: { type: 'tag', sha: innerTag } }),
+        [innerTag]: JSON.stringify({ object: { type: 'commit', sha: SHA } }),
+      },
+    });
+
+    const r = runScript(['start', '--repo', 'o/r', '--tag', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8'))).toMatchObject({ commit: SHA });
   });
 
   it('pins the commit the tag resolves to, and writes under the OMC state root, not the working directory', () => {

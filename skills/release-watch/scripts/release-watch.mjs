@@ -406,13 +406,20 @@ async function run(file, args, options = {}) {
  * moved on the remote is seen from any checkout. An annotated tag is peeled to its commit. start pins the result, so a
  * tag that does not resolve is refused rather than pinned to nothing.
  */
+const MAX_TAG_CHAIN_DEPTH = 10;
+
 async function resolveTagCommit(repo, tag) {
   try {
     const ref = JSON.parse(await run('gh', ['api', `repos/${repo}/git/ref/tags/${tag}`]));
-    let { type, sha } = ref.object;
-    if (type === 'tag') ({ type, sha } = JSON.parse(await run('gh', ['api', `repos/${repo}/git/tags/${sha}`])).object);
-    if (type === 'commit' && /^[0-9a-f]{40}$/.test(sha)) return sha;
-    throw new Error(`it points to a ${type}, not a commit`);
+    let object = ref.object;
+    for (let depth = 0; object?.type === 'tag'; depth += 1) {
+      if (depth >= MAX_TAG_CHAIN_DEPTH) {
+        throw new Error(`it exceeds ${MAX_TAG_CHAIN_DEPTH} annotated tag layers`);
+      }
+      object = JSON.parse(await run('gh', ['api', `repos/${repo}/git/tags/${object.sha}`])).object;
+    }
+    if (object?.type === 'commit' && /^[0-9a-f]{40}$/.test(object.sha)) return object.sha;
+    throw new Error(`it points to a ${object?.type}, not a commit`);
   } catch (error) {
     throw new Error(`tag ${tag} does not resolve to a commit on ${repo}: ${reason(error)}`);
   }

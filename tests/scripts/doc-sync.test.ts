@@ -374,6 +374,35 @@ describe('doc-sync scan', () => {
     expect(result.warning).toBeUndefined();
   });
 
+  it('uses an explicit --base override and rejects an unresolved base without scan output', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(cwd, 'README.md', '# Demo\n\nCurrent version v1.0.0.\n');
+    write(cwd, 'package.json', `${JSON.stringify({ name: 'demo', version: '1.0.0' }, null, 2)}\n`);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'old base']);
+    const oldBase = git(cwd, ['rev-parse', 'HEAD']).trim();
+    write(cwd, 'package.json', `${JSON.stringify({ name: 'demo', version: '1.2.0' }, null, 2)}\n`);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'bump']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+
+    const inferred = scan(cwd) as ScanResult & { warning?: string };
+    expect(inferred.diff_stat).toBe('');
+    expect(inferred.warning).toContain('--base');
+
+    const overridden = scan(cwd, ['--base', oldBase]);
+    expect(overridden.base).toBe(oldBase);
+    expect(overridden.warning).toBeUndefined();
+    const readme = overridden.docs.find((d) => d.path === 'README.md');
+    expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.0.0', new: '1.2.0' });
+
+    const invalid = run(cwd, ['scan', '--base', 'no-such-ref']);
+    expect(invalid.status).toBe(1);
+    expect(invalid.stderr).toContain('base ref does not resolve to a commit');
+    expect(invalid.stdout).toBe('');
+  });
+
   it('exits 1 on an unknown option', () => {
     const r = run(makeRepo(), ['scan', '--bogus']);
     expect(r.status).toBe(1);
