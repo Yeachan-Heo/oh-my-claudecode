@@ -94,7 +94,10 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
         // Non-JSON payloads are treated as in-flight markers below.
       }
       if (pid !== null) {
-        if (start !== null && getProcessStartIdentitySync(pid) === start && isLiveProcess(pid)) return true;
+        if (!isLiveProcess(pid)) continue;
+        if (start === null) return true;
+        const current = getProcessStartIdentitySync(pid);
+        if (current === null || current === start) return true;
         continue;
       }
       const ageMs = Date.now() - statSync(pidFile).mtimeMs;
@@ -116,18 +119,24 @@ function isLockStale(
     const stat = statSync(lockPath);
     const ageMs = Date.now() - stat.mtimeMs;
     if (ageMs < staleLockMs) return false;
-    if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return false;
 
-    // A complete payload with a PID is judged by whether that owner is alive.
+    // Establish owner death before sampling its related children: a live owner may still publish a child.
+    let ownerPid: number | null = null;
     try {
       const raw = readFileSync(lockPath, "utf-8");
       const payload = JSON.parse(raw) as { pid?: number } | null;
-      if (payload && typeof payload.pid === "number" && payload.pid > 0) {
-        return !isLiveProcess(payload.pid);
-      }
+      if (payload && typeof payload.pid === "number" && payload.pid > 0) ownerPid = payload.pid;
     } catch {
       // Incomplete or unreadable payload -- fall through to the grace period.
     }
+
+    if (ownerPid !== null) {
+      if (isLiveProcess(ownerPid)) return false;
+      if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return false;
+      return true;
+    }
+
+    if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return false;
     return ageMs >= incompleteGraceMs;
   } catch {
     // Lock file disappeared -- not stale, just gone

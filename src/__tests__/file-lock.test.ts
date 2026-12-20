@@ -152,6 +152,16 @@ describe('file-lock', () => {
       releaseFileLockSync(handle!);
     });
 
+    it('should fall back to PID liveness when the child start identity is unavailable', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: null }));
+
+      expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+    });
+
     it.skipIf(process.platform !== 'linux')('should treat a zombie related child PID as dead', async () => {
       const lockPath = join(testDir, 'test.lock');
       const childPidFile = join(testDir, 'test.lock.child');
