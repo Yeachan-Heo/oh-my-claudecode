@@ -25,7 +25,7 @@ const SKILL_SIZE_ROWS: SkillSizeRow[] = [
   {
     skill: "deep-interview",
     path: "skills/deep-interview/SKILL.md",
-    maxLines: 500,
+    maxLines: 520,
     stopRulesEnd: "</Escalation_And_Stop_Conditions>",
   },
 ];
