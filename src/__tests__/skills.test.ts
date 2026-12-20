@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (116 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (117 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 118 entries: 116 canonical skills, one per skill directory, + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(118);
+      // 119 entries: 117 canonical skills, one per skill directory, + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(119);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -219,6 +219,7 @@ describe('Builtin Skills', () => {
         'research',
         'sdd',
         'self-improve',
+        'session-audit',
         'session-flow',
         'sharpen',
         'stacked-delivery',
@@ -987,8 +988,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 116 canonical skills, one per skill directory (computer-use, compress-file and agent-quality among them)
-      expect(names).toHaveLength(116);
+      // 117 canonical skills, one per skill directory (computer-use, compress-file, instructions-promote and agent-quality among them)
+      expect(names).toHaveLength(117);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1030,8 +1031,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; one canonical entry per skill directory, the 116 directories including computer-use and compress-file (116 canonical + 2 aliases)
-      expect(names).toHaveLength(118); // 116 canonical + 2 aliases
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; one canonical entry per skill directory, the 117 directories including computer-use, compress-file and instructions-promote (117 canonical + 2 aliases)
+      expect(names).toHaveLength(119); // 117 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
