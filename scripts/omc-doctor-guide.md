@@ -214,7 +214,8 @@ const stripCode = (text) => {
     const bodyLine = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
     const listMarker = bodyLine.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
     const column = line.length - fenceLine.length + fenceLine.indexOf(open[1]);
-    fence = { marker: open[1], container: fenceLine != line, quoteDepth: (prefix.match(/>/g) || []).length, column, listColumn: listMarker ? column - (line.length - bodyLine.length) : -1 };
+    const inherited = !listMarker && currentItem >= 0 && line.length - line.trimStart().length > currentItem;
+    fence = { marker: open[1], container: fenceLine != line || inherited, quoteDepth: (prefix.match(/>/g) || []).length, column, listColumn: inherited ? currentItem + 1 : listMarker ? column - (line.length - bodyLine.length) : -1 };
     breakBlock();
     return true;
   };
@@ -358,36 +359,26 @@ const stripCode = (text) => {
     const rawIndented = /^(?: {4}| {0,3}\t)/.test(line);
     // HTML blocks of types 1-6 interrupt a paragraph, so they are read before an open inline-code span suppresses blocks.
     if (openRaw(line)) continue;
-    const pi = !comment && line.match(/^ {0,3}<\?/);
-    if (pi) {
+    // A block that ends mid-line leaves a suffix that can open another block of its own: read it again.
+    let restClaimed = false;
+    for (;;) {
+      if (comment) break;
+      const pi = line.match(/^ {0,3}<\?/);
+      const cdata = line.match(/^ {0,3}<!\[CDATA\[/i);
+      const decl = line.match(/^ {0,3}<![A-Z]/i);
+      const opener = pi || cdata || decl;
+      if (!opener) break;
       inParagraph = false;
       code = 0;
       breakBlock();
-      const end = line.indexOf('?>', pi[0].length);
-      if (end < 0) { rawUntil = /\?>/; continue; }
-      line = line.slice(end + 2);
-      if (!line || openFence(line) || openRaw(line)) continue;
+      const term = pi ? '?>' : cdata ? ']]>' : '>';
+      const end = line.indexOf(term, opener[0].length);
+      if (end < 0) { rawUntil = pi ? /\?>/ : cdata ? /\]\]>/ : />/; restClaimed = true; break; }
+      line = line.slice(end + term.length);
+      if (!line) { restClaimed = true; break; }
+      if (openFence(line) || openRaw(line)) { restClaimed = true; break; }
     }
-    const cdata = !comment && line.match(/^ {0,3}<!\[CDATA\[/i);
-    if (cdata) {
-      inParagraph = false;
-      code = 0;
-      breakBlock();
-      const end = line.indexOf(']]>', cdata[0].length);
-      if (end < 0) { rawUntil = /\]\]>/; continue; }
-      line = line.slice(end + 3);
-      if (!line || openFence(line) || openRaw(line)) continue;
-    }
-    const decl = !comment && line.match(/^ {0,3}<![A-Z]/i);
-    if (decl) {
-      inParagraph = false;
-      code = 0;
-      breakBlock();
-      const end = line.indexOf('>', decl[0].length);
-      if (end < 0) { rawUntil = />/; continue; }
-      line = line.slice(end + 1);
-      if (!line || openFence(line) || openRaw(line)) continue;
-    }
+    if (restClaimed) continue;
     const blockTag = !comment && /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line);
     if (blockTag) { inParagraph = false; code = 0; rawBlock = true; rawBlockItem = itemMarkerIndent(line) >= 0 ? itemMarkerIndent(line) : currentItem; breakBlock(); continue; }
     if (!comment && !code) {

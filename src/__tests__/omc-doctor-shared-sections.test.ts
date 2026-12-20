@@ -653,6 +653,9 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // The host's raw-text opener accepts a newline after the tag name, so `<pre` continues on the next line.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\ntext\n<pre\n  class="example">\nopen\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A suffix after a block terminator can itself open another block, so it is read again.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\ntext\n<?xml?> <?unfinished\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         rmSync(path.join(configDir, 'CLAUDE.md'));
         // User content outside the managed block, or a companion with no block, is refused before any mutation.
         writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '# mine\n');
@@ -845,6 +848,9 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // A block-tag HTML block follows its owning item the same way.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  <div>example</div>\n- # **Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A fence opened on an item's continuation line belongs to that item and ends at a sibling.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  ~~~\n  example\n- # **Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // A heading inside a blockquote is a block boundary, so backticks on either side cannot pair across it.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '> intro `\n> # **Rules** @omc.md\n> outro `\n');
