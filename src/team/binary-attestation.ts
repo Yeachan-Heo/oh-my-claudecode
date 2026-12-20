@@ -1,6 +1,5 @@
 import { lstatSync, readlinkSync, statSync, type BigIntStats } from 'fs';
 import { dirname, isAbsolute, resolve, sep } from 'path';
-import { z } from 'zod';
 
 /**
  * Identity attestation for a resolved worker CLI binary.
@@ -204,31 +203,29 @@ export function verifyAttestation(attestation: WorkerBinaryAttestation): void {
   }
 }
 
-const chainEntrySchema = z.object({
-  path: z.string(),
-  dev: z.string(),
-  ino: z.string(),
-});
-
-const workerBinaryAttestationSchema = z.union([
-  z.object({
-    status: z.literal('attested'),
-    path: z.string(),
-    realpath: z.string(),
-    dev: z.string(),
-    ino: z.string(),
-    uid: z.number(),
-    mode: z.number(),
-    size: z.string(),
-    mtimeNs: z.string(),
-    chain: z.array(chainEntrySchema),
-  }),
-  z.object({ status: z.literal('skipped_platform') }),
-]);
-
-/** Validate a persisted attestation; the launch descriptor carries it back from the team state. */
+/**
+ * Validate a persisted attestation. Hand-written on purpose: the plugin and hook dist is loaded without node_modules
+ * (tests/integration/plugin-hud-node-modules-free.test.ts), and this module is part of that closure, so it cannot import
+ * zod like the rest of src does.
+ */
 export function isWorkerBinaryAttestation(value: unknown): value is WorkerBinaryAttestation {
-  return workerBinaryAttestationSchema.safeParse(value).success;
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Record<string, unknown>;
+  if (record.status === 'skipped_platform') return true;
+  return record.status === 'attested'
+    && typeof record.path === 'string'
+    && typeof record.realpath === 'string'
+    && typeof record.dev === 'string'
+    && typeof record.ino === 'string'
+    && typeof record.uid === 'number'
+    && typeof record.mode === 'number'
+    && typeof record.size === 'string'
+    && typeof record.mtimeNs === 'string'
+    && Array.isArray(record.chain)
+    && record.chain.every(entry => {
+      const link = entry as Record<string, unknown> | null;
+      return !!link && typeof link.path === 'string' && typeof link.dev === 'string' && typeof link.ino === 'string';
+    });
 }
 
 export function isWorkerBinaryAttestEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
