@@ -501,14 +501,78 @@ def command_word(words):
     return None
 
 
+def wrapper_option_allowed(wrapper, word):
+    """Whether an option word of a shell wrapper lets the wrapper execute its operand."""
+    if word == '--':
+        return True
+    if wrapper == 'builtin':
+        return False
+    if wrapper == 'command':
+        return re.fullmatch(r'-p+', word) is not None
+    if wrapper == 'env':
+        if word.startswith('--'):
+            return word.split('=', 1)[0] in {'--ignore-environment', '--null', '--unset', '--chdir', '--directory', '--argv0', '--debug'}
+        return len(word) > 1 and all(c in 'i0uCaPS' for c in word[1:])
+    if wrapper == 'exec':
+        return len(word) > 1 and all(c in 'cla' for c in word[1:])
+    if wrapper == 'time':
+        return re.fullmatch(r'-p+', word) is not None
+    return False
+
+
+def wrapper_option_blocks_execution(words, end):
+    """Whether an option of a wrapper in words[:end] prints help, displays something, or is invalid instead of running the command."""
+    wrapper = None
+    skip = False
+    for word in words[:end]:
+        if skip:
+            skip = False
+            continue
+        if is_operator(word):
+            continue
+        if word in SHELL_WRAPPERS:
+            wrapper = word
+            continue
+        if wrapper is None:
+            continue
+        if word == '--':
+            wrapper = None
+            continue
+        if word == '-':
+            if wrapper == 'env':
+                continue
+            return True
+        if word.startswith('-'):
+            if not wrapper_option_allowed(wrapper, word):
+                return True
+            if takes_operand(word):
+                skip = True
+            continue
+        if wrapper == 'env' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
+            continue
+        wrapper = None
+    return False
+
+
 def effective_builtin_index(words):
     """The index of the builtin that a simple command runs, through `builtin` and its options, or None."""
     index = command_word(words)
-    while index is not None and index < len(words) and words[index] == 'builtin':
+    if index is None or index >= len(words):
+        return None
+    if wrapper_option_blocks_execution(words, index):
+        return None
+    while words[index] == 'builtin':
         index += 1
-        while index < len(words) and (is_operator(words[index]) or words[index].startswith('-')):
+        if index >= len(words):
+            return None
+        if words[index] == '--':
             index += 1
-    return index if index is not None and index < len(words) else None
+            if index >= len(words):
+                return None
+            continue
+        if is_operator(words[index]) or words[index].startswith('-'):
+            return None
+    return index if index < len(words) else None
 
 
 def assignment_builtin_index(words):
@@ -1989,10 +2053,10 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         source = assigned if context is None else context
         matches = list(PARAMETER.finditer(text))
         if not matches:
-            return [text]
+            return [text], False
         if any(m.group(3) is not None or m.group(5) is not None for m in matches):
             if not expand_operators:
-                return [text]
+                return [text], False
             snapshot = {name: list(values) for name, values in source.items()}
             for m in matches:
                 name = m.group(1) or m.group(2) or m.group(5)
@@ -2002,10 +2066,11 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                     except Exception:
                         snapshot[name] = [os.environ[name]]
             try:
-                return literal_parameter_variants(text, snapshot, expand_operators)
+                return literal_parameter_variants(text, snapshot, expand_operators), False
             except ScanIncomplete:
-                return [text]
+                return [text], False
         resolved = [text]
+        truncated = False
         for m in matches:
             name = m.group(1) or m.group(2)
             values = source.get(name)
@@ -2015,16 +2080,21 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 except Exception:
                     values = [os.environ[name]]
             if not values:
-                return [text]
+                return [text], False
             token = m.group(0)
             grown = []
             for base in resolved:
                 for value in values:
-                    if len(grown) >= 32:
+                    if len(grown) >= MAX_COMMAND_PROGRAMS:
+                        truncated = True
                         break
                     grown.append(base.replace(token, value, 1))
+                if truncated:
+                    break
             resolved = grown
-        return resolved
+            if truncated:
+                break
+        return resolved, truncated
 
     path_dir_cache = {}
 
@@ -2079,8 +2149,11 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         if not text:
             return 2
         resolved_candidates = []
+        truncated = False
         for raw in literal_pieces(text):
-            for resolved in token_literal_candidates(raw, context):
+            raw_candidates, raw_truncated = token_literal_candidates(raw, context)
+            truncated = truncated or raw_truncated
+            for resolved in raw_candidates:
                 variants = [resolved]
                 if resolved != raw or '$' in raw:
                     variants.extend(resolved.split())
@@ -2136,6 +2209,8 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                                     return 0
                             except (OSError, ValueError):
                                 pass
+        if truncated:
+            return 0
         return 1 if basename_match else 2
 
     def is_output_candidate(token):
