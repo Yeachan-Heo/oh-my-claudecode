@@ -350,7 +350,7 @@ describe('appended prompt after a claude profile', () => {
     withEnv(GUARDED_ENV, () => {
       const { args } = buildValidatedWorkerLaunchDescriptor(
         'claude',
-        { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+        { teamName: 'team-a', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
         ['PROMPT'],
       );
       expect(args.slice(-4)).toEqual(['--allowedTools', 'Bash(omc team api:*)', '--', 'PROMPT']);
@@ -361,7 +361,7 @@ describe('appended prompt after a claude profile', () => {
     withEnv(GUARDED_ENV, () => {
       const { args } = buildValidatedWorkerLaunchDescriptor(
         'claude',
-        { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+        { teamName: 'team-a', workerName: 'w', cwd: '/tmp', role: 'architect', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
         ['PROMPT'],
       );
       expect(args.slice(-4)).toEqual(['--add-dir', '/s', '--', 'PROMPT']);
@@ -372,7 +372,7 @@ describe('appended prompt after a claude profile', () => {
     withEnv({ OMC_TEAM_WORKER_PERMISSIONS: undefined }, () => {
       const { args } = buildValidatedWorkerLaunchDescriptor(
         'claude',
-        { teamName: 't', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
+        { teamName: 'team-a', workerName: 'w', cwd: '/tmp', role: 'executor', stateRoot: '/s', resolvedBinaryPath: '/usr/bin/claude' },
         ['PROMPT'],
       );
       expect(args.slice(-1)).toEqual(['PROMPT']);
