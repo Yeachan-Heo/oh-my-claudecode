@@ -50,6 +50,8 @@ const TOUCHED_ENV = [
   'FAKE_GH_COMMENT_BODY',
   'FAKE_GH_HANG',
   'FAKE_GH_PID_FILE',
+  'FAKE_GH_TOKEN_FILE',
+  'FAKE_GH_REPORT_TOKEN',
 ] as const;
 const savedEnv = new Map<string, string | undefined>(TOUCHED_ENV.map((name) => [name, process.env[name]]));
 
@@ -68,9 +70,12 @@ if (process.env.FAKE_GH_HANG === mode) {
   if (args.includes('--no-refresh')) fail('gh: unknown flag: --no-refresh');
   if (args.length !== 4 || args[2] !== '--hostname') fail('gh: unexpected auth token arguments');
   if (process.env.FAKE_GH_AUTH_FAIL === '1') fail('gh: no active token');
-  const token = args[3] === 'github.com'
+  const fileToken = process.env.FAKE_GH_TOKEN_FILE && fs.existsSync(process.env.FAKE_GH_TOKEN_FILE)
+    ? fs.readFileSync(process.env.FAKE_GH_TOKEN_FILE, 'utf8').trim()
+    : '';
+  const token = fileToken || (args[3] === 'github.com'
     ? (process.env.FAKE_GH_TOKEN || 'keyring-token-one')
-    : (process.env.FAKE_GH_GHE_TOKEN || 'ghe-keyring-one');
+    : (process.env.FAKE_GH_GHE_TOKEN || 'ghe-keyring-one'));
   process.stdout.write(token + '\\n');
 } else if (args[0] === 'repo' && args[1] === 'view') {
   if (!fs.existsSync('repo.txt')) fail('gh: no default repository for this directory');
@@ -80,11 +85,27 @@ if (process.env.FAKE_GH_HANG === mode) {
 } else if (args[0] === 'issue' && args[1] === 'view') {
   const size = Number(process.env.FAKE_GH_BODY_BYTES || 0);
   const body = process.env.FAKE_GH_ISSUE_BODY || (size > 0 ? 'x'.repeat(size) : 'issue body');
-  // Like gh, --comments renders only the comment blocks rather than the base view.
-  const output = args.includes('--comments') ? 'issue comment\\n' : ('Issue ' + args[2] + '\\n' + body + '\\n');
+  const render = () => {
+    if (args.includes('--comments')) return 'issue comment\\n';
+    let content = body;
+    if (process.env.FAKE_GH_REPORT_TOKEN === '1') {
+      const repoArg = args[args.indexOf('--repo') + 1] || '';
+      const parts = repoArg.split('/');
+      const host = parts.length === 3 ? parts[0] : 'github.com';
+      const isPublicHost = host === 'github.com' || host.endsWith('.github.com') || host === 'github.localhost' || host.endsWith('.github.localhost') || host.endsWith('.ghe.com');
+      const envToken = isPublicHost
+        ? (process.env.GH_TOKEN || process.env.GITHUB_TOKEN)
+        : (process.env.GH_ENTERPRISE_TOKEN || process.env.GITHUB_ENTERPRISE_TOKEN);
+      const fileToken = process.env.FAKE_GH_TOKEN_FILE && fs.existsSync(process.env.FAKE_GH_TOKEN_FILE)
+        ? fs.readFileSync(process.env.FAKE_GH_TOKEN_FILE, 'utf8').trim()
+        : '';
+      content = 'token=' + (envToken || fileToken || 'none');
+    }
+    return 'Issue ' + args[2] + '\\n' + content + '\\n';
+  };
   const delay = Number(process.env.FAKE_GH_ISSUE_DELAY_MS || 0);
-  if (delay > 0) setTimeout(() => process.stdout.write(output), delay);
-  else process.stdout.write(output);
+  if (delay > 0) setTimeout(() => process.stdout.write(render()), delay);
+  else process.stdout.write(render());
 } else if (args[0] === 'pr' && args[1] === 'view') {
   process.stdout.write(args.includes('--comments') ? 'pr comment\\n' : ('PR ' + args[2] + '\\npr body\\n'));
 } else if (args[0] === 'pr' && args[1] === 'diff') {
@@ -165,6 +186,8 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       'FAKE_GH_COMMENT_BODY',
       'FAKE_GH_HANG',
       'FAKE_GH_PID_FILE',
+      'FAKE_GH_TOKEN_FILE',
+      'FAKE_GH_REPORT_TOKEN',
     ]) {
       delete process.env[name];
     }
@@ -386,6 +409,47 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       expect(callsOf('issue')).toHaveLength(2);
     },
   );
+
+  it('decodes YAML escapes in hosts.yml host keys before choosing credentials', async () => {
+    writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), '"github\\u002ecom":\n  user: public\n');
+    process.env.GH_TOKEN = 'public-token-one';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
+    const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_TOKEN = 'public-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+  });
+
+  it('keeps a live view and reports stderr when the cache directory cannot be created', async () => {
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mkdirSync(join(root, 'plugin-data'), { recursive: true });
+    writeFileSync(join(root, 'plugin-data', 'github-cache'), 'not a directory');
+    const first = await tool.handler(issue1);
+    expect(firstLine(first)).toBe('Fetched live');
+    expect(textOf(first)).toContain('Issue 1');
+    expect(stderr).toHaveBeenCalledWith(expect.stringMatching(/the view was not stored/));
+    const second = await tool.handler(issue1);
+    expect(firstLine(second)).toBe('Fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
+  });
+
+  it.each(['github.com/a/b', 'ghe.example.com/a/b'])('binds fetch subprocesses to the fingerprinted credential for %s', async (repo) => {
+    delete process.env.GH_TOKEN;
+    const tokenFile = join(root, 'keyring-token');
+    writeFileSync(tokenFile, 'alpha');
+    process.env.FAKE_GH_TOKEN_FILE = tokenFile;
+    process.env.FAKE_GH_REPORT_TOKEN = '1';
+    process.env.FAKE_GH_ISSUE_DELAY_MS = '200';
+    const pending = tool.handler({ kind: 'issue', number: 1, repo });
+    await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(1), { timeout: 2_000 });
+    writeFileSync(tokenFile, 'beta');
+    const result = await pending;
+    expect(textOf(result)).toContain('token=alpha');
+    expect(textOf(result)).not.toContain('token=beta');
+  });
 
   it('disables the cache when hosts.yml is unsupported flow-style YAML', async () => {
     writeFileSync(

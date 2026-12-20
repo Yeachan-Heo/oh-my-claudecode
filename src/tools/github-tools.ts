@@ -8,7 +8,13 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { z } from 'zod';
-import { formatFreshnessNote, getGithubView, normalizeGhHost, type ViewKind } from '../lib/github-view-cache.js';
+import {
+  formatFreshnessNote,
+  getGithubView,
+  normalizeGhHost,
+  type ViewCredential,
+  type ViewKind,
+} from '../lib/github-view-cache.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 interface ToolResult {
@@ -44,9 +50,13 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
 
 const fail = (text: string): ToolResult => ({ content: [{ type: 'text', text }], isError: true });
 
-async function runGh(args: string[]): Promise<string> {
+async function runGh(args: string[], credential?: ViewCredential): Promise<string> {
   try {
-    const { stdout } = await execFileAsync('gh', args, { timeout: GH_TIMEOUT_MS, maxBuffer: GH_MAX_BUFFER_BYTES });
+    const { stdout } = await execFileAsync('gh', args, {
+      timeout: GH_TIMEOUT_MS,
+      maxBuffer: GH_MAX_BUFFER_BYTES,
+      ...(credential ? { env: { ...process.env, [credential.variable]: credential.token } } : {}),
+    });
     return stdout;
   } catch (error) {
     const stderr = (error as { stderr?: unknown }).stderr;
@@ -144,36 +154,41 @@ function reviewCommentLines(pages: string): string[] {
     });
 }
 
-async function fetchGhView(kind: ViewKind, repo: string, number: number, comments: boolean, inlineComments: boolean): Promise<string> {
+async function fetchGhView(
+  kind: ViewKind,
+  repo: string,
+  number: number,
+  comments: boolean,
+  inlineComments: boolean,
+  credential?: ViewCredential,
+): Promise<string> {
   const n = String(number);
   let text: string;
   if (kind === 'issue') {
-    text = (await runGh(['issue', 'view', n, '--repo', repo])).trimEnd();
+    text = (await runGh(['issue', 'view', n, '--repo', repo], credential)).trimEnd();
     if (comments) {
       // gh --comments renders only the comment blocks, so fetch the base view too.
-      const commentText = (await runGh(['issue', 'view', n, '--repo', repo, '--comments'])).trimEnd();
+      const commentText = (await runGh(['issue', 'view', n, '--repo', repo, '--comments'], credential)).trimEnd();
       if (commentText) text += `\n\nComments:\n${commentText}`;
     }
   } else if (kind === 'pr') {
-    text = (await runGh(['pr', 'view', n, '--repo', repo])).trimEnd();
+    text = (await runGh(['pr', 'view', n, '--repo', repo], credential)).trimEnd();
     if (comments) {
-      const commentText = (await runGh(['pr', 'view', n, '--repo', repo, '--comments'])).trimEnd();
+      const commentText = (await runGh(['pr', 'view', n, '--repo', repo, '--comments'], credential)).trimEnd();
       if (commentText) text += `\n\nComments:\n${commentText}`;
       if (inlineComments) {
         const { host, nameWithOwner } = splitRepo(repo);
         const hostFlag = host ? ['--hostname', host] : [];
-        const pages = await runGh([
-          'api',
-          `repos/${nameWithOwner}/pulls/${n}/comments`,
-          '--paginate',
-          ...hostFlag,
-        ]);
+        const pages = await runGh(
+          ['api', `repos/${nameWithOwner}/pulls/${n}/comments`, '--paginate', ...hostFlag],
+          credential,
+        );
         const lines = reviewCommentLines(pages);
         if (lines.length > 0) text += `\n\nReview comments:\n${lines.join('\n')}`;
       }
     }
   } else {
-    text = (await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never'])).trimEnd();
+    text = (await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never'], credential)).trimEnd();
   }
   return capToolText(text, VIEW_MAX_BYTES);
 }
@@ -199,7 +214,7 @@ async function githubView(args: unknown): Promise<ToolResult> {
       comments,
       inlineComments,
       refresh,
-      fetchView: () => fetchGhView(kind, repo, number, comments, inlineComments),
+      fetchView: (credential) => fetchGhView(kind, repo, number, comments, inlineComments, credential),
     });
     const framed = frameUntrusted(view.text, FRAME_META);
     return { content: [{ type: 'text', text: `${formatFreshnessNote(view.status, view.fetchedAt)}${framed}` }] };

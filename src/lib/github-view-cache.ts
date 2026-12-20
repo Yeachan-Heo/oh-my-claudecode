@@ -20,6 +20,12 @@ const execFileAsync = promisify(execFile);
 export type ViewKind = 'issue' | 'pr' | 'pr-diff';
 export type ViewStatus = 'fresh' | 'stale' | 'miss' | 'disabled';
 
+export interface ViewCredential {
+  /** The highest-precedence token variable for the target host; the fetch subprocess is bound to this token. */
+  variable: 'GH_TOKEN' | 'GH_ENTERPRISE_TOKEN';
+  token: string;
+}
+
 export interface ViewRequest {
   repo: string;
   kind: ViewKind;
@@ -28,8 +34,8 @@ export interface ViewRequest {
   /** Whether a pr with comments also fetches its inline review comments. Default true. */
   inlineComments?: boolean;
   refresh: boolean;
-  /** Fetches the view text from gh. Rejects when gh fails. */
-  fetchView: () => Promise<string>;
+  /** Fetches the view text from gh with the fingerprinted credential, or ambient auth when the cache is disabled. */
+  fetchView: (credential?: ViewCredential) => Promise<string>;
 }
 
 export interface ViewResult {
@@ -134,18 +140,41 @@ function yamlTopLevelKey(line: string): string | undefined {
   let key = '';
   let index = 0;
   const quote = line[0];
-  if (quote === '"' || quote === "'") {
+  if (quote === '"') {
+    index = 1;
+    let closed = false;
+    while (index < line.length) {
+      if (line[index] === '\\') {
+        index += 2;
+        continue;
+      }
+      if (line[index] === '"') {
+        closed = true;
+        break;
+      }
+      index += 1;
+    }
+    if (!closed) return undefined;
+    const raw = line.slice(0, index + 1);
+    try {
+      const decoded: unknown = JSON.parse(raw);
+      if (typeof decoded !== 'string') return undefined;
+      key = decoded;
+    } catch {
+      // YAML-only escape in a double-quoted key: treat as unsupported and disable reuse
+      return undefined;
+    }
+    index += 1;
+    while (line[index] === ' ' || line[index] === '\t') index += 1;
+    if (line[index] !== ':') return undefined;
+    index += 1;
+  } else if (quote === "'") {
     index = 1;
     let closed = false;
     while (index < line.length) {
       const ch = line[index];
-      if (quote === '"' && ch === '\\') {
-        key += line[index + 1] ?? '';
-        index += 2;
-        continue;
-      }
-      if (ch === quote) {
-        if (quote === "'" && line[index + 1] === "'") {
+      if (ch === "'") {
+        if (line[index + 1] === "'") {
           key += "'";
           index += 2;
           continue;
@@ -229,26 +258,25 @@ function isPublicHost(host: string): boolean {
   return normalized === 'github.com' || normalized === 'github.localhost' || normalized.endsWith('.ghe.com');
 }
 
-/**
- * Fingerprint of the gh credentials of the requested repository host, or undefined when there is none, and then
- * nothing is stored. It hashes the target host, its effective token variable or active token from gh, and the gh hosts
- * file, so a stored view is handed out only to the same credentials. Without a token that can be included, reuse is
- * disabled.
- */
-export async function credentialAuthKey(repo?: string): Promise<string | undefined> {
+interface ResolvedAuth {
+  key: string;
+  credential: ViewCredential;
+}
+
+async function resolveAuth(repo?: string): Promise<ResolvedAuth | undefined> {
   const hostsFile = readHostsFile();
   const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
   if (configured === undefined) return undefined;
   const host = targetHost(repo, configured);
   const parts = [`host:${host}`];
   let found = false;
-  let hasTokenVariable = false;
+  let effective: { name: string; value: string } | undefined;
   const variables = isPublicHost(host) ? PUBLIC_TOKEN_VARIABLES : ENTERPRISE_TOKEN_VARIABLES;
   for (const name of variables) {
     const value = process.env[name];
     if (value) {
       found = true;
-      hasTokenVariable = true;
+      effective = { name, value };
       parts.push(`${name}=${value}`);
       break;
     }
@@ -258,12 +286,25 @@ export async function credentialAuthKey(repo?: string): Promise<string | undefin
     parts.push(`hosts:${hostsFile}`);
   }
   if (!found) return undefined;
-  if (!hasTokenVariable) {
-    const token = await activeGhToken(host);
+  let token = effective?.value;
+  if (token === undefined) {
+    token = await activeGhToken(host);
     if (token === undefined) return undefined;
     parts.push(`token:${token}`);
   }
-  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+  const key = createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+  const variable = isPublicHost(host) ? 'GH_TOKEN' : 'GH_ENTERPRISE_TOKEN';
+  return { key, credential: { variable, token } };
+}
+
+/**
+ * Fingerprint of the gh credentials of the requested repository host, or undefined when there is none, and then
+ * nothing is stored. It hashes the target host, its effective token variable or active token from gh, and the gh hosts
+ * file, so a stored view is handed out only to the same credentials. Without a token that can be included, reuse is
+ * disabled.
+ */
+export async function credentialAuthKey(repo?: string): Promise<string | undefined> {
+  return (await resolveAuth(repo))?.key;
 }
 
 /** The file that holds one view: a hash of `authKey|owner/name|kind|number|comments|inlineComments`. */
@@ -379,10 +420,12 @@ export function formatFreshnessNote(status: ViewStatus, fetchedAt: number, now: 
  * from memory when `refresh` is set. A failed fetch rejects, and nothing is stored.
  */
 export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
-  const authKey = await credentialAuthKey(request.repo);
-  if (authKey === undefined) {
+  const auth = await resolveAuth(request.repo);
+  if (auth === undefined) {
     return { text: await request.fetchView(), status: 'disabled', fetchedAt: Date.now() };
   }
+  const fetchView = () => request.fetchView(auth.credential);
+  const authKey = auth.key;
   const dir = cacheDir();
   const now = Date.now();
   const hardMs = hardTtlMs();
@@ -395,14 +438,14 @@ export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
       if (now - stored.fetchedAt <= softTtlMs()) {
         return { text: stored.text, status: 'fresh', fetchedAt: stored.fetchedAt };
       }
-      scheduleRefresh(dir, file, request.fetchView);
+      scheduleRefresh(dir, file, fetchView);
       return { text: stored.text, status: 'stale', fetchedAt: stored.fetchedAt };
     }
   }
   const seq = claimFetch(file);
   let text: string;
   try {
-    text = await request.fetchView();
+    text = await fetchView();
   } catch (error) {
     releaseFetch(file, seq);
     throw error;
