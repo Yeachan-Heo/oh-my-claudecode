@@ -412,9 +412,19 @@ function applyHookAndEnvMerge(config: NotificationConfig): NotificationConfig {
  */
 function applyEnvMerge(config: NotificationConfig): NotificationConfig {
   // Deep-merge: env platforms fill missing blocks in file config
-  // Runs even without env platforms, so file mentions are always validated.
   const envConfig = buildConfigFromEnv();
-  let merged = mergeEnvIntoFileConfig(config, envConfig ?? {});
+  let merged = config;
+  if (envConfig) {
+    merged = mergeEnvIntoFileConfig(config, envConfig);
+  } else {
+    // Without env platforms, file Discord mentions are still validated; Slack mentions keep their previous handling.
+    if (merged["discord-bot"]) {
+      merged = { ...merged, "discord-bot": { ...merged["discord-bot"], mention: validateMention(merged["discord-bot"].mention) } };
+    }
+    if (merged.discord) {
+      merged = { ...merged, discord: { ...merged.discord, mention: validateMention(merged.discord.mention) } };
+    }
+  }
 
   // Apply env mention to any Discord config that still lacks one.
   // This must run after mergeEnvIntoFileConfig so that file-only discord
