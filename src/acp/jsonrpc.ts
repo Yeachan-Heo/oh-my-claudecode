@@ -49,6 +49,8 @@ export interface JsonRpcHandlers {
   /** Answers a request from the agent; the returned value is the result, a thrown error becomes a JSON-RPC error. */
   onRequest(method: string, params: unknown, id: number | string): Promise<unknown>;
   onNotification(method: string, params: unknown): void;
+  /** Optional: runs after fail() rejected the pending requests, when the stream becomes unusable. */
+  onFatal?(error: AcpError): void;
 }
 
 interface Pending {
@@ -108,7 +110,7 @@ export class JsonRpcPeer {
     this.chunkBytes = 0;
     for (const entry of this.pending.values()) entry.reject(error);
     this.pending.clear();
-    this.handlers.onFatal(error);
+    this.handlers.onFatal?.(error);
   }
 
   private write(message: unknown): void {
