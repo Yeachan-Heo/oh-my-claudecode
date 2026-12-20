@@ -546,6 +546,17 @@ describe("Pipeline Orchestrator (with state)", () => {
       expect(getCurrentCompletionSignal(tracking!)).toBeNull();
     });
 
+    it("should return null when the current stage is complete and no stage follows", () => {
+      const state = initPipeline(testDir, "test", undefined, undefined, {
+        planning: false,
+        verification: false,
+        qa: false,
+      });
+      const tracking = readPipelineTracking(state!);
+      tracking!.stages[tracking!.currentStageIndex].status = "complete";
+      expect(getCurrentCompletionSignal(tracking!)).toBeNull();
+    });
+
     it("should follow getCurrentStageAdapter when the index points at a skipped stage", () => {
       const state = initPipeline(testDir, "test", undefined, undefined, {
         planning: false,
@@ -559,6 +570,14 @@ describe("Pipeline Orchestrator (with state)", () => {
   });
 
   describe("advanceStage", () => {
+    it("should return the failed phase with no adapter when the current stage failed", () => {
+      initPipeline(testDir, "test");
+      failCurrentStage(testDir, "build failed");
+      const { adapter, phase } = advanceStage(testDir);
+      expect(adapter).toBeNull();
+      expect(phase).toBe("failed");
+    });
+
     it("should advance from ralplan to execution", () => {
       initPipeline(testDir, "test");
       const { adapter, phase } = advanceStage(testDir);
