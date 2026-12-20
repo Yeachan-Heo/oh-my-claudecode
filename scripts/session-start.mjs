@@ -1066,7 +1066,7 @@ function buildSessionStartAdditionalContext(messages) {
     /\[PROJECT MEMORY\]/,
     /\[NOTEPAD - Priority Context\]/,
     /<repo-map>/,
-    /the repo map refresh is off/,
+    /The repo map refresh is off/,
     /\[PENDING TASKS DETECTED\]/,
     /<handoff-context/,
     /<session-restore kind="plan"/,

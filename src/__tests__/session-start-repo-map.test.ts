@@ -191,7 +191,7 @@ describe('repo map in the SessionStart context', () => {
     const context = runSessionStart('startup', built, { OMC_REPO_MAP_START: '1' });
 
     const shown = `context ${context.length} chars, tail: ${context.slice(-400)}`;
-    expect(context.split('the repo map refresh is off').length - 1, shown).toBe(1);
+    expect(context.split('The repo map refresh is off').length - 1, shown).toBe(1);
     expect(context, shown).toContain(`cd "${built.root}" && npm install`);
   }, 20_000);
 
@@ -201,7 +201,7 @@ describe('repo map in the SessionStart context', () => {
 
     const context = runSessionStart('startup', built, { OMC_REPO_MAP_START: '1' });
 
-    expect(context).not.toContain('the repo map refresh is off');
+    expect(context).not.toContain('The repo map refresh is off');
   }, 20_000);
 
   it('refreshes the cache in a detached child when the switch is on', async () => {
