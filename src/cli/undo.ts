@@ -1,0 +1,86 @@
+/**
+ * Undo command - removes the last automatic turn commit (OMC_AUTO_COMMIT=1).
+ *
+ * Only a HEAD that carries an OMC-Session trailer, is not in any remote branch, and whose files have no uncommitted
+ * changes can be undone. The undo records a pre-undo checkpoint first, so the removed state can be restored.
+ */
+
+import { execFileSync } from 'child_process';
+import { Command } from 'commander';
+import chalk from 'chalk';
+import { createCheckpoint } from '../features/checkpoint/index.js';
+
+export interface UndoResult {
+  readonly code: number;
+  readonly message: string;
+}
+
+function git(cwd: string, args: readonly string[]): string {
+  return execFileSync('git', [...args], { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024 }).trim();
+}
+
+function refuse(message: string): UndoResult {
+  return { code: 1, message };
+}
+
+/** Undo the HEAD commit when it is an automatic turn commit; with yes false, only report what would be undone. */
+export function undoLastAutoCommit(cwd: string, options: { yes: boolean }): UndoResult {
+  let root: string;
+  let sha: string;
+  let subject: string;
+  let body: string;
+  try {
+    root = git(cwd, ['rev-parse', '--show-toplevel']);
+    sha = git(root, ['rev-parse', '--verify', 'HEAD']);
+    subject = git(root, ['log', '-1', '--format=%s', 'HEAD']);
+    body = git(root, ['log', '-1', '--format=%B', 'HEAD']);
+  } catch {
+    return refuse('not inside a git repository with a commit to undo');
+  }
+
+  const session = /^OMC-Session: (\S+)$/m.exec(body);
+  if (!session) return refuse('HEAD is not an automatic turn commit (no OMC-Session trailer); nothing undone');
+
+  let remoteBranches = '';
+  try {
+    remoteBranches = git(root, ['branch', '-r', '--contains', 'HEAD']);
+  } catch {
+    remoteBranches = '';
+  }
+  if (remoteBranches !== '') return refuse(`HEAD is pushed (in a remote branch); undo would rewrite shared history: ${sha.slice(0, 12)}`);
+
+  const files = git(root, ['show', '--name-only', '--format=', 'HEAD']).split('\n').filter(Boolean);
+  if (files.length > 0 && git(root, ['status', '--porcelain', '--', ...files]) !== '') {
+    return refuse('the files of HEAD have uncommitted changes; undo would discard them');
+  }
+
+  const short = sha.slice(0, 12);
+  if (!options.yes) {
+    return { code: 0, message: `Would undo ${short} "${subject}" (${files.length} file(s)). Re-run with --yes to undo.` };
+  }
+
+  const checkpoint = createCheckpoint(root, 'pre-undo');
+  git(root, ['reset', '--hard', 'HEAD~1']);
+  return { code: 0, message: `Undid ${short} "${subject}". Pre-undo checkpoint: ${checkpoint}.` };
+}
+
+/** `omc undo [--yes]`: undo the last automatic turn commit. */
+export function undoCommand(): Command {
+  return new Command('undo')
+    .description('Undo the last automatic turn commit (a pre-undo checkpoint is kept first)')
+    .option('--yes', 'Perform the undo; without it only the commit is shown', false)
+    .action((options: { yes: boolean }) => {
+      try {
+        const result = undoLastAutoCommit(process.cwd(), { yes: options.yes });
+        if (result.code === 0) {
+          console.log(result.message);
+        } else {
+          console.error(chalk.red(`Error: ${result.message}`));
+        }
+        process.exitCode = result.code;
+      } catch (error) {
+        console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+        process.exitCode = 1;
+      }
+    });
+}

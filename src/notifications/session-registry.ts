@@ -88,7 +88,7 @@ interface LockFileSnapshot {
 // ============================================================================
 
 export interface SessionMapping {
-  platform: "discord-bot" | "telegram" | "slack-bot" | "feishu";
+  platform: string;
   messageId: string;
   sessionId: string;
   tmuxPaneId: string;
@@ -404,6 +404,13 @@ export function lookupByMessageId(platform: string, messageId: string): SessionM
 
   // Use findLast so that the most recently appended entry wins when duplicates exist.
   return mappings.findLast(m => m.platform === platform && m.messageId === messageId) ?? null;
+}
+
+/**
+ * The most recent registry entry of a session: the pane a chat route with a session target injects into.
+ */
+export function lookupBySessionId(sessionId: string): SessionMapping | null {
+  return loadAllMappings().findLast(m => m.sessionId === sessionId) ?? null;
 }
 
 /**

@@ -57,6 +57,8 @@ import {
 import { resolveTeamMultiplexer } from '../team/tmux-session.js';
 import { OMC_PLUGIN_ROOT_ENV } from '../lib/env-vars.js';
 import { OMC_CONFIG_FILE_REL } from '../lib/paths.js';
+import { loadConfig } from '../config/loader.js';
+import { listModelProfileNames } from '../config/model-profiles.js';
 
 // Flag mapping
 const MADMAX_FLAG = '--madmax';
@@ -68,6 +70,7 @@ const TELEGRAM_FLAG = '--telegram';
 const DISCORD_FLAG = '--discord';
 const SLACK_FLAG = '--slack';
 const WEBHOOK_FLAG = '--webhook';
+const MODEL_PROFILE_FLAG = '--model-profile';
 const OMC_RUNTIME_DIRNAME = '.omc-launch';
 
 function hasOmcMarkers(path: string): boolean {
@@ -803,6 +806,53 @@ export function extractWebhookFlag(args: string[]): { webhookEnabled: boolean | 
     remainingArgs.push(arg);
   }
   return { webhookEnabled, remainingArgs };
+}
+
+/**
+ * Extract the OMC-specific --model-profile <name> flag (or --model-profile=<name>).
+ * Consumes the profile name. A missing name (end of args, a following flag, or an
+ * empty value) sets missingName and does not consume the next flag.
+ */
+export function extractModelProfileFlag(args: string[]): {
+  modelProfile: string | undefined;
+  missingName: boolean;
+  remainingArgs: string[];
+} {
+  let modelProfile: string | undefined = undefined;
+  let missingName = false;
+  const remainingArgs: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === MODEL_PROFILE_FLAG) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        i++;
+        if (next.trim()) modelProfile = next.trim();
+        else missingName = true;
+      } else {
+        missingName = true;
+      }
+      continue;
+    }
+    if (arg.startsWith(`${MODEL_PROFILE_FLAG}=`)) {
+      const value = arg.slice(MODEL_PROFILE_FLAG.length + 1).trim();
+      if (value) modelProfile = value;
+      else missingName = true;
+      continue;
+    }
+    remainingArgs.push(arg);
+  }
+  return { modelProfile, missingName, remainingArgs };
+}
+
+/**
+ * Add `--model <main>` for the profile's main model, unless the call already
+ * names a model. Without a main model the args are returned unchanged.
+ */
+export function withProfileMainModel(args: string[], main: string | undefined): string[] {
+  if (!main) return args;
+  if (args.some((arg) => arg === '--model' || arg.startsWith('--model='))) return args;
+  return [...args, '--model', main];
 }
 
 /**
@@ -1643,7 +1693,27 @@ export async function launchCommand(args: string[]): Promise<void> {
     process.env.CLAUDE_CONFIG_DIR = launchConfigDir;
   }
 
-  const normalizedArgs = normalizeClaudeLaunchArgs(argsAfterWebhook);
+  // --model-profile selects the profile for this launch; its main model fills --model
+  const { modelProfile, missingName, remainingArgs: argsAfterProfile } = extractModelProfileFlag(argsAfterWebhook);
+  if (missingName) {
+    console.error('[omc] Error: --model-profile requires a profile name.');
+    process.exit(1);
+  }
+  let launchArgs = argsAfterProfile;
+  if (modelProfile) {
+    // A name that no config defines is refused here: the loader only warns about an unknown name it is given by the environment,
+    // and the launch would then run on the default models without the user noticing.
+    const config = loadConfig(process.cwd());
+    const defined = listModelProfileNames(config);
+    if (!defined.includes(modelProfile)) {
+      console.error(`[omc] Error: model profile "${modelProfile}" is not defined. Defined: ${defined.join(', ') || 'none'}`);
+      process.exit(1);
+    }
+    process.env.OMC_MODEL_PROFILE = modelProfile;
+    launchArgs = withProfileMainModel(argsAfterProfile, config.modelProfiles?.[modelProfile]?.main);
+  }
+
+  const normalizedArgs = normalizeClaudeLaunchArgs(launchArgs);
   const sessionId = `omc-${Date.now()}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
 
   // Phase 1: preLaunch

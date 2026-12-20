@@ -85,6 +85,10 @@ unchanged.
   one step replaces the tmux literal+Enter pair and the ask-user-question
   Down/Enter walk). The reply listener starts on herdr-only machines when
   herdr is elected; default tmux detection is unchanged.
+- **Stop from chat** (`OMC_REPLY_STOP=1`, default off): a reply that is exactly
+  `/stop` (trimmed, case-insensitive) sends Escape to the session pane instead
+  of typing text, so it interrupts the current response or tool call. Discord
+  and Telegram confirm it with `Interrupt sent to the session.`
 - **Rate-limit wait daemon** (`src/features/rate-limit-wait`): when herdr is
   elected, the daemon also scans live Herdr agent panes (`agent list` +
   `pane read`) with the same content classifiers, revalidates them against

@@ -1,0 +1,75 @@
+# Stream Deck control of interactive cmux sessions
+
+## Scope
+
+The Stream Deck control answers the pending actions of interactive Claude Code sessions that run in a cmux surface. A
+pending action is one of three kinds: a permission prompt (`permission`), a question asked with AskUserQuestion
+(`question`), or the session waiting at its idle prompt (`idle`).
+
+- `omc deck status --json` lists the pending actions, oldest first. A row with `"reachable": false` belongs to a session
+  that has no cmux surface; the panel cannot answer it.
+- `omc deck reply <session> --id <id> --key <1-4|enter|esc|shift+tab>` sends one key to the surface of one pending action.
+- Both commands need `deck.enabled` set to true in `.omc-config.json`. The switch is off by default, and while it is off the
+  hooks record nothing.
+
+Background sessions started with `claude --bg` by the session coordinator have no cmux surface. For them the answer path is
+the coordinator tools, see the next section.
+
+## Coordinator sessions
+
+A session that the session coordinator started or registered has a row with a `coordinator` field in
+`omc deck status --json`:
+
+- `submit_answer` for a question;
+- `decide_permission` for a permission prompt.
+
+Answer those through the coordinator tools. `omc deck reply` does not answer a coordinator session through its surface
+for these kinds, so the two answer paths do not compete for the same prompt.
+
+## Hooks and entries
+
+The entry of a session is one file, `deck/<session_id>.json` under the OMC global state directory. It holds the id of the
+event, the kind, the tool name, the question with secrets masked, the `CMUX_*` variables of the hook environment, the PID of
+the owning host and the time.
+
+- A PermissionRequest hook writes a `permission` entry at once, with the tool name.
+- An AskUserQuestion call writes a `question` entry from the pre-tool hook, before the question is shown.
+- A Notification hook with the `idle_prompt` matcher writes an `idle` entry. Claude Code sends that Notification after a
+  delay of the host (hooks.md:2687, hooks.md:2712), so an idle row can appear later than the prompt it describes.
+- The PostToolUse hook, the UserPromptSubmit hook and a Stop hook without a block remove the entry.
+
+## Reply checks
+
+`omc deck reply` runs these checks in this order. A refusal exits with code 2 and sends no key. A missing `cmux` binary
+exits with code 1.
+
+1. The `--id` matches the current entry of the session. A stale id is refused.
+2. The entry names `CMUX_SURFACE_ID` and `CMUX_WORKSPACE_ID`. A missing one is refused and the refusal names it.
+3. The host process of the entry is alive.
+4. `claude agents --json` shows the session waiting for this kind of action. When the host shows no such wait, the entry is
+   removed and the command is refused.
+5. `cmuxCaptureSurface` reads the screen of the surface and checks that it shows this session's action: the idle prompt
+   for `idle` (`paneLooksReady`), the tool name or the first 40 characters of the question for `permission` and `question`.
+   Only then does `cmuxSendSurfaceKey` send the key. `shift+tab` is sent as one key event.
+
+## Probe status
+
+Owner-run. The probe needs a machine with cmux and an interactive Claude Code session inside a cmux surface, so it was
+not run for this change. The result below stays open until the owner records it.
+
+Procedure for the owner, in a cmux surface that runs a Claude Code session:
+
+1. `cmux identify` and keep its output (surface and workspace fields).
+2. Send one key to that surface with the dialect that answers:
+   - `cmux send-key-surface --surface "$CMUX_SURFACE_ID" --workspace "$CMUX_WORKSPACE_ID" enter`
+   - if the first form is rejected as an unknown command, the legacy `cmux send-key --surface ... enter`.
+3. Check that a hook sees the variables: a `PermissionRequest` hook with `deck.enabled` on writes the `CMUX_*`
+   variables of its environment into `deck/<session_id>.json`. An empty `CMUX_SURFACE_ID` there means the host does not
+   pass them.
+
+Record in this file: the dialect that delivered the key, whether `--workspace` is accepted, whether `CMUX_SURFACE_ID`
+is accepted by `--surface`, and whether the hook environment carries `CMUX_*`.
+
+Until the probe is recorded, the implementation uses the default: every `CMUX_*` variable of the hook environment is
+stored, the surface and workspace are passed as `--surface` and `--workspace`, and the command syntax follows the
+cmux layer in `src/team/tmux-session.ts:1044-1170` (now `src/team/cmux.ts`). That syntax has not been checked on a live cmux.
