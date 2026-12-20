@@ -1058,7 +1058,7 @@ class LocaleQuote(ScanIncomplete):
         self.decoded = decoded
 
 
-def decode_ansi_c(command):
+def decode_ansi_c(command, locale_raises=True):
     """The command with each Bash quote `$'...'` replaced by its text, decoded as Bash does and quoted as plain text (`$'/dir/a\\x75dit'` is
     `/dir/audit`; a number is quoted too, `$'\\x32'` is `'2'`, a word and no descriptor), and the `$` of `$"..."` dropped (the same word in the C
     locale; refused on Windows), outside single and double quotes and not after a backslash. The escapes are `\\a \\b \\e \\E \\f \\n \\r \\t \\v`, a backslash, `'`, `"`, `?`, `\\nnn` (octal, up to three digits), `\\xHH`, `\\uHHHH` and `\\UHHHHHHHH`;
@@ -1128,7 +1128,7 @@ def decode_ansi_c(command):
             out.append(c)
         i += 1
     decoded = ''.join(out)
-    if locale_reason and os.name == 'nt':
+    if locale_reason and os.name == 'nt' and locale_raises:
         raise LocaleQuote(locale_reason, decoded)
     return decoded
 
@@ -1793,6 +1793,15 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     param_candidates = []
     seen_param_keys = set()
     for token in tokens:
+        for m in PARAMETER.finditer(token):   # ${NAME:=word} and ${NAME=word} assign NAME for the words that follow
+            if m.group(3) in (':=', '='):
+                try:
+                    values = assigned.setdefault(m.group(2), [])
+                    own = own_value(m.group(2), m.group(4))
+                    if own not in values:
+                        values.append(own)
+                except Exception:
+                    pass
         for piece in literal_pieces(token):
             if piece not in seen_pieces:
                 seen_pieces.add(piece)
@@ -2030,10 +2039,12 @@ def registered_runtime_files():
                     # Keep the unread record for other locales, but also scan
                     # the untranslated gettext or UTF-8 Unicode interpretation.
                     found += unread_entries(f'{e}: {command[:60]}', command)
-                    found.extend(windows_literal_entries(command, env, recovered))
-                    # The whole command is scanned again with its gettext quotes read as plain quotes, so that a nested `bash -c`
-                    # holding one does not hide the words of the command around it (e.decoded is the inner command only, when the quote is nested).
-                    scan_text = GETTEXT_QUOTE.sub('"', command)
+                    decoded = decode_ansi_c(command, locale_raises=False)
+                    found.extend(windows_literal_entries(decoded, env, recovered))
+                    # The whole command is scanned again with its gettext and Unicode quotes read as plain or decoded text, so that a
+                    # nested `bash -c` holding one does not hide the words of the command around it, and the scan computes the cwd of a cd
+                    # before a relative operand (e.decoded is the inner command only, when the quote is nested).
+                    scan_text = GETTEXT_QUOTE.sub('"', decoded)
                     found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env)]
             except ShadowedGuardFile as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]

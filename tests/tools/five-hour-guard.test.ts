@@ -2997,6 +2997,68 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('recovers a cwd-relative script path after a Windows Unicode-quote failure: the decoded retry keeps the cd and names ./audit.py', () => {
+    const f = fixture('unicode-cwd-recovery');
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    const script = join(hooks, 'audit.py');
+    writeFileSync(script, '', 'utf8');
+    const winDir = hooks.replace(/\\/g, '/');
+    const command = `cd ${winDir} && C:/Python/python.exe ./audit.py $'\\u00e9.txt'`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, state_file: f.state, log_file: script }), 'utf8');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name = "nt"',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(settings), "hooks", "audit.py")))',
+      'assert any(role == guard["OTHER_PROGRAM"] and os.path.normcase(os.path.realpath(p)) == expected for role, p in files), files',
+      'assert guard["log_is_program"]()',
+      'guard["log"]("must not be appended")',
+      'assert open(os.path.join(os.path.dirname(settings), "hooks", "audit.py"), encoding="utf-8").read() == ""',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
+  });
+
+  it('propagates a default assignment ${NAME:=word} into later Windows recovery parameters: a script named by $NAME after it is still protected', () => {
+    const f = fixture('default-assignment-recovery');
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    const script = join(hooks, 'audit.py');
+    writeFileSync(script, '', 'utf8');
+    const winDir = hooks.replace(/\\/g, '/');
+    const command = `: "\${DIR:=${winDir}}"; C:/Python/python.exe -W ignore::DeprecationWarning "$DIR/audit.py"`;
+    writeFileSync(f.settings, JSON.stringify({ env: { DIR: '' }, statusLine: { type: 'command', command } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, state_file: f.state, log_file: script }), 'utf8');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name = "nt"',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(settings), "hooks", "audit.py")))',
+      'assert any(role == guard["OTHER_PROGRAM"] and os.path.normcase(os.path.realpath(p)) == expected for role, p in files), files',
+      'assert guard["log_is_program"]()',
+      'guard["log"]("must not be appended")',
+      'assert open(os.path.join(os.path.dirname(settings), "hooks", "audit.py"), encoding="utf-8").read() == ""',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
+  });
+
   it('retains unread records and the Windows interpreter after an unresolved gettext retry', () => {
     const f = fixture('gettext-retry');
     const result = runPyCode([
