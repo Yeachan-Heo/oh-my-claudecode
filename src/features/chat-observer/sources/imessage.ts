@@ -206,6 +206,7 @@ export class ImessageSource implements ChatSource {
         const event = await this.toChatEvent(client, raw);
         if (event) onEvent(event);
       } catch (error) {
+        if (error instanceof PhotonCloudError) throw error;
         this.options.log(`Skipped an event that could not be read: ${error instanceof Error ? error.message : String(error)}.`);
       }
     }
