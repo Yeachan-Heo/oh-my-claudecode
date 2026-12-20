@@ -794,6 +794,8 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
         part = os.sep + suffix + os.sep
         if not tail or '..' in tail or re.search(r'[*?\[$]', suffix) or any(part in name_key(path_key(out)) + os.sep for _label, out in written_files()):
             raise ScanIncomplete('command uses a Git Bash /tmp path whose Windows directory only the hook session knows', cwd=named)
+    if os.name == 'nt' and path.startswith('/') and not re.match(r'^/tmp(?:[/\\]|$)', path, re.IGNORECASE):
+        raise ScanIncomplete('command uses an absolute MSYS-root path whose Windows directory only the hook session knows', cwd=named)
     if not path or len(path) > MAX_PATH_CHARS or '\0' in path:
         return False
     # An operand can look like an assignment, option or quoted command. Check its
