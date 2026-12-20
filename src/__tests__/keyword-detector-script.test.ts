@@ -2115,8 +2115,9 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
   });
 
   it.each([
-    'ralph fix the flaky login test and check the ci config, ok?',
-    'ralph fix the auth bug ok?',
+    'ralph fix the flaky login test in src/auth and check the ci config, ok?',
+    'ralph fix the auth bug in src/auth ok?',
+    'ralph the login tests in src/auth, ok?',
     'use ralplan to plan this, thoughts?',
   ])('does not let a question mark later on the line drop an explicit command: %j', (prompt) => {
     const { context, ralphState } = detectInFreshCwd(prompt, 'session-review-question-command');
@@ -2126,16 +2127,16 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
   });
 
   it('starts ralph for an imperative "use ralph" with a command verb and no comma before the question mark', () => {
-    const { context, ralphState } = detectInFreshCwd('use ralph fix the auth bug ok?', 'session-review-question-use-command');
+    const { context, ralphState } = detectInFreshCwd('use ralph fix the auth bug in src/auth ok?', 'session-review-question-use-command');
 
     expect(context).toContain('[MAGIC KEYWORD: RALPH]');
     expect(ralphState).toBe(true);
   });
 
   it.each([
-    '/omc:ralph fix the auth bug ok?',
-    '!ralph fix the auth bug ok?',
-    '$ralph fix the auth bug ok?',
+    '/omc:ralph the auth bug in src/auth ok?',
+    '!ralph the auth bug in src/auth ok?',
+    '$ralph the auth bug in src/auth ok?',
   ])('keeps an omc, bang or dollar invocation prefix before a question mark: %j', (prompt) => {
     expect(detectInFreshCwd(prompt, 'session-review-prefix').context).toContain('[MAGIC KEYWORD: RALPH]');
   });
