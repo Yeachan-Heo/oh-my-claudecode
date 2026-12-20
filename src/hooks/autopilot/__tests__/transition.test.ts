@@ -6,6 +6,7 @@ import {
   initAutopilot,
   transitionPhase,
   readAutopilotState,
+  writeAutopilotState,
   transitionRalphToUltraQA,
   transitionUltraQAToValidation,
   getTransitionPrompt
@@ -51,6 +52,17 @@ describe('Phase Transitions', () => {
       const state = readAutopilotState(testDir, 'session-1');
       expect(state?.phase).toBe('qa');
     });
+
+    it('should not persist ralph completion when the run is paused', () => {
+      initAutopilot(testDir, 'test', 'session-1');
+      transitionPhase(testDir, 'execution', 'session-1');
+      const paused = readAutopilotState(testDir, 'session-1')!;
+      writeAutopilotState(testDir, { ...paused, active: false }, 'session-1');
+
+      const result = transitionRalphToUltraQA(testDir, 'session-1');
+      expect(result.success).toBe(false);
+      expect(readAutopilotState(testDir, 'session-1')?.execution.ralph_completed_at).toBeUndefined();
+    });
   });
 
   describe('transitionUltraQAToValidation', () => {
@@ -70,6 +82,28 @@ describe('Phase Transitions', () => {
       const state = readAutopilotState(testDir);
       expect(state?.phase).toBe('validation');
     });
+
+    it('should not persist qa completion when the run is paused', () => {
+      initAutopilot(testDir, 'test');
+      transitionPhase(testDir, 'qa');
+      const paused = readAutopilotState(testDir)!;
+      writeAutopilotState(testDir, { ...paused, active: false });
+
+      const result = transitionUltraQAToValidation(testDir);
+      expect(result.success).toBe(false);
+      expect(readAutopilotState(testDir)?.qa.qa_completed_at).toBeUndefined();
+    });
+  });
+
+  describe('minimal state', () => {
+    it('should transition a state that has no phase_durations', () => {
+      initAutopilot(testDir, 'test');
+      const state = readAutopilotState(testDir)!;
+      writeAutopilotState(testDir, { ...state, phase_durations: undefined } as unknown as typeof state);
+
+      const next = transitionPhase(testDir, 'planning');
+      expect(next?.phase).toBe('planning');
+    });
   });
 
   describe('getTransitionPrompt', () => {
@@ -82,6 +116,12 @@ describe('Phase Transitions', () => {
     it('should return prompt for qa to validation', () => {
       const prompt = getTransitionPrompt('qa', 'validation');
       expect(prompt).toContain('QA → Validation');
+    });
+
+    it('should instruct the validation completion signal', () => {
+      const prompt = getTransitionPrompt('qa', 'validation');
+      expect(prompt).toContain('Signal: VALIDATION_COMPLETE');
+      expect(prompt).not.toContain('AUTOPILOT_COMPLETE');
     });
   });
 });

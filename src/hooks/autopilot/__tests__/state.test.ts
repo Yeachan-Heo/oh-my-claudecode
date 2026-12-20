@@ -180,4 +180,31 @@ describe('workflow profile state contract (#3487)', () => {
     expect(clearAutopilotState(testDir, sessionId, persisted)).toBe(true);
     expect(readAutopilotState(testDir, sessionId)).toBeNull();
   });
+
+  it('clears without flock when the observed copy has an own undefined key that JSON drops on disk', () => {
+    const sessionId = 'portable-named-undefined-key';
+    const state = initAutopilot(testDir, 'ship it', sessionId)!;
+    const identity = { device: 1, inode: 1, size: 0, mtimeNs: '0', ctimeNs: '0', contentSha256: createHash('sha256').update('').digest('hex') };
+    Object.assign(state, {
+      phase: 'ralplan',
+      prompt: 'ship it',
+      workflow: createWorkflowDescriptor('release-flow', { version: 1, stages: ['ralplan', 'execution'] })!,
+      workflowRunId: '22222222-2222-4222-8222-222222222222',
+      pipelineTracking: {
+        stages: [{ id: 'ralplan', status: 'active', iterations: 0, startedAt: new Date().toISOString() }, { id: 'execution', status: 'pending', iterations: 0 }],
+        currentStageIndex: 0,
+        trackingRevision: 0,
+        activationBoundary: { transcriptPath: join(testDir, `${sessionId}.jsonl`), transcriptRoot: testDir, transcriptBasename: `${sessionId}.jsonl`, sessionId, byteOffset: 0, fileIdentity: identity },
+        completionObservations: [],
+      },
+    });
+    writeAutopilotState(testDir, state, sessionId);
+    const persisted = readAutopilotState(testDir, sessionId)!;
+    const observed = { ...persisted, pipeline: undefined } as typeof persisted;
+    expect(validateNamedWorkflowStateStructure(observed, sessionId)).not.toBeNull();
+    process.env.OMC_TEST_FLOCK_AVAILABLE = '0';
+
+    expect(clearAutopilotState(testDir, sessionId, observed)).toBe(true);
+    expect(readAutopilotState(testDir, sessionId)).toBeNull();
+  });
 });
