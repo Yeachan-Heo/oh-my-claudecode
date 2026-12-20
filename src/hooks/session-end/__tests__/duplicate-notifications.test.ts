@@ -277,6 +277,19 @@ describe('processSessionEnd notification deduplication (issue #1440)', () => {
       vi.mocked(getEnabledPlatforms).mockReturnValue(['slack']);
     }
 
+    const LEGACY_URL = 'https://hooks.slack.com/services/T000/B000/LEGACY';
+    function legacySlackConfig() {
+      vi.mocked(getOMCConfig).mockReturnValue({
+        silentAutoUpdate: false,
+        stopHookCallbacks: { slack: { enabled: true, webhookUrl: LEGACY_URL } },
+        notifications: undefined,
+        notificationProfiles: undefined,
+      });
+      vi.mocked(buildConfigFromEnv).mockReturnValue(null);
+      vi.mocked(getNotificationConfig).mockReturnValue(null);
+      vi.mocked(getEnabledPlatforms).mockReturnValue([]);
+    }
+
     it('runSessionEndCallbacks and runSessionEndNotifications send nothing for a marked session', async () => {
       explicitSlackConfig();
       setOffRecord({ sessionId: SESSION, offRecord: true });
@@ -351,6 +364,7 @@ describe('processSessionEnd notification deduplication (issue #1440)', () => {
       await runSessionEndCallbacks(offTmpDir, SESSION);
 
       expect(fetchMock).not.toHaveBeenCalled();
+      expect(readSessionEndJob(offTmpDir, SESSION)?.actions.callback.payload?.offRecord).toBe(true);
     });
 
     it('sends no notification from a child that lacks the switch, for a session that was off-record when it ended', async () => {
@@ -369,6 +383,40 @@ describe('processSessionEnd notification deduplication (issue #1440)', () => {
       await runSessionEndNotifications(offTmpDir, SESSION);
 
       expect(notify).toHaveBeenCalledWith('session-end', expect.objectContaining({ sessionId: SESSION }));
+    });
+
+    it('control: a session that was on record when it ended still sends the legacy callback from a child that lacks the switch', async () => {
+      legacySlackConfig();
+
+      await endSession(SESSION, false);
+      await runSessionEndCallbacks(offTmpDir, SESSION);
+
+      expect(fetchMock).toHaveBeenCalledWith(LEGACY_URL, expect.objectContaining({ method: 'POST' }));
+    });
+
+    it('a repeated end of a session switched off after its first end sends no legacy callback', async () => {
+      legacySlackConfig();
+
+      await endSession(SESSION, false);
+      // The second end runs with the switch on and the session marked; the job of the first end must take that state.
+      vi.stubEnv('OMC_OFF_RECORD', '1');
+      await endSession(SESSION, true);
+      await runSessionEndCallbacks(offTmpDir, SESSION);
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(readSessionEndJob(offTmpDir, SESSION)?.actions.callback.payload?.offRecord).toBe(true);
+    });
+
+    it('a repeated end of a session switched back on after its first end sends the legacy callback', async () => {
+      legacySlackConfig();
+
+      await endSession(SESSION, true);
+      setOffRecord({ sessionId: SESSION, offRecord: false });
+      vi.stubEnv('OMC_OFF_RECORD', '1');
+      await endSession(SESSION, false);
+      await runSessionEndCallbacks(offTmpDir, SESSION);
+
+      expect(fetchMock).toHaveBeenCalledWith(LEGACY_URL, expect.objectContaining({ method: 'POST' }));
     });
   });
 

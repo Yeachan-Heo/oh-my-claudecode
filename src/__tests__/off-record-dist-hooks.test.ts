@@ -4,7 +4,7 @@
  * records every notify call, so the scripts are tested whatever the built dist does.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -73,6 +73,20 @@ function notifyCalls(): Array<{ event: string }> {
     : [];
 }
 
+/** Cooldown files the Stop hook wrote under the test directory: it writes one only after it has started the notice child. */
+function cooldownFiles(): string[] {
+  const found: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name === 'idle-notif-cooldown.json') found.push(path);
+    }
+  };
+  walk(tmp);
+  return found;
+}
+
 function runAskUserQuestion(offRecordSwitch: boolean) {
   return spawnSync(process.execPath, [join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs')], {
     input: JSON.stringify({
@@ -131,11 +145,12 @@ describe('off-record sessions and the hooks that load the dist notification modu
     expect(notifyCalls().map((call) => call.event)).toEqual(['ask-user-question']);
   }, 60_000);
 
-  it('the Stop hook sends no idle notification for an off-record session', async () => {
+  it('the Stop hook sends no idle notification for an off-record session', () => {
     switchOff();
     const run = runStop(true);
     expect(run.status).toBe(0);
-    await waitForCalls(1, 2500);
+    // The hook writes the cooldown file before it exits, and only when it has started the notice child: no wait is needed.
+    expect(cooldownFiles()).toEqual([]);
     expect(notifyCalls()).toEqual([]);
   }, 60_000);
 
@@ -143,6 +158,7 @@ describe('off-record sessions and the hooks that load the dist notification modu
     const run = runStop(true);
     expect(run.status).toBe(0);
     await waitForCalls(1, 5000);
+    expect(cooldownFiles()).toHaveLength(1);
     expect(notifyCalls().map((call) => call.event)).toEqual(['session-idle']);
   }, 60_000);
 });
