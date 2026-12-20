@@ -275,6 +275,34 @@ describe('isWritableAncestor', () => {
   });
 });
 
+describe('Windows attestation skip', () => {
+  const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  const previousSwitch = process.env.OMC_WORKER_BINARY_ATTEST;
+  afterEach(() => {
+    Object.defineProperty(process, 'platform', platformDescriptor);
+    if (previousSwitch === undefined) delete process.env.OMC_WORKER_BINARY_ATTEST;
+    else process.env.OMC_WORKER_BINARY_ATTEST = previousSwitch;
+  });
+  const asWindows = (): void => {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+  };
+
+  it('attests nothing on Windows and verifies a skipped attestation without reading the path', () => {
+    asWindows();
+    const attestation = attestBinary(join(tmpdir(), 'omc-missing', 'codex.exe'));
+    expect(attestation).toEqual({ status: 'skipped_platform' });
+    expect(() => verifyAttestation(attestation)).not.toThrow();
+  });
+
+  it('records and accepts a skipped attestation with the switch enabled', () => {
+    process.env.OMC_WORKER_BINARY_ATTEST = '1';
+    asWindows();
+    const attestation = attestWorkerBinary('codex', join(tmpdir(), 'omc-missing', 'codex.exe'));
+    expect(attestation).toEqual({ status: 'skipped_platform' });
+    expect(() => assertWorkerBinaryAttested('codex', attestation)).not.toThrow();
+  });
+});
+
 describe.skipIf(process.platform === 'win32')('worker binary attestation switch', () => {
   const previous = process.env.OMC_WORKER_BINARY_ATTEST;
   afterEach(() => {
