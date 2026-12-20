@@ -45,7 +45,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary in Ghidra; others use it.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a directive by id.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, _list, _delete publish files to public URLs.',
-  [TOOL_CATEGORIES.HOMEASSISTANT]: 'homeassistant: ha_list_entities, ha_get_state, ha_list_services and ha_call_service control Home Assistant.',
+  [TOOL_CATEGORIES.HOMEASSISTANT]: 'homeassistant: ha_get_state reads and ha_call_service controls Home Assistant.',
 };
 
 /**
