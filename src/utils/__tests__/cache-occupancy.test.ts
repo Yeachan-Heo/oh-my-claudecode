@@ -479,6 +479,81 @@ describe('cache occupancy registry', () => {
     }
   });
 
+  // Renewal scans every record: other sessions, malformed entries and entries that cannot be stat'ed or read are skipped unchanged,
+  // and a registry with no matching owner returns false without writing or probing this machine.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ])('skips unrelated, malformed and unreadable records during renewal, for %s', async (_name, path) => {
+    const mod = path
+      ? await import(path)
+      : { publishCacheOccupancy, renewCacheOccupancy, pathIdentity };
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    const root = join(dir, 'checkout');
+    const otherRoot = join(dir, 'other-checkout');
+    mkdirSync(registry, { recursive: true });
+    mkdirSync(root, { recursive: true });
+    mkdirSync(otherRoot, { recursive: true });
+    const day = 24 * 60 * 60 * 1000;
+    machineId.value = 'id-of-this-machine';
+    try {
+      const published = path
+        ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+        : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+      expect(published).toBe(true);
+      const ownerName = readdirSync(registry)[0];
+      const ownerFile = join(registry, ownerName);
+      const owner = JSON.parse(readFileSync(ownerFile, 'utf8')) as Record<string, unknown>;
+      const stale = (overrides: Record<string, unknown>) => JSON.stringify({
+        ...owner,
+        updatedAt: new Date(Date.now() - 40 * day).toISOString(),
+        ...overrides,
+      });
+      writeFileSync(ownerFile, stale({}));
+      const unrelated = new Map<string, string>([
+        [`${'c'.repeat(64)}.json`, stale({ pid: process.pid + 1 })],
+        [`${'d'.repeat(64)}.json`, stale({ pluginRoot: mod.pathIdentity(otherRoot) })],
+        [`${'e'.repeat(64)}.json`, '{not json'],
+        [`${'f'.repeat(64)}.json`, stale({})],
+        [`${'1'.repeat(64)}.json`, stale({})],
+      ]);
+      for (const [name, content] of unrelated) writeFileSync(join(registry, name), content);
+      const lstatFailure = join(registry, `${'f'.repeat(64)}.json`);
+      const readFailure = join(registry, `${'1'.repeat(64)}.json`);
+      lstatFailures.set(lstatFailure, 'EIO');
+      readFailures.set(readFailure, 'EIO');
+
+      expect(mod.renewCacheOccupancy(root, dir, process.pid)).toBe(true);
+      lstatFailures.clear();
+      readFailures.clear();
+      expect(Date.now() - Date.parse((JSON.parse(readFileSync(ownerFile, 'utf8')) as { updatedAt: string }).updatedAt)).toBeLessThan(60_000);
+      for (const [name, content] of unrelated) expect(readFileSync(join(registry, name), 'utf8')).toBe(content);
+      expect(readdirSync(registry).sort()).toEqual([ownerName, ...unrelated.keys()].sort());
+
+      // With the owner's record gone, none of the remaining entries match: no write, no machine-identity probe.
+      rmSync(ownerFile);
+      lstatFailures.set(lstatFailure, 'EIO');
+      readFailures.set(readFailure, 'EIO');
+      placeProbes.machineId = 0;
+      placeProbes.namespace = 0;
+      const runsBefore = system.runs;
+      expect(mod.renewCacheOccupancy(root, dir, process.pid)).toBe(false);
+      expect({ machineId: placeProbes.machineId, namespace: placeProbes.namespace, namingProgram: system.runs - runsBefore }).toEqual({
+        machineId: 0,
+        namespace: 0,
+        namingProgram: 0,
+      });
+      lstatFailures.clear();
+      readFailures.clear();
+      for (const [name, content] of unrelated) expect(readFileSync(join(registry, name), 'utf8')).toBe(content);
+      expect(readdirSync(registry).sort()).toEqual([...unrelated.keys()].sort());
+    } finally {
+      lstatFailures.clear();
+      readFailures.clear();
+      machineId.value = '';
+    }
+  });
+
   // Renewal runs on every tool call and must stay best-effort: a failing write or rename preserves the existing record and leaves no temp file.
   it.each([
     ['typescript', null],
@@ -524,6 +599,10 @@ describe('cache occupancy registry', () => {
     ['invalid', 'not-a-pid'],
     ['out-of-range', '0'],
   ])('renews the parent process record in a subprocess when OMC_SESSION_OWNER_PID is %s', async (_label, override) => {
+    // Reimport the script module with the real platform naming lookup so the parent publishes the same host the fresh subprocess reads.
+    machineId.value = '';
+    Object.assign(system, { kind: '', stdout: '', status: 0, runs: 0 });
+    vi.resetModules();
     // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
     const mod = await import('../../../scripts/lib/cache-occupancy.mjs');
     const pluginRoot = join(dir, 'checkout');
