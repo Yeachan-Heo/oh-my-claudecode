@@ -1,0 +1,449 @@
+/* global process */
+/**
+ * Tests for scripts/reviewer-plan.mjs, the script behind the manual pr-reviewers skill.
+ *
+ * .mjs so vitest picks it up without typechecking the script. The plan tests run the CLI
+ * against a temporary git repository. The request tests put a gh stub first on PATH: a
+ * stateful script that records each call and answers pr view, pr edit and pr comment from a
+ * state file, so the readback after a write sees what that write did.
+ */
+
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { compileCodeownersPattern, routeFor } from '../../scripts/reviewer-plan.mjs';
+
+const root = join(fileURLToPath(import.meta.url), '..', '..', '..');
+const SCRIPT = join(root, 'scripts', 'reviewer-plan.mjs');
+const NODE = process.execPath;
+const PR_URL = 'https://github.com/owner/repo/pull/7';
+const BOB_EMAIL = 'bob@example.test';
+const RECOMMENDATION_SCHEMA = 'omc.reviewer_recommendation.v0';
+const REQUEST_SCHEMA = 'omc.reviewer_request.v0';
+
+const tmp = mkdtempSync(join(tmpdir(), 'reviewer-plan-test-'));
+afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+
+const identityPath = join(tmp, 'identity.json');
+writeFileSync(identityPath, JSON.stringify({ [BOB_EMAIL]: 'bob' }));
+
+function runScript(args, { enabled = true, env = {} } = {}) {
+  const childEnv = { ...process.env, ...env };
+  delete childEnv.OMC_PR_REVIEWERS;
+  if (enabled) childEnv.OMC_PR_REVIEWERS = '1';
+  const result = spawnSync(NODE, [SCRIPT, ...args], { encoding: 'utf8', env: childEnv });
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+function gitIn(cwd, args) {
+  return execFileSync('git', ['-C', cwd, '-c', 'commit.gpgsign=false', ...args], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Bob',
+      GIT_COMMITTER_NAME: 'Bob',
+      GIT_AUTHOR_EMAIL: BOB_EMAIL,
+      GIT_COMMITTER_EMAIL: BOB_EMAIL,
+    },
+  }).trim();
+}
+
+// Two commits by bob touch src/a.ts before the base; a third one changes it after the base.
+function makeRepo(name, codeowners = 'src/ @alice\n') {
+  const repo = join(tmp, name);
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  gitIn(repo, ['init', '-q']);
+  writeFileSync(join(repo, 'CODEOWNERS'), codeowners);
+  writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+  gitIn(repo, ['add', 'CODEOWNERS', 'src/a.ts']);
+  gitIn(repo, ['commit', '-q', '-m', 'add module']);
+  writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 2;\n');
+  gitIn(repo, ['commit', '-q', '-am', 'tune module']);
+  const base = gitIn(repo, ['rev-parse', 'HEAD']);
+  writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 3;\n');
+  gitIn(repo, ['commit', '-q', '-am', 'change module']);
+  return { repo, base };
+}
+
+describe('CODEOWNERS common subset', () => {
+  it.each([
+    ['*', 'any/path.ts', true],
+    ['**', 'any/path.ts', true],
+    ['src/', 'src/a.ts', true],
+    ['src/', 'lib/src/a.ts', true],
+    ['/docs/guide.md', 'docs/guide.md', true],
+    ['/docs/guide.md', 'x/docs/guide.md', false],
+    ['src/lib', 'src/lib/a.ts', true],
+    ['src/lib', 'src/library/a.ts', false],
+  ])('pattern %s on %s matches %s', (pattern, file, expected) => {
+    expect(compileCodeownersPattern(pattern)(file)).toBe(expected);
+  });
+
+  it.each(['*.ts', 'src/**/a.ts', 'docs/?.md', '[ab].md', '!src/', '/'])('leaves %s unsupported', (pattern) => {
+    expect(compileCodeownersPattern(pattern)).toBeNull();
+  });
+});
+
+describe('maintainer routes', () => {
+  const routes = [
+    { prefix: '', primary: [], fallback: ['dana'] },
+    { prefix: 'src/', primary: ['erin'], fallback: [] },
+    { prefix: 'src/a.ts', primary: ['frank'], fallback: [] },
+  ];
+
+  it('the most specific route applies, the empty prefix is the repository fallback', () => {
+    expect(routeFor(routes, 'src/a.ts').primary).toEqual(['frank']);
+    expect(routeFor(routes, 'src/b.ts').primary).toEqual(['erin']);
+    expect(routeFor(routes, 'docs/x.md').fallback).toEqual(['dana']);
+  });
+
+  it('a prefix matches whole path segments only', () => {
+    expect(routeFor([{ prefix: 'src', primary: ['erin'], fallback: [] }], 'srcx/a.ts')).toBeUndefined();
+  });
+});
+
+describe('reviewer-plan plan', () => {
+  let fixture;
+  beforeAll(() => {
+    fixture = makeRepo('plan');
+  });
+
+  function plan(extra = []) {
+    const result = runScript(['plan', '--repo-path', fixture.repo, '--base-ref', fixture.base, ...extra]);
+    return { ...result, json: result.status === 0 ? JSON.parse(result.stdout) : null };
+  }
+
+  it('ranks the CODEOWNERS owner above the path-history contributor', () => {
+    const { status, json } = plan(['--identity-map-json', identityPath]);
+    expect(status).toBe(0);
+    expect(json).toMatchObject({ schema: RECOMMENDATION_SCHEMA, status: 'planned', codeowners_pattern_support: 'common_subset' });
+    expect(json.candidates.map((candidate) => candidate.login)).toEqual(['alice', 'bob']);
+    expect(json.candidates[0].reasons).toEqual(['repository_codeowners_match']);
+    expect(json.candidates[1].reasons).toEqual(['changed_path_git_history']);
+  });
+
+  it('drops an excluded reviewer', () => {
+    const { json } = plan(['--identity-map-json', identityPath, '--exclude-reviewer', 'alice']);
+    expect(json.candidates.map((candidate) => candidate.login)).toEqual(['bob']);
+  });
+
+  it('does not recommend a history author without a verified identity, and prints no e-mail', () => {
+    const { stdout, json } = plan();
+    expect(json.candidates.map((candidate) => candidate.login)).toEqual(['alice']);
+    expect(stdout).not.toContain('@example.test');
+  });
+
+  it('adds the declared maintainer of the changed path', () => {
+    const maintainers = join(tmp, 'maintainers.json');
+    writeFileSync(maintainers, JSON.stringify({ routes: [{ path_prefix: 'src/', primary: ['erin'] }] }));
+    const { json } = plan(['--maintainers-json', maintainers]);
+    expect(json.candidates.map((candidate) => candidate.login)).toEqual(['alice', 'erin']);
+    expect(json.candidates[1].reasons).toEqual(['repository_declared_primary_contact']);
+  });
+
+  it('reports an unsupported CODEOWNERS line with its code and skips it', () => {
+    const diag = makeRepo('diag', '*.md @carol\nsrc/ @alice\n');
+    const result = runScript(['plan', '--repo-path', diag.repo, '--base-ref', diag.base, '--identity-map-json', identityPath]);
+    const json = JSON.parse(result.stdout);
+    expect(json.diagnostics).toEqual([{ code: 'codeowners_pattern_unsupported', line: 1 }]);
+    expect(json.candidates.map((candidate) => candidate.login)).toEqual(['alice', 'bob']);
+  });
+
+  it('is off unless OMC_PR_REVIEWERS=1', () => {
+    const result = runScript(['plan', '--repo-path', fixture.repo, '--base-ref', fixture.base], { enabled: false });
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('OMC_PR_REVIEWERS=1');
+  });
+
+  it('rejects a base ref that does not resolve to a commit', () => {
+    const result = runScript(['plan', '--repo-path', fixture.repo, '--base-ref', 'no-such-ref']);
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+  });
+});
+
+describe('reviewer-plan domain evidence', () => {
+  const DAN_EMAIL = 'dan@example.test';
+  const BOT_EMAIL = 'dependabot@users.noreply.example.test';
+  const AUTHORS = {
+    ala: ['Ala', 'ala@example.test'],
+    bob: ['Bob', BOB_EMAIL],
+    cyd: ['Cyd', 'cyd@example.test'],
+    dan: ['Dan', DAN_EMAIL],
+    eve: ['Eve', 'eve@example.test'],
+    bot: ['dependabot[bot]', BOT_EMAIL],
+  };
+  const domainIdentityPath = join(tmp, 'domain-identity.json');
+  writeFileSync(
+    domainIdentityPath,
+    JSON.stringify({
+      'ala@example.test': 'ala',
+      [BOB_EMAIL]: 'bob',
+      'cyd@example.test': 'cyd',
+      [DAN_EMAIL]: 'dan',
+      [BOT_EMAIL]: 'dependabot[bot]',
+    }),
+  );
+  const domainFilesPath = join(tmp, 'domain-files.txt');
+  writeFileSync(domainFilesPath, 'src/slash/a.ts\nsrc/slash/b.ts\n');
+
+  let repo;
+  beforeAll(() => {
+    // Dan is the checkout's user.email, so he must never be recommended.
+    repo = join(tmp, 'domain');
+    mkdirSync(join(repo, 'src', 'slash'), { recursive: true });
+    mkdirSync(join(repo, 'src', 'auth'), { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    gitIn(repo, ['config', 'user.email', DAN_EMAIL]);
+    gitIn(repo, ['config', 'user.name', 'Dan']);
+    const write = (file, text) => writeFileSync(join(repo, file), text);
+    const commit = (who, message, files) => {
+      const [name, email] = AUTHORS[who];
+      const env = { ...process.env, GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email };
+      execFileSync('git', ['-C', repo, 'add', '--', ...files], { env });
+      execFileSync('git', ['-C', repo, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message], { env });
+    };
+    // Ala: 5 commits, all in b.ts.
+    write('src/slash/b.ts', 'b0\n');
+    commit('ala', 'ala 1', ['src/slash/b.ts']);
+    for (let i = 1; i <= 4; i += 1) {
+      write('src/slash/b.ts', `b${i}\n`);
+      commit('ala', `ala ${i + 1}`, ['src/slash/b.ts']);
+    }
+    // A bot: 9 commits in b.ts.
+    for (let i = 0; i < 9; i += 1) {
+      write('src/slash/b.ts', `bot${i}\n`);
+      commit('bot', `bot ${i}`, ['src/slash/b.ts']);
+    }
+    // Bob: 3 commits in a.ts, writing lines 1 to 9.
+    write('src/slash/a.ts', Array.from({ length: 9 }, (_, i) => `a${i + 1}`).join('\n') + '\n');
+    commit('bob', 'bob 1', ['src/slash/a.ts']);
+    for (const [line, text] of [[1, 'x1'], [2, 'x2']]) {
+      const lines = readFileSync(join(repo, 'src/slash/a.ts'), 'utf8').split('\n');
+      lines[line - 1] = text;
+      write('src/slash/a.ts', lines.join('\n'));
+      commit('bob', `bob ${line + 1}`, ['src/slash/a.ts']);
+    }
+    // Cyd: 1 commit in a.ts, writing lines 10 to 20.
+    write('src/slash/a.ts', `${readFileSync(join(repo, 'src/slash/a.ts'), 'utf8')}${Array.from({ length: 11 }, (_, i) => `c${i + 10}`).join('\n')}\n`);
+    commit('cyd', 'cyd 1', ['src/slash/a.ts']);
+    // Dan: 4 commits in a.ts, lines 3 to 6 only.
+    for (let i = 0; i < 4; i += 1) {
+      const lines = readFileSync(join(repo, 'src/slash/a.ts'), 'utf8').split('\n');
+      lines[2 + i] = `d${i}`;
+      write('src/slash/a.ts', lines.join('\n'));
+      commit('dan', `dan ${i}`, ['src/slash/a.ts']);
+    }
+    write('src/auth/c.ts', 'export const c = 1;\n');
+    commit('eve', 'eve auth', ['src/auth/c.ts']);
+    // The branch changes lines 12 to 14 of a.ts.
+    gitIn(repo, ['checkout', '-q', '-b', 'feat']);
+    const lines = readFileSync(join(repo, 'src/slash/a.ts'), 'utf8').split('\n');
+    for (let line = 12; line <= 14; line += 1) lines[line - 1] = `f${line}`;
+    write('src/slash/a.ts', lines.join('\n'));
+    commit('eve', 'feat change', ['src/slash/a.ts']);
+  });
+
+  function planDomain(extra) {
+    const result = runScript(['plan', '--repo-path', repo, '--base-ref', 'main', ...extra]);
+    return { ...result, json: result.status === 0 ? JSON.parse(result.stdout) : null };
+  }
+
+  it('ranks domain experts first, then path and line evidence; skips the current user and bots', () => {
+    const { status, stdout, json } = planDomain(['--domain-files', domainFilesPath, '--identity-map-json', domainIdentityPath]);
+    expect(status).toBe(0);
+    expect(json.candidates.map((candidate) => candidate.login)).toEqual(['ala', 'bob', 'cyd']);
+    expect(json.candidates[0].reasons).toEqual(['domain_history']);
+    expect(json.candidates[1].reasons).toEqual(['domain_history', 'changed_path_git_history']);
+    expect(json.candidates[2].reasons).toEqual(expect.arrayContaining(['domain_history', 'line_blame']));
+    expect(stdout).not.toContain('@example.test');
+  });
+
+  it('without --domain-files there is no domain or line evidence, and the current user stays excluded', () => {
+    const { status, json } = planDomain(['--identity-map-json', domainIdentityPath]);
+    expect(status).toBe(0);
+    expect(json.candidates.map((candidate) => candidate.login)).toEqual(['bob', 'cyd']);
+    for (const candidate of json.candidates) {
+      expect(candidate.reasons).not.toContain('domain_history');
+      expect(candidate.reasons).not.toContain('line_blame');
+    }
+  });
+
+  it('rejects an empty --domain-files list', () => {
+    const empty = join(tmp, 'empty-domain-files.txt');
+    writeFileSync(empty, '\n');
+    const { status, stdout, stderr } = planDomain(['--domain-files', empty, '--identity-map-json', domainIdentityPath]);
+    expect(status).toBe(2);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('--domain-files');
+  });
+
+  it('refuses to rank on the base branch and names it', () => {
+    const onBase = makeRepo('on-base');
+    gitIn(onBase.repo, ['checkout', '-q', '-B', 'main']);
+    const result = runScript(['plan', '--repo-path', onBase.repo, '--base-ref', 'main']);
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('main');
+  });
+});
+
+// gh stub: a stateful script that logs each call and answers pr view, pr edit and pr comment
+// from a state file. GH_STUB_EDIT_STDERR makes pr edit fail with that stderr text.
+const GH_STUB = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+const { GH_STUB_LOG, GH_STUB_STATE, GH_STUB_EDIT_STDERR } = process.env;
+const args = process.argv.slice(2);
+appendFileSync(GH_STUB_LOG, JSON.stringify(args) + '\\n');
+const state = JSON.parse(readFileSync(GH_STUB_STATE, 'utf8'));
+const save = () => writeFileSync(GH_STUB_STATE, JSON.stringify(state));
+const [group, verb] = args;
+if (group === 'pr' && verb === 'view') {
+  process.stdout.write(JSON.stringify(state.view));
+} else if (group === 'pr' && verb === 'edit') {
+  if (GH_STUB_EDIT_STDERR) {
+    process.stderr.write(GH_STUB_EDIT_STDERR + '\\n');
+    process.exit(1);
+  }
+  state.view.reviewRequests.push({ login: args[args.indexOf('--add-reviewer') + 1] });
+  save();
+} else if (group === 'pr' && verb === 'comment') {
+  state.view.comments.push({ body: args[args.indexOf('--body') + 1] });
+  save();
+} else {
+  process.stderr.write('unexpected gh call\\n');
+  process.exit(2);
+}
+`;
+
+// The request tests use a POSIX shell wrapper as the gh binary.
+const posixOnly = process.platform === 'win32' ? describe.skip : describe;
+
+posixOnly('reviewer-plan request with a gh stub', () => {
+  const binDir = join(tmp, 'bin');
+  const statePath = join(tmp, 'gh-state.json');
+  const logPath = join(tmp, 'gh-calls.log');
+  let fixture;
+
+  beforeAll(() => {
+    fixture = makeRepo('request');
+    mkdirSync(binDir);
+    const stub = join(tmp, 'gh-stub.mjs');
+    writeFileSync(stub, GH_STUB);
+    const gh = join(binDir, 'gh');
+    writeFileSync(gh, `#!/bin/sh\nexec "${NODE}" "${stub}" "$@"\n`);
+    chmodSync(gh, 0o755);
+  });
+
+  function resetGh({ author = 'erin', reviewRequests = [] } = {}) {
+    writeFileSync(statePath, JSON.stringify({ view: { author: { login: author }, reviewRequests, reviews: [], comments: [] } }));
+    writeFileSync(logPath, '');
+  }
+
+  function ghCalls() {
+    return readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  }
+
+  function writesOf(calls) {
+    return calls.filter(([group, verb]) => group === 'pr' && (verb === 'edit' || verb === 'comment'));
+  }
+
+  function ghEnv(editStderr = '') {
+    return {
+      PATH: `${binDir}${delimiter}${process.env.PATH}`,
+      GH_STUB_LOG: logPath,
+      GH_STUB_STATE: statePath,
+      GH_STUB_EDIT_STDERR: editStderr,
+    };
+  }
+
+  function request({ execute = false, editStderr = '' } = {}) {
+    const args = ['request', '--pr', PR_URL, '--repo-path', fixture.repo, '--base-ref', fixture.base, '--identity-map-json', identityPath];
+    if (execute) args.push('--execute');
+    const result = runScript(args, { env: ghEnv(editStderr) });
+    return { ...result, json: result.stdout ? JSON.parse(result.stdout) : null };
+  }
+
+  it('previews the top candidate without any write', () => {
+    resetGh();
+    const { status, json } = request();
+    expect(status).toBe(0);
+    expect(json).toMatchObject({ schema: REQUEST_SCHEMA, status: 'preview', pr: PR_URL, reviewer: 'alice' });
+    expect(writesOf(ghCalls())).toEqual([]);
+  });
+
+  it('requests the top candidate and verifies the request on readback', () => {
+    resetGh();
+    const { status, json } = request({ execute: true });
+    expect(status).toBe(0);
+    expect(json).toMatchObject({ status: 'requested_verified', reviewer: 'alice' });
+    expect(writesOf(ghCalls())).toEqual([['pr', 'edit', PR_URL, '--add-reviewer', 'alice']]);
+  });
+
+  it('writes nothing on a second run once a reviewer is requested', () => {
+    resetGh();
+    request({ execute: true });
+    writeFileSync(logPath, '');
+    const { status, json } = request({ execute: true });
+    expect(status).toBe(0);
+    expect(json.status).toBe('already_requested');
+    expect(writesOf(ghCalls())).toEqual([]);
+  });
+
+  it('comments with a mention only after a confirmed 403 and verifies the comment', () => {
+    resetGh();
+    const { status, json } = request({ execute: true, editStderr: 'HTTP 403: Resource not accessible by integration' });
+    expect(status).toBe(0);
+    expect(json).toMatchObject({ status: 'commented_verified', reviewer: 'alice' });
+    const writes = writesOf(ghCalls());
+    expect(writes.map(([, verb]) => verb)).toEqual(['edit', 'comment']);
+    const comment = writes[1];
+    expect(comment.slice(0, 3)).toEqual(['pr', 'comment', PR_URL]);
+    expect(comment[comment.indexOf('--body') + 1]).toContain('@alice');
+  });
+
+  it('treats the visible fallback comment as the request already made', () => {
+    resetGh();
+    request({ execute: true, editStderr: 'HTTP 404: Not Found' });
+    writeFileSync(logPath, '');
+    const { json } = request({ execute: true, editStderr: 'HTTP 404: Not Found' });
+    expect(json.status).toBe('already_requested');
+    expect(writesOf(ghCalls())).toEqual([]);
+  });
+
+  it('does not comment after a network error', () => {
+    resetGh();
+    const { status, json } = request({ execute: true, editStderr: 'error connecting to api.github.com: dial tcp: i/o timeout' });
+    expect(status).toBe(1);
+    expect(json.status).toBe('request_failed');
+    expect(writesOf(ghCalls()).map(([, verb]) => verb)).toEqual(['edit']);
+  });
+
+  it('never recommends the pull request author', () => {
+    resetGh({ author: 'alice' });
+    const { json } = request();
+    expect(json).toMatchObject({ status: 'preview', reviewer: 'bob' });
+  });
+
+  it('counts a reviewer already requested by a person as coverage', () => {
+    resetGh({ reviewRequests: [{ login: 'carol' }] });
+    const { json } = request({ execute: true });
+    expect(json.status).toBe('already_requested');
+    expect(writesOf(ghCalls())).toEqual([]);
+  });
+
+  it('is off unless OMC_PR_REVIEWERS=1, and calls no gh', () => {
+    resetGh();
+    const result = runScript(
+      ['request', '--pr', PR_URL, '--repo-path', fixture.repo, '--base-ref', fixture.base, '--execute'],
+      { enabled: false, env: ghEnv() },
+    );
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('OMC_PR_REVIEWERS=1');
+    expect(ghCalls()).toEqual([]);
+  });
+});
