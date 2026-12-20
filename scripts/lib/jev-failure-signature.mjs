@@ -63,6 +63,18 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         k++;
         continue;
       }
+      if (c === '$' && command[k + 1] === "'") {
+        k += 2;
+        while (k < end) {
+          if (command[k] === '\\') {
+            k += 2;
+            continue;
+          }
+          if (command[k] === "'") break;
+          k++;
+        }
+        continue;
+      }
       if (c === "'" || c === '`') {
         k++;
         while (k < end && command[k] !== c) {
@@ -90,6 +102,18 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         const d = command[j];
         if (d === '\\') {
           j++;
+          continue;
+        }
+        if (d === '$' && command[j + 1] === "'") {
+          j += 2;
+          while (j < end) {
+            if (command[j] === '\\') {
+              j += 2;
+              continue;
+            }
+            if (command[j] === "'") break;
+            j++;
+          }
           continue;
         }
         if (d === "'") {
@@ -383,6 +407,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     return normalized;
   };
+  const normalizeArithmeticChild = (raw) => {
+    const normalized = collapseShellWhitespace('$(' + raw + ')', shell);
+    return normalized.slice(2, -1);
+  };
   const normalizeBacktickChild = (raw) => normalizeChild(unescapeBacktickChild(raw));
   // Pattern operands (`#`, `%`, `/`, `^`, `,`) treat single quotes as quoting even inside a
   // double-quoted expansion, while value operands (`:-` and friends) keep them literal.
@@ -485,6 +513,17 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       paramSubscriptEnd: header.subscriptEnd,
     };
   };
+  const childParameterFrameFields = (start, parent, at) => {
+    const fields = parameterFrameFields(start);
+    if (parent && (parent.paramPattern === true || inParameterSubscript(parent, at))) fields.paramPattern = true;
+    return fields;
+  };
+  const normalizeSubstitutionChild = (opener, close) => {
+    const raw = command.slice(opener.index + 1, close);
+    return opener.ch === '(' && command[opener.index + 1] === '('
+      ? normalizeArithmeticChild(raw)
+      : normalizeChild(raw);
+  };
   const normalizeParameterChildren = (start, end, enclosingQuote = null) => {
     let result = '';
     let quote = null;
@@ -533,8 +572,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           const opener = joinedOpener(k + 1);
           if (opener) {
             const close = findSubstitutionEnd(opener.index, opener.ch);
-            if (opener.ch === '(') result += '$(' + normalizeChild(command.slice(opener.index + 1, close)) + ')';
-            else result += '${' + normalizeParameterChildren(opener.index + 1, close, quote === 'double' || outerDouble ? 'double' : null) + '}';
+            if (opener.ch === '(') result += '$(' + normalizeSubstitutionChild(opener, close) + ')';
+            else result += '${' + normalizeParameterChildren(opener.index + 1, close, quote === 'double' || (outerDouble && !patternOperand && !inSubscript(k)) ? 'double' : null) + '}';
             k = close + 1;
             continue;
           }
@@ -573,8 +612,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         const opener = joinedOpener(k + 1);
         if (opener) {
           const close = findSubstitutionEnd(opener.index, opener.ch);
-          if (opener.ch === '(') result += '$(' + normalizeChild(command.slice(opener.index + 1, close)) + ')';
-          else result += '${' + normalizeParameterChildren(opener.index + 1, close, quote === 'double' || outerDouble ? 'double' : null) + '}';
+          if (opener.ch === '(') result += '$(' + normalizeSubstitutionChild(opener, close) + ')';
+          else result += '${' + normalizeParameterChildren(opener.index + 1, close, quote === 'double' || (outerDouble && !patternOperand && !inSubscript(k)) ? 'double' : null) + '}';
           k = close + 1;
           continue;
         }
@@ -643,10 +682,15 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     const paramFields = opener.ch === '{'
       ? parameterFrameFields(opener.index + 1)
       : { paramPattern: false, paramSubscriptStart: -1, paramSubscriptEnd: -1 };
+    if (opener.ch === '{' && current
+      && (current.paramPattern === true || inParameterSubscript(current, index))) {
+      paramFields.paramPattern = true;
+    }
     frame.regexSubShells.push({
       kind: opener.ch === '(' ? 'paren' : 'brace',
       quote: null, parenDepth: 0, childStart: frame.buf.length, wordStart: true,
       enclosingDouble: opener.ch === '{' && enclosingDouble,
+      arithmetic: opener.ch === '(' && command[opener.index + 1] === '(',
       ...paramFields,
     });
     return opener.index;
@@ -816,8 +860,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         if (opener) {
           const end = findSubstitutionEnd(opener.index, opener.ch);
           if (opener.ch === '(') {
-            const rawChild = command.slice(opener.index + 1, end);
-            out += '$(' + normalizeChild(rawChild) + ')';
+            out += '$(' + normalizeSubstitutionChild(opener, end) + ')';
           } else {
             out += '${' + normalizeParameterChildren(opener.index + 1, end, top.globQuote === 'double' ? 'double' : null) + '}';
           }
@@ -1008,7 +1051,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             const hasNormalizingAncestor = top.regexSubShells
               .slice(0, -1)
               .some((ancestor) => ancestor.kind === 'paren' || ancestor.kind === 'backtick');
-            top.buf = top.buf.slice(0, sub.childStart) + (hasNormalizingAncestor ? raw : normalizeChild(raw)) + ')';
+            const normalized = sub.arithmetic ? normalizeArithmeticChild(raw) : normalizeChild(raw);
+            top.buf = top.buf.slice(0, sub.childStart) + (hasNormalizingAncestor ? raw : normalized) + ')';
             top.regexSubShells.pop();
           }
         } else if (ch === '}' && sub.kind === 'brace') {
@@ -1254,7 +1298,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           if (opener?.ch === '{') {
             out += '{';
             i = opener.index;
-            stack.push({ quote: 'param', paramQuote: null, paramEnclosingDouble: true, ...parameterFrameFields(opener.index + 1) });
+            stack.push({ quote: 'param', paramQuote: null, paramEnclosingDouble: true, ...childParameterFrameFields(opener.index + 1, top, i) });
           } else if (opener?.ch === '(') {
             out += '(';
             i = opener.index;
@@ -1286,7 +1330,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         if (opener?.ch === '{') {
           out += '{';
           i = opener.index;
-          stack.push({ quote: 'param', paramQuote: null, paramEnclosingDouble: top.paramEnclosingDouble === true, ...parameterFrameFields(opener.index + 1) });
+          stack.push({ quote: 'param', paramQuote: null, paramEnclosingDouble: top.paramEnclosingDouble === true, ...childParameterFrameFields(opener.index + 1, top, i) });
         } else if (opener?.ch === '(') {
           out += '(';
           i = opener.index;
@@ -1373,7 +1417,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         if (opener?.ch === '{') {
           out += '${';
           i = opener.index;
-          stack.push({ quote: 'param', paramQuote: null, paramEnclosingDouble: true, ...parameterFrameFields(opener.index + 1) });
+          stack.push({ quote: 'param', paramQuote: null, paramEnclosingDouble: true, ...childParameterFrameFields(opener.index + 1, top, i) });
         } else if (opener?.ch === '(') {
           out += '$(';
           i = opener.index;
@@ -1443,7 +1487,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         flushSpace();
         out += '${';
         i = opener.index;
-        stack.push({ quote: 'param', paramQuote: null, paramEnclosingDouble: top.quote === 'double', ...parameterFrameFields(opener.index + 1) });
+        stack.push({ quote: 'param', paramQuote: null, paramEnclosingDouble: top.quote === 'double', ...childParameterFrameFields(opener.index + 1, top, i) });
         wordStart = false;
       } else if (opener?.ch === '(') {
         flushSpace();

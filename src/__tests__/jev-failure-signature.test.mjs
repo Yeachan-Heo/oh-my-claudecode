@@ -356,6 +356,10 @@ describe('errorSeriesKey', () => {
     expect(exit(globLookupSubscript)).not.toBe(exit(globLookupSubscript.replace("['$(printf foo  bar)']:-", "['$(printf foo bar)']:-")));
     const globLookupAnsiSubscript = "declare -A a=([$'$(printf foo  bar)']=x); echo banner; a=(@(\"${a[$'$(printf foo  bar)']:-missing}\"))" + globTail;
     expect(exit(globLookupAnsiSubscript)).not.toBe(exit(globLookupAnsiSubscript.replace("$'$(printf foo  bar)'", "$'$(printf foo bar)'")));
+    const globNestedPatternValue = "v='$(printf foo  bar)'; unset w; echo banner; a=(@(\"${v#${w:-'$(printf foo  bar)'}}\"))" + globTail;
+    expect(exit(globNestedPatternValue)).not.toBe(exit(globNestedPatternValue.replace("w:-'$(printf foo  bar)'", "w:-'$(printf foo bar)'")));
+    const globNestedSubscriptParam = "declare -A a=([x]=y); echo banner; a=(@(\"${a[${w:-'x'}]}\"))" + globTail;
+    expect(exit(globNestedSubscriptParam)).toBe(exit(globNestedSubscriptParam.replace('test -f', 'test  -f')));
     // Unquoted blanks inside associative-array assignment subscripts are key data.
     const assocKey = 'echo banner; declare -A a=([foo  bar]=x); declare -p a; false';
     expect(exit(assocKey)).not.toBe(exit(assocKey.replace('[foo  bar]', '[foo bar]')));
@@ -388,6 +392,12 @@ describe('errorSeriesKey', () => {
     const quotedArrayElement = 'echo banner; declare -A a=(["v\\"q" [foo  bar]=x); declare -p a; false';
     expect(exit(quotedArrayElement)).not.toBe(exit(quotedArrayElement.replace('[foo  bar]', '[foo bar]')));
     expect(exit(quotedArrayElement)).toBe(exit(quotedArrayElement.replace('; declare -p', ';   declare -p')));
+    const ansiArrayKey = "echo banner; declare -A a=([$'can\\'t'  key]=x); declare -p a; false";
+    expect(exit(ansiArrayKey)).not.toBe(exit(ansiArrayKey.replace("'  key]=", "' key]=")));
+    expect(exit(ansiArrayKey)).toBe(exit(ansiArrayKey.replace('; declare -p', ';   declare -p')));
+    const ansiArrayElement = "echo banner; declare -A a=($'v\\'q' [foo  bar]=x); declare -p a; false";
+    expect(exit(ansiArrayElement)).not.toBe(exit(ansiArrayElement.replace('[foo  bar]', '[foo bar]')));
+    expect(exit(ansiArrayElement)).toBe(exit(ansiArrayElement.replace('; declare -p', ';   declare -p')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -449,6 +459,10 @@ describe('errorSeriesKey', () => {
     expect(exit(regexLookupSubscript)).not.toBe(exit(regexLookupSubscript.replace("['$(printf foo  bar)']:-", "['$(printf foo bar)']:-")));
     const regexLookupAnsiSubscript = "declare -A a=([$'$(printf foo  bar)']=x); echo banner; [[ x =~ \"${a[$'$(printf foo  bar)']:-missing}\" ]]; false";
     expect(exit(regexLookupAnsiSubscript)).not.toBe(exit(regexLookupAnsiSubscript.replace("$'$(printf foo  bar)'", "$'$(printf foo bar)'")));
+    const regexNestedPatternValue = "v='$(printf foo  bar)'; unset w; echo banner; [[ x =~ \"${v#${w:-'$(printf foo  bar)'}}\" ]]; false";
+    expect(exit(regexNestedPatternValue)).not.toBe(exit(regexNestedPatternValue.replace("w:-'$(printf foo  bar)'", "w:-'$(printf foo bar)'")));
+    const regexNestedSubscriptParam = "declare -A a=([x]=y); echo banner; [[ x =~ \"${a[${w:-'x'}]}\" ]]; false";
+    expect(exit(regexNestedSubscriptParam)).toBe(exit(regexNestedSubscriptParam.replace('; false', ';   false')));
     const regexParamPatternQuotedLiteral = `unset v; echo banner; [[ x =~ "\${v#'$(printf foo  bar)'}" ]]; false`;
     expect(exit(regexParamPatternQuotedLiteral)).not.toBe(exit(regexParamPatternQuotedLiteral.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
     const terminatedNewline = 'echo banner;\nfalse';
@@ -703,6 +717,14 @@ describe('errorSeriesKey', () => {
     expect(exit(regexChildUnquotedNestedBacktick)).toBe(exit(regexChildUnquotedNestedBacktick.replace(']] && echo', ']]   &&   echo')));
     const arithNewline = 'echo banner; ((1 +\n2)); false';
     expect(exit(arithNewline)).toBe(exit('echo banner; ((1 + 2)); false'));
+    expect(exit('echo banner; [[ 3 =~ "$((1 +\n2))" ]]; false'))
+      .toBe(exit('echo banner; [[ 3 =~ "$((1 + 2))" ]]; false'));
+    expect(exit('echo banner; a=(@("$((1 +\n2))")); false'))
+      .toBe(exit('echo banner; a=(@("$((1 + 2))")); false'));
+    expect(exit('echo banner; a=(@("${v:-$((1 +\n2))}")); false'))
+      .toBe(exit('echo banner; a=(@("${v:-$((1 + 2))}")); false'));
+    expect(exit('echo banner; a=(@("${v:-"$((1 +\n2))"}")); false'))
+      .toBe(exit('echo banner; a=(@("${v:-"$((1 + 2))"}")); false'));
     const arithSubstNewline = 'echo $((1 +\n2))';
     expect(exit(arithSubstNewline)).toBe(exit('echo $((1 + 2))'));
     const arithChildNewline = 'echo banner; echo $(( $(printf 1 >&2\nprintf 2) + 1 )); false';
@@ -881,6 +903,11 @@ describe('errorSeriesKey', () => {
     expect(exit(lookupSubscriptPattern)).toBe(exit(lookupSubscriptPattern.replace('; false', ';   false')));
     const lookupSubscriptAnsi = "declare -A a=([$'$(printf foo  bar)']=x); echo banner; echo \"${a[$'$(printf foo  bar)']:-missing}\"; false";
     expect(exit(lookupSubscriptAnsi)).not.toBe(exit(lookupSubscriptAnsi.replace("$'$(printf foo  bar)'", "$'$(printf foo bar)'")));
+    const nestedPatternValue = "v='$(printf foo  bar)'; unset w; echo banner; printf '<%s>\\n' \"${v#${w:-'$(printf foo  bar)'}}\"; false";
+    expect(exit(nestedPatternValue)).not.toBe(exit(nestedPatternValue.replace("w:-'$(printf foo  bar)'", "w:-'$(printf foo bar)'")));
+    expect(exit(nestedPatternValue)).toBe(exit(nestedPatternValue.replace('; false', ';   false')));
+    const nestedSubscriptParam = "declare -A a=([x]=y); echo banner; echo \"${a[${w:-'x'}]}\"; false";
+    expect(exit(nestedSubscriptParam)).toBe(exit(nestedSubscriptParam.replace('; false', ';   false')));
     // Length, indirect, numeric and special-parameter pattern forms keep the same operand rules.
     const paramLength = 'v=abc; echo banner; echo ${#v}; test -f /missing';
     expect(exit(paramLength)).toBe(exit(paramLength.replace('; test -f', ';   test -f')));
@@ -896,6 +923,9 @@ describe('errorSeriesKey', () => {
       expect(exit(command)).toBe(exit(command.replace('; false', ';   false')));
     }
     expect(exit('echo ${')).not.toBe(exit('echo ${a'));
+    expect(exit("echo ${arr['unterminated")).not.toBe(exit("echo ${arr['different"));
+    expect(exit('echo ${arr["unterminated')).not.toBe(exit('echo ${arr["different'));
+    expect(exit('echo ${arr[a\\ b')).not.toBe(exit('echo ${arr[a\\ c'));
     const continuedParamPattern = "v='$(printf foo  bar)'; echo banner; printf '<%s>\\n' \"${v\\\n#'$(printf foo  bar)'}\"; false";
     expect(exit(continuedParamPattern)).not.toBe(exit(continuedParamPattern.replace("#'$(printf foo  bar)'", "#'$(printf foo bar)'")));
     expect(exit(continuedParamPattern)).toBe(exit(continuedParamPattern.replace('; false', ';   false')));
