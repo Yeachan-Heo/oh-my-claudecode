@@ -589,6 +589,54 @@ describe("escalate: stale re-escalation", () => {
     expect(readStore(file)[0].pending_raise).toBeUndefined();
   });
 
+  it("renews queued pending leases before each delivery", async () => {
+    const t0 = new Date("2026-12-20T00:00:00Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(t0);
+    try {
+      writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
+      const { esc } = await load();
+      const file = esc.escalationStorePath();
+      const raisedAt = new Date(t0.getTime() - 5 * HOUR_MS).toISOString();
+      const entry = (id: string) => ({
+        id,
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: id,
+        created_at: raisedAt,
+        last_escalated_at: raisedAt,
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      });
+      writeStore(file, [entry("esc-renew-a"), entry("esc-renew-b")]);
+      let finish: (result: { ok: boolean; status: number }) => void = () => {};
+      const gate = new Promise<{ ok: boolean; status: number }>((resolve) => {
+        finish = resolve;
+      });
+      fetchMock.mockImplementationOnce(async () => {
+        vi.setSystemTime(new Date(t0.getTime() + 2 * HOUR_MS));
+        return { ok: true, status: 200 };
+      });
+      fetchMock.mockImplementationOnce(() => gate);
+
+      const run = esc.reescalateStale(file, { now: t0 });
+      for (let i = 0; i < 100 && fetchMock.mock.calls.length < 2; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const second = readStore(file).find((record) => record.id === "esc-renew-b")!;
+      expect((second.pending_raise as { started_at: string }).started_at).toBe(
+        new Date(t0.getTime() + 2 * HOUR_MS).toISOString(),
+      );
+      finish({ ok: false, status: 500 });
+      await run;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("settles a delivered raise before waiting on the next delivery", async () => {
     writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
     const { esc } = await load();

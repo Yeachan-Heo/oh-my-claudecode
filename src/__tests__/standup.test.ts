@@ -22,6 +22,7 @@ const STANDUP = join(REPO_ROOT, 'skills', 'standup', 'scripts', 'standup.mjs');
 const SKILL_MD = join(REPO_ROOT, 'skills', 'standup', 'SKILL.md');
 const AGENT_BRIEF = join(REPO_ROOT, 'skills', 'standup', 'agent-brief.md');
 const posixIt = process.platform === 'win32' ? it.skip : it;
+const linuxIt = process.platform === 'linux' ? it : it.skip;
 
 const GIT_IDENTITY = {
   GIT_AUTHOR_NAME: 'Standup Test',
@@ -695,6 +696,43 @@ describe('standup skill: room protocol', () => {
       expect(existsSync(lock)).toBe(false);
     } finally {
       child.kill('SIGKILL');
+    }
+  }, 30_000);
+
+  linuxIt('reclaims an aged lock owned by a zombie process', async () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+    const lock = `${roomPath(repo)}.lock`;
+    const py = spawn('python3', ['-c', [
+      'import os, time',
+      'pid = os.fork()',
+      'if pid == 0:',
+      '    os._exit(0)',
+      'while True:',
+      '    try:',
+      '        s = open(f"/proc/{pid}/stat").read()',
+      '        if s[s.rfind(")") + 2] == "Z": break',
+      '    except OSError:',
+      '        pass',
+      '    time.sleep(0.01)',
+      'print(pid, flush=True)',
+      'time.sleep(30)',
+    ].join('\n')], { stdio: ['ignore', 'pipe', 'ignore'] });
+    try {
+      const zombiePid = Number(await new Promise<string>((resolve) => py.stdout!.once('data', (data) => resolve(String(data)))));
+      expect(zombiePid).toBeGreaterThan(0);
+      mkdirSync(lock);
+      writeFileSync(join(lock, `owner-${zombiePid}-${Date.now() - 60_000}-deadbeef`), '');
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(lock, old, old);
+
+      const result = standup(repo, ['post', '--agent', 'late', '--message', 'written despite zombie owner']);
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(roomPath(repo), 'utf8')).toContain('written despite zombie owner');
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      py.kill('SIGKILL');
     }
   }, 30_000);
 

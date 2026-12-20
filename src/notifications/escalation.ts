@@ -329,6 +329,10 @@ export async function reescalateStale(
   });
   if (options.dryRun || pending.length === 0) return pending.map((raise) => raise.change);
   for (const raise of pending) {
+    if (!claimRaiseForDelivery(file, raise, token)) {
+      raise.change.delivered = false;
+      continue;
+    }
     try {
       raise.change.delivered = await raiseReachedLevel(raise.change.record, settings);
     } catch {
@@ -346,6 +350,23 @@ async function raiseReachedLevel(record: EscalationRecord, settings: EscalationS
   if (routes.includes("inbox") && escalationPlatforms(routes).length === 0) return true;
   const result = await routeEscalation(record, settings);
   return result?.anySuccess === true;
+}
+
+/** Claims one raise for delivery and renews the lease of every queued raise of this batch under the store lock. */
+function claimRaiseForDelivery(file: string, raise: PendingSettlement, token: string): boolean {
+  return withStoreLock(file, () => {
+    const escalations = readEscalations(file);
+    const current = escalations.find((record) => record.id === raise.before.id);
+    if (!current || !current.pending_raise || current.pending_raise.token !== token) return false;
+    const startedAt = new Date().toISOString();
+    for (const record of escalations) {
+      if (record.pending_raise && record.pending_raise.token === token) {
+        record.pending_raise = { ...record.pending_raise, started_at: startedAt };
+      }
+    }
+    writeEscalations(file, escalations);
+    return true;
+  });
 }
 
 /** Clears pending raises and puts back the severity, count and raise time of raises that reached no platform. Other fields, such as an acknowledgement made meanwhile, stay. */

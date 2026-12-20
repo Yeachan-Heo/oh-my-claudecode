@@ -208,12 +208,26 @@ function processStartMs(pid) {
   return null;
 }
 
+function processIsZombie(pid) {
+  if (process.platform !== "linux") return false;
+  try {
+    const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const end = statText.lastIndexOf(")");
+    if (end < 0) return false;
+    const state = statText.slice(end + 2).split(" ")[0];
+    return state === "Z" || state === "X";
+  } catch {
+    return false;
+  }
+}
+
 function processIsAlive(pid, tokenCreatedMs) {
   try {
     process.kill(pid, 0);
   } catch (err) {
     if (err.code !== "EPERM") return false;
   }
+  if (processIsZombie(pid)) return false;
   const started = processStartMs(pid);
   if (started !== null && tokenCreatedMs !== null && tokenCreatedMs + 2_000 < started) return false;
   return true;
