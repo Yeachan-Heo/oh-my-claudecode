@@ -60,6 +60,8 @@ sequenceDiagram
     Hook-->>CLI: allow / deny + facts
 ```
 
+When the `render_mermaid` tool is available, render the diagram for the terminal with it: pass the Mermaid source, with its header on a line of its own, and show the returned text.
+
 **Diff** — the shape of a change when the surrounding structure already exists. Match the diff to the topic:
 
 a component change:
