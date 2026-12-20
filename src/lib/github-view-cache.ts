@@ -113,11 +113,30 @@ async function activeGhToken(host: string): Promise<string | undefined> {
   }
 }
 
+/** The top-level host names configured in gh's hosts.yml, in file order. */
+function configuredHosts(): string[] {
+  const hosts = readHostsFile();
+  if (hosts === undefined) return [];
+  const names: string[] = [];
+  for (const line of hosts.split(/\r?\n/)) {
+    const match = /^(\S+):\s*$/.exec(line);
+    if (match) names.push(match[1].replace(/^['"]|['"]$/g, ''));
+  }
+  return names;
+}
+
+/** gh's default host: GH_HOST, else the only configured host in hosts.yml, else github.com. */
+function defaultGhHost(): string {
+  if (process.env.GH_HOST) return process.env.GH_HOST;
+  const hosts = configuredHosts();
+  return hosts.length === 1 ? hosts[0] : 'github.com';
+}
+
 /** The host of a `[HOST/]OWNER/REPO` repository, or gh's default host when none is given. */
 function targetHost(repo: string | undefined): string {
   const parts = repo?.split('/') ?? [];
   if (parts.length === 3 && parts[0]) return parts[0];
-  return process.env.GH_HOST || 'github.com';
+  return defaultGhHost();
 }
 
 /** gh treats github.com, its ghe.com subdomains and github.localhost as public hosts; all others are Enterprise. */

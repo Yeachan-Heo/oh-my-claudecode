@@ -132,7 +132,9 @@ function reviewCommentLines(pages: string): string[] {
     .filter((item): item is ReviewComment => typeof item === 'object' && item !== null)
     .map((comment) => {
       const line = comment.line ?? comment.original_line ?? '?';
-      const body = String(comment.body ?? '').replace(/\s*\n\s*/g, ' ');
+      // Collapse each whitespace run that contains a line break; runs without one (such as indentation on a
+      // single line) stay as they are, and a callback avoids backtracking over long runs in quadratic time.
+      const body = String(comment.body ?? '').replace(/\s+/g, (run) => (run.includes('\n') ? ' ' : run));
       return `${String(comment.path ?? '?')}:${String(line)} ${String(comment.user?.login ?? '?')}: ${body}`;
     });
 }

@@ -47,6 +47,7 @@ const TOUCHED_ENV = [
   'FAKE_GH_ISSUE_BODY',
   'FAKE_GH_ISSUE_DELAY_MS',
   'FAKE_GH_REPO_HOST',
+  'FAKE_GH_COMMENT_BODY',
 ] as const;
 const savedEnv = new Map<string, string | undefined>(TOUCHED_ENV.map((name) => [name, process.env[name]]));
 
@@ -83,7 +84,8 @@ if (args[0] === 'auth' && args[1] === 'token') {
   process.stdout.write('diff --git a/f b/f\\n+added\\n');
 } else if (args[0] === 'api') {
   // Two pages, each a JSON array, written one after the other as gh --paginate does.
-  process.stdout.write('[{"path":"f.ts","line":3,"user":{"login":"x"},"body":"a][b"}]');
+  const firstBody = process.env.FAKE_GH_COMMENT_BODY || 'a][b';
+  process.stdout.write('[{"path":"f.ts","line":3,"user":{"login":"x"},"body":' + JSON.stringify(firstBody) + '}]');
   process.stdout.write('[{"path":"g.ts","original_line":5,"user":{"login":"y"},"body":"c\\\\nd"}]');
 } else {
   fail('gh: unexpected call');
@@ -153,6 +155,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       'FAKE_GH_ISSUE_BODY',
       'FAKE_GH_ISSUE_DELAY_MS',
       'FAKE_GH_REPO_HOST',
+      'FAKE_GH_COMMENT_BODY',
     ]) {
       delete process.env[name];
     }
@@ -320,6 +323,23 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     process.env.FAKE_GH_GHE_TOKEN = 'ghe-keyring-two';
     const rotated = await tool.handler(enterpriseIssue);
     expect(firstLine(rotated)).toBe('Fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
+  });
+
+  it('uses gh default host for unqualified repositories when only an Enterprise login is configured', async () => {
+    writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), 'ghe.example.com:\n  user: enterprise\n');
+    process.env.GH_TOKEN = 'public-token-one';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
+    const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+    expect(callsOf('issue')[0]).toEqual(['issue', 'view', '1', '--repo', 'a/b']);
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+
+    process.env.GH_TOKEN = 'public-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
     expect(callsOf('issue')).toHaveLength(2);
   });
 
@@ -532,6 +552,17 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       ['api', 'repos/e/r/pulls/2/comments', '--paginate', '--hostname', 'github.com'],
     ]);
     expect(cachedFiles()).toHaveLength(2);
+  });
+
+  it('folds long inline-comment whitespace in linear time without joining non-newline spaces', async () => {
+    const longBody = 'a' + ' '.repeat(60_000) + 'b';
+    process.env.FAKE_GH_COMMENT_BODY = longBody;
+    const start = performance.now();
+    const result = await tool.handler({ kind: 'pr', number: 2, repo: 'a/b', comments: true });
+    const elapsed = performance.now() - start;
+    expect(elapsed).toBeLessThan(1500);
+    expect(textOf(result)).toContain('f.ts:3 x: a');
+    expect(textOf(result)).not.toContain('f.ts:3 x: a b');
   });
 
   it('skips the stored view when refresh is true and stores the new one', async () => {
