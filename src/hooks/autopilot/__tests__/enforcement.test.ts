@@ -8,8 +8,13 @@ import {
   checkAutopilot,
   detectAnySignal,
   detectSignal,
+  getExpectedSignalForPhase,
 } from "../enforcement.js";
-import { initPipeline, readPipelineTracking } from "../pipeline.js";
+import {
+  getCurrentCompletionSignal,
+  initPipeline,
+  readPipelineTracking,
+} from "../pipeline.js";
 import {
   initAutopilot,
   readAutopilotState,
@@ -123,5 +128,75 @@ describe("autopilot enforcement regressions", () => {
       shouldBlock: true,
       phase: "execution",
     });
+  });
+
+  it.each(
+    ["expansion", "planning", "execution", "qa", "validation"].flatMap((phase) => [
+      { phase, withSignal: false },
+      { phase, withSignal: true },
+    ]),
+  )(
+    "does not throw on a minimal state in $phase (completion signal in transcript: $withSignal)",
+    async ({ phase, withSignal }) => {
+      const sessionId = `minimal-${phase}-${withSignal ? "signal" : "idle"}`;
+      writeAutopilotState(
+        testDir,
+        {
+          active: true,
+          phase,
+          iteration: 1,
+          max_iterations: 10,
+          session_id: sessionId,
+          prompt: "fix bug",
+        } as unknown as AutopilotState,
+        sessionId,
+      );
+      const signal = getExpectedSignalForPhase(phase);
+      if (withSignal && signal) writeSessionTranscript(sessionId, signal);
+
+      await expect(checkAutopilot(sessionId, testDir)).resolves.not.toBeNull();
+    },
+  );
+
+  it("refuses a traversal session id before it reads a planted transcript", async () => {
+    const claudeDir = getClaudeConfigDir();
+    mkdirSync(join(claudeDir, "other-session"), { recursive: true });
+    writeFileSync(join(claudeDir, "other-session", "transcript.md"), "EXPANSION_COMPLETE");
+
+    await expect(checkAutopilot("../other-session", testDir)).rejects.toThrow(
+      "path traversal",
+    );
+  });
+
+  it("does not advance a pipeline stage on a transition block in the transcript", async () => {
+    const sessionId = "pipeline-transition-block";
+    initPipeline(testDir, "build feature", sessionId);
+
+    const first = await checkAutopilot(sessionId, testDir);
+    expect(first?.shouldBlock).toBe(true);
+    const tracking = readPipelineTracking(readAutopilotState(testDir, sessionId)!)!;
+    const signal = getCurrentCompletionSignal(tracking);
+    expect(signal).not.toBeNull();
+    writeSessionTranscript(
+      sessionId,
+      `<autopilot-pipeline-transition>\n${signal}\n</autopilot-pipeline-transition>`,
+    );
+
+    await checkAutopilot(sessionId, testDir);
+
+    const state = readAutopilotState(testDir, sessionId);
+    expect(readPipelineTracking(state!)!.currentStageIndex).toBe(0);
+  });
+
+  it("does not advance a legacy phase on a transition block in the transcript", async () => {
+    const sessionId = "legacy-transition-block";
+    initAutopilot(testDir, "ship the feature", sessionId);
+    writeSessionTranscript(
+      sessionId,
+      "<autopilot-transition>\nEXPANSION_COMPLETE\n</autopilot-transition>",
+    );
+
+    const result = await checkAutopilot(sessionId, testDir);
+    expect(result?.phase).toBe("expansion");
   });
 });
