@@ -34,6 +34,16 @@ function loadBridge() {
   }
 }
 
+// The utility bundle records owner corrections of the items injected in this session (OMC_MEMORY_UTILITY=1).
+function loadUtilityBridge() {
+  try {
+    const require = createRequire(import.meta.url);
+    return require('../dist/hooks/memory-utility-bridge.cjs');
+  } catch {
+    return null;
+  }
+}
+
 async function readPayload() {
   const input = await readStdin();
   try {
@@ -56,6 +66,7 @@ async function promptTurn(bridge, data) {
   if (!prompt.trim()) return console.log(SILENT);
   // Off-record: nothing of this turn leaves the process, the search and the judge included.
   if (await isOffRecordEgress({ directory: cwd, sessionId, prompt })) return console.log(SILENT);
+  if (process.env.OMC_MEMORY_UTILITY === '1') loadUtilityBridge()?.recordOwnerCorrectionEvent({ cwd, sessionId, prompt });
 
   const text = await bridge.recallForPrompt({ prompt, cwd, sessionId });
   if (!text) return console.log(SILENT);
