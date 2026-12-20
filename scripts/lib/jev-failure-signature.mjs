@@ -50,6 +50,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const regexOperatorPositions = new Set();
   const conditionalOpenPositions = new Set();
   const conditionalClosePositions = new Set();
+  const conditionalCloseEnds = new Map();
   if (shell === 'PowerShell') {
     try {
       for (const segment of tokenizePowerShell(command)) {
@@ -78,9 +79,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         let conditionalDepth = 0;
         let functionHeader = false;
         let timePrefix = false;
+        let coprocPrefix = false;
         let atCommandStart = true;
         let prevEnd = -1;
-        for (const token of list) {
+        for (let ti = 0; ti < list.length; ti++) {
+          const token = list[ti];
           const startAbs = toCommand(token.start);
           const endAbs = toCommand(token.end);
           if (prevEnd >= 0 && startAbs > prevEnd && command.slice(prevEnd, startAbs).includes('\n')) atCommandStart = true;
@@ -90,6 +93,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             const lit = joinedLiteral(token);
             if (lit === ']]' && conditionalDepth > 0) {
               conditionalClosePositions.add(startAbs);
+              conditionalCloseEnds.set(startAbs, endAbs);
               conditionalDepth--;
               atCommandStart = false;
             } else if (conditionalDepth > 0 && joinedLiteral(token) === '=~') {
@@ -117,20 +121,33 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
               functionHeader = false;
               atCommandStart = true; // the function body starts a fresh command
             } else if (atCommandStart && lit === 'time') {
+              coprocPrefix = false;
               timePrefix = true;
               atCommandStart = true;
             } else if (atCommandStart && timePrefix && lit === '-p') {
               atCommandStart = true;
+            } else if (atCommandStart && lit === 'coproc') {
+              timePrefix = false;
+              coprocPrefix = true;
+              atCommandStart = true;
             } else if (atCommandStart && lit === '[[') {
               timePrefix = false;
+              coprocPrefix = false;
               conditionalOpenPositions.add(startAbs);
               conditionalDepth++;
               atCommandStart = false;
             } else if (atCommandStart && lit && commandPrefixWords.has(lit)) {
               if (lit !== 'time') timePrefix = false;
+              coprocPrefix = false;
               atCommandStart = true;
+            } else if (atCommandStart && coprocPrefix) {
+              const nextToken = list[ti + 1];
+              const nextLit = nextToken ? joinedLiteral(nextToken) : null;
+              coprocPrefix = false;
+              atCommandStart = nextLit === '{' || nextLit === '[[' || nextLit === 'time' || nextLit === 'coproc';
             } else {
               timePrefix = false;
+              coprocPrefix = false;
               atCommandStart = false;
             }
             const parts = token.parts ?? [];
@@ -337,7 +354,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         }
         continue;
       }
-      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      if (ch === ' ' || ch === '\t' || ch === '\n' || (ch === '\r' && shell === 'PowerShell')) {
         wordStart = true;
         j++;
       } else if (ch === '\\' && j + 1 < command.length) {
@@ -548,7 +565,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           } else {
             top.buf += ch;
           }
-        } else if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        } else if (ch === ' ' || ch === '\t' || ch === '\n' || (ch === '\r' && shell === 'PowerShell')) {
           top.buf += ch;
           sub.wordStart = true;
         } else if (ch === '#' && sub.kind !== 'brace' && sub.wordStart) {
@@ -634,7 +651,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       }
       const regexParens = top.regexParenDepth ?? 0;
       const regexBoundary = !top.regexQuote && !top.regexBracket && (
-        ((ch === ']' && command[i + 1] === ']' && conditionalClosePositions.has(i))
+        ((ch === ']' && conditionalClosePositions.has(i))
           || (ch === '&' && command[i + 1] === '&')
           || (ch === '|' && command[i + 1] === '|')) && regexParens === 0
         || (ch === ')' && regexParens === 0 && (top.conditionalGroups ?? 0) > 0)
@@ -644,7 +661,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         stack.pop();
         if (ch === ']') {
           out += ']]';
-          i++;
+          i = (conditionalCloseEnds.get(i) ?? i + 2) - 1;
           const parent = stack[stack.length - 1];
           if (parent) {
             parent.conditional = false;
@@ -702,7 +719,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       } else if (ch === '`') {
         top.buf += ch;
         top.regexSubShells = top.regexSubShells ?? [];
-        top.regexSubShells.push({ kind: 'backtick', quote: null, parenDepth: 0, childStart: top.buf.length });
+        top.regexSubShells.push({ kind: 'backtick', quote: null, parenDepth: 0, childStart: top.buf.length, wordStart: true });
       } else if (ch === '[') {
         if (!top.regexBracket) {
           top.regexBracket = 1;
