@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -180,5 +181,13 @@ describe('transcript reader: owner-stats probe', () => {
       isSidechain: 0,
       skipped: 0,
     });
+  });
+});
+
+describe('transcript reader: CommonJS bundle', () => {
+  it('bundles as CommonJS, because the CLI bundle imports this reader and esbuild refuses top-level await in that format', async () => {
+    const result = await build({ entryPoints: [READER], bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent' });
+
+    expect(result.outputFiles).toHaveLength(1);
   });
 });

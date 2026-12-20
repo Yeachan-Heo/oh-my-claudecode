@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const LEDGER = join(REPO, 'skills', 'owner-goals', 'scripts', 'request-ledger.mjs');
@@ -100,6 +100,14 @@ function firstRequestId(): string {
   const ledger = JSON.parse(readFileSync(ledgerPath(), 'utf-8')) as { requests: Array<{ id: string }> };
   return ledger.requests[0]?.id ?? '';
 }
+
+describe('owner-goals request ledger: Windows hardening', () => {
+  it('hardens the executable search on Windows when the script loads, before it spawns git or gh', () => {
+    const probe = `Object.defineProperty(process, 'platform', { value: 'win32' }); import(${JSON.stringify(pathToFileURL(LEDGER).href)}).then(() => process.stdout.write(String(process.env.NoDefaultCurrentDirectoryInExePath)));`;
+
+    expect(execFileSync(process.execPath, ['-e', probe], { encoding: 'utf-8' })).toBe('1');
+  });
+});
 
 describe('owner-goals request ledger: grouping', () => {
   it('returns the undecided sessions of one root, earliest first, and counts the others as remaining', () => {

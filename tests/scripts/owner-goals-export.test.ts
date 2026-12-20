@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const EXPORT = join(REPO, 'skills', 'owner-goals', 'scripts', 'export-owner-prompts.mjs');
@@ -166,6 +166,37 @@ describe('owner-goals export: owner prompts', () => {
     expect(owner).toContain('· codex ·');
     expect(owner).toContain('Refactor the export helper');
     expect(owner).not.toContain('Run the nightly report');
+  });
+
+  it('drops Codex injected context such as the AGENTS.md block and the environment block', () => {
+    const codexFile = join(home, '.codex', 'sessions', '2026', '12', '10', 'rollout-3.jsonl');
+    mkdirSync(dirname(codexFile), { recursive: true });
+    const meta = JSON.stringify({ timestamp: at(200), type: 'session_meta', payload: { id: 'c-3', cwd: '/work/proj', source: 'cli', originator: 'codex_tui' } });
+    const prompt = (text: string): string =>
+      JSON.stringify({
+        timestamp: at(30),
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+      });
+    writeFileSync(codexFile, [
+      meta,
+      prompt('# AGENTS.md instructions for /work/proj\n\nFollow the repository rules.'),
+      prompt('<environment_context>\n  <cwd>/work/proj</cwd>\n</environment_context>'),
+      prompt('Add a retry to the export helper.'),
+    ].join('\n') + '\n');
+
+    runExport(['--days', '31']);
+
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    expect(owner).toContain('Add a retry to the export helper.');
+    expect(owner).not.toContain('AGENTS.md instructions');
+    expect(owner).not.toContain('environment_context');
+  });
+
+  it('hardens the executable search on Windows when the script loads', () => {
+    const probe = `Object.defineProperty(process, 'platform', { value: 'win32' }); import(${JSON.stringify(pathToFileURL(EXPORT).href)}).then(() => process.stdout.write(String(process.env.NoDefaultCurrentDirectoryInExePath)));`;
+
+    expect(execFileSync(process.execPath, ['-e', probe], { encoding: 'utf-8' })).toBe('1');
   });
 
   it('adds the output folder to the checkout exclude file when it sits inside a git worktree', () => {
