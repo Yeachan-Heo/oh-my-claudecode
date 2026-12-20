@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "fs";
@@ -221,6 +222,30 @@ describe("plan reminder (OMC_PLAN_REMINDER=1)", () => {
     exitPlanMode(other, "s-other", { filePath: shared });
 
     expect(planBlockOf(start(fx, "s-other-ptr", "startup"))).toBe("");
+  });
+
+  it("does not read a symlink in the plans directory whose target lies outside the plan directories", () => {
+    const outside = join(fx.root, "outside", "secret.md");
+    writePlan(outside, "# Secret\n\nSECRET-BODY\n");
+    writePlan(join(fx.plansDir, "older.md"), "# Older\n\nOLD-BODY\n", 3 * HOUR_MS);
+    symlinkSync(outside, join(fx.plansDir, "p.md"));
+
+    const json = start(fx, "s-symlink-dir", "startup");
+    expect(planBlockOf(json)).toContain("OLD-BODY");
+    expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
+  });
+
+  it("does not remind of a symlinked plan that the ExitPlanMode pointer names when its target lies outside", () => {
+    const outside = join(fx.root, "outside", "secret.md");
+    writePlan(outside, "# Secret\n\nSECRET-BODY\n");
+    const link = join(fx.plansDir, "linked.md");
+    mkdirSync(fx.plansDir, { recursive: true });
+    symlinkSync(outside, link);
+    exitPlanMode(fx, "s-writer-link", { filePath: link });
+
+    const json = start(fx, "s-symlink-ptr", "startup");
+    expect(planBlockOf(json)).toBe("");
+    expect(additionalContextOf(json)).not.toContain("SECRET-BODY");
   });
 
   it("records the ExitPlanMode plan from tool_response.filePath, else from tool_input.planFilePath", () => {
