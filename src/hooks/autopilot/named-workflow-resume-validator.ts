@@ -223,7 +223,7 @@ function hashTranscriptRange(fd: number, start: number, end: number): string | n
   for (let offset = start; offset < end;) { const count = readSync(fd, chunk, 0, Math.min(chunk.length, end - offset), offset); if (count <= 0) return null; hash.update(chunk.subarray(0, count)); offset += count; }
   return hash.digest("hex");
 }
-function scanTranscriptJsonl(fd: number, start: number, end: number, sessionId: string, callback?: (line: string, byteOffset: number, lineNumber: number, recordContentSha256: string) => boolean, hash?: ReturnType<typeof createHash>): boolean {
+function scanTranscriptJsonl(fd: number, start: number, end: number, sessionId: string, callback?: (line: string, byteOffset: number, lineNumber: number, recordContentSha256: string) => boolean): boolean {
   const chunk = Buffer.allocUnsafe(TRANSCRIPT_CHUNK_BYTES);
   const record = Buffer.allocUnsafe(MAX_JSONL_RECORD_BYTES + 1);
   let recordBytes = 0;
@@ -246,7 +246,6 @@ function scanTranscriptJsonl(fd: number, start: number, end: number, sessionId: 
     const maxRead = recordBytes >= MAX_JSONL_RECORD_BYTES ? 1 : MAX_JSONL_RECORD_BYTES + 1 - recordBytes;
     const count = readSync(fd, chunk, 0, Math.min(chunk.length, end - offset, maxRead), offset);
     if (count <= 0) return false;
-    hash?.update(chunk.subarray(0, count));
     for (let index = 0; index < count; index += 1) {
       const byte = chunk[index];
       if (byte === 0x0a) {
@@ -274,7 +273,7 @@ function closeStableTranscript(transcript: StableTranscript | null): void { if (
 function readStableTranscript(path: string, sessionId: string, root: string): StableTranscript | null {
   const opened = noFollowCanonicalFile(path, root); if (!opened || opened.path !== path || basename(opened.path) !== `${sessionId}.jsonl`) return null;
   try {
-    const before = fstatSync(opened.fd, { bigint: true }); if (!before.isFile()) return null; const size = Number(before.size); const hash = createHash("sha256"); if (!scanTranscriptJsonl(opened.fd, 0, size, sessionId, undefined, hash)) return null; const contentSha256 = hash.digest("hex");
+    const before = fstatSync(opened.fd, { bigint: true }); if (!before.isFile()) return null; const size = Number(before.size); const contentSha256 = hashTranscriptRange(opened.fd, 0, size); if (contentSha256 === null) return null;
     const after = fstatSync(opened.fd, { bigint: true }); if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) return null;
     const fd = opened.fd; opened.fd = -1;
     return { fd, path: opened.path, identity: { device: Number(after.dev), inode: Number(after.ino), size: Number(after.size), mtimeNs: after.mtimeNs.toString(), ctimeNs: after.ctimeNs.toString(), contentSha256 }, hashRange: (start, end) => start >= 0 && end >= start && end <= size ? hashTranscriptRange(fd, start, end) : null, scanJsonl: (start, end, callback) => start >= 0 && end >= start && end <= size ? scanTranscriptJsonl(fd, start, end, sessionId, callback) : false };
