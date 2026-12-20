@@ -582,6 +582,7 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
       // A split layout keeps its companion and launch semantics instead of being overwritten inline.
       const block = bashBlocks(fix).find((candidate) => candidate.includes('setup-claude-md.sh')) ?? '';
       expect(block).not.toBe('');
+      expect(block).toContain('export OMC_SETUP_DOCTOR_ROOT="${CLAUDE_PLUGIN_ROOT:-$(dirname "$(dirname "$S")")}"');
       const dir = mkdtempSync(path.join(tmpdir(), 'omc-doctor-claude-md-'));
       const configDir = path.join(dir, 'profile');
       mkdirSync(configDir, { recursive: true });

@@ -2196,6 +2196,74 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     }
   }
 
+  it('keeps a missing managed doctor root on the current profile cache policy', () => {
+    const fixture = createIssue3743Fixture();
+    const configDir = join(fixture.homeRoot, '.claude');
+    const currentCache = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    const currentRoot = join(currentCache, '9.9.10');
+    const canonicalCurrent = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.10 -->\n# Current profile cache\n<!-- OMC:END -->\n`;
+    mkdirSync(join(currentRoot, 'docs'), { recursive: true });
+    installSetupSurface(currentRoot);
+    writeFileSync(join(currentRoot, 'docs', 'CLAUDE.md'), canonicalCurrent);
+    writeFileSync(join(currentRoot, 'package.json'), JSON.stringify({ version: '9.9.10' }));
+    buildCoordinatorFixture(currentRoot, canonicalCurrent, '9.9.10');
+    writeInstalledPlugins(fixture.homeRoot, currentRoot);
+
+    const missingRoot = join(fixture.root, 'old-home', '.claude', 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.9.8');
+    const result = spawnSync('bash', [join(currentRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+      cwd: fixture.projectRoot,
+      env: {
+        ...process.env,
+        HOME: fixture.homeRoot,
+        CLAUDE_CONFIG_DIR: configDir,
+        OMC_SETUP_DOCTOR_ROOT: missingRoot,
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(result.status).toBe(0);
+    const installed = readFileSync(join(configDir, 'CLAUDE.md'), 'utf-8');
+    expect(installed).toContain('9.9.10');
+    expect(installed).not.toContain('9.9.8');
+  });
+
+  it('refuses before mutation when the coordinator handshake version differs from the selected package', () => {
+    const fixture = createIssue3743Fixture();
+    const configDir = join(fixture.homeRoot, '.claude');
+    const currentCache = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    const selectedRoot = join(currentCache, '9.9.12');
+    const canonical = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.12 -->\n# Partial refresh\n<!-- OMC:END -->\n`;
+    mkdirSync(join(selectedRoot, 'docs'), { recursive: true });
+    installSetupSurface(selectedRoot);
+    writeFileSync(join(selectedRoot, 'docs', 'CLAUDE.md'), canonical);
+    writeFileSync(join(selectedRoot, 'package.json'), JSON.stringify({ version: '9.9.12' }));
+    buildCoordinatorFixture(selectedRoot, canonical, '9.9.10');
+    writeInstalledPlugins(fixture.homeRoot, selectedRoot);
+
+    const claudeMd = join(configDir, 'CLAUDE.md');
+    const companion = join(configDir, 'CLAUDE-omc.md');
+    writeFileSync(claudeMd, 'keep me\n');
+    writeFileSync(companion, 'keep companion\n');
+
+    const result = spawnSync('bash', [join(selectedRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+      cwd: fixture.projectRoot,
+      env: {
+        ...process.env,
+        HOME: fixture.homeRoot,
+        CLAUDE_CONFIG_DIR: configDir,
+        OMC_SETUP_DOCTOR_ROOT: selectedRoot,
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('does not match selected plugin version');
+    expect(readFileSync(claudeMd, 'utf-8')).toBe('keep me\n');
+    expect(readFileSync(companion, 'utf-8')).toBe('keep companion\n');
+  });
+
   it('classifies a symlinked managed-cache doctor root lexically instead of by its target', () => {
     const fixture = createIssue3743Fixture();
     const configDir = join(fixture.homeRoot, '.claude');

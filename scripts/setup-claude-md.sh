@@ -82,10 +82,6 @@ resolve_active_plugin_root() {
   # cache entry), so bind the repair to it instead of re-execing a registered cache version.
   local doctor_root="${OMC_SETUP_DOCTOR_ROOT:-}" doctor_managed=0
   if [ -n "$doctor_root" ]; then
-    if ! is_valid_plugin_root "$doctor_root"; then
-      echo "ERROR: Doctor plugin root is not a complete OMC plugin install: ${doctor_root}; refusing setup." >&2
-      return 1
-    fi
     # Match the doctor's lexicallyManaged classification on the original path
     # text (never through a link): a root inside this profile's omc cache, or
     # any text ending at a semver under plugins/cache/omc/oh-my-claudecode, is
@@ -100,6 +96,10 @@ process.stdout.write(managed ? '1' : '0');
 NODE
 )
     if [ "$doctor_managed" = "0" ]; then
+      if ! is_valid_plugin_root "$doctor_root"; then
+        echo "ERROR: Doctor plugin root is not a complete OMC plugin install: ${doctor_root}; refusing setup." >&2
+        return 1
+      fi
       printf '%s\n' "$(normalize_plugin_root "$doctor_root")"
       return 0
     fi
@@ -354,10 +354,11 @@ if [ "$HANDSHAKE_STATUS" -ne 0 ]; then
   echo "ERROR: Coordinator handshake is unavailable; refusing setup." >&2
   exit "$HANDSHAKE_STATUS"
 fi
-if ! HANDSHAKE=$(node - "$HANDSHAKE" "$CANONICAL_CLAUDE_MD" <<'NODE'
+if ! HANDSHAKE=$(node - "$HANDSHAKE" "$CANONICAL_CLAUDE_MD" "$ACTIVE_PLUGIN_ROOT" <<'NODE'
 const fs = require('node:fs');
+const path = require('node:path');
 const crypto = require('node:crypto');
-const [raw, source] = process.argv.slice(2);
+const [raw, source, pluginRoot] = process.argv.slice(2);
 try {
   const handshake = JSON.parse(raw);
   if (!handshake || typeof handshake !== 'object' || handshake.schemaVersion !== 1 || typeof handshake.engineVersion !== 'string' || !handshake.engineVersion || typeof handshake.sourceSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(handshake.sourceSha256)) {
@@ -365,6 +366,15 @@ try {
   }
   const sourceSha256 = crypto.createHash('sha256').update(fs.readFileSync(source)).digest('hex');
   if (sourceSha256 !== handshake.sourceSha256) throw new Error('canonical source hash does not match coordinator handshake');
+  let selectedVersion = '';
+  try {
+    const manifestPath = path.join(pluginRoot, 'package.json');
+    if (fs.statSync(manifestPath).isFile()) {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (manifest && typeof manifest.version === 'string' && manifest.version) selectedVersion = manifest.version;
+    }
+  } catch {}
+  if (selectedVersion && handshake.engineVersion !== selectedVersion) throw new Error(`coordinator engine version ${handshake.engineVersion} does not match selected plugin version ${selectedVersion}`);
   process.stdout.write(JSON.stringify({ engineVersion: handshake.engineVersion, sourceSha256 }));
 } catch (error) { process.stderr.write(`ERROR: ${error instanceof Error ? error.message : String(error)}`); process.exit(1); }
 NODE
