@@ -787,7 +787,16 @@ export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
       return wikiReadTool.handler({ ...args, page: args.page });
     }
     if (args.id.startsWith('wiki:')) {
-      return wikiReadTool.handler({ page: args.id.slice('wiki:'.length), workingDirectory: args.workingDirectory });
+      return wikiReadTool.handler({ ...args, page: args.id.slice('wiki:'.length) });
+    }
+    if (hasTimeArgs(args)) {
+      return {
+        content: [{
+          type: 'text' as const,
+          text: 'Error reading memory item: time arguments (knownAsOf, asOf, revision) work only with a wiki: id.',
+        }],
+        isError: true,
+      };
     }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);

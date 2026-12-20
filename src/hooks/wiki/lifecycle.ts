@@ -320,7 +320,9 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
   if (target.action === 'undo') throw new Error('an undo cannot be undone');
   if (target.undoneBy) throw new Error(`${targetId} was already undone by ${target.undoneBy}`);
 
+  // Check every effect before the first change, so a refusal on a later effect leaves the wiki as it was.
   const wikiDir = getWikiDir(root);
+  const steps: Array<() => void> = [];
   for (const effect of [...target.effects].reverse()) {
     if (effect.kind === 'archive') {
       const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
@@ -329,23 +331,30 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
         throw new Error(`${effect.filename} in the archive changed since ${targetId}; undo refused`);
       }
       if (existsSync(restored)) throw new Error(`a page named ${effect.filename} exists; undo refused`);
-      renameSync(archived, restored);
+      steps.push(() => renameSync(archived, restored));
       continue;
     }
 
-    const current = join(wikiDir, effect.filename);
+    const filename = effect.filename;
+    const current = join(wikiDir, filename);
     if (!existsSync(current) || sha256Hex(readFileSync(current)) !== effect.sha256After) {
-      throw new Error(`${effect.filename} changed since ${targetId}; undo refused`);
+      throw new Error(`${filename} changed since ${targetId}; undo refused`);
     }
     if (effect.kind === 'create') {
-      deletePageUnsafe(root, effect.filename);
+      steps.push(() => {
+        deletePageUnsafe(root, filename);
+      });
       continue;
     }
-    const bytes = readSnapshotBytes(wikiDir, effect.filename, effect.revisionBefore);
-    if (!bytes) throw new Error(`stored version ${effect.revisionBefore} of ${effect.filename} is gone; undo refused`);
-    atomicWriteFileSync(current, bytes);
-    removeSnapshotUnsafe(wikiDir, effect.filename, effect.revisionBefore);
+    const revisionBefore = effect.revisionBefore;
+    const bytes = readSnapshotBytes(wikiDir, filename, revisionBefore);
+    if (!bytes) throw new Error(`stored version ${revisionBefore} of ${filename} is gone; undo refused`);
+    steps.push(() => {
+      atomicWriteFileSync(current, bytes);
+      removeSnapshotUnsafe(wikiDir, filename, revisionBefore);
+    });
   }
+  for (const step of steps) step();
   writeReceipt(root, { ...target, undoneBy: undoRequestId });
 }
 
