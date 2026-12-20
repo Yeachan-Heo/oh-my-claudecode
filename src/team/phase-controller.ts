@@ -26,7 +26,7 @@ export interface PhaseableTask {
  * 3. All pending, no completed, no failed → 'planning'
  * 4. Mixed completed + pending (no in_progress) → 'executing' (some done, others queued)
  * 5. Tasks with metadata.permanentlyFailed === true are counted as FAILED (not completed)
- * 6. Any failed (including permanentlyFailed) AND retries remaining → 'fixing'
+ * 6. Any explicitly failed task AND retries remaining → 'fixing' (permanentlyFailed tasks have no retries left)
  * 7. Nothing pending or in progress, retries exhausted, some failed (including permanentlyFailed) → 'failed'
  * 8. All completed AND zero permanentlyFailed → 'completed'
  * 9. Fallback → 'executing'
@@ -66,18 +66,16 @@ export function inferPhase(tasks: PhaseableTask[]): TeamPhase {
 
   // Rules 6 & 7: Handle failures
   if (allFailed.length > 0) {
-    // Check if any failed task has retries remaining
-    const hasRetriesRemaining = allFailed.some(t => {
+    // Check if any explicitly failed task has retries remaining.
+    // permanentlyFailed tasks never have retries left.
+    const hasRetriesRemaining = explicitlyFailed.some(t => {
       const retryCount = t.metadata?.retryCount ?? 0;
       const maxRetries = t.metadata?.maxRetries ?? 3;
       return retryCount < maxRetries;
     });
 
     // Rule 7: Nothing pending or in progress and no retries remain
-    if (
-      (allFailed.length === tasks.length && !hasRetriesRemaining) ||
-      (pending.length === 0 && inProgress.length === 0 && !hasRetriesRemaining)
-    ) {
+    if (pending.length === 0 && inProgress.length === 0 && !hasRetriesRemaining) {
       return 'failed';
     }
 
