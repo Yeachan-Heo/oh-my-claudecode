@@ -11,7 +11,7 @@ const availability = vi.hoisted(() => ({
 }));
 
 vi.mock('../team/model-contract.js', () => ({
-  isCliAvailable: (agentType: CliAgentType) => availability[agentType],
+  isCliAvailable: (agentType: CliAgentType) => availability[agentType as keyof typeof availability],
 }));
 
 import {
