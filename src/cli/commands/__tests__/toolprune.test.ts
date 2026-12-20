@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { toolpruneCommand } from '../toolprune.js';
-import { pruneRecordFile, TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
+import { applyToolPruneAtSessionStart, pruneRecordFile, TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
 
 const SESSION_SEARCH = 'mcp__plugin_oh-my-claudecode_t__session_search';
 const NOW = Math.floor(Date.now() / 1000);
@@ -108,6 +108,26 @@ describe('omc toolprune', () => {
     expect(await run(['restore'], {})).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch']);
     expect(existsSync(pruneRecordFile(join(sandbox, 'state'), project))).toBe(false);
+  });
+
+  it('restores the rules SessionStart applied from a shell that has no OMC_STATE_DIR', async () => {
+    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
+    // The hook resolves the state root from the settings.json env, where OMC_STATE_DIR is set; the shell does not have it.
+    const hookStateRoot = join(sandbox, 'centralized', 'project-id');
+    expect(applyToolPruneAtSessionStart(project, { env: { OMC_TOOLPRUNE: 'apply' }, statsFile, stateRoot: hookStateRoot })).not.toBeNull();
+
+    expect(toolpruneCommand(['restore'], { env: {}, cwd: project, statsFile })).toBe(0);
+    expect(logs.join('\n')).toContain('Removed 2 deny rule(s)');
+    expect(JSON.parse(readFileSync(join(project, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
+  });
+
+  it('restores the rules SessionStart applied when the shell sets another OMC_STATE_DIR', async () => {
+    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
+    const hookStateRoot = join(sandbox, 'hook-state', 'project-id');
+    expect(applyToolPruneAtSessionStart(project, { env: { OMC_TOOLPRUNE: 'apply' }, statsFile, stateRoot: hookStateRoot })).not.toBeNull();
+
+    expect(toolpruneCommand(['restore'], { env: { OMC_STATE_DIR: join(sandbox, 'shell-state') }, cwd: project, statsFile })).toBe(0);
+    expect(logs.join('\n')).toContain('Removed 2 deny rule(s)');
   });
 
   it('restore under mode apply says the next quiet start writes the rules again', async () => {
