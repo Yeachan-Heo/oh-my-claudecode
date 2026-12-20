@@ -1992,6 +1992,8 @@ async function pollLoop(): Promise<void> {
 
   state.isRunning = true;
   state.pid = process.pid;
+  // Failures saved by an earlier run describe credentials that may since have been fixed
+  state.startupFailures = [];
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
