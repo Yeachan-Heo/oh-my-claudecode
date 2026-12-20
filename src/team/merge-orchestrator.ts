@@ -324,11 +324,16 @@ function ensureMergerWorktree(repoRoot: string, mergerPath: string, leaderBranch
       head = undefined; // detached HEAD: symbolic-ref --quiet exits 1
     }
     if (head !== `refs/heads/${leaderBranch}`) {
-      execFileSync('git', ['checkout', '--force', '--ignore-other-worktrees', leaderBranch], {
-        cwd: mergerPath,
-        stdio: 'pipe',
-        windowsHide: true,
-      });
+      try {
+        execFileSync('git', ['checkout', '--force', '--ignore-other-worktrees', leaderBranch], {
+          cwd: mergerPath,
+          stdio: 'pipe',
+          windowsHide: true,
+        });
+      } catch (err) {
+        const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+        throw new Error(`Could not switch merger worktree ${mergerPath} to ${leaderBranch}: ${stderr || String(err)}`);
+      }
     }
     return; // reuse
   }
@@ -545,13 +550,18 @@ export async function startMergeOrchestrator(
 
         try {
           // pre-rebase hooks receive the upstream name. Verify against its snapshot afterward.
-          gitOutput(wtPath, 'rebase', config.leaderBranch);
-        } catch {
+          gitOutput(wtPath, 'rebase', leaderBranchName);
+        } catch (err) {
           const stateDir = rebaseStateDir(wtPath);
           rebaseActive = Boolean(stateDir);
           if (!stateDir) {
             // git refused to start the rebase (e.g. dirty worktree): no conflict to report.
-            await logEvent({ type: 'rebase_start_failed', worker: other.workerName });
+            const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+            await logEvent({
+              type: 'rebase_start_failed',
+              worker: other.workerName,
+              reason: stderr || String(err),
+            });
             continue;
           }
           let onto: string | undefined;
