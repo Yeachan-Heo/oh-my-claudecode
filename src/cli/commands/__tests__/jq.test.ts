@@ -3,7 +3,7 @@
  * is built here when it is missing. Exit codes are jq's: 3 for a filter that does not compile, 124 for the time limit.
  */
 import { execFileSync } from 'child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -20,7 +20,7 @@ const noStdin = async (): Promise<string> => {
 };
 
 beforeAll(() => {
-  if (!existsSync(WORKER_SCRIPT)) {
+  if (!existsSync(WORKER_SCRIPT) || !readFileSync(WORKER_SCRIPT, 'utf8').includes('runJqTask')) {
     execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: REPO_ROOT, stdio: 'pipe', timeout: 60_000 });
   }
   TMP = mkdtempSync(join(tmpdir(), 'omc-jq-cli-'));
