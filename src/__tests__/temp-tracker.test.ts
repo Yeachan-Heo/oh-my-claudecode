@@ -80,11 +80,19 @@ describe('classifyTempFile', () => {
 
     expect(classifyTempFile(makeFile('test_c.py', join(root, 'claude-1000')))).toBeNull();
 
-    const scratch = join(root, 'work', 'scratch-dir');
-    const inScratch = makeFile('test_s.py', scratch);
-    expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
+    // The session scratchpad lives under a claude-* tree of the temp root, so the segment rule is what excludes it.
+    const scratchpad = makeFile('test_s.py', join(root, 'claude-1000', 'session', 'scratchpad'));
+    expect(classifyTempFile(scratchpad, { tmpRoot: root })).toBeNull();
+  });
 
-    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
+  it('rejects a test file outside the temp root, and tracks the same file once the root is its parent', () => {
+    // The other root exists, so the rejection is the root check's doing and not a failed realpath.
+    const otherTmp = join(root, 'other-tmp');
+    mkdirSync(otherTmp, { recursive: true });
+    const fileInWork = makeFile('test_d.py');
+    expect(classifyTempFile(fileInWork, { tmpRoot: otherTmp })).toBeNull();
+    // Control: the same file with its own parent as the temp root is tracked.
+    expect(classifyTempFile(fileInWork, { tmpRoot: root })?.category).toBe('test');
   });
 
   it('rejects a file in the project directory under the temp root, and a file below a .git directory', () => {
@@ -286,6 +294,19 @@ describe('session end', () => {
 
     expect(existsSync(file)).toBe(false);
     expect(outcome).toHaveProperty('tempCleanup');
+  });
+
+  it('keeps tracked files with the track switch, which records only, and adds no tempCleanup key', async () => {
+    const project = join(root, 'project-track');
+    initProject(project);
+    const file = makeFile('test_track.py');
+    trackTempFile({ stateDir: join(project, '.omc', 'state'), sessionId: 'sTrack', filePath: file });
+
+    process.env.OMC_TEMP_CLEANUP = 'track';
+    const outcome = await runForegroundSessionEndCleanup(project, 'sTrack', false);
+
+    expect(existsSync(file)).toBe(true);
+    expect(outcome).not.toHaveProperty('tempCleanup');
   });
 
   it('leaves tracked files alone with the switch off', async () => {
