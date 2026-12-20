@@ -5,6 +5,7 @@
  */
 
 import { createHash } from 'crypto';
+import { gzipSync } from 'zlib';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, dirname, join } from 'path';
@@ -71,6 +72,32 @@ const installedDir = () => join(home, '.omc', 'tool-policy-packs', 'demo-pack');
 
 function userSwitch() {
   return JSON.parse(readFileSync(join(home, '.omc', 'tool-policies.json'), 'utf8'));
+}
+
+// A .tar.gz with raw entries, so a test can hold a name or a link that tar itself would not create.
+function rawTarGz(entries) {
+  const blocks = [];
+  for (const { name, type = '0', body = '', linkname = '' } of entries) {
+    const header = Buffer.alloc(512);
+    header.write(name, 0, 100);
+    header.write('0000644\0', 100);
+    header.write('0000000\0', 108);
+    header.write('0000000\0', 116);
+    header.write(`${Buffer.byteLength(body).toString(8).padStart(11, '0')}\0`, 124);
+    header.write('00000000000\0', 136);
+    header.write('        ', 148);
+    header.write(type, 156);
+    header.write(linkname, 157, 100);
+    header.write('ustar\0', 257);
+    header.write('00', 263);
+    let sum = 0;
+    for (const byte of header) sum += byte;
+    header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148);
+    const data = Buffer.from(body);
+    blocks.push(header, data, Buffer.alloc((512 - (data.length % 512)) % 512));
+  }
+  blocks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(blocks));
 }
 
 // A .tar.gz whose single top-level directory holds the pack, as a release archive would.
@@ -183,6 +210,80 @@ describe('tool policy packs: add', () => {
   it('refuses --sha256 for a source that is not an https URL', async () => {
     await expect(addPack({ source, home, cwd: project, env: {}, sha256Pin: '0'.repeat(64) })).rejects.toThrow(/https URL only/);
   });
+
+  it('refuses a malformed --sha256 before any download', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    for (const sha256Pin of ['zz', '']) {
+      await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {}, sha256Pin })).rejects.toThrow(/64-digit/);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses a download that ends at an http:// URL after a redirect, and installs nothing', async () => {
+    const response = new Response(readFileSync(makeArchive(source)));
+    Object.defineProperty(response, 'url', { value: 'http://mirror.example/demo-pack.tar.gz' });
+    vi.stubGlobal('fetch', vi.fn(async () => response));
+    await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/only https/);
+    expect(existsSync(installedDir())).toBe(false);
+  });
+
+  it('stops a download whose body stalls when the timeout signal fires', async () => {
+    const controller = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+    const body = (async function* stalled() {
+      yield Buffer.from('partial');
+      await new Promise((_, reject) => {
+        if (controller.signal.aborted) reject(new Error('aborted'));
+        else controller.signal.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    })();
+    const fetchSpy = vi.fn(async () => ({ ok: true, status: 200, url: 'https://packs.example/demo-pack.tar.gz', body }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const pending = addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} });
+    controller.abort();
+    await expect(pending).rejects.toThrow(/aborted/);
+    expect(timeout).toHaveBeenCalledWith(30000);
+    expect(fetchSpy.mock.calls[0][1].signal).toBe(controller.signal);
+    timeout.mockRestore();
+    expect(existsSync(installedDir())).toBe(false);
+  });
+
+  it('refuses an archive whose file does not match SHA256SUMS, and a download of the same bytes', async () => {
+    writeFileSync(join(source, 'other.mjs'), 'changed\n');
+    const archive = makeArchive(source);
+    await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/checksum missing or mismatched/);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(readFileSync(archive))));
+    await expect(addPack({ source: 'https://packs.example/demo-pack.tar.gz', home, cwd: project, env: {} })).rejects.toThrow(/checksum missing or mismatched/);
+    expect(existsSync(installedDir())).toBe(false);
+  });
+
+  it('refuses a manifest whose policy file lies outside the pack, and installs nothing', async () => {
+    for (const [index, file] of ['../evil.mjs', '/tmp/evil.mjs'].entries()) {
+      const dir = writePackSource(join(tmp, `escaping-${index}`), { ...PACK, policies: [{ ...PACK.policies[0], file }] }, { 'other.mjs': FILES['other.mjs'] });
+      await expect(addPack({ source: dir, home, cwd: project, env: {} })).rejects.toThrow(/inside the pack/);
+    }
+    expect(existsSync(installedDir())).toBe(false);
+  });
+
+  it('refuses an archive with a link member, and installs nothing', async () => {
+    const archive = join(tmp, 'link.tar.gz');
+    writeFileSync(archive, rawTarGz([
+      { name: 'manifest.json', body: JSON.stringify(PACK) },
+      { name: 'x', type: '2', linkname: '/etc' },
+    ]));
+    await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/regular files/);
+    expect(existsSync(installedDir())).toBe(false);
+  });
+
+  it('refuses an archive with a member whose name is absolute or has .., and installs nothing', async () => {
+    for (const name of ['../escape.txt', '/tmp/escape.txt']) {
+      const archive = join(tmp, 'escape.tar.gz');
+      writeFileSync(archive, rawTarGz([{ name: 'manifest.json', body: JSON.stringify(PACK) }, { name, body: 'x' }]));
+      await expect(addPack({ source: archive, home, cwd: project, env: {} })).rejects.toThrow(/absolute path or has \.\./);
+    }
+    expect(existsSync(installedDir())).toBe(false);
+  });
 });
 
 describe('tool policy packs: show and remove', () => {
@@ -202,6 +303,13 @@ describe('tool policy packs: show and remove', () => {
     writeFileSync(join(source, 'other.mjs'), 'changed\n');
     const shown = await showPack({ source, env: {} });
     expect(shown.checksums).toBe('mismatch');
+  });
+
+  it('remove refuses a pack name that is a path, and deletes nothing outside the packs directory', () => {
+    const outside = join(home, '.omc', 'x');
+    mkdirSync(outside, { recursive: true });
+    expect(() => removePack({ name: '../x', home, cwd: project })).toThrow(/invalid pack name/);
+    expect(existsSync(outside)).toBe(true);
   });
 
   it('remove deletes the installed pack and disables its policies', async () => {
