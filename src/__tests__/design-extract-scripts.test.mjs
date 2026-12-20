@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import process from 'node:process';
@@ -131,6 +131,15 @@ describe('extract-tokens script', () => {
     expect(conflicts).toContain('b/tokens.json');
   });
 
+  it.skipIf(process.platform === 'win32')('runs when started through a symlink and writes its output', () => {
+    const link = join(tmp, 'linked-extract.mjs');
+    symlinkSync(EXTRACT, link);
+    const project = fixture('via-symlink', { 'styles.css': ':root{--color-primary:#3355ee}\n' });
+    const out = join(tmp, 'via-symlink-out');
+    execFileSync(process.execPath, [link, '--project', project, '--out', out], { encoding: 'utf8' });
+    expect(JSON.parse(readFileSync(join(out, '10_design', 'tokens.json'), 'utf8')).color.primary.$value).toBe('#3355ee');
+  });
+
   it('gives identical output for identical input', () => {
     const project = fixture('stable', {
       'styles.css': ':root{--color-a:#000000;--color-b:#ffffff;--space-1:1px}\n',
@@ -199,6 +208,15 @@ describe('cluster-colors script', () => {
     const dir = fixture('cluster-nested', { 'colors.json': JSON.stringify(['#ff0000']) });
     const out = join(dir, 'deep', 'clusters.json');
     execFileSync(process.execPath, [CLUSTER, '--in', join(dir, 'colors.json'), '--out', out], { encoding: 'utf8' });
+    expect(JSON.parse(readFileSync(out, 'utf8')).input).toBe(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('runs through a symlink and writes the JSON file', () => {
+    const dir = fixture('cluster-symlink', { 'colors.json': JSON.stringify(['#ff0000']) });
+    const link = join(tmp, 'linked-cluster.mjs');
+    symlinkSync(CLUSTER, link);
+    const out = join(dir, 'clusters.json');
+    execFileSync(process.execPath, [link, '--in', join(dir, 'colors.json'), '--out', out], { encoding: 'utf8' });
     expect(JSON.parse(readFileSync(out, 'utf8')).input).toBe(1);
   });
 
