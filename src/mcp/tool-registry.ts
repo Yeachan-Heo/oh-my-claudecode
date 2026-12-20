@@ -32,6 +32,7 @@ import { agentResultTool } from '../tools/agent-result-tools.js';
 import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
 import { reportMetricTool } from '../tools/report-metric-tools.js';
+import { stuckReportTool } from '../tools/stuck-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -100,6 +101,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
     ...(env.OMC_REPORT_METRIC === '1'
       ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
+      : []),
+    // Opt-in: the report_stuck tool is registered only when OMC_REPORT_STUCK=1 is set when the server starts.
+    ...(env.OMC_REPORT_STUCK === '1'
+      ? [{ ...(stuckReportTool as unknown as ToolDef), category: TOOL_CATEGORIES.STUCK_REPORT }]
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),

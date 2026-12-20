@@ -21,6 +21,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
+- [Stuck Report](#stuck-report) — Agent reports that it is stuck (opt-in with `OMC_REPORT_STUCK=1`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
 - [SQLite](#sqlite) — Read-only SQLite database access (opt-in with `OMC_ENABLE_TOOLS=sqlite`)
@@ -864,6 +865,22 @@ codegraph(op="status")
 
 ---
 
+## Stuck Report
+
+An agent that is blocked and cannot make progress on its own calls `report_stuck`. Registered only when `OMC_REPORT_STUCK=1` is set when the MCP server starts. Without it the tool does not exist.
+
+Tool: `report_stuck`.
+
+Takes `category` (`looping`, `cannot_do_request`, `invalid_tool_or_credential`, `missing_context`, `repeated_tool_failure` or `task_failure`) and an optional `detail`: one factual sentence, cut to 300 characters at a word boundary. Answers `Recorded.` and appends one row to `<state root>/state/sessions/<session id>/stuck-reports.jsonl`. The session id comes from `OMC_SESSION_ID`; without it the call fails. The report never changes the work or a decision.
+
+The owner is notified only when the `agent-stuck` event is enabled under `events` in the notification config (`{"events": {"agent-stuck": {"enabled": true}}}`); an enabled platform alone does not send it. The event is sent at every verbosity level, because it is explicit.
+
+```
+report_stuck(category="looping", detail="The same grep ran three times with no new result.")
+```
+
+---
+
 ## Skills
 
 Internal skill management tools used by the runtime to load and list available skills.
@@ -1288,6 +1305,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `report-metric` | `report_metric` (registered only with `OMC_REPORT_METRIC=1`) |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` (opt-in group) |
+| `stuck-report` | `report_stuck` |
 | `interop` | interop tools of the in-process server (registered with `OMC_INTEROP_TOOLS_ENABLED=1`) |
 | `acp` | `acp_run` |
 | `binary` | all `binary_*` tools |

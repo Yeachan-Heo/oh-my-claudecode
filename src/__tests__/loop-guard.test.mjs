@@ -221,3 +221,19 @@ describe('loop guard in PostToolUse (OMC_LOOP_GUARD=warn)', () => {
     expect(contextOf(outs[2])).toContain('[loop warning]');
   }, LONG);
 });
+
+describe('loop guard refusal names report_stuck only with OMC_REPORT_STUCK=1', () => {
+  it('the stop reason carries the line with the switch, and not without it', () => {
+    const env = { OMC_LOOP_GUARD: 'stop', OMC_LOOP_GUARD_STOP_AT: '2' };
+    const on = lane();
+    pre(on, { ...env, OMC_REPORT_STUCK: '1' }, 's1');
+    const refusedOn = pre(on, { ...env, OMC_REPORT_STUCK: '1' }, 's1');
+    expect(refused(refusedOn)).toBe(true);
+    expect(JSON.stringify(refusedOn)).toContain('If you are stuck, call report_stuck with a category.');
+    const off = lane();
+    pre(off, env, 's1');
+    const refusedOff = pre(off, env, 's1');
+    expect(refused(refusedOff)).toBe(true);
+    expect(JSON.stringify(refusedOff)).not.toContain('report_stuck');
+  }, LONG);
+});

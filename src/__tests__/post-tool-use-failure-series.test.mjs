@@ -283,3 +283,24 @@ describe('post-tool-use-failure.mjs failure series (opt-in)', () => {
     expect(texts[2]).toContain('[OMC FAILURE SERIES: FINAL]');
   }, 40000);
 });
+
+describe('post-tool-use-failure.mjs stuck-report line (OMC_REPORT_STUCK=1)', () => {
+  it('adds the report_stuck line to the final state of a series only with the switch', () => {
+    const finalText = (extraEnv, sid) => {
+      const cwd = makeTempDir();
+      const env = { OMC_JEV_FAILURE_SERIES: '1', OMC_JEV_FAILURE_SERIES_FINAL: '2', ...extraEnv };
+      let last;
+      for (let i = 1; i <= 2; i++) {
+        const transcript = writeTranscript(cwd, `resp-${sid}-${i}.jsonl`, 1); // one model response per call
+        last = runHook(failingInput(cwd, sid, { transcript_path: transcript }), env);
+      }
+      return String(last.hookSpecificOutput?.additionalContext ?? '');
+    };
+    const on = finalText({ OMC_REPORT_STUCK: '1' }, 'stuck-on');
+    expect(on).toContain('[OMC FAILURE SERIES: FINAL]');
+    expect(on).toContain('If you are stuck, call report_stuck with a category.');
+    const off = finalText({ OMC_REPORT_STUCK: '' }, 'stuck-off');
+    expect(off).toContain('[OMC FAILURE SERIES: FINAL]');
+    expect(off).not.toContain('report_stuck');
+  }, 40000);
+});
