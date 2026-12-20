@@ -70,6 +70,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'stdin.mjs',
   'utf8-bom.mjs',
   'windows-search.mjs',
+  'work-context.mjs',
   'workflow-profile-runtime.mjs',
   'workflow-stage-prompts.mjs',
 ];

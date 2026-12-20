@@ -7,6 +7,8 @@ disable-model-invocation: true
 
 # km
 
+Resolve the CLI once per invocation: use `omc` when it is on `PATH`; on a plugin-only install where `omc` is absent, run the plugin-bundled entrypoint `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs` instead — the same prefix OMC's skill renderer emits. Every `omc km` below means the resolved command.
+
 Run `omc km $ARGUMENTS` in the project and show its output. With no argument, run `omc km status`.
 
 - `on`: knowledge context. The hook note also needs `OMC_KNOWLEDGE_MODE=1`.

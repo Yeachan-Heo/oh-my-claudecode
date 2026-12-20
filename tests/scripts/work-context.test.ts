@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -271,11 +271,17 @@ describe('workContextNoteFor', () => {
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const KEYWORD_DETECTOR = join(ROOT, 'scripts', 'keyword-detector.mjs');
+const STANDALONE_ROOT = mkdtempSync(join(tmpdir(), 'work-context-standalone-'));
+const STANDALONE_KEYWORD_DETECTOR = join(STANDALONE_ROOT, 'hooks', 'keyword-detector.mjs');
+mkdirSync(join(STANDALONE_ROOT, 'hooks'), { recursive: true });
+cpSync(join(ROOT, 'templates', 'hooks', 'keyword-detector.mjs'), STANDALONE_KEYWORD_DETECTOR);
+cpSync(join(ROOT, 'scripts', 'lib'), join(STANDALONE_ROOT, 'hooks', 'lib'), { recursive: true });
 const NOTE_START = '[OMC WORK CONTEXT: knowledge]';
 const cwds: string[] = [];
 
 afterAll(() => {
   for (const cwd of cwds) rmSync(cwd, { recursive: true, force: true });
+  rmSync(STANDALONE_ROOT, { recursive: true, force: true });
 });
 
 /** A git project for the hook: its state root is <project>/.omc, as in the other keyword detector tests. */
@@ -286,10 +292,16 @@ function fixtureProject(): string {
   return cwd;
 }
 
-function runKeywordHook(cwd: string, prompt: string, sessionId: string, env: NodeJS.ProcessEnv = {}): string {
+function runKeywordHook(
+  cwd: string,
+  prompt: string,
+  sessionId: string,
+  env: NodeJS.ProcessEnv = {},
+  detectorPath = KEYWORD_DETECTOR,
+): string {
   const home = mkdtempSync(join(tmpdir(), 'work-context-home-'));
   try {
-    const raw = execFileSync(process.execPath, [KEYWORD_DETECTOR], {
+    const raw = execFileSync(process.execPath, [detectorPath], {
       cwd,
       input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd, session_id: sessionId, prompt }),
       encoding: 'utf-8',
@@ -369,6 +381,15 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     expect(runKeywordHook(cwd, 'stopomc', 'session-cancel', ON)).not.toContain(NOTE_START);
     expect(existsSync(join(cwd, '.omc', 'state', 'sessions', 'session-cancel', 'work-context-seen.json'))).toBe(false);
     expect(runKeywordHook(cwd, 'hello there', 'session-cancel', ON)).toContain(NOTE_START);
+  });
+
+  it('gives the note through the standalone hook template and defers the record on cancel', () => {
+    const cwd = fixtureProject();
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+    expect(runKeywordHook(cwd, 'stopomc', 'session-standalone', ON, STANDALONE_KEYWORD_DETECTOR)).not.toContain(NOTE_START);
+    expect(existsSync(join(cwd, '.omc', 'state', 'sessions', 'session-standalone', 'work-context-seen.json'))).toBe(false);
+    expect(runKeywordHook(cwd, 'hello there', 'session-standalone', ON, STANDALONE_KEYWORD_DETECTOR)).toContain(NOTE_START);
+    expect(runKeywordHook(cwd, 'hello there', 'session-standalone', ON, STANDALONE_KEYWORD_DETECTOR)).not.toContain(NOTE_START);
   });
 });
 

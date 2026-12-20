@@ -36,8 +36,9 @@ const __dirname = dirname(__filename);
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { atomicWriteFileSync, getStateFileLockFailureMessage, recoverEmergencyStateFile, withStateFileLockSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { getClaudeConfigDir } = await import(pathToFileURL(join(__dirname, 'lib', 'config-dir.mjs')).href);
-const { resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { resolveOmcStateRoot, resolveSessionStatePathsForHook } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
 const { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } = await import(pathToFileURL(join(__dirname, 'lib', 'workflow-profile-runtime.mjs')).href);
+const { detectWorkContext, readWorkContextMode, scanProjectFiles, workContextNoteFor } = await import(pathToFileURL(join(__dirname, 'lib', 'work-context.mjs')).href);
 
 
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT || join(__dirname, '..');
@@ -1835,6 +1836,7 @@ async function main() {
     let data = {};
     try { data = JSON.parse(input); } catch {}
     const directory = data.cwd || data.directory || process.cwd();
+    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
 
     const prompt = extractPrompt(input);
     if (!prompt) {
@@ -1890,6 +1892,22 @@ async function main() {
     }
 
     const cleanPrompt = sanitizeForKeywordDetection(prompt).toLowerCase();
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    // Its seen record is committed only when the note is included in the hook output.
+    let workContextText = '';
+    let commitWorkContextNote = () => {};
+    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
+      const omcRoot = await resolveOmcStateRoot(directory);
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(directory),
+        state: readWorkContextMode(omcRoot),
+      });
+      const workContextNote = await workContextNoteFor(directory, sessionId, workContext);
+      commitWorkContextNote = workContextNote.commit;
+      workContextText = workContextNote.text;
+    }
 
     // Collect all matching keywords
     const matches = [];
@@ -1977,7 +1995,10 @@ async function main() {
 
     // No matches - pass through
     if (enabledMatches.length === 0) {
-      console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+      commitWorkContextNote();
+      console.log(JSON.stringify(workContextText
+        ? createHookOutput(workContextText)
+        : { continue: true, suppressOutput: true }));
       return;
     }
 
@@ -2001,7 +2022,6 @@ async function main() {
     }
 
     // Activate states for modes that need them
-    const sessionId = data.sessionId || data.session_id || data.sessionid || '';
     const stateModes = resolved.filter(m => ['ralph', 'autopilot'].includes(m.name));
     for (const mode of stateModes) {
       const activationError = await activateState(directory, prompt, mode.name, sessionId, {
@@ -2012,14 +2032,15 @@ async function main() {
         return;
       }
       if (activationError) {
+        commitWorkContextNote();
         console.log(JSON.stringify(createHookOutput(
-          `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
+          workContextText + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
         return;
       }
     }
 
-    const additionalContextParts = [];
+    const additionalContextParts = workContextText ? [workContextText] : [];
     for (const [keywordName, message] of [
       ['deepsearch', SEARCH_MESSAGE],
       ['analyze', ANALYZE_MESSAGE],
@@ -2035,6 +2056,7 @@ async function main() {
     }
 
     if (resolved.length === 0 && additionalContextParts.length > 0) {
+      commitWorkContextNote();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       return;
     }
@@ -2044,6 +2066,7 @@ async function main() {
     }
 
     if (additionalContextParts.length > 0) {
+      commitWorkContextNote();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       return;
     }
