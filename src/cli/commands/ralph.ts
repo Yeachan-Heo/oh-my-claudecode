@@ -470,8 +470,9 @@ export function resolveFeedbackTimeoutMs(raw?: string): number | null {
 /**
  * Gate commands for `omc ralph loop`: the PRD's feedbackCommands as they stand
  * before the first worker session (the project PRD or the omc-state PRD), through
- * the AFK boundary check. Package scripts are not used: a worker can rewrite a
- * script body and the gate would then run it in the parent process.
+ * the AFK boundary check. The loop pins the command strings, not what they run:
+ * a command such as `npm test` still runs the package.json script, which a worker
+ * can rewrite. Package scripts are not read as a gate source.
  */
 export function loopGateCommands(directory: string): { commands: string[]; prdError?: string } {
   const prdPath = findPrdPath(directory);

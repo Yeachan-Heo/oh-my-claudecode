@@ -1414,8 +1414,9 @@ function cadenceStep(prev, { transcriptPath, directory }) {
 }
 
 // The line appended to a block reason: a wait note while a subagent holds the step, the delivery nudge after two thin
-// continuations, nothing otherwise.
-function cadenceReasonLine(window, { trackingPath, openTodos }) {
+// continuations, nothing otherwise. The open task items are read here, only when a block is built.
+async function cadenceReasonLine(window, { trackingPath, data, sessionId }) {
+  const openTodos = await openTaskCount(data, sessionId);
   const hint = cadenceHint({ series: window, openTodos, agentsRunning: hasRunningSubagent(trackingPath) });
   if (hint.class === "blocked") return `\n${CADENCE_WAIT_MESSAGE}`;
   if (hint.class === "thin_progress") {
@@ -2091,8 +2092,6 @@ async function main() {
       return;
     }
 
-    // Open task-list items for the cadence hint (switch on only; null when the list is not in use).
-    const cadenceOpenTodos = cadenceHintEnabled() ? await openTaskCount(data, sessionId) : null;
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
       // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
       // is a system message here.
@@ -2379,7 +2378,7 @@ async function main() {
             break ralphPriority;
           }
 
-          if (cadence) reason += cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, openTodos: cadenceOpenTodos });
+          if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
           emit({
             decision: "block",
             reason: reason,
@@ -2558,7 +2557,7 @@ async function main() {
           }
 
           // The finalize gate adds its reason to this block; it does not block on its own here.
-          if (cadenceWindowNext) reason += cadenceReasonLine(cadenceWindowNext, { trackingPath: subagentTrackingPath, openTodos: cadenceOpenTodos });
+          if (cadenceWindowNext) reason += await cadenceReasonLine(cadenceWindowNext, { trackingPath: subagentTrackingPath, data, sessionId });
           const ultragoalGate = evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false, ultragoalActive: true });
           emit(stopBlockOutput(ultragoalGate?.decision === "block" ? `${reason}\n${ultragoalGate.reason}` : reason));
           return;
@@ -2757,7 +2756,7 @@ async function main() {
             }
 
             if (!reinforcementLimitReached || refreshed) {
-              if (cadence) reason += cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, openTodos: cadenceOpenTodos });
+              if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
               emit({
                 decision: "block",
                 reason: reason,
@@ -2804,7 +2803,7 @@ async function main() {
               reason = errorGuidance + reason;
             }
             reason += teamWaitersNote(omcRoot, sessionIdRaw);
-            if (cadence) reason += cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, openTodos: cadenceOpenTodos });
+            if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
 
             emit({
               decision: "block",

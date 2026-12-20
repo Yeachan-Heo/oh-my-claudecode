@@ -38,7 +38,10 @@ const SESSION_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const REVIEWER_TOOLS = 'Read,Glob,Grep,Bash';
 const REVIEWER_DISALLOWED_TOOLS = 'Write,Edit,NotebookEdit,mcp__*';
 const REVIEWER_ALLOWED_TOOLS = 'Bash(git diff:*),Bash(git status:*),Bash(git log:*)';
-const VERDICT_LINE = /^\s*VERDICT:\s*(SHIP|REVISE)\s*$/;
+/** The verdict line, with the markdown a reviewer may wrap it in (backticks, bold) tolerated. */
+const VERDICT_LINE = /^\s*[`*]*VERDICT:\s*(SHIP|REVISE)[`*]*\.?\s*$/;
+/** Optional wall-clock bound for one session, in seconds. Unset means no bound, as before. */
+const SESSION_TIMEOUT_ENV = 'OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS';
 
 type Verdict = 'SHIP' | 'REVISE';
 
@@ -113,12 +116,29 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
   }
   const workerModel = nonEmpty(options.workerModel) ?? nonEmpty(process.env.OMC_RALPH_WORKER_MODEL);
   const reviewerModel = nonEmpty(options.reviewerModel);
-  if (!(await confirmSessions(2 * maxIterations, options.yes === true))) return 1;
-  const gateCommands = deps.gateCommands(directory);
+  const sessionTimeoutMs = parseSessionTimeoutMs(process.env[SESSION_TIMEOUT_ENV]);
+  if (sessionTimeoutMs === null) {
+    console.error(`omc ralph loop: ${SESSION_TIMEOUT_ENV} must be a whole number of seconds, at least 1`);
+    return 1;
+  }
+  let gateCommands: ReturnType<RalphLoopDeps['gateCommands']>;
+  try {
+    gateCommands = deps.gateCommands(directory);
+  } catch (error) {
+    console.error(`omc ralph loop refused: could not read the PRD gate commands (${error instanceof Error ? error.message : String(error)})`);
+    return 1;
+  }
   if (gateCommands.prdError) {
     console.error(`omc ralph loop refused: ${gateCommands.prdError}`);
     return 1;
   }
+  // The SHIP gate runs only the commands the PRD declared before the loop. With none, the gate would pass without running anything,
+  // so the loop does not start: no session is paid for.
+  if (gateCommands.commands.length === 0) {
+    console.error('omc ralph loop refused: the PRD declares no feedbackCommands before the loop starts; declare them in the PRD first (package scripts are not used as the gate)');
+    return 1;
+  }
+  if (!(await confirmSessions(2 * maxIterations, options.yes === true))) return 1;
 
   let materialized: ReturnType<RalphLoopDeps['prepareSkill']>;
   try {
@@ -154,6 +174,7 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
       // session can edit the PRD with its file tools, so the loop runs the gate
       // itself after a SHIP.
       { ...process.env, OMC_SESSION_ID: sessionId, [deps.feedbackEnv]: '[]' },
+      sessionTimeoutMs,
     );
     writeFileSync(join(loopDir, 'work-summary.txt'), worker.stdout, 'utf8');
     if (existsSync(blockedPath)) {
@@ -171,6 +192,7 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
       [...reviewerArgv(reviewPrompt(task, readSessionPrd(directory, sessionId)), reviewerId), ...modelArgs(reviewerModel)],
       directory,
       { ...process.env, OMC_SESSION_ID: reviewerId },
+      sessionTimeoutMs,
     );
     if (review.failure !== undefined) {
       console.error(`omc ralph loop: the reviewer session failed in iteration ${iteration}: ${review.failure}`);
@@ -341,15 +363,28 @@ function reviewerArgv(prompt: string, sessionId: string): string[] {
   ];
 }
 
-function runSession(bin: string, args: string[], directory: string, env: NodeJS.ProcessEnv): SessionRun {
+/** Unset or empty means no bound; otherwise a whole number of seconds from 1 up. Null for anything else. */
+function parseSessionTimeoutMs(raw: string | undefined): number | undefined | null {
+  const trimmed = raw?.trim() ?? '';
+  if (trimmed === '') return undefined;
+  if (!/^\d+$/.test(trimmed) || Number(trimmed) < 1) return null;
+  return Number(trimmed) * 1000;
+}
+
+function runSession(bin: string, args: string[], directory: string, env: NodeJS.ProcessEnv, timeoutMs: number | undefined): SessionRun {
   const result = spawnSync(bin, args, {
     cwd: directory,
     env,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
     maxBuffer: SESSION_MAX_BUFFER_BYTES,
+    timeout: timeoutMs,
+    killSignal: 'SIGKILL',
   });
   const stdout = result.stdout ?? '';
+  if (result.error && (result.error as NodeJS.ErrnoException).code === 'ETIMEDOUT') {
+    return { stdout, failure: `${bin} timed out after ${Math.round((timeoutMs ?? 0) / 1000)}s (${SESSION_TIMEOUT_ENV})` };
+  }
   if (result.error) return { stdout, failure: `could not start ${bin}: ${result.error.message}` };
   if (result.status !== 0) return { stdout, failure: `${bin} exited with ${result.status ?? `signal ${result.signal}`}` };
   return { stdout };

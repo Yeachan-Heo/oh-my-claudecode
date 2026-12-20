@@ -34,13 +34,8 @@ export function trailingThinStreak(series) {
 // The cadence class of a series of windows (oldest first). A subagent or a gate that is open blocks the hint: the
 // step waits, and the hint must not push the turn on. openTodos is the number of open task-list items, or null when
 // no list is read; zero open items leave nothing to widen into.
-export function cadenceHint({ series = [], openTodos = null, agentsRunning = false, gatesOpen = false } = {}) {
-  if (agentsRunning || gatesOpen) {
-    const codes = [];
-    if (agentsRunning) codes.push("agent_running");
-    if (gatesOpen) codes.push("gate_open");
-    return { class: "blocked", action: "wait", level: "authority", codes };
-  }
+export function cadenceHint({ series = [], openTodos = null, agentsRunning = false } = {}) {
+  if (agentsRunning) return { class: "blocked", action: "wait", level: "authority", codes: ["agent_running"] };
   const windows = Array.isArray(series) ? series.filter(isWindow) : [];
   const latest = windows[windows.length - 1];
   if (!latest || latest.calls === 0) return { class: "unknown", action: "keep", level: "effect", codes: ["no_data"] };
