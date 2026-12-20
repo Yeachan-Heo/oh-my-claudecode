@@ -2,10 +2,10 @@
 import { openSync, closeSync, constants, fstatSync, readSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
-import { parseWatchObservation } from './snapshots.js';
+import { MAX_OBSERVATION_BYTES, parseWatchObservation } from './snapshots.js';
 import { observeWatchStatus } from './stack-policy.js';
 
-const MAX_INPUT_BYTES = 1024 * 1024;
+const MAX_INPUT_BYTES = MAX_OBSERVATION_BYTES;
 
 function inputPath(args: readonly string[]): string {
   if (args.length === 1 && args[0] === '--status-only') return '-';

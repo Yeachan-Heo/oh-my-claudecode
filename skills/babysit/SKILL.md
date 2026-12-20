@@ -37,7 +37,7 @@ node --import tsx src/features/watch-pr/capture-cli.ts --repo OWNER/REPO --pr N 
 node --import tsx src/features/watch-pr/cli.ts --status-only --input observation.json
 ```
 
-Repeated `--pr` flags define the stack order and every PR must be listed. Omit `--input` or use `--input -` for status stdin. Status input is limited to 1 MiB. There is no shared `omc watch-pr` registration.
+Repeated `--pr` flags define the stack order and every PR must be listed. Omit `--input` or use `--input -` for status stdin. Capture output and status input share a 16 MiB limit; an oversized capture is rejected with a typed ERROR instead of emitting an unreadable observation. There is no shared `omc watch-pr` registration.
 
 Capture uses the existing `gh` login, which belongs to the user. Never index, read, copy, or forward credentials or tokens. If `gh` is unauthenticated or the repository is inaccessible, the command fails with a typed error and a nonzero exit. Report it and stop. Do not retry with another identity, log in, or fall back to unauthenticated discovery.
 

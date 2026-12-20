@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -167,6 +167,54 @@ test("capture CLI rejects bad arguments and duplicate targets without spawning g
       assert.equal(JSON.parse(result.stdout.trim()).reason, "invalid-arguments");
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("capture CLI forwards SIGINT shutdown to the detached gh process tree", { timeout: 20_000 }, async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX signals only");
+  const dir = mkdtempSync(path.join(tmpdir(), "omc-watch-capture-sigint-"));
+  let descendantPid = 0;
+  let child: ReturnType<typeof spawn> | undefined;
+  try {
+    const pidFile = path.join(dir, "descendant.pid");
+    writeFileSync(path.join(dir, "pr"), [
+      'import { spawn } from "node:child_process";',
+      'import { writeFileSync } from "node:fs";',
+      String.raw`const grandchild = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: "ignore" });`,
+      'writeFileSync(process.env.GH_CHILD_PID, String(grandchild.pid));',
+      'setInterval(() => {}, 1000);',
+    ].join("\n"));
+    child = spawn(process.execPath, ["--import", tsx, cli, "--repo", "example/project", "--pr", "7"], {
+      cwd: dir, stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, GH_TOKEN: "", GITHUB_TOKEN: "", GH_BINARY: process.execPath, GH_CHILD_PID: pidFile },
+    });
+    let output = "";
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(pidFile)) {
+      if (Date.now() > deadline) throw new Error(`gh fixture did not start: ${output}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    descendantPid = Number(readFileSync(pidFile, "utf8"));
+    assert.ok(descendantPid > 0, `invalid descendant pid: ${output}`);
+    const exited = new Promise<void>((resolve) => child!.once("close", () => resolve()));
+    const killer = setTimeout(() => { child?.kill("SIGKILL"); }, 10_000);
+    try {
+      child.kill("SIGINT");
+      await exited;
+    } finally {
+      clearTimeout(killer);
+    }
+    let alive = true;
+    try { process.kill(descendantPid, 0); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") alive = false;
+    }
+    assert.equal(alive, false, `descendant ${descendantPid} survived capture shutdown: ${output}`);
+  } finally {
+    if (descendantPid > 0) try { process.kill(descendantPid, "SIGKILL"); } catch { /* already gone */ }
+    if (child && child.exitCode === null && child.signalCode === null) try { child.kill("SIGKILL"); } catch { /* already gone */ }
     rmSync(dir, { recursive: true, force: true });
   }
 });

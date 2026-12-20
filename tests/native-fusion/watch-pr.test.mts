@@ -268,6 +268,22 @@ test('CLI validates file input and fails closed on malformed data, paths, flags,
     const value = input([open()], 'single');
     writeFileSync(file, JSON.stringify(value));
     assert.equal(run(['--status-only', '--input', file]).result.status, 0);
+    const large = {
+      ...open(),
+      checks: {
+        kind: 'available', source: 'gh-pr-checks',
+        checks: Array.from({ length: 10_000 }, (_, index) => ({ name: `ci-${index}-${'x'.repeat(20)}`, state: 'pass' as const })),
+      },
+      threads: {
+        kind: 'available',
+        threads: Array.from({ length: 10_000 }, (_, index) => ({ id: `thread-${index}-${'y'.repeat(20)}`, resolved: false, inScope: true })),
+      },
+    };
+    const largeText = JSON.stringify(input([large], 'single'));
+    assert.ok(Buffer.byteLength(largeText) > 1024 * 1024);
+    const largeResult = run(['--status-only'], largeText);
+    assert.equal(largeResult.result.status, 3);
+    assert.notEqual(largeResult.envelope.kind, 'ERROR');
     const changed = json(value);
     changed.snapshots[0].identity.headSha = 'b'.repeat(40);
     for (const [args, body] of [
