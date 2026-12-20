@@ -182,6 +182,16 @@ describe('Wiki Query', () => {
     expect(queryWiki(tempDir, '')).toEqual([]);
   });
 
+  it('returns no matches for a whitespace-only query text', () => {
+    writePage(tempDir, makePage('plain.md', {
+      title: 'Plain Page',
+      content: '\n# Plain\n\nSome ordinary content.\n',
+    }));
+
+    // The title contains a space, so an untrimmed query would match it.
+    expect(queryWiki(tempDir, '   ')).toEqual([]);
+  });
+
   it('scores an empty query text only by the tag filter', () => {
     writePage(tempDir, makePage('secured.md', {
       title: 'Secured Page',

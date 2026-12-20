@@ -112,7 +112,7 @@ export function queryWiki(
 
     // Title matching (weight: 5)
     const titleLower = page.frontmatter.title.toLowerCase();
-    if (queryLower.trim().length > 0 && titleLower.includes(queryLower)) {
+    if (titleLower.includes(queryLower)) {
       score += 5;
     } else {
       for (const term of queryTerms) {
