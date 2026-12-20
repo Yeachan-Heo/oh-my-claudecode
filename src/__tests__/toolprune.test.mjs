@@ -1,3 +1,4 @@
+/* global process */
 /**
  * Tests for scripts/lib/toolprune.mjs: the proposal of tools a project never uses, the deny rules written to
  * .claude/settings.local.json, the quiet window before SessionStart writes them, and the refusals.
