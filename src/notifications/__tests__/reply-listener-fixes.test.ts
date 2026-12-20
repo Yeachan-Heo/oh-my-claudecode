@@ -1,10 +1,10 @@
 /**
  * Regression tests for review findings on the reply listener: the Slack gate of processSlackSocketMessage, the daemon's
- * own start identity, the cursors kept across a restart, the `--` before literal text in send-keys, and the
+ * own start identity, the cursors reset across a restart unless switched on, the `--` before literal text in send-keys, and the
  * CLAUDE_CONFIG_DIR forwarded to the daemon.
  */
 
-import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from "vitest";
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -162,24 +162,45 @@ describe("the daemon records its own start identity", () => {
   });
 });
 
-describe("starting the listener again keeps the cursors of the previous generation", () => {
-  it("telegram, discord and feishu cursors survive startReplyListener", () => {
-    writeFileSync(
-      STATE_FILE,
-      JSON.stringify({
-        isRunning: false,
-        pid: null,
-        startedAt: null,
-        lastPollAt: null,
-        telegramLastUpdateId: 4200,
-        discordLastMessageId: "123456789012345678",
-        feishuLastCreateTimeMs: 1700000000000,
-        feishuLastMessageIds: ["om_1"],
-        messagesInjected: 3,
-        errors: 0,
-      }),
-    );
+describe("starting the listener again resets the cursors unless OMC_REPLY_CARRY_CURSORS is 1", () => {
+  const PREVIOUS_STATE = {
+    isRunning: false,
+    pid: null,
+    startedAt: null,
+    lastPollAt: null,
+    telegramLastUpdateId: 4200,
+    discordLastMessageId: "123456789012345678",
+    feishuLastCreateTimeMs: 1700000000000,
+    feishuLastMessageIds: ["om_1"],
+    messagesInjected: 3,
+    errors: 0,
+  };
+
+  beforeEach(() => {
+    writeFileSync(STATE_FILE, JSON.stringify(PREVIOUS_STATE));
     mocks.spawn.mockReturnValue({ pid: 999999, unref: () => {} });
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_REPLY_CARRY_CURSORS;
+  });
+
+  it("default: the cursors start from null, so a restart does not replay the backlog", () => {
+    const response = startReplyListener({} as ReplyListenerDaemonConfig);
+
+    expect(response.success).toBe(true);
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8"))).toMatchObject({
+      isRunning: true,
+      pid: 999999,
+      telegramLastUpdateId: null,
+      discordLastMessageId: null,
+    });
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8")).feishuLastCreateTimeMs).toBeUndefined();
+    expect(JSON.parse(readFileSync(STATE_FILE, "utf-8")).feishuLastMessageIds).toBeUndefined();
+  });
+
+  it("switch on: telegram, discord and feishu cursors survive startReplyListener", () => {
+    process.env.OMC_REPLY_CARRY_CURSORS = "1";
 
     const response = startReplyListener({} as ReplyListenerDaemonConfig);
 
