@@ -16,7 +16,6 @@ import {
   applyTools,
   proposeTools,
   pruneProjectRoot,
-  pruneRecordFile,
   quietCheck,
   applyToolPruneAtSessionStart,
   restoreTools,

@@ -11,7 +11,7 @@
 
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
 import { homedir } from 'os';
-import { dirname, join, resolve } from 'path';
+import { dirname, isAbsolute, join, relative, resolve } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
 export const TOOLPRUNE_MCP_PREFIX = 'mcp__plugin_oh-my-claudecode_t__';
@@ -60,9 +60,9 @@ function canonicalToolName(name) {
 }
 
 const SETTINGS_RELATIVE = join('.claude', 'settings.local.json');
-// The record of the deny rules this module added, next to the settings file. It does not depend on the state root: the hook and a
-// shell can resolve OMC_STATE_DIR differently, and restore must find what apply wrote.
-const RECORD_RELATIVE = join('.claude', 'toolprune-record.json');
+// The record of the deny rules this module added: the state directory of the project root, not OMC_STATE_DIR, so the hook and a shell
+// that resolve that variable differently find the same record.
+const RECORD_RELATIVE = join('.omc', 'state', 'toolprune-record.json');
 
 /**
  * The project of a directory, the same for every directory below it: the workspace root (a .omc-workspace marker, searched below
@@ -82,9 +82,9 @@ export function pruneProjectRoot(directory, env = process.env) {
   return (env.OMC_DISABLE_MULTIREPO !== '1' ? findUp('.omc-workspace', home) : null) ?? findUp('.git', null) ?? start;
 }
 
-/** The record of the deny rules this module added to a project: .claude/toolprune-record.json at the project root. */
-export function pruneRecordFile(projectDir) {
-  return join(pruneProjectRoot(projectDir), RECORD_RELATIVE);
+/** The record of the deny rules this module added to a project: the state directory of the project root. */
+export function pruneRecordFile(directory) {
+  return join(pruneProjectRoot(directory), RECORD_RELATIVE);
 }
 
 function isRecord(value) {
@@ -176,9 +176,8 @@ function writeFileAtomic(path, text) {
   }
 }
 
-// Reads the project settings. A file that is not a JSON object, or whose permissions.deny is not a list, is refused.
-function readSettings(projectDir) {
-  const path = join(projectDir, SETTINGS_RELATIVE);
+// Reads a settings file. A file that is not a JSON object, or whose permissions.deny is not a list, is refused.
+function readSettings(path) {
   if (!existsSync(path)) return { ok: true, settings: {}, deny: [] };
   let settings;
   try {
@@ -196,14 +195,19 @@ function readSettings(projectDir) {
   return { ok: true, settings, deny };
 }
 
-// The deny rules this module added in the project. A broken file is refused, because it would not know which rules are its own.
+// A record entry: the settings file (a path relative to the project root, inside it) and the deny rules this module added to it.
+function isOwnedFile(entry) {
+  return isRecord(entry) && typeof entry.settings === 'string' && !isAbsolute(entry.settings)
+    && !entry.settings.split(/[\\/]/).includes('..') && Array.isArray(entry.tools) && entry.tools.every((rule) => typeof rule === 'string');
+}
+
+// The deny rules this module added, per settings file of the project. A broken record is refused, because it would not know which rules
+// are its own.
 function readOwned(path) {
-  if (!existsSync(path)) return { ok: true, tools: [] };
+  if (!existsSync(path)) return { ok: true, files: [] };
   try {
     const state = JSON.parse(readFileSync(path, 'utf8'));
-    if (isRecord(state) && Array.isArray(state.tools) && state.tools.every((rule) => typeof rule === 'string')) {
-      return { ok: true, tools: state.tools };
-    }
+    if (isRecord(state) && Array.isArray(state.files) && state.files.every(isOwnedFile)) return { ok: true, files: state.files };
   } catch {
     // Handled below with the same message.
   }
@@ -211,49 +215,59 @@ function readOwned(path) {
 }
 
 /**
- * Adds a deny rule for each tool that the settings do not already deny, and records those rules as this module's own.
+ * Adds a deny rule for each tool that the settings file of `directory` (its .claude/settings.local.json: the directory the session
+ * started in) do not already deny, and records those rules as this module's own in the record of the project root.
  * Returns { ok, added } or { ok: false, message } with no file changed.
  */
-export function applyTools(projectDir, tools) {
+export function applyTools(directory, tools) {
   try {
-    const root = pruneProjectRoot(projectDir);
+    const root = pruneProjectRoot(directory);
     const record = join(root, RECORD_RELATIVE);
+    const settingsFile = join(resolve(directory), SETTINGS_RELATIVE);
+    const owner = relative(root, settingsFile);
     const owned = readOwned(record);
     if (!owned.ok) return owned;
-    const current = readSettings(root);
+    const current = readSettings(settingsFile);
     if (!current.ok) return current;
     const existing = new Set(current.deny);
     const added = [...new Set(tools)].filter((tool) => !existing.has(tool));
     if (added.length === 0) return { ok: true, added };
     const settings = { ...current.settings, permissions: { ...(current.settings.permissions ?? {}), deny: [...current.deny, ...added] } };
+    const earlier = owned.files.find((file) => file.settings === owner)?.tools ?? [];
+    const files = [
+      ...owned.files.filter((file) => file.settings !== owner),
+      { settings: owner, tools: [...new Set([...earlier, ...added])] },
+    ];
     // The record goes first. If the settings write then fails, the record names rules the settings lack, and restore removes only
     // the rules that are there. The other order could leave rules in the settings that no record names.
-    writeFileAtomic(record, `${JSON.stringify({ schemaVersion: 1, tools: [...new Set([...owned.tools, ...added])] }, null, 2)}\n`);
-    writeFileAtomic(join(root, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    writeFileAtomic(record, `${JSON.stringify({ schemaVersion: 2, files }, null, 2)}\n`);
+    writeFileAtomic(settingsFile, `${JSON.stringify(settings, null, 2)}\n`);
     return { ok: true, added };
   } catch (error) {
     return { ok: false, message: `tool pruning could not write the project settings: ${error.code ?? 'error'}` };
   }
 }
 
-/** Removes only the deny rules this module added, then forgets them. Rules the user wrote stay. */
-export function restoreTools(projectDir) {
+/**
+ * Removes only the deny rules this module added, in every settings file the record of the project names, then forgets them. Rules the
+ * user wrote stay. Runs from any directory of the project.
+ */
+export function restoreTools(directory) {
   try {
-    const root = pruneProjectRoot(projectDir);
+    const root = pruneProjectRoot(directory);
     const record = join(root, RECORD_RELATIVE);
     const owned = readOwned(record);
     if (!owned.ok) return owned;
-    if (owned.tools.length === 0) {
-      rmSync(record, { force: true });
-      return { ok: true, removed: [] };
-    }
-    const current = readSettings(root);
-    if (!current.ok) return current;
-    const removed = current.deny.filter((rule) => owned.tools.includes(rule));
-    if (removed.length > 0) {
-      const deny = current.deny.filter((rule) => !owned.tools.includes(rule));
-      const settings = { ...current.settings, permissions: { ...current.settings.permissions, deny } };
-      writeFileAtomic(join(root, SETTINGS_RELATIVE), `${JSON.stringify(settings, null, 2)}\n`);
+    const removed = [];
+    for (const file of owned.files) {
+      const settingsFile = join(root, file.settings);
+      const current = readSettings(settingsFile);
+      if (!current.ok) return current;
+      const gone = current.deny.filter((rule) => file.tools.includes(rule));
+      if (gone.length === 0) continue;
+      const deny = current.deny.filter((rule) => !file.tools.includes(rule));
+      writeFileAtomic(settingsFile, `${JSON.stringify({ ...current.settings, permissions: { ...current.settings.permissions, deny } }, null, 2)}\n`);
+      removed.push(...gone);
     }
     rmSync(record, { force: true });
     return { ok: true, removed };
@@ -274,7 +288,7 @@ export function applyToolPruneAtSessionStart(projectDir, { env = process.env, st
   if (!quietCheck(stats, root, { quietMinutes: thresholds.quietMinutes, nowSec }).ok) return null;
   const proposal = proposeTools(stats, root, thresholds);
   if (proposal.length === 0) return null;
-  const result = applyTools(root, proposal);
+  const result = applyTools(projectDir, proposal);
   if (!result.ok || result.added.length === 0) return null;
   return `[OMC] Tool pruning removed ${result.added.length} unused tool(s) from permissions.deny in .claude/settings.local.json. Undo with: omc toolprune restore (keep it undone by unsetting OMC_TOOLPRUNE)`;
 }

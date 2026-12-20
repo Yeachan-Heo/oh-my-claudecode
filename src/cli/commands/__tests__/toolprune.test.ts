@@ -4,7 +4,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { toolpruneCommand } from '../toolprune.js';
-import { applyToolPruneAtSessionStart, pruneRecordFile, TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
+import { applyToolPruneAtSessionStart, TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
 
 const SESSION_SEARCH = 'mcp__plugin_oh-my-claudecode_t__session_search';
 const NOW = Math.floor(Date.now() / 1000);
