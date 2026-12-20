@@ -11,19 +11,34 @@ import { TERMINAL_STATES, readJob, updateJob } from './lib/media-jobs.mjs';
 import { ADAPTERS, readMediaConfig, saveDownload, timeoutFor } from './lib/media-providers.mjs';
 
 const POLL_INTERVAL_MS = 1000;
+const MAX_RETRY_DELAY_MS = 30_000;
 
 const [omcRoot, jobId] = process.argv.slice(2);
 
-// The handler only sets the flag: the attempt loop checks it before each start, poll and save.
+// SIGTERM and SIGINT set the flag and abort `stop`: the running request and the waits end at once. The attempt loop also
+// checks the flag before each start, poll and save.
+const stop = new AbortController();
 let interrupted = false;
 const interrupt = () => {
   interrupted = true;
+  stop.abort();
 };
 process.on('SIGTERM', interrupt);
 process.on('SIGINT', interrupt);
 
 function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => {
+    if (stop.signal.aborted) return resolve();
+    const timer = setTimeout(resolve, ms);
+    stop.signal.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+  });
 }
 
 function failure(code, message) {
@@ -47,11 +62,12 @@ async function runAttempt(job, name, config, attempt) {
   const adapter = ADAPTERS[name];
   const deadline = Date.now() + timeoutFor(job.kind, config);
   const env = process.env;
+  // After an interrupt every failure is a cancellation, including the abort error of the request that was running.
   const fail = (error, retryable) => {
-    const code = error?.code ?? 'provider_error';
+    const code = interrupted ? 'cancelled' : (error?.code ?? 'provider_error');
     attempt.status = 'failed';
     attempt.error = code;
-    return { ok: false, code, retryable };
+    return { ok: false, code, retryable, retryAfterMs: error?.retryAfterMs };
   };
 
   let handle;
@@ -64,6 +80,7 @@ async function runAttempt(job, name, config, attempt) {
       idempotencyKey: job.idempotencyKey ?? job.id,
       config,
       env,
+      signal: stop.signal,
     });
   } catch (error) {
     return fail(error, error?.retryable === true);
@@ -72,14 +89,16 @@ async function runAttempt(job, name, config, attempt) {
   try {
     for (;;) {
       if (interrupted) throw failure('cancelled', 'The job was cancelled.');
-      const { state, error } = await adapter.poll(handle, { env });
+      const { state, error } = await adapter.poll(handle, { env, signal: stop.signal });
       if (state === 'done') break;
       if (state === 'failed') throw failure('provider_error', error);
       if (Date.now() >= deadline) throw failure('timeout', 'The provider did not finish within the timeout.');
       await sleep(POLL_INTERVAL_MS);
     }
-    const download = await adapter.download(handle, { env, kind: job.kind, config });
-    const saved = await saveDownload(download, join(omcRoot, 'media', job.id), config.maxBytes);
+    const download = await adapter.download(handle, { env, kind: job.kind, config, signal: stop.signal });
+    // An interrupt during the last poll or the download must not end in a saved file: the job is cancelled.
+    if (interrupted) throw failure('cancelled', 'The job was cancelled.');
+    const saved = await saveDownload(download, join(omcRoot, 'media', job.id), config.maxBytes, stop.signal);
     attempt.status = 'succeeded';
     return {
       ok: true,
@@ -128,6 +147,8 @@ async function run() {
       lastCode = result.code;
       updateJob(omcRoot, job.id, { attempts });
       if (!result.retryable || interrupted || tries >= config.models[job.kind].retries) break;
+      // The provider's Retry-After when it sent one, else 1 s, 2 s, 4 s and so on; never more than MAX_RETRY_DELAY_MS.
+      await sleep(Math.min(result.retryAfterMs ?? 1000 * 2 ** tries, MAX_RETRY_DELAY_MS));
     }
   }
   finishWith({ status: 'failed', error: interrupted ? 'cancelled' : lastCode });

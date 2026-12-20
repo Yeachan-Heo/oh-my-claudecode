@@ -10,8 +10,6 @@
 import { Buffer } from 'node:buffer';
 import { pathToFileURL } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
-import { describePdfPages, describeWithProfile, mainModelReadsImages } from './provider/lib/vision.cjs';
-import { loadProfile } from './provider/lib/profile.cjs';
 
 const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
@@ -65,13 +63,18 @@ export async function visionReplacement(data, env = process.env) {
   const image = imageOfReadResult(data.tool_response);
   const pdf = image === null ? pdfOfReadResult(data.tool_response) : null;
   if (image === null && pdf === null) return null;
+  // The provider modules load only past the switch and the shape checks, so a Read that is kept costs no module load.
+  const { loadProfile } = await import('./provider/lib/profile.cjs');
   let profile;
   try {
     ({ profile } = loadProfile(env));
   } catch {
     return null;
   }
-  if (mainModelReadsImages(profile)) return null;
+  // Only a default model that declares vision: false is replaced; an unset flag keeps the result.
+  const tier = profile.models[profile.models.default] ?? profile.models.sonnet;
+  if (tier.vision !== false) return null;
+  const { describePdfPages, describeWithProfile } = await import('./provider/lib/vision.cjs');
   const model = env.OMC_VISION_MODEL;
   let description;
   if (image !== null) {
