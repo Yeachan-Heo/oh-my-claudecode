@@ -468,6 +468,9 @@ describe('HUD watch mode initialization', () => {
     mkdirSync(accountsDir);
     const savedProxyDir = process.env.OMC_PROVIDER_PROXY_DIR;
     delete process.env.OMC_PROVIDER_PROXY_DIR;
+    // The gateway state is reported only for a gateway session, which the launcher marks with OMC_ACCOUNT_POOL.
+    const savedAccountPool = process.env.OMC_ACCOUNT_POOL;
+    process.env.OMC_ACCOUNT_POOL = 'anthropic';
     writeFileSync(
       join(accountsDir, 'state.json'),
       JSON.stringify({ sessions: { 'session-1': { account: 'b', lastSeen: 1 } }, bench: { accounts: {}, models: {} } }),
@@ -493,6 +496,8 @@ describe('HUD watch mode initialization', () => {
       );
     } finally {
       delete process.env.OMC_ACCOUNTS_STATE_DIR;
+      if (savedAccountPool === undefined) delete process.env.OMC_ACCOUNT_POOL;
+      else process.env.OMC_ACCOUNT_POOL = savedAccountPool;
       if (savedProxyDir === undefined) delete process.env.OMC_PROVIDER_PROXY_DIR;
       else process.env.OMC_PROVIDER_PROXY_DIR = savedProxyDir;
       rmSync(parent, { recursive: true, force: true });
