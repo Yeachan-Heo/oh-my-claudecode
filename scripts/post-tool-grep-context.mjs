@@ -10,7 +10,7 @@
 
 import { createHash } from 'crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
-import { basename, dirname, join, resolve } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { readStdin } from './lib/stdin.mjs';
@@ -23,6 +23,7 @@ const BLOCK_MAX_BYTES = 2000;
 const REPEAT_WINDOW_MS = 10 * 60 * 1000;
 const SWEEP_AGE_MS = 24 * 60 * 60 * 1000;
 const SEARCH_COMMANDS = new Set(['grep', 'rg', 'ugrep']);
+const MOVE_COMMANDS = new Set(['cd', 'pushd', 'popd']);
 const HIT_LINE = /^(.+?):([1-9]\d*):/;
 const REPEAT_NOTE = 'Powtórzone to samo zapytanie w ciągu 10 minut nie dostanie tego bloku.';
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -64,6 +65,8 @@ function searchOf(command, sessionDirectory) {
   if (parsed.errors.length > 0) return null;
   let directory = sessionDirectory;
   let stage = [];
+  // The operator that ends the stage before this one; null at the start of the command.
+  let before = null;
   let afterPipe = false;
   let moved = false;
   let grouped = false;
@@ -73,15 +76,19 @@ function searchOf(command, sessionDirectory) {
       continue;
     }
     if (token.type !== 'op') continue;
-    const name = stage.length > 0 ? basename(wordValue(stage[0], command)) : '';
-    if (name === 'cd' || name === 'pushd' || name === 'popd') {
+    // A `cd` behind a reserved word, `!`, `builtin` or `{` has another word first, so the first three words are read.
+    const head = stage.slice(0, 3).map((word) => basename(wordValue(word, command)));
+    if (!SEARCH_COMMANDS.has(head[0]) && head.some((name) => MOVE_COMMANDS.has(name))) {
       moved = true;
+      // The move is certain only when the shell runs this stage: it starts the command or follows `;` or a newline, and ends the same way.
+      const certain = MOVE_COMMANDS.has(head[0]) && (before === null || before === ';' || before === '\n') && ['&&', ';', '\n'].includes(token.value);
       // A stage inside a pipeline runs in a subshell, and a `cd` that runs only on a failure or in the background may not apply.
-      if (['&&', ';', '\n'].includes(token.value) && !afterPipe) directory = name === 'popd' ? null : movedTo(directory, stage, command);
+      if (certain && !afterPipe) directory = head[0] === 'popd' ? null : movedTo(directory, stage, command);
       else if (!['|', '|&'].includes(token.value) && !afterPipe) directory = null;
     }
     if (token.value === '(' || token.value === ')') grouped = true;
     afterPipe = token.value === '|' || token.value === '|&';
+    before = token.value;
     stage = [];
   }
   if (stage.length === 0 || !SEARCH_COMMANDS.has(basename(wordValue(stage[0], command)))) return null;
@@ -195,6 +202,12 @@ function refText(ref) {
   const file = ref.filePath ?? ref.file;
   const line = ref.startLine ?? ref.line;
   return `${String(ref.name)} (${String(ref.kind)}) ${String(file)}:${String(line)}`;
+}
+
+/** Whether `directory` is `cwd` or lies below it: the CodeGraph index of `cwd` covers only that tree. */
+function insideProject(cwd, directory) {
+  const rel = relative(cwd, directory);
+  return rel === '' || (rel.split(sep)[0] !== '..' && !isAbsolute(rel));
 }
 
 /** The newest modification time of the CodeGraph index (the .codegraph directory and its entries), or null. */
@@ -391,7 +404,8 @@ async function main() {
   recordLast(status, data.tool_name, now);
   if (status !== 'annotated') return emit(null);
   rememberSearch(file, search.key, now);
-  const graph = switchOn('OMC_GREP_GRAPH') ? await graphLines(targets, cwd, deadline, search.directory) : [];
+  // The graph is read from the index of the session directory, so a search moved out of that tree gets none.
+  const graph = switchOn('OMC_GREP_GRAPH') && insideProject(cwd, search.directory) ? await graphLines(targets, cwd, deadline, search.directory) : [];
   return emit(blockOf(lines, graph));
 }
 

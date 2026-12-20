@@ -9,7 +9,7 @@ import { cleanupBridgeSessions } from '../../tools/python-repl/bridge-manager.js
 import { resolveToWorktreeRoot, getOmcRoot, validateSessionId, isValidTranscriptPath, resolveSessionStatePaths, withProjectIdentifierScope } from '../../lib/worktree-paths.js';
 import { SESSION_END_MODE_STATE_FILES, SESSION_METRICS_MODE_FILES } from '../../lib/mode-names.js';
 import { canClearStateForSession, clearModeStateFile, clearStateFileLockedIf, readModeStateWithMeta } from '../../lib/mode-state-io.js';
-import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob } from './cleanup-manifest.js';
+import { completeForegroundCleanup, completeForegroundCleanupAndSealCore, prepareCoreManifest, readSessionEndJob, setSessionEndOffRecord } from './cleanup-manifest.js';
 import { planChainEnqueue } from './chain-enqueuer.js';
 import { spawnSessionEndWorker } from './worker.js';
 import { agentResultRetentionDays, sweepAgentResults } from './agent-result-retention.js';
@@ -1049,6 +1049,8 @@ export async function processSessionEnd(input: SessionEndInput): Promise<HookOut
     const chain = planChainEnqueue(directory, input.session_id, input.reason);
     const manifest = prepareCoreManifest(directory, input.session_id, chain ? { ...payload, chain } : payload);
     if (!manifest) return { continue: true };
+    // A repeated end gets the job of the first end back, with that end's off-record state: this end's state is written to it.
+    if ((manifest.actions.callback.payload?.offRecord === true) !== (payload.offRecord === true)) setSessionEndOffRecord(directory, input.session_id, payload.offRecord === true);
     exportSessionSummary(directory, metrics);
     // The manifest already carries the enqueued chain, so the worker must be
     // launched even when inline cleanup or core sealing fails — the worker's
