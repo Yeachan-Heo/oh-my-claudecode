@@ -83,6 +83,26 @@ function treeByteSize(root: string, tree: string): number {
   return total;
 }
 
+/**
+ * Submodules whose worktree holds content a shadow commit cannot capture. A snapshot records a submodule as its
+ * gitlink only, so modified tracked files or untracked files inside it would be missing from a fork.
+ */
+function dirtySubmodules(root: string): string[] {
+  // porcelain v2 marks a submodule with S<c><m><u>: c is a different checked-out commit (the gitlink records it, so
+  // it is reproducible), m is modified tracked content and u is untracked content (neither is).
+  const status = git(root, ['status', '--porcelain=v2', '-z', '--ignore-submodules=none']);
+  const dirty: string[] = [];
+  for (const record of status.split('\0')) {
+    if (!record.startsWith('1 ')) continue;
+    // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+    const fields = record.split(' ');
+    const sub = fields[2] ?? '';
+    if (sub.length !== 4 || !sub.startsWith('S')) continue;
+    if (sub[2] !== '.' || sub[3] !== '.') dirty.push(fields.slice(8).join(' '));
+  }
+  return dirty;
+}
+
 /** Keeps the shadow commit reachable only through holders: deleting its ref is what lets it go. */
 function removeShadowRef(root: string, nativeRef: string): void {
   git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`]);
@@ -116,6 +136,13 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
     snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor {
       assertSnapshotRequest(handle, request.target_tier, 'filesystem_only');
+      const dirty = dirtySubmodules(root);
+      if (dirty.length > 0) {
+        throw new SandboxError(
+          'dirty_submodule',
+          `submodule worktree has changes a snapshot cannot capture: ${dirty.join(', ')}; commit or stash them, then snapshot again`,
+        );
+      }
       const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths });
       const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
       const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);

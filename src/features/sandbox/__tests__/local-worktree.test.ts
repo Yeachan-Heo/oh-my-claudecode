@@ -86,6 +86,61 @@ describe('local_worktree sandbox provider', () => {
     expect(branch.snapshot_id).toBe(snapshot.snapshot_id);
   });
 
+  it('rejects a snapshot when a submodule worktree has modified or untracked files', () => {
+    const subSource = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-sub-')));
+    try {
+      git(subSource, ['init', '-q']);
+      git(subSource, ['config', 'user.email', 'owner@example.invalid']);
+      git(subSource, ['config', 'user.name', 'owner']);
+      writeFileSync(join(subSource, 's.txt'), 'sub\n');
+      git(subSource, ['add', 's.txt']);
+      git(subSource, ['commit', '-q', '-m', 'init']);
+      git(repo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', subSource, 'mod']);
+      git(repo, ['commit', '-q', '-m', 'add submodule']);
+
+      const provider = createLocalWorktreeProvider(repo);
+      const clean = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+
+      writeFileSync(join(repo, 'mod', 's.txt'), 'changed\n');
+      expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('dirty_submodule');
+
+      git(join(repo, 'mod'), ['checkout', '--', 's.txt']);
+      writeFileSync(join(repo, 'mod', 'new.txt'), 'untracked\n');
+      expect(codeOf(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }))).toBe('dirty_submodule');
+
+      // A rejected snapshot creates no checkpoint: the one checkpoint ref is still the clean snapshot's.
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(clean.snapshot_id);
+      expect(git(repo, ['for-each-ref', '--format=%(refname)', 'refs/omc/checkpoints/']).split('\n')).toHaveLength(1);
+    } finally {
+      rmSync(subSource, { recursive: true, force: true });
+    }
+  });
+
+  it('snapshots a clean submodule and a submodule checked out ahead of its gitlink', () => {
+    const subSource = realpathSync(mkdtempSync(join(tmpdir(), 'omc-sandbox-sub-')));
+    try {
+      git(subSource, ['init', '-q']);
+      git(subSource, ['config', 'user.email', 'owner@example.invalid']);
+      git(subSource, ['config', 'user.name', 'owner']);
+      writeFileSync(join(subSource, 's.txt'), 'sub\n');
+      git(subSource, ['add', 's.txt']);
+      git(subSource, ['commit', '-q', '-m', 'init']);
+      git(repo, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', subSource, 'mod']);
+      git(repo, ['commit', '-q', '-m', 'add submodule']);
+
+      const provider = createLocalWorktreeProvider(repo);
+      expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
+
+      // A different checked-out commit is recorded by the gitlink `git add -A` writes, so it stays reproducible.
+      writeFileSync(join(repo, 'mod', 'next.txt'), 'next\n');
+      git(join(repo, 'mod'), ['add', 'next.txt']);
+      git(join(repo, 'mod'), ['-c', 'user.name=owner', '-c', 'user.email=owner@example.invalid', 'commit', '-q', '-m', 'next']);
+      expect(provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' }).snapshot_id).toMatch(/^[0-9a-f]{12}$/);
+    } finally {
+      rmSync(subSource, { recursive: true, force: true });
+    }
+  });
+
   it('rejects a fork of an unknown snapshot', () => {
     const provider = createLocalWorktreeProvider(repo);
     expect(codeOf(() => provider.fork('ffffffffffff'))).toBe('snapshot_not_found');
