@@ -120,6 +120,8 @@ Fires when the user submits a prompt.
 
 Runs on all user input (`matcher: "*"`). When the keyword detector finds keywords like "ralph" or "autopilot", it injects the corresponding skill invocation instruction via `additionalContext`. Parallel work is invoked explicitly with `/oh-my-claudecode:team` and is not auto-detected.
 
+`skill-injector.mjs` matches skills stored in the project (`.omc/skills` and `.agents/skills`) by default. Set `OMC_TRUST_PROJECT_SKILLS=0` (or `false`, `off`, `no`; any case, spaces ignored) to match only the user-level skills; a project skill is then not injected, and it still appears in the skill list of the MCP tools. Any other value, or unset, keeps project skills on.
+
 The 30s timeout is a per-command outer host fuse that includes launcher startup before `run.cjs`. Once the runner reaches its exact trusted Worker branch, `keyword-detector.mjs` is limited to 8s and `skill-injector.mjs` to 12s; lower manifest limits are never extended. A command that never reaches `run.cjs` can consume its full 30s outer fuse. The host schedules the two commands externally, so this does not claim an aggregate prompt latency.
 
 Plan attestation notice (`OMC_PLAN_ATTEST_GUARD=1`, off by default): `keyword-detector.mjs` runs its check only when the variable is exactly `1`. With the switch off it loads nothing extra, starts no process and writes nothing. With the switch on, it compares every plan in the project's attestation registry (written by `omc plan attest <file>`) with the current file text and adds a `[PLAN CHANGED]` note to `additionalContext`, once per changed version per session. The note is recorded in `state/sessions/<session>/plan-attest-notified.json`; the hook never writes the registry.
@@ -417,6 +419,10 @@ Fires when a session ends.
 | `session-end.mjs` | Saves session summary, sends callback notifications | 30s |
 
 Saves agent activity, token usage, and other session data to `.omc/sessions/`. If configured, sends completion notifications via Discord, Telegram, or Slack.
+
+#### Last reply in session-idle notifications (`OMC_NOTIFY_LAST_REPLY`)
+
+Opt-in. Set `OMC_NOTIFY_LAST_REPLY=1` to send the first 1500 characters of the last assistant reply in the `session-idle` notification, token-redacted, and in the `{{lastAssistantMessage}}` template variable. The reply is sent only at a verbosity that shows the tmux pane tail (every level except `minimal`); it then replaces the tail. The reply is shown in a code block, so its Markdown does not break the message (a ``` inside the reply is written as `'''`). The reply leaves the machine with the message, so it stays off by default. With the variable unset, the payload and the message are the same as before the switch existed: the pane tail is sent and no reply is sent. The template variable renders empty while the switch is off.
 
 #### Key-shape redaction (`src/notifications/redact.ts`)
 
@@ -783,6 +789,24 @@ While the guard applies, the call may write only inside these roots: the OMC sta
 The denial text names the active mode, the plans directory, and the `/oh-my-claudecode:cancel` command that ends planning. Each own denial adds one row with `point` `plan-phase-write-guard` to `plan-write-guard.jsonl` (`OMC_JEV_LOG_DIR`, or `<state root>/state/jev`). With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `plan-phase-write-guard`.
 
 Limits: the guard checks only the four write tools, so a `Bash` command can still write. A memory directory of a project that has no entry under `projects/` yet is not in the roots.
+
+#### TDD Guard (`pre-tool-enforcer.mjs`, `post-tool-verifier.mjs`, `post-tool-use-failure.mjs`)
+
+Opt-in guard for test-first work (`scripts/lib/tdd-guard.mjs`). A write to a source file is refused until the session shows the test step that comes first. Source files are the common source extensions (`.ts`, `.js`, `.py`, `.go`, `.rs`, and so on); test files (a `.test.` or `.spec.` name, or a `test`, `tests`, `__tests__`, `spec`, `e2e`, `__mocks__` or `fixtures` directory), configuration files (`*.config.*`), declaration files (`*.d.ts`), Markdown and files under `.omc/` are never refused. A file outside the project directory is not refused.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_TDD_GUARD` | (unset) | `1` (order) and `strict` apply only after the session invoked the `tdd` skill through a model Skill-tool call. A skill started with a slash command is not that call and does not arm them; use `always` or `always-strict` for that case. `always` (order) and `always-strict` apply from the start of the session. Any other value leaves the guard off. |
+| `OMC_TDD_GUARD_MODEL` | (unset) | Only `1` turns on the model check after the rule check. It runs only after the `tdd` skill was invoked. |
+| `OMC_TDD_GUARD_CLAUDE_BIN` | `claude` on `PATH` | The claude executable of the model check. Set by the test suite to a stub; use it to point the check at another binary. |
+
+Order mode (`1`, `always`): a source write passes only when a test file was edited after the last green test run. With no green run on record, a test edit alone is enough; with neither a test edit nor a green run, the write is refused and the refusal says no test file was edited yet.
+
+Strict mode (`strict`, `always-strict`): a source write passes when a red test run is newer than the last test edit and the last green run. The refusal says to run the test and watch it fail, and to run it without a pipe.
+
+A test run is one test command with no shell operator: a pipe, `||`, `;`, `&` or a subshell records nothing. A leading `cd <dir> &&` is allowed. The accepted forms are `npm test`, `npm run test[:x]`, `pnpm`/`yarn`/`bun` `test` or `run test[:x]`, `npx`/`bunx` or `pnpm exec` with a runner (`vitest`, `jest`), `vitest`, `jest`, `pytest`, `python -m pytest`, `uv run pytest`, `go test`, `cargo test`, `make test`, `mvn test`, `./gradlew test`, `dotnet test`, `deno test`, `node --test`, `phpunit`, `rspec`. A failed run records red when the event is `PostToolUseFailure`, or when the output carries Claude Code's `Error: Exit code N` line (a text such as `exit code: 1` inside a passing run does not count). Other test runners are not recognized: their runs record nothing. A run without a failure marker records green. The test edits are the successful `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls to test files, the same tools that the guard refuses. The guard records the skill arming, the test edits and the runs per session in `tdd-guard.json`; a refused write is counted by the denial counter under the guard name `tdd-guard`.
+
+The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools and no user or project settings, whether the change implements more than the failing test requires, implements behaviour without a failing test, or adds more than one new test at once. It has a time limit of 20 seconds. Any failure, timeout or unclear answer lets the write through, and a failure prints one `[tdd-guard] model check skipped` line on stderr. The child gets no provider credentials (`ANTHROPIC_*`, API keys and OAuth tokens are removed), so the check needs a claude login in its home directory; with an API key or token alone every call fails and the check never refuses a write.
 
 #### Team Runtime Variables
 

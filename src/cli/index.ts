@@ -54,9 +54,16 @@ import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
+import { kmCommand } from './commands/km.js';
+import { docsExportCommand } from './commands/docs-export.js';
+import { whatsNewList, whatsNewRecord } from './commands/whats-new.js';
+import { SPARKSHELL_USAGE, sparkshellCommand } from './commands/sparkshell.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
+import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
+import { captureTerminalCommand } from './commands/capture-terminal.js';
+import { sessionImportCommand } from './commands/session-import.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -75,7 +82,9 @@ import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
 import { launchCommand } from './launch.js';
 import { interopCommand } from './interop.js';
+import { registerVoiceCommand } from './commands/voice.js';
 import { askCommand, ASK_USAGE } from './ask.js';
+import { asideCommand } from './aside.js';
 import { graphCommand } from './graph.js';
 import { checkpointCommand } from './checkpoint.js';
 import { lookoutCommand } from './lookout.js';
@@ -83,10 +92,12 @@ import { intakeCommand } from './commands/intake.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { registerTermCommand } from './commands/term.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
 import { integerOption } from './utils/integer-option.js';
+import { resetStarReminderCheck } from '../../scripts/lib/star-reminder.mjs';
 
 hardenWindowsExeSearch();
 
@@ -215,6 +226,8 @@ Requirements:
     await interopCommand();
   });
 
+registerVoiceCommand(program);
+
 /**
  * Ask command - Run provider advisor prompt (claude|gemini)
  */
@@ -225,6 +238,47 @@ program
   .addHelpText('after', `\n${ASK_USAGE}`)
   .action(async (args: string[]) => {
     await askCommand(args || []);
+  });
+
+// Document export: renders a Markdown file with a local pandoc (the doc-delivery skill runs it after the user confirms the text).
+const docsCmd = program
+  .command('docs')
+  .description('Document tools');
+
+docsCmd
+  .command('export <file>')
+  .description('Export a Markdown file to PPTX, DOCX, PDF or Markdown with a local pandoc')
+  .requiredOption('--to <format>', 'Output format: pptx, docx, pdf or md')
+  .option('--out <path>', 'Output file; its extension must match --to (default: next to the input)')
+  .option('--reference-doc <file>', 'Reference document for the pptx or docx styles')
+  .option('--force', 'Replace an existing output file')
+  .addHelpText('after', `\nRequires pandoc on PATH. PDF also needs typst (preferred) or xelatex.\nExamples:\n  $ omc docs export notes.md --to pptx\n  $ omc docs export notes.md --to pdf --out out/notes.pdf --force`)
+  .action((file: string, options: { to: string; out?: string; referenceDoc?: string; force?: boolean }) => {
+    process.exit(docsExportCommand(file, options));
+  });
+
+/**
+ * Aside command - Run the external Aside CLI (explicit opt-in; OMC never installs it)
+ */
+program
+  .command('aside [args...]')
+  .description('Run the external Aside CLI (exec, prompt, account, mcp, repl)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .action(async (args: string[]) => {
+    process.exitCode = await asideCommand(args || []);
+  });
+/**
+ * Sparkshell command - Run one command and print a short model summary of its output (needs OMC_SPARKSHELL=1)
+ */
+program
+  .command('sparkshell [args...]')
+  .description('Run a command and print a short model summary of its output (needs OMC_SPARKSHELL=1)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .addHelpText('after', `\n${SPARKSHELL_USAGE}`)
+  .action(async (args: string[]) => {
+    process.exitCode = await sparkshellCommand(args || []);
   });
 
 
@@ -702,6 +756,40 @@ Examples:
     }
   });
 
+
+/**
+ * Config star-reminder subcommand - Turn the one-time GitHub star request at session start on or off
+ */
+program
+  .command('config-star-reminder <state>')
+  .description('Turn the one-time GitHub star request at session start on or off (default: off)')
+  .addHelpText('after', `
+Examples:
+  $ omc config-star-reminder on
+  $ omc config-star-reminder off`)
+  .action((state: string) => {
+    if (state !== 'on' && state !== 'off') {
+      console.error(chalk.red(`Expected "on" or "off", got "${state}"`));
+      process.exit(1);
+    }
+    const config = loadConfigForUpdate();
+    config.starReminder = state === 'on';
+    try {
+      writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf-8');
+    } catch (error) {
+      console.error(chalk.red('Failed to write configuration:'), error);
+      process.exit(1);
+    }
+    if (state === 'on') {
+      // The next session start checks GitHub again, not at the end of an older 30-day or retry window.
+      try {
+        resetStarReminderCheck();
+      } catch {
+        // Best effort: the check then waits for the window the state already holds.
+      }
+    }
+    console.log(chalk.green(`\u2713 Star request ${state === 'on' ? 'enabled' : 'disabled'}`));
+  });
 
 /**
  * Info command - Show system information
@@ -1222,6 +1310,26 @@ sessionCmd
   });
 
 sessionCmd
+  .command('import [file]')
+  .description('Import a Codex rollout or Claude transcript/export into a bounded, redacted context document')
+  .addOption(new Option('--provider <provider>', 'Source provider; omitted = detected from the file').choices(['codex', 'claude', 'claude-ai']))
+  .addOption(new Option('--discover <kind>', 'List importable sessions of this directory instead of importing a file').choices(['codex', 'claude']))
+  .option('--conversation <id>', 'Conversation to import from a claude.ai export with several conversations')
+  .option('--next-session', 'Point the next session start at this import (read once, then removed)')
+  .option('--json', 'Output the result as JSON')
+  .action(async (file: string | undefined, options) => {
+    const exitCode = await sessionImportCommand(file, {
+      cwd: process.cwd(),
+      provider: options.provider,
+      conversationId: options.conversation,
+      discover: options.discover,
+      nextSession: options.nextSession,
+      json: options.json,
+    });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+sessionCmd
   .command('friction')
   .description('Report local session context-bloat and operator-friction signals')
   .command('report')
@@ -1240,6 +1348,59 @@ sessionCmd
       json: options.json,
       workingDirectory: process.cwd(),
     });
+  });
+
+/**
+ * Memory command - inspect and remove project memory directives
+ */
+const memoryCmd = program
+  .command('memory')
+  .description('Inspect and edit project memory');
+
+const memoryDirectivesCmd = memoryCmd
+  .command('directives')
+  .description('List and remove project memory directives');
+
+memoryDirectivesCmd
+  .command('list')
+  .description('List directives with their ids and whether they are active')
+  .option('--json', 'Output as JSON')
+  .action(async (options) => {
+    await memoryDirectivesListCommand({ json: options.json, workingDirectory: process.cwd() });
+  });
+
+memoryDirectivesCmd
+  .command('remove <id>')
+  .description('Remove a directive by the id shown in `omc memory directives list`')
+  .action(async (id: string) => {
+    const exitCode = await memoryDirectivesRemoveCommand(id, { workingDirectory: process.cwd() });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
+/**
+ * Capture-terminal command - save a pane or saved ANSI text as UI and TUI review evidence
+ */
+const collectOption = (value: string, previous: string[]): string[] => [...previous, value];
+
+program
+  .command('capture-terminal')
+  .description('Save a terminal pane or saved ANSI text as review evidence (text, ANSI, HTML, metadata)')
+  .option('--pane <id>', 'Pane to capture: tmux %N, cmux surface, or herdr wN:pM')
+  .option('--from-file <file>', 'Read ANSI text from this file instead of a pane')
+  .option('--run <command>', 'Run this shell command in a private tmux pane and capture it (adds terminal-raw.ansi and terminal.png)')
+  .option('--input <step>', '--run step: {Enter}, {WaitFor:text}, or literal text typed into the pane (repeatable)', collectOption, [])
+  .option('--dwell-ms <ms>', '--run pause before the capture (default 500)', integerOption(0))
+  .option('--wait-for-timeout-ms <ms>', '--run longest wait for one {WaitFor:text} step (default 10000)', integerOption(1))
+  .option('--source-label <text>', '--run label written to metadata.json as source_label')
+  .option('--no-browser', '--run: skip the terminal.png screenshot (metadata png: false)')
+  .option('--redact <text>', 'Replace this literal text with *** in every evidence file (repeatable)', collectOption, [])
+  .option('--redact-regex <pattern>', 'Replace every match of this regex with *** in every evidence file (repeatable)', collectOption, [])
+  .requiredOption('--out <dir>', 'Directory to write the evidence files into')
+  .option('--cols <n>', 'Width recorded for --from-file in metadata.json (default 80)', integerOption(1))
+  .option('--rows <n>', 'Height recorded for --from-file in metadata.json (default 24)', integerOption(1))
+  .option('--no-mask', 'Write the captured text unmasked. Masking is on by default: it also masks 32+ character mixed ids (UUIDs, hashes) and, when it changes the text, drops the colour of the ANSI file and the HTML')
+  .action(async (options) => {
+    process.exitCode = await captureTerminalCommand(options);
   });
 
 /**
@@ -1430,6 +1591,79 @@ planCmd
   .option('--checkbox-only', 'Accept a change that only ticks checkboxes of the attested version')
   .action((file: string, options: { checkboxOnly?: boolean }) => {
     planAttestCommand(file, options);
+  });
+
+// Named Claude Code sessions driven from the shell (omc term run, init, info).
+registerTermCommand(program);
+// Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
+const kmCmd = program
+  .command('km')
+  .description('Knowledge Work context mode of this project: dev, knowledge or auto');
+
+kmCmd
+  .command('on')
+  .description('Use the knowledge context for this project')
+  .addHelpText('after', `
+Examples:
+  $ omc km on                                   Store the knowledge mode`)
+  .action(() => {
+    process.exit(kmCommand('on'));
+  });
+
+kmCmd
+  .command('off')
+  .description('Use the dev context for this project')
+  .addHelpText('after', `
+Examples:
+  $ omc km off                                  Store the dev mode`)
+  .action(() => {
+    process.exit(kmCommand('off'));
+  });
+
+kmCmd
+  .command('auto')
+  .description('Decide the context from each prompt and the project files')
+  .addHelpText('after', `
+Examples:
+  $ omc km auto                                 Store the auto mode`)
+  .action(() => {
+    process.exit(kmCommand('auto'));
+  });
+
+kmCmd
+  .command('status')
+  .description('Show the stored mode and whether OMC_KNOWLEDGE_MODE is on')
+  .addHelpText('after', `
+Examples:
+  $ omc km status                               Show the mode and the switch`)
+  .action(() => {
+    process.exit(kmCommand('status'));
+  });
+
+// Switches that wait for a decision (features/whats-new): list them, or record the answer.
+const whatsNewCmd = program
+  .command('whats-new')
+  .description('List switches that wait for your decision, or record on|off|later for one')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc whats-new                         List the switches that wait for a decision
+  $ omc whats-new --json                  Output the list as JSON
+  $ omc whats-new record OMC_JEV on       Write the switch to settings.json and stop asking`)
+  .action(async (_options, command) => {
+    const result = whatsNewList({ json: command.optsWithGlobals().json ?? false });
+    (result.exitCode === 0 ? console.log : console.error)(result.output);
+    process.exit(result.exitCode);
+  });
+
+whatsNewCmd
+  .command('record <id> <decision>')
+  .description('Record your answer for one switch: on (writes it to settings.json), off, or later')
+  .option('--force', 'With on: overwrite the value the switch already has in settings.json')
+  .action(async (id: string, decision: string, options: { force?: boolean }) => {
+    const result = whatsNewRecord({ id, decision, force: options.force === true });
+    (result.exitCode === 0 ? console.log : console.error)(result.output);
+    process.exit(result.exitCode);
   });
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
