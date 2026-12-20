@@ -163,8 +163,20 @@ function pullsUpdatedSince(runner: IntakeRunner, repo: string, window: ReportWin
 }
 
 /**
- * Reads one repository. `lenient` is set for a repository that came from an org listing: a failing endpoint there (an empty
- * repository, disabled issues, an access block) is skipped with a warning. A repository the user named fails the collection.
+ * Whether a failing endpoint means that the repository has no such data, so an org listing may skip it: an empty repository
+ * (409), disabled issues (410), a legal block (451) and an access block (403) that is not a rate limit. A rate limit, an auth
+ * failure, a server error, a timeout or an unknown status fails the collection, because the counts would be short.
+ */
+function isNoDataFailure(detail: string): boolean {
+  const status = /HTTP (\d{3})/.exec(detail)?.[1];
+  if (status === '409' || status === '410' || status === '451') return true;
+  return status === '403' && !/rate limit|abuse/i.test(detail);
+}
+
+/**
+ * Reads one repository. `lenient` is set for a repository that came from an org listing: an endpoint there that has no data
+ * (see isNoDataFailure) is skipped with a warning. Any other failure, and every failure of a repository the user named, fails
+ * the collection.
  */
 function collectRepo(runner: IntakeRunner, repo: string, window: ReportWindow, lenient: string[] | undefined): GithubEvent[] {
   const events: GithubEvent[] = [];
@@ -172,7 +184,7 @@ function collectRepo(runner: IntakeRunner, repo: string, window: ReportWindow, l
     try {
       return load();
     } catch (error) {
-      if (lenient === undefined || !(error instanceof GhFailure)) throw error;
+      if (lenient === undefined || !(error instanceof GhFailure) || !isNoDataFailure(error.detail)) throw error;
       lenient.push(`${repo} ${part} skipped: ${error.detail}`);
       return [];
     }
@@ -208,7 +220,8 @@ function collectRepo(runner: IntakeRunner, repo: string, window: ReportWindow, l
 
 /**
  * Collects activity for the scope's organisations and repositories. A repository the user named with --repo fails the
- * collection when a gh call fails. A repository found through an org skips the failing part and adds a warning.
+ * collection when a gh call fails. A repository found through an org skips a part that has no data and adds a warning; any
+ * other gh failure fails the collection.
  */
 export function collectGithub(scope: GithubScope, window: ReportWindow, runner: IntakeRunner = defaultIntakeRunner): GithubCollection {
   const warnings: string[] = [];

@@ -33,11 +33,14 @@ export function jobNameFor(period: ReportPeriod): string {
   return `team-report-${period}`;
 }
 
-/** The node, CLI and PATH of the scheduling shell, which the job script runs with. The job starts with a bare environment. */
+/**
+ * The node, CLI and PATH of the scheduling shell, which the job script runs with. The job starts with a bare environment. `path`
+ * is unset on win32: a Windows PATH is not a bash PATH, and a scheduled task keeps the user's PATH anyway.
+ */
 export interface ScriptRuntime {
   execPath: string;
   cliPath: string;
-  path: string;
+  path?: string;
 }
 
 /** A single-quoted word in the script cannot hold a quote or a line break. */
@@ -56,7 +59,7 @@ export function teamReportScript(options: Omit<ScheduleOptions, 'cwd' | 'cron'>,
     '#!/usr/bin/env bash',
     '# Written by omc team-report schedule. Run schedule again to change it.',
     'set -euo pipefail',
-    `export PATH='${runtime.path}'`,
+    ...(runtime.path ? [`export PATH='${runtime.path}'`] : []),
     'export OMC_TEAM_REPORT=1',
     `'${runtime.execPath}' '${runtime.cliPath}' team-report generate ${args.join(' ')}`,
     '',
@@ -78,8 +81,14 @@ export function scheduleTeamReport(options: ScheduleOptions, overrides: Partial<
 
   const env = { ...defaultCronEnv(), ...overrides };
   if (!env.cliPath) return { exitCode: 1, message: 'cannot determine the omc CLI path for the scheduler entry' };
-  const runtime: ScriptRuntime = { execPath: env.execPath, cliPath: env.cliPath, path: process.env.PATH ?? '' };
-  for (const [label, value] of [['node path', runtime.execPath], ['omc CLI path', runtime.cliPath], ['PATH', runtime.path]] as const) {
+  const runtime: ScriptRuntime = {
+    execPath: env.execPath,
+    cliPath: env.cliPath,
+    path: env.platform === 'win32' ? undefined : process.env.PATH,
+  };
+  const checked: Array<[string, string]> = [['node path', runtime.execPath], ['omc CLI path', runtime.cliPath]];
+  if (runtime.path) checked.push(['PATH', runtime.path]);
+  for (const [label, value] of checked) {
     const refused = unquotable(label, value);
     if (refused) return { exitCode: 1, message: refused };
   }

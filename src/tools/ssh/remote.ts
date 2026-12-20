@@ -57,7 +57,11 @@ def sha256(data):
 def resolve_path(root, rel, must_exist):
     if not isinstance(rel, str) or rel == '' or '\x00' in rel or os.path.isabs(rel):
         refuse('bad_path', 'the path must be relative to the root and not empty')
-    target = os.path.join(root, rel)
+    # '..' is resolved lexically before anything is looked up, so the target holds no '..' and every link on its way is seen by
+    # the checks below. A target that is the root itself, or that climbs out of it, is refused.
+    target = os.path.normpath(os.path.join(root, rel))
+    if target == root or not inside(target, root):
+        refuse('outside_root', 'the path leaves the root or names the root itself: ' + rel)
     probe = target
     while not os.path.lexists(probe):
         parent = os.path.dirname(probe)
@@ -75,12 +79,8 @@ def resolve_path(root, rel, must_exist):
         return real
     if must_exist:
         refuse('not_found', 'no such file: ' + rel)
-    # The missing tail is joined lexically, so '..' in it is resolved here. The result is checked as a whole: a missing
-    # 'nope/../../x' must not reach a directory outside the root.
-    result = os.path.normpath(os.path.join(os.path.realpath(probe), os.path.relpath(target, probe)))
-    if not inside(result, root):
-        refuse('outside_root', 'the path leaves the root: ' + rel)
-    return result
+    # The missing tail has no '..' and no existing link in it, so it is joined to the real path of the deepest existing ancestor.
+    return os.path.join(os.path.realpath(probe), os.path.relpath(target, probe))
 
 
 def read_limited(path):
