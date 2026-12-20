@@ -360,6 +360,61 @@ describe('profile name of the resolved permission', () => {
     ).toBe('guarded');
   });
 
+  it('is read for a read-only role when omc is on the PATH under the guarded switch', () => {
+    expect(
+      resolveWorkerPermission({
+        agentType: 'claude',
+        role: 'architect',
+        env: { OMC_TEAM_WORKER_PERMISSIONS: 'guarded' },
+        cwd: '/tmp',
+        omcAvailable: true,
+      }).profile,
+    ).toBe('read');
+  });
+
+  it('is guarded for a codex worker under the guarded switch', () => {
+    expect(
+      resolveWorkerPermission({
+        agentType: 'codex',
+        role: 'executor',
+        env: { OMC_TEAM_WORKER_PERMISSIONS: 'guarded' },
+        cwd: '/tmp',
+      }).profile,
+    ).toBe('guarded');
+  });
+
+  it('is probe with the host mode kept when the settings are unreadable, and bypass when no policy is configured', () => {
+    const evidence = {
+      claudeConfigDir: join(root, 'config'),
+      managedRoot: join(root, 'managed'),
+      claudeJsonPath: join(root, 'claude.json'),
+    };
+    const unreadableCwd = join(root, 'unreadable');
+    mkdirSync(join(unreadableCwd, '.claude'), { recursive: true });
+    writeFileSync(join(unreadableCwd, '.claude', 'settings.json'), '{invalid');
+    const unreadable = resolveWorkerPermission({
+      agentType: 'claude',
+      role: 'executor',
+      env: { OMC_TEAM_WORKER_PERMISSIONS: 'probe' },
+      cwd: unreadableCwd,
+      evidence,
+    });
+    expect(unreadable.profile).toBe('probe');
+    expect(unreadable.mode).toBe('native');
+
+    const cleanCwd = join(root, 'clean');
+    mkdirSync(cleanCwd, { recursive: true });
+    expect(
+      resolveWorkerPermission({
+        agentType: 'claude',
+        role: 'executor',
+        env: { OMC_TEAM_WORKER_PERMISSIONS: 'probe' },
+        cwd: cleanCwd,
+        evidence,
+      }).profile,
+    ).toBe('bypass');
+  });
+
   it('is probe when the host has a configured permission policy', () => {
     const cwd = join(root, 'repo');
     mkdirSync(join(cwd, '.claude'), { recursive: true });

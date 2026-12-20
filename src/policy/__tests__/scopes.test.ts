@@ -51,6 +51,24 @@ describe('policy file, scope validation', () => {
     expect(parsed.findings[0].message).toContain('permissions.allowModes');
   });
 
+  it('accepts a scope that adds one deny or require entry to the global lists, since those lists only grow', () => {
+    const parsed = parsePolicy(
+      JSON.stringify({
+        permissions: { denyAllow: ['Bash(*)'], requireDeny: ['Read(.env)'] },
+        team: { roleRouting: { denyProviders: ['codex'] } },
+        scopes: {
+          readers: {
+            roles: ['critic'],
+            permissions: { denyAllow: ['Write'], requireDeny: ['Edit'] },
+            team: { roleRouting: { denyProviders: ['gemini'] } },
+          },
+        },
+      }),
+    );
+    expect(parsed.findings).toEqual([]);
+    expect(parsed.policy).not.toBeNull();
+  });
+
   it('rejects a scope that names both roles and channels, or neither, or a section its selector does not cover', () => {
     const both = parsePolicy(JSON.stringify({ scopes: { s: { roles: ['critic'], channels: ['slack-bot'] } } }));
     const neither = parsePolicy(JSON.stringify({ scopes: { s: { permissions: { allowModes: ['plan'] } } } }));
