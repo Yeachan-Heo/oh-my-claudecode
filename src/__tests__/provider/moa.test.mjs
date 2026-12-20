@@ -5,7 +5,7 @@
 // are answered by the fake, so no test needs a live endpoint or an account.
 import { describe, expect, it, beforeAll, afterAll, afterEach, beforeEach, vi } from 'vitest';
 import { spawn } from 'node:child_process';
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
@@ -1078,6 +1078,44 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
     expect(res.status).toBe(200);
     expect(main.requests.filter(isRef)).toHaveLength(1);
+  }, 30_000);
+
+  it('(42) an enabled reference profile with an unreadable key stops the proxy at start with exit 2', async () => {
+    counter++;
+    const dir = join(tmp.dir, `missing-ref-key-${counter}`);
+    const main = await makeFake();
+    const model = { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' };
+    const file = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: main.url,
+          apiKey: { file: fakeKeyFile(dir) },
+          models: model,
+          stateDir: join(dir, 'state'),
+          proxy: { clientToken: 'none' },
+          moa: {
+            presets: {
+              duo: {
+                reference_models: [{ model: 'ref-a' }, { model: 'ref-b', profile: 'other' }],
+                aggregator: { model: 'agg' },
+              },
+            },
+          },
+        },
+        other: { baseUrl: main.url, apiKey: { file: join(dir, 'no-such-key') }, models: model, stateDir: join(dir, 'state-other') },
+      },
+    };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_MOA: '1' };
+
+    const started = await run(['start', '--profile', 'acme', '--profiles-file', file, '--port', '0', '--idle-timeout', '120'], { env });
+
+    expect(started.code).toBe(2);
+    expect(started.err).toContain('other');
+    expect(existsSync(join(dir, 'state', 'proxy'))).toBe(false);
+    expect(main.requests).toHaveLength(0);
   }, 30_000);
 
   it('(25) a reference call takes no gate slot: with one slot, the references of a request wait while that request alone holds it', async () => {

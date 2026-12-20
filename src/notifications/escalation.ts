@@ -234,12 +234,26 @@ interface PendingSettlement {
 
 const PENDING_RAISE_LEASE_MS = 60 * 60_000;
 
+function processIsZombie(pid: number): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const end = statText.lastIndexOf(")");
+    if (end < 0) return false;
+    const state = statText.slice(end + 2).split(" ")[0];
+    return state === "Z" || state === "X";
+  } catch {
+    return false;
+  }
+}
+
 function pendingRaiseIsLive(marker: PendingRaiseMarker): boolean {
   if (!marker || typeof marker !== "object") return false;
   if (typeof marker.token !== "string" || typeof marker.started_at !== "string") return false;
   const started = Date.parse(marker.started_at);
   if (!Number.isFinite(started) || Date.now() - started > PENDING_RAISE_LEASE_MS) return false;
   if (typeof marker.pid !== "number" || !Number.isSafeInteger(marker.pid) || marker.pid <= 0) return false;
+  if (processIsZombie(marker.pid)) return false;
   try {
     process.kill(marker.pid, 0);
     return true;

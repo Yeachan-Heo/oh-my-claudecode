@@ -450,7 +450,7 @@ async function appendTurn(file, { agent, message, agree }) {
     }
 
     let block = `\n### ${agent} — ${nowIso()}\n\n${message.trim()}\n`;
-    if (agree) block += `\nAGREE: ${agree.trim()}\n`;
+    if (agree) block += `\nAGREE: ${agree.trim().replace(/\s+/g, " ")}\n`;
 
     let newBody = body;
     if (!/^##\s+Chat\s*$/m.test(newBody)) newBody += `\n## Chat\n`;

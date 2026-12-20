@@ -34,7 +34,7 @@ Run `omc team api --help` to see the operations available in your version.
 | A task is in progress with no new output for a long time | Worker is stuck or waiting on input | Read its pane or `read-task`; send a note with `send-message`. |
 | The same task fails twice | Reproducible error: missing key, bad spec, missing binary | Read the error, fix the cause (set the variable, install the binary), then re-run. |
 | Tasks stay pending | The worker of the task exited, or never started | Check `omc team status`. A task of an exited worker will not run: shut the team down and start the phase again. |
-| Tasks finish in seconds with empty output | The task description was too thin | Re-create the task with the scene, file paths, and the role file path. |
+| Tasks finish in seconds with empty output | The task description was too thin | Reject the empty output: shut the team down and start a rework team with one numbered line naming the task, scene, file paths, and role file (see Reject output). |
 | A renderer keeps failing on the same scene | The brief asks for something the tool cannot do | Change the brief, then start the affected phase again. Do not keep retrying the renderer. |
 | No worker picks up its task | Team not started, or the worker did not claim its task | Check `omc team status`; start the phase again. |
 

@@ -795,6 +795,20 @@ describe('standup skill: room protocol', () => {
     expect(tail.stdout).not.toContain('m3');
   });
 
+  it('keeps divergent multiline agreement values distinct in consensus', () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+
+    expect(standup(repo, ['post', '--agent', 'alice', '--message', 'plan', '--agree', 'merge feature\nkeep the migration']).status).toBe(0);
+    expect(standup(repo, ['post', '--agent', 'bob', '--message', 'plan', '--agree', 'merge feature\ndrop the migration']).status).toBe(0);
+
+    const status = standup(repo, ['status']);
+    expect(status.status, status.stderr).toBe(0);
+    expect(status.stdout).toContain('consensus: false');
+    expect(status.stdout).toContain('AGREE: merge feature keep the migration');
+    expect(status.stdout).toContain('AGREE: merge feature drop the migration');
+  });
+
   it('does not treat markdown headings inside a post as speaker turns', () => {
     const { repo } = makeWorktreeRepo();
     openRoom(repo);

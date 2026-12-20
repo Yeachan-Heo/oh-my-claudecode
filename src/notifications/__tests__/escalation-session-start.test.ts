@@ -8,7 +8,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { spawnSync } from "child_process";
+import { spawn, spawnSync } from "child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -240,5 +240,36 @@ describe("SessionStart re-escalation of stale entries", () => {
     sessionStart({ OMC_ESCALATION: "1", OMC_TEST_REESCALATE_MARKER: marker }, pluginRoot);
 
     expect(await waitFor(() => existsSync(marker))).toBe(true);
+  });
+
+  it("starts a recovery child for a pending raise owned by a zombie process", async () => {
+    if (process.platform !== "linux") return;
+    writeStubDist();
+    const py = spawn("python3", ["-c", [
+      "import os, time",
+      "pid = os.fork()",
+      "if pid == 0:",
+      "    os._exit(0)",
+      "while True:",
+      "    try:",
+      "        s = open(f\"/proc/{pid}/stat\").read()",
+      "        if s[s.rfind(\")\") + 2] == \"Z\": break",
+      "    except OSError:",
+      "        pass",
+      "    time.sleep(0.01)",
+      "print(pid, flush=True)",
+      "time.sleep(30)",
+    ].join("\n")], { stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      const zombiePid = Number(await new Promise<string>((resolve) => py.stdout!.once("data", (data) => resolve(String(data)))));
+      writeEscalations([{ ...entry("esc-zombie", "HIGH", 300), pending_raise: pendingMarker({ pid: zombiePid }) }]);
+      const marker = join(project, "reescalated.txt");
+
+      sessionStart({ OMC_ESCALATION: "1", OMC_TEST_REESCALATE_MARKER: marker }, pluginRoot);
+
+      expect(await waitFor(() => existsSync(marker))).toBe(true);
+    } finally {
+      py.kill("SIGKILL");
+    }
   });
 });
