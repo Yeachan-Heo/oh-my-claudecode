@@ -439,7 +439,8 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
     }
   }, SLOW);
   // A directory outside any repository, so that its ancestors have no .git
-  const newBase = () => tempDir('jev-session-trust-');
+  // The real path of the base: the trust keys and the walk of the check then agree on hosts whose temporary directory is a symbolic link.
+  const newBase = () => realpathSync(tempDir('jev-session-trust-'));
   it('(G4) a directory that is not trusted in .claude.json (CLAUDE_CONFIG_DIR): exit 2, the --cwd advice, no starter, no row in sessions.jsonl, no query to Jev', async () => {
     const base = newBase();
     const trusted = join(base, 'trusted');
@@ -553,6 +554,36 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
     try {
       const r = await start({ args: ['--cwd', forged] });
       assert.ok(r.result.code === 2 && r.argv === null && r.queries.length === 0, js({ code: r.result.code, argv: r.argv, queries: r.queries.length, stderr: r.result.stderr.slice(0, 300) }));
+    } finally { removeConfig(); }
+  }, SLOW);
+
+  it('(G11) a linked worktree whose back-link is missing is unclear: the start goes on (exit 0); a back-link that names a path which no longer exists (a moved worktree) refuses (exit 2)', async () => {
+    const base = newBase();
+    const main = join(base, 'main');
+    const worktree = join(base, 'worktrees', 'w1');
+    const gitdir = join(main, '.git', 'worktrees', 'w1');
+    for (const dir of [gitdir, worktree]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(gitdir, 'commondir'), '../..\n');
+    writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`);
+    try {
+      writeConfig({ projects: { [main]: { hasTrustDialogAccepted: true } } });
+      let r = await start({ args: ['--cwd', worktree] });
+      assert.equal(r.result.code, 0, `a worktree without a back-link: exit ${r.result.code}: ${r.result.stderr.slice(0, 200)}`);
+      writeFileSync(join(gitdir, 'gitdir'), `${join(base, 'moved', 'w1', '.git')}\n`);
+      r = await start({ args: ['--cwd', worktree] });
+      assert.equal(r.result.code, 2, `a worktree moved away from its back-link: exit ${r.result.code}`);
+    } finally { removeConfig(); }
+  }, SLOW);
+  it('(G12) a trusted key stored under the own path of a symbolic link trusts that directory, as the unresolved path did before the real-path walk', async () => {
+    const base = newBase();
+    const real = join(base, 'real');
+    const alias = join(base, 'alias');
+    mkdirSync(real, { recursive: true });
+    symlinkSync(real, alias);
+    writeConfig({ projects: { [alias]: { hasTrustDialogAccepted: true } } });
+    try {
+      const r = await start({ args: ['--cwd', alias] });
+      assert.equal(r.result.code, 0, `a trusted key under the link path: exit ${r.result.code}: ${r.result.stderr.slice(0, 200)}`);
     } finally { removeConfig(); }
   }, SLOW);
 
