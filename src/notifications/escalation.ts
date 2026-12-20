@@ -372,6 +372,18 @@ function claimRaiseForDelivery(file: string, raise: PendingSettlement, token: st
     const escalations = readEscalations(file);
     const current = escalations.find((record) => record.id === raise.before.id);
     if (!current || !current.pending_raise || current.pending_raise.token !== token) return false;
+    if (current.acked_at || current.closed_at) {
+      delete current.pending_raise;
+      if (current.last_escalated_at === raise.change.record.last_escalated_at) {
+        Object.assign(current, {
+          severity: raise.before.severity,
+          reescalation_count: raise.before.reescalation_count,
+          last_escalated_at: raise.before.last_escalated_at,
+        });
+      }
+      writeEscalations(file, escalations);
+      return false;
+    }
     const startedAt = new Date().toISOString();
     for (const record of escalations) {
       if (record.pending_raise && record.pending_raise.token === token) {

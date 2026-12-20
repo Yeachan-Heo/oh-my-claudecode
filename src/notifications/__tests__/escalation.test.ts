@@ -637,6 +637,48 @@ describe("escalate: stale re-escalation", () => {
     }
   });
 
+  it("a queued raise acknowledged or closed during an earlier delivery is not sent and keeps its update", async () => {
+    writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const raisedAt = new Date(Date.now() - 5 * HOUR_MS).toISOString();
+    const entry = (id: string) => ({
+      id,
+      severity: "MEDIUM",
+      original_severity: "MEDIUM",
+      source: "test",
+      message: id,
+      created_at: raisedAt,
+      last_escalated_at: raisedAt,
+      acked_at: null,
+      reescalation_count: 0,
+      closed_at: null,
+    });
+    writeStore(file, [entry("esc-first"), entry("esc-acked"), entry("esc-closed")]);
+    fetchMock.mockImplementationOnce(async () => {
+      esc.ackEscalation(file, "esc-acked", "seen");
+      esc.closeEscalation(file, "esc-closed", "done");
+      return { ok: true, status: 200 };
+    });
+
+    const changes = await esc.reescalateStale(file);
+
+    expect(changes).toMatchObject([
+      { record: { id: "esc-first" }, delivered: true },
+      { record: { id: "esc-acked" }, delivered: false },
+      { record: { id: "esc-closed" }, delivered: false },
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const records = readStore(file);
+    const acked = records.find((record) => record.id === "esc-acked")!;
+    const closed = records.find((record) => record.id === "esc-closed")!;
+    expect(acked.acked_at).toEqual(expect.any(String));
+    expect(acked.closed_at).toBeNull();
+    expect(acked.pending_raise).toBeUndefined();
+    expect(closed.closed_at).toEqual(expect.any(String));
+    expect(closed.pending_raise).toBeUndefined();
+  });
+
   it("an older batch skips a queued raise reclaimed by another runner without changing its state", async () => {
     writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
     const { esc } = await load();
