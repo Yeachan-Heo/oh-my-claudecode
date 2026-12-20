@@ -293,6 +293,28 @@ describe('standup skill: worktrees and prs', () => {
     expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
   });
 
+  posixIt('--since sees a recent edit inside a tracked submodule', () => {
+    const { repo, wtA } = makeWorktreeRepo();
+    const upstream = join(tempRoot(), 'sub-upstream');
+    mkdirSync(upstream);
+    git(upstream, ['init', '-q']);
+    writeFileSync(join(upstream, 'index.js'), 'old\n');
+    git(upstream, ['add', 'index.js']);
+    commitAt(upstream, 'sub init', Math.floor(Date.now() / 1000) - 7_200);
+    git(wtA, ['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', upstream, 'deps/sub']);
+    commitAt(wtA, 'add submodule', Math.floor(Date.now() / 1000) - 7_200);
+    const subDir = join(wtA, 'deps', 'sub');
+    const old = new Date(Date.now() - 2 * 3600_000);
+    utimesSync(subDir, old, old);
+    writeFileSync(join(subDir, 'index.js'), 'changed\n');
+
+    const result = standup(repo, ['worktrees', '--since', '1h', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{ branch: string }>;
+    expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
+  });
+
   posixIt('--since counts a staged rename whose destination keeps its old file mtime', () => {
     const { repo, wtA } = makeWorktreeRepo();
     const old = new Date(Date.now() - 7_200_000);
@@ -632,6 +654,30 @@ describe('standup skill: room protocol', () => {
     expect(doc).toContain('stalled original');
     expect(doc).toContain('waited replacement');
     expect(existsSync(`${roomPath(repo)}.lock`)).toBe(false);
+  }, 30_000);
+
+  posixIt('reclaims an aged lock token whose pid was reused by a newer process', async () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+    const lock = `${roomPath(repo)}.lock`;
+    const child = spawn(process.execPath, ['-e', 'process.stdout.write("ready\\n"); setInterval(() => {}, 1000)'], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    try {
+      await new Promise<void>((resolve) => child.stdout!.once('data', () => resolve()));
+      mkdirSync(lock);
+      writeFileSync(join(lock, `owner-${child.pid}-${Date.now() - 60_000}-deadbeef`), '');
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(lock, old, old);
+
+      const result = standup(repo, ['post', '--agent', 'late', '--message', 'written despite reused pid']);
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(roomPath(repo), 'utf8')).toContain('written despite reused pid');
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      child.kill('SIGKILL');
+    }
   }, 30_000);
 
   it('reclaims an aged lock with an owner token and keeps every racing post', async () => {

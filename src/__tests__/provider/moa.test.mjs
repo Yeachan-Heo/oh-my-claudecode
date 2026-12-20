@@ -704,6 +704,27 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(advice).toContain('answer from ref-a for order');
   });
 
+  it('(41) a string user content and its single text block form share the turn advice', async () => {
+    const c = await startMoa('m41');
+    tagAnswers(c.fake, () => 'form');
+    const opening = { role: 'user', content: 'plan form' };
+    const blockOpening = { role: 'user', content: [{ type: 'text', text: 'plan form' }] };
+
+    const first = await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', [opening]) });
+    expect(first.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+
+    const toolIteration = await request(c, {
+      headers: SESSION,
+      body: moaBody('claude-moa-duo', [blockOpening, toolUse('t1'), toolResult('t1')]),
+    });
+    expect(toolIteration.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+    const lastAgg = c.fake.requests.filter(isAgg).at(-1).json;
+    expect(JSON.stringify(lastAgg.messages)).toContain('<moa-advice>');
+    expect(lastAgg.messages.at(-1).content.at(-1).text).toContain('answer from ref-a for form');
+  });
+
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {
     const c = await startMoa('m7');
     const body = moaBody('sonnet', [user('hello')]);

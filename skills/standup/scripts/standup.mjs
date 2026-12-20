@@ -25,7 +25,7 @@
  */
 
 import { mkdir, readdir, readFile, writeFile, rmdir, rename, stat, unlink } from "node:fs/promises";
-import { lstatSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
@@ -168,13 +168,55 @@ function lockTokenPid(entry) {
   return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
 }
 
-function processIsAlive(pid) {
+function lockTokenCreatedMs(entry) {
+  if (!entry.startsWith(LOCK_OWNER_PREFIX)) return null;
+  const created = Number(entry.slice(LOCK_OWNER_PREFIX.length).split("-")[1]);
+  return Number.isFinite(created) && created > 0 ? created : null;
+}
+
+// Process start time in unix ms, or null when the platform cannot provide it. Used to tell a reused PID from the process
+// that created an aged lock token.
+function processStartMs(pid) {
+  if (process.platform === "linux") {
+    try {
+      const statText = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const end = statText.lastIndexOf(")");
+      if (end < 0) return null;
+      const fields = statText.slice(end + 2).split(" ");
+      const startTicks = Number(fields[19]);
+      const procStat = readFileSync("/proc/stat", "utf8");
+      const btimeMatch = procStat.match(/^btime\s+(\d+)/m);
+      const btime = btimeMatch ? Number(btimeMatch[1]) : NaN;
+      if (!Number.isFinite(startTicks) || !Number.isFinite(btime)) return null;
+      return btime * 1000 + (startTicks * 1000) / 100;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "darwin") {
+    try {
+      const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+        stdio: ["ignore", "pipe", "ignore"],
+        encoding: "utf8",
+      }).trim();
+      const started = Date.parse(out);
+      return Number.isFinite(started) ? started : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function processIsAlive(pid, tokenCreatedMs) {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (err) {
-    return err.code === "EPERM";
+    if (err.code !== "EPERM") return false;
   }
+  const started = processStartMs(pid);
+  if (started !== null && tokenCreatedMs !== null && tokenCreatedMs + 2_000 < started) return false;
+  return true;
 }
 
 // Unlinks only our token path. A delayed release after a stale takeover sees ENOENT and
@@ -251,10 +293,15 @@ async function takeOverStaleLock(lock) {
   const ageMs = await ageOf(lock);
   if (ageMs === null) return true;
   if (ageMs < LOCK_STALE_MS) return false;
-  // An owner process that is still alive keeps its lock past the age threshold; only a dead or tokenless lock is reclaimed.
+  // An owner process that is still alive keeps its lock past the age threshold; only a dead, tokenless or PID-reused lock is reclaimed.
   for (const entry of entries) {
     const pid = lockTokenPid(entry);
-    if (pid !== null && processIsAlive(pid)) return false;
+    if (pid === null) continue;
+    let created = lockTokenCreatedMs(entry);
+    if (created === null) {
+      created = await stat(join(lock, entry)).then((stats) => stats.mtimeMs).catch(() => null);
+    }
+    if (processIsAlive(pid, created)) return false;
   }
   try {
     for (const entry of entries) await unlink(join(lock, entry));
@@ -459,6 +506,15 @@ function ancestorActivityMs(worktree, start) {
   }
 }
 
+function isRepoDir(path) {
+  try {
+    lstatSync(join(path, ".git"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function worktreeActivityMs(path) {
   let last = 0;
   const sec = run("git", ["-C", path, "log", "-1", "--format=%ct"]);
@@ -486,6 +542,11 @@ function worktreeActivityMs(path) {
         // A rename preserves the file's mtime and a deleted path has no stat, so use the nearest existing ancestor's activity.
         const parentMt = ancestorActivityMs(path, dirname(full));
         if (parentMt > mt) mt = parentMt;
+      }
+      // A dirty submodule is reported as its directory, whose mtime stays old when an existing child file is edited.
+      if (isRepoDir(full)) {
+        const submoduleMt = worktreeActivityMs(full);
+        if (submoduleMt > mt) mt = submoduleMt;
       }
       if (mt > last) last = mt;
     }

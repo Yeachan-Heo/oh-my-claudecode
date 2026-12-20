@@ -153,6 +153,8 @@ function stripCacheControl(messages) {
   return messages.map((message) => {
     const clean = withoutCacheControl(message);
     if (!clean || typeof clean !== 'object' || Array.isArray(clean)) return clean;
+    // A plain string and a single text block are the same message content for hashing.
+    if (typeof clean.content === 'string') return { ...clean, content: [{ type: 'text', text: clean.content }] };
     if (!Array.isArray(clean.content)) return clean;
     return { ...clean, content: clean.content.map(stripBlockCacheControl) };
   });
