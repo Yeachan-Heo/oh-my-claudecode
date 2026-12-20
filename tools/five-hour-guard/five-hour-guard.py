@@ -332,6 +332,7 @@ SHELL_KEYWORDS = frozenset({'if', 'then', 'else', 'elif', 'fi', 'while', 'until'
 BRANCH_WORDS = frozenset({'then', 'else', 'elif', 'do', 'case', 'for', 'select'})   # the words that start a branch, a case, a loop body, or the list of a `for` or `select` (its body may run zero times): what stands after them in the command may not run, so no assignment and no `cd` from there on settles anything
 SHELL_GROUPING = frozenset({'esac', 'function', 'time', 'coproc'})   # words that group or time a command, or define one: a simple command with one of them may run its cd in a way the scan does not follow (`case` and `!` are in BRANCH_WORDS and SHELL_KEYWORDS)
 RESERVED_SYNTAX_WORDS = SHELL_KEYWORDS | SHELL_GROUPING | BRANCH_WORDS | frozenset({'in'})   # reserved words that the shell recognises only as unquoted words (`'time'` runs a command named time instead of timing a pipeline)
+COMPOUND_COMMAND_STARTS = frozenset({'{', 'if', 'while', 'until', 'for', 'select', 'case', '((', '(', '[['})   # words that can begin the compound-command body of `coproc NAME`
 SHELL_WRAPPERS = frozenset({'exec', 'command', 'env', 'time', 'nohup'})   # words that run the word after them (and its options)
 OPERAND_RUNNERS = SHELL_WRAPPERS | {'timeout', 'sudo', 'nice', 'xargs', 'stdbuf', 'ionice'}   # programs whose operand is the program they run (`timeout 5 audit`, `sudo -u root audit`): every word after one is a program name too, as after a SHELL_WRAPPERS word; command_word reads them as the program word only
 CHDIR_WORDS = frozenset({'-C', '--directory', '--chdir'})   # options of a wrapper that change the working directory of the command it runs (`--directory=DIR` and `--chdir=DIR` too); `cd` and `pushd` change that of the shell: together the only constructs that tell where a relative path is run from
@@ -617,7 +618,7 @@ def group_redirection_hazards(simple):
                     elif prefix_mode == 'time' and word.startswith('-'):
                         pass
                     elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', word)
-                          and wi + 1 < len(words) and not isinstance(words[wi + 1], QuotedWord) and words[wi + 1] == '{'):
+                          and wi + 1 < len(words) and not isinstance(words[wi + 1], QuotedWord) and words[wi + 1] in COMPOUND_COMMAND_STARTS):
                         prefix_mode = None
                     else:
                         at_command_start = False
@@ -1889,7 +1890,7 @@ def entry_in(directory, entry):
     return [os.path.normpath(joined)] + ([joined] if '..' in joined.split(os.sep) else [])
 
 
-def command_programs(command, exclude=None, depth=0, inherited=(), values=None, moved=False, defined=False, locale_raises=True, bash=True):
+def command_programs(command, exclude=None, depth=0, inherited=(), values=None, moved=False, defined=False, locale_raises=True, bash=True, exported_functions=()):
     """The files that a shell command of a hook that is not ours may run or read, the same for every command and without knowing what any
     word means (nothing is run, nothing is expanded by a shell): every word of the command, each word that is a quoted command (it holds a
     blank: the words of an argument of -c or -S, two levels deep), the part of a word after its first `=` and the part after a short option that is glued to its value (`-SFILE`). A word with a directory part
@@ -1942,7 +1943,37 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         assigned[m.group(2)].append(own_value(m.group(2), m.group(4)))
     heredoc = any(not isinstance(token, QuotedWord) and re.search(r'(?<!<)<<(?!<)', token) for token in tokens)   # a here-document: its text is read here as words, but the shell does not run it as the commands it looks like (a cd in it is no move, a PATH= in it is no PATH, and no assignment or declaration in it settles a name)
     heredoc_at = next((ti for ti, token in enumerate(tokens) if not isinstance(token, QuotedWord) and re.search(r'(?<!<)<<(?!<)', token)), None)   # nothing from the here-document's line on settles a name: the text of the document and what follows it are kept unknown (a conservative refusal, as the document's text is no command that runs)
-    functions = defined_function_names(tokens[:heredoc_at] if heredoc_at is not None else tokens)   # names that a function definition before the here-document gives: they shadow a builtin or a wrapper of the same name
+    functions = defined_function_names(tokens[:heredoc_at] if heredoc_at is not None else tokens) | set(exported_functions)   # names that a function definition before the here-document, or an exported function of the caller, gives: they shadow a builtin or a wrapper of the same name
+    exported_here = set(exported_functions)
+    for words in simple:
+        index = effective_builtin_index(words, functions, bash)
+        if index is None:
+            continue
+        try:
+            builtin_names = program_names(words[index], assigned)
+        except ScanIncomplete:
+            continue
+        if names_one_of(builtin_names, {'export'}):
+            needs = {'f'}
+        elif names_one_of(builtin_names, {'declare', 'typeset'}):
+            needs = {'f', 'x'}
+        else:
+            continue
+        flags = {c for w in words[index + 1:] if (w.startswith('-') or w.startswith('+')) and w != '--' and not is_operator(w) for c in w[1:]}
+        if not needs <= flags:
+            continue
+        redirected = redirect_words(words)
+        for pos in range(index + 1, len(words)):
+            w = words[pos]
+            if pos in redirected or is_operator(w) or w == '--' or w.startswith('-') or w.startswith('+'):
+                continue
+            try:
+                variants = parameter_variants(w, assigned)
+            except ScanIncomplete:
+                variants = [w]
+            for variant in variants:
+                if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', variant):
+                    exported_here.add(variant)
     for words in simple:   # after the assignments of the whole command: the names that a builtin is given by name are the names it may have (a brace, a parameter or a pattern in the word included)
         run = command_word(words, functions)
         if run is not None and sets_by_name(words, run, assigned, functions, bash):
@@ -2014,7 +2045,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             elif prefix_mode == 'time' and token.startswith('-'):
                 pass
             elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', token)
-                  and ti + 1 < len(tokens) and not isinstance(tokens[ti + 1], QuotedWord) and tokens[ti + 1] == '{'):
+                  and ti + 1 < len(tokens) and not isinstance(tokens[ti + 1], QuotedWord) and tokens[ti + 1] in COMPOUND_COMMAND_STARTS):
                 prefix_mode = None
             else:
                 at_command_start = False
@@ -2100,6 +2131,12 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         run = command_word(words, functions)
         effective_run = effective_builtin_index(words, functions, bash)
         assignment_builtin = effective_run if effective_run is not None and words[effective_run] in ASSIGNMENT_BUILTINS else None
+        prefix_names = set()
+        if run is not None:
+            for prefix_word in words[:run]:
+                name, equals, _ = prefix_word.partition('=')
+                if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                    prefix_names.add(name)   # a temporary assignment in front of a declaration command is restored after it
         in_function = any(ti in function_token_indices for ti in range(starts[k], starts[k] + len(words)))
         has_redirection = bool(redirect_words(words))
         display_only = in_function or display_declaration(words, assigned, functions, bash) or local_declaration(words, assigned, functions, bash) or (assignment_builtin is not None and (has_redirection or builtins_disabled))
@@ -2153,14 +2190,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         elif prefix_mode == 'time' and word.startswith('-'):
                             pass   # `time -p { ... }`
                         elif (prefix_mode == 'coproc' and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', word)
-                              and wi + 1 < len(words) and not isinstance(words[wi + 1], QuotedWord) and words[wi + 1] == '{'):
+                              and wi + 1 < len(words) and not isinstance(words[wi + 1], QuotedWord) and words[wi + 1] in COMPOUND_COMMAND_STARTS):
                             prefix_mode = None   # `coproc NAME { ... }`: the optional name stands before the compound command
                         else:
                             at_command_start = False
                             prefix_mode = None
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
-            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or (assignment_builtin is not None and not display_only and wi > run)):
+            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and name not in prefix_names and (run is None or (assignment_builtin is not None and not display_only and wi > run)):
                 if name not in readonly_names and not (name == 'PATH' and 'PATH' not in settled and any((m.group(1) or m.group(2) or m.group(5)) == 'PATH' for m in PARAMETER.finditer(_value))):   # a $PATH in the value is the PATH that the session has before this assignment: where no PATH is given before it, no PATH is known after it
                     settled.add(name)
             if own and not display_only:
@@ -2438,7 +2475,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             if re.search(r'[ \t\n]', word) and not is_operator(word):   # (the blanks of the lexer, and a new line inside quotes; a carriage return is a character of a word, not a blank, so a word that holds one is read as a word; a newline outside quotes is an operator: not a command to read)
                 if depth >= 2:
                     raise ScanIncomplete('quoted commands nested too deeply to scan', cwd=named)
-                here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
+                here_names = {w.partition('=')[0] for w in (words[:prog] if prog is not None else words[:-1]) if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`), not an argument after the program
                 try:
                     if prog is None:
                         child_bash = bash
@@ -2447,8 +2484,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                             parent_names = program_names(words[prog], assigned)
                         except ScanIncomplete:
                             parent_names = set()
-                        child_bash = any(re.sub(r'\.exe$', '', os.path.basename(name.replace('\\', '/')).lower()) == 'bash' for name in parent_names)
-                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises, child_bash) if t not in found]
+                        resolved_parent = [name for name in parent_names if '$' not in name and '`' not in name]
+                        child_bash = bool(resolved_parent) and all(re.sub(r'\.exe$', '', os.path.basename(name.replace('\\', '/')).lower()) == 'bash' for name in resolved_parent)
+                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises, child_bash, exported_here if child_bash else ()) if t not in found]
                 except ScanIncomplete as e:
                     if type(e) in (ScanIncomplete, UnknownProgram):
                         e.cwd = list(dict.fromkeys([*e.cwd, *named]))
