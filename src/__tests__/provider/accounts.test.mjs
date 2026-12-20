@@ -362,6 +362,12 @@ for (let i = 0; i < 50; i += 1) acc.markSuccess(profile, process.env, { session:
     expect(text).not.toMatch(/label-|KEY_A|fake\.key/);
   });
 
+  it('status carries no usage of an account: the usage fields are gone with the usage headers', () => {
+    const f = fixture(join(tmp.dir, 'no-usage'));
+    accounts.markSuccess(f.profile, f.env, { account: 'a', now: T0 });
+    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0]).not.toHaveProperty('usedPercent');
+  });
+
   it('a usage reading whose reset has passed is not shown, and a new reading does not inherit it', () => {
     const f = fixture(join(tmp.dir, 'expired-window'));
     accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 10, resetAt: T0 - DAY, now: T0 - 2 * DAY });

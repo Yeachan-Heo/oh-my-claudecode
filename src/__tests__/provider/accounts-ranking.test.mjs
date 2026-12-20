@@ -13,7 +13,7 @@ import { makeTmp, writeProfile } from './_helpers.mjs';
 const require = createRequire(import.meta.url);
 const LIB = fileURLToPath(new URL('../../../scripts/provider/lib/', import.meta.url));
 const accounts = require(join(LIB, 'accounts.cjs'));
-const { loadProfile } = require(join(LIB, 'profile.cjs'));
+const { accountsOf, loadProfile } = require(join(LIB, 'profile.cjs'));
 
 const HOUR = 3600_000;
 const T0 = Date.UTC(2026, 11, 16, 12, 0, 0);
@@ -107,6 +107,15 @@ describe.skipIf(process.platform === 'win32')('account pool ranking', () => {
     accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 95, resetAt: T0 - HOUR, now: T0 - 2 * HOUR });
     accounts.markSuccess(f.profile, f.env, { account: 'b', usedPercent: 60, now: T0 });
     expect(accounts.select(f.profile, f.env, { session: 's1', now: T0 }).account).toBe('a');
+  });
+
+  it('the usage ranking is gone: the ranking key and an account maxUsedPercent are ignored with a warning, and not kept', () => {
+    const warnings = [];
+    const removed = writeProfile(join(tmp.dir, 'mode-removed'), { apiKey: undefined, accounts: [account('a', { maxUsedPercent: 75 })], accountPool: { ranking: 'earliest-reset' } });
+    const { profile } = loadProfile(removed.env, { onWarning: (text) => warnings.push(text) });
+    expect(warnings).toEqual(expect.arrayContaining([expect.stringContaining('accountPool.ranking')]));
+    expect(profile.accountPool.ranking).toBeUndefined();
+    expect(accountsOf(profile)[0].maxUsedPercent).toBeUndefined();
   });
 
   it('the ranking mode is a pool setting: balanced by default, and only the two named modes are accepted', () => {
