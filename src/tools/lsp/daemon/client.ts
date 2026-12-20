@@ -209,6 +209,10 @@ export class LspDaemonConnection {
         reject(new Error(`LSP call ${tool} cannot be encoded: ${toError(error).message}`));
         return;
       }
+      if (options.signal?.aborted) {
+        reject(new Error(`LSP call ${tool} cancelled`));
+        return;
+      }
       const settle: Settle = (outcome) => {
         clearTimeout(timer);
         options.signal?.removeEventListener('abort', onAbort);
