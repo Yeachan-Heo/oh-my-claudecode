@@ -648,13 +648,14 @@ export function findLatestCheckpointForRestore(directory: string, sessionId: str
         }
         scored.push({ ...candidate, checkpoint, contentSha256: createHash('sha256').update(raw).digest('hex') });
       }
-    } else if (!newestUnparseable || candidate.mtimeMs > newestUnparseable.mtimeMs) {
+    } else if (checkpoint === null && (!newestUnparseable || candidate.mtimeMs > newestUnparseable.mtimeMs)) {
       newestUnparseable = candidate;
     }
   }
   if (scored.length === 0) {
     const candidate = newestUnparseable;
-    return { ok: false, reason: 'malformed', path: candidate?.path, detail: candidate ? `could not parse ${candidate.name} (or it exceeds ${CHECKPOINT_MAX_BYTES} bytes)` : undefined };
+    if (!candidate) return { ok: false, reason: 'no_checkpoints' };
+    return { ok: false, reason: 'malformed', path: candidate.path, detail: `could not parse ${candidate.name} (or it exceeds ${CHECKPOINT_MAX_BYTES} bytes)` };
   }
   sortNewestFirst(scored);
   const newestOverall = scored[0];
