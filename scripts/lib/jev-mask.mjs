@@ -28,7 +28,7 @@ export function maskSecrets(text, { keepGitHashes = false } = {}) {
   return maskRules(maskPrivateKeys(maskSplitValues(text)), [
     // [pattern, what of a match stays (a length, or a function of the match; by default its first group), what replaces the rest].
     // URL credentials, headers, flags and the word rules that need a marker:
-    [/(\/\/[^/\s:@]+:)[^/\s@]+(?=@)/g],
+    [/(\/\/[^/\s:@]*:)[^/\s@]+(?=@)/g],
     [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|\s*:\s*)(?:(?:bearer|basic|token)\s*)?)[^\s"']+/gi],
     [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|\s*:\s*))[^\r\n"']+/gi],
     [/\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi],
@@ -396,7 +396,7 @@ export { maskSplitValues };
 // field names in other languages, no keyword assignment rule and no rule for names that are not environment names. No rule matches
 // across a line end, so a text cut after a line end masks the same as the whole text (the tool-result masker scans long results in parts).
 const HIGH_CONFIDENCE_RULES = [
-  [/(\/\/[^/\s:@]+:)[^/\s@]+(?=@)/g],
+  [/(\/\/[^/\s:@]*:)[^/\s@]+(?=@)/g],
   [/((?:authorization|proxy-authorization)(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*)(?:(?:bearer|basic|token)[ \t]*)?)[^\s"']+/gi],
   [/((?:set-)?cookie(?:["'][ \t]*:[ \t]*["']?|[ \t]*:[ \t]*))[^\r\n"']+/gi],
   [/(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi],
@@ -404,11 +404,11 @@ const HIGH_CONFIDENCE_RULES = [
   [/((?:^|\s)--(?:password|passwd|pass|token|secret|api-key|apikey|access-token|auth-token|client-secret)(?:[ \t]+|=)["']?)[^\s"']+/gi],
   [/(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]*?)(?:([ \t]-p)[^\s"']+|(?=[\n|;&]|$))/g, (m) => m[1].length + (m[2]?.length ?? Infinity)],
   [/(\bsshpass[ \t]+-p[ \t]*["']?)[^\s"']+/g],
-  [/\b(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g],
-  [/\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
-  [/\b((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g],
-  [/\b(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, 4],
+  [/(?<![A-Za-z0-9])(sk-(?:ant-|proj-)?)[A-Za-z0-9_-]{12,}/g],
+  [/(?<![A-Za-z0-9])(gh[pousr]_|github_pat_|glpat-|xox[abprs]-)[A-Za-z0-9_-]{10,}/g],
+  [/(?<![A-Za-z0-9])((?:sk|rk|pk)_(?:live|test)_|hf_|npm_)[A-Za-z0-9]{16,}/g],
+  [/(?<![A-Za-z0-9])(gsk_|xai-)[A-Za-z0-9]{20}[A-Za-z0-9_-]*/g],
+  [/(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, 4],
   [/\beyJ(?:[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*)/g, (m) => m[0].includes('.') ? 3 : Infinity],
   // An environment assignment: the name is upper case and holds one of the credential words; the value is the rest of the line.
   // The keyword is found by a lookahead first: a name without one is read once, and a run with many keywords is not read again from each.
