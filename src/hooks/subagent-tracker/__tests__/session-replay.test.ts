@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, rmSync, readFileSync } from 'fs';
+import { existsSync, mkdirSync, rmSync, readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -195,6 +195,14 @@ describe('session-replay', () => {
       expect(summary.tool_errors).toEqual({ total: 1, by_class: { constructor: 1 }, by_tool: { toString: 1 } });
     });
 
+    it('counts a zero-duration call in bottleneck averages', () => {
+      appendReplayEvent(testDir, 'zero-bottleneck', { agent: 'a1', event: 'tool_end', tool: 'Bash', duration_ms: 6000 });
+      appendReplayEvent(testDir, 'zero-bottleneck', { agent: 'a1', event: 'tool_end', tool: 'Bash', duration_ms: 0 });
+
+      const summary = getReplaySummary(testDir, 'zero-bottleneck');
+      expect(summary.bottlenecks).toEqual([{ tool: 'Bash', agent: 'a1', avg_ms: 3000 }]);
+    });
+
     it('detects a repeating cycle that does not start at the first agent', () => {
       expect(detectCycles(['explore', 'planner', 'critic', 'planner', 'critic'])).toEqual({
         cycles: 2,
@@ -204,6 +212,12 @@ describe('session-replay', () => {
         cycles: 3,
         pattern: 'executor/verifier',
       });
+    });
+
+    it('searches only the last 200 agent starts for cycles', () => {
+      const tail = Array.from({ length: 300 }, (_, i) => `unique-${i}`);
+      expect(detectCycles(['a', 'b', 'a', 'b', ...tail])).toEqual({ cycles: 0, pattern: '' });
+      expect(detectCycles([...tail, 'a', 'b', 'a', 'b'])).toEqual({ cycles: 2, pattern: 'a/b' });
     });
 
     it('should return empty summary for non-existent session', () => {
@@ -228,9 +242,31 @@ describe('session-replay', () => {
         const events = readReplayEvents(testDir, 'clock-sess');
         expect(events[0].t).toBe(0);
         expect(events[1].t).toBe(12);
+        expect(readFileSync(getReplayFilePath(testDir, 'clock-sess'), 'utf-8').match(/"epoch_ms"/g)).toHaveLength(1);
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it('falls back to the per-process clock when the file has no epoch_ms', () => {
+      writeFileSync(getReplayFilePath(testDir, 'legacy-clock'), '{"t":0,"agent":"agent-1","event":"agent_start"}\n');
+      appendReplayEvent(testDir, 'legacy-clock', { agent: 'agent-1', event: 'agent_stop', success: true });
+
+      const events = readReplayEvents(testDir, 'legacy-clock');
+      expect(events).toHaveLength(2);
+      expect(Number.isFinite(events[1].t)).toBe(true);
+      expect(events[1].t).toBeGreaterThanOrEqual(0);
+    });
+
+    it('ignores a first line that is not JSON', () => {
+      writeFileSync(getReplayFilePath(testDir, 'broken-head'), 'not json\n');
+      expect(() =>
+        appendReplayEvent(testDir, 'broken-head', { agent: 'agent-1', event: 'agent_stop', success: true }),
+      ).not.toThrow();
+
+      const events = readReplayEvents(testDir, 'broken-head');
+      expect(events).toHaveLength(1);
+      expect(Number.isFinite(events[0].t)).toBe(true);
     });
   });
 
@@ -243,7 +279,6 @@ describe('session-replay', () => {
     it('should skip malformed JSON lines', () => {
       const filePath = getReplayFilePath(testDir, 'malformed');
       mkdirSync(join(testDir, '.omc', 'state'), { recursive: true });
-      const { writeFileSync } = require('fs');
       writeFileSync(filePath, '{"valid": true}\nnot json\n{"also": "valid"}\n');
 
       const events = readReplayEvents(testDir, 'malformed');
