@@ -168,7 +168,7 @@ describe("session-end OpenClaw behavior (issue #1456)", () => {
     await expect(runSessionEndOpenClaw(tmpDir, 'session-claw-4')).resolves.toBeUndefined();
   });
 
-  it('sends no OpenClaw wake at session end for an off-record session, and wakes it once back on record', async () => {
+  it('sends no OpenClaw wake at session end for an off-record session, and wakes a session that ended on record', async () => {
     vi.stubEnv('OMC_OPENCLAW', '1');
     vi.stubEnv('OMC_OFF_RECORD', '1');
     vi.stubEnv('OMC_JEV_LOG_DIR', path.join(tmpDir, 'jev-logs'));
@@ -186,11 +186,19 @@ describe("session-end OpenClaw behavior (issue #1456)", () => {
     await runSessionEndOpenClaw(tmpDir, 'session-claw-off');
     expect(wakeOpenClaw).not.toHaveBeenCalled();
 
-    setOffRecord({ sessionId: 'session-claw-off', offRecord: false });
-    await runSessionEndOpenClaw(tmpDir, 'session-claw-off');
+    // Control: the same switch is on, but this session is on record when it ends, so its durable payload carries no off-record flag.
+    await processHook('session-end', {
+      session_id: 'session-claw-on',
+      transcript_path: transcriptPath,
+      cwd: tmpDir,
+      permission_mode: 'default',
+      hook_event_name: 'SessionEnd',
+      reason: 'clear',
+    } as unknown as HookInput);
+    await runSessionEndOpenClaw(tmpDir, 'session-claw-on');
     expect(wakeOpenClaw).toHaveBeenCalledWith(
       'session-end',
-      expect.objectContaining({ sessionId: 'session-claw-off' }),
+      expect.objectContaining({ sessionId: 'session-claw-on' }),
     );
   });
 
