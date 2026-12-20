@@ -243,6 +243,8 @@ describe("session-idle reply as a voice note", () => {
     expect(bodyOf("/sendVoice")).toHaveLength(0);
     expect(bodyOf("/sendMessage")).toHaveLength(1);
     expect(consoleError.mock.calls.map((call: unknown[]) => String(call[0] ?? "")).join("\n")).toContain("ffmpeg is not installed");
+    // The Stop-hook child runs detached with stdio ignored, so the reason must reach the reply-listener log as well.
+    expect(readFileSync(join(home, "state", "reply-listener.log"), "utf-8")).toContain("voice reply not sent: ffmpeg is not installed");
   });
 
   it("registers the voice note's message id, so a reply to the voice note reaches the session", async () => {

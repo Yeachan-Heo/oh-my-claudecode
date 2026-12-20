@@ -111,3 +111,53 @@ describe('omc tmp', () => {
     expect(runTmpCommand('status', { cwd: project }).output).not.toContain('test_f.py');
   });
 });
+
+describe('omc tmp track under a temp root of its own', () => {
+  let savedTmpdir: string | undefined;
+  let tmp: string;
+
+  beforeEach(() => {
+    // os.tmpdir() reads TMPDIR on each call, so this makes the temp root a directory of the test.
+    tmp = join(root, 'tmproot');
+    mkdirSync(tmp);
+    savedTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = tmp;
+  });
+
+  afterEach(() => {
+    if (savedTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmpdir;
+  });
+
+  it('refuses a file in a claude-* directory under the temp root with the claude-dir rule', () => {
+    const dir = join(tmp, 'claude-run');
+    mkdirSync(dir);
+    const file = join(dir, 'test_run.py');
+    writeFileSync(file, 'x');
+
+    const result = runTmpCommand('track', { cwd: project, filePath: file, category: 'test' });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toContain('claude-dir');
+  });
+
+  it('tracks a file in the temp root when the cwd is the temp root, which is not a project under it', () => {
+    const file = join(tmp, 'test_at_root.py');
+    writeFileSync(file, 'x');
+
+    const result = runTmpCommand('track', { cwd: tmp, filePath: file, category: 'test' });
+
+    expect(result.output).not.toContain('project-dir');
+    expect(result.exitCode).toBe(0);
+  });
+
+  it('tracks a file in the temp root when the cwd is an ancestor of the temp root', () => {
+    const file = join(tmp, 'test_from_ancestor.py');
+    writeFileSync(file, 'x');
+
+    const result = runTmpCommand('track', { cwd: root, filePath: file, category: 'test' });
+
+    expect(result.output).not.toContain('project-dir');
+    expect(result.exitCode).toBe(0);
+  });
+});
