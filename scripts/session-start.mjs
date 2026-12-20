@@ -23,6 +23,7 @@ import { identity, pathIdentity, publishCacheOccupancy, readOccupiedPluginRoots 
 import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { changeWindowAdvisory } from './lib/change-window.mjs';
+import { wishSummary } from './lib/wishlist.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
 import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
@@ -2256,6 +2257,20 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
         }
       } catch (err) {
         // Silently ignore notepad read errors
+      }
+    }
+
+    // Open wishes (OMC_WISHLIST=1): a short summary; `omc wish list` shows them all.
+    if (process.env.OMC_WISHLIST === '1') {
+      try {
+        const wishes = wishSummary(omcRoot);
+        if (wishes) {
+          messages.push(`<wishes-context>
+${wishes}
+</wishes-context>`);
+        }
+      } catch {
+        // an unreadable wish file adds nothing to the context
       }
     }
 

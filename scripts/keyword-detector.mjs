@@ -32,6 +32,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { checkOwner, ownershipMode, resolveHostPid } from './lib/session-owner.mjs';
 import { undeliveredParts } from './lib/hook-context-dedup.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { advanceWishTurn } from './lib/wishlist.mjs';
 import { parseWorkflowInvocation, selectWorkflowProfile, createWorkflowState, isValidWorkflowTrackingState, isWorkflowRuntimeSupported, resolveWorkflowStagePrompt, takeWorkflowTranscriptFailure } from './lib/workflow-profile-runtime.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContext, setJevSessionId } from './lib/jev-shadow.mjs';
@@ -2323,6 +2324,10 @@ async function main() {
     const sessionId = data.session_id || data.sessionId || '';
     setJevSessionId(sessionId, data.agent_id || data.agentId);
     const omcRoot = await resolveOmcStateRoot(directory);
+    // One wish turn per user prompt (OMC_WISHLIST=1). Counted before any early return below.
+    if (process.env.OMC_WISHLIST === '1') {
+      try { advanceWishTurn(omcRoot); } catch { /* the counter never breaks the hook */ }
+    }
     const ownership = sessionOwnershipNotice(sessionId);
     if (ownership?.block) {
       console.log(JSON.stringify({ decision: 'block', reason: ownership.text }));

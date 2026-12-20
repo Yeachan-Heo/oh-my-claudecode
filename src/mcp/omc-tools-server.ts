@@ -95,6 +95,7 @@ interface ToolNameFilterOptions {
   includeTaskList?: boolean;
   includeAgentResult?: boolean;
   includeReportMetric?: boolean;
+  includeWish?: boolean;
 }
 
 function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategory> {
@@ -114,6 +115,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
     includeTaskList = true,
     includeAgentResult = true,
     includeReportMetric = true,
+    includeWish = true,
   } = options || {};
 
   const excludedCategories = new Set<ToolCategory>();
@@ -132,6 +134,7 @@ function getExcludedCategories(options?: ToolNameFilterOptions): Set<ToolCategor
   if (!includeTaskList) excludedCategories.add(TOOL_CATEGORIES.TASK_LIST);
   if (!includeAgentResult) excludedCategories.add(TOOL_CATEGORIES.AGENT_RESULT);
   if (!includeReportMetric) excludedCategories.add(TOOL_CATEGORIES.REPORT_METRIC);
+  if (!includeWish) excludedCategories.add(TOOL_CATEGORIES.WISH);
   return excludedCategories;
 }
 
