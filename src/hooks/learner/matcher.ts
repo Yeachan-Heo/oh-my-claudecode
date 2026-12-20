@@ -106,6 +106,11 @@ export function matchSkills(
     .slice(0, maxResults);
 }
 
+// Common words that never count as a fragment of a trigger ("for" in "form", "the" in "theme")
+const FRAGMENT_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'can', 'use', 'with', 'this', 'that', 'from', 'have',
+]);
+
 /**
  * Fuzzy string matching using Levenshtein distance
  * Returns confidence score 0-100
@@ -117,11 +122,13 @@ export function fuzzyMatch(text: string, pattern: string): number {
   const words = text.split(/\s+/).filter(w => w.length > 0);
   for (const word of words) {
     if (word === pattern) return 100;
-    // A fragment of the pattern counts only when it is at least 3 characters
-    // and at least half the pattern's length ("a" or "the" inside "authentication" do not)
+    // A fragment of the pattern counts when it is at least 3 characters, is not a common
+    // word, and is either a prefix of the pattern ("type" in "typescript") or at least half
+    // its length ("a" or "the" inside "authentication" do not count)
     if (word.length > 0 && pattern.length > 0 &&
         (word.includes(pattern) ||
-         (word.length >= 3 && word.length * 2 >= pattern.length && pattern.includes(word)))) {
+         (word.length >= 3 && !FRAGMENT_STOP_WORDS.has(word) &&
+          (pattern.startsWith(word) || (word.length * 2 >= pattern.length && pattern.includes(word)))))) {
       return 80;
     }
   }
