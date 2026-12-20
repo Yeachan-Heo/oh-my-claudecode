@@ -50,6 +50,17 @@ const SOURCE_CHANNELS: ReadonlySet<string> = new Set(['email', 'teams', 'lark'])
 
 const emittedChats = new Set<string>();
 
+/** Sends `text` to a chat that the source emitted in this session. Returns a short result for the model. */
+export type SourceReply = (chatId: string, text: string) => Promise<string>;
+
+const sourceReplies = new Map<string, SourceReply>();
+
+/** Registers the reply path of a source. A source without one refuses every reply. */
+export function registerSourceReply(source: string, reply: SourceReply): void {
+  if (sourceReplies.has(source)) throw new Error(`reply path already registered: ${source}`);
+  sourceReplies.set(source, reply);
+}
+
 /** Records a chat id that a source emitted in this session. A reply is allowed only to a recorded chat. */
 export function rememberEmittedChat(source: string, chatId: string): void {
   emittedChats.add(JSON.stringify([source, chatId]));
@@ -123,7 +134,7 @@ async function homeassistantNotify(request: ChannelActionRequest, http: HttpClie
   return 'sent';
 }
 
-function replyToSourceChat(request: ChannelActionRequest): never {
+async function replyToSourceChat(request: ChannelActionRequest): Promise<string> {
   const chatId = request.chat_id as string;
   if (!SOURCE_CHANNELS.has(request.channel)) {
     throw new Error(`channel ${request.channel} takes no chat_id: name a configured chat with target`);
@@ -131,7 +142,10 @@ function replyToSourceChat(request: ChannelActionRequest): never {
   if (!emittedChats.has(JSON.stringify([request.channel, chatId]))) {
     throw new Error(`chat_id ${chatId} was not emitted by channel ${request.channel} in this session`);
   }
-  throw new Error(`channel ${request.channel} has no reply path in this build`);
+  const reply = sourceReplies.get(request.channel);
+  if (!reply) throw new Error(`channel ${request.channel} has no reply path in this build`);
+  if (request.action !== 'send') throw new Error(`channel ${request.channel} takes only send for a source chat`);
+  return reply(chatId, requireText(request.message, Number.POSITIVE_INFINITY));
 }
 
 /** The configured chat of a channel. The target must equal it, so a model cannot pick another chat. */

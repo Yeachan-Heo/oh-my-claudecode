@@ -7,6 +7,7 @@ const ROOT = join(import.meta.dirname, '..', '..');
 // Manually invoked skills (`disable-model-invocation: true`), one per line,
 // sorted by name. `maxBytes` caps the SKILL.md size.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
+  { name: 'agent-mailbox', maxBytes: 4096 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
   { name: 'goal-draft', maxBytes: 9500 },
