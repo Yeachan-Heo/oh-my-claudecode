@@ -1072,8 +1072,10 @@ export function processSubagentStop(
   ensureParentDir(writePath);
   const lockPath = lockPathFor(writePath);
 
-  // One abnormal classification for the whole stop; the output falls back to last_assistant_message, as the gate reads it.
-  const abnormalStop = isAbnormalTermination({ success: input.success, output: input.output ?? input.last_assistant_message });
+  // One abnormal classification for the whole stop. The output falls back to the first line of the final message,
+  // so a normal report that quotes a failure phrase mid-text is not counted as a failure.
+  const finalMessageHead = input.last_assistant_message?.trim().split("\n")[0];
+  const abnormalStop = isAbnormalTermination({ success: input.success, output: input.output ?? finalMessageHead });
   // Issue #3663: collect dirty-worktree evidence OUTSIDE the session-state
   // lock. The collector is bounded by EVIDENCE_DEADLINE_MS (4s) — comfortably
   // below the 5s SubagentStop hook budget with the 500ms run.cjs cushion — so
@@ -1900,11 +1902,11 @@ export function getAgentPerformance(
     if (entry.success === false) stats.failures++;
   }
 
-  // Find bottleneck (tool with highest avg_ms that has been called 2+ times)
+  // Find bottleneck (tool with highest avg_ms that has 2+ timed calls)
   let bottleneck: string | undefined;
   let maxAvg = 0;
   for (const [tool, stats] of Object.entries(toolTimings)) {
-    if (stats.count >= 2 && stats.avg_ms > maxAvg) {
+    if ((timedCounts[tool] ?? 0) >= 2 && stats.avg_ms > maxAvg) {
       maxAvg = stats.avg_ms;
       bottleneck = `${tool} (${(stats.avg_ms / 1000).toFixed(1)}s avg)`;
     }
