@@ -267,11 +267,10 @@ function parseArrayOrStringValue(
     }
   }
 
-  // Case 3: Comma-separated patterns in single string. A list of quoted items ("a", "b") is split first, so the
-  // outer quotes are not stripped from the whole value; a single quoted string keeps the old handling.
-  const quote = rawValue.charAt(0);
-  const closingQuote = rawValue.indexOf(quote, 1);
-  if ((quote === '"' || quote === "'") && closingQuote > 0 && closingQuote < rawValue.length - 1) {
+  // Case 3: Comma-separated patterns in single string. A quote closed and followed by a comma starts a list of quoted
+  // items ("a", "b" or "a", b): it is split first, so the outer quotes are not stripped from the whole value. A single
+  // quoted string such as 'docs/what's-new.md, src/*.ts' has no quote followed by a comma and keeps the old handling.
+  if (/^(["'])[\s\S]*?\1\s*,/.test(rawValue)) {
     const items = splitOutsideBraces(rawValue, true)
       .map((s) => parseStringValue(s.trim()))
       .filter((s) => s.length > 0);
