@@ -35,7 +35,12 @@ const RECOGNIZED_SPECIFIC = [
   'updatedInput',
   'additionalContext',
   'updatedToolOutput',
+  'updatedMCPToolOutput',
   'decision',
+  'retry',
+  'watchPaths',
+  'sessionTitle',
+  'initialUserMessage',
 ];
 
 class UsageError extends Error {}
