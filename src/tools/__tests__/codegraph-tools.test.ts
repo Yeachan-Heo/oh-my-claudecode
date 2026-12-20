@@ -326,6 +326,45 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('npm i -g @colbymchenry/codegraph');
   });
 
+  it('rejects a CLI that writes more than 8 MiB to stdout, so the answer is never held whole', async () => {
+    const file = join(dir, 'huge-stdout-cli');
+    writeFileSync(file, '#!/usr/bin/env node\nprocess.stdout.write("x".repeat(9 * 1024 * 1024));\n');
+    chmodSync(file, 0o755);
+    await expect(runCodegraphCli(file, [], dir)).rejects.toThrow(/output is too large/);
+  });
+
+  it('rejects a CLI that writes more than 8 MiB to stderr', async () => {
+    const file = join(dir, 'huge-stderr-cli');
+    writeFileSync(file, '#!/usr/bin/env node\nprocess.stderr.write("x".repeat(9 * 1024 * 1024));\n');
+    chmodSync(file, 0o755);
+    await expect(runCodegraphCli(file, [], dir)).rejects.toThrow(/output is too large/);
+  });
+
+  it('kills a CLI that passes the 8 MiB process output limit, with no child left behind', async () => {
+    if (!POSIX) return;
+    const pidFile = join(dir, 'huge-cli.pid');
+    const file = join(dir, 'huge-cli');
+    writeFileSync(
+      file,
+      `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetInterval(() => process.stdout.write('x'.repeat(64 * 1024)), 1);\n`,
+    );
+    chmodSync(file, 0o755);
+    await expect(runCodegraphCli(file, [], dir)).rejects.toThrow(/output is too large/);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+  });
+
+  it('reports an oversized CLI answer as a bounded error, not as output', async () => {
+    const file = join(dir, 'huge-answer-cli');
+    writeFileSync(file, '#!/usr/bin/env node\nprocess.stdout.write("x".repeat(9 * 1024 * 1024));\n');
+    chmodSync(file, 0o755);
+    process.env.OMC_CODEGRAPH_BIN = file;
+    const result = await run({ op: 'status' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('output is too large');
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThan(1024);
+  });
+
   it('stops a CLI that runs past the time limit', async () => {
     const file = join(dir, 'slow-cli');
     writeFileSync(file, '#!/usr/bin/env node\nsetTimeout(() => {}, 10000);\n');
