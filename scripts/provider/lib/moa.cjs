@@ -169,7 +169,8 @@ const lastUserIsToolResult = (messages) => {
 function runsReferences(fanout, count, messages) {
   if (fanout === 'per_iteration') return true;
   if (fanout.startsWith('every_n:')) return (count - 1) % Number(fanout.slice('every_n:'.length)) === 0;
-  return !lastUserIsToolResult(messages); // user_turn
+  // user_turn: only the first reference run of the turn; a retried opening request reuses cached advice.
+  return count === 1 && !lastUserIsToolResult(messages);
 }
 
 // Longest text kept for one tool call or tool result in a reference message. A longer one is cut and marked.

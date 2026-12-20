@@ -131,6 +131,54 @@ function standupAsync(cwd: string, args: string[]): Promise<number> {
   });
 }
 
+async function waitFor(check: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  expect(check(), 'condition timed out').toBe(true);
+}
+
+const LOCK_PRELOAD = [
+  "const fs = require('node:fs');",
+  "const fsp = fs.promises;",
+  "const path = require('node:path');",
+  "const { syncBuiltinESMExports } = require('node:module');",
+  "const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));",
+  "const lock = path.resolve(process.env.STANDUP_TEST_LOCK);",
+  "const inLock = (p) => path.resolve(path.dirname(String(p))) === lock;",
+  "const realMkdir = fsp.mkdir;",
+  "fsp.mkdir = async function (p, options) {",
+  "  const result = await realMkdir.call(this, p, options);",
+  "  if (path.resolve(String(p)) === lock && process.env.STANDUP_TEST_MKDIR_MARKER) {",
+  "    fs.writeFileSync(process.env.STANDUP_TEST_MKDIR_MARKER, 'paused');",
+  "    while (!fs.existsSync(process.env.STANDUP_TEST_RELEASE)) await sleep(20);",
+  "  }",
+  "  return result;",
+  "};",
+  "const realWriteFile = fsp.writeFile;",
+  "fsp.writeFile = async function (p, data, options) {",
+  "  const result = await realWriteFile.call(this, p, data, options);",
+  "  const base = path.basename(String(p));",
+  "  if (inLock(p) && base.startsWith('owner-') && process.env.STANDUP_TEST_TOKEN_MARKER) {",
+  "    fs.writeFileSync(process.env.STANDUP_TEST_TOKEN_MARKER, base);",
+  "    while (!fs.existsSync(process.env.STANDUP_TEST_TOKEN_RELEASE)) await sleep(20);",
+  "  }",
+  "  return result;",
+  "};",
+  "const realUnlink = fsp.unlink;",
+  "fsp.unlink = async function (p) {",
+  "  const result = await realUnlink.call(this, p);",
+  "  const base = path.basename(String(p));",
+  "  if (inLock(p) && base.startsWith('owner-') && process.env.STANDUP_TEST_UNLINK_MARKER) {",
+  "    fs.appendFileSync(process.env.STANDUP_TEST_UNLINK_MARKER, base + '\\n');",
+  "  }",
+  "  return result;",
+  "};",
+  "syncBuiltinESMExports();",
+].join('\n');
+
 function openRoom(repo: string, goal = 'G', prompt = 'P'): void {
   const result = standup(repo, ['open', '--agent', 'facilitator', '--goal', goal, '--prompt', prompt]);
   expect(result.status, result.stderr).toBe(0);
@@ -390,6 +438,63 @@ describe('standup skill: room protocol', () => {
     const doc = readFileSync(roomPath(repo), 'utf8');
     expect(doc.match(/^### /gm)).toHaveLength(8);
     for (let i = 0; i < 8; i++) expect(doc).toContain(`racer message ${i}`);
+    expect(existsSync(lock)).toBe(false);
+  }, 30_000);
+
+  it('backs off when an empty lock directory is reclaimed mid-acquire without touching the replacement token', async () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+    const lock = `${roomPath(repo)}.lock`;
+    const root = tempRoot();
+    const preload = join(root, 'preload.cjs');
+    writeFileSync(preload, LOCK_PRELOAD);
+    const mkdirMarker = join(root, 'mkdir.marker');
+    const releaseA = join(root, 'releaseA');
+    const unlinkLog = join(root, 'unlink.log');
+    const tokenMarker = join(root, 'token.marker');
+    const releaseB = join(root, 'releaseB');
+    const startPost = (agent: string, message: string, extra: Record<string, string>) => {
+      const child = spawn(process.execPath, ['--require', preload, STANDUP, 'post', '--agent', agent, '--message', message], {
+        cwd: repo,
+        env: { ...childEnv({}), STANDUP_TEST_LOCK: lock, ...extra },
+        stdio: 'ignore',
+      });
+      const closed = new Promise<number>((resolve, reject) => {
+        child.on('error', reject);
+        child.on('close', (code) => resolve(code ?? -1));
+      });
+      return { closed };
+    };
+
+    const original = startPost('original', 'turn from original', {
+      STANDUP_TEST_MKDIR_MARKER: mkdirMarker,
+      STANDUP_TEST_RELEASE: releaseA,
+      STANDUP_TEST_UNLINK_MARKER: unlinkLog,
+    });
+    await waitFor(() => existsSync(mkdirMarker));
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+
+    const replacement = startPost('replacement', 'turn from replacement', {
+      STANDUP_TEST_TOKEN_MARKER: tokenMarker,
+      STANDUP_TEST_TOKEN_RELEASE: releaseB,
+    });
+    await waitFor(() => existsSync(tokenMarker));
+    const replacementToken = readFileSync(tokenMarker, 'utf8').trim();
+    expect(readdirSync(lock)).toEqual([replacementToken]);
+
+    writeFileSync(releaseA, 'go');
+    await waitFor(() => existsSync(unlinkLog) && readFileSync(unlinkLog, 'utf8').includes('owner-'));
+    expect(readFileSync(unlinkLog, 'utf8')).not.toContain(replacementToken);
+    expect(readdirSync(lock)).toEqual([replacementToken]);
+
+    writeFileSync(releaseB, 'go');
+    expect(await original.closed).toBe(0);
+    expect(await replacement.closed).toBe(0);
+    const doc = readFileSync(roomPath(repo), 'utf8');
+    expect(doc).toContain('turn from original');
+    expect(doc).toContain('turn from replacement');
+    expect(readFileSync(unlinkLog, 'utf8')).not.toContain(replacementToken);
     expect(existsSync(lock)).toBe(false);
   }, 30_000);
 

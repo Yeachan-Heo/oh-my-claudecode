@@ -461,6 +461,32 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(secondAdvice).not.toContain('first');
   });
 
+  it('(32) a session retry of the unchanged user turn reuses reference advice instead of calling references again', async () => {
+    const c = await startMoa('m32');
+    let aggCalls = 0;
+    c.fake.override = (req, json) => {
+      if (json.model === 'agg') {
+        aggCalls++;
+        if (aggCalls === 1) return { status: 408, body: { type: 'error', error: { type: 'timeout_error' } } };
+      }
+      return null;
+    };
+    const body = moaBody('claude-moa-duo', [user('plan retry')]);
+
+    const first = await request(c, { headers: SESSION, body });
+    expect(first.status).toBe(408);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+
+    const before = c.fake.requests.length;
+    const retry = await request(c, { headers: SESSION, body });
+    expect(retry.status).toBe(200);
+    expect(c.fake.requests.slice(before).filter(isRef)).toHaveLength(0);
+    expect(c.fake.requests.slice(before).filter(isAgg)).toHaveLength(1);
+    const advice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(advice).toContain('answer from ref-a');
+    expect(advice).toContain('answer from ref-b');
+  });
+
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {
     const c = await startMoa('m7');
     const body = moaBody('sonnet', [user('hello')]);
