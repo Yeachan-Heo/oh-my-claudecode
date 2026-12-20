@@ -83,3 +83,9 @@ describe('maskHighConfidenceSecrets: ordinary text stays byte for byte', () => {
     expect(maskHighConfidenceSecrets(text)).toBe(text);
   });
 });
+
+describe('URL password in the high-confidence profile: an empty user', () => {
+  it('masks the password of a URL with an empty user', () => {
+    expect(maskHighConfidenceSecrets('redis://:swordfish9@127.0.0.1:6379/0')).toBe('redis://:***@127.0.0.1:6379/0');
+  });
+});

@@ -227,3 +227,17 @@ describe('series mask: a lone backslash after a name is no value', () => {
     expect(fileText(text)).toBe(asked);
   });
 });
+
+describe('series mask: an @ inside the password and a long line of URL starts', () => {
+  it('masks a password up to the final @ when the password holds an @', () => {
+    expect(cleanForJevLong('https://ada:pa@ss@example.com')).toBe('https://ada:***@example.com');
+    expect(fileText('https://ada:pa@ss@example.com')).toBe('https://ada:***@example.com');
+  });
+
+  it('reads a long line of URL starts without an @ in linear time (a timing bound of 3 s)', () => {
+    const text = '//a:'.repeat(37500);
+    const started = performance.now();
+    cleanForJevLong(text);
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+});
