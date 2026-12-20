@@ -346,7 +346,7 @@ describe('session journal: the hooks', () => {
   });
 
   it('adds no block after a compaction when the registry rule does not want the work state', () => {
-    const jev = { OMC_JEV: 'compaction:active', OMC_JEV_LOG_DIR: join(root, 'jev') };
+    const jev = { OMC_JEV: 'compaction:active', TYPESAFE_API_KEY: 'test-key', OMC_JEV_LOG_DIR: join(root, 'jev') };
     scenario('s1', join(project, '.omc'));
     mkdirSync(join(root, 'jev', 'compaction-spool'), { recursive: true });
     writeFileSync(join(root, 'jev', 'compaction-spool', 's1--1.json'), JSON.stringify({
