@@ -667,7 +667,7 @@ OMC_INFER=1 omc infer list --json
 - One-shot calls from the terminal. Off unless `OMC_INFER=1`.
 - `--json` prints one envelope: `ok`, `capability`, `transport` (always `local`), `provider`, `model`, `usage` (bytes and time; `tokens` is `null`), `attempts`, `outputs`, and `error {code, message}` on failure.
 - Exit codes: `0` ok, `1` failed or blocked by policy, `2` usage or unavailable, `130` interrupted with SIGINT.
-- `model run` uses the read-only `claude`, `codex` or `gemini` CLI and reads the prompt from stdin (`--prompt`, `--prompt-file` or `--prompt-stdin`, at most 1 MiB). `--model provider/model` sets the model. `--output` writes the answer atomically.
+- `model run` uses the read-only `claude`, `codex` or `gemini` CLI and reads the prompt from stdin (`--prompt`, `--prompt-file` or `--prompt-stdin`, at most 1 MiB). `--model provider/model` sets the model. `--output` writes the answer atomically. An answer over 10 MiB fails with `output_too_large`. `model run` is POSIX only: on Windows the provider CLIs are `.cmd` shims that are not found or started.
 - `video` and `music` start background media jobs (see the `media` group in [TOOLS.md](TOOLS.md)) and wait for them; `video status --job-id` reads a job later.
 - `image generate`, `tts convert|voices|providers` and `embedding create|providers` use the image, speech and embedding settings that the rest of OMC reads.
 - `list` and `inspect <capability>` show which capabilities have their settings.

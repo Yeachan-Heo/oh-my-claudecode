@@ -337,23 +337,35 @@ function callProvider(
       clearTimeout(timer);
       action();
     };
+    // A helper process of the provider can inherit the pipes and outlive it: drop ours so the call does not wait for it.
+    const kill = (): void => {
+      child.kill('SIGKILL');
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
     const timer = setTimeout(() => {
       finish(() => {
-        child.kill('SIGKILL');
+        kill();
         rejectCall(new InferError('timeout', `${binary} did not answer within ${timeoutMs} ms`));
       });
     }, timeoutMs);
     interrupted.catch((error: unknown) =>
       finish(() => {
-        child.kill('SIGKILL');
+        kill();
         rejectCall(error);
       }),
     );
     child.stdout.on('data', (chunk: Buffer) => {
-      if (stdoutBytes < OUTPUT_LIMIT_BYTES) {
-        stdoutChunks.push(chunk);
-        stdoutBytes += chunk.length;
+      stdoutBytes += chunk.length;
+      // An answer over the limit is an error, never a cut text reported as success.
+      if (stdoutBytes > OUTPUT_LIMIT_BYTES) {
+        finish(() => {
+          kill();
+          rejectCall(new InferError('output_too_large', `${binary} printed more than ${OUTPUT_LIMIT_BYTES} bytes`));
+        });
+        return;
       }
+      stdoutChunks.push(chunk);
     });
     child.stderr.on('data', (chunk: Buffer) => {
       if (stderrBytes < ERROR_EXCERPT_CHARS) {
@@ -549,10 +561,20 @@ function speechCandidates(): TtsProviderName[] {
   return ttsChain().filter(speechReady);
 }
 
-function ttsStatus(): { available: boolean; providers: Array<{ name: string; inChain: boolean; ready: boolean }>; error?: string } {
+function ttsStatus(): {
+  available: boolean;
+  providers: Array<{ name: string; inChain: boolean; ready: boolean; voicesOnly: boolean }>;
+  error?: string;
+} {
   try {
     const chain = ttsChain();
-    const providers = SPEECH_PROVIDERS.map((name) => ({ name, inChain: (chain as readonly string[]).includes(name), ready: speechReady(name) }));
+    // The local engine only speaks the voices of `tts voices`; `tts convert` uses the chain's providers alone.
+    const providers = SPEECH_PROVIDERS.map((name) => ({
+      name,
+      inChain: (chain as readonly string[]).includes(name),
+      ready: speechReady(name),
+      voicesOnly: name === 'local',
+    }));
     return { available: speechCandidates().length > 0, providers };
   } catch (error) {
     return { available: false, providers: [], error: messageOf(error) };
@@ -616,7 +638,7 @@ async function convertSpeech(flags: PromptOptions & { output: string; voiceId?: 
   if (speechCandidates().length === 0) {
     throw new InferError(
       'unavailable',
-      'no speech provider is ready: set OMC_TTS_API_KEY, XAI_API_KEY, or a local engine (OMC_VOICE_TTS_CMD)',
+      'no speech provider is ready: set OMC_TTS_API_KEY or XAI_API_KEY',
     );
   }
   const result = await ttsTool.handler({ text, output_path: flags.output, voice_id: flags.voiceId, persona: flags.persona });
@@ -711,7 +733,7 @@ export function registerInferCommand(program: Command): void {
   addPromptOptions(
     model
       .command('run')
-      .description('Send one prompt to a provider CLI and print its answer')
+      .description('Send one prompt to a provider CLI and print its answer (POSIX only: a Windows .cmd shim is not found or started)')
       .option('--provider <name>', `${MODEL_PROVIDERS.join(', ')}`)
       .option('--model <provider/model>', 'model of the provider, for example codex/gpt-5')
       .option('--timeout-ms <ms>', 'how long the provider may take')
