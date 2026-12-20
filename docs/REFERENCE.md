@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (100 Total)](#skills-100-total)
+|- [Skills (101 Total)](#skills-101-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -518,6 +518,24 @@ Tag behavior:
 - Telegram: `alice` is normalized to `@alice`
 - Discord: supports `@here`, `@everyone`, numeric user IDs (`<@id>`), and role tags (`role:<id>` -> `<@&id>`)
 - `file` callbacks ignore tag options
+
+### Channel sources (`omc channel`)
+
+`omc channel launch` starts Claude Code with the `omc-channel` MCP server, which pushes events from channel sources into the session. It needs `OMC_CHANNEL=1` and an interactive session (Claude Code channels are a research preview; the organization must also allow them with `channelsEnabled`). The server is kept out of the shared MCP registry, so ordinary sessions do not run its sources.
+
+```bash
+OMC_CHANNEL=1 omc channel launch --sources inbox,email -- --model sonnet
+OMC_CHANNEL=1 omc channel print-config --sources inbox
+```
+
+Variables read by the server process:
+
+| Variable                      | Default | Description |
+| ----------------------------- | ------- | ----------- |
+| `OMC_CHANNEL_SOURCES`         | empty   | Comma-separated source names to start. With the default no source runs. `omc channel launch` sets it from `--sources` (default `inbox`, the AI comments that `omc watch comments --sink channel` writes). |
+| `OMC_CHANNEL_ALLOWED_SENDERS` | empty   | Comma-separated `<source>:<sender>` entries. An event with a sender reaches the session only when its entry is listed exactly; a bare sender name matches nothing. An event without a sender passes only from a trusted source. |
+
+A durable source keeps each event in `state/channel/<source>/pending.jsonl` until the model calls `channel_ack` with the event's `event_id`. Unacknowledged events are sent again on the next start with `redelivery` set to their count, up to three times, then they move to `dead.jsonl`. A singleton source runs in one session at a time; its lease is `state/channel/<source>.lease` and it is taken over when the holder's process is gone or the lease is not refreshed for 30 seconds. `state/` is the project's OMC state root. Channel content reaches the session framed as untrusted data.
 
 ---
 
@@ -1230,7 +1248,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (100 Total)
+## Skills (101 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1338,12 +1356,19 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ultragoal`               | Durable multi-goal workflow with checkpointed artifacts                        | `/oh-my-claudecode:ultragoal`              |
 | `verify`                  | Verify that a change really works before claiming completion                    | `/oh-my-claudecode:verify`                 |
 | `visual-verdict`          | Structured visual QA verdict for screenshot/reference comparisons              | `/oh-my-claudecode:visual-verdict`        |
+| `webchat`                 | Copy code context to a web chat by the clipboard and apply its answer (needs OMC_WEBCHAT=1) | `/oh-my-claudecode:webchat` |
 | `what-did-i-get-done`     | Summarize authored commits over a period, grouped by theme                     | `/oh-my-claudecode:what-did-i-get-done`    |
 | `why`                     | Evidence-first investigation of why code is the way it is                      | `/oh-my-claudecode:why`                     |
 | `wiki`                    | Persistent markdown knowledge base that compounds across sessions              | `/oh-my-claudecode:wiki`                   |
 
 
 ---
+
+## Web Chat and AI Comment Watch
+
+`omc webchat copy|paste|run` moves code context to a web chat through the clipboard and applies its answer. It is off unless `OMC_WEBCHAT=1`. `OMC_WEBCHAT_COPY_CMD` and `OMC_WEBCHAT_PASTE_CMD` replace the clipboard commands (`OMC_WEBCHAT_PASTE_CMD` is read by `paste` and `run`). `OMC_WEBCHAT_MAP_BYTES` (default 8000) caps the tracked-file list that `--map` adds. A relative `--add` or `--read` path is read from the directory the command runs in.
+
+`omc watch comments --sink tmux|channel` sends the AI comments of the repository to a session. It is off unless `OMC_WATCH=1`, and the channel sink also needs `OMC_CHANNEL=1`. Every comment sent is printed in the terminal. Only comments on lines that differ from HEAD are sent; `--include-committed` also sends comments on lines that a commit brought in (pulled, checked out or merged), and the channel sink then marks them with `origin: committed` in the message meta (`origin: uncommitted` otherwise). The tmux sink needs `--pane %<id>`: without it the watcher refuses the pane it runs in (`TMUX_PANE`) and sends nothing. A pane that runs a shell is refused by the tmux sink.
 
 ## Slash Commands
 
