@@ -375,6 +375,11 @@ function readProviderCatalog(stateDir) {
   }
 }
 
+// The metadata of the stored provider catalog (fetchedAt, source, sha256, etag), or null.
+function readProviderMeta(stateDir) {
+  return readJson(providerCatalogFiles(stateDir).meta);
+}
+
 // One catalog entry as a profile reads it, or null when the catalog does not have the id.
 function providerCatalogEntry(stateDir, id) {
   const stored = readProviderCatalog(stateDir);
@@ -507,6 +512,7 @@ module.exports = {
   validateProviderCatalog,
   providerCatalogFiles,
   readProviderCatalog,
+  readProviderMeta,
   providerCatalogEntry,
   refreshProviderCatalog,
   installProviderCatalog,
