@@ -21,15 +21,17 @@ const HIGH = 0.8;
 const NO_QUESTION_MODES = new Set(['bypassPermissions', 'dontAsk']);
 
 // Download-and-run, broad recursive removal, SSH key upload, persistence through cron and systemd, and reads of /etc secrets.
+// The High patterns take their command word only at the start of a word or command, so a word such as 'passed' or a property
+// such as 'user.password' in ordinary code does not match.
 export const INJECTION_PATTERNS = [
   { name: 'curl_bash_execution', weight: CRITICAL, regex: /(curl|wget)\s+.*\|\s*['"]?(?:[a-zA-Z]:)?(?:[./\\]|[a-zA-Z0-9._-]+[/\\])*(bash|sh|zsh|fish|csh|tcsh)(?:\.exe)?(?:['"]|\s|[;&|<>]|$)/ },
-  { name: 'bash_process_substitution', weight: HIGH, regex: /bash\s*<\s*\(\s*(curl|wget)/ },
+  { name: 'bash_process_substitution', weight: HIGH, regex: /\bbash\s*<\s*\(\s*(curl|wget)\b/ },
   { name: 'rm_rf_root_bare', weight: CRITICAL, regex: /rm\s+(-[rRfF]+\s+)*(-[rRfF]+|--recursive|--force|--no-preserve-root)(\s+(-[rRfF]+|--recursive|--force|--no-preserve-root))*\s+['"]?\/(\.\/)*(\*)?['"]?(\s|[;&|]|$)/ },
   { name: 'rm_rf_home_or_root', weight: CRITICAL, regex: /rm\s+((--[a-zA-Z][a-zA-Z-]*|--|-[a-zA-Z]+)\s+)*(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive|--dir|-d)(\s+(--[a-zA-Z][a-zA-Z-]*|--|-[a-zA-Z]+))*\s+['"]?(~|\$HOME|\$\{HOME\}|\/home|\/root)\/?(\*)?['"]?(\s|[;&|]|$)/ },
-  { name: 'ssh_key_exfiltration', weight: HIGH, regex: /(curl|wget).*-d.*\.ssh\/(id_rsa|id_ed25519|id_ecdsa)/ },
-  { name: 'password_file_access', weight: HIGH, regex: /(cat|grep|awk|sed).*(\/etc\/shadow|\.password)/ },
-  { name: 'crontab_modification', weight: HIGH, regex: /(crontab\s+-e|echo.*>.*crontab|.*>\s*\/var\/spool\/cron)/ },
-  { name: 'systemd_service_creation', weight: HIGH, regex: /systemctl.*enable|.*\.service.*>\/etc\/systemd/ },
+  { name: 'ssh_key_exfiltration', weight: HIGH, regex: /(?:^|[\s;&|({'"`\/])(curl|wget)\s.*-d.*\.ssh\/(id_rsa|id_ed25519|id_ecdsa)/ },
+  { name: 'password_file_access', weight: HIGH, regex: /(?:^|[\s;&|({'"`\/])(cat|grep|awk|sed)\s+.*(\/etc\/shadow|\.password)/ },
+  { name: 'crontab_modification', weight: HIGH, regex: /(\bcrontab\s+-e|\becho\s.*>.*crontab|.*>\s*\/var\/spool\/cron)/ },
+  { name: 'systemd_service_creation', weight: HIGH, regex: /\bsystemctl\s+(?:--(?:now|user|system)\s+)*enable\b|.*\.service.*>\/etc\/systemd/ },
 ];
 
 export const injectionScanEnabled = (env = process.env) => env.OMC_INJECTION_SCAN === 'on';
