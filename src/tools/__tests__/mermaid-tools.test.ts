@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process';
-import { existsSync, readFileSync, rmSync, statSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'fs';
+import { tmpdir } from 'os';
 import { join } from 'path';
 import * as esbuild from 'esbuild';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -12,7 +13,8 @@ const WORKER_SCRIPT = join(PROJECT_ROOT, 'bridge', 'tool-worker.cjs');
 // beautiful-mermaid reads the header alone on its line: `graph LR; A --> B` is rejected as an invalid header.
 const FLOW = 'graph LR\nA --> B';
 
-const artifacts: string[] = [];
+let stateRoot = '';
+let previousStateDir: string | undefined;
 
 function renderTool(): ToolDef {
   const tool = buildOptInTools({ OMC_ENABLE_TOOLS: 'mermaid' }).find((t) => t.name === 'render_mermaid');
@@ -24,17 +26,22 @@ function renderTool(): ToolDef {
 function artifactOf(text: string): string {
   const match = /^Saved artifact: (.+)$/.exec(text.split('\n').at(-1) ?? '');
   if (!match) throw new Error(`no artifact line in result: ${text}`);
-  artifacts.push(match[1]);
   return match[1];
 }
 
 beforeAll(() => {
   // Rebuild the worker bundle from the sources under test: a stale bridge/tool-worker.cjs would hide the change.
   execFileSync(process.execPath, ['scripts/build-tool-worker.mjs'], { cwd: PROJECT_ROOT, stdio: 'pipe', timeout: 60_000 });
+  // Artifacts go to a temporary state root, so a run cannot overwrite or delete artifacts in the checkout.
+  stateRoot = mkdtempSync(join(tmpdir(), 'omc-mermaid-artifacts-'));
+  previousStateDir = process.env.OMC_STATE_DIR;
+  process.env.OMC_STATE_DIR = stateRoot;
 }, 60_000);
 
 afterAll(() => {
-  for (const path of artifacts) rmSync(path, { force: true });
+  if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = previousStateDir;
+  if (stateRoot) rmSync(stateRoot, { recursive: true, force: true });
 });
 
 describe('render_mermaid registration', () => {
@@ -66,7 +73,8 @@ describe('render_mermaid output', () => {
     expect(text).toContain('B');
     expect(text.includes('─') || text.includes('│')).toBe(true);
     const path = artifactOf(text);
-    expect(path).toMatch(/[\\/]\.omc[\\/]artifacts[\\/]mermaid[\\/][0-9a-f]{12}\.txt$/);
+    expect(path).toMatch(/[\\/]artifacts[\\/]mermaid[\\/][0-9a-f]{12}\.txt$/);
+    expect(path.startsWith(stateRoot)).toBe(true);
     expect(existsSync(path)).toBe(true);
   });
 
