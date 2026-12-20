@@ -103,7 +103,7 @@ describe('validateResearchPlanItem', () => {
     expect(result.errors).toContain('confidence must be one of: low, medium, high');
   });
 
-  it.each(['evidenceNeeded', 'sourceConflictPolicy', 'dropCondition', 'verifierChecks'])(
+  it.each(['claim', 'confidence', 'unknowns', 'evidenceNeeded', 'sourceConflictPolicy', 'dropCondition', 'verifierChecks'])(
     'rejects an item without %s',
     (field) => {
       const incomplete = { ...item() } as Record<string, unknown>;

@@ -57,6 +57,13 @@ describe('research_ledger claim and evidence', () => {
     expect(textOf(await call(claimArgs('run-1', 'second')))).toBe('claimId: c2');
   });
 
+  it('defaults omitted unknowns to an empty list', async () => {
+    const args = claimArgs('run-1', 'first');
+    delete args.unknowns;
+    expect(textOf(await call(args))).toBe('claimId: c1');
+    expect(readLedger('run-1').claims[0].unknowns).toEqual([]);
+  });
+
   it('refuses a claim without counterexampleQueries', async () => {
     const result = await call({ ...claimArgs('run-1', 'first'), counterexampleQueries: [] });
     expect(result.isError).toBe(true);
@@ -64,7 +71,7 @@ describe('research_ledger claim and evidence', () => {
     expect(existsSync(researchLedgerPath('run-1'))).toBe(false);
   });
 
-  it.each(['evidenceNeeded', 'sourceConflictPolicy', 'dropCondition', 'verifierChecks'])(
+  it.each(['claim', 'confidence', 'evidenceNeeded', 'sourceConflictPolicy', 'dropCondition', 'verifierChecks'])(
     'refuses a claim without %s and leaves the ledger unchanged',
     async (field) => {
       await call(claimArgs('run-1', 'first'));
@@ -105,7 +112,9 @@ describe('research_ledger claim and evidence', () => {
   it.each([
     ['claimId', { ...evidenceArgs('run-1', 'c1', 'source a', 'support'), claimId: undefined }],
     ['confidence', { ...evidenceArgs('run-1', 'c1', 'source a', 'support'), confidence: undefined }],
-  ])('refuses evidence without %s and leaves the ledger unchanged', async (field, args) => {
+    ['source', { ...evidenceArgs('run-1', 'c1', 'source a', 'support'), source: ' ' }],
+    ['verdict', { ...evidenceArgs('run-1', 'c1', 'source a', 'support'), verdict: undefined }],
+  ])('refuses evidence with invalid %s and leaves the ledger unchanged', async (field, args) => {
     await call(claimArgs('run-1', 'first'));
     const before = readFileSync(researchLedgerPath('run-1'), 'utf-8');
     const result = await call(args);
@@ -224,6 +233,13 @@ describe('research_ledger evaluate and status', () => {
     const evaluation = readLedger('run-1').claims[0].evaluation as { finalVerdict: string; evaluatedAt: string };
     expect(evaluation.finalVerdict).toBe('accepted');
     expect(Number.isNaN(Date.parse(evaluation.evaluatedAt))).toBe(false);
+  });
+
+  it('returns zero status before the first claim and creates no ledger', async () => {
+    const result = await call({ op: 'status', researchSessionID: 'run-1' });
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toBe('claims: 0, evidence: 0, accepted: 0, rejected: 0, uncertain: 0');
+    expect(existsSync(researchLedgerPath('run-1'))).toBe(false);
   });
 
   it('counts the claims by verdict in status', async () => {
