@@ -120,9 +120,16 @@ function removeOwnedEntry(entryPath: string | undefined, identity: SocketIdentit
   }
 }
 
-/** Serializes Unix startup by socket pathname across daemons that use different pid-file paths. */
+/** Serializes Unix startup by canonical socket directory across daemons that use different targets or pid files. */
 function startupLockPath(socketPath: string): string {
-  const digest = createHash('sha256').update(path.resolve(socketPath)).digest('hex');
+  const directory = path.dirname(socketPath);
+  let canonicalDirectory = path.resolve(directory);
+  try {
+    canonicalDirectory = fs.realpathSync(canonicalDirectory);
+  } catch {
+    // The directory may not exist yet; resolving its pathname still shares the lock for that target directory.
+  }
+  const digest = createHash('sha256').update(canonicalDirectory).digest('hex');
   return path.join(os.tmpdir(), `omc-lsp-start-${digest}`);
 }
 

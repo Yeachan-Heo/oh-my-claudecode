@@ -9,6 +9,7 @@ import { createDaemonTestHarness } from './daemon-test-helpers.js';
 const cryptoControl = vi.hoisted(() => ({ bytes: [] as number[] }));
 const fsControl = vi.hoisted(() => ({
   hideLstat: new Set<string>(),
+  failLstat: new Map<string, Error>(),
   onLink: undefined as ((stagingPath: string, targetPath: string) => void) | undefined,
   onLinkTarget: '',
   lastStagingPath: undefined as string | undefined,
@@ -30,7 +31,10 @@ vi.mock('fs', async (importOriginal) => {
   return {
     ...actual,
     lstatSync: ((...args: Parameters<typeof actual.lstatSync>) => {
-      if (fsControl.hideLstat.has(String(args[0]))) {
+      const entryPath = String(args[0]);
+      const failure = fsControl.failLstat.get(entryPath);
+      if (failure) throw failure;
+      if (fsControl.hideLstat.has(entryPath)) {
         throw Object.assign(new Error('ENOENT: hidden for race test'), { code: 'ENOENT' });
       }
       return actual.lstatSync(...args);
@@ -52,7 +56,14 @@ const harness = createDaemonTestHarness();
 const { pathsIn, hoverTool, serve, connect } = harness;
 
 function lockArtifacts(socketPath: string): string[] {
-  const digest = createHash('sha256').update(path.resolve(socketPath)).digest('hex');
+  const directory = path.dirname(path.resolve(socketPath));
+  let canonicalDirectory = directory;
+  try {
+    canonicalDirectory = fs.realpathSync(directory);
+  } catch {
+    // The directory may not exist in this test.
+  }
+  const digest = createHash('sha256').update(canonicalDirectory).digest('hex');
   const prefix = `omc-lsp-start-${digest}`;
   return fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(prefix));
 }
@@ -60,6 +71,7 @@ function lockArtifacts(socketPath: string): string[] {
 beforeEach(() => {
   cryptoControl.bytes = [];
   fsControl.hideLstat.clear();
+  fsControl.failLstat.clear();
   fsControl.onLink = undefined;
   fsControl.onLinkTarget = '';
   fsControl.lastStagingPath = undefined;
@@ -69,6 +81,7 @@ beforeEach(() => {
 afterEach(async () => {
   cryptoControl.bytes = [];
   fsControl.hideLstat.clear();
+  fsControl.failLstat.clear();
   fsControl.onLink = undefined;
   fsControl.onLinkTarget = '';
   fsControl.lastStagingPath = undefined;
@@ -182,6 +195,65 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     fs.rmSync(socketPath);
     await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
     const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('rejects non-ENOENT staging lookup failures without deleting unrelated entries and allows retry', async () => {
+    const paths = pathsIn('staging-lookup-failure');
+    const socketPath = path.join(paths.dir, 'ii');
+    const stagingPath = path.join(paths.dir, '.0');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    fs.writeFileSync(path.join(paths.dir, 'keep-unrelated'), 'keep');
+    cryptoControl.bytes = [0];
+    fsControl.failLstat.set(stagingPath, Object.assign(new Error('permission denied'), { code: 'EACCES' }));
+
+    await expect(
+      startLspDaemonServer({ socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
+    ).rejects.toThrow('permission denied');
+
+    expect(fs.readFileSync(path.join(paths.dir, 'keep-unrelated'), 'utf8')).toBe('keep');
+    expect(fs.existsSync(paths.pidPath)).toBe(false);
+    expect(fs.readdirSync(paths.dir)).toEqual(['keep-unrelated']);
+    expect(lockArtifacts(socketPath)).toEqual([]);
+
+    fsControl.failLstat.clear();
+    cryptoControl.bytes = [0];
+    await serve({ dir: paths.dir, socketPath, pidPath: paths.pidPath }, [hoverTool()], undefined);
+    const connection = await connect({ dir: paths.dir, socketPath, pidPath: paths.pidPath });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+    });
+  });
+
+  it('serializes concurrent starts whose public and staging pathnames overlap', async () => {
+    const paths = pathsIn('staging-overlap');
+    fs.mkdirSync(paths.dir, { recursive: true });
+    const endpointA = path.join(paths.dir, 'a');
+    const endpointB = path.join(paths.dir, 'b');
+    const pidA = path.join(paths.dir, 'a.pid');
+    const pidB = path.join(paths.dir, 'b.pid');
+    cryptoControl.bytes = [0, 1];
+
+    const results = await Promise.allSettled([
+      startLspDaemonServer({ socketPath: endpointB, pidPath: pidB, tools: [hoverTool()] }),
+      startLspDaemonServer({ socketPath: endpointA, pidPath: pidA, tools: [hoverTool()] }),
+    ]);
+    const started = results.filter(
+      (result): result is PromiseFulfilledResult<Awaited<ReturnType<typeof startLspDaemonServer>>> =>
+        result.status === 'fulfilled',
+    );
+    const failed = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+    for (const result of started) harness.servers.push(result.value);
+
+    expect(started).toHaveLength(1);
+    expect(failed).toHaveLength(1);
+    expect((failed[0].reason as Error).message).toContain('already answers');
+    expect([fs.existsSync(pidA), fs.existsSync(pidB)].filter(Boolean)).toHaveLength(1);
+    expect(fs.existsSync(endpointA)).toBe(true);
+    expect(fs.existsSync(endpointB)).toBe(true);
+    const connection = await connect({ dir: paths.dir, socketPath: endpointB, pidPath: pidA });
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
