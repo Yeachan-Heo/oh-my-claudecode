@@ -60,6 +60,18 @@ describe('standalone server with the ssh group', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('declares listChanged on the SDK 2.x path and notices a registry change', async () => {
+    client = new ServerClient({ OMC_MCP_SDK: '2', OMC_ENABLE_TOOLS: 'ssh', OMC_HOME: omcHome, HOME: root }, repo);
+    const initialized = await client.initialize('2025-11-25');
+    expect(initialized.result?.capabilities?.tools).toEqual({ listChanged: true });
+
+    writeFileSync(join(omcHome, 'ssh-hosts.json'), JSON.stringify([{ name: 'prod', host: 'example.com' }]));
+    await client.waitFor((message) => message.method === 'notifications/tools/list_changed');
+
+    const after = await client.listTools(2);
+    expect(after.find((tool) => tool.name === 'ssh_exec')?.description).toContain('- prod (example.com) | unknown');
+  }, 150_000);
+
   it('declares listChanged, notices a registry change and lists the new host', async () => {
     client = new ServerClient({ OMC_ENABLE_TOOLS: 'ssh', OMC_HOME: omcHome, HOME: root }, repo);
     const initialized = await client.initialize();

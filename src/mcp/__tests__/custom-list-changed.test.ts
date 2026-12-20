@@ -1,7 +1,7 @@
 /**
- * The standalone server with the custom group: it declares listChanged, loads the custom tools once the host has initialized
- * the session and announces them with tools/list_changed, and a custom_tools_reload announces the edited module. A custom
- * directory that is a file does not stop the server or the built-in tools.
+ * The standalone server with the custom group: it declares listChanged, loads the custom tools after the handshake (SDK 1.x)
+ * or at start (SDK 2.x) and announces them with tools/list_changed, and a custom_tools_reload announces the edited module
+ * on both paths. A custom directory that is a file does not stop the server or the built-in tools.
  */
 import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
@@ -83,5 +83,15 @@ describe('standalone server with the custom group', () => {
       if (!names.includes('echo_upper')) await new Promise((resolve) => setTimeout(resolve, 250));
     }
     expect(names).toEqual(expect.arrayContaining(['custom_tools_reload', 'echo_upper']));
+
+    // A reload announces the edited module on this path too. The count is taken once the tool is listed, so the
+    // start-up notification (which may come before the host is ready) is not what this step waits for.
+    writeFileSync(join(toolsDir, 'echo_upper.mjs'), echoModule('Edited description.'));
+    const notificationsBefore = server.count('notifications/tools/list_changed');
+    server.send({ id: 1000, method: 'tools/call', params: { name: 'custom_tools_reload', arguments: {} } });
+    await server.waitFor((message) => message.id === 1000);
+    await server.waitFor(() => server.count('notifications/tools/list_changed') > notificationsBefore);
+    const after = await server.listTools(1001);
+    expect(after.find((tool) => tool.name === 'echo_upper')?.description).toBe('Edited description.');
   }, 150_000);
 });

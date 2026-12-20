@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -13,15 +13,18 @@ import {
   PROTOCOL_VERSION_META_KEY,
 } from '@modelcontextprotocol/server';
 import { TASKS_EXTENSION_ID } from '@modelcontextprotocol/server/ext/tasks';
+import type { CreateTaskParams } from '@modelcontextprotocol/server/ext/tasks';
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
+import { SessionResourceError } from '../session-resources.js';
 import { FileTaskStore } from '../sdk2/task-store.js';
 import { serveSdk2, type Sdk2ServerOptions } from '../sdk2/server.js';
 import {
   callStandaloneTool,
+  interruptPythonTask,
   listStandaloneTools,
   pythonTaskContext,
 } from '../standalone-handlers.js';
-import { buildAllTools } from '../tool-registry.js';
+import { buildAllTools, type ToolDef } from '../tool-registry.js';
 
 const MODERN_REVISION = '2026-07-28';
 const INSTRUCTIONS = 'Test instructions: ssh tools are opt-in.';
@@ -119,6 +122,21 @@ class ModernClient {
   }
 }
 
+/** Writes a task file as an earlier server process left it. */
+function writeTask(dir: string, taskId: string, fields: Record<string, unknown>): void {
+  writeFileSync(
+    join(dir, `${taskId}.json`),
+    JSON.stringify({
+      taskId,
+      status: 'working',
+      createdAt: Date.now(),
+      lastUpdatedAt: Date.now(),
+      ttlMs: null,
+      ...fields,
+    }),
+  );
+}
+
 function envelope(extensions?: Record<string, unknown>): Record<string, unknown> {
   return {
     [PROTOCOL_VERSION_META_KEY]: MODERN_REVISION,
@@ -198,9 +216,10 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
 
   it('stops a running task with tasks/cancel and keeps the session usable', async () => {
     const stateDir = tempDir();
-    let interrupt: () => void = () => undefined;
+    const interrupts: Record<string, unknown>[] = [];
+    let stopped: () => void = () => undefined;
     const interrupted = new Promise<void>((resolve) => {
-      interrupt = () => resolve();
+      stopped = () => resolve();
     });
     const pipes = serve(
       serverOptions({
@@ -215,8 +234,9 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
         tasks: {
           stateDir,
           taskContext: pythonTaskContext,
-          interrupt: async () => {
-            interrupt();
+          interrupt: async (context) => {
+            interrupts.push(context);
+            stopped();
             return undefined;
           },
         },
@@ -234,6 +254,22 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     expect(cancelled.result.resultType).toBe('complete');
     const state = await client.request('tasks/get', { taskId, _meta: envelope(TASKS_CAPABILITY) });
     expect(state.result.status).toBe('cancelled');
+    await interrupted;
+    expect(interrupts).toEqual([{ tool: 'python_repl', researchSessionID: 's1' }]);
+
+    // A task that has completed is not interrupted by a later tasks/cancel.
+    const done = await client.request('tools/call', {
+      name: 'python_repl',
+      arguments: { action: 'execute', researchSessionID: 's1', code: 'print(1)' },
+      _meta: envelope(TASKS_CAPABILITY),
+    });
+    const doneId: string = done.result.taskId;
+    await until(
+      () => client.request('tasks/get', { taskId: doneId, _meta: envelope(TASKS_CAPABILITY) }),
+      (response) => response.result?.status === 'completed',
+    );
+    await client.request('tasks/cancel', { taskId: doneId, _meta: envelope(TASKS_CAPABILITY) });
+    expect(interrupts).toHaveLength(1);
 
     const next = await client.request('tools/call', {
       name: 'python_repl',
@@ -289,5 +325,88 @@ describe('standalone server on the SDK 2.x (OMC_MCP_SDK=2)', () => {
     const store = new FileTaskStore({ dir: tempDir() });
     expect(await store.get('../outside')).toBeUndefined();
     expect(await store.cancel('a/b')).toBe(false);
+  });
+
+  it('sends the python interrupt action for the session of the cancelled task', async () => {
+    const calls: unknown[] = [];
+    const tools = [
+      {
+        name: 'python_repl',
+        description: 'test double',
+        schema: {},
+        handler: async (args: unknown) => {
+          calls.push(args);
+          return { content: [{ type: 'text' as const, text: 'interrupted' }] };
+        },
+      },
+    ] as unknown as ToolDef[];
+    await interruptPythonTask(tools, { tool: 'python_repl', researchSessionID: 's1' });
+    expect(calls).toEqual([{ action: 'interrupt', researchSessionID: 's1' }]);
+  });
+
+  it('settles a task whose pid is the pid of the new server as failed', async () => {
+    const dir = tempDir();
+    writeTask(dir, 'own-pid', { pid: process.pid });
+    const task = await new FileTaskStore({ dir }).get('own-pid');
+    expect(task?.status).toBe('failed');
+  });
+
+  it('keeps a task whose owner is alive, and settles one whose owner started at another time', async () => {
+    const dir = tempDir();
+    // The parent process is alive. A record with another start time came from a process that has since gone.
+    writeTask(dir, 'owner-restarted', { pid: process.ppid, pidStart: 'not-the-start-time-of-the-parent' });
+    writeTask(dir, 'owner-unknown-start', { pid: process.ppid });
+    const store = new FileTaskStore({ dir });
+    expect((await store.get('owner-restarted'))?.status).toBe('failed');
+    expect((await store.get('owner-unknown-start'))?.status).toBe('working');
+  });
+
+  it('gives a task without a ttl the default ttl of 24 hours', async () => {
+    const created = await new FileTaskStore({ dir: tempDir() }).create({ ttlMs: null } as CreateTaskParams);
+    expect(created.ttlMs).toBe(86_400_000);
+  });
+
+  it('removes a finished task past its ttl when the next server starts', async () => {
+    const dir = tempDir();
+    writeTask(dir, 'expired-done', {
+      status: 'completed',
+      createdAt: Date.now() - 2 * 86_400_000,
+      ttlMs: 86_400_000,
+    });
+    new FileTaskStore({ dir });
+    expect(existsSync(join(dir, 'expired-done.json'))).toBe(false);
+  });
+
+  it('does not expire a task that is still working', async () => {
+    const dir = tempDir();
+    writeTask(dir, 'old-working', { pid: process.ppid, createdAt: Date.now() - 2 * 86_400_000, ttlMs: 1000 });
+    expect((await new FileTaskStore({ dir }).get('old-working'))?.status).toBe('working');
+  });
+
+  it('writes task files readable by the owner only', async () => {
+    const dir = tempDir();
+    const created = await new FileTaskStore({ dir }).create({ ttlMs: null } as CreateTaskParams);
+    expect(statSync(join(dir, `${created.taskId}.json`)).mode & 0o777).toBe(0o600);
+  });
+
+  it('lists and reads session resources on the 2026-07-28 path, and maps an unknown resource to InvalidParams', async () => {
+    const pipes = serve(
+      serverOptions({
+        sessionResources: {
+          list: async () => [{ uri: 'omc://session/s1', name: 's1' }],
+          read: async (uri) => {
+            if (uri !== 'omc://session/s1') throw new SessionResourceError(`unknown resource: ${uri}`);
+            return 'transcript';
+          },
+        },
+      }),
+    );
+    const client = new ModernClient(pipes);
+    const listed = await client.request('resources/list', { _meta: envelope() });
+    expect(listed.result.resources).toEqual([{ uri: 'omc://session/s1', name: 's1' }]);
+    const read = await client.request('resources/read', { uri: 'omc://session/s1', _meta: envelope() });
+    expect(read.result.contents).toEqual([{ uri: 'omc://session/s1', mimeType: 'text/plain', text: 'transcript' }]);
+    const unknown = await client.request('resources/read', { uri: 'omc://session/none', _meta: envelope() });
+    expect(unknown.error).toMatchObject({ code: -32602 });
   });
 });
