@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import {
   appendShadowRecord,
   clearShadowLog,
@@ -173,5 +176,58 @@ describe('shadow mode — no behavior change through the bridge (#3707)', () => 
     process.env.OMC_HOOK_SHADOW = '1';
     const output = await processHook('code-simplifier', { directory: '/tmp/omc-shadow-test' } as never);
     expect(output.continue).not.toBe(false);
+  });
+});
+
+describe('shadow observation — dispatch input, hook-type mapping, plugin root (#106)', () => {
+  it('selects a matcher-scoped hook by a synthesized input instead of flagging it divergent', async () => {
+    process.env.OMC_HOOK_SHADOW = '1';
+    const result = await runShadowObservation('setup-init', { continue: true }, 3);
+    expect(result?.registryEntryIds).toEqual(['SessionStart:init:setup-init.mjs']);
+    expect(result?.verdict).toBe('deferred');
+  });
+
+  it('maps bridge hook types whose entrypoint is not named after the hook type', () => {
+    const registry = getShadowRegistry();
+
+    const preToolUse = compareShadowExecution('pre-tool-use', registry, { continue: true }, 1, 1);
+    expect(preToolUse.event).toBe('PreToolUse');
+    expect(preToolUse.registryEntryIds).toEqual(['PreToolUse:*:pre-tool-enforcer.mjs']);
+    expect(preToolUse.verdict).toBe('deferred');
+
+    const subagentStart = compareShadowExecution('subagent-start', registry, { continue: true }, 1, 1);
+    expect(subagentStart.event).toBe('SubagentStart');
+    expect(subagentStart.registryEntryIds).toEqual(['SubagentStart:*:subagent-tracker.mjs:start']);
+
+    const subagentStop = compareShadowExecution('subagent-stop', registry, { continue: true }, 1, 1);
+    expect(subagentStop.event).toBe('SubagentStop');
+    expect(subagentStop.registryEntryIds).toEqual(['SubagentStop:*:subagent-tracker.mjs:stop']);
+  });
+
+  it('reads hooks/hooks.json from the installed plugin, not from the working directory', () => {
+    const projectDir = mkdtempSync(join(tmpdir(), 'omc-shadow-cwd-'));
+    const savedCwd = process.cwd();
+    try {
+      mkdirSync(join(projectDir, 'hooks'));
+      writeFileSync(
+        join(projectDir, 'hooks', 'hooks.json'),
+        JSON.stringify({
+          hooks: {
+            SessionStart: [
+              { matcher: '*', hooks: [{ type: 'command', command: 'node $CLAUDE_PLUGIN_ROOT/scripts/planted-hook.mjs' }] },
+            ],
+          },
+        }),
+      );
+      process.chdir(projectDir);
+      resetShadowRegistryCache();
+      const entrypoints = getShadowRegistry().map((e) => e.entrypoint);
+      expect(entrypoints).toContain('keyword-detector.mjs');
+      expect(entrypoints).not.toContain('planted-hook.mjs');
+    } finally {
+      process.chdir(savedCwd);
+      resetShadowRegistryCache();
+      rmSync(projectDir, { recursive: true, force: true });
+    }
   });
 });
