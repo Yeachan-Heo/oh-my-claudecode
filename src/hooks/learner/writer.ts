@@ -99,13 +99,15 @@ ${request.solution}
 `;
 
   // A name without ASCII letters or digits sanitizes to '', which would write '.md'.
+  // Mixed names that share an ASCII fragment (e.g. '인증 v2' and '데이터 v2') still map
+  // to one file name; the second write is refused below and nothing is overwritten.
   const safeSkillName = sanitizeFilename(skillName) || metadata.id;
   const filename = `${safeSkillName}.md`;
   const skillsDir = getSkillsDir(request.targetScope, projectRoot || undefined);
   const filePath = join(skillsDir, filename);
 
   // Check for duplicates
-  if (existsSync(filePath) && false) {
+  if (existsSync(filePath)) {
     return {
       success: false,
       error: `Skill file already exists: ${filename}`,
