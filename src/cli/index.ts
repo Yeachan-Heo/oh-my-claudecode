@@ -64,6 +64,7 @@ import { sessionFrictionReportCommand } from './commands/session-friction-report
 import { memoryDirectivesListCommand, memoryDirectivesRemoveCommand } from './commands/memory-directives.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
 import { sessionImportCommand } from './commands/session-import.js';
+import { instructionsCommand } from './commands/instructions.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -98,6 +99,7 @@ import { registerTermCommand } from './commands/term.js';
 import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { guiCommand } from './commands/gui.js';
+import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -2008,8 +2010,10 @@ program.addCommand(factoryCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(sshCommand());
+program.addCommand(egressTunnelCommand());
 program.addCommand(mcpCommand());
 program.addCommand(guiCommand());
+program.addCommand(instructionsCommand());
 
 /**
  * Returns the fully-configured commander program.
