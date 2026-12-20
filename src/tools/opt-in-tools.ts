@@ -48,6 +48,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
   [TOOL_CATEGORIES.TTS]: 'tts: tts writes speech audio to a file.',
+  [TOOL_CATEGORIES.MEDIA]: 'media: video_generate and music_generate run in the background; read them with status.',
 };
 
 /**

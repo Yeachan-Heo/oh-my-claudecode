@@ -149,10 +149,17 @@ const falAdapter = {
   available(kind, config, env) {
     return falKeyOf(env) !== '' && Boolean(config.models[kind].fal);
   },
-  async start({ kind, prompt, config, env }) {
+  async start({ kind, prompt, options = {}, config, env }) {
     const model = config.models[kind].fal;
     if (!model) throw new Error(`fal has no model for ${kind}: set media.models.${kind}.fal`);
-    const reply = await falRequest(`${config.falBaseUrl}/${model}`, falKeyOf(env), JSON.stringify({ prompt }));
+    // An option the request did not set is left out of the body.
+    const body = JSON.stringify({
+      prompt,
+      duration: options.duration,
+      resolution: options.resolution,
+      aspect_ratio: options.aspectRatio,
+    });
+    const reply = await falRequest(`${config.falBaseUrl}/${model}`, falKeyOf(env), body);
     if (typeof reply.status_url !== 'string' || typeof reply.response_url !== 'string') {
       throw new Error('fal reply has no status_url or response_url');
     }
@@ -182,7 +189,7 @@ const commandAdapter = {
   available(kind, config) {
     return Array.isArray(config.models[kind].command);
   },
-  async start({ kind, prompt, config, env }) {
+  async start({ kind, prompt, options = {}, config, env }) {
     const argv = config.models[kind].command;
     if (!argv) throw new Error(`command has no executable for ${kind}: set media.models.${kind}.command`);
     const [file, ...args] = argv;
@@ -201,7 +208,8 @@ const commandAdapter = {
       handle.exit = { code };
     });
     child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify({ kind, prompt }));
+    const request = Object.keys(options).length > 0 ? { kind, prompt, options } : { kind, prompt };
+    child.stdin.end(JSON.stringify(request));
     return handle;
   },
   async poll(handle) {

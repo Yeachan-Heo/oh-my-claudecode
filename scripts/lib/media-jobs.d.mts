@@ -8,12 +8,20 @@ export interface MediaAttempt {
   error?: string;
 }
 
+/** Options of one request. Each one is passed to the adapter that supports it; an unset one is left out. */
+export interface MediaRequestOptions {
+  duration?: number;
+  resolution?: string;
+  aspectRatio?: string;
+}
+
 export interface MediaJob {
   id: string;
   kind: MediaKind;
   status: MediaJobState;
   requestHash: string;
   prompt: string;
+  options: MediaRequestOptions;
   candidates: string[];
   provider: string | null;
   attempts: MediaAttempt[];
@@ -35,9 +43,15 @@ export function writeJob(omcRoot: string, job: MediaJob): MediaJob;
 export function updateJob(omcRoot: string, id: string, patch: Partial<MediaJob>): MediaJob | null;
 export function createJob(
   omcRoot: string,
-  request: { kind: MediaKind; prompt: string; candidates: string[] },
+  request: { kind: MediaKind; prompt: string; candidates: string[]; options?: MediaRequestOptions },
   now?: number,
 ): MediaJob;
 export function listJobs(omcRoot: string, kind?: MediaKind): MediaJob[];
 export function undeliveredSummary(omcRoot: string, limit?: number): string | null;
-export function findReusableJob(omcRoot: string, kind: MediaKind, prompt: string, now?: number): MediaJob | undefined;
+export function findReusableJob(
+  omcRoot: string,
+  kind: MediaKind,
+  prompt: string,
+  now?: number,
+  options?: MediaRequestOptions,
+): MediaJob | undefined;
