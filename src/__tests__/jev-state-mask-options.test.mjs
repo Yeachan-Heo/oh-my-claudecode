@@ -778,6 +778,66 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('preserves nested command scopes inside skipped expansions', () => {
+    for (const input of [
+      `command \${x:-$(docker login --help >/dev/null)} -p redis-cli -a ${SECRET}`,
+      `bash -c 'command \${x:-$(docker login --help >/dev/null)} -p redis-cli -a ${SECRET}'`,
+      `command $(( $(docker login --help >/dev/null) )) -p redis-cli -a ${SECRET}`,
+      `command $([[ $(docker login --help >/dev/null) ]] && echo x) -p redis-cli -a ${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('consumes the three-character case terminator atomically', () => {
+    for (const input of [
+      `command $(case x in x) :;;& case) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(case x in x) :;;& case) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('balances backtick substitutions inside parameter-valued credentials', () => {
+    const input = `curl -U user:\${x:-${String.fromCharCode(96)}printf }; echo ${SECRET}${String.fromCharCode(96)}} https://example.com/`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('consumes compound redirection operators atomically', () => {
+    for (const input of [
+      `curl $(>|case echo x in; printf https://example.com/) -U user:${SECRET}`,
+      `curl $(>&case echo x in; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(>|case echo x in; printf https://example.com/) -U user:${SECRET}'`,
+      `bash -c 'curl $(&>case echo x in; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('skips arithmetic array subscripts before recognizing heredocs', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(a[1<<2]=4${newline}printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(a[1<<2]=4${newline}printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves case-pattern state after skipped comments', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `command $(case x in${newline}# note${newline}case) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(case x in${newline}# note${newline}case) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves command position after the coproc prefix', () => {
+    for (const input of [
+      `command $(coproc case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(coproc case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps extended-glob groups in case-pattern data mode', () => {
+    for (const input of [
+      `command $(case x in @(case|x)) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -O extglob -c 'command $(case x in @(case|x)) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],
