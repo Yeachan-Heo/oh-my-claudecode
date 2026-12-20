@@ -1582,6 +1582,85 @@ describe('state-tools', () => {
     });
   });
 
+    it('refuses a named pause that seeds plain autopilot state with a runtime run id', async () => {
+      const sessionId = 'pause-seeds-plain';
+      const statePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'autopilot-state.json');
+      const workflowRunId = '11111111-1111-4111-8111-111111111111';
+
+      const missing = await stateWriteTool.handler({ mode: 'autopilot', active: false, state: { workflowRunId }, session_id: sessionId, workingDirectory: TEST_DIR });
+      expect(missing.isError).toBe(true);
+      expect(existsSync(statePath)).toBe(false);
+
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(statePath, JSON.stringify({ active: true, session_id: sessionId, _meta: { sessionId } }));
+      const before = readFileSync(statePath);
+      const digestPause = await stateWriteTool.handler({
+        mode: 'autopilot',
+        active: false,
+        state: { workflowRunId, target_state_sha256: '0'.repeat(64) },
+        session_id: sessionId,
+        workingDirectory: TEST_DIR,
+      });
+      expect(digestPause.isError).toBe(true);
+      expect(readFileSync(statePath)).toEqual(before);
+    });
+
+    it('applies the named pause owner and active checks on the emergency path without a session id', async () => {
+      if (process.platform !== 'linux' || (!existsSync('/usr/bin/flock') && !existsSync('/bin/flock'))) return;
+      const sessionId = 'named-owner-no-session';
+      const statePath = join(TEST_DIR, '.omc', 'state', 'autopilot-state.json');
+      const configDir = mkdtempSync(join(tmpdir(), 'state-tools-claude-'));
+      const transcript = join(configDir, 'projects', `${sessionId}.jsonl`);
+      mkdirSync(dirname(transcript), { recursive: true });
+      writeFileSync(transcript, '');
+      const stat = lstatSync(transcript, { bigint: true });
+      const now = new Date().toISOString();
+      const descriptor = { descriptorVersion: 1, workflowName: 'release-flow', profileVersion: 1, stages: ['ralplan', 'execution'] };
+      const state = {
+        active: true,
+        mode: 'autopilot',
+        prompt: 'owned by a session',
+        phase: 'ralplan',
+        session_id: sessionId,
+        workflowRunId: '22222222-2222-4222-8222-222222222222',
+        workflow: { ...descriptor, profileHash: createHash('sha256').update('{"descriptorVersion":1,"profileVersion":1,"stages":["ralplan","execution"],"workflowName":"release-flow"}').digest('hex') },
+        pipelineTracking: {
+          stages: [{ id: 'ralplan', status: 'active', iterations: 0, startedAt: now }, { id: 'execution', status: 'pending', iterations: 0 }],
+          currentStageIndex: 0,
+          trackingRevision: 0,
+          activationBoundary: {
+            transcriptPath: transcript,
+            transcriptRoot: dirname(transcript),
+            transcriptBasename: `${sessionId}.jsonl`,
+            sessionId,
+            byteOffset: 0,
+            fileIdentity: { device: Number(stat.dev), inode: Number(stat.ino), size: Number(stat.size), mtimeNs: stat.mtimeNs.toString(), ctimeNs: stat.ctimeNs.toString(), contentSha256: createHash('sha256').update(readFileSync(transcript)).digest('hex') },
+          },
+          completionObservations: [],
+        },
+      };
+      mkdirSync(dirname(statePath), { recursive: true });
+      writeFileSync(statePath, JSON.stringify(state));
+      const before = readFileSync(statePath);
+      const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+      try {
+        process.env.CLAUDE_CONFIG_DIR = configDir;
+        process.env.OMC_TEST_FLOCK_AVAILABLE = '0';
+        const result = await stateWriteTool.handler({
+          mode: 'autopilot',
+          active: false,
+          state: { workflowRunId: state.workflowRunId },
+          workingDirectory: TEST_DIR,
+        });
+        expect(result.isError).toBe(true);
+        expect(readFileSync(statePath)).toEqual(before);
+      } finally {
+        if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+        rmSync(configDir, { recursive: true, force: true });
+      }
+    });
+
     it('rejects an incomplete named state without flock and preserves its bytes', async () => {
       const sessionId = 'named-write-no-flock';
       const statePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'autopilot-state.json');
