@@ -1,4 +1,4 @@
-# oh-my-claudecode v5.13.0: run advisor roles
+# oh-my-claudecode v5.24.0: add repo map,
 
 ## Release Notes
 
@@ -6,11 +6,11 @@ Release with **1 new feature** across **1 merged PR**.
 
 ### Highlights
 
-- **feat(ask): run advisor roles read-only by default** (#5578)
+- **feat: add repo map, compaction start notice and agent-quality skill** (#5690)
 
 ### New Features
 
-- **feat(ask): run advisor roles read-only by default** (#5578)
+- **feat: add repo map, compaction start notice and agent-quality skill** (#5690)
 
 ### Stats
 
@@ -23,7 +23,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.13.0
+npm install -g oh-my-claude-sisyphus@5.24.0
 ```
 
 **Claude Code plugin:**
@@ -32,7 +32,7 @@ npm install -g oh-my-claude-sisyphus@5.13.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.12.0...v5.13.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.23.0...v5.24.0
 
 ## Contributors
 

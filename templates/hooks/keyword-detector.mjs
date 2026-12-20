@@ -150,7 +150,7 @@ const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\bin\s+[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx)\b/,
   /\b(?:npm\s+test|npx\s+(?:vitest|jest)|pytest|cargo\s+test|go\s+test|make\s+test)\b/i,
 ];
-const EXECUTION_GATE_KEYWORDS = new Set(['ralph', 'autopilot', 'team']);
+const EXECUTION_GATE_KEYWORDS = new Set(['ralph', 'autopilot', 'team', 'ultragoal']);
 const ralphGateNote = gated =>
   `[RALPLAN GATE] Redirecting ${gated.join(', ')} \u2192 ralplan for scoping.\n` +
   `Tip: add a concrete anchor to run directly next time:\n` +
@@ -159,13 +159,13 @@ const ralphGateNote = gated =>
   `  \u2022 "ralph fix processKeyword"           (symbol name)\n` +
   `Or prefix with \`force:\` / \`!\` to bypass.`;
 
-// Same text as TypeScript removeCodeBlocks: the gate reads file paths and
-// symbols, so the sanitizer that strips them must not run first.
-function removeCodeBlocksForRalphGate(text) {
+// Same text as TypeScript sanitizeForRalplanGate. Fences are dropped, but the
+// inner text of single-backtick spans stays: the gate reads file paths and symbols.
+function sanitizeForRalplanGate(text) {
   return text
     .replace(/```[\s\S]*?```/g, '')
     .replace(/~~~[\s\S]*?~~~/g, '')
-    .replace(/`[^`]+`/g, '');
+    .replace(/`([^`]+)`/g, '$1');
 }
 
 function isUnderspecifiedForRalphGate(text) {
@@ -1559,7 +1559,7 @@ function resolveConflicts(matches) {
   // Team keyword detection removed — team is now explicit-only via /team skill.
 
   // Sort by priority order
-  const priorityOrder = ['cancel','ralph','autopilot','ralplan',
+  const priorityOrder = ['cancel','ralph','ultragoal','autopilot','ralplan',
     'deep-interview','ai-slop-cleaner','tdd','code-review','security-review','deepsearch','analyze'];
   resolved.sort((a, b) => priorityOrder.indexOf(a.name) - priorityOrder.indexOf(b.name));
 
@@ -1975,6 +1975,11 @@ async function main() {
       matches.push({ name: 'autopilot', args: '' });
     }
 
+    // Ultragoal keywords
+    if (hasActionableKeyword(cleanPrompt, /\b(ultragoal)\b/i)) {
+      matches.push({ name: 'ultragoal', args: '' });
+    }
+
     // Team keyword detection removed — team mode is now explicit-only via /team skill.
     // This prevents infinite spawning when Claude workers receive prompts containing "team".
 
@@ -2065,7 +2070,7 @@ async function main() {
     // RALPLAN gate (issue #997): redirect an underspecified ralph prompt to ralplan.
     // Applied before state activation so ralph is never armed on a gated prompt.
     let gateNote = '';
-    const ralphGated = applyRalphRalplanGate(resolved, removeCodeBlocksForRalphGate(prompt), disabledKeywords);
+    const ralphGated = applyRalphRalplanGate(resolved, sanitizeForRalplanGate(prompt), disabledKeywords);
     if (ralphGated) {
       resolved = ralphGated.matches;
       gateNote = `${ralphGated.note}\n\n`;

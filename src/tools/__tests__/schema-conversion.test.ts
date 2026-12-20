@@ -339,7 +339,7 @@ describe('createZodSchema', () => {
 
 describe('zodToJsonSchema - Documented Gaps', () => {
   it('should fall back to string type for unsupported Zod types', () => {
-    // z.any(), z.union() etc. are not explicitly handled
+    // z.any() etc. are not explicitly handled
     // The fallback is { type: 'string' }
     const result = convertSchema({
       // z.any() is not one of the handled types
@@ -355,6 +355,12 @@ describe('zodToJsonSchema - Documented Gaps', () => {
     const result = convertSchema({ data: z.unknown() });
 
     expect(result.properties.data).toEqual({});
+  });
+
+  it('should emit the JSON types of a union of primitives instead of a string fallback', () => {
+    const result = convertSchema({ ref: z.union([z.number().int().min(1), z.string().max(2000)]) });
+
+    expect(result.properties.ref).toEqual({ type: ['integer', 'string'] });
   });
 
   it('should emit an object schema with additionalProperties for z.record()', () => {

@@ -65,12 +65,18 @@ if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
+# Whether a file is a regular, unlinked copy that is byte-identical to its bundled copy.
+is_bundled_copy() {
+  local installed="$1" bundled="$2"
+  [[ -f "$bundled" && -f "$installed" && ! -L "$installed" && ! "$bundled" -ef "$installed" ]] &&
+      cmp -s "$bundled" "$installed"
+}
+
 # Remove a file only when it is byte-identical to its bundled copy. Install skips existing
 # files and some names (agents, hooks, HUD) are generic, so a matching name alone does not prove ownership.
 remove_if_bundled() {
   local installed="$1" bundled="$2"
-  if [[ -f "$bundled" && -f "$installed" && ! -L "$installed" && ! "$bundled" -ef "$installed" ]] &&
-      cmp -s "$bundled" "$installed"; then
+  if is_bundled_copy "$installed" "$bundled"; then
     rm -f "$installed"
   fi
 }
@@ -140,44 +146,22 @@ for bundled in "$SCRIPT_DIR"/../skills/*; do
   remove_skill_copies "$skill" "$bundled"
 done
 
-# Remove hooks: entry points and helpers are removed only when identical to the copies bundled with this package
-# (the installer copies them byte for byte). state-lock.mjs is removed only when it is the generated bridge; legacy files with OMC-specific names are removed by name.
-echo -e "${BLUE}Removing hooks...${NC}"
+# Hook registrations are pruned by name in the settings filter below. An identical known entrypoint is deleted only
+# after that filter, and only when no surviving registration still runs it (see "Removing hooks").
+known_hooks='keyword-detector session-start session-end pre-tool-use post-tool-use post-tool-use-failure persistent-mode code-simplifier stop-continuation workflow-drift-guard'
 hook_names_re='(keyword-detector|silent-auto-update|stop-continuation)[.]sh'
-keep_helpers=false
 if [[ -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
   # Nothing under a shared hooks directory belongs to this uninstall.
   hook_names_re='(?!)'
 else
-  for hook in keyword-detector session-start session-end pre-tool-use post-tool-use post-tool-use-failure persistent-mode code-simplifier stop-continuation workflow-drift-guard; do
+  for hook in $known_hooks; do
     installed_hook="$CLAUDE_CONFIG_DIR/hooks/$hook.mjs"
-    remove_if_bundled "$installed_hook" "$SCRIPT_DIR/../templates/hooks/$hook.mjs"
-    # Prune removed or stale entries, but keep registrations for files and links we preserved.
-    if [[ ! -e "$installed_hook" && ! -L "$installed_hook" ]]; then
+    # Prune removed entrypoints and identical copies. Modified or linked entrypoints keep their registrations.
+    if [[ ! -e "$installed_hook" && ! -L "$installed_hook" ]] ||
+        is_bundled_copy "$installed_hook" "$SCRIPT_DIR/../templates/hooks/$hook.mjs"; then
       hook_names_re+="|$hook[.]mjs"
-    elif [[ -L "$installed_hook" || ! -f "$installed_hook" || ! -r "$installed_hook" ]] ||
-        grep -Eq 'lib/|find-node[.]sh' "$installed_hook"; then
-      # Keep the whole dependency tree, including transitive imports.
-      keep_helpers=true
     fi
   done
-  if [[ "$keep_helpers" == false && ! -L "$CLAUDE_CONFIG_DIR/hooks/lib" ]]; then
-    remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
-    # Must match STANDALONE_HOOK_LIB_FILES in src/installer/index.ts (enforced by tests/scripts/uninstall.test.ts).
-    for name in atomic-write.mjs bounded-git-timeout.mjs cache-occupancy.mjs config-dir.mjs model-routing-override-message.mjs precompact-publisher.mjs precompact-restore.mjs skill-entitlements.mjs state-root.mjs stdin.mjs utf8-bom.mjs windows-search.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs; do
-      remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/$name" "$SCRIPT_DIR/lib/$name"
-    done
-    remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"
-    if is_state_lock_bridge "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"; then
-      rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"
-    else
-      remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs" "$SCRIPT_DIR/lib/state-lock.mjs"
-    fi
-    rmdir "$CLAUDE_CONFIG_DIR/hooks/lib" 2>/dev/null || true
-  fi
-  rm -f "$CLAUDE_CONFIG_DIR/hooks/keyword-detector.sh"
-  rm -f "$CLAUDE_CONFIG_DIR/hooks/stop-continuation.sh"
-  rm -f "$CLAUDE_CONFIG_DIR/hooks/silent-auto-update.sh"
 fi
 
 # Remove version, state, and config files
@@ -275,6 +259,59 @@ else
         echo "  Please manually edit $SETTINGS_FILE and remove the hook entries that run"
         echo "  $CLAUDE_CONFIG_DIR/hooks/<omc-hook>.mjs and the statusLine that runs omc-hud"
     fi
+fi
+
+# Hook entrypoints and helpers are removed after the settings filter, so they are judged by the registrations that survive.
+# True when a settings.json string that survives the filter contains the path. Unknown counts as present, so the file stays.
+settings_mentions() {
+  [[ -f "$SETTINGS_FILE" ]] || return 1
+  # Without jq the surviving registrations cannot be inspected.
+  command -v jq &> /dev/null || return 0
+  local rc=0
+  jq -e --arg name "$1" '[.. | strings | contains($name)] | any' "$SETTINGS_FILE" >/dev/null 2>&1 || rc=$?
+  # Exit 1 is a settled no-match; any other failure (for example unreadable settings) keeps the file.
+  [[ $rc -ne 1 ]]
+}
+
+echo -e "${BLUE}Removing hooks...${NC}"
+if [[ ! -L "$CLAUDE_CONFIG_DIR/hooks" ]]; then
+  # Legacy entrypoints are removed before the helper scan, so the scan does not count them as surviving hooks.
+  rm -f "$CLAUDE_CONFIG_DIR/hooks/keyword-detector.sh"
+  rm -f "$CLAUDE_CONFIG_DIR/hooks/stop-continuation.sh"
+  rm -f "$CLAUDE_CONFIG_DIR/hooks/silent-auto-update.sh"
+  # A copy that a surviving registration still runs stays, with the helpers it loads.
+  for hook in $known_hooks; do
+    installed_hook="$CLAUDE_CONFIG_DIR/hooks/$hook.mjs"
+    if is_bundled_copy "$installed_hook" "$SCRIPT_DIR/../templates/hooks/$hook.mjs" && ! settings_mentions "hooks/$hook.mjs"; then
+      rm -f "$installed_hook"
+    fi
+  done
+
+  # Keep the whole dependency tree while anything that survives needs it: a registered find-node.sh, or a remaining
+  # hook file that loads lib/ or find-node.sh (or is a link or unreadable). A bundled find-node.sh is a helper itself.
+  keep_helpers=false
+  if settings_mentions "hooks/find-node.sh"; then keep_helpers=true; fi
+  for entry in "$CLAUDE_CONFIG_DIR"/hooks/* "$CLAUDE_CONFIG_DIR"/hooks/.[!.]*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    if [[ -d "$entry" && ! -L "$entry" ]] || is_bundled_copy "$entry" "$SCRIPT_DIR/find-node.sh"; then continue; fi
+    if [[ -L "$entry" || ! -f "$entry" || ! -r "$entry" ]] || grep -Eq 'lib/|find-node[.]sh' "$entry"; then
+      keep_helpers=true
+    fi
+  done
+  if [[ "$keep_helpers" == false && ! -L "$CLAUDE_CONFIG_DIR/hooks/lib" ]]; then
+    remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/find-node.sh" "$SCRIPT_DIR/find-node.sh"
+    # Must match STANDALONE_HOOK_LIB_FILES in src/installer/index.ts (enforced by tests/scripts/uninstall.test.ts).
+    for name in atomic-write.mjs bounded-git-timeout.mjs cache-occupancy.mjs config-dir.mjs model-routing-override-message.mjs plan-turn-guard.mjs precompact-publisher.mjs precompact-restore.mjs regular-file.mjs skill-entitlements.mjs state-root.mjs stdin.mjs utf8-bom.mjs windows-search.mjs workflow-profile-runtime.mjs workflow-stage-prompts.mjs; do
+      remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/$name" "$SCRIPT_DIR/lib/$name"
+    done
+    remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/config-dir.sh" "$SCRIPT_DIR/lib/config-dir.sh"
+    if is_state_lock_bridge "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"; then
+      rm -f "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs"
+    else
+      remove_if_bundled "$CLAUDE_CONFIG_DIR/hooks/lib/state-lock.mjs" "$SCRIPT_DIR/lib/state-lock.mjs"
+    fi
+    rmdir "$CLAUDE_CONFIG_DIR/hooks/lib" 2>/dev/null || true
+  fi
 fi
 
 # Check the surviving status command before removing shared HUD helpers.

@@ -22,6 +22,8 @@ const OUTCOME_TAGS: Record<NodeResultOutcome, string> = {
   failed: "fail",
   approved: "approved",
   denied: "denied",
+  answered: "answered",
+  expired: "expired",
   join_resolved: "join",
 };
 

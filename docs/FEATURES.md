@@ -461,7 +461,7 @@ Opt-in task lists of agents: an MCP tool the agent sends its list to, and the `P
 
 ### API
 
-- Tool: `taskListTool` (`task_list`, `src/tools/task-list-tools.ts`). Arguments: `items` (the whole list: `content`, `status` of `pending`, `in_progress` or `completed`, optional `note`), or `advance`, `done` (1-based numbers) or `start` (a 1-based number), as in `update_plan`. The tool checks the shape of the call and confirms it; it stores nothing itself.
+- Tool: `taskListTool` (`task_list`, `src/tools/task-list-tools.ts`). Arguments: `items` (the whole list: `content`, `status` of `pending`, `in_progress` or `completed`, optional `note`), or `advance`, `done` (1-based numbers or the text of a task) or `start` (a 1-based number or the text of a task), as in `update_plan`. The tool checks the shape of the call and confirms it; it stores nothing itself.
 - Registered, when `OMC_TASK_LIST=1` is set as the module or the server loads, in the standalone MCP server, in the in-process server (`omcToolsServer`, `createOmcSession()`) and in the `allCustomTools` aggregate that `omc capabilities` reports. `OMC_DISABLE_TOOLS=task-list` hides it again in the two MCP servers.
 - Storage and hook: `scripts/lib/jev-task-list.mjs` (`recordListCall`, `readList`, `syncList`, `sweep`, `nextList`, `updateShape`, `listPath`), the list is saved by `scripts/post-tool-verifier.mjs` (registered in `hooks/hooks.json`) while `OMC_TASK_LIST=1`. `scripts/jev-task-list-state.mjs` is a second entry point that is not registered (see HOOKS.md), and `scripts/jev-task-list-batch.mjs` logs one row per batch and is not registered either.
 
@@ -498,6 +498,16 @@ A worker that cannot go on with a team task can say so in the first line of its 
 
 - A transition to `completed` reads the marker from `result`; a transition to `failed` reads it from `error`. Each terminal transition replaces the field: a transition whose text has no valid marker clears an `escalation` an earlier transition recorded. Transitions to other statuses leave it unchanged.
 - The marker changes nothing else: the task still ends `completed` or `failed` and the claim is released as before.
+---
+
+## Team Task Claim Lease Length
+
+The claim lease of a team task (granted by claim, by renewal and by recovery adoption, `src/team/state/tasks.ts`, `taskLeaseMs`) defaults to 15 minutes. `OMC_TEAM_TASK_LEASE_MS` sets another length in milliseconds. It is off unless set: without it the lease stays 15 minutes.
+
+- A value that is not a positive number (empty, non-numeric, zero, negative, `Infinity`) falls back to 15 minutes.
+- A larger value is capped at 4 hours (14400000 ms).
+- Read at each claim, renewal and adoption; a lease already written keeps its end time.
+- A lease longer than the renewal interval the worker instructions give (10 minutes) still works: renewal extends it. A lease shorter than that interval is not protected by the instructions, so dead-worker recovery can requeue a live worker before its first renewal.
 ---
 
 ## Provider Session Slots and the Pool Hold

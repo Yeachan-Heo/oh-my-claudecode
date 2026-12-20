@@ -1,0 +1,165 @@
+/* global process */
+// Bash and file-tool guard of an account session (OMC_ACCOUNT_POOL, no OMC_PROVIDER): only the credential rules apply.
+// The configuration comes from OMC_ACCOUNTS_GUARD; the executor rules (launch, stop, git, paths, supervision) do not.
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { createRequire } from 'node:module';
+import { makeTmp } from './_helpers.mjs';
+
+const require = createRequire(import.meta.url);
+const GUARD = join(process.cwd(), 'scripts', 'provider', 'provider-bash-guard.cjs');
+const guard = require('../../../scripts/provider/provider-bash-guard.cjs');
+const settings = require('../../../scripts/provider/lib/settings.cjs');
+const { loadProfile, statePath } = require('../../../scripts/provider/lib/profile.cjs');
+
+const denied = (r) => r?.hookSpecificOutput?.permissionDecision === 'deny';
+const js = JSON.stringify;
+
+describe.skipIf(process.platform === 'win32')('account session guard (credential rules only)', () => {
+  let tmp;
+  let env;
+  let ENV;
+  let accountsDir;
+  let proxyDir;
+  let savedHome;
+  beforeAll(() => {
+    tmp = makeTmp('accounts-guard-');
+    // The `~` and `$HOME` forms are derived from the home directory of the process: the fixture home stands for it.
+    savedHome = process.env.HOME;
+    process.env.HOME = join(tmp.dir, 'home');
+    const keyFile = join(tmp.dir, 'keys', 'main.token');
+    mkdirSync(join(tmp.dir, 'keys'), { recursive: true });
+    writeFileSync(keyFile, 'FAKE-TOKEN-0123456789\n', { mode: 0o600 });
+    const dir = join(tmp.dir, 'profile');
+    mkdirSync(dir, { recursive: true });
+    const providersFile = join(dir, 'providers.jsonc');
+    const doc = {
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: 'https://llm.acme.example/anthropic',
+          accounts: [{ id: 'main', label: 'main', type: 'oauth-token', key: { file: keyFile } }],
+          accountPool: { enabled: true },
+          shimNames: [],
+          stateDir: join(tmp.dir, 'home', '.omc', 'state', 'provider', 'acme'),
+          models: { opus: { id: 'acme-large' }, sonnet: { id: 'acme-large' }, haiku: { id: 'acme-small' }, default: 'sonnet' },
+          modelIdPrefixes: ['acme-'],
+          roles: ['executor'],
+          limits: { maxSessions: 6 },
+          guard: { blockedCommands: ['claude', 'provider-launch'], allowedCommands: ['provider-advisor'], extraProtectedPatterns: ['(^|[^A-Za-z0-9_])\\.acme-keys'] },
+        },
+      },
+    };
+    writeFileSync(providersFile, js(doc), { mode: 0o600 });
+    env = { PATH: process.env.PATH, HOME: join(dir, 'home'), OMC_PROVIDER_PROFILES_FILE: providersFile };
+    const { profile } = loadProfile(env);
+    accountsDir = statePath(profile, env, 'accounts');
+    proxyDir = statePath(profile, env, 'proxy');
+    // The guard configuration of a real account session: the one addAccountsSession writes into the settings copy.
+    const session = settings.addAccountsSession({}, { profile, baseUrl: 'http://127.0.0.1:41007', port: 41007, token: 'test-token', accountsDir, proxyDir, guardPath: GUARD });
+    ENV = {
+      HOME: join(tmp.dir, 'home'),
+      OMC_ACCOUNT_POOL: 'anthropic',
+      OMC_ACCOUNTS_STATE_DIR: accountsDir,
+      OMC_ACCOUNTS_GUARD: session.env.OMC_ACCOUNTS_GUARD,
+    };
+  });
+  afterAll(() => {
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    tmp.cleanup();
+  });
+
+  const bash = (command, env2 = ENV) => guard.guardResponse({ tool_name: 'Bash', tool_input: { command } }, env2);
+
+  it('refuses reading the token files, the profile file, the accounts directory and the environment of processes', () => {
+    const keyFile = join(tmp.dir, 'keys', 'main.token');
+    const yes = [
+      'env', 'printenv', 'printenv ANTHROPIC_CUSTOM_HEADERS', 'echo $ANTHROPIC_CUSTOM_HEADERS', 'export -p', 'cat /proc/self/environ',
+      `cat ${keyFile}`, 'cd keys && cat main.token', `cat ${join(accountsDir, 'state.json')}`, `cat ${join(accountsDir, 'settings', 'session-1.json')}`,
+      `cat ${join(tmp.dir, 'profile', 'providers.jsonc')}`, 'cat ~/.claude/.credentials.json', 'cat ~/.omc/state/provider/acme/accounts/state.json', 'cat $HOME/.omc/state/provider/acme/accounts/state.json',
+    ];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: keyFile } }, ENV))).toBe(true);
+    expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(accountsDir, 'journal.jsonl') } }, ENV))).toBe(true);
+  });
+
+  it('refuses reading the gateway client token of the proxy directory, in the absolute, home and relative forms, from Bash and from the file tools', () => {
+    const clientToken = join(proxyDir, 'client-token');
+    // The token is in the proxy directory, a sibling of the accounts directory, so the accounts-directory rules do not cover it.
+    expect(clientToken.startsWith(accountsDir)).toBe(false);
+    const yes = [
+      `cat ${clientToken}`,
+      'cat ~/.omc/state/provider/acme/proxy/client-token',
+      'cat $HOME/.omc/state/provider/acme/proxy/client-token',
+      'cd ~/.omc/state/provider/acme/proxy && cat client-token',
+      'cd ~/.omc/state/provider/acme && cat accounts/settings/session-1.json',
+    ];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    expect(denied(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: clientToken } }, ENV))).toBe(true);
+  });
+
+  it('refuses env with an option that takes an argument and no command after it: the variables are printed the same way', () => {
+    const yes = ['env -u FOO', 'env -i -u FOO', "bash -c 'env -u FOO'", 'sh -c "env -u FOO"', 'env -u FOO | grep TOKEN'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    expect(denied(bash('env -u FOO node -v'))).toBe(false);
+  });
+
+  it('refuses a search or a read whose path is a directory that holds credential files, its parents included, and lets an unrelated directory through', () => {
+    const home = join(tmp.dir, 'home');
+    const tool = (name, path) => guard.guardResponse({ tool_name: name, tool_input: { path } }, ENV);
+    const yes = [accountsDir, proxyDir, dirname(accountsDir), home, join(home, '.claude'), join(tmp.dir, 'keys'), join(tmp.dir, 'profile')];
+    const passed = yes.flatMap((p) => ['Grep', 'Glob'].filter((name) => !denied(tool(name, p))).map((name) => `${name} ${p}`));
+    expect(passed).toEqual([]);
+    expect(denied(tool('Grep', join(tmp.dir, 'project')))).toBe(false);
+  });
+
+  it('refuses a command longer than the length cap in an account session, with the cap message', () => {
+    const r = bash(`echo ${'a'.repeat(16400)}`);
+    expect(denied(r)).toBe(true);
+    expect(r.hookSpecificOutput.permissionDecisionReason).toMatch(/longer than 16384 characters/);
+  });
+
+  it('lets through the executor rules that do not apply to a session the user runs: launching claude, git push, stopping a process, writes outside the task', () => {
+    const no = ['claude --version', 'provider-launch --help', 'git push origin main', 'git stash', 'kill 4242', 'ls -la', 'npm test', 'echo hello > /tmp/out.txt'];
+    expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+    expect(denied(guard.guardResponse({ tool_name: 'Write', tool_input: { file_path: join(tmp.dir, 'anywhere.txt') } }, ENV))).toBe(false);
+  });
+
+  it('lets through ordinary work whose text holds an environment word or the token prefix: exports that set a value, set -e, commit messages, grep and npm names', () => {
+    const ordinary = [
+      'export PATH=$PATH:./bin',
+      'export FOO=1',
+      'set -euo pipefail',
+      'set -e',
+      'git commit -m "set default timeout"',
+      'git commit -m "set up CI"',
+      'cat src/env.ts',
+      'cat .env',
+      'git add .env.example',
+      'grep -r anthropic src',
+      'npm i @anthropic-ai/sdk',
+      'kubectl set image deploy/web app=img:2',
+      'env NAME=value node -e 1',
+      'cat > run.sh <<\'EOF\'\n#!/usr/bin/env node\nset -e\nEOF',
+    ];
+    expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
+  it('the denial of the credential scope is addressed to the user, not to a lead', () => {
+    const r = bash('printenv');
+    expect(denied(r)).toBe(true);
+    expect(r.hookSpecificOutput.permissionDecisionReason).not.toMatch(/\blead\b/);
+  });
+
+  it('the script does nothing outside a provider or an account session, and judges an account session by its credential rules', () => {
+    const input = js({ tool_name: 'Bash', tool_input: { command: 'printenv' } });
+    const plain = spawnSync(process.execPath, [GUARD], { input, encoding: 'utf8', env: { PATH: process.env.PATH, OMC_ACCOUNTS_GUARD: ENV.OMC_ACCOUNTS_GUARD } });
+    expect(plain.status).toBe(0);
+    expect(plain.stdout).toBe('');
+    const account = spawnSync(process.execPath, [GUARD], { input, encoding: 'utf8', env: { PATH: process.env.PATH, ...ENV } });
+    expect(account.status).toBe(0);
+    expect(JSON.parse(account.stdout).hookSpecificOutput.permissionDecision).toBe('deny');
+  });
+});
