@@ -660,6 +660,8 @@ export async function teamUpdateTask(
         };
       }
 
+      // base_task_id is fixed at creation. A stacked task keeps its base in depends_on, or the base can be claimed late.
+      if (Object.prototype.hasOwnProperty.call(updates, 'base_task_id')) throw new Error('stack_base_immutable');
       const merged: TeamTaskV2 = {
         ...normalizeTask(existing),
         ...updates as Partial<TeamTask>,
@@ -668,6 +670,9 @@ export async function teamUpdateTask(
         created_at: existing.created_at,
         version: Math.max(1, existing.version ?? 1) + 1,
       };
+      if (existing.base_task_id !== undefined && !merged.depends_on?.includes(existing.base_task_id)) {
+        throw new Error('stack_base_not_dependency');
+      }
       validateTaskDependencies(merged, 'invalid_task_dependencies');
       const normalized = normalizeTaskRecord(merged);
 
@@ -743,7 +748,9 @@ export async function teamClaimTask(
     prepareWorktree: () => {
       if (baseOwner === undefined) return undefined;
       if (baseOwner === null) return 'the base task has no owner yet';
-      if (!isStackBaseEnabled()) return 'stacked tasks need OMC_TEAM_STACK_BASE=1';
+      // The claim runs in the worker pane, which does not carry the leader's switch. Creation is the gate.
+      // A worker that owns the base is already on its own base commit (a resumed branch has no omc-team name).
+      if (baseOwner === workerName) return undefined;
       try {
         advanceWorkerWorktreeToBase(teamName, workerName, cwd, baseOwner);
         return undefined;

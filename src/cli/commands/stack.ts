@@ -77,7 +77,12 @@ function collectEvidence(branch: string): { evidence: StackLayerEvidence; child:
   const child = viewPr(branch);
   const parentView = child.baseRefName ? tryViewPr(child.baseRefName) : null;
   const parent: StackParentLayer | null = parentView
-    ? { state: parentView.state, headRefName: parentView.headRefName, headRefOid: parentView.headRefOid }
+    ? {
+      state: parentView.state,
+      headRefName: parentView.headRefName,
+      baseRefName: parentView.baseRefName,
+      headRefOid: parentView.headRefOid,
+    }
     : null;
   const mergeBaseOid = parent ? mergeBaseOf(child.headRefOid, parent.headRefOid) : null;
   return {
@@ -124,7 +129,10 @@ export async function stackCommand(args: string[]): Promise<void> {
   if (!branch) throw new Error('stack: no branch (detached HEAD); pass --branch');
   const { child, evidence } = collectEvidence(branch);
   const lifecycle = deriveStackLifecycle(evidence);
-  const parentHead = evidence.parent?.headRefName ?? child.baseRefName;
+  // A merged parent is already on its base branch: a retarget rebases onto that branch, not onto the merged head.
+  const parentHead = lifecycle.state === 'upstream-merged-retarget'
+    ? evidence.parent?.baseRefName ?? child.baseRefName
+    : evidence.parent?.headRefName ?? child.baseRefName;
 
   console.log(`branch: ${sanitizeStackText(branch)}`);
   console.log(`state: ${lifecycle.state}`);

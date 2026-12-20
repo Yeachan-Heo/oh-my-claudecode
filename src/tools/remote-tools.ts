@@ -271,7 +271,7 @@ async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
   );
 
   if (outcome.badLine !== undefined) {
-    return toolError(`remote_task: the host "${name}" sent a line that is not an event: ${outcome.badLine}`);
+    return toolError(`remote_task: the host "${name}" sent a line that is not an event.${detail(name, outcome.badLine)}`);
   }
   if (logError !== undefined) {
     return toolError(`remote_task stopped the run on "${name}": ${logError}. The events so far are in ${logPath}.`);
@@ -279,7 +279,9 @@ async function remoteTaskHandler(args: unknown): Promise<ToolResult> {
   const { terminal, completion } = seen;
   if (terminal?.event === 'error') {
     const message = typeof terminal.message === 'string' ? detail(name, terminal.message) : '';
-    return toolError(`remote_task failed on "${name}": ${String(terminal.code ?? 'error')}.${message}`);
+    // The code is remote text too: only a plain identifier is shown, anything else becomes 'error'.
+    const code = typeof terminal.code === 'string' && /^[a-z0-9_]{1,64}$/.test(terminal.code) ? terminal.code : 'error';
+    return toolError(`remote_task failed on "${name}": ${code}.${message}`);
   }
   if (terminal?.event === 'settled' && completion !== undefined) {
     const body = capToolText(typeof completion.text === 'string' ? completion.text : '', COMPLETION_CAP_BYTES);

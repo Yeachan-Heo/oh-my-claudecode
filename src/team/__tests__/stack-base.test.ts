@@ -118,31 +118,6 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
   });
 
   describe('claim advances the dependent worktree to the base commit', () => {
-    async function completedBaseWithDependent(): Promise<{
-      base: EnsureWorkerWorktreeResult;
-      dependent: EnsureWorkerWorktreeResult;
-      baseCommit: string;
-    }> {
-      writeTeamConfig(repo, 'named');
-      const base = ensureWorkerWorktree(teamName, 'worker-1', repo, {
-        mode: 'named',
-        requireCleanLeader: false,
-      })!;
-      const dependent = ensureWorkerWorktree(teamName, 'worker-2', repo, {
-        mode: 'named',
-        requireCleanLeader: false,
-      })!;
-      await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
-      const baseClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
-      if (!baseClaim.ok) throw new Error(`base claim failed: ${baseClaim.error}`);
-      const baseCommit = commitFile(base.path, 'base.txt', 'base\n', 'Base work');
-      await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
-      await teamCreateTask(teamName, {
-        subject: 'dependent', description: 'layer two', status: 'pending', depends_on: ['1'], base_task_id: '1',
-      }, repo);
-      return { base, dependent, baseCommit };
-    }
-
     it('checks out the base worker commit when the dependent task is claimed', async () => {
       const { dependent, baseCommit } = await completedBaseWithDependent();
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
@@ -218,6 +193,31 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       expect(claimed).toMatchObject({ ok: false, error: 'stack_base_unavailable' });
     });
   });
+
+  async function completedBaseWithDependent(): Promise<{
+    base: EnsureWorkerWorktreeResult;
+    dependent: EnsureWorkerWorktreeResult;
+    baseCommit: string;
+  }> {
+    writeTeamConfig(repo, 'named');
+    const base = ensureWorkerWorktree(teamName, 'worker-1', repo, {
+      mode: 'named',
+      requireCleanLeader: false,
+    })!;
+    const dependent = ensureWorkerWorktree(teamName, 'worker-2', repo, {
+      mode: 'named',
+      requireCleanLeader: false,
+    })!;
+    await teamCreateTask(teamName, { subject: 'base', description: 'base work', status: 'pending' }, repo);
+    const baseClaim = await teamClaimTask(teamName, '1', 'worker-1', null, repo);
+    if (!baseClaim.ok) throw new Error(`base claim failed: ${baseClaim.error}`);
+    const baseCommit = commitFile(base.path, 'base.txt', 'base\n', 'Base work');
+    await teamTransitionTaskStatus(teamName, '1', 'in_progress', 'completed', baseClaim.claimToken, repo);
+    await teamCreateTask(teamName, {
+      subject: 'dependent', description: 'layer two', status: 'pending', depends_on: ['1'], base_task_id: '1',
+    }, repo);
+    return { base, dependent, baseCommit };
+  }
 
   describe('claim with edge cases of the base worker', () => {
     it('withdraws the claim while the base task has no owner', async () => {

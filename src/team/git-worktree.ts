@@ -655,13 +655,28 @@ export function advanceWorkerWorktreeToBase(
   };
   const wtPath = getWorktreePath(repoRoot, teamName, workerName);
   if (!existsSync(wtPath)) fail(`no worktree for ${workerName}`);
-  // The managed root AGENTS.md overlay is installed in every worker worktree, so it is not worker work.
-  const ignoredRootPaths = readRootAgentsBackup(repoRoot, teamName, workerName) ? ['AGENTS.md'] : [];
-  if (isWorktreeDirtyExcept(wtPath, ignoredRootPaths).dirty) fail(`worktree of ${workerName} has uncommitted changes`);
+  // The managed root AGENTS.md overlay is installed in every worker worktree, so it is not worker work,
+  // unless the worker edited it: the overlay is then the only dirty file and an edit to it must still block.
+  const backup = readRootAgentsBackup(repoRoot, teamName, workerName);
+  if (isWorktreeDirtyExcept(wtPath, backup ? ['AGENTS.md'] : []).dirty) fail(`worktree of ${workerName} has uncommitted changes`);
+  if (backup) {
+    const agentsPath = join(wtPath, 'AGENTS.md');
+    const current = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
+    const partialInstall = backup.hadOriginal && current === (backup.originalContent ?? '');
+    if (current !== undefined && current !== backup.installedContent && !partialInstall) {
+      fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
+    }
+  }
   const baseBranch = getBranchName(teamName, baseWorkerName);
   if (!localBranchExists(repoRoot, baseBranch)) fail(`base branch ${baseBranch} does not exist`);
   if (isAncestorCommit(wtPath, baseBranch, 'HEAD')) return;
   if (!isAncestorCommit(wtPath, 'HEAD', baseBranch)) fail(`HEAD of ${workerName} has diverged from ${baseBranch}`);
+  // A file in the overlay that the base changes would block the fast-forward: restore the original before merging.
+  if (backup && git(repoRoot, ['diff', '--name-only', 'HEAD', baseBranch], wtPath).split('\n').includes('AGENTS.md')) {
+    if (!restoreWorktreeRootAgents(teamName, workerName, repoRoot, wtPath).restored) {
+      fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
+    }
+  }
   git(repoRoot, ['merge', '--ff-only', baseBranch], wtPath);
 }
 

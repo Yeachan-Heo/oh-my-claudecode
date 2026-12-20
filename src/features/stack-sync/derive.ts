@@ -23,6 +23,8 @@ export interface StackChildLayer {
 export interface StackParentLayer {
   state: string;
   headRefName: string;
+  /** The branch the parent PR targets. A merged parent's changes are on it. */
+  baseRefName: string;
   headRefOid: string;
 }
 
@@ -56,7 +58,7 @@ function actionable(state: StackLifecycleState, blockers: string[]): StackLifecy
 
 export function deriveStackLifecycle(evidence: StackLayerEvidence): StackLifecycle {
   const { child, parent, mergeBaseOid, blockers } = evidence;
-  if (child.state !== 'OPEN' || parent === null) {
+  if (child.state !== 'OPEN' || parent === null || (parent.state !== 'OPEN' && parent.state !== 'MERGED')) {
     return { state: 'unknown', actionable: false, blockers: [...blockers] };
   }
   if (!FULL_SHA.test(child.headRefOid) || !FULL_SHA.test(parent.headRefOid)
