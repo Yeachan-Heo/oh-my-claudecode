@@ -2255,11 +2255,12 @@ describe('omc ask opencode, blackbox and openhands', () => {
     try {
       const markerPath = join(wd, 'marker.txt');
       // The fake ignores SIGHUP (the signal a closed terminal sends), so only an explicit kill stops it.
-      const binDir = writeFakeBinary(wd, 'blackbox', ['trap "" HUP', 'sleep 1', `touch "${markerPath}"`]);
-      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir, { OMC_BLACKBOX_TIMEOUT_MS: '500' }));
+      // The minimum timeout is 1000 ms; a shorter value falls back to the 300 s default and the fake would finish.
+      const binDir = writeFakeBinary(wd, 'blackbox', ['trap "" HUP', 'sleep 2', `touch "${markerPath}"`]);
+      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir, { OMC_BLACKBOX_TIMEOUT_MS: '1000' }));
 
       expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain('[ask-blackbox] blackbox timed out after 500ms');
+      expect(result.stderr).toContain('[ask-blackbox] blackbox timed out after 1000ms');
       spawnSync('sleep', ['1.5']);
       expect(existsSync(markerPath)).toBe(false);
     } finally {

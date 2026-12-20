@@ -485,10 +485,10 @@ function assertOpenhandsSettings(): void {
 
 export function resolveValidatedBinaryPath(agentType: CliAgentType): string {
   const contract = getContract(agentType);
-  const binaryPath = resolveCliBinaryPath(contract.binary);
   // Scale-up and the fresh-launch preflight reach openhands here, not through validateCliAvailable.
+  // The settings check runs first: it needs no PATH probe, and a binary in a temp dir is refused by the trust check below.
   if (agentType === 'openhands') assertOpenhandsSettings();
-  return binaryPath;
+  return resolveCliBinaryPath(contract.binary);
 }
 
 export function buildLaunchArgs(agentType: CliAgentType, config: WorkerLaunchConfig): string[] {
