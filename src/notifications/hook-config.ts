@@ -112,10 +112,10 @@ export function mergeHookConfigIntoNotificationConfig(
     }
     for (const [platform, override] of Object.entries(hookEventConfig.platforms || {})) {
       if (typeof override?.enabled !== "boolean") continue;
-      const topLevel = notifConfig[platform as keyof NotificationConfig];
+      // Only platforms configured at top level get an override; credentials stay there.
+      if (!notifConfig[platform as keyof NotificationConfig]) continue;
       const eventLevel = next[platform];
       next[platform] = {
-        ...(topLevel as object),
         ...(eventLevel as object),
         enabled: override.enabled,
       };
