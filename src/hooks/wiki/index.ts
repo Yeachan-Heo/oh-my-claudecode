@@ -37,6 +37,7 @@ export {
   appendLog,
   titleToSlug,
   resolvePageFilename,
+  resolvePageReference,
   resolveStoredLinks,
   parseFrontmatter,
   serializePage,
