@@ -51,9 +51,9 @@ describe('formatMergeConflictForLeader', () => {
       **Leader: choose strategy.** To resolve, run:
 
       \`\`\`sh
-      git checkout omc-team/test-team-leader && git merge --no-ff omc-team/test-team/writer
+      git checkout 'omc-team/test-team-leader' && git merge --no-ff 'omc-team/test-team/writer'
       # resolve conflicts in the files listed above
-      git add src/foo.ts src/bar.ts
+      git add -- 'src/foo.ts' 'src/bar.ts'
       git commit
       \`\`\`
 
@@ -75,12 +75,12 @@ describe('formatMergeConflictForLeader', () => {
 
   it('includes resolution recipe with correct branches', () => {
     const result = formatMergeConflictForLeader(BASE_MERGE_ARGS);
-    expect(result).toContain('git checkout omc-team/test-team-leader && git merge --no-ff omc-team/test-team/writer');
+    expect(result).toContain("git checkout 'omc-team/test-team-leader' && git merge --no-ff 'omc-team/test-team/writer'");
   });
 
   it('includes git add with all conflicting files', () => {
     const result = formatMergeConflictForLeader(BASE_MERGE_ARGS);
-    expect(result).toContain('git add src/foo.ts src/bar.ts');
+    expect(result).toContain("git add -- 'src/foo.ts' 'src/bar.ts'");
   });
 
   it('is pure: same input → same output', () => {
