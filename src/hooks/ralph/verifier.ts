@@ -378,8 +378,9 @@ function extractApprovalAttribute(attributes: string, attributeName: string): st
 function stripInjectedApprovalExamples(text: string): string {
   return text
     .replace(/<ralph-verification>[\s\S]*?<\/ralph-verification>/gi, ' ')
-    // Fenced code blocks: an unclosed fence runs to the end of the text, as in Markdown.
-    .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\1[ \t]*$|(?![\s\S]))/gm, ' ')
+    // Fenced code blocks, as in Markdown: a backtick opener's info string has no backtick, a closer
+    // is at least as long as its opener, and an unclosed fence runs to the end of the text.
+    .replace(/^[ \t]*(?:(`{3,})(?=[^`\n]*$)[^\n]*\n[\s\S]*?(?:^[ \t]*\1`*[ \t]*$|(?![\s\S]))|(~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*\2~*[ \t]*$|(?![\s\S])))/gm, ' ')
     .replace(/`<(?:architect-approved|ralph-approved)\b[\s\S]*?<\/(?:architect-approved|ralph-approved)>`/gi, ' ');
 }
 
@@ -420,9 +421,10 @@ export function detectArchitectApproval(
   return false;
 }
 
-// A failure keyword preceded by a negation or a resolution word within two words
-// ("No issues found", "zero bugs detected", "fixed the bug found") is not a rejection.
-const NEGATION_CONTEXT = String.raw`(?<!\b(?:no|zero|0|none|without|fixed|resolved)\b(?:\s+\S+){0,2}\s+)`;
+// A failure keyword preceded by a negation or a resolution word, with at most two words between
+// them on the same line and sentence ("No issues found", "zero bugs detected", "fixed the bug found"),
+// is not a rejection. A standalone 0 counts; a version such as v1.0 does not.
+const NEGATION_CONTEXT = String.raw`(?<!(?:\b(?:no|zero|none|without|fixed|resolved)\b|(?<![\w.-])0(?![\w-]|\.\d))(?:[^\S\n]+[^\s.;:!?,]+){0,2}[^\S\n]+)`;
 
 /**
  * Rejection wording the detector recognizes. Exported so the transcript
