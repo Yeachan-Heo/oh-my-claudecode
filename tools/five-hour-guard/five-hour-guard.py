@@ -1947,13 +1947,29 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         text = token.strip('\'"')
         if not text:
             return False
-        candidates = []
+        resolved_candidates = []
         for resolved in token_literal_candidates(text):
+            if '{' in resolved:
+                try:
+                    resolved_candidates.extend(brace_variants(resolved))
+                except ScanIncomplete:
+                    resolved_candidates.append(resolved)
+            else:
+                resolved_candidates.append(resolved)
+        candidates = []
+        for resolved in resolved_candidates:
             candidates.append(resolved)
             if os.path.dirname(resolved):
                 for directory in cwd_dirs:
                     candidates.append(os.path.join(directory, resolved))
         for candidate in candidates:
+            if '/' in candidate or '\\' in candidate:
+                for path in output_paths:
+                    try:
+                        if same_file(candidate, path):
+                            return True
+                    except (OSError, ValueError):
+                        pass
             for path in output_paths:
                 try:
                     normalized = os.path.normcase(os.path.normpath(msys_drive(candidate)))
