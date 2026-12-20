@@ -8,12 +8,12 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -474,4 +474,60 @@ describe.runIf(Boolean(process.env.CHROME_PATH))('live browser (CHROME_PATH set)
       await first.close();
     }
   }, 180_000);
+});
+
+describe('launcher files work without node_modules', () => {
+  let plain: string;
+
+  beforeAll(() => {
+    // A copy of scripts/ outside the repo: no node_modules directory is on its resolution path.
+    plain = mkdtempSync(join(tmpdir(), 'omc-browser-plain-'));
+    cpSync(join(REPO, 'scripts'), join(plain, 'scripts'), { recursive: true });
+  });
+
+  afterAll(() => {
+    rmSync(plain, { recursive: true, force: true });
+  });
+
+  it('the launcher loads and reports its usage line', () => {
+    const result = spawnSync(process.execPath, [join(plain, 'scripts', 'browser-mcp.mjs')], {
+      cwd: plain,
+      encoding: 'utf8',
+    });
+    expect(result.stderr).toContain('usage: browser-mcp.mjs');
+    expect(result.stderr).not.toContain('ERR_MODULE_NOT_FOUND');
+  });
+
+  it('a missing ws module rejects the dialog guard start instead of failing the module load', () => {
+    const guardUrl = pathToFileURL(join(plain, 'scripts', 'lib', 'browser-dialog-guard.mjs')).href;
+    const script = `const { startDialogGuard } = await import(${JSON.stringify(guardUrl)});
+startDialogGuard({ wsUrl: 'ws://127.0.0.1:9/devtools/browser/x' }).then(
+  () => console.log('attached'),
+  (error) => console.log(error.code),
+);`;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: plain,
+      encoding: 'utf8',
+    });
+    expect(result.stdout.trim()).toBe('ERR_MODULE_NOT_FOUND');
+  });
+
+  it('reads omc.jsonc with comments, trailing commas and comment-like text inside strings', () => {
+    const profiles = loadBrowserProfiles(`// header
+{
+  /* block comment */
+  "browser": {
+    "profiles": {
+      "work": {
+        "headless": false, // comment, with a comma
+        "allowedOrigins": ["https://example.com//a,]"],
+      },
+    },
+  },
+}`);
+    expect(profiles.get('work')).toMatchObject({
+      headless: false,
+      allowedOrigins: ['https://example.com//a,]'],
+    });
+  });
 });
