@@ -229,7 +229,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     for (let k = index - 1; k >= 0 && command[k] === '\\'; k--) count++;
     return count % 2 === 1;
   };
-  const joinedOpener = (start) => {
+  const skipContinuations = (start) => {
     let j = start;
     while (j < command.length && command[j] === escapeChar) {
       const next = command[j + 1];
@@ -241,6 +241,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         break;
       }
     }
+    return j;
+  };
+  const joinedOpener = (start) => {
+    const j = skipContinuations(start);
     return command[j] === '(' || command[j] === '{' ? { ch: command[j], index: j } : null;
   };
   for (let i = 0; i < command.length; i++) {
@@ -278,9 +282,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         out += command[++i];
         continue;
       }
-      if (ch === '$' && shell === 'Bash' && command[i + 1] === "'") {
+      if (ch === '$' && shell === 'Bash' && command[skipContinuations(i + 1)] === "'") {
         out += "'";
-        i++;
+        i = skipContinuations(i + 1);
         top.globQuote = 'ansi';
       } else if (ch === "'") {
         top.globQuote = 'single';
@@ -299,11 +303,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       continue;
     }
     if (top.quote === 'regex') {
+      const regexParens = top.regexParenDepth ?? 0;
       const regexBoundary = !top.regexQuote && !top.regexBracket && (
-        (ch === ']' && command[i + 1] === ']')
-        || (ch === '&' && command[i + 1] === '&')
-        || (ch === '|' && command[i + 1] === '|')
-        || (ch === ')' && (top.regexParenDepth ?? 0) === 0 && (top.conditionalGroups ?? 0) > 0)
+        ((ch === ']' && command[i + 1] === ']')
+          || (ch === '&' && command[i + 1] === '&')
+          || (ch === '|' && command[i + 1] === '|')) && regexParens === 0
+        || (ch === ')' && regexParens === 0 && (top.conditionalGroups ?? 0) > 0)
       );
       if (regexBoundary) {
         out += trimRegexPadding(top.buf ?? '');
@@ -335,10 +340,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         }
       } else if (ch === '\\' && i + 1 < command.length) {
         top.buf += ch + command[++i];
-      } else if (ch === '$' && command[i + 1] === "'") {
+      } else if (ch === '$' && command[skipContinuations(i + 1)] === "'") {
         top.regexQuote = 'ansi';
         top.buf += "$'";
-        i++;
+        i = skipContinuations(i + 1);
       } else if (ch === '[') {
         if (!top.regexBracket) {
           top.regexBracket = 1;
@@ -482,9 +487,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         } else {
           out += command[++i];
         }
-      } else if (ch === '$' && command[i + 1] === "'" && escapeChar === '\\') {
+      } else if (ch === '$' && escapeChar === '\\' && command[skipContinuations(i + 1)] === "'") {
         out += "'";
-        i++;
+        i = skipContinuations(i + 1);
         top.paramQuote = 'ansi';
       } else if (ch === "'") {
         top.paramQuote = 'single';
@@ -628,6 +633,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       i = end === -1 ? command.length : end - 1;
     } else if (ch === '$') {
       const opener = joinedOpener(i + 1);
+      const nextIndex = skipContinuations(i + 1);
       if (opener?.ch === '{') {
         flushSpace();
         out += '${';
@@ -640,11 +646,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         i = opener.index;
         stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false });
         wordStart = true;
-      } else if (command[i + 1] === "'" && escapeChar === '\\') {
+      } else if (command[nextIndex] === "'" && escapeChar === '\\') {
         flushSpace();
         stack.push({ quote: 'ansi', paren: false });
         out += "$'";
-        i++;
+        i = nextIndex;
         wordStart = false;
       } else {
         flushSpace();

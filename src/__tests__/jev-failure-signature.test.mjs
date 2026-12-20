@@ -273,6 +273,12 @@ describe('errorSeriesKey', () => {
     const groupedRegexData = "[[ ( 'a  b' =~ (a  b) ) && -f /__omc_missing__ ]]";
     expect(exit(groupedRegexData)).not.toBe(exit(groupedRegexData.replace('(a  b)', '(a b)')));
     expect(exit(groupedRegexData)).toBe(exit(groupedRegexData.replace(') && -f', ')   &&   -f')));
+    const groupedAndRegex = String.raw`echo banner; [[ 'a&&  b' =~ (a&&  b) ]] && echo matched; false`;
+    expect(exit(groupedAndRegex)).not.toBe(exit(groupedAndRegex.replace('(a&&  b)', '(a&& b)')));
+    expect(exit(groupedAndRegex)).toBe(exit(groupedAndRegex.replace(']] && echo', ']]   &&   echo')));
+    const groupedOrRegex = String.raw`echo banner; [[ 'a||  b' =~ (a||  b) ]] && echo matched; false`;
+    expect(exit(groupedOrRegex)).not.toBe(exit(groupedOrRegex.replace('(a||  b)', '(a|| b)')));
+    expect(exit(groupedOrRegex)).toBe(exit(groupedOrRegex.replace(']] && echo', ']]   &&   echo')));
     // A literal dollar before a non-newline escape keeps its context and quoted data.
     const literalDollarEscape = String.raw`echo $\x'a  b'; test -f /__omc_missing__`;
     expect(exit(literalDollarEscape)).not.toBe(exit(literalDollarEscape.replace('a  b', 'a b')));
@@ -281,6 +287,9 @@ describe('errorSeriesKey', () => {
     const escapedBacktick = 'x=`printf "%s" "\\`printf "/__omc_missing__a  b"\\`"`; test -f "$x"';
     expect(exit(escapedBacktick)).not.toBe(exit(escapedBacktick.replace('a  b', 'a b')));
     expect(exit(escapedBacktick)).toBe(exit(escapedBacktick.replace('; test -f', ';   test   -f')));
+    const joinedAnsiQuote = "x=$\\\n'can\\'t  stop'; test -f \"$x\"";
+    expect(exit(joinedAnsiQuote)).not.toBe(exit(joinedAnsiQuote.replace('t  stop', 't stop')));
+    expect(exit(joinedAnsiQuote)).toBe(exit(joinedAnsiQuote.replace('; test -f', ';   test   -f')));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
@@ -407,6 +416,13 @@ describe('errorSeriesKey', () => {
     expect(exit(escapedQuotedParam)).toBe(exit(escapedQuotedParam.replace('; test', ';   test')));
     const paramContinuation = `v=; x="\${v:-"a\\\nb"}"; false`;
     expect(exit(paramContinuation)).toBe(exit('v=; x="${v:-"ab"}"; false'));
+    const unquotedParamContinuation = `v=; x=\${v:-a\\\nb}; test -f "$x"`;
+    const unquotedParamJoined = 'v=; x=${v:-ab}; test -f "$x"';
+    expect(exit(unquotedParamContinuation)).toBe(exit(unquotedParamJoined));
+    const unquotedParamContinuationSpaced = `v=; x=\${v:-a\\\nb  c}; test -f "$x"`;
+    const unquotedParamJoinedSpaced = 'v=; x=${v:-ab  c}; test -f "$x"';
+    expect(exit(unquotedParamContinuationSpaced)).toBe(exit(unquotedParamJoinedSpaced));
+    expect(exit(unquotedParamJoinedSpaced)).not.toBe(exit('v=; x=${v:-ab c}; test -f "$x"'));
     // Escaped quotes and braces inside the operand are retained, including at EOF.
     expect(exit("echo ${v:-\\'}; test -f /missing")).toBe(exit("echo ${v:-\\'}; test  -f /missing"));
     expect(exit('echo ${v:-\\}}; test -f /missing')).toBe(exit('echo ${v:-\\}}; test  -f /missing'));
