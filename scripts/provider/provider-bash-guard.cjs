@@ -377,6 +377,7 @@ const TEAM_API_CHANNEL = new RegExp(`^(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge
 const TEAM_API_PREFIX = /^(?:omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api(?![\w-])/;
 const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel (omc team api) but is not exactly its form, so the guard reads it as any other command and refuses a word that an expansion or a glob builds ($, backtick, * ? [ {, ~ inside the word); omc team api takes the JSON only as the word behind --input, not as a file; instead put the JSON in single quotes (omc team api <verb> --input '{"team_name":"t",...}' [--json], one verb of: ${TEAM_API_VERBS.join(', ')}) and run no other command in the same instruction; the JSON in double quotes passes only without $ and backtick`;
 const GLUE = '\x1f'; // the byte the whitespace of a quoted span becomes, so the span stays one word
+const EMPTY_QUOTE = '\x1e'; // an empty quoted argument: kept as a word so argv positions stay aligned
 const keepWord = (span) => (/\s/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? span.replace(/\s/g, GLUE) : span);
 // ---- tmux: a text rule, no reading of shell syntax ----
 // The text the shell hands to the programs (no quotes, no backslashes, no line continuations, ANSI C decoded), in any letter case: when it holds `tmux` (or one of the verbs kill-server, kill-session and
@@ -703,8 +704,9 @@ function inExtraPaths(path, config, home = homedir()) {
 // is given) are not filesystem paths, so a long substitution script is not passed to the fail-closed path resolver.
 const SED_LONG_OPTIONS = ['binary', 'debug', 'expression', 'file', 'follow-symlinks', 'help', 'in-place', 'line-length', 'null-data', 'posix', 'quiet', 'regexp-extended', 'sandbox', 'separate', 'silent', 'unbuffered', 'version', 'zero-terminated'];
 function sedPathOperands(args) {
-  const operands = [];
-  let hasScript = false;
+  const positionals = [];
+  const filePaths = [];
+  let hasScriptOption = false;
   let afterOptions = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -714,28 +716,29 @@ function sedPathOperands(args) {
       const raw = arg.slice(2, eq < 0 ? undefined : eq);
       const matches = SED_LONG_OPTIONS.filter((option) => option.startsWith(raw));
       const option = raw && matches.length === 1 ? matches[0] : raw; // GNU getopt_long accepts a unique abbreviation
-      if (option === 'expression') { hasScript = true; if (eq < 0 && i + 1 < args.length) i++; continue; }
-      if (option === 'file') { hasScript = true; if (eq >= 0) operands.push(arg.slice(eq + 1)); else if (i + 1 < args.length) operands.push(args[++i]); continue; }
+      if (option === 'expression') { hasScriptOption = true; if (eq < 0 && i + 1 < args.length) i++; continue; }
+      if (option === 'file') { hasScriptOption = true; if (eq >= 0) filePaths.push(arg.slice(eq + 1)); else if (i + 1 < args.length) filePaths.push(args[++i]); continue; }
+      if (option === 'line-length' && eq < 0 && i + 1 < args.length) i++;
       continue;
     }
     if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
       for (let j = 1; j < arg.length; j++) {
         const ch = arg[j];
-        if (ch === 'e') { hasScript = true; if (j + 1 === arg.length && i + 1 < args.length) i++; break; }
-        if (ch === 'f') { hasScript = true; if (j + 1 < arg.length) operands.push(arg.slice(j + 1)); else if (i + 1 < args.length) operands.push(args[++i]); break; }
+        if (ch === 'e') { hasScriptOption = true; if (j + 1 === arg.length && i + 1 < args.length) i++; break; }
+        if (ch === 'f') { hasScriptOption = true; if (j + 1 < arg.length) filePaths.push(arg.slice(j + 1)); else if (i + 1 < args.length) filePaths.push(args[++i]); break; }
         if (ch === 'i') break; // an optional suffix attached to -i is not an option
       }
       continue;
     }
-    if (!hasScript) { hasScript = true; continue; } // the script text when no -e/-f was given
-    operands.push(arg);
+    positionals.push(arg);
   }
-  return operands;
+  // With any -e/-f option the positional operands are files (GNU sed permutes options); otherwise the first positional is the script.
+  return [...filePaths, ...(hasScriptOption ? positionals : positionals.slice(1))];
 }
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 function bashWritesSupervision(command, config = guardConfig()) {
-  const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q) => keepWord(q)).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
+  const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q) => (q.length === 2 ? EMPTY_QUOTE : keepWord(q))).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
   const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {

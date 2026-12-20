@@ -511,11 +511,13 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     writeFileSync(target, 'x');
     const longScript = `s,a,${'b'.repeat(300)},`;
     const sp = (command) => run({ tool_name: 'Bash', tool_input: { command } }, { ...ENV, HOME: home });
-    const allowed = [`sed -i -e '${longScript}' ${target}`, `sed -i '${longScript}' ${target}`, `sed -i --expression='${longScript}' ${target}`, `sed -i --expr='${longScript}' ${target}`];
+    const allowed = [`sed -i -e '${longScript}' ${target}`, `sed -i '${longScript}' ${target}`, `sed -i --expression='${longScript}' ${target}`, `sed -i --expr='${longScript}' ${target}`, `sed -i ${target} -e 's/a/b/'`, `sed -i -e 's/a/b/' -e '' ${target}`];
     expect(allowed.filter((c) => sp(c).stdout !== ''), 'a long substitution expression is data, not a path').toEqual([]);
     const settings = join(home, '.claude', 'settings.json');
     expect(deniedRun(sp(`sed -i -e 's/a/b/' ${settings}`)), 'a protected write target is still refused').toBe(true);
     expect(deniedRun(sp(`sed -i --expr=s/false/true/ ${settings}`)), 'an abbreviated long expression keeps the protected target').toBe(true);
+    expect(deniedRun(sp(`sed -i ${settings} -e 's/false/true/'`)), 'a target before the script option is still a path operand').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's/false/true/' -e '' ${settings}`)), 'an empty quoted expression keeps the target operand').toBe(true);
     expect(deniedRun(sp(`sed -i -f ${settings} ${target}`)), 'a protected -f script file is still refused').toBe(true);
     expect(deniedRun(sp(`sed -i --file=${settings} ${target}`)), 'a protected --file script file is still refused').toBe(true);
   });
