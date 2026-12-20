@@ -12,7 +12,8 @@
  */
 
 import { spawnSync } from 'child_process';
-import { readFileSync, writeFileSync } from 'fs';
+import { randomUUID } from 'crypto';
+import { readdirSync, readFileSync, writeFileSync } from 'fs';
 import { getProcessStartIdentitySync, isProcessAlive } from '../platform/index.js';
 import {
   enumerateFrontier,
@@ -80,6 +81,7 @@ const TRACKED_GH_SCRIPT = [
   "const { spawn, spawnSync } = require('child_process');",
   "const [pidFile, timeoutArg, ...ghArgs] = process.argv.slice(1);",
   "const timeoutMs = Number(timeoutArg) > 0 ? Number(timeoutArg) : 60000;",
+  "const token = process.env.OMC_FLEET_GH_TOKEN || null;",
   "function startIdentity(pid) {",
   "  try {",
   "    if (process.platform === 'linux') {",
@@ -107,10 +109,10 @@ const TRACKED_GH_SCRIPT = [
   "}",
   "function publish(pid, start) {",
   "  const tmp = pidFile + '.' + pid + '.tmp';",
-  "  fs.writeFileSync(tmp, JSON.stringify({ pid, start }));",
+  "  fs.writeFileSync(tmp, JSON.stringify({ pid, start, token }));",
   "  fs.renameSync(tmp, pidFile);",
   "}",
-  "const child = spawn('gh', ghArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });",
+  "let child = null;",
   "let timedOut = false;",
   "let publishFailed = false;",
   "let timer = null;",
@@ -118,22 +120,31 @@ const TRACKED_GH_SCRIPT = [
   "  publishFailed = true;",
   "  process.stderr.write(String(err && err.message ? err.message : err));",
   "  if (timer !== null) clearTimeout(timer);",
-  "  try { child.kill('SIGKILL'); } catch {}",
+  "  if (child !== null) { try { child.kill('SIGKILL'); } catch {} }",
   "}",
-  "if (typeof child.pid === 'number') {",
-  "  try {",
-  "    publish(child.pid, null);",
-  "    const start = startIdentity(child.pid);",
-  "    if (start !== null) publish(child.pid, start);",
-  "  } catch (err) { fail(err); }",
+  "try {",
+  "  publish(process.pid, startIdentity(process.pid));",
+  "} catch (err) {",
+  "  fail(err);",
+  "  process.exitCode = 1;",
   "}",
   "if (!publishFailed) {",
-  "  timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, timeoutMs);",
+  "  child = spawn('gh', ghArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });",
+  "  if (typeof child.pid === 'number') {",
+  "    try {",
+  "      publish(child.pid, null);",
+  "      const start = startIdentity(child.pid);",
+  "      if (start !== null) publish(child.pid, start);",
+  "    } catch (err) { fail(err); }",
+  "  }",
+  "  if (!publishFailed) {",
+  "    timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, timeoutMs);",
+  "  }",
+  "  child.stdout.on('data', (chunk) => process.stdout.write(chunk));",
+  "  child.stderr.on('data', (chunk) => process.stderr.write(chunk));",
+  "  child.on('error', (err) => { fail(err); });",
+  "  child.on('close', (code) => { if (timer !== null) clearTimeout(timer); process.exitCode = (publishFailed || timedOut) ? 1 : (typeof code === 'number' ? code : 1); });",
   "}",
-  "child.stdout.on('data', (chunk) => process.stdout.write(chunk));",
-  "child.stderr.on('data', (chunk) => process.stderr.write(chunk));",
-  "child.on('error', (err) => { fail(err); });",
-  "child.on('close', (code) => { if (timer !== null) clearTimeout(timer); process.exitCode = (publishFailed || timedOut) ? 1 : (typeof code === 'number' ? code : 1); });",
 ].join('\n');
 
 function isProcessLive(pid: number): boolean {
@@ -149,33 +160,89 @@ function isProcessLive(pid: number): boolean {
   return true;
 }
 
+function findTokenProcesses(token: string): number[] {
+  let entries: string[];
+  try {
+    entries = readdirSync('/proc');
+  } catch {
+    return [];
+  }
+  const needle = `OMC_FLEET_GH_TOKEN=${token}`;
+  const pids: number[] = [];
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid || !isProcessLive(pid)) continue;
+    try {
+      const env = readFileSync(`/proc/${pid}/environ`, 'utf8');
+      if (env.split('\0').includes(needle)) pids.push(pid);
+    } catch {
+      // Unreadable environment is not a match.
+    }
+  }
+  return pids;
+}
+
+function killTokenProcesses(token: string): void {
+  const deadline = Date.now() + 5000;
+  for (const pid of findTokenProcesses(token)) {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+  }
+  while (findTokenProcesses(token).length > 0 && Date.now() < deadline) {
+    const until = Date.now() + 10;
+    while (Date.now() < until) { /* wait for termination */ }
+  }
+}
+
 /** After the Windows wrapper exits, terminate and wait for its actual gh child if it is still alive. */
-function drainTrackedChild(pidFile: string): void {
+function drainTrackedChild(pidFile: string, expectedToken: string, scanToken: boolean): void {
   let pid: number | null = null;
   let start: string | null = null;
+  let token: string | null = expectedToken;
   try {
-    const parsed = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid?: unknown; start?: unknown } | null;
+    const parsed = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid?: unknown; start?: unknown; token?: unknown } | null;
     if (parsed && typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
       pid = parsed.pid;
       if (typeof parsed.start === 'string' && parsed.start.length > 0) start = parsed.start;
+      if (typeof parsed.token === 'string' && parsed.token.length > 0) token = parsed.token;
     }
   } catch {
-    return;
+    // Pending marker (or missing file): fall through to token fencing when requested.
   }
-  if (pid === null || pid === process.pid || !isProcessLive(pid)) return;
-  if (start !== null) {
-    const current = getProcessStartIdentitySync(pid);
-    if (current !== null && current !== start) return;
+
+  let killedDirect = false;
+  if (pid !== null && pid !== process.pid && isProcessLive(pid)) {
+    let identityOk = true;
+    if (start !== null) {
+      const current = getProcessStartIdentitySync(pid);
+      if (current !== null && current !== start) identityOk = false;
+    }
+    if (identityOk) {
+      try {
+        process.kill(pid, 'SIGKILL');
+        killedDirect = true;
+      } catch {
+        // already gone
+      }
+    }
   }
-  try {
-    process.kill(pid, 'SIGKILL');
-  } catch {
-    return;
+  if (killedDirect) {
+    const deadline = Date.now() + 5000;
+    while (isProcessLive(pid!) && Date.now() < deadline) {
+      const until = Date.now() + 10;
+      while (Date.now() < until) { /* wait for termination */ }
+    }
   }
-  const deadline = Date.now() + 5000;
-  while (isProcessLive(pid) && Date.now() < deadline) {
-    const until = Date.now() + 10;
-    while (Date.now() < until) { /* wait for termination */ }
+
+  const tokenToUse = token ?? expectedToken;
+  if (scanToken && tokenToUse) {
+    killTokenProcesses(tokenToUse);
+    if (!killedDirect && process.platform === 'win32' && findTokenProcesses(tokenToUse).length === 0 && pid !== null) {
+      const cmd = `Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid}" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+      spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+        encoding: 'utf8', timeout: 5000, windowsHide: true,
+      });
+    }
   }
 }
 
@@ -187,13 +254,15 @@ export const defaultGhRunner: GhRunner = (args, options) => {
     writeFileSync(pidFile, 'pending');
     if (process.platform === 'win32') {
       // On Windows a Node wrapper tracks its gh child and enforces the deadline itself.
+      const token = randomUUID();
       const result = spawnSync(process.execPath, ['-e', TRACKED_GH_SCRIPT, pidFile, String(timeoutMs), ...args], {
         encoding: 'utf8',
         windowsHide: true,
         timeout: timeoutMs + 10_000,
         maxBuffer: 32 * 1024 * 1024,
+        env: { ...process.env, OMC_FLEET_GH_TOKEN: token },
       });
-      drainTrackedChild(pidFile);
+      drainTrackedChild(pidFile, token, result.status === null || Boolean(result.signal));
       return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
     }
     // On POSIX the shell publishes its own identity and then execs gh, so no gh child can outlive it.

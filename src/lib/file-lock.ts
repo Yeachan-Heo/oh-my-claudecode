@@ -16,6 +16,7 @@ import {
   unlinkSync,
   writeSync,
   readFileSync,
+  readdirSync,
   statSync,
   constants as fsConstants,
 } from "fs";
@@ -77,6 +78,28 @@ function isLiveProcess(pid: number): boolean {
   return true;
 }
 
+function hasLiveProcessWithToken(token: string): boolean {
+  let entries: string[];
+  try {
+    entries = readdirSync('/proc');
+  } catch {
+    return false;
+  }
+  const needle = `OMC_FLEET_GH_TOKEN=${token}`;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === process.pid || !isLiveProcess(pid)) continue;
+    try {
+      const env = readFileSync(`/proc/${pid}/environ`, "utf-8");
+      if (env.split('\0').includes(needle)) return true;
+    } catch {
+      // Unreadable environment is not a match.
+    }
+  }
+  return false;
+}
+
 function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs: number): boolean {
   if (!pidFiles) return false;
   for (const pidFile of pidFiles) {
@@ -84,22 +107,27 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
       const raw = readFileSync(pidFile, "utf-8").trim();
       let pid: number | null = null;
       let start: string | null = null;
+      let token: string | null = null;
       try {
-        const parsed = JSON.parse(raw) as { pid?: unknown; start?: unknown } | null;
+        const parsed = JSON.parse(raw) as { pid?: unknown; start?: unknown; token?: unknown } | null;
         if (parsed && typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
           pid = parsed.pid;
           if (typeof parsed.start === "string" && parsed.start.length > 0) start = parsed.start;
+          if (typeof parsed.token === "string" && parsed.token.length > 0) token = parsed.token;
         }
       } catch {
         // Non-JSON payloads are treated as in-flight markers below.
       }
       if (pid !== null) {
-        if (!isLiveProcess(pid)) continue;
-        if (start === null) return true;
-        const current = getProcessStartIdentitySync(pid);
-        if (current === null || current === start) return true;
+        if (isLiveProcess(pid)) {
+          if (start === null) return true;
+          const current = getProcessStartIdentitySync(pid);
+          if (current === null || current === start) return true;
+        }
+        if (token !== null && hasLiveProcessWithToken(token)) return true;
         continue;
       }
+      if (token !== null && hasLiveProcessWithToken(token)) return true;
       const ageMs = Date.now() - statSync(pidFile).mtimeMs;
       if (ageMs < incompleteGraceMs) return true;
     } catch {

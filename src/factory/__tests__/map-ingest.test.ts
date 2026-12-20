@@ -179,6 +179,42 @@ describe('defaultGhRunner tracking', () => {
     }
   });
 
+  it.skipIf(process.platform !== 'linux')('Windows wrapper aborts without running gh when sidecar publication fails, then retries', () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-win-publish-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const executed = join(root, 'gh-ran');
+    const script = join(bin, 'gh');
+    writeFileSync(script, `#!/bin/sh\necho ran > '${executed}'\nprintf ok\n`);
+    chmodSync(script, 0o755);
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    try {
+      process.env.OMC_FLEET_GH_PID_FILE = join(root, 'p'.repeat(255));
+      const failed = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(failed.status).not.toBe(0);
+      expect(existsSync(executed)).toBe(false);
+
+      const pidFile = join(root, 'gh.pid');
+      process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+      const ok = defaultGhRunner(['--version'], { timeoutMs: 2000 });
+      expect(ok).toMatchObject({ status: 0, stdout: 'ok' });
+      expect(existsSync(executed)).toBe(true);
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number };
+      expect(Number.isInteger(recorded.pid)).toBe(true);
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform === 'win32')('returns the failure status and stderr from a tracked gh', () => {
     const root = mkdtempSync(join(tmpdir(), 'gh-tracked-fail-'));
     const bin = join(root, 'bin');

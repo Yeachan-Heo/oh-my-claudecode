@@ -181,7 +181,36 @@ describe('file-lock', () => {
       }
     });
 
-    it('should honor fresh and expired pending child markers', () => {
+    it.skipIf(process.platform !== 'linux')('should keep a lock held while a sidecar token process is alive', async () => {
+      const token = `tok-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        env: { ...process.env, OMC_FLEET_GH_TOKEN: token },
+        stdio: 'ignore',
+      });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: 999999999, start: 'dead', token }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+
+        child.kill('SIGKILL');
+        await new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) resolve();
+          else child.once('exit', () => resolve());
+        });
+        const handle = acquireFileLockSync(lockPath, opts);
+        expect(handle).not.toBeNull();
+        releaseFileLockSync(handle!);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+    });
+
+    it('should honor fresh and expired pending marker child markers', () => {
       const lockPath = join(testDir, 'test.lock');
       const childPidFile = join(testDir, 'test.lock.child');
       const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
