@@ -64,6 +64,46 @@ describe('omc km', () => {
     expect(existsSync(join(subdir, '.omc'))).toBe(false);
   });
 
+  it('preserves submodule identity for centralized mode storage', () => {
+    const git = (cwd: string, ...args: string[]): void => {
+      execFileSync('git', args, {
+        cwd,
+        stdio: 'pipe',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'test',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+      });
+    };
+    const parent = join(dir, 'parent');
+    const source = join(dir, 'source');
+    const submodule = join(parent, 'submodule');
+    mkdirSync(parent);
+    mkdirSync(source);
+    git(parent, 'init', '--quiet');
+    writeFileSync(join(parent, 'README.md'), 'parent');
+    git(parent, 'add', 'README.md');
+    git(parent, 'commit', '-m', 'init', '--quiet');
+    git(source, 'init', '--quiet');
+    writeFileSync(join(source, 'README.md'), 'submodule');
+    git(source, 'add', 'README.md');
+    git(source, 'commit', '-m', 'init', '--quiet');
+    git(parent, '-c', 'protocol.file.allow=always', 'submodule', 'add', '--quiet', source, 'submodule');
+    git(parent, 'commit', '-m', 'add submodule', '--quiet');
+
+    const centralizedEnv = env('1');
+    expect(kmCommand('on', { cwd: submodule, env: centralizedEnv })).toBe(0);
+
+    const submoduleRoot = getOmcRoot(submodule, centralizedEnv);
+    const parentRoot = getOmcRoot(parent, centralizedEnv);
+    expect(submoduleRoot).not.toBe(parentRoot);
+    expect(JSON.parse(readFileSync(join(submoduleRoot, 'state', 'work-context.json'), 'utf8')).mode).toBe('knowledge');
+    expect(existsSync(join(parentRoot, 'state', 'work-context.json'))).toBe(false);
+  });
+
   it('on leaves a state file that already says knowledge exactly as it is', () => {
     const path = stateFile();
     expect(kmCommand('on', { cwd: dir, env: env('1') })).toBe(0);
