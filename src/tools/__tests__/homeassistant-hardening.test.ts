@@ -6,9 +6,8 @@ type Result = { isError?: boolean; content: Array<{ text: string }> };
 const callService = homeassistantTools.find((tool) => tool.name === 'ha_call_service');
 if (!callService) throw new Error('ha_call_service is not registered');
 
-function call(args: Record<string, unknown>): Promise<Result> {
-  return callService.handler(args) as Promise<Result>;
-}
+const call = (args: Record<string, unknown>): Promise<Result> =>
+  callService.handler(args) as Promise<Result>;
 
 describe('ha_call_service refuses targets and domains it must not reach', () => {
   it('refuses a data.entity_id that is not an entity id, such as all', async () => {
