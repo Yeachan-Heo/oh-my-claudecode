@@ -33,7 +33,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.',
   [TOOL_CATEGORIES.MEMORY_DIRECTIVES]: 'memory-directives: project_memory_remove_directive removes a project memory directive by id.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
-  [TOOL_CATEGORIES.JQ]: 'jq: jq_query runs a jq filter on JSON text or a project file, built in.',
+  [TOOL_CATEGORIES.JQ]: 'jq: jq_query runs a built-in jq filter on JSON.',
 };
 
 /**
