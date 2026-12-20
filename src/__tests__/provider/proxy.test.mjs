@@ -810,6 +810,18 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
+  it('start refuses an extraHeaders value Node would not put on a header, so no request is retried until the client gives up', async () => {
+    const dir = join(tmp.dir, 'extra-unsendable');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const { env } = writeProfile(dir, { baseUrl: fake.url, extraHeaders: { 'x-team': '\u0142' }, proxy: { clientToken: 'none' } });
+    const started = await run(['start', '--profile', 'acme', '--port', '0', '--retry-base-delay-ms', '5'], { env });
+    expect(started.code).toBe(2);
+    expect(started.err).toContain('extraHeaders.x-team');
+    expect((await run(['status', '--json', '--profile', 'acme'], { env })).code).toBe(1);
+    expect(fake.requests).toEqual([]);
+  });
+
   it('(32b) extraHeaders and extraBody of the profile reach the upstream request; the client model and messages stay', async () => {
     const dir = join(tmp.dir, 'extra-case');
     mkdirSync(dir, { recursive: true });
@@ -1004,6 +1016,19 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
     const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
     const values = { extraBody: { top_k: 20 }, extraHeaders: { 'x-team': 'alpha' }, sessionAffinityHeader: 'x-affinity' };
+    // A replacement: start exits 0 without the already-running line, and status reports a live server with a new pid.
+    const replaced = async (extra, previous) => {
+      write(extra);
+      const started = await boot();
+      expect(started.code).toBe(0);
+      expect(started.out).not.toContain('already running');
+      const info = JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out);
+      expect(info.running).toBe(true);
+      expect(typeof info.pid).toBe('number');
+      expect(info.pid).not.toBe(previous);
+      expect(() => process.kill(info.pid, 0)).not.toThrow();
+      return info.pid;
+    };
 
     write(values);
     expect((await boot()).code).toBe(0);
@@ -1013,19 +1038,13 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await boot()).out).toContain('already running');
     expect(await pidNow()).toBe(first);
 
-    write({ ...values, extraBody: { think: false } });
-    expect((await boot()).out).not.toContain('already running');
-    const second = await pidNow();
-    expect(second).not.toBe(first);
-
-    write({ ...values, extraBody: { think: false }, sessionAffinityHeader: null, extraHeaders: {} });
-    expect((await boot()).out).not.toContain('already running');
-    const third = await pidNow();
-    expect(third).not.toBe(second);
-
-    write({ ...values, extraBody: { think: false }, sessionAffinityHeader: null, extraHeaders: {}, apiKey: { none: true } });
-    expect((await boot()).out).not.toContain('already running');
-    expect(await pidNow()).not.toBe(third);
+    const base = { ...values, extraBody: { think: false } };
+    const second = await replaced(base, first);
+    const headerChanged = await replaced({ ...base, extraHeaders: { 'x-team': 'beta' } }, second);
+    const headersCleared = await replaced({ ...base, extraHeaders: {} }, headerChanged);
+    const affinityRenamed = await replaced({ ...base, extraHeaders: {}, sessionAffinityHeader: 'x-other-affinity' }, headersCleared);
+    const affinityCleared = await replaced({ ...base, extraHeaders: {}, sessionAffinityHeader: null }, affinityRenamed);
+    await replaced({ ...base, extraHeaders: {}, sessionAffinityHeader: null, apiKey: { none: true } }, affinityCleared);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 

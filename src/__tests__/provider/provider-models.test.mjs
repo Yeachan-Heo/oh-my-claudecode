@@ -104,4 +104,16 @@ describe.skipIf(process.platform === 'win32')('provider models: discover and det
     expect(defaultEngines({}).map((e) => e.port)).toEqual([11434, 8080, 9931, 1234]);
     expect(defaultEngines({ OLLAMA_HOST: '0.0.0.0:12000' })[0]).toEqual({ engine: 'ollama', host: '127.0.0.1', port: 12000 });
   });
+
+  it('detect honours a scheme in OLLAMA_HOST: the host, port and scheme named there are probed, not the word http', async () => {
+    const fake = await serve([LIST(['m1'])]);
+    const { detect, defaultEngines } = require('../../../scripts/provider/provider-models.cjs');
+    const first = (host) => defaultEngines({ OLLAMA_HOST: host })[0];
+    expect(first('http://127.0.0.1:11434')).toEqual({ engine: 'ollama', host: '127.0.0.1', port: 11434 });
+    expect(first('http://192.168.1.10:9999')).toEqual({ engine: 'ollama', host: '192.168.1.10', port: 9999 });
+    expect(first('https://10.1.2.3:11434')).toEqual({ engine: 'ollama', host: '10.1.2.3', port: 11434, scheme: 'https' });
+    expect(first('https://10.1.2.3')).toEqual({ engine: 'ollama', host: '10.1.2.3', port: 443, scheme: 'https' });
+    const found = await detect([first(`http://127.0.0.1:${fake.port}`)]);
+    expect(found).toEqual([{ engine: 'ollama', baseUrl: `http://127.0.0.1:${fake.port}/v1`, models: ['m1'] }]);
+  });
 });

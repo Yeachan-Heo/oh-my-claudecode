@@ -188,6 +188,14 @@ describe.skipIf(process.platform === 'win32')('provider profile', () => {
     }
     const bad = writeProfile(join(tmp.dir, 'xh-newline'), { extraHeaders: { 'x-team': 'a\nb' } });
     expect(codeOf(() => profile.loadProfile(bad.env))).toMatchObject({ code: 'bad_field', exit: 2 });
+    for (const [label, value] of [['non-latin1', '\u0142'], ['control', '\u0001'], ['line-separator', '\u2028']]) {
+      const unsendable = writeProfile(join(tmp.dir, `xh-${label}`), { extraHeaders: { 'x-team': value } });
+      const error = codeOf(() => profile.loadProfile(unsendable.env));
+      expect(error, label).toMatchObject({ code: 'bad_field', exit: 2 });
+      expect(error.message, label).toContain('extraHeaders.x-team');
+    }
+    const latin1 = writeProfile(join(tmp.dir, 'xh-latin1'), { extraHeaders: { 'x-team': 'caf\u00e9\ttea' } });
+    expect(profile.loadProfile(latin1.env).profile.extraHeaders).toEqual({ 'x-team': 'caf\u00e9\ttea' });
     const ok = writeProfile(join(tmp.dir, 'xb-ok'), { extraBody: { top_k: 20 }, extraHeaders: { 'x-team': 'alpha' } });
     const loaded = profile.loadProfile(ok.env).profile;
     expect(loaded.extraBody).toEqual({ top_k: 20 });
