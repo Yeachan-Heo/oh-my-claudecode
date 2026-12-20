@@ -231,6 +231,10 @@ async function main() {
         interrupt: (context) => interruptPythonTask(serverTools, context),
       },
     });
+    // The SDK 1.x server object is never connected on this path, so its oninitialized hook never fires: load here.
+    if (customToolsEnabled) {
+      void loadCustomToolsAtStart();
+    }
     console.error('OMC Tools MCP Server (SDK 2.x) running on stdio');
     return;
   }
