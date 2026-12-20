@@ -5861,8 +5861,35 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   }
                 : {}),
             });
-            if (!adopted.ok)
+            if (!adopted.ok) {
+              let refusal: unknown = null;
+              try {
+                assertAttested();
+              } catch (error) {
+                refusal = error;
+              }
+              if (refusal && isWorkerBinaryAttestationRefusal(refusal)) {
+                const ownership = configuredPaneOwnership(config, {
+                  pane_id: currentLaunch.pane_id,
+                });
+                if (ownership && (await paneProvenDead(ownership))) {
+                  return {
+                    ok: false,
+                    error: await refuseAdoptedRecoveryPane(
+                      instance,
+                      input,
+                      sagaInput.recoveryId,
+                      launchDescriptor.provider,
+                      ownership,
+                      context.pane_attempt_id,
+                      refusal,
+                    ),
+                  };
+                }
+                return { ok: false, error: "worker_cleanup_incomplete" };
+              }
               return { ok: false, error: "worker_activation_failed" };
+            }
             try {
               assertAttested();
             } catch (error) {

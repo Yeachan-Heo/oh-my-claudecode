@@ -6685,6 +6685,49 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('settles a refused committed recovery whose pane vanished while its provider is alive', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('committed-pane-gone-provider-alive');
+        const config = JSON.parse(await readFile(absPath(cwd, TeamPaths.config(fixture.teamName)), 'utf8'));
+        const worker = config.workers.find((candidate: { name?: string }) => candidate.name === 'worker-1');
+        await replaceCodexBinary(binaryPath);
+        const committedLaunch = {
+          attempt_id: worker.launch_attempt_id ?? 'committed-launch-attempt',
+          nonce: 'committed-launch-nonce',
+          pane_id: '%2',
+          context: {
+            kind: 'recovery',
+            recovery_id: fixture.recoveryId,
+            replacement_generation: 1,
+            pane_attempt_id: worker.pane_attempt_id,
+          },
+        } as never;
+        launchMocks.loadCurrentWorkerLaunchAttempt.mockResolvedValue(committedLaunch);
+        launchMocks.loadWorkerLaunchAttempt.mockResolvedValue(committedLaunch);
+        launchMocks.observeWorkerLaunchProvider.mockResolvedValue('alive');
+        // The tmux pane is gone while its provider launch is still alive.
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => paneId === '%91' ? 'dead' : 'dead');
+        mocks.adoptWorkerPaneOwnership.mockResolvedValue({ ok: false, reason: 'pane_membership_unavailable' });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(existsSync(splitPath)).toBe(false);
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('stops a current recovery launch whose binary was replaced while its pane is not dead', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
