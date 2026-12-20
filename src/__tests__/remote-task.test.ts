@@ -535,6 +535,27 @@ describe.skipIf(!posix)('run slots', () => {
     releaseSlot(slot, 'run-a');
     expect(existsSync(slot)).toBe(true);
   });
+
+  it('does not take over a dead slot while another taker holds the takeover lock', () => {
+    const dir = join(home, 'remote-runs', 'lock');
+    const dead = writeSlot('lock', 0, { pid: 999_999_999, id: 'dead', started: new Date().toISOString(), workspace: ws });
+    writeFileSync(join(dir, 'takeover.lock'), 'held by another taker');
+    const slot = acquireSlot('lock', { pid: process.pid, id: 'new', started: new Date().toISOString(), workspace: ws }) as string;
+    expect(slot).toBe(join(dir, 'slot-1.json'));
+    expect(JSON.parse(readFileSync(dead, 'utf8')).id).toBe('dead');
+  });
+
+  it('takes over a dead slot when the takeover lock is older than the stale-lock timeout, and removes the lock', () => {
+    const dir = join(home, 'remote-runs', 'stale');
+    const dead = writeSlot('stale', 0, { pid: 999_999_999, id: 'dead', started: new Date().toISOString(), workspace: ws });
+    const lock = join(dir, 'takeover.lock');
+    writeFileSync(lock, 'left by a crashed taker');
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, old, old);
+    const slot = acquireSlot('stale', { pid: process.pid, id: 'new', started: new Date().toISOString(), workspace: ws }) as string;
+    expect(slot).toBe(dead);
+    expect(existsSync(lock)).toBe(false);
+  });
 });
 
 describe('remote runner source', () => {
