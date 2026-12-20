@@ -239,9 +239,7 @@ function dropReason(entry, tmpRoot) {
   } catch {
     return 'missing';
   }
-  if (!stat.isFile()) return 'not a regular file';
   if (stat.ino !== entry.inode) return 'inode changed';
-  if (realpathOr(entry.path) !== entry.path) return 'path moved';
   const hit = classifyTempFile(entry.path, { tmpRoot });
   if (!hit || hit.path !== entry.path || hit.category !== entry.category) return 'out of scope';
   return null;
