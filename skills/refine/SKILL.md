@@ -59,10 +59,10 @@ Write `report.md` and summarise it in the reply:
 - every `unverified` criterion by name, with what would be needed to check it;
 - whether the loop ended on `pass`, the round limit or the no-gain rule.
 
-Steps 0-4 are the manual procedure. When `omc` is on PATH, use the controller below instead, for every run.
+Steps 0-4 are the manual procedure, and they are the one to use unless the controller is on.
 
 ## Controller: omc refine
 
-When `omc` is on PATH, use the controller for the whole run. Read `references/controller.md` before the first command: it lists the phases, the `omc refine` commands and the exit codes. A refusal prints its exit code, so report the code and stop; do not work around it.
+`omc refine` exists only with `OMC_REFINE=1`. When that is set and `omc refine --help` succeeds, use the controller for the whole run. Read `references/controller.md` before the first command: it lists the phases, the commands and the exit codes. A controller refusal prints its exit code, so report the code and stop; do not work around it. Without the switch, `omc refine` fails with `unknown command 'refine'`: the switch is off, so run steps 0-4.
 
 Applying the best copy over the original is the user's decision. Do not apply it here.

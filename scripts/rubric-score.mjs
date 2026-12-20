@@ -149,10 +149,11 @@ function runCli(argv) {
   }
 }
 
-// realpath on both sides: when the script is reached through a symlink, argv[1] is the link path.
+// The file name, not the module URL: the CLI bundle (bridge/cli.cjs) imports this module, and in the bundle import.meta.url is the bundle's
+// URL, so a URL comparison would run the rubric CLI on the bundle's own arguments. realpath: a symlink to the script has the link path in argv[1].
 const isMain = (() => {
   try {
-    return process.argv[1] !== undefined && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+    return process.argv[1] !== undefined && /rubric-score\.mjs$/.test(realpathSync(process.argv[1]));
   } catch {
     return false;
   }
