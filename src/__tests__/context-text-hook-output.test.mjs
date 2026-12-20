@@ -514,7 +514,7 @@ describe('every output of a hook goes through its cleaning point', () => {
   it('persistent-mode.mjs writes its output only in emit()', () => {
     const source = readFileSync(join(REPO_ROOT, 'scripts', 'persistent-mode.mjs'), 'utf8');
     expect(countOf(source, /console\.log\(/g)).toBe(1);
-    const emit = source.slice(source.indexOf('function emit(output) {'));
+    const emit = source.slice(source.indexOf('function emit(output, { turnEnds = true } = {}) {'));
     expect(emit.slice(0, emit.indexOf('\n}\n'))).toContain('console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(output, { whole: wholeTexts }) : output));');
     expect(countOf(source, /\bemit\(/g)).toBeGreaterThan(40);
     // The one other write is the plain continue answer of the safety timeout.
