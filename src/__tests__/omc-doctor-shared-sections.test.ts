@@ -675,6 +675,12 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // A fence delimiter inside an HTML comment does not hide a live import after the comment.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n\n<!--\n```\n-->\n**OMC rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // An inline-code comment opener is not an HTML comment and cannot hide a later live import.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n\nThe comment opener is `<!--`.\n\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // An emphasis-wrapped import is still an import candidate hidden from the host scanner.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n\n**@omc.md**\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // An email address is not an import candidate when another paragraph only warns about inline markup.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'me@example.com\n\nExample: `cat @notes.md`.\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });

@@ -168,11 +168,21 @@ const stripCode = (text) => {
         at = end + 3;
         continue;
       }
-      const start = line.indexOf('<!--', at);
-      if (start < 0) { out += line.slice(at); break; }
-      out += line.slice(at, start);
+      const rest = line.slice(at);
+      const start = rest.indexOf('<!--');
+      const tick = rest.search(/`+/);
+      if (tick >= 0 && (start < 0 || tick < start)) {
+        const run = rest.slice(tick).match(/^`+/)[0];
+        const close = rest.indexOf(run, tick + run.length);
+        const end = close < 0 ? tick + run.length : close + run.length;
+        out += rest.slice(0, end);
+        at += end;
+        continue;
+      }
+      if (start < 0) { out += rest; break; }
+      out += rest.slice(0, start);
       comment = true;
-      at = start + 4;
+      at += start + 4;
     }
     return out;
   };
@@ -253,7 +263,7 @@ while (queue.length) {
   if (notes.length) {
     if (!notes.every((note) => note.includes('inline markup'))) process.exit(1);
     const normalized = prose.split('\n').map((line) => line.replace(/^(?: {0,3}>[ \t]?)+/, '')).join('\n');
-    for (const match of normalized.matchAll(/(?:^|(?<=[\s(]))@(\S+)/g)) {
+    for (const match of normalized.matchAll(/(?:^|(?<=[\s(*_\[]))@(\S+)/g)) {
       const token = `@${match[1]}`.replace(/[()[\]{}.,;:!?'"*_~`]+$/, '');
       if (token === '@CLAUDE-omc.md' && path.resolve(baseDir, 'CLAUDE-omc.md') === defaultCompanion) continue;
       process.exit(1);
