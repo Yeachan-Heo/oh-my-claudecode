@@ -82,11 +82,14 @@ function prefixBytes(text: string, limit: number): string {
 
 function terminateTree(child: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform === 'win32') {
-    try { child.kill(signal); } catch { /* already exited */ }
-    if (signal === 'SIGKILL' && child.pid !== undefined) {
+    if (child.pid === undefined) return;
+    try {
+      // taskkill /T walks the live tree; killing the root first would orphan descendants.
       const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
       killer.on('error', () => {});
       killer.unref();
+    } catch {
+      try { child.kill(signal); } catch { /* already exited */ }
     }
     return;
   }
