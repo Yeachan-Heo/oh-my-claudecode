@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -96,6 +96,15 @@ describe('pathfinder check-citations.mjs', () => {
 
   it('accepts a point citation, a range, node labels and a proposal citing a new file', () => {
     writeArtifacts({});
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
+  it.each(['src/app/[slug]/page.tsx', 'src/app/(auth)/page.tsx'])('accepts a citation containing route path segments: %s', (routePath) => {
+    mkdirSync(join(repo, dirname(routePath)), { recursive: true });
+    writeFileSync(join(repo, routePath), 'export default function Page() { return null; }\n');
+    writeArtifacts({ features: `# Features\n\n- Route: \`${routePath}:1\`\n` });
     const { status, report } = run();
     expect(status).toBe(0);
     expect(report).toEqual({ ok: true, problems: [] });

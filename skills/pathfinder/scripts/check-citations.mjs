@@ -17,7 +17,7 @@ import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs'
 hardenWindowsExeSearch();
 
 // `path:line` or `path:from-to`. A file extension is required so prose such as `e.g.:3` does not match.
-const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_][\w./-]*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
+const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_][\w./()\[\]-]*\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?/g;
 const MERMAID_OPEN = /^\s*```mermaid\s*$/;
 const FENCE = /^\s*```/;
 const HEADING = /^#{1,3}\s/;

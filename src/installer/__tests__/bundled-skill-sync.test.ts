@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
@@ -146,5 +147,43 @@ describe('install() bundled skill destination collisions', () => {
     expect(result.installedSkills).toContain(`${COLLIDING_SKILL}/SKILL.md`);
     expect(readFileSync(join(targetDir, 'SKILL.md'), 'utf8')).toBe(bundledContent);
     expect(readFileSync(join(targetDir, '.omc-managed'), 'utf8')).toBe('omc-managed\n');
+  });
+
+  it('provisions the shared script helpers so copied standalone skill scripts run', async () => {
+    const { result } = await installBundledSkills();
+    expect(result.success).toBe(true);
+    for (const filename of ['glob.mjs', 'state-root.mjs', 'windows-search.mjs']) {
+      expect(existsSync(join(configDir, 'scripts', 'lib', filename)), filename).toBe(true);
+    }
+
+    const work = mkdtempSync(join(tmpdir(), 'omc-standalone-skill-work-'));
+    try {
+      const scorecard = join(work, 'scorecard.json');
+      writeFileSync(scorecard, JSON.stringify({ designExists: false }));
+      const verdict = spawnSync(
+        process.execPath,
+        [join(skillTarget('design-audit'), 'scripts', 'verdict.mjs'), scorecard],
+        { cwd: work, encoding: 'utf8', env: { ...process.env, CLAUDE_PLUGIN_ROOT: '' } },
+      );
+      expect(verdict.status, verdict.stderr).toBe(0);
+      expect(JSON.parse(verdict.stdout)).toMatchObject({ verdict: 'NEW', total: null });
+
+      const manifestDir = join(work, 'repo');
+      mkdirSync(manifestDir);
+      writeFileSync(join(manifestDir, 'entry.ts'), 'export const entry = 1;\n');
+      const manifest = spawnSync(
+        process.execPath,
+        [join(skillTarget('learn-codebase'), 'scripts', 'list-sources.mjs'), '--manifest'],
+        {
+          cwd: manifestDir,
+          encoding: 'utf8',
+          env: { ...process.env, CLAUDE_PLUGIN_ROOT: '', OMC_STATE_DIR: join(work, 'state') },
+        },
+      );
+      expect(manifest.status, manifest.stderr).toBe(0);
+      expect(JSON.parse(manifest.stdout).header.files_text).toBe(1);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
   });
 });

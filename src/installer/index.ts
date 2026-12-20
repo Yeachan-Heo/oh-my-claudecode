@@ -2193,6 +2193,20 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
   return existsSync(getManagedSkillMarkerPath(skillDir));
 }
 
+// Skill scripts import shared helpers with `../../../scripts/lib/<file>.mjs`. In the plugin layout that resolves inside
+// the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
+// `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
+const STANDALONE_SKILL_SCRIPT_LIB_FILES = ['glob.mjs', 'state-root.mjs', 'windows-search.mjs'] as const;
+
+function ensureStandaloneSkillScriptHelpers(): void {
+  const packageLibDir = join(getPackageDir(), 'scripts', 'lib');
+  const targetDir = join(CLAUDE_CONFIG_DIR, 'scripts', 'lib');
+  mkdirSync(targetDir, { recursive: true });
+  for (const filename of STANDALONE_SKILL_SCRIPT_LIB_FILES) {
+    copyFileSync(join(packageLibDir, filename), join(targetDir, filename));
+  }
+}
+
 function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { safeStandaloneNames?: boolean }): string[] {
   const skillsDir = join(getPackageDir(), 'skills');
   const installedSkills: string[] = [];
@@ -2200,6 +2214,8 @@ function syncBundledSkillDefinitions(log: (msg: string) => void, options?: { saf
   if (!existsSync(skillsDir)) {
     return installedSkills;
   }
+
+  ensureStandaloneSkillScriptHelpers();
 
   const seenTargetDirs = new Set<string>();
 
