@@ -87,6 +87,25 @@ describe('Wiki Session Hooks', () => {
 
     expect(readIndex(tempDir)).toContain(filename);
   });
+
+  it('refreshes a stale index.md when a replay finds the page written but the log missing', () => {
+    const intent = {
+      kind: 'wiki-session-end-capture' as const,
+      root: tempDir,
+      sessionId: 'session-11223344',
+      filename: 'session-log-2026-12-20-00000003.md',
+      capturedAt: '2026-12-20T10:00:00.000Z',
+    };
+    expect(commitWikiSessionEndCaptureIntent(intent)).toBe(true);
+
+    // SessionEnd cut short after the page write: the page carries the capture key,
+    // index.md is stale and log.md has no entry for this capture yet.
+    fs.writeFileSync(path.join(getWikiDir(tempDir), 'index.md'), '# Wiki Index\n\nstale\n');
+    fs.rmSync(path.join(getWikiDir(tempDir), 'log.md'));
+
+    expect(commitWikiSessionEndCaptureIntent(intent)).toBe(true);
+    expect(readIndex(tempDir)).toContain(intent.filename);
+  });
 });
 
 describe('feedProjectMemory (environment.md)', () => {
