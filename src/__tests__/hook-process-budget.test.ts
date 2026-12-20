@@ -24,6 +24,7 @@ interface RunnerExports {
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
   grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  memoryHookPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
 }
 
 const runner: RunnerExports = require('../../scripts/run.cjs');
