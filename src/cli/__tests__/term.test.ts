@@ -398,6 +398,21 @@ describe('omc term init', () => {
     expect(script).toContain(flush);
   });
 
+  it.each(['bash', 'zsh'] as const)('%s --default handler does not flush history from its subshell', (shell) => {
+    const script = termInitScript(shell, { name: 'rev', default: true });
+    expect(script.slice(script.indexOf('command_not_found'))).not.toContain('omc_term_flush_history');
+  });
+
+  it.skipIf(!hasShell('bash'))('bash init preserves an explicitly empty HISTFILE and defaults an unset one', () => {
+    const script = termInitScript('bash', { name: 'rev', default: false });
+    const run = (env: NodeJS.ProcessEnv) =>
+      spawnSync('bash', ['-c', `${script}\nprintf '%s' "$HISTFILE"`], { encoding: 'utf8', env });
+    expect(run({ ...process.env, HOME: root, HISTFILE: '' }).stdout).toBe('');
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root };
+    delete env.HISTFILE;
+    expect(run(env).stdout).toBe(join(root, '.bash_history'));
+  });
+
   it.skipIf(!hasShell('bash'))('bash --default parses with bash -n', () => {
     checkSyntax('bash', termInitScript('bash', { name: 'rev', default: true }));
   });
@@ -441,6 +456,33 @@ describe('omc term init', () => {
       expect(missing.stderr).not.toContain('sending to model');
     });
   }
+
+  it.skipIf(!hasShell('fish'))('fish --default answers through omc, and fails with 127 when omc is not on PATH', () => {
+    const init = termInitScript('fish', { name: 'rev', default: true });
+    const script = `${init}\nmissing-cmd-x arg\n`;
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'omc'), '#!/bin/sh\necho "omc $*"\n');
+    chmodSync(join(bin, 'omc'), 0o755);
+    const answered = spawnSync('fish', ['-c', script], {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, HOME: root },
+    });
+    expect(answered.status).toBe(0);
+    expect(answered.stdout).toContain('omc term run -- missing-cmd-x arg');
+    expect(answered.stderr).toContain('sending to model');
+
+    const absent = join(root, 'nobin');
+    mkdirSync(absent);
+    const missing = spawnSync('fish', ['-c', script], {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { ...process.env, PATH: absent, HOME: root },
+    });
+    expect(missing.status).toBe(127);
+    expect(missing.stderr).toContain('missing-cmd-x: command not found');
+    expect(missing.stderr).not.toContain('sending to model');
+  });
 
   it.skipIf(!hasShell('zsh'))('zsh --default parses with zsh -n', () => {
     checkSyntax('zsh', termInitScript('zsh', { name: 'rev', default: true }));

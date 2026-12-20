@@ -278,10 +278,12 @@ const fishQuote = (value: string): string => `'${value.replace(/[\\']/g, '\\$&')
 // removes it). Without that guard, running `omc` would fall back into the same handler and recurse.
 function posixInit(shell: 'bash' | 'zsh', name: string, seg: string, handler: string | null): string {
   const historyFile = shell === 'bash' ? '$HOME/.bash_history' : '$HOME/.zsh_history';
-  const flushHistory = shell === 'bash' ? 'history -a 2>/dev/null || true' : 'fc -W 2>/dev/null || true';
+  const flushHistory = shell === 'bash'
+    ? '[ -n "$HISTFILE" ] && history -a 2>/dev/null || true'
+    : '[ -n "$HISTFILE" ] && fc -W 2>/dev/null || true';
   const lines = [
     `export OMC_TERM_SESSION=${posixQuote(name)}`,
-    `export HISTFILE="\${HISTFILE:-${historyFile}}"`,
+    `export HISTFILE="\${HISTFILE-${historyFile}}"`,
     `omc_term_seg() { cat ${posixQuote(seg)} 2>/dev/null; }`,
     `omc_term_flush_history() { ${flushHistory}; }`,
     '@omc() { omc_term_flush_history; omc term run -- "$*"; }',
@@ -291,7 +293,6 @@ function posixInit(shell: 'bash' | 'zsh', name: string, seg: string, handler: st
     lines.push(
       `${handler}() {`,
       '  command -v omc >/dev/null 2>&1 || { echo "$1: command not found" >&2; return 127; }',
-      '  omc_term_flush_history',
       `  echo ${posixQuote(NOTICE)} >&2`,
       '  omc term run -- "$*"',
       '}',
