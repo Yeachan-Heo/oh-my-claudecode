@@ -72,6 +72,26 @@ describe.skipIf(process.platform === 'win32')('advisor verdict', () => {
     const b = inputLib.buildInput({ env, question, planSection: 'TASK PLAN FROM THE LEAD:\nplan\n', context: '' });
     check(!b.prompt.includes('INPUT TOKEN') && b.meta.token === null, js({ token: b.meta.token, hasLine: b.prompt.includes('INPUT TOKEN') }));
   });
+  it('(W9) advisor-input.cjs: a base in a subdirectory of the repository: the diff covers the whole repository, and the .omc/state of the top level is left out', () => {
+    const repo = join(TMP, 'w9-repo');
+    mkdirSync(join(repo, 'packages', 'a'), { recursive: true });
+    mkdirSync(join(repo, 'packages', 'b'), { recursive: true });
+    mkdirSync(join(repo, '.omc', 'state'), { recursive: true });
+    const g = (args) => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+    g(['init', '-q', '-b', 'main']);
+    writeFileSync(join(repo, 'packages', 'a', 'f.txt'), 'a\n');
+    writeFileSync(join(repo, 'packages', 'b', 'f.txt'), 'b\n');
+    writeFileSync(join(repo, '.omc', 'state', 'round.json'), '{}\n');
+    g(['add', '.']);
+    g(['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'start']);
+    writeFileSync(join(repo, 'packages', 'b', 'f.txt'), 'b changed\n');
+    writeFileSync(join(repo, '.omc', 'state', 'round.json'), '{"round":2}\n');
+    const env = { OMC_TEAM_WORKTREE_PATH: join(repo, 'packages', 'a') };
+    const built = inputLib.buildInput({ env, question: 'DECISION: subdirectory base', planSection: 'TASK PLAN FROM THE LEAD:\nplan\n', context: '' });
+    check(built.prompt.includes('=== diff file packages/b/f.txt ==='), 'the change in packages/b is missing from the diff of a base in packages/a');
+    check(!built.prompt.includes('=== diff file .omc/state/round.json'), 'the .omc/state of the top level is in the diff');
+  });
+
   it('(W1) parser: a full final GO answer: the control line, the verdict, citations, the summary; state ok', () => {
     const p = w.parse(GO_FULL(TOKEN), { protocol: 'final', token: TOKEN });
     check(p.state === 'ok' && p.verdict === 'GO' && p.controlLine === true, js({ state: p.state, verdict: p.verdict, reason: p.reason }));

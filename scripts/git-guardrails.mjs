@@ -26,8 +26,9 @@
  */
 
 import process from 'node:process';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, realpathSync } from 'fs';
 import { resolve } from 'path';
+import { fileURLToPath } from 'node:url';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 import {
@@ -39,7 +40,7 @@ import {
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
-const LABELS = {
+export const LABELS = {
   push: 'git push',
   hardReset: 'git reset --hard',
   clean: 'git clean -f',
@@ -620,9 +621,12 @@ function gitInvocation(tokens) {
   let index = command.index + 1;
   // The directory options in the order git reads them: -C and --work-tree, each with its value.
   const chdirs = [];
+  // --git-dir names a repository apart from the directory: the directory read for the target is not the repository that runs.
+  let gitDir = false;
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
     if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
+    if (tokens[index] === '--git-dir' || tokens[index].startsWith('--git-dir=')) gitDir = true;
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
@@ -638,7 +642,7 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs, gitDir };
 }
 
 // The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
@@ -1056,6 +1060,9 @@ function destructiveCommandLabel(command, cwd) {
 // A path that is read as written: no expansion, no home, no glob, not empty, and not an option of cd (cd -P, cd -).
 const LITERAL_PATH = /^[^-$`~*?[{][^$`~*?[{]*$/;
 
+// A variable that points git at another repository or work tree. Set before git, or exported, it changes the repository the push or merge targets.
+const GIT_LOCATION_ENV = /^GIT_(DIR|WORK_TREE)=/;
+
 function gitTarget(tokens) {
   const invocation = gitInvocation(tokens);
   return invocation && invocation.subcommand !== undefined ? invocation : null;
@@ -1069,7 +1076,8 @@ function destructiveTarget(label, tokens, location) {
   if (invocation === null) return { label, dir: location.dir, gitArgs: null, targetUncertain: true };
   let dir = location.dir;
   // Under xargs the input can add words to the command (its arguments, a clean option): the arguments read here may not be the ones that run.
-  let uncertain = location.uncertain || invocation.xargs === true;
+  let uncertain = location.uncertain || invocation.xargs === true || invocation.gitDir === true;
+  if (tokens.slice(0, command.index).some((word) => GIT_LOCATION_ENV.test(word))) uncertain = true;
   for (const value of invocation.chdirs) {
     if (LITERAL_PATH.test(value)) dir = resolve(dir, value);
     else uncertain = true;
@@ -1080,12 +1088,73 @@ function destructiveTarget(label, tokens, location) {
 // The directory after a top-level command: cd and pushd move it to their literal path, and anything else that moves it (popd, a cd
 // without a literal path) leaves it unknown.
 function moveLocation(location, tokens, grouped) {
+  // A variable that points git elsewhere (export GIT_DIR=..., or GIT_DIR=... on its own) changes the repository of the commands after it.
+  if (tokens.some((word) => GIT_LOCATION_ENV.test(word))) return { dir: location.dir, uncertain: true };
   if (tokens[0] === 'cd' || tokens[0] === 'pushd') {
     if (grouped || tokens[1] === undefined || !LITERAL_PATH.test(tokens[1])) return { dir: location.dir, uncertain: true };
     return { dir: resolve(location.dir, tokens[1]), uncertain: location.uncertain };
   }
   if (tokens[0] === 'popd') return { dir: location.dir, uncertain: true };
   return location;
+}
+
+// Every label the command carries, not only the first one. The delivery check (scripts/delivery-check-hook.mjs) uses it to find a push
+// or a merge in a chain such as `npm test && git push`. It never blocks anything: the guard above keeps its own verdict.
+export const MERGE_LABEL = 'gh pr merge';
+
+// gh options that take the repository as the next word (or with =): -R and --repo.
+const GH_VALUE_OPTIONS = new Set(['-R', '--repo']);
+
+// `gh pr merge` behind the wrappers (env, sudo, time, command) and before gh's global options (-R o/r, --repo=o/r).
+function isGhPrMerge(tokens) {
+  const command = commandStart(tokens);
+  if (!command || (command.executable !== 'gh' && command.executable !== 'gh.exe')) return false;
+  let index = command.index + 1;
+  while (index < tokens.length && tokens[index].startsWith('-')) index += GH_VALUE_OPTIONS.has(tokens[index]) ? 2 : 1;
+  return tokens[index] === 'pr' && tokens[index + 1] === 'merge';
+}
+
+export function commandLabels(command) {
+  const labels = [];
+  const add = (label) => {
+    if (label && !labels.includes(label)) labels.push(label);
+  };
+  const commands = shellCommands(command);
+  for (let index = 0; index < commands.length; index += 1) {
+    const tokens = commands[index];
+    const nestedCommand = shellCommand(tokens);
+    if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
+    add(destructiveLabel(tokens));
+    if (isGhPrMerge(tokens)) add(MERGE_LABEL);
+  }
+  add(parsedDestructiveLabel(command));
+  return labels;
+}
+
+// The pushes and merges of a command, each with the directory it runs in: { stage, dir, targetUncertain }, stage push or merge. The directory is read
+// as destructiveCommandLabel reads the directory of a destructive command (cd, pushd, git -C). A push or merge nested in a shell text, or one after a
+// command that moves the directory in a way this reading does not follow, has an uncertain directory. The delivery check (delivery-check-hook.mjs)
+// runs its check in each of these directories.
+export function deliveryTargets(command, cwd) {
+  const found = [];
+  const commands = shellCommands(command);
+  const topLevel = commands.length;
+  const grouped = /[()|]/.test(command);
+  let location = { dir: cwd, uncertain: false };
+  for (let index = 0; index < commands.length; index += 1) {
+    const tokens = commands[index];
+    const nestedCommand = shellCommand(tokens);
+    if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
+    const nested = index >= topLevel;
+    if (destructiveLabel(tokens) === LABELS.push) {
+      const target = nested ? { dir: location.dir, targetUncertain: true } : destructiveTarget(LABELS.push, tokens, location);
+      found.push({ stage: 'push', dir: target.dir, targetUncertain: target.targetUncertain });
+    } else if (isGhPrMerge(tokens)) {
+      found.push({ stage: 'merge', dir: location.dir, targetUncertain: nested || location.uncertain });
+    }
+    if (!nested) location = moveLocation(location, tokens, grouped);
+  }
+  return found;
 }
 
 // A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
@@ -1303,4 +1372,13 @@ function preservedNote(snapshot) {
   return `Dirty worktree preserved at ${snapshot.path}${ref}.`;
 }
 
-await main();
+// Entry-point check: importing this module (the delivery check reads commandLabels) must not run the guard or read stdin.
+function isEntryPoint() {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) await main();

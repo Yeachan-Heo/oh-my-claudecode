@@ -7,10 +7,13 @@ const ROOT = join(import.meta.dirname, '..', '..');
 // Manually invoked skills (`disable-model-invocation: true`), one per line,
 // sorted by name. `maxBytes` caps the SKILL.md size.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
+  { name: 'api-design', maxBytes: 4000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
   { name: 'goal-draft', maxBytes: 9500 },
   { name: 'pr-program', maxBytes: 8192 },
+  { name: 'refine', maxBytes: 6000 },
+  { name: 'string-review', maxBytes: 4000 },
 ];
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
@@ -19,6 +22,19 @@ const RELATIVE_LINK = /(?:^|[\s(`'"])((?:references|scripts)\/[\w./-]+)/g;
 function linksIn(text: string): string[] {
   return [...text.matchAll(RELATIVE_LINK)].map((match) => (match[1] ?? '').replace(/\.+$/, ''));
 }
+
+describe('refine controller switch', () => {
+  const text = readFileSync(join(ROOT, 'skills', 'refine', 'SKILL.md'), 'utf8');
+
+  it('names the OMC_REFINE=1 switch and the manual steps it falls back to', () => {
+    expect(text).toContain('OMC_REFINE=1');
+    expect(text).toContain('Steps 0-4');
+  });
+
+  it('says that an unknown command means the switch is off, not a refusal to report', () => {
+    expect(text).toContain("unknown command 'refine'");
+  });
+});
 
 describe('manual skill contract', () => {
   it('lists skills sorted by name', () => {

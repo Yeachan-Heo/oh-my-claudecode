@@ -50,11 +50,13 @@ import {
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { ralphCommand } from './commands/ralph.js';
+import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
 import { doctorBinaryCommand } from './commands/doctor-binary.js';
 import { jevStatusCommand } from './commands/jev-status.js';
+import { deliveryCheckCommand } from './commands/delivery.js';
 import { runTmpCommand, type TmpAction } from './commands/tmp.js';
 import { prPrecheckCommand } from './commands/pr-precheck.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
@@ -66,6 +68,7 @@ import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
+import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { planAttestCommand } from './commands/plan-attest.js';
 import { aliasRetirementCommand, ALIAS_RETIREMENT_HELP } from './commands/alias-retirement.js';
 import { toolpruneCommand, TOOLPRUNE_HELP } from './commands/toolprune.js';
@@ -86,6 +89,7 @@ import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
+import { gateCommand } from './commands/gate.js';
 import { factoryCommand } from './commands/factory.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
@@ -1502,8 +1506,30 @@ Examples:
     process.exit(await prPrecheckCommand({ pr, repo: options.repo, json: options.json }));
   });
 
+// Delivery check: runs OMC_DELIVERY_CHECK_COMMAND for a review, merge or push stage (reads the repository only).
+const deliveryCmd = program
+  .command('delivery')
+  .description('Delivery checks run before review, merge or push');
+
+deliveryCmd
+  .command('check')
+  .description('Run the configured delivery check for a stage (exit 0 only when accepted)')
+  .requiredOption('--stage <stage>', 'Stage to check: review, merge or push')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc delivery check --stage review           Check the review stage
+  $ omc delivery check --stage push --json      Output the verdict as JSON`)
+  .action((options, command) => {
+    const exitCode = deliveryCheckCommand({ stage: options.stage, json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
+
+// Refinement controller: frozen rubric, two blind judges, acceptance on conservative gain. Off by default: the command spends judge calls and writes run state.
+if (process.env.OMC_REFINE === '1') refineCommand(program);
 
 /**
  * Setup command - Official CLI entry point for omc-setup
@@ -1809,6 +1835,21 @@ program
   });
 
 /**
+ * Extragoal command - External review gate: a reviewer from another model family judges the branch diff
+ */
+program
+  .command('extragoal')
+  .description('External review gate for a finished branch (see omc extragoal help)')
+  .helpOption(false)
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .argument('[args...]', 'extragoal subcommand arguments')
+  .addHelpText('after', `\n${EXTRAGOAL_HELP}`)
+  .action(async (args: string[]) => {
+    await extragoalCommand(args);
+  });
+
+/**
  * Alias retirement verifier — Issue #3711
  * Read-only eligibility check + generated closure inventory. Never deletes files.
  */
@@ -1845,6 +1886,7 @@ program.addCommand(lookoutCommand());
 program.addCommand(intakeCommand());
 program.addCommand(goalCommand());
 if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
+if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
 program.addCommand(factoryCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());

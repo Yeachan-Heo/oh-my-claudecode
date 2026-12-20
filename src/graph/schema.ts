@@ -96,6 +96,37 @@ export const graphHumanAskNodeSchema = z
     publish: z.array(idSchema).max(32).optional(),
   })
   .strict();
+const gateRepoSchema = z
+  .string()
+  .max(200)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9._-]+$/, "must be owner/repo");
+export const gateSpecSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("timer"), wait_ms: z.number().int().min(1_000).max(2_592_000_000) }).strict(),
+  z
+    .object({
+      type: z.literal("gh_run"),
+      run_id: z.string().regex(/^\d{1,18}$/, "must be a run number"),
+      repo: gateRepoSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("gh_pr"),
+      number: z.number().int().min(1).max(2_147_483_647),
+      repo: gateRepoSchema.optional(),
+    })
+    .strict(),
+]);
+export const graphGateNodeSchema = z
+  .object({
+    ...nodeBase,
+    kind: z.literal("gate"),
+    gate: gateSpecSchema,
+    timeout_ms: z.number().int().min(100).max(2_592_000_000).default(604_800_000),
+    poll_interval_ms: z.number().int().min(5_000).max(86_400_000).default(30_000),
+    escalate: z.boolean().default(false),
+  })
+  .strict();
 export const graphJoinNodeSchema = z
   .object({
     ...nodeBase,
@@ -110,6 +141,7 @@ export const graphNodeSchema = z.discriminatedUnion("kind", [
   graphCommandNodeSchema,
   graphHumanApprovalNodeSchema,
   graphHumanAskNodeSchema,
+  graphGateNodeSchema,
   graphJoinNodeSchema,
 ]);
 

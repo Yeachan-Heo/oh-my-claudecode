@@ -6,13 +6,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as L from '../../scripts/lib/jev-task-list.mjs';
+import { runGateCheck } from '../../src/cli/commands/gate.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const hook = join(root, 'scripts', 'persistent-mode.mjs');
 const LIST_TOOL = 'mcp__plugin_oh-my-claudecode_t__task_list';
-const SWITCHES = { OMC_TASK_LIST: '1', OMC_TASK_LIST_STOP: '1' };
+// Gates are read with the switch of gate nodes (OMC_GRAPH_WAITS=1): the hook and the list calls of these tests both read it.
+const SWITCHES = { OMC_TASK_LIST: '1', OMC_TASK_LIST_STOP: '1', OMC_GRAPH_WAITS: '1' };
 const SLOW = 60_000;
 const TODOS = [
   { content: 'Alpha', status: 'completed' },
@@ -23,6 +25,14 @@ const PARTIAL = 'Done with the first part.';
 
 const created: string[] = [];
 let calls = 0;
+
+beforeAll(() => {
+  process.env.OMC_GRAPH_WAITS = '1';
+});
+
+afterAll(() => {
+  delete process.env.OMC_GRAPH_WAITS;
+});
 
 interface Fixture { project: string; home: string; logs: string; claudeConfigDir: string }
 
@@ -183,5 +193,110 @@ describe('task-list Stop reminder', () => {
     const r = stop(f, sid, { last: PARTIAL });
     expect(r.decision).toBeUndefined();
     expect(r.continue).toBe(true);
+  }, SLOW);
+
+  it('does not count a task whose gate is not satisfied as open work', () => {
+    const f = makeFixture();
+    const sid = 'stop-gated';
+    listCall(f, sid, LIST_TOOL, {
+      items: [
+        { content: 'Alpha', status: 'completed' },
+        { content: 'Merge', status: 'pending', gate: { type: 'gh_pr', number: 7 } },
+      ],
+    });
+    // `omc gate check --tasks` sees the pull request open: the gate is open, so the task waits for it.
+    const open = () => ({ status: 0, stdout: JSON.stringify({ state: 'OPEN', mergedAt: null }), stderr: '' });
+    runGateCheck({
+      runsRoot: join(f.project, 'runs'),
+      ghRunner: open,
+      tasksFile: L.listPath(sid, L.MAIN, { OMC_TASK_LIST_LOG_DIR: f.logs }) as string,
+    });
+    const r = stop(f, sid, { last: PARTIAL });
+    expect(r.decision).toBeUndefined();
+    expect(r.continue).toBe(true);
+  }, SLOW);
+
+  it('still counts an open task without a gate next to a gated one', () => {
+    const f = makeFixture();
+    const sid = 'stop-gated-open';
+    listCall(f, sid, LIST_TOOL, {
+      items: [
+        { content: 'Merge', status: 'pending', gate: { type: 'gh_pr', number: 7 } },
+        { content: 'Write notes', status: 'in_progress' },
+      ],
+    });
+    const open = () => ({ status: 0, stdout: JSON.stringify({ state: 'OPEN', mergedAt: null }), stderr: '' });
+    runGateCheck({
+      runsRoot: join(f.project, 'runs'),
+      ghRunner: open,
+      tasksFile: L.listPath(sid, L.MAIN, { OMC_TASK_LIST_LOG_DIR: f.logs }) as string,
+    });
+    const r = String(stop(f, sid, { last: PARTIAL }).reason);
+    expect(r).toContain('1 open task (Reminder 1/3)');
+    expect(r).toContain('2. Write notes');
+  }, SLOW);
+
+  it('counts a task whose gate failed (a closed pull request, a failed run) as open work', () => {
+    const f = makeFixture();
+    const sid = 'stop-gate-failed';
+    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Merge', status: 'pending', gate: { type: 'gh_pr', number: 7 } }] });
+    // `omc gate check --tasks` finds the pull request closed without a merge: the state it writes is 'failed'.
+    const closedPr = () => ({ status: 0, stdout: JSON.stringify({ state: 'CLOSED', mergedAt: null }), stderr: '' });
+    runGateCheck({
+      runsRoot: join(f.project, 'runs'),
+      ghRunner: closedPr,
+      tasksFile: L.listPath(sid, L.MAIN, { OMC_TASK_LIST_LOG_DIR: f.logs }) as string,
+    });
+    const r = String(stop(f, sid, { last: PARTIAL }).reason ?? '');
+    expect(r).toContain('Reminder 1/3');
+  }, SLOW);
+
+  it('counts a GitHub gate that nobody has checked as open work', () => {
+    const f = makeFixture();
+    const sid = 'stop-gate-unchecked';
+    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Merge', status: 'pending', gate: { type: 'gh_pr', number: 7 } }] });
+    const r = String(stop(f, sid, { last: PARTIAL }).reason ?? '');
+    expect(r).toContain('Reminder 1/3');
+  }, SLOW);
+
+  it('counts a task whose gate is satisfied in storage as open work', () => {
+    const f = makeFixture();
+    const sid = 'stop-gate-satisfied';
+    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Merge', status: 'pending', gate: { type: 'gh_pr', number: 7 } }] });
+    const merged = () => ({ status: 0, stdout: JSON.stringify({ state: 'MERGED', mergedAt: '2026-12-19T10:00:00Z' }), stderr: '' });
+    runGateCheck({
+      runsRoot: join(f.project, 'runs'),
+      ghRunner: merged,
+      tasksFile: L.listPath(sid, L.MAIN, { OMC_TASK_LIST_LOG_DIR: f.logs }) as string,
+    });
+    const r = String(stop(f, sid, { last: PARTIAL }).reason ?? '');
+    expect(r).toContain('Reminder 1/3');
+  }, SLOW);
+
+  it('waits for a timer gate whose time lies within the next 24 hours (23 h away)', () => {
+    const f = makeFixture();
+    const sid = 'stop-gate-timer-23h';
+    const until = new Date(Date.now() + 23 * 60 * 60 * 1000).toISOString();
+    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Publish', status: 'pending', gate: { type: 'timer', until } }] });
+    const r = stop(f, sid, { last: PARTIAL });
+    expect(r.decision).toBeUndefined();
+    expect(r.continue).toBe(true);
+  }, SLOW);
+
+  it('counts a timer gate whose time lies beyond the 24-hour horizon as open work (25 h away)', () => {
+    const f = makeFixture();
+    const sid = 'stop-gate-timer-25h';
+    const until = new Date(Date.now() + 25 * 60 * 60 * 1000).toISOString();
+    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Publish', status: 'pending', gate: { type: 'timer', until } }] });
+    const r = String(stop(f, sid, { last: PARTIAL }).reason ?? '');
+    expect(r).toContain('Reminder 1/3');
+  }, SLOW);
+
+  it('counts a timer gate whose time has come without a gate check', () => {
+    const f = makeFixture();
+    const sid = 'stop-gate-timer';
+    listCall(f, sid, LIST_TOOL, { items: [{ content: 'Publish', status: 'pending', gate: { type: 'timer', until: '2020-01-01T00:00:00Z' } }] });
+    const r = String(stop(f, sid, { last: PARTIAL }).reason ?? '');
+    expect(r).toContain('Reminder 1/3');
   }, SLOW);
 });
