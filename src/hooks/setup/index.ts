@@ -13,6 +13,7 @@ import { join } from 'path';
 import { registerBeadsContext } from '../beads-context/index.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { SESSION_END_MODE_STATE_FILES } from '../../lib/mode-names.js';
 import { normalizeHooksDataForPlatform } from '../../../scripts/lib/hook-command-normalizer.mjs';
 
 // ============================================================================
@@ -345,12 +346,17 @@ export function pruneOldStateFiles(directory: string, maxAgeDays: number = DEFAU
 
         // Check file age
         if (stats.mtimeMs < cutoffTime) {
+          // Only JSON state files are pruned. SQLite databases and lock files
+          // (e.g. .state-mutation-locks.db) may be in use and are never deleted here.
+          if (!file.endsWith('.json')) {
+            continue;
+          }
+
           // For mode state files, only skip if the mode is still active.
           // Inactive (cancelled/completed) mode states should be pruned
           // to prevent stale state reuse across sessions (issue #609).
           const modeStateFiles = [
-            'autopilot-state.json',
-            'ralph-state.json',
+            ...SESSION_END_MODE_STATE_FILES.map((entry) => entry.file),
             'ultrawork-state.json',
           ];
           if (modeStateFiles.includes(file)) {
