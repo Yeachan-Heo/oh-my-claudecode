@@ -531,6 +531,66 @@ describe('LSP daemon server and client', () => {
       content: [{ type: 'text', text: 'hover /work/a.ts' }],
     });
   }, 30_000);
+
+  it('an oversized call request is rejected locally without affecting the connection', async () => {
+    const paths = pathsIn('oversized-request');
+    await serve(paths, [hoverTool()]);
+    const connection = await connect(paths);
+
+    const [huge, small] = await Promise.allSettled([
+      connection.call(
+        'lsp_hover',
+        { file: 'x'.repeat(LSP_DAEMON_MAX_LINE_LENGTH + 1) },
+        { cwd: '/work', timeoutMs: 30_000 },
+      ),
+      connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work', timeoutMs: 30_000 }),
+    ]);
+
+    expect(huge.status).toBe('rejected');
+    if (huge.status === 'rejected') {
+      expect((huge.reason as Error).message).toContain('exceeds');
+      expect(huge.reason).not.toBeInstanceOf(LspDaemonUnavailableError);
+    }
+    expect(small).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: 'hover /work/a.ts' }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+  }, 30_000);
+
+  it.each([
+    ['invalid JSON', '{not json}\n'],
+    ['invalid request envelope', `${JSON.stringify({ id: 'bad-call', method: 'call', tool: 'lsp_hover' })}\n`],
+  ])('a malformed request (%s) on an attached connection closes it and releases its lease', async (_name, malformed) => {
+    const paths = pathsIn('malformed-request');
+    let ran = false;
+    const server = await serve(paths, [
+      {
+        name: 'lsp_hover',
+        handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
+          ran = true;
+          return { content: [{ type: 'text', text: `hover ${String(args.file)}` }] };
+        },
+      },
+    ]);
+    const healthy = await connect(paths);
+    const raw = await rawConnect(paths.socketPath);
+    raw.send({ id: 'attach-bad', method: 'attach' });
+    expect((await raw.next()).id).toBe('attach-bad');
+    await until(() => server.leaseCount() === 2);
+
+    const closed = new Promise<void>((resolve) => raw.socket.once('close', () => resolve()));
+    raw.socket.write(malformed);
+
+    await closed;
+    await until(() => server.leaseCount() === 1);
+    expect(ran).toBe(false);
+    await expect(healthy.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+  });
 });
 
 describe('LSP daemon wire protocol', () => {

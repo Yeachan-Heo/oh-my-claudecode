@@ -6,6 +6,7 @@ import * as net from 'net';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import {
+  LSP_DAEMON_MAX_LINE_LENGTH,
   LSP_DAEMON_PROTOCOL_VERSION,
   LineReader,
   encodeMessage,
@@ -168,6 +169,17 @@ export class LspDaemonConnection {
     const id = randomUUID();
     const timeoutMs = options.timeoutMs ?? LSP_DAEMON_CALL_TIMEOUT_MS;
     return new Promise<LspToolResult>((resolve, reject) => {
+      let payload: string;
+      try {
+        payload = JSON.stringify({ id, method: 'call', tool, args: resolvePathArguments(args, options.cwd) });
+      } catch (error) {
+        reject(new Error(`LSP call ${tool} cannot be encoded: ${toError(error).message}`));
+        return;
+      }
+      if (payload.length > LSP_DAEMON_MAX_LINE_LENGTH) {
+        reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));
+        return;
+      }
       const settle: Settle = (outcome) => {
         clearTimeout(timer);
         options.signal?.removeEventListener('abort', onAbort);
@@ -197,7 +209,7 @@ export class LspDaemonConnection {
       this.pending.set(id, settle);
       options.signal?.addEventListener('abort', onAbort, { once: true });
       try {
-        this.send({ id, method: 'call', tool, args: resolvePathArguments(args, options.cwd) });
+        this.writeLine(payload);
       } catch (error) {
         settle(new LspDaemonUnavailableError(`cannot send LSP call: ${toError(error).message}`));
       }
@@ -236,7 +248,11 @@ export class LspDaemonConnection {
   }
 
   private send(message: LspDaemonRequest): void {
-    this.socket.write(encodeMessage(message));
+    this.writeLine(JSON.stringify(message));
+  }
+
+  private writeLine(payload: string): void {
+    this.socket.write(payload + '\n');
   }
 
   private failAll(error: Error): void {
