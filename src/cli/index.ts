@@ -1740,13 +1740,15 @@ toolPolicyCmd
   .option('--all', 'enable every policy of the pack')
   .option('--policy <names>', 'enable these policies, comma-separated, instead of the safeUnattended ones')
   .option('--category <names>', 'enable the policies of these categories, comma-separated')
-  .action(async (source: string, options: { all?: boolean; policy?: string; category?: string }) => {
+  .option('--sha256 <hex>', 'refuse the download unless the archive has this SHA-256; https URLs only')
+  .action(async (source: string, options: { all?: boolean; policy?: string; category?: string; sha256?: string }) => {
     process.exitCode = await toolPolicyPackAdd(
       source,
       {
         all: options.all,
         policies: options.policy?.split(',').filter(Boolean),
         categories: options.category?.split(',').filter(Boolean),
+        sha256: options.sha256,
       },
       { cwd: process.cwd() },
     );

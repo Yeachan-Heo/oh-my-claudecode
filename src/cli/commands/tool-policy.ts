@@ -91,6 +91,7 @@ export interface PackAddOptions {
   all?: boolean;
   policies?: string[];
   categories?: string[];
+  sha256?: string;
 }
 
 interface PackPolicyInfo {
@@ -112,6 +113,7 @@ export async function toolPolicyPackAdd(source: string, options: PackAddOptions,
       all: options.all === true,
       policies: options.policies ?? [],
       categories: options.categories ?? [],
+      sha256Pin: options.sha256,
     })) as { name: string; enabled: string[] };
     out(`added pack ${result.name}; enabled: ${result.enabled.join(", ") || "none"}`);
     return 0;

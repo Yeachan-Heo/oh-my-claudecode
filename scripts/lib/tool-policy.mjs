@@ -19,6 +19,9 @@ const isKnownName = (name) => POLICIES.some((policy) => policy.name === name) ||
 
 const BYPASS_MODES = new Set(['bypassPermissions', 'dontAsk']);
 
+// How strongly each decision of a hit is enforced; Array.prototype.sort is stable, so equal strength keeps the hit order.
+const STRENGTH = { deny: 3, ask: 2, instruct: 1 };
+
 // The decision of a policy hit. A destructive policy's deny becomes ask where a prompt can answer it: in the auto mode, and in the
 // default mode while the session is careful. Under bypassPermissions and dontAsk no prompt shows, so the deny stays.
 export function decisionFor(policy, decision, { permissionMode = '', careful = false } = {}) {
@@ -103,9 +106,9 @@ function appendLog(stateDir, rows) {
 
 // The decision for one tool call under the switch: null when nothing hits or the switch is off, otherwise { decision, policy, reason }
 // with decision deny, ask or instruct. The hits are the enabled catalog policies, then the custom policy files and their outcomes;
-// the first hit is the one enforced. Observe mode logs each hit as would-<decision> and lets the call through. Every hit, and every
-// untrusted, failed or timed-out custom policy, adds a row to the log. dryRun (omc tool-policy test) enforces in every mode and logs
-// nothing.
+// the strongest hit is the one enforced (deny over ask over instruct), and a tie goes to the earlier hit. Observe mode logs each hit
+// as would-<decision> and lets the call through. Every hit, and every untrusted, failed or timed-out custom policy, adds a row to the
+// log. dryRun (omc tool-policy test) enforces in every mode and logs nothing.
 export async function evaluateToolPolicies({
   toolName,
   toolInput,
@@ -156,7 +159,7 @@ export async function evaluateToolPolicies({
   ];
   if (!dryRun) appendLog(stateDir, rows.map((row) => ({ at, ...row, tool: toolName, argv })));
   if (observe || hits.length === 0) return null;
-  const [hit] = hits;
+  const [hit] = [...hits].sort((a, b) => (STRENGTH[b.decision] ?? 0) - (STRENGTH[a.decision] ?? 0));
   let text = `[tool-policy ${hit.policy}] ${hit.reason}.`;
   if (hit.decision === 'deny' && hit.category === 'destructive') text += ` ${CONFIRM_HINT}`;
   if (config.hint) text += ` ${config.hint}`;

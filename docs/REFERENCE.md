@@ -887,7 +887,7 @@ omc tool-policy disable block-sudo
 omc tool-policy status
 omc tool-policy review      # decisions per policy from the hit log
 omc tool-policy trust .omc/tool-policies/my-rule.mjs   # run a custom policy file until it changes
-omc tool-policy add ./pack [--all | --policy a,b | --category c]
+omc tool-policy add ./pack [--all | --policy a,b | --category c] [--sha256 <hex>]
 omc tool-policy show ./pack.tar.gz                    # manifest and checksum state, no policy file loaded
 omc tool-policy remove pack
 omc tool-policy test --tool Bash --command "sudo ls" --expect deny [--file my-rule.mjs]
