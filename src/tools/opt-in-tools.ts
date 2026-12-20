@@ -9,6 +9,9 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
 import { editTools } from './edit-tools.js';
 import { debugTools } from './debug/tool.js';
+import { isAcpEnabled } from '../acp/config.js';
+import { acpTools } from './acp-tools.js';
+import { binaryTools } from './binary/tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 
@@ -28,8 +31,10 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
-  [TOOL_CATEGORIES.EDIT]: 'edit: edit_file edits project files by hashline tags or find blocks.',
-  [TOOL_CATEGORIES.DEBUG]: 'debug: debug drives one DAP debugger session (launch, breakpoints, stepping, inspection).',
+  [TOOL_CATEGORIES.EDIT]: 'edit: edit_file edits project files by hashline or find blocks.',
+  [TOOL_CATEGORIES.DEBUG]: 'debug: debug drives one DAP debugger session.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
 
@@ -47,10 +52,19 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.DEBUG, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(debugTools as unknown as ToolDef[], TOOL_CATEGORIES.DEBUG)
       : []),
+    ...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(binaryTools as unknown as ToolDef[], TOOL_CATEGORIES.BINARY) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
   ];
+}
+
+/** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
+function groupOn(group: string, env: OptInEnv = process.env): boolean {
+  if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
+  return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }
 
 /**
@@ -58,8 +72,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
  * undefined when no opt-in group is enabled, so the default server sends no instructions.
  */
 export function optInInstructions(env: OptInEnv = process.env): string | undefined {
-  const lines = OPT_IN_GROUPS.filter((group) =>
-    isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS),
-  ).map((group) => GROUP_INSTRUCTIONS[group]);
+  const lines = OPT_IN_GROUPS.filter((group) => groupOn(group, env)).map((group) => GROUP_INSTRUCTIONS[group]);
   return lines.length > 0 ? lines.join('\n') : undefined;
 }

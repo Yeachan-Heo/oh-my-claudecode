@@ -28,6 +28,8 @@ import { wikiTools } from '../tools/wiki-tools.js';
 import { skillsTools } from '../tools/skills-tools.js';
 import { taskListTool } from '../tools/task-list-tools.js';
 import { agentResultTool } from '../tools/agent-result-tools.js';
+import { repoMapTool } from '../tools/repo-map-tools.js';
+import { agentYieldTool } from '../tools/agent-yield-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -60,6 +62,14 @@ export function buildAllTools(env = process.env) {
         // Opt-in: the agent-result tool is registered only when OMC_AGENT_RESULT=1 is set when the server starts.
         ...(env.OMC_AGENT_RESULT === '1'
             ? [{ ...agentResultTool, category: TOOL_CATEGORIES.AGENT_RESULT }]
+            : []),
+        // Opt-in: the repo_map tool is registered only when OMC_REPO_MAP=1 is set when the server starts.
+        ...(env.OMC_REPO_MAP === '1'
+            ? [{ ...repoMapTool, category: TOOL_CATEGORIES.REPO_MAP }]
+            : []),
+        // Opt-in: the agent_yield tool is registered only when OMC_AGENT_YIELD=1 is set when the server starts.
+        ...(env.OMC_AGENT_YIELD === '1'
+            ? [{ ...agentYieldTool, category: TOOL_CATEGORIES.AGENT }]
             : []),
         // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
         ...buildOptInTools(env),
