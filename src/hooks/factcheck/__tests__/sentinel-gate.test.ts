@@ -110,6 +110,14 @@ describe('Sentinel readiness gate', () => {
       });
 
       expect(result.blockers.some(blocker => blocker.includes('argv_parity'))).toBe(false);
+
+      // Mirror case: a claims.cwd outside the workspace must be blocked, which proves the check is live.
+      const mismatched = checkSentinelReadiness({
+        workspace,
+        enabled: true,
+        claims: { cwd: tempDir },
+      });
+      expect(mismatched.blockers.some(blocker => blocker.includes('argv_parity'))).toBe(true);
     } finally {
       rmSync(workspace, { recursive: true, force: true });
     }
