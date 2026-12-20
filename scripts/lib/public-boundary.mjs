@@ -13,7 +13,7 @@ import { closeSync, existsSync, readFileSync, readSync } from 'fs';
 import { basename, resolve } from 'path';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 import { openRegularFile } from './regular-file.mjs';
-import { classifyPrivateText, PUBLIC_BOUNDARY_CATEGORIES } from './public-safe-text.mjs';
+import { classifyPrivateText, compileExpressions, PUBLIC_BOUNDARY_CATEGORIES } from './public-safe-text.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
 
 // Bytes read from a body file or a gist file: the rest of a longer file is not read.
@@ -57,11 +57,12 @@ export function readPublicBoundarySettings(configPath) {
   if (section === null || typeof section !== 'object' || Array.isArray(section)) {
     throw new Error('publicBoundary must be an object');
   }
-  return {
-    orgMarkers: listOf(section, 'orgMarkers'),
-    allowPrivateDocUrls: listOf(section, 'allowPrivateDocUrls'),
-    publicRemotes: listOf(section, 'publicRemotes'),
-  };
+  const orgMarkers = listOf(section, 'orgMarkers');
+  const allowPrivateDocUrls = listOf(section, 'allowPrivateDocUrls');
+  // Compiled here with the flags of the scan, so an expression that does not compile fails the read, not the scan.
+  compileExpressions('publicBoundary.orgMarkers', orgMarkers, 'gi');
+  compileExpressions('publicBoundary.allowPrivateDocUrls', allowPrivateDocUrls, 'i');
+  return { orgMarkers, allowPrivateDocUrls, publicRemotes: listOf(section, 'publicRemotes') };
 }
 
 /** The added lines of a unified diff with zero context, as a Map from the new path to `{ number, text }` lines. */

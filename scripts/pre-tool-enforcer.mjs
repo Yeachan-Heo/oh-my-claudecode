@@ -3407,8 +3407,10 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
 
 // Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
 // directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
-// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash command that names it or runs `omc consent
-// grant`, is denied. The log path is resolved as the kernel reaches it (walkKernelPath).
+// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash or PowerShell command that names it or runs
+// `consent grant` (through any entry point), is denied. These are name checks: a write that reaches the log without naming
+// it (a glob, a variable, a script the model writes and runs) is not caught. The log path is resolved as the kernel reaches
+// it (walkKernelPath).
 const CONSENT_LOG_NAME = 'consents.jsonl';
 function evaluateConsentLogGuard(toolName, data, directory) {
   if (process.env.OMC_STANDING_CONSENTS !== '1') return null;
@@ -3420,9 +3422,9 @@ function evaluateConsentLogGuard(toolName, data, directory) {
     if (PLAN_WRITE_TOOLS.has(toolName)) {
       const target = writeTargetPath(toolName, data, directory);
       hit = target !== null && walkKernelPath(target, cwd) === logPath;
-    } else if (toolName === 'Bash') {
+    } else if (toolName === 'Bash' || toolName === 'PowerShell') {
       const command = (data.tool_input ?? data.toolInput)?.command;
-      hit = typeof command === 'string' && (command.includes(CONSENT_LOG_NAME) || /\bomc\s+consent\s+grant\b/.test(command));
+      hit = typeof command === 'string' && (command.includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/.test(command));
     }
     if (!hit) return null;
     return {
@@ -3505,7 +3507,7 @@ async function main() {
       }
     }
 
-    // Opt-in standing consents (OMC_STANDING_CONSENTS=1): the model cannot write the consent log or grant a consent.
+    // Opt-in standing consents (OMC_STANDING_CONSENTS=1): a direct write to the consent log by name, or a grant command, is refused.
     const consentLogDeny = evaluateConsentLogGuard(toolName, data, directory);
     if (consentLogDeny) {
       consentLogDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('consent-log-guard', consentLogDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);

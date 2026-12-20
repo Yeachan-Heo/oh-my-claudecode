@@ -107,7 +107,7 @@ function maskHttpUrlPaths(text) {
   });
 }
 
-function compileExpressions(name, expressions, flags) {
+export function compileExpressions(name, expressions, flags) {
   return expressions.map((expression, index) => {
     if (typeof expression !== 'string' || expression === '') {
       throw new TypeError(`${name}[${index}] must be a non-empty regular expression string`);

@@ -845,11 +845,11 @@ Opt-in advance approval of one exact subject, for a `PermissionRequest` that the
 - An `Edit`, `Write`, `MultiEdit` or `NotebookEdit` call whose resolved path equals an `edit` consent is allowed.
 - A `WebFetch` call whose URL host equals a `webfetch` consent is allowed.
 
-A consent is granted only from a terminal: `omc consent grant --bash <command> | --edit <path> | --webfetch <host>`, with `--max-uses N` (default 1), `--ttl 2h` (optional term) and `--global` (every project, not only the current one). The command needs an interactive stdin and a typed `yes`; without a TTY it exits 2 and records nothing. `omc consent list` shows each grant with its status and use count; `omc consent revoke <id>` ends a grant.
+A consent is granted only from a terminal: `omc consent grant --bash <command> | --edit <path> | --webfetch <host>`, with `--max-uses N` (default 1), `--ttl 2h` (optional term) and `--global` (every project, not only the current one). The command refuses inside a Claude Code session (when `CLAUDECODE` is set) and needs an interactive stdin and a typed `yes`; in either case it exits 2 and records nothing. `omc consent list` shows each grant with its status and use count; `omc consent revoke <id>` ends a grant.
 
 A use is recorded under the consent-log lock before the allow is returned, so a failed or interrupted call still spends one use. A log that cannot be locked within one second decides nothing, and the normal permission flow asks. Deny rules still apply: a `PermissionRequest` exists only when the host would ask.
 
-The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`), never in a project. The model cannot write it: with the same switch, `pre-tool-enforcer.mjs` denies `Write`, `Edit`, `MultiEdit` and `NotebookEdit` to the log (links followed), and a `Bash` command that names the log or runs `omc consent grant`.
+The log is `consents.jsonl` in the Claude config directory (`CLAUDE_CONFIG_DIR`), never in a project. With the same switch, `pre-tool-enforcer.mjs` denies a direct write to it by name: `Write`, `Edit`, `MultiEdit` and `NotebookEdit` to the log (links followed), and a `Bash` or `PowerShell` command that names the log or runs `consent grant`. These are name checks. A write that reaches the log without naming it (a glob, a variable, a script the model writes and runs) is not denied, so the log is not sealed against the model.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
