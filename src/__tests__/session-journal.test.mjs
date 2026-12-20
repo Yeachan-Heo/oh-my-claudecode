@@ -6,9 +6,9 @@
  */
 
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -85,6 +85,32 @@ describe('session journal: writing', () => {
     expect(readJournal(stateRoot, 's1').filter((row) => row.t === 'prompt')).toEqual([]);
   });
 
+  it('writes no row for a shell command that is not git', () => {
+    recordToolEvent('post', { session_id: 's1', tool_name: 'Bash', tool_input: { command: 'npm test' } }, stateRoot, { env: ON });
+    recordToolEvent('post', { session_id: 's1', tool_name: 'Bash', tool_input: { command: 'git commit -m "wip"' } }, stateRoot, { env: ON });
+    expect(readJournal(stateRoot, 's1').map((row) => row.t)).toEqual(['git']);
+  });
+
+  it('stops appending to a journal of 4 MiB or more', () => {
+    const path = journalPath(stateRoot, 'big');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, 'x'.repeat(4 * 1024 * 1024));
+    recordPrompt(stateRoot, 'big', null, PROMPT_B, ON);
+    expect(statSync(path).size).toBe(4 * 1024 * 1024);
+  });
+
+  it('removes the journal files of a session idle for 30 days, and keeps the others', async () => {
+    scenario('old', stateRoot);
+    scenario('new', stateRoot);
+    const dir = join(stateRoot, 'state', 'session-journal');
+    const past = new Date(Date.now() - 31 * 24 * 3600 * 1000);
+    for (const name of readdirSync(dir)) if (name.startsWith('old--')) utimesSync(join(dir, name), past, past);
+    const { pruneSessionJournals } = await import(JOURNAL_MODULE);
+    pruneSessionJournals(stateRoot);
+    expect(readdirSync(dir).filter((name) => name.startsWith('old--'))).toEqual([]);
+    expect(readJournal(stateRoot, 'new')).toHaveLength(7);
+  });
+
   it('writes nothing while the switch is off', () => {
     recordPrompt(stateRoot, 's1', null, PROMPT_B, {});
     recordToolEvent('post', { session_id: 's1', tool_name: 'Write', tool_input: { file_path: 'a.ts' } }, stateRoot, { env: {} });
@@ -132,6 +158,40 @@ describe('session journal: the block after a compaction', () => {
     scenario();
     const first = journalBlock(stateRoot, 's1');
     for (let i = 0; i < 9; i += 1) expect(journalBlock(stateRoot, 's1')).toBe(first);
+  });
+
+  it('names the agent in the pointer of a subagent journal, and session_resume reads that row back', () => {
+    recordPrompt(stateRoot, 's1', 'a1', PROMPT_A, ON);
+    recordPrompt(stateRoot, 's1', 'a1', PROMPT_B, ON);
+    expect(journalBlock(stateRoot, 's1', 'a1')).toContain('session_resume(session_id:"s1", agent_id:"a1", seq:1)');
+    expect(sessionResume(stateRoot, 's1', 1, 'a1')).toContain('keep the old tests green');
+    expect(journalBlock(stateRoot, 's1')).toBe('');
+  });
+
+  it('keeps the head of a newest request longer than 640 bytes and points to the whole row', () => {
+    const long = `Why does the build fail? ${'filler text '.repeat(60)}TAILMARK`;
+    expect(bytes(long)).toBeGreaterThan(640);
+    recordPrompt(stateRoot, 's1', null, long, ON);
+    const block = journalBlock(stateRoot, 's1');
+    expect(block).toContain('Why does the build fail?');
+    expect(block).toContain('session_resume(session_id:"s1", seq:1)');
+    expect(block).not.toContain('TAILMARK');
+    expect(bytes(block)).toBeLessThanOrEqual(BLOCK_MAX_BYTES);
+  });
+
+  it('keeps the open tasks and the changed files when 80 short errors are open', () => {
+    recordToolEvent('post', {
+      session_id: 's1', tool_name: 'TodoWrite', tool_input: { todos: [{ content: 'Port the journal', status: 'in_progress' }] },
+    }, stateRoot, { env: ON });
+    for (let i = 0; i < 3; i += 1) recordToolEvent('post', { session_id: 's1', tool_name: 'Edit', tool_input: { file_path: 'foo.ts' } }, stateRoot, { env: ON });
+    for (let i = 0; i < 80; i += 1) {
+      recordToolEvent('failure', { session_id: 's1', tool_name: 'Bash', tool_input: { command: `make s${i}` }, error: `x${i}` }, stateRoot, { env: ON });
+    }
+    const block = journalBlock(stateRoot, 's1');
+    expect(bytes(block)).toBeLessThanOrEqual(BLOCK_MAX_BYTES);
+    expect(block).toContain('Open errors:');
+    expect(block).toContain('Port the journal');
+    expect(block).toContain('foo.ts (3 edits)');
   });
 
   it('shows nothing of another session in the same directory', () => {
@@ -277,6 +337,22 @@ describe('session journal: the hooks', () => {
     expect(toolHook('post-tool-use-failure.mjs', FAILED_TEST, ON).map((row) => row.t)).toEqual(['error']);
     const rows = toolHook('post-tool-use-failure.mjs', { ...FAILED_TEST, error: '[Request interrupted by user]', is_interrupt: true }, ON);
     expect(rows.map((row) => row.t)).toEqual(['error']);
+  });
+
+  it('the tool hooks write one row each with the Jev registry and the journal both on', () => {
+    const both = { ...ON, OMC_JEV: 'compaction:active', OMC_JEV_LOG_DIR: join(root, 'jev') };
+    toolHook('post-tool-verifier.mjs', EDIT, both);
+    expect(toolHook('post-tool-use-failure.mjs', FAILED_TEST, both).map((row) => row.t)).toEqual(['file', 'error']);
+  });
+
+  it('adds no block after a compaction when the registry rule does not want the work state', () => {
+    const jev = { OMC_JEV: 'compaction:active', OMC_JEV_LOG_DIR: join(root, 'jev') };
+    scenario('s1', join(project, '.omc'));
+    mkdirSync(join(root, 'jev', 'compaction-spool'), { recursive: true });
+    writeFileSync(join(root, 'jev', 'compaction-spool', 's1--1.json'), JSON.stringify({
+      event: 'compact', ts: new Date().toISOString(), result: 'jev', agent_id: null, cascade_dropped: 0,
+    }));
+    expect(sessionStart('compact', { ...ON, ...jev })).not.toContain(JOURNAL_HEADER);
   });
 
   it('writes no row from either tool hook while the switch is off', () => {
