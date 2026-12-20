@@ -10,6 +10,8 @@ import { type ChannelRuntime, planChannelSources, sourceInstructions, startChann
 import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
 import { createChannelServer, pollChannelInbox, registerChannelTool, runChannelServer } from './channel-server.js';
 import './sources/homeassistant.js';
+// Registers the msgraph source; it starts only when OMC_CHANNEL_SOURCES names it.
+import './sources/msgraph.js';
 
 hardenWindowsExeSearch();
 

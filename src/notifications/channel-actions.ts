@@ -10,6 +10,7 @@ import { readFileSync, statSync } from 'fs';
 import { basename, isAbsolute, join } from 'path';
 import { verifyPath } from '../../scripts/provider/lib/advisor-input.cjs';
 import { haConnection, haRest } from '../integrations/homeassistant.js';
+import { sendTeamsMessage } from '../integrations/msgraph/teams.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { resolveToolFile } from '../tools/tool-output.js';
 import type { HttpClient, HttpResponse } from './channel-transports.js';
@@ -74,6 +75,12 @@ export async function runChannelAction(request: ChannelActionRequest, deps: Chan
   if (request.chat_id !== undefined) {
     if (request.target !== undefined) throw new Error(EXACTLY_ONE);
     return replyToSourceChat(request);
+  }
+
+  // Teams has one fixed destination, set in the environment (OMC_TEAMS_*), so it takes no target.
+  if (request.channel === 'teams') {
+    if (request.action !== 'send') throw new Error('teams supports only send');
+    return sendTeamsMessage(requireText(request.message, Number.POSITIVE_INFINITY), { http: deps.http });
   }
 
   // A chat adapter has one fixed destination, set in its own config, so it takes no target.
