@@ -348,7 +348,7 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     const slash = String.fromCharCode(92);
     const q = slash + '"';
     const input = [
-      `bash -c "curl $(cat <<${q}EOF${q}`,
+      `bash -c "curl ${slash}$(cat <<${q}EOF${q}`,
       'https://example.com/',
       'EOF',
       `) -U user:${SECRET}"`,
@@ -357,8 +357,20 @@ describe('maskJevState: the decisions of the table, one by one', () => {
   });
 
   it('decodes ANSI-C quoted heredoc delimiters', () => {
+    const slash = String.fromCharCode(92);
     const input = [
-      `bash -c "curl $(cat <<$'EOF'`,
+      `bash -c "curl ${slash}$(cat <<$'EOF'`,
+      'https://example.com/',
+      'EOF',
+      `) -U user:${SECRET}"`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('decodes numeric ANSI-C escapes in heredoc delimiters', () => {
+    const slash = String.fromCharCode(92);
+    const input = [
+      `bash -c "curl ${slash}$(cat <<$'${slash}x45OF'`,
       'https://example.com/',
       'EOF',
       `) -U user:${SECRET}"`,
@@ -368,6 +380,31 @@ describe('maskJevState: the decisions of the table, one by one', () => {
 
   it('does not treat argument keywords as command-position case keywords', () => {
     const input = `bash -c 'curl $(echo if case x in >&2; printf https://example.com) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('ignores literal opening braces when balancing parameter expansions', () => {
+    const input = `bash -c 'curl $(printf https://example.com/\${x:-{}}) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('scopes serialized login events across mixed-type array elements', () => {
+    const input = JSON.stringify({ argv: ['docker', 'login', 0], command: `command -p redis-cli -a ${SECRET}` });
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('tracks nested substitutions inside arithmetic quoted spans', () => {
+    const input = `bash -c 'curl $(declare -A x; (( x["$(printf "(")"] = 0 )); printf https://example.com/) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('consumes command position when scanning a quoted program name', () => {
+    const input = `bash -c 'curl $("echo" case x in >&2; printf https://example.com) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('tracks case-pattern closers at their actual parenthesis depth', () => {
+    const input = `bash -c 'command $( (case x in x) :;; esac); docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
     expect(asText(input)).not.toContain(SECRET);
   });
 
