@@ -10,7 +10,7 @@ import type { PolicyEvidence } from '../evidence.js';
 import type { OmcStateSource, ReplyState } from '../omc-state.js';
 import { parsePolicy, type PolicyDocument } from '../schema.js';
 import type { PolicyFinding } from '../types.js';
-import type { WorkerProfile } from '../vocabulary.js';
+import { CANONICAL_TEAM_ROLES, type WorkerProfile } from '../vocabulary.js';
 
 const SECURITY_OFF: SecurityConfig = {
   restrictToolPaths: false,
@@ -85,10 +85,27 @@ describe('policy check, team role routing', () => {
 describe('policy check, team workers', () => {
   const POLICY: PolicyDocument = { team: { workers: { allowPermissionProfiles: ['read'] } } };
 
-  it('reports a role whose worker profile is not allowed, and only when that role is checked', () => {
+  it('reports a role whose worker profile is not allowed', () => {
     const omc = fakeOmc({ profile: 'guarded' });
     expect(ids(run(POLICY, omc, 'critic'))).toEqual(['policy/team-worker-profile-disallowed']);
-    expect(run(POLICY, omc)).toEqual([]);
+  });
+
+  it('checks every canonical role without a role, so a global profile rule is enforced by a plain check', () => {
+    const policy: PolicyDocument = { team: { workers: { allowPermissionProfiles: ['guarded'] } } };
+    const findings = run(policy, fakeOmc({ profile: 'bypass' }));
+    expect(ids(findings)).toEqual(CANONICAL_TEAM_ROLES.map(() => 'policy/team-worker-profile-disallowed'));
+    expect(findings.map((finding) => finding.message)).toEqual(
+      CANONICAL_TEAM_ROLES.map((role) => expect.stringContaining(`the ${role} worker runs`)),
+    );
+  });
+
+  it('checks a scope rule for its own role without a role, and for no other role', () => {
+    const policy: PolicyDocument = {
+      scopes: { readers: { roles: ['critic'], team: { workers: { allowPermissionProfiles: ['read'] } } } },
+    };
+    const findings = run(policy, fakeOmc({ profile: 'guarded' }));
+    expect(ids(findings)).toEqual(['policy/team-worker-profile-disallowed']);
+    expect(findings[0].message).toContain('the critic worker runs');
   });
 
   it('gives no finding for a profile the policy allows', () => {

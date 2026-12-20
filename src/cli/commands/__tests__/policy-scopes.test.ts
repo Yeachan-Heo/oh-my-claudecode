@@ -58,7 +58,7 @@ afterEach(() => {
 });
 
 describe('omc policy check --role', () => {
-  it('reports a worker profile that the role scope does not allow, and nothing without the role', () => {
+  it('reports a worker profile that the role scope does not allow, with the role and without it', () => {
     writePolicy(READERS_POLICY);
     // The global rule is met, so only the scope rule can report.
     writeFileAt(join('.claude', 'settings.json'), JSON.stringify({ permissions: { deny: ['Read(.env)'] } }));
@@ -72,7 +72,11 @@ describe('omc policy check --role', () => {
     ]);
 
     logged = [];
-    expect(policyCheckCommand({ cwd: root, json: true, evidence: evidence(), omc })).toBe(0);
+    expect(policyCheckCommand({ cwd: root, json: true, evidence: evidence(), omc })).toBe(1);
+    const plain = JSON.parse(logged.join('\n'));
+    expect(plain.findings.map((finding: { checkId: string }) => finding.checkId)).toEqual([
+      'policy/team-worker-profile-disallowed',
+    ]);
   });
 
   it('exits 2 for a role that CANONICAL_TEAM_ROLES does not name', () => {
