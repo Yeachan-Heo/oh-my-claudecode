@@ -21,6 +21,9 @@ import { join } from 'node:path';
 import { readPortfolio } from './portfolio.mjs';
 import { defaultWindow, nextWindow, sinceWall, toWall } from './window.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const STATE_FILE = 'report-state.json';
 const VALUE_FLAGS = new Set(['--root', '--since', '--tz', '--now', '--cadence', '--state-dir']);
