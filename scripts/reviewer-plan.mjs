@@ -197,9 +197,10 @@ function loadMaintainerRoutes(file) {
   });
 }
 
-function historyLogins(repoPath, pathspec, identities) {
+// History is read from the base, so the commits of the change itself are not evidence of familiarity.
+function historyLogins(repoPath, baseRef, pathspec, identities) {
   const logins = new Set();
-  const emails = git(repoPath, ['log', `--max-count=${HISTORY_LIMIT}`, '--format=%aE', '--', `:(literal)${pathspec}`]);
+  const emails = git(repoPath, ['log', `--max-count=${HISTORY_LIMIT}`, '--format=%aE', baseRef, '--', `:(literal)${pathspec}`]);
   for (const email of emails.split('\n')) {
     const login = identities.get(email.trim().toLowerCase());
     if (login !== undefined) logins.add(login);
@@ -241,11 +242,11 @@ function recommend({ repoPath, baseRef, excluded, identities, routes }) {
       route.fallback.forEach((login) => note(login, 'repository_declared_cross_module_fallback'));
     }
 
-    let history = historyLogins(repoPath, file, identities);
+    let history = historyLogins(repoPath, baseRef, file, identities);
     let historyCode = 'changed_path_git_history';
     const directory = posix.dirname(file);
     if (history.size === 0 && directory !== '.') {
-      history = historyLogins(repoPath, directory, identities);
+      history = historyLogins(repoPath, baseRef, directory, identities);
       historyCode = 'module_git_history';
     }
     history.forEach((login) => note(login, historyCode));
