@@ -320,6 +320,11 @@ describe('errorSeriesKey', () => {
     // The space between $( and a subshell group distinguishes it from $(( arithmetic.
     expect(exit('test -f "$( (pwd))"/__omc_missing__'))
       .not.toBe(exit('test -f "$((pwd))"/__omc_missing__'));
+    // A newline before the inner group is a separator too, not arithmetic padding.
+    expect(exit('unset pwd; test -f "$(\n(pwd))"/__omc_missing_91ff__'))
+      .not.toBe(exit('unset pwd; test -f "$((pwd))"/__omc_missing_91ff__'));
+    expect(exit('unset pwd; test -f "$(\n(pwd))"/__omc_missing_91ff__'))
+      .not.toBe(exit('unset pwd; test -f "$( (pwd))"/__omc_missing_91ff__'));
   });
 
   it('preserves command-separator newlines while normalizing line layout', () => {

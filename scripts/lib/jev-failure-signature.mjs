@@ -210,7 +210,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     const top = stack[stack.length - 1];
     const ch = command[i];
     const hadLeadingSpace = top.leadingSpace === true;
-    if (!isHorizontalBlank(ch)) top.leadingSpace = false;
+    const hadLeadingNewline = top.leadingNewline === true;
+    if (!isHorizontalBlank(ch)) {
+      top.leadingSpace = false;
+      top.leadingNewline = false;
+    }
     if (top.quote === 'glob') {
       out += ch;
       if (top.globQuote === 'single') {
@@ -518,7 +522,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         wordStart = false;
         continue;
       }
-      if (hadLeadingSpace) out += ' '; // `$( (` is a subshell, while `$((` is arithmetic
+      if (hadLeadingNewline) out += '\n'; // `$(\n(` is a subshell, while `$((` is arithmetic
+      else if (hadLeadingSpace) out += ' '; // `$( (` is a subshell, while `$((` is arithmetic
       flushSpace();
       out += ch;
       const patternOpen = casePatternOpens.has(i);
@@ -575,6 +580,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       } else if (out.length > top.start) {
         if (!out.endsWith('\n')) out += '\n'; // a command separator, not a space
         top.start = out.length;
+      } else if (top.paren) {
+        top.leadingNewline = true; // keep the line break before an inner subshell group
       }
       wordStart = true;
     } else if (isHorizontalBlank(ch)) {
