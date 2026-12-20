@@ -49,12 +49,12 @@ function quotaLevel(windowPercent, weekPercent, limits) {
 // One without a unit is classed by reset time as parseZaiResponse (src/hud/usage-api.ts) does: the earliest
 // reset is the 5 h window and the next one the week.
 function windowBuckets(limits) {
-  const tokens = limits.filter((l) => l?.type === 'TOKENS_LIMIT' && typeof l.percentage === 'number');
+  const tokens = limits.filter((l) => (l?.type === 'TOKENS_LIMIT' || l?.type === 'TIME_LIMIT') && typeof l.percentage === 'number');
   const resetKey = (l) => (Number.isFinite(l.nextResetTime) && l.nextResetTime > 0 ? l.nextResetTime : Infinity);
   const unitless = tokens
-    .filter((l) => l.unit == null)
-    .sort((a, b) => (resetKey(a) === resetKey(b) ? a.percentage - b.percentage : resetKey(a) - resetKey(b)));
-  const windowLimit = tokens.find((l) => l.unit === 3) ?? unitless[0];
+    .filter((l) => l.unit !== 3 && l.unit !== 6)
+    .sort((a, b) => (resetKey(a) === resetKey(b) ? b.percentage - a.percentage : resetKey(a) - resetKey(b)));
+  const windowLimit = unitless[0] ?? tokens.find((l) => l.unit === 3);
   const weekLimit = tokens.find((l) => l.unit === 6) ?? unitless.find((l) => l !== windowLimit);
   return { windowLimit, weekLimit };
 }
