@@ -86,7 +86,7 @@ describe('workflow registry — aliases and classification', () => {
   it('classifies all 92 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 92 = 88 + goal-draft + co-change + blue-green-deploy + pr-program.
+    // execute/review/research and graph ship as real skill directories; 93 = 88 + goal-draft + co-change + blue-green-deploy + pr-program + session-audit.
     expect(skills).toHaveLength(92);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
