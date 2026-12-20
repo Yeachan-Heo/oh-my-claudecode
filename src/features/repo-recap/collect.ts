@@ -124,7 +124,8 @@ export function classifyPrs(prs: OpenPr[], ownAuthors: ReadonlySet<string>): PrC
     if (pr.reviewDecision === 'CHANGES_REQUESTED') problems.push('changes requested');
     if (overlaps[i].length > 0) problems.push(`overlaps ${overlaps[i].map((n) => `#${n}`).join(', ')}`);
 
-    const category: PrCategory = ownAuthors.has(pr.author)
+    // A PR whose author is an empty login (a deleted account) is never own.
+    const category: PrCategory = pr.author !== '' && ownAuthors.has(pr.author)
       ? 'own'
       : problems.length > 0 ? 'problematic' : 'reviewable';
 
@@ -134,6 +135,7 @@ export function classifyPrs(prs: OpenPr[], ownAuthors: ReadonlySet<string>): PrC
 
   const byAuthor = new Map<string, ClassifiedPr[]>();
   for (const pr of classified) {
+    if (pr.author === '') continue;
     const list = byAuthor.get(pr.author) ?? [];
     list.push(pr);
     byAuthor.set(pr.author, list);
@@ -194,6 +196,8 @@ export interface RepoRecapData {
   releases: ReleaseItem[];
   mergedPullRequests: MergedPrItem[];
   ownAuthors: OwnAuthors;
+  /** A list that reached its gh limit: its count is a floor, not the total. */
+  truncated: { openPullRequests: boolean; openIssues: boolean };
 }
 
 export type RepoRecapResult = { ok: true; data: RepoRecapData } | { ok: false; reason: string };
@@ -227,14 +231,14 @@ function readRecap(options: RepoRecapOptions, runner: GhRunner): RepoRecapData {
   const repo = parseRepo(must(run(['repo', 'view', ...(options.repo ? [options.repo] : []), '--json', 'nameWithOwner,url']), 'repo view'));
   const scope = ['--repo', repo.nameWithOwner];
 
-  const openPrs = parseArray<RawPr>(
+  const rawOpenPrs = parseArray<RawPr>(
     must(run(['pr', 'list', '--state', 'open', '--limit', String(OPEN_PR_LIMIT), '--json', 'number,title,author,createdAt,url,additions,changedFiles,reviewDecision,isDraft,files', ...scope]), 'pr list'),
     'pr list',
-  ).map(toOpenPr);
-  const issues = parseArray<RawIssue>(
+  );
+  const rawIssues = parseArray<RawIssue>(
     must(run(['issue', 'list', '--state', 'open', '--limit', String(ISSUE_LIMIT), '--json', 'number,title,author,createdAt,url,labels,assignees', ...scope]), 'issue list'),
     'issue list',
-  ).map(toIssue);
+  );
   const releases = parseArray<RawRelease>(
     must(run(['release', 'list', '--limit', String(RELEASE_LIMIT), '--json', 'tagName,name,publishedAt,isPrerelease', ...scope]), 'release list'),
     'release list',
@@ -250,17 +254,21 @@ function readRecap(options: RepoRecapOptions, runner: GhRunner): RepoRecapData {
     ? { source: 'collaborators', logins: lines(collaborators.stdout) }
     : {
         source: 'merged-authors',
-        logins: [...new Set(mergedPullRequests.map((pr) => pr.author))],
+        logins: [...new Set(mergedPullRequests.map((pr) => pr.author).filter((login) => login !== ''))],
         note: `collaborators unavailable (${firstLine(collaborators.stderr)}); own PRs are authors of recently merged PRs`,
       };
 
   return {
     repo,
-    pullRequests: classifyPrs(openPrs, new Set(ownAuthors.logins)),
-    issues,
+    pullRequests: classifyPrs(rawOpenPrs.map(toOpenPr), new Set(ownAuthors.logins)),
+    issues: rawIssues.map(toIssue),
     releases,
     mergedPullRequests,
     ownAuthors,
+    truncated: {
+      openPullRequests: rawOpenPrs.length >= OPEN_PR_LIMIT,
+      openIssues: rawIssues.length >= ISSUE_LIMIT,
+    },
   };
 }
 

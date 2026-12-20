@@ -30,7 +30,7 @@ Recap a repository from its live GitHub state, ready to paste into a team channe
    - **Quick fix**: a small, actionable bug report or enhancement.
    - **Feature request**: a larger scope that needs design discussion.
 4. **Own PRs.** If `ownAuthors.source` is `merged-authors`, state in one line that the own-PR list is inferred from recently merged PRs, and print the collector's `note`.
-5. **Summary.** Write 5 to 6 bullets: open PR and issue counts; the most active authors; main risks (oversized PRs, changes requested, overlaps); quick wins (reviewable PRs of size XS or S); bug fixes needed; status of own PRs.
+5. **Summary.** Write 5 to 6 bullets: open PR and issue counts; the most active authors; main risks (oversized PRs, changes requested, overlaps); quick wins (reviewable PRs of size XS or S); bug fixes needed; status of own PRs. If the collector sets `truncated` to true for a list, print that count with a `+` (for example `50+`) and say in the same bullet that the list is cut at the collector's limit.
 6. **Render** the template below in the chosen language.
 
 ## Language headings
@@ -75,4 +75,5 @@ Only with `--copy` or an explicit request. Use the first tool found: `pbcopy`, t
 - Read-only. Never run a gh write subcommand (create, edit, close, comment, merge, label) for this skill.
 - Every count and number comes from the collector output. Do not invent or estimate one.
 - No inflation: a PR that overlaps another is named as overlapping, not hidden.
+- A count with a `+` is a floor. Never present it as the total.
 - Clusters are reported with their suggested review order (smallest first), not as a verdict on the author.

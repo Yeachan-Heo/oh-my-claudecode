@@ -1660,7 +1660,7 @@ const computerCmd = program
 
 computerCmd
   .command('doctor')
-  .description('Check that this host can run computer use (on Linux: an X11 display)')
+  .description('Check that this host can run computer use (on Linux: that DISPLAY is set)')
   .action(async () => {
     const { computerDoctorCommand } = await import('./commands/computer.js');
     const result = computerDoctorCommand();

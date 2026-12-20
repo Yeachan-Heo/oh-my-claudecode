@@ -8,16 +8,8 @@ import { IDLE_CPU_PERCENT, type ProcessEvidence, type ProcSample } from './colle
 export const CPU_LOOP_PERCENT = 90;
 /** 4 GiB resident. */
 export const HIGH_RSS_KB = 4_194_304;
-export const LONG_CHILD_SECONDS = 600;
 
-export type StuckClass =
-  | 'uninterruptible'
-  | 'stopped'
-  | 'zombie'
-  | 'cpu-loop'
-  | 'network-wait-suspect'
-  | 'high-rss'
-  | 'long-child';
+export type StuckClass = 'uninterruptible' | 'stopped' | 'zombie' | 'cpu-loop' | 'network-wait-suspect' | 'high-rss';
 
 const PROPOSALS: Record<StuckClass, string> = {
   uninterruptible:
@@ -26,9 +18,8 @@ const PROPOSALS: Record<StuckClass, string> = {
   zombie: 'Exited but not reaped. Its parent process has to collect it, so look at the parent.',
   'cpu-loop': `Busy at ${CPU_LOOP_PERCENT}% CPU or more in every sample. Capture a profile or the last debug log lines before deciding to stop it.`,
   'network-wait-suspect':
-    'Asleep with almost no CPU in every sample. Check the connections listed; a stalled peer or a dropped network path is the usual cause.',
+    'Asleep with almost no CPU in every sample, and sockets open. It may be waiting for input or for a stalled peer; check the connections listed.',
   'high-rss': 'Resident memory is 4 GiB or more. Check for a leak; saving work and restarting the session is the usual fix.',
-  'long-child': 'A child process has run for 10 minutes or more. Check whether it is a server or a job that was left behind.',
 };
 
 export interface Diagnosis {
@@ -36,15 +27,22 @@ export interface Diagnosis {
   proposals: string[];
 }
 
-export function classifyProcess(evidence: Pick<ProcessEvidence, 'samples' | 'children'>): Diagnosis {
+export function classifyProcess(evidence: Pick<ProcessEvidence, 'samples' | 'connections'>): Diagnosis {
   const everySample = (test: (sample: ProcSample) => boolean) => evidence.samples.every(test);
   const classes: StuckClass[] = [];
   if (everySample((sample) => sample.state === 'D' || sample.state === 'U')) classes.push('uninterruptible');
-  if (everySample((sample) => sample.state === 'T')) classes.push('stopped');
+  // T: stopped by job control or a signal. t: stopped by a debugger (ptrace). Both are stopped.
+  if (everySample((sample) => sample.state === 'T' || sample.state === 't')) classes.push('stopped');
   if (everySample((sample) => sample.state === 'Z')) classes.push('zombie');
   if (everySample((sample) => sample.cpuPercent >= CPU_LOOP_PERCENT)) classes.push('cpu-loop');
-  if (everySample((sample) => sample.state === 'S' && sample.cpuPercent < IDLE_CPU_PERCENT)) classes.push('network-wait-suspect');
+  // Without an open socket there is no network to be waiting on, so an idle session with none is not flagged.
+  if (
+    evidence.connections !== null &&
+    evidence.connections > 0 &&
+    everySample((sample) => sample.state === 'S' && sample.cpuPercent < IDLE_CPU_PERCENT)
+  ) {
+    classes.push('network-wait-suspect');
+  }
   if (everySample((sample) => sample.rssKb >= HIGH_RSS_KB)) classes.push('high-rss');
-  if (evidence.children.some((child) => child.ageSeconds >= LONG_CHILD_SECONDS)) classes.push('long-child');
   return { classes, proposals: classes.map((stuckClass) => PROPOSALS[stuckClass]) };
 }

@@ -13,14 +13,15 @@ import { collectRepoRecap, type RepoRecapData } from '../../features/repo-recap/
 export function formatRepoRecapSummary(data: RepoRecapData): string {
   const { prs, clusters } = data.pullRequests;
   const count = (category: string) => prs.filter((pr) => pr.category === category).length;
+  // A list cut at its gh limit is shown with a plus sign: its count is a floor.
   const lines = [
     data.repo.nameWithOwner,
-    `open PRs: ${prs.length} (own ${count('own')}, reviewable ${count('reviewable')}, problematic ${count('problematic')})`,
+    `open PRs: ${prs.length}${data.truncated.openPullRequests ? '+' : ''} (own ${count('own')}, reviewable ${count('reviewable')}, problematic ${count('problematic')})`,
   ];
   if (clusters.length > 0) {
     lines.push(`clusters: ${clusters.map((c) => `${c.author} (${c.count})`).join(', ')}`);
   }
-  lines.push(`open issues: ${data.issues.length}`);
+  lines.push(`open issues: ${data.issues.length}${data.truncated.openIssues ? '+' : ''}`);
   lines.push(`releases listed: ${data.releases.length}`);
   lines.push(`merged PRs listed: ${data.mergedPullRequests.length}`);
   lines.push(

@@ -26,9 +26,10 @@ Each process is read three times, 1.5 s apart. The two intervals between the rea
 | stopped | state T in every sample | whether someone stopped it on purpose |
 | zombie | state Z in every sample | the parent process, which has to reap it |
 | cpu-loop | CPU at 90% or more in every sample | a profile, or the last debug log lines |
-| network-wait-suspect | state S and under 1% CPU in every sample | the connections the report lists |
+| network-wait-suspect | state S, under 1% CPU and at least one open socket in every sample | the connections the report lists |
 | high-rss | resident memory of 4 GiB or more | a leak; saving work and restarting the session |
-| long-child | a child process 10 minutes old or more | whether it is a server or a job left behind |
+
+Child processes are listed with their age in seconds. No class comes from them: long-lived helper processes are normal in a session.
 
 ## Rules
 

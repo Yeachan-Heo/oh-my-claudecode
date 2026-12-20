@@ -715,7 +715,7 @@ omc session stuck "no output for 10 minutes"
 
 - Read-only: reads `/proc` and `claude agents --json`, and never sends a signal to a process
 - A target made only of digits is a PID; any other text is a symptom description, printed and never passed to a command
-- Each process is sampled three times, 1.5 s apart, and classified as `uninterruptible`, `stopped`, `zombie`, `cpu-loop`, `network-wait-suspect`, `high-rss`, or `long-child`; the proposals are text only
+- Each process is sampled three times, 1.5 s apart, and classified as `uninterruptible`, `stopped`, `zombie`, `cpu-loop`, `network-wait-suspect` (with an open socket), or `high-rss`; child processes are listed with their age; the proposals are text only
 - Command lines and debug-log lines are masked for secrets before printing; the last 200 debug-log lines are read from `~/.claude/debug/<session-id>.txt`
 - Exit codes: 0 done, 1 the PID does not exist or the session list cannot be read, 2 unsupported platform (Linux only)
 
@@ -1541,7 +1541,7 @@ For complete documentation, see **[Performance Monitoring Guide](./PERFORMANCE-M
 ```bash
 omc hud                              # Render the current HUD statusline
 omc team status <team-name>          # Inspect a running team job
-OMC_COMPUTER=1 omc computer doctor   # Check computer-use prerequisites (on Linux: an X11 DISPLAY)
+OMC_COMPUTER=1 omc computer doctor   # Check computer-use prerequisites (on Linux: that DISPLAY is set; the X server is not probed)
 tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
 ```

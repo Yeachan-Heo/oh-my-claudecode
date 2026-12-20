@@ -1,6 +1,7 @@
 /**
  * `omc computer doctor`: checks that this host can run computer use (opt-in: OMC_COMPUTER=1). Computer use on Linux needs an
  * X11 display. A Wayland session is usable when DISPLAY points at XWayland; without DISPLAY there is no X11 display to drive.
+ * On Linux the check reads only the DISPLAY variable: it does not connect to the X server.
  */
 
 export interface ComputerDoctorOptions {
@@ -39,5 +40,5 @@ export function computerDoctorCommand(options: ComputerDoctorOptions = {}): Comp
         'X11 applications under XWayland work once DISPLAY is set, native Wayland applications cannot be targeted.',
     };
   }
-  return { code: 0, stdout: `X11 display: DISPLAY=${display}` };
+  return { code: 0, stdout: `DISPLAY=${display} is set; the X server is not probed.` };
 }

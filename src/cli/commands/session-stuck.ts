@@ -49,7 +49,9 @@ function formatEvidence(evidence: ProcessEvidence): string[] {
   }
   if (evidence.logTail !== null) {
     lines.push(`  debug log, last ${evidence.logTail.length} lines:`);
-    for (const line of evidence.logTail) lines.push(`    ${maskSecrets(line)}`);
+    // Masked as one text: a value on the line after its name, and a key block, span lines.
+    const masked = evidence.logTail.length > 0 ? maskSecrets(evidence.logTail.join('\n')).split('\n') : [];
+    for (const line of masked) lines.push(`    ${line}`);
   }
   return lines;
 }
