@@ -218,6 +218,26 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
   });
 
+  it('reconciles a pending escalation left by an interrupted recorder', () => {
+    const fake = fakeGh();
+    const at = Date.now();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress', at);
+    const state = readFleetState(stateDir);
+    state.prs['o/r#12'] = {
+      ...state.prs['o/r#12'],
+      rounds: 8,
+      escalationPending: true,
+      escalationOwnerPid: 2_147_483_647,
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(state));
+
+    const entry = record(fake.runner, 9, 'progress', at + 1000);
+
+    expect(entry.needsHumanAt).not.toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
+  });
+
   it('undoes the stop label when escalation fails after adding it', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
@@ -462,6 +482,33 @@ describe('PR fleet rearm', () => {
     const entry = readFleetState(stateDir).prs['o/r#12'];
     expect(entry).toMatchObject({ takeover: true, needsHumanAt: null });
     expect(entry.rearmPending).toBeUndefined();
+  });
+
+  it('restores a fresh stop label when an older rearm removal finishes late', () => {
+    const fake = fakeGh();
+    const settings = { maxRounds: 1, autoReleaseDays: 3 };
+    const at = Date.now();
+    recordFleetRound({ stateDir, gh: fake.runner, settings, now: at, enabled: true }, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    let raced = false;
+    const slowRemoval: GhRunner = (args) => {
+      if (!raced && args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        raced = true;
+        // A second recorder reconciles the pending rearm and completes a fresh escalation before this removal lands.
+        recordFleetRound(
+          { stateDir, gh: fake.runner, settings, now: at + 1000, enabled: true },
+          { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' },
+        );
+      }
+      return fake.runner(args);
+    };
+
+    rearmFleetPr({ stateDir, gh: slowRemoval, settings, now: at + 2000, enabled: true }, 'o/r', 12);
+
+    expect(raced).toBe(true);
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(fake.labels.get(12)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
   });
 
   it('recovers a failed takeover-label edit on the next round', () => {
