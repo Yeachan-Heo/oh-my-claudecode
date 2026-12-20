@@ -127,8 +127,8 @@ describe('omc fleet', () => {
     process.env.OMC_FLEET = '1';
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
       status: 0,
-      stdout: args[0] === 'pr' && args[1] === 'list'
-        ? JSON.stringify([{ number: 5, title: 'Fix', labels: [{ name: 'omc:takeover' }], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [] }])
+      stdout: args[0] === 'api' && args[1] === 'graphql'
+        ? JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 5, title: 'Fix', labels: { nodes: [{ name: 'omc:takeover' }] }, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: { contexts: { nodes: [] } } }] } } } }])
         : '',
       stderr: '',
     }));
@@ -145,7 +145,7 @@ describe('omc fleet', () => {
       if (args[0] === 'repo') return { status: 0, stdout: '{"nameWithOwner":"o/r"}', stderr: '' };
       return {
         status: 0,
-        stdout: JSON.stringify([{ number: 5, title: 'Fix', labels: [{ name: 'omc:takeover' }], mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [] }]),
+        stdout: JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 5, title: 'Fix', labels: { nodes: [{ name: 'omc:takeover' }] }, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: { contexts: { nodes: [] } } }] } } } }]),
         stderr: '',
       };
     });
@@ -158,7 +158,11 @@ describe('omc fleet', () => {
 
   it('reports an empty sweep and releases nothing when no takeover is stopped', async () => {
     process.env.OMC_FLEET = '1';
-    vi.mocked(defaultGhRunner).mockImplementation(() => ({ status: 0, stdout: '[]', stderr: '' }));
+    vi.mocked(defaultGhRunner).mockImplementation(() => ({
+      status: 0,
+      stdout: JSON.stringify([{ data: { repository: { pullRequests: { nodes: [] } } } }]),
+      stderr: '',
+    }));
 
     await run('sweep', '--repo', 'o/r');
 

@@ -322,20 +322,31 @@ describe('PR fleet list', () => {
   const pr = (number: number, extra: Record<string, unknown> = {}) => ({
     number,
     title: `PR ${number}`,
-    labels: [{ name: FLEET_TAKEOVER_LABEL }],
+    labels: { nodes: [{ name: FLEET_TAKEOVER_LABEL }] },
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'CLEAN',
-    statusCheckRollup: [{ conclusion: 'SUCCESS', state: '' }],
+    statusCheckRollup: { contexts: { nodes: [{ conclusion: 'SUCCESS' }] } },
     ...extra,
   });
 
-  function listRunner(prs: unknown[], seen: string[][] = []): GhRunner {
+  /** Each entry of `pages` is one page of the paginated takeover query, as `--slurp` prints it. */
+  function pagedRunner(pages: unknown[][], seen: string[][] = []): GhRunner {
     return (args) => {
       seen.push(args);
-      if (args[0] === 'pr' && args[1] === 'list') return { status: 0, stdout: JSON.stringify(prs), stderr: '' };
       if (args[0] === 'repo' && args[1] === 'view') return { status: 0, stdout: JSON.stringify({ nameWithOwner: 'o/r' }), stderr: '' };
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        return {
+          status: 0,
+          stdout: JSON.stringify(pages.map((nodes) => ({ data: { repository: { pullRequests: { nodes } } } }))),
+          stderr: '',
+        };
+      }
       return { status: 1, stdout: '', stderr: `unexpected gh call: ${args.join(' ')}` };
     };
+  }
+
+  function listRunner(prs: unknown[], seen: string[][] = []): GhRunner {
+    return pagedRunner([prs], seen);
   }
 
   it('gives one row per PR under takeover with its state', () => {
@@ -343,8 +354,8 @@ describe('PR fleet list', () => {
     const rows = listFleetPrs(ctxWith(listRunner([
       pr(1),
       pr(2, { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
-      pr(3, { statusCheckRollup: [{ conclusion: 'FAILURE', state: '' }] }),
-      pr(4, { labels: [{ name: FLEET_TAKEOVER_LABEL }, { name: FLEET_NEEDS_HUMAN_LABEL }] }),
+      pr(3, { statusCheckRollup: { contexts: { nodes: [{ conclusion: 'FAILURE' }] } } }),
+      pr(4, { labels: { nodes: [{ name: FLEET_TAKEOVER_LABEL }, { name: FLEET_NEEDS_HUMAN_LABEL }] } }),
     ])), 'o/r');
     expect(rows.map((r) => [r.pr, r.state])).toEqual([
       [1, 'working'],
@@ -362,6 +373,24 @@ describe('PR fleet list', () => {
       [5, 'idle'],
       [6, 'idle'],
     ]);
+  });
+
+  it('reads every page of the takeover query, so a PR past the first page is still listed', () => {
+    const seen: string[][] = [];
+    const rows = listFleetPrs(ctxWith(pagedRunner([[pr(1)], [pr(2)]], seen)), 'o/r');
+    expect(rows.map((r) => r.pr)).toEqual([1, 2]);
+    const query = seen.find((args) => args[0] === 'api' && args[1] === 'graphql');
+    expect(query).toBeDefined();
+    expect(query).toContain('--paginate');
+    expect(query).toContain('--slurp');
+    expect(query).toContain('owner=o');
+    expect(query).toContain('name=r');
+  });
+
+  it('refuses a --repo that is not owner/name instead of querying gh', () => {
+    const seen: string[][] = [];
+    expect(() => listFleetPrs(ctxWith(listRunner([], seen)), 'o/r/extra')).toThrow(/owner\/name/);
+    expect(seen).toEqual([]);
   });
 
   it('reads the current repository when --repo is not given', () => {
@@ -409,18 +438,24 @@ describe('PR fleet sweep', () => {
   }
 
   /**
-   * `listed` is what `gh pr list` reports; `live` is what `gh pr view` and
+   * `listed` is what the takeover query reports, split into pages of `pageSize`; `live` is what `gh pr view` and
    * `gh pr edit` see. They differ only to test the re-check before a change.
    */
-  function sweepRunner(listed: Map<number, string[]>, live: Map<number, Set<string>>, log: string[][]): GhRunner {
+  function sweepRunner(listed: Map<number, string[]>, live: Map<number, Set<string>>, log: string[][], pageSize = Infinity): GhRunner {
     const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
     return (args) => {
       log.push(args);
       const [cmd, sub] = args;
-      const pr = Number(args[2]);
-      if (cmd === 'pr' && sub === 'list') {
-        return ok(JSON.stringify([...listed].map(([number, names]) => ({ number, title: `PR ${number}`, labels: names.map((name) => ({ name })) }))));
+      if (cmd === 'api' && sub === 'graphql') {
+        const nodes = [...listed].map(([number, names], index) => ({ number, title: `PR ${number}`, labels: { nodes: names.map((name) => ({ name })) }, page: index }));
+        const pages: Array<typeof nodes> = [];
+        for (const node of nodes) {
+          const page = Math.floor(node.page / pageSize);
+          (pages[page] ??= []).push(node);
+        }
+        return ok(JSON.stringify(pages.map((pageNodes) => ({ data: { repository: { pullRequests: { nodes: pageNodes } } } }))));
       }
+      const pr = Number(args[2]);
       if (cmd === 'pr' && sub === 'view') {
         return ok(JSON.stringify({ labels: [...(live.get(pr) ?? new Set<string>())].map((name) => ({ name })) }));
       }
@@ -437,9 +472,9 @@ describe('PR fleet sweep', () => {
 
   const BOTH = [FLEET_TAKEOVER_LABEL, FLEET_NEEDS_HUMAN_LABEL];
 
-  function run(listed: Map<number, string[]>, live: Map<number, Set<string>>) {
+  function run(listed: Map<number, string[]>, live: Map<number, Set<string>>, pageSize?: number) {
     const log: string[][] = [];
-    const ctx: FleetContext = { stateDir, gh: sweepRunner(listed, live, log), settings: SETTINGS, now: NOW, enabled: true };
+    const ctx: FleetContext = { stateDir, gh: sweepRunner(listed, live, log, pageSize), settings: SETTINGS, now: NOW, enabled: true };
     const outcomes = sweepFleetPrs(ctx, 'o/r');
     return { outcomes, log };
   }
@@ -476,6 +511,18 @@ describe('PR fleet sweep', () => {
     const released = outcomes.filter((o) => o.action === 'released').map((o) => o.pr);
     expect(released).toEqual([24, 23, 22]);
     expect(live.get(21)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+  });
+
+  it('releases a stopped PR that only the second page of the takeover query reports', () => {
+    writeStopped({ 41: 4, 42: 4 });
+    const listed = new Map<number, string[]>([[41, [FLEET_TAKEOVER_LABEL]], [42, BOTH]]);
+    const live = new Map([[41, new Set([FLEET_TAKEOVER_LABEL])], [42, new Set(BOTH)]]);
+
+    const { outcomes } = run(listed, live, 1);
+
+    expect(outcomes).toEqual([expect.objectContaining({ pr: 42, action: 'released' })]);
+    expect(live.get(42)?.has(FLEET_TAKEOVER_LABEL)).toBe(false);
+    expect(live.get(41)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
   });
 
   it('skips a PR whose labels changed between the list and the change', () => {
@@ -589,7 +636,9 @@ describe('PR fleet registry under concurrent writers', () => {
     const labels = [{ name: FLEET_TAKEOVER_LABEL }, { name: FLEET_NEEDS_HUMAN_LABEL }];
     const ok = (stdout = '') => ({ status: 0, stdout, stderr: '' });
     const runner: GhRunner = (args) => {
-      if (args[0] === 'pr' && args[1] === 'list') return ok(JSON.stringify([{ number: 7, title: 'PR 7', labels }]));
+      if (args[0] === 'api' && args[1] === 'graphql') {
+        return ok(JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 7, title: 'PR 7', labels: { nodes: labels } }] } } } }]));
+      }
       if (args[0] === 'pr' && args[1] === 'view') return ok(JSON.stringify({ labels }));
       if (args[0] === 'pr' && args[1] === 'edit') return ok();
       if (args[0] === 'pr' && args[1] === 'comment') {

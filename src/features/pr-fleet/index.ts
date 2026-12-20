@@ -267,13 +267,60 @@ export interface FleetListRow {
   state: FleetPrState;
 }
 
+interface GhCheckContext {
+  conclusion?: string;
+  state?: string;
+}
+
 interface GhFleetPr {
   number: number;
   title: string;
   labels: Array<{ name: string }>;
   mergeable?: string;
   mergeStateStatus?: string;
-  statusCheckRollup?: Array<{ conclusion?: string; state?: string }>;
+  statusCheckRollup?: GhCheckContext[];
+}
+
+/** The GraphQL shape of one page of `repository.pullRequests`, as `gh api graphql` returns it. */
+interface GhFleetPrNode {
+  number: number;
+  title: string;
+  labels?: { nodes?: Array<{ name: string }> };
+  mergeable?: string;
+  mergeStateStatus?: string;
+  statusCheckRollup?: { contexts?: { nodes?: GhCheckContext[] } };
+}
+
+interface GhFleetPrPage {
+  data?: { repository?: { pullRequests?: { nodes?: GhFleetPrNode[] } } };
+}
+
+/**
+ * One page of open takeover PRs. `gh pr list` stops at its `--limit`, so every page of this connection is fetched
+ * instead: a PR past the first page must still be listed and swept.
+ */
+const FLEET_PR_QUERY = `query($owner: String!, $name: String!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, labels: ["${FLEET_TAKEOVER_LABEL}"], first: 100, after: $endCursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        mergeable
+        mergeStateStatus
+        labels(first: 50) { nodes { name } }
+        statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { conclusion } ... on StatusContext { state } } } }
+      }
+    }
+  }
+}`;
+
+function splitRepo(repo: string): { owner: string; name: string } {
+  const parts = repo.split('/');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new FleetError(`--repo must be owner/name, got "${repo}"`);
+  }
+  return { owner: parts[0], name: parts[1] };
 }
 
 const FAILED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'STARTUP_FAILURE', 'ACTION_REQUIRED']);
@@ -303,13 +350,28 @@ export function resolveFleetRepo(ctx: FleetContext, repo?: string): string {
   return view.nameWithOwner;
 }
 
+/** Every open PR that carries omc:takeover, gathered from all pages of the paginated query. */
+function listTakeoverPrs(ctx: FleetContext, repo: string): GhFleetPr[] {
+  const { owner, name } = splitRepo(repo);
+  const pages = parseJson<GhFleetPrPage[]>(
+    run(ctx, ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${FLEET_PR_QUERY}`, '-F', `owner=${owner}`, '-F', `name=${name}`]),
+    `pr list ${repo}`,
+  );
+  const nodes = pages.flatMap((page) => page.data?.repository?.pullRequests?.nodes ?? []);
+  return nodes.map((node) => ({
+    number: node.number,
+    title: node.title,
+    labels: node.labels?.nodes ?? [],
+    mergeable: node.mergeable,
+    mergeStateStatus: node.mergeStateStatus,
+    statusCheckRollup: node.statusCheckRollup?.contexts?.nodes ?? [],
+  }));
+}
+
 /** Every open PR that carries omc:takeover, with its state. */
 export function listFleetPrs(ctx: FleetContext, repo: string): FleetListRow[] {
   const state = readFleetState(ctx.stateDir);
-  const prs = parseJson<GhFleetPr[]>(
-    run(ctx, ['pr', 'list', '--repo', repo, '--label', FLEET_TAKEOVER_LABEL, '--state', 'open', '--limit', '200', '--json', 'number,title,labels,mergeable,mergeStateStatus,statusCheckRollup']),
-    `pr list ${repo}`,
-  );
+  const prs = listTakeoverPrs(ctx, repo);
   return prs.map((pr) => ({
     repo,
     pr: pr.number,
@@ -339,10 +401,7 @@ function hasFleetLabels(labels: Array<{ name: string }>): boolean {
 export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   assertFleetEnabled(ctx);
   const state = readFleetState(ctx.stateDir);
-  const listed = parseJson<Array<{ number: number; labels: Array<{ name: string }> }>>(
-    run(ctx, ['pr', 'list', '--repo', repo, '--label', FLEET_TAKEOVER_LABEL, '--state', 'open', '--limit', '200', '--json', 'number,labels']),
-    `pr list ${repo}`,
-  );
+  const listed = listTakeoverPrs(ctx, repo);
   const cutoff = ctx.now - ctx.settings.autoReleaseDays * DAY_MS;
   const candidates: Array<{ pr: number; stoppedAt: number }> = [];
   for (const pr of listed) {
