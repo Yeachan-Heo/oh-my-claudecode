@@ -639,6 +639,28 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(c.fake.requests.filter(isRef)).toHaveLength(4);
   });
 
+  it('(38) moving a cache_control breakpoint does not change the user-turn advice key', async () => {
+    const c = await startMoa('m38');
+    tagAnswers(c.fake, () => 'cache');
+    const firstMessages = [
+      { role: 'user', content: [{ type: 'text', text: 'cached plan', cache_control: { type: 'ephemeral' } }] },
+    ];
+    const nextMessages = [
+      { role: 'user', content: [{ type: 'text', text: 'cached plan' }] },
+      toolUse('t1'),
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'file body', cache_control: { type: 'ephemeral' } }] },
+    ];
+
+    const first = await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', firstMessages) });
+    expect(first.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+    const next = await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', nextMessages) });
+    expect(next.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+    const advice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(advice).toContain('answer from ref-a for cache');
+  });
+
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {
     const c = await startMoa('m7');
     const body = moaBody('sonnet', [user('hello')]);

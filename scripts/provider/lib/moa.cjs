@@ -132,8 +132,21 @@ function textOf(content) {
 }
 
 // Key of the turn a request belongs to inside one conversation: a hash of the stable conversation prefix through its
-// latest opening user message (a user message without tool_result) and the number of user turns up to it. Tool iterations
+// latest opening user message (a message without tool_result) and the number of user turns up to it. Tool iterations
 // after that opening message share the key; different earlier context cannot reuse another turn's advice. Null without a user turn.
+function stripCacheControl(value) {
+  if (Array.isArray(value)) return value.map(stripCacheControl);
+  if (value && typeof value === 'object') {
+    const cleaned = {};
+    for (const [key, child] of Object.entries(value)) {
+      if (key === 'cache_control') continue;
+      cleaned[key] = stripCacheControl(child);
+    }
+    return cleaned;
+  }
+  return value;
+}
+
 function turnKeyOf(messages) {
   let turns = 0;
   let openingIndex = -1;
@@ -144,7 +157,8 @@ function turnKeyOf(messages) {
     openingIndex = index;
   }
   if (openingIndex === -1) return null;
-  const digest = createHash('sha256').update(JSON.stringify(messages.slice(0, openingIndex + 1))).digest('hex');
+  const prefix = stripCacheControl(messages.slice(0, openingIndex + 1));
+  const digest = createHash('sha256').update(JSON.stringify(prefix)).digest('hex');
   return `${digest}:${turns}`;
 }
 
