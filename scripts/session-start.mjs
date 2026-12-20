@@ -2414,7 +2414,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const planDelivered = planClaim ? fitStartBlocks(messages, [planClaim], resolveSessionStartContextBudget()) : [];
     if (planDelivered.length > 0) {
       messages = [...messages, ...planDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
 
     // model-overlay: the block for the session model is fitted after the handoff block and committed with the other
@@ -2436,7 +2436,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const overlayDelivered = overlayBlock ? fitStartBlocks(messages, [overlayBlock], resolveSessionStartContextBudget()) : [];
     if (overlayDelivered.length > 0) {
       messages = [...messages, ...overlayDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
     }
     // end model-overlay
 
@@ -2459,8 +2459,11 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     const treeDelivered = tree ? fitStartBlocks(messages, [tree], resolveSessionStartContextBudget()) : [];
     if (treeDelivered.length > 0) {
       messages = [...messages, ...treeDelivered];
-      additionalContext = buildSessionStartAdditionalContext(messages);
     }
+
+    // The printed context and the fingerprint come from one selection, so the fingerprint records the order that was printed.
+    const finalSections = selectSessionStartSections(messages, isStable);
+    additionalContext = finalSections.join('\n');
 
     // Claim only what the final context carries (after the context is built, as the restore claim is).
     if (handoffDelivered.length > 0) {
@@ -2473,7 +2476,7 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
     }
 
-    recordStartFingerprintSafely(omcRoot, sessionId, data.source || null, selectSessionStartSections(messages, isStable));
+    recordStartFingerprintSafely(omcRoot, sessionId, data.source || null, finalSections);
 
     if (messages.length > 0 || userMessages.length > 0) {
       const output = {

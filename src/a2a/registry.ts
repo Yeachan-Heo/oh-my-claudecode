@@ -6,8 +6,9 @@
  *
  * Secret values accept `$VAR` (environment) and `!command` (shell). A project
  * file cannot run commands, because the repository it lives in must not be
- * able to execute code on this machine. `$$` and `!!` escape a leading `$` or
- * `!` into a literal.
+ * able to execute code on this machine. It cannot read the environment either,
+ * and it cannot carry an auth block at all: the hosts that receive a credential
+ * come from the user file only. `$$` and `!!` escape a leading `$` or `!` into a literal.
  */
 
 import { execFile } from 'child_process';
@@ -175,6 +176,10 @@ export function loadA2aRegistry(options: { cwd: string; userConfigDir?: string }
         );
         continue;
       }
+      if (entry.auth) {
+        diagnostics.push(`${label} rejected: an auth block is not allowed in the project file; move the entry to the user file`);
+        continue;
+      }
     }
     loaded.push({
       name: entry.name,
@@ -213,6 +218,7 @@ export async function resolveSecret(
   if (raw.startsWith('$$') || raw.startsWith('!!')) return raw.slice(1);
   const variable = /^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(raw);
   if (variable) {
+    if (source === 'project') throw new Error(`$${variable[1]} is not read from the project file; move the entry to the user file`);
     const value = env[variable[1]];
     if (value === undefined || value === '') throw new Error(`environment variable ${variable[1]} is not set`);
     return value;
