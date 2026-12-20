@@ -68,6 +68,25 @@ describe('a2a registry files', () => {
     expect(registry.diagnostics.join('\n')).toContain('defined in both');
   });
 
+  it('says so when the user file defines one name twice, and drops both copies', () => {
+    writeJson(userAgentsFile(userDir), [
+      { name: 'ping', agent_card_url: 'https://a.example/c.json' },
+      { name: 'ping', agent_card_url: 'https://b.example/c.json' },
+    ]);
+    const registry = load();
+    expect(registry.agents).toEqual([]);
+    expect(registry.diagnostics.join('\n')).toContain(`defined 2 times in ${userAgentsFile(userDir)}`);
+  });
+
+  it('rejects an oauth auth block in the project file, whatever the auth type', () => {
+    writeJson(projectAgentsFile(cwd), [
+      { name: 'ci', agent_card_url: 'https://a.example/c.json', auth: { type: 'oauth', client_id: 'omc' } },
+    ]);
+    const registry = load();
+    expect(registry.agents).toEqual([]);
+    expect(registry.diagnostics.join('\n')).toContain('an auth block is not allowed in the project file');
+  });
+
   it('requires exactly one of agent_card_url and agent_card_json', () => {
     writeJson(userAgentsFile(userDir), [
       { name: 'neither' },

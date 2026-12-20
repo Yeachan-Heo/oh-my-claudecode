@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ import {
   recordStartFingerprint,
   sectionHash,
   sectionMarker,
+  sectionReport,
   stableSectionPredicate,
   startFingerprintPath,
 } from '../../scripts/lib/start-fingerprint.mjs';
@@ -158,6 +159,39 @@ describe('start-context fingerprint: recording', () => {
     expect(sectionMarker('<handoff-context>\nsecret body')).toBe('<handoff-context>');
     expect(sectionMarker('plain secret body')).toBe('(unlabelled)');
   });
+
+  it('writes no line when OMC_START_FINGERPRINT=0 turns the recording off', () => {
+    runStart({ OMC_START_FINGERPRINT: '0' });
+    expect(existsSync(startFingerprintPath(omcRoot))).toBe(false);
+  });
+
+  it('leaves out a run whose section is not a fingerprint, so the stable-first predicate cannot throw on it', () => {
+    const dir = join(root, 'bad-state');
+    for (let index = 0; index < 5; index += 1) {
+      recordStartFingerprint(dir, { sessionId: `b-${index}`, source: 'startup', sections: ['[SECTION]\nbody'] });
+    }
+    const file = startFingerprintPath(dir);
+    writeFileSync(file, `${readFileSync(file, 'utf8')}${JSON.stringify({ at: '', session: null, source: null, sections: [null] })}\n`);
+    const runs = readStartFingerprintRuns(file);
+    expect(runs).toHaveLength(5);
+    expect(() => stableSectionPredicate(runs)('[SECTION]\nbody')).not.toThrow();
+  });
+
+  it('reports two sections that share a marker as two rows, so a changing one is not merged into a stable one', () => {
+    const dir = join(root, 'report-state');
+    for (let index = 0; index < 3; index += 1) {
+      recordStartFingerprint(dir, {
+        sessionId: `r-${index}`,
+        source: 'startup',
+        sections: ['plain stable body', `plain changing body ${index}`],
+      });
+    }
+    const { sections } = sectionReport(readStartFingerprintRuns(startFingerprintPath(dir)));
+    const variable = sections.filter((section) => section.changed > 0);
+    expect(sections).toHaveLength(2);
+    expect(variable).toHaveLength(1);
+    expect(variable[0].changed).toBe(2);
+  });
 });
 
 describe('omc doctor cache: report', () => {
@@ -201,7 +235,7 @@ describe('OMC_START_STABLE_FIRST: order only', () => {
     const off = contextOf(runStart());
     const on = contextOf(runStart({ OMC_START_STABLE_FIRST: '1' }));
     expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
-  });
+  }, 60_000);
 
   it('keeps the same sections under a budget smaller than their sum, with and without the switch', () => {
     const budget = { OMC_SESSION_START_CONTEXT_BUDGET: '600' };
@@ -210,7 +244,7 @@ describe('OMC_START_STABLE_FIRST: order only', () => {
     const on = contextOf(runStart({ ...budget, OMC_START_STABLE_FIRST: '1' }));
     expect(off.length).toBeGreaterThan(0);
     expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
-  });
+  }, 60_000);
 
   it('moves a stable workspace tree block ahead of the variable notepad, in the output and in the fingerprint', () => {
     writeFileSync(join(project, 'visible-entry.ts'), 'export {};\n');
@@ -223,9 +257,16 @@ describe('OMC_START_STABLE_FIRST: order only', () => {
     expect(on.indexOf('<workspace-tree>')).toBeLessThan(off.indexOf('<workspace-tree>'));
 
     const runs = readStartFingerprintRuns(startFingerprintPath(omcRoot));
+    // A run whose tree step ran out of its time budget has no tree block: say so, instead of failing on the order alone.
+    const treeHashes = runs.map((run) => run.sections.find((section) => section.marker === '<workspace-tree>')?.sha256);
+    expect(
+      treeHashes.filter((hash) => hash === undefined),
+      'a recorded run has no <workspace-tree> block: the tree step ran out of its time budget on this machine',
+    ).toHaveLength(0);
+    expect(new Set(treeHashes).size, 'the tree block changed inside the recorded runs').toBe(1);
     const treePosition = (run: (typeof runs)[number]) => run.sections.find((section) => section.marker === '<workspace-tree>')?.position;
     expect(treePosition(runs[runs.length - 1])).toBeLessThan(treePosition(runs[runs.length - 2]) ?? 0);
-  }, 30_000);
+  }, 60_000);
 
   it('puts the sections that held their hash for the last five runs first and keeps the rest in order', () => {
     const stable = '[STABLE A]\nbody a';

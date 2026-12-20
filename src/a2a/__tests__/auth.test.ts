@@ -89,4 +89,22 @@ describe('buildAuthHeaders', () => {
     expect(() => readFileSync(marker)).toThrow();
   });
 
+  it('refuses google-credentials over plain http, without running gcloud', async () => {
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const marker = join(root, 'gcloud-ran');
+    writeFileSync(join(bin, 'gcloud'), `#!/bin/sh\necho ran > "${marker}"\necho tok\n`);
+    chmodSync(join(bin, 'gcloud'), 0o755);
+    const env = { PATH: `${bin}:${process.env.PATH ?? ''}` };
+    await expect(
+      buildAuthHeaders(agent({ type: 'google-credentials' }), 'http://storage.googleapis.com/card.json', env),
+    ).rejects.toThrow('https');
+    expect(() => readFileSync(marker)).toThrow();
+  });
+
+  it('names gcloud auth login as the fix when print-access-token fails', async () => {
+    await expect(
+      buildAuthHeaders(agent({ type: 'google-credentials' }), 'https://storage.googleapis.com/card.json', { PATH: '' }),
+    ).rejects.toThrow('gcloud auth login');
+  });
 });

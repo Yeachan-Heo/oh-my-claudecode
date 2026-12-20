@@ -8,6 +8,7 @@ import {
   a2aSwitchOn,
   discoverAgent,
   listAgents,
+  loginAgent,
   setAgentEnabledByName,
   showAgent,
   type A2aCommandContext,
@@ -132,7 +133,44 @@ describe('omc a2a agents enable / disable', () => {
   });
 
   it('refuses an unknown name and changes no file', async () => {
+    const file = userAgentsFile(userDir);
+    writeJson(file, [{ name: 'partner', agent_card_url: 'https://a.example/card.json' }]);
+    const before = readFileSync(file, 'utf8');
     expect(await setAgentEnabledByName(ctx(), 'nobody', false)).toBe(1);
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+});
+
+describe('omc a2a commands with the switch off', () => {
+  it('refuses every command with no request and no file change', async () => {
+    const file = userAgentsFile(userDir);
+    writeJson(file, [{ name: 'partner', agent_card_url: 'https://a.example/card.json', enabled: true }]);
+    const before = readFileSync(file, 'utf8');
+    let requests = 0;
+    server = createServer((_req, res) => {
+      requests += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('no port');
+    const cardUrl = `http://127.0.0.1:${address.port}/card.json`;
+
+    const commands = [
+      () => listAgents(ctx({})),
+      () => showAgent(ctx({}), 'partner'),
+      () => loginAgent(ctx({}), 'partner'),
+      () => setAgentEnabledByName(ctx({}), 'partner', false),
+      () => discoverAgent(ctx({}), cardUrl, 'added'),
+    ];
+    for (const command of commands) {
+      expect(await command()).toBe(1);
+    }
+    expect(err.filter((line) => line.includes('OMC_A2A=1'))).toHaveLength(commands.length);
+    expect(out).toEqual([]);
+    expect(requests).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe(before);
   });
 });
 

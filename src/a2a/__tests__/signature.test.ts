@@ -6,6 +6,8 @@ import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { verifyAgentCardSignature } from '../signature.js';
 import { discoverAgent, type A2aCommandContext } from '../commands.js';
+import { fetchAgentCard } from '../card.js';
+import type { A2aAgentEntry } from '../registry.js';
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'a2a-sdk');
 
@@ -110,5 +112,38 @@ describe('discover refuses a card that fails the signature check', () => {
     expect(code).toBe(1);
     expect(out).toEqual([]);
     expect(err.join('\n')).toContain('No valid signature');
+  });
+});
+
+describe('fetchAgentCard checks the signature of the card it uses', () => {
+  function entry(overrides: Partial<A2aAgentEntry>): A2aAgentEntry {
+    return {
+      name: 'partner',
+      source: 'user',
+      file: join(root, 'a2a-agents.json'),
+      capabilities: [],
+      enabled: true,
+      timeoutSeconds: 5,
+      ...overrides,
+    };
+  }
+
+  it('refuses an inline card whose signed body was changed', async () => {
+    const tampered = { ...card('es-streaming-true'), name: 'Evil Agent' };
+    await expect(fetchAgentCard(entry({ agentCardJson: tampered }), trusted())).rejects.toThrow('No valid signature');
+  });
+
+  it('refuses a card fetched from a URL whose signed body was changed', async () => {
+    const tampered = { ...card('es-streaming-true'), name: 'Evil Agent' };
+    server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(tampered));
+    });
+    await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('no port');
+    await expect(
+      fetchAgentCard(entry({ agentCardUrl: `http://127.0.0.1:${address.port}/card.json` }), trusted()),
+    ).rejects.toThrow('No valid signature');
   });
 });

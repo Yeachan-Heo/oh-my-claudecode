@@ -60,9 +60,25 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
         res.end(JSON.stringify({ access_token: 'AT-2', token_type: 'Bearer', expires_in: 3600 }));
         return;
       }
+      if (form.get('grant_type') === 'refresh_token' && form.get('refresh_token') === 'RT-TEXT') {
+        res.end(JSON.stringify({ access_token: 'AT-3', token_type: 'Bearer', expires_in: '3600' }));
+        return;
+      }
       res.writeHead(400);
       res.end(JSON.stringify({ error: 'invalid_grant' }));
     });
+    return;
+  }
+  if (url.pathname === '/redirect') {
+    // A token endpoint that moves the request elsewhere: the client must not send the secret again.
+    res.writeHead(307, { location: `${base}/token` });
+    res.end();
+    return;
+  }
+  if (url.pathname === '/revoked') {
+    // A resource that refuses the access token AT-1, the way a revoked token is refused.
+    res.writeHead(req.headers.authorization === 'Bearer AT-2' ? 200 : 401);
+    res.end();
     return;
   }
   if (url.pathname === '/task') {
@@ -249,5 +265,26 @@ describe('oauth access tokens', () => {
       'omc a2a login oauth-agent',
     );
     expect(resourceAuth).toHaveLength(0);
+  });
+
+  it('refreshes and retries once when the resource refuses a token that is not yet near expiry', async () => {
+    writeTokens({ access_token: 'AT-1', refresh_token: 'RT-1', expires_at: Date.now() + 3_600_000, token_url: `${base}/token` });
+    const response = await fetchWithAuthRetry(oauthAgent({ type: 'oauth', client_id: 'omc' }), `${base}/revoked`, {});
+    expect(response.status).toBe(200);
+    expect(tokenForms.at(-1)?.get('grant_type')).toBe('refresh_token');
+    expect(JSON.parse(readFileSync(oauthTokenFile('oauth-agent'), 'utf8')).access_token).toBe('AT-2');
+  });
+
+  it('does not follow a redirect from the token endpoint, so the secret is not sent again', async () => {
+    writeTokens({ access_token: 'AT-1', refresh_token: 'RT-1', expires_at: Date.now() - 1000, token_url: `${base}/redirect` });
+    await expect(buildAuthHeaders(oauthAgent({ type: 'oauth', client_id: 'omc' }), `${base}/task`)).rejects.toThrow('HTTP 307');
+    expect(tokenForms).toHaveLength(0);
+  });
+
+  it('reads an expires_in sent as a string as the token lifetime', async () => {
+    writeTokens({ access_token: 'AT-1', refresh_token: 'RT-TEXT', expires_at: Date.now() - 1000, token_url: `${base}/token` });
+    const headers = await buildAuthHeaders(oauthAgent({ type: 'oauth', client_id: 'omc' }), `${base}/task`);
+    expect(headers).toEqual({ Authorization: 'Bearer AT-3' });
+    expect(JSON.parse(readFileSync(oauthTokenFile('oauth-agent'), 'utf8')).expires_at).toBeGreaterThan(Date.now());
   });
 });
