@@ -226,6 +226,23 @@ describe('standup skill: worktrees and prs', () => {
     expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
   });
 
+  posixIt('--since counts an executable-bit change whose file mtime is old', () => {
+    const { repo, wtA } = makeWorktreeRepo();
+    const script = join(wtA, 'run.sh');
+    writeFileSync(script, '#!/bin/sh\n');
+    git(wtA, ['add', 'run.sh']);
+    commitAt(wtA, 'add script', Math.floor(Date.now() / 1000) - 7_200);
+    const old = new Date(Date.now() - 7_200_000);
+    utimesSync(script, old, old);
+    chmodSync(script, 0o755);
+
+    const result = standup(repo, ['worktrees', '--since', '30m', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{ branch: string }>;
+    expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
+  });
+
   posixIt('--since measures a modified symlink own mtime instead of its old target mtime', () => {
     const { repo, wtA } = makeWorktreeRepo();
     const link = join(wtA, 'link');

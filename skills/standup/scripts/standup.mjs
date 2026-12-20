@@ -25,7 +25,7 @@
  */
 
 import { mkdir, readdir, readFile, writeFile, rmdir, rename, stat, unlink } from "node:fs/promises";
-import { lstatSync, statSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
@@ -150,8 +150,12 @@ function sleep(ms) {
 // with a replacement lock can never unlink the replacement holder's token.
 const LOCK_OWNER_PREFIX = "owner-";
 
+function lockOwnerName(token) {
+  return `${LOCK_OWNER_PREFIX}${token}`;
+}
+
 function lockOwnerPath(lock, token) {
-  return join(lock, `${LOCK_OWNER_PREFIX}${token}`);
+  return join(lock, lockOwnerName(token));
 }
 
 function newLockToken() {
@@ -183,13 +187,21 @@ async function acquireLock(lock) {
     if (created) {
       try {
         await writeFile(lockOwnerPath(lock, token), "", { flag: "wx" });
-        return token;
       } catch {
         // A delayed stale reaper may remove this still-empty directory before we write our token.
         if (Date.now() >= deadline) return null;
         await sleep(LOCK_RETRY_MS);
         continue;
       }
+      // Bind this acquisition to the directory generation mkdir created. If the empty directory was
+      // reclaimed and another holder recreated it before our token write, both tokens are present:
+      // back off by removing only our token, and let the one whose token remains own the room.
+      const entries = await readdir(lock).catch(() => null);
+      if (entries !== null && entries.length === 1 && entries[0] === lockOwnerName(token)) return token;
+      await unlink(lockOwnerPath(lock, token)).catch(() => {});
+      if (Date.now() >= deadline) return null;
+      await sleep(LOCK_RETRY_MS);
+      continue;
     }
     if (!(await takeOverStaleLock(lock))) {
       if (Date.now() >= deadline) return null;
@@ -389,6 +401,15 @@ function humanAge(ms) {
 // The most recent moment a worktree saw work: the newest of its last commit
 // time and any uncommitted change (staged, modified, or untracked). Returns
 // unix ms, or 0 when nothing can be determined.
+function pathActivityMs(path) {
+  try {
+    const stats = lstatSync(path);
+    return Math.max(stats.mtimeMs, stats.ctimeMs);
+  } catch {
+    return 0;
+  }
+}
+
 function worktreeActivityMs(path) {
   let last = 0;
   const sec = run("git", ["-C", path, "log", "-1", "--format=%ct"]);
@@ -410,23 +431,14 @@ function worktreeActivityMs(path) {
     if (renamed && i + 1 < entries.length) changedPaths.push(entries[++i]);
     for (const changed of changedPaths) {
       const full = join(path, changed);
-      try {
-        // lstat measures a modified symlink itself instead of the target it points at.
-        const mt = lstatSync(full).mtimeMs;
-        if (mt > last) last = mt;
-      } catch {
-        try {
-          const mt = statSync(dirname(full)).mtimeMs;
-          if (mt > last) last = mt;
-        } catch {}
+      // lstat reads a symlink itself instead of its target; ctime catches metadata-only changes such as chmod +x.
+      let mt = pathActivityMs(full);
+      if (renamed || mt === 0) {
+        // A rename preserves the file's mtime and a deleted path has no stat, so use the parent directory's activity.
+        const parentMt = pathActivityMs(dirname(full));
+        if (parentMt > mt) mt = parentMt;
       }
-      if (renamed) {
-        // A rename preserves the file's mtime, so its own timestamp can be old even when the rename just happened.
-        try {
-          const mt = statSync(dirname(full)).mtimeMs;
-          if (mt > last) last = mt;
-        } catch {}
-      }
+      if (mt > last) last = mt;
     }
   }
   return last;

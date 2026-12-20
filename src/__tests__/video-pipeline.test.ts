@@ -23,6 +23,21 @@ const BRIEF = [
   '',
 ].join('\n');
 
+const BLOCK_BRIEF = [
+  '# Video Brief — Block',
+  '',
+  '```yaml',
+  'requires:',
+  '  env:',
+  '    - ELEVENLABS_API_KEY',
+  '    - OPENAI_API_KEY',
+  '  bin:',
+  '    - ffmpeg',
+  '    - ffprobe',
+  '```',
+  '',
+].join('\n');
+
 function readSkillFile(relative: string): string {
   return readFileSync(join(SKILL_DIR, relative), 'utf8');
 }
@@ -38,10 +53,15 @@ describe('video-pipeline requirement check', () => {
     rmSync(work, { recursive: true, force: true });
   });
 
-  function briefPath(): string {
-    const path = join(work, 'brief.md');
-    writeFileSync(path, BRIEF);
-    return path;
+  function binDirWithBinaries(names: string[]): string {
+    const dir = join(work, 'bin');
+    mkdirSync(dir, { recursive: true });
+    for (const name of names) {
+      const stub = join(dir, `${name}${IS_WINDOWS ? '.exe' : ''}`);
+      writeFileSync(stub, '');
+      if (!IS_WINDOWS) chmodSync(stub, 0o755);
+    }
+    return dir;
   }
 
   function binDirWithStub(): string {
@@ -59,11 +79,17 @@ describe('video-pipeline requirement check', () => {
     return dir;
   }
 
-  function runChecker(pathDir: string, env: Record<string, string>) {
-    return spawnSync(process.execPath, [CHECKER, briefPath()], {
+  function runCheckerWithBrief(brief: string, pathDir: string, env: Record<string, string>) {
+    const path = join(work, 'brief.md');
+    writeFileSync(path, brief);
+    return spawnSync(process.execPath, [CHECKER, path], {
       encoding: 'utf8',
       env: { ...(IS_WINDOWS && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}), PATH: pathDir, ...env },
     });
+  }
+
+  function runChecker(pathDir: string, env: Record<string, string>) {
+    return runCheckerWithBrief(BRIEF, pathDir, env);
   }
 
   it('runs from a standalone-copied skill directory without the repo scripts tree', () => {
@@ -114,6 +140,47 @@ describe('video-pipeline requirement check', () => {
     expect(result.status).toBe(1);
     expect(result.stdout).toContain('ffmpeg');
     expect(result.stdout).not.toContain('ELEVENLABS_API_KEY');
+  });
+
+  it('accepts multi-item env and bin block lists when all are present', () => {
+    const result = runCheckerWithBrief(BLOCK_BRIEF, binDirWithBinaries(['ffmpeg', 'ffprobe']), {
+      ELEVENLABS_API_KEY: 'x', OPENAI_API_KEY: 'y',
+      OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'ELEVENLABS_API_KEY,OPENAI_API_KEY',
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('requirements ok');
+  });
+
+  it('names every missing env and binary from a multi-item block list', () => {
+    const result = runCheckerWithBrief(BLOCK_BRIEF, binDirWithBinaries(['ffmpeg']), {
+      ELEVENLABS_API_KEY: 'x',
+      OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'ELEVENLABS_API_KEY',
+    });
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stdout).toContain('missing env: OPENAI_API_KEY');
+    expect(result.stdout).toContain('missing bin: ffprobe');
+    expect(result.stdout).not.toContain('missing env: ELEVENLABS_API_KEY');
+    expect(result.stdout).not.toContain('missing bin: ffmpeg');
+  });
+
+  it('rejects malformed block-list entries with exit 2', () => {
+    const malformed = [
+      [BLOCK_BRIEF.replace('    - OPENAI_API_KEY', '    - 9BAD'), 'env entry 2 is not a variable name'],
+      [BLOCK_BRIEF.replace('    - ffprobe', '    - ../ffprobe'), 'bin entry 2 is not a binary name'],
+      [BLOCK_BRIEF.replace('    - ffprobe', '    ffprobe'), 'expected "env:", "bin:" or a list item'],
+    ];
+    for (const [brief, error] of malformed) {
+      const result = runCheckerWithBrief(brief, binDirWithBinaries(['ffmpeg']), {
+        ELEVENLABS_API_KEY: 'x', OPENAI_API_KEY: 'y',
+        OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'ELEVENLABS_API_KEY,OPENAI_API_KEY',
+      });
+
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain(error);
+      expect(result.stdout).not.toContain('requirements ok');
+    }
   });
 
   it('never prints the value of a set env variable', () => {
