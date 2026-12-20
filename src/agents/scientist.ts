@@ -45,7 +45,7 @@ export const SCIENTIST_PROMPT_METADATA: AgentPromptMetadata = {
 
 export const scientistAgent: AgentConfig = {
   name: 'scientist',
-  description: 'Data analysis and research execution specialist. Executes sandboxed Python code for statistical analysis and generating data-driven findings using built-in functions on in-memory data.',
+  description: 'Data analysis and research execution specialist. Executes sandboxed Python code (python_repl) for statistical analysis and generating data-driven findings using built-in functions on in-memory data; research_exec runs Python outside the sandbox when the research group is enabled and must not write files.',
   prompt: loadAgentPrompt('scientist'),
   model: 'sonnet',
   defaultModel: 'sonnet',
