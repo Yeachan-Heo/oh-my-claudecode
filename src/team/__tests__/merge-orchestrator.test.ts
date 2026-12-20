@@ -827,9 +827,13 @@ describe('rebase conflict report', () => {
         () => `${leaderHeadSha}\n`,
       );
       on((args) => args[0] === 'merge-tree', () => '');
+      // A conflicting rebase leaves its state directory behind; fan-out only reports a conflict when it exists.
       on(
         (args, cwd) => args[0] === 'rebase' && cwd === bobWtPath,
-        () => ({ throwStatus: 1 }),
+        () => {
+          mkdirSync(join(bobWtPath, '.git', 'rebase-merge'), { recursive: true });
+          return { throwStatus: 1 };
+        },
       );
       on(
         (args, cwd) => args[0] === 'status' && cwd === bobWtPath,
