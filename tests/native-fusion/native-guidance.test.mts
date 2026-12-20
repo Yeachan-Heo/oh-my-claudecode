@@ -141,6 +141,20 @@ test('word-internal apostrophes preserve mode selectors while quoted modes stay 
   }
 });
 
+test('single-quoted scope adjacent to an unquoted prefix stays literal', () => {
+  const args = "path' --comments file.ts'";
+  assert.equal(maskInvocationScope(args), `path${'x'.repeat(args.length - 4)}`);
+  for (const [skill, mode] of [
+    ['ai-slop-cleaner', 'comments'],
+    ['ai-slop-cleaner', 'agent-docs'],
+    ['technical-writing', 'unslop'],
+  ] as const) {
+    const scoped = `path' --${mode} file.ts'`;
+    assert.equal(selectSkillInvocationMode(skill, scoped), undefined, scoped);
+    assert.equal(selectSkillInvocationMode(skill, `${scoped} --${mode}`), mode, scoped);
+  }
+});
+
 test('the compacted shim delivers the full selector contract with a relative catalog and resource pointer', () => {
   for (const owner of owners) {
     const selector = renderPlaybookSelector(owner, catalog);

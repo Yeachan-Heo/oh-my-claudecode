@@ -571,6 +571,12 @@ describe('git-guardrails hook', () => {
     ["cat <<B\nit's $(cat <<EOF\nx\nEOF\n)\nB\necho $(git push origin main)", 'git push'],
     ["cat <<-EOF\n\tit's $(cat <<-B\n\t\tit's $(git push origin main)\n\t\tB\n\t)\n\tEOF", 'git push'],
     ["echo $(cat <<-EOF\n\tit's $(git push origin main)\n\tEOF\n)", 'git push'],
+    // A newline inside a substitution reads no body of a here-document opened on the line before it: the push in the substitution is a command.
+    // The apostrophe of the outer body blinds the splitter, so only the tokenizer finds it.
+    ["cat <<A\nit's\nA\ncat <<EOF $(echo a\ngit push origin main)\nx\nEOF\n", 'git push'],
+    // UNTERMINATED: a here-document that a substitution opens and never reads has no body. The closing EOF line matters: read after the
+    // outer newline (the old reading) it is a terminated body, so this row is allowed without the fix.
+    ['x=$(cat <<EOF)\nfoo\nEOF\n', 'unterminated here-document to inspect'],
     // The apostrophe is data inside ${...} and $[...] in a here-document body and in a double-quoted string.
     ["cat <<EOF\n${x:-it's $(git push origin main)}\nEOF", 'git push'],
     ["cat <<EOF\n${x:-'$(git push origin main)'}\nEOF", 'git push'],

@@ -11,6 +11,24 @@ function loopbackProxyPort() {
     const port = Number(raw);
     return port >= 1 && port <= 65535 ? port : undefined;
 }
+/**
+ * True when ANTHROPIC_BASE_URL is the loopback gateway of the account pool: OMC_ACCOUNT_POOL=anthropic, the port of
+ * OMC_ALLOW_LOOPBACK_PROXY_PORT, and http://127.0.0.1:<that port>. The account session starter sets the marker.
+ */
+function isAccountPoolGateway(baseUrl) {
+    if (process.env.OMC_ACCOUNT_POOL !== 'anthropic')
+        return false;
+    const port = loopbackProxyPort();
+    if (port === undefined)
+        return false;
+    try {
+        const url = new URL(baseUrl);
+        return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+    }
+    catch {
+        return false;
+    }
+}
 const DIRECT_MODEL_ENV_KEYS = ['CLAUDE_MODEL', 'ANTHROPIC_MODEL'];
 const INHERIT_TIER_PRIORITY = ['MEDIUM', 'HIGH', 'LOW'];
 const CLAUDE_TIER_ALIASES = new Set(['sonnet', 'opus', 'haiku', 'fable']);
@@ -388,7 +406,7 @@ export function isNonClaudeProvider() {
             // Treat invalid URLs as non-Claude to prevent potential SSRF
             return true;
         }
-        if (!baseUrl.includes('anthropic.com')) {
+        if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) {
             return true;
         }
     }
@@ -423,7 +441,7 @@ export function shouldAutoForceInherit() {
             console.error(`[SSRF Guard] Rejecting ANTHROPIC_BASE_URL: ${validation.reason}`);
             return true;
         }
-        if (!baseUrl.includes('anthropic.com')) {
+        if (!baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) {
             return true;
         }
     }
