@@ -75,6 +75,7 @@ describe('Windows HUD Platform Fixes (#739)', () => {
 
     const buildScripts = [
       'scripts/build-mcp-server.mjs',
+      'scripts/build-repo-map-refresh.mjs',
     ];
 
     for (const script of buildScripts) {

@@ -191,7 +191,7 @@ describe('sweepTempCleanup', () => {
   });
 
   it('drops a row whose tracked file became a symlink or a directory, and leaves the target and the directory alone', () => {
-    // The inode check alone already drops these rows; the test pins the outcome: nothing behind the path is removed.
+    // The row is dropped as 'not a regular file' (lstat), so nothing behind the path is removed; the log pins that reason.
     const target = makeFile('test_target.py', join(root, 'user'));
     const linked = makeFile('test_linked.py');
     const replaced = makeFile('test_dir.py');
@@ -208,6 +208,9 @@ describe('sweepTempCleanup', () => {
     expect(existsSync(target)).toBe(true);
     expect(existsSync(replaced)).toBe(true);
     expect(entriesOf('sA')).toHaveLength(0);
+    const log = readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8');
+    expect(log).toMatch(/DROPPED .*test_linked\.py not a regular file/);
+    expect(log).toMatch(/DROPPED .*test_dir\.py not a regular file/);
   });
 
   it('drops a row whose parent directory was swapped for a symlink, and keeps the file the symlink points to', () => {
@@ -223,6 +226,7 @@ describe('sweepTempCleanup', () => {
     expect(result.deleted).toEqual([]);
     expect(existsSync(join(moved, 'test_moved.py'))).toBe(true);
     expect(entriesOf('sA')).toHaveLength(0);
+    expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toMatch(/DROPPED .*test_moved\.py path moved/);
   });
 
   it('drops a hand-written row whose file lies outside the temp root, and deletes nothing there', () => {

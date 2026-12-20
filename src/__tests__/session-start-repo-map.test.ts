@@ -41,21 +41,21 @@ async function waitFor(check: () => boolean, ms: number): Promise<void> {
   }
 }
 
-// dist/tools/repo-map-tools.js is a stub that writes the directory it maps to `marker`; node_modules holds the two packages
-// the tool imports, so the refresh child finds them as it does in an installed plugin.
+// bridge/repo-map-refresh.cjs is a stub bundle that writes the directory it maps to `marker` and removes its lock argument;
+// node_modules holds @ast-grep/napi, which the bundle leaves external, so the refresh starts as it does in an installed plugin.
 function installRefreshStub(root: string, marker: string): void {
   writeFileSync(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
-  mkdirSync(join(root, 'dist', 'tools'), { recursive: true });
+  mkdirSync(join(root, 'bridge'), { recursive: true });
   writeFileSync(
-    join(root, 'dist', 'tools', 'repo-map-tools.js'),
-    `import { writeFileSync } from 'node:fs';\n`
-      + `export const repoMapTool = { handler: async ({ path }) => { writeFileSync(${JSON.stringify(marker)}, path); return {}; } };\n`,
+    join(root, 'bridge', 'repo-map-refresh.cjs'),
+    `const fs = require('node:fs');\n`
+      + `fs.writeFileSync(${JSON.stringify(marker)}, process.argv[2]);\n`
+      + `try { fs.unlinkSync(process.argv[3]); } catch { /* already gone */ }\n`,
   );
-  for (const name of ['zod', '@ast-grep/napi']) {
-    mkdirSync(join(root, 'node_modules', name), { recursive: true });
-    writeFileSync(join(root, 'node_modules', name, 'package.json'), JSON.stringify({ name, main: 'index.js' }));
-    writeFileSync(join(root, 'node_modules', name, 'index.js'), 'module.exports = {};\n');
-  }
+  const napi = join(root, 'node_modules', '@ast-grep', 'napi');
+  mkdirSync(napi, { recursive: true });
+  writeFileSync(join(napi, 'package.json'), JSON.stringify({ name: '@ast-grep/napi', main: 'index.js' }));
+  writeFileSync(join(napi, 'index.js'), 'module.exports = {};\n');
 }
 
 // The cache is written by repo_map itself, so the hook reads the file the tool writes.
@@ -83,10 +83,20 @@ async function fixture(withCache: boolean, files: Record<string, string> = FILES
 // `omit` names files of the copied scripts/lib that the run must not have: a plugin copy that lacks them.
 function runSessionStart(
   source: string,
-  { root, workspace, stateDir }: Fixture,
+  fixture: Fixture,
   env: Record<string, string> = {},
   omit: string[] = [],
 ): string {
+  return (sessionStartOutput(source, fixture, env, omit).hookSpecificOutput?.additionalContext ?? '') as string;
+}
+
+// The whole hook output: `systemMessage` is the user-visible channel, `hookSpecificOutput` the model's context.
+function sessionStartOutput(
+  source: string,
+  { root, workspace, stateDir }: Fixture,
+  env: Record<string, string> = {},
+  omit: string[] = [],
+): { systemMessage?: string; hookSpecificOutput?: { additionalContext?: string } } {
   const scripts = join(root, 'scripts');
   const home = join(root, 'home');
   mkdirSync(home, { recursive: true });
@@ -112,8 +122,7 @@ function runSessionStart(
   });
   expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
-  const output = JSON.parse(result.stdout.trim());
-  return (output.hookSpecificOutput?.additionalContext ?? '') as string;
+  return JSON.parse(result.stdout.trim());
 }
 
 function repoMapBlock(context: string): string | undefined {
@@ -185,23 +194,27 @@ describe('repo map in the SessionStart context', () => {
     expect(context).not.toContain('<repo-map>');
   }, 20_000);
 
-  it('says once, with the install command, that the refresh is off when the plugin has no dependencies', async () => {
+  it('tells the user, in the system message with the install command, that the refresh is off, and only once', async () => {
     const built = await fixture(false);
 
-    const context = runSessionStart('startup', built, { OMC_REPO_MAP_START: '1' });
+    const first = sessionStartOutput('startup', built, { OMC_REPO_MAP_START: '1' });
+    const second = sessionStartOutput('startup', built, { OMC_REPO_MAP_START: '1' });
 
-    const shown = `context ${context.length} chars, tail: ${context.slice(-400)}`;
-    expect(context.split('The repo map refresh is off').length - 1, shown).toBe(1);
-    expect(context, shown).toContain(`cd "${built.root}" && npm install`);
+    const shown = `system message: ${first.systemMessage}`;
+    expect(first.systemMessage ?? '', shown).toContain('The repo map refresh is off');
+    expect(first.systemMessage ?? '', shown).toContain(`cd "${built.root}" && npm install`);
+    expect(first.hookSpecificOutput?.additionalContext ?? '').not.toContain('The repo map refresh is off');
+    expect(second.systemMessage ?? '').not.toContain('The repo map refresh is off');
   }, 20_000);
 
   it('says nothing about the refresh when the plugin resolves its dependencies', async () => {
     const built = await fixture(false);
     installRefreshStub(built.root, join(built.root, 'refreshed.txt'));
 
-    const context = runSessionStart('startup', built, { OMC_REPO_MAP_START: '1' });
+    const output = sessionStartOutput('startup', built, { OMC_REPO_MAP_START: '1' });
 
-    expect(context).not.toContain('The repo map refresh is off');
+    expect(output.systemMessage ?? '').not.toContain('The repo map refresh is off');
+    expect(output.hookSpecificOutput?.additionalContext ?? '').not.toContain('The repo map refresh is off');
   }, 20_000);
 
   it('refreshes the cache in a detached child when the switch is on', async () => {
