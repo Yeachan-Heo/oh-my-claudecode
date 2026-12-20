@@ -91,6 +91,13 @@ describe('env secrets in a Bash command', () => {
     expect(denyModelSecretGet('echo ok && omc secret proxy --names=STRIPE_KEY -- env')).not.toBeNull();
     expect(denyModelSecretGet('omc secret proxy doctor')).toBeNull();
   });
+
+  it('refuses the person-only commands the model may write (set, op, approve, delete), and allows list', () => {
+    for (const verb of ['set STRIPE_KEY', 'op DEPLOY --ref op://V/I/f --policy auto', 'approve DEPLOY', 'delete DEPLOY']) {
+      expect(denyModelSecretGet(`omc secret ${verb}`), verb).toMatch(/omc secret/);
+    }
+    expect(denyModelSecretGet('omc secret list')).toBeNull();
+  });
 });
 
 describe('omc secret get', () => {

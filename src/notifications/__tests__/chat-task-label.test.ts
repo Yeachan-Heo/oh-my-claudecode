@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdirSync, rmSync } from "fs";
+import { mkdirSync, rmSync, writeFileSync } from "fs";
+import { join } from "path";
 import { addChatTask, updateChatTasks, type ChatTaskKey } from "../chat-tasks.js";
 import { sendDiscordBot, sendSlackBot, sendTelegram } from "../dispatcher.js";
 import type { NotificationPayload } from "../types.js";
@@ -88,6 +89,15 @@ describe("source label on outgoing results", () => {
   it("puts the task name in front of a Telegram result when the sender has two tasks", async () => {
     await sendTelegram({ enabled: true, botToken: TELEGRAM_TOKEN, chatId: "-1" }, payload("done", "%42"));
     expect(telegramText()).toBe("[b] done");
+  });
+
+  it("sends the result without a label when the chat task file cannot be read, instead of losing it", async () => {
+    writeFileSync(join(sandbox.root, "chat-tasks.json"), JSON.stringify({ version: 2, records: [] }));
+
+    const result = await sendTelegram({ enabled: true, botToken: TELEGRAM_TOKEN, chatId: "-1" }, payload("done", "%42"));
+
+    expect(result.success).toBe(true);
+    expect(telegramText()).toBe("done");
   });
 
   it("puts the task name in front of a Discord result when the sender has two tasks", async () => {

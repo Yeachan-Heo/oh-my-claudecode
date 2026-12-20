@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { parseSessionCommand, runSessionCommand, type SessionCommandDeps } from "../chat-session-commands.js";
-import { readChatTasks, selectedChatTask, activeTasks } from "../chat-tasks.js";
+import { readChatTasks, selectedChatTask, activeTasks, addChatTask, updateChatTasks } from "../chat-tasks.js";
 
 const SENDER = { channel: "telegram" as const, chatId: "123", senderId: "42" };
 
@@ -23,6 +23,7 @@ function fakeDeps(options: { worktreeFor?: (name: string) => string | undefined 
   const launched: Array<{ name: string; worktree: boolean }> = [];
   const interrupted: string[] = [];
   const decided: Array<{ runId: string; decision: string }> = [];
+  const discarded: string[] = [];
   const approvals = new Map<string, { runsRoot: string; runId: string; activationId: string }>([
     ["%41", { runsRoot: "/runs", runId: "run-a", activationId: "act-a" }],
     ["%42", { runsRoot: "/runs", runId: "run-b", activationId: "act-b" }],
@@ -45,8 +46,11 @@ function fakeDeps(options: { worktreeFor?: (name: string) => string | undefined 
       decided.push({ runId: ref.runId, decision });
       return decision === "approve" ? "approved" : "denied";
     },
+    discardPane: (paneId) => {
+      discarded.push(paneId);
+    },
   };
-  return { deps, launched, interrupted, decided };
+  return { deps, launched, interrupted, decided, discarded };
 }
 
 function run(text: string, deps: SessionCommandDeps): Promise<string> {
@@ -169,6 +173,37 @@ describe("runSessionCommand", () => {
     expect(activeTasks(record)).toHaveLength(0);
     expect(record.tasks[0]).toEqual(expect.objectContaining({ name: "a", state: "closed", sessionId: "sess-a" }));
     expect(record.selected).toBeUndefined();
+  });
+
+  it("close says the session can be resumed only when its sessionId was recorded", async () => {
+    const { deps } = fakeDeps();
+    await run("/session new a", deps);
+    await run("/session new b", deps);
+
+    expect(await run("/session close a", deps)).toContain("can be resumed");
+    expect(await run("/session close b", deps)).not.toContain("can be resumed");
+  });
+
+  it("a task whose store update fails leaves no pane running: the new window is discarded", async () => {
+    const { deps, discarded } = fakeDeps();
+    deps.launch = async () => {
+      // Another writer takes the name between the check and the store update.
+      updateChatTasks(SENDER, (record) => {
+        addChatTask(record, { name: "a", paneId: "%99", state: "active" });
+      }, path);
+      return { paneId: "%98" };
+    };
+
+    const reply = await run("/session new a", deps);
+
+    expect(reply).toContain("already active");
+    expect(discarded).toEqual(["%98"]);
+  });
+
+  it("parses a session command that Telegram sends with the bot name in a group", () => {
+    expect(parseSessionCommand("/sessions@my_bot")).toEqual({ kind: "sessions" });
+    expect(parseSessionCommand("/session@my_bot new fix-login")).toEqual({ kind: "new", name: "fix-login", worktree: false });
+    expect(parseSessionCommand("/approve@my_bot")).toEqual(expect.objectContaining({ kind: "decide", decision: "approve" }));
   });
 
   it("sessions lists the active tasks and marks the selected one", async () => {

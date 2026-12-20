@@ -14,6 +14,8 @@ const TOUCHED_ENV = [
   'GH_CONFIG_DIR',
   'GH_TOKEN',
   'GITHUB_TOKEN',
+  'GH_ENTERPRISE_TOKEN',
+  'GITHUB_ENTERPRISE_TOKEN',
   'OMC_GITHUB_BOT_TOKEN',
   'OMC_SECRETS_HELPER',
   'FAKE_GH_LOG',
@@ -156,6 +158,27 @@ describe.skipIf(IS_WINDOWS)('githubIdentity profile', () => {
 
     const oauthEnv = identityProcessEnv(identityEnv({ profileId: 'bot', kind: 'oauth' }, claudeDir));
     expect(oauthEnv.GH_TOKEN).toBeUndefined();
+  });
+
+  it('no caller token variable reaches a profile run, neither with an empty overlay nor with an oauth profile', async () => {
+    const { identityEnv, identityProcessEnv } = await import('../profile.js');
+    const names = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
+    for (const name of names) process.env[name] = `caller-${name}`;
+    const bare = identityProcessEnv({});
+    const oauth = identityProcessEnv(identityEnv({ profileId: 'bot', kind: 'oauth' }, claudeDir));
+    for (const name of names) {
+      expect(bare[name], name).toBeUndefined();
+      expect(oauth[name], name).toBeUndefined();
+    }
+  });
+
+  it('refuses an apiBaseUrl that is plain http on a host that is not loopback', async () => {
+    const { loadGithubProfile } = await import('../profile.js');
+    const app = { profileId: 'app', kind: 'app-installation', appId: 1, installationId: 2, permissions: { contents: 'read' } };
+    writeConfig({ githubIdentity: { ...app, apiBaseUrl: 'http://ghe.corp/api/v3' } });
+    expect(() => loadGithubProfile(claudeDir)).toThrow(/apiBaseUrl must be https/);
+    writeConfig({ githubIdentity: { ...app, apiBaseUrl: 'http://127.0.0.1:8080/api/v3' } });
+    expect(loadGithubProfile(claudeDir)?.kind).toBe('app-installation');
   });
 
   it('runs gh with the caller environment when no profile is given', async () => {

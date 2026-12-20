@@ -21,7 +21,7 @@ interface Recorded {
   body: unknown;
 }
 
-type Scenario = 'one-repo' | 'two-repos' | 'wider-permissions' | 'unauthorized';
+type Scenario = 'one-repo' | 'two-repos' | 'wider-permissions' | 'extra-permission-key' | 'no-repositories' | 'unauthorized';
 
 let server: Server;
 let baseUrl: string;
@@ -37,10 +37,14 @@ function reply(raw: string): { status: number; body: unknown } {
     scenario === 'two-repos'
       ? [{ full_name: 'acme/widgets' }, { full_name: 'acme/other' }]
       : [{ full_name: 'acme/widgets' }];
-  const permissions = scenario === 'wider-permissions' ? { ...requested, contents: 'write' } : requested;
+  const permissions =
+    scenario === 'wider-permissions' ? { ...requested, contents: 'write' }
+    : scenario === 'extra-permission-key' ? { ...requested, administration: 'read' }
+    : requested;
+  const named = scenario === 'no-repositories' ? {} : { repositories };
   return {
     status: 201,
-    body: { token: 'ghs_test_token', expires_at: '2099-01-01T00:00:00Z', permissions, repositories },
+    body: { token: 'ghs_test_token', expires_at: '2099-01-01T00:00:00Z', permissions, ...named },
   };
 }
 
@@ -142,9 +146,8 @@ describe('GitHub App installation token', () => {
     ).rejects.toThrow(/permissions-mismatch/);
   });
 
-  it('reports a refused request by its status, without the reply body', async () => {
-    scenario = 'unauthorized';
-    await expect(
+  it('refuses a reply that grants a permission key that was not asked for, and a reply without repositories', async () => {
+    const mint = () =>
       mintInstallationToken({
         appId: 123,
         installationId: 77,
@@ -153,7 +156,25 @@ describe('GitHub App installation token', () => {
         privateKeyPem: keys.privateKey,
         apiBaseUrl: baseUrl,
         nowSec: NOW,
-      }),
-    ).rejects.toThrow(/HTTP 401/);
+      });
+    scenario = 'extra-permission-key';
+    await expect(mint()).rejects.toThrow(/permissions-mismatch: the app token grants administration/);
+    scenario = 'no-repositories';
+    await expect(mint()).rejects.toThrow(/installation-mismatch/);
+  });
+
+  it('reports a refused request by its status, without the reply body', async () => {
+    scenario = 'unauthorized';
+    const failure = await mintInstallationToken({
+      appId: 123,
+      installationId: 77,
+      repo: 'acme/widgets',
+      permissions: { contents: 'read' },
+      privateKeyPem: keys.privateKey,
+      apiBaseUrl: baseUrl,
+      nowSec: NOW,
+    }).then(() => undefined, (error: Error) => error);
+    expect(failure?.message).toMatch(/HTTP 401/);
+    expect(failure?.message).not.toContain('Bad credentials');
   });
 });

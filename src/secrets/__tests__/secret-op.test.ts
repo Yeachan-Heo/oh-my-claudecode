@@ -12,6 +12,7 @@ import { secretCommand } from '../../cli/commands/secret.js';
 const T0 = Date.parse('2026-12-19T10:00:00Z');
 const MINUTE = 60_000;
 const REF = 'op://V/I/deploy';
+const IS_WINDOWS = process.platform === 'win32';
 
 let home: string;
 let dir: string;
@@ -92,7 +93,7 @@ describe('1Password items in the secrets store', () => {
     expect(readAudit(dir).map((row) => [row.name, row.decision])).toEqual([['DEPLOY', 'deny']]);
   });
 
-  it('an auto item is rewritten, and the audit table holds no value', () => {
+  it('an auto item is rewritten and audited as an allowed use', () => {
     store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'auto' }, T0);
     const result = rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir, now: T0 });
     expect(result?.deny).toBeUndefined();
@@ -100,7 +101,24 @@ describe('1Password items in the secrets store', () => {
     const rows = auditRowsRaw();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ name: 'DEPLOY', decision: 'allow' });
-    expect(JSON.stringify(rows)).not.toContain('123:ABC');
+  });
+
+  it('a marker of an auto item inside single quotes is refused and writes no allow row', () => {
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'auto' }, T0);
+    const result = rewriteSecretCommand("echo '{{omc-secret:DEPLOY}}'", { dir, now: T0 });
+    expect(result?.command).toBeUndefined();
+    expect(result?.deny).toMatch(/single quotes/);
+    expect(auditRowsRaw()).toEqual([]);
+  });
+
+  it('a nonce of an approve item is not redeemed after its grant has run out, nor of a deny item', () => {
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'approve', grantTtlHours: 1 }, T0);
+    store.grantOp(dir, 'DEPLOY', T0);
+    const nonce = store.issueNonce(dir, 'DEPLOY', T0);
+    expect(() => store.redeemNonceTarget(dir, 'DEPLOY', nonce, T0 + 61 * MINUTE)).toThrow(/grant/);
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'deny' }, T0);
+    const denied = store.issueNonce(dir, 'DEPLOY', T0);
+    expect(() => store.redeemNonceTarget(dir, 'DEPLOY', denied, T0)).toThrow(/deny/);
   });
 
   it('an approve item is refused without a grant, passes with a one-hour grant, and is refused again after 61 minutes', () => {
@@ -125,19 +143,23 @@ describe('1Password items in the secrets store', () => {
     expect(rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir })?.deny).toBeUndefined();
   });
 
-  it('omc secret op and omc secret approve refuse a process without a terminal, and the item keeps its policy', async () => {
-    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'deny' }, T0);
+  it('omc secret op and omc secret approve refuse a process without a terminal, and the item keeps its policy and gets no grant', async () => {
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'approve', grantTtlHours: 1 }, T0);
     const errors: string[] = [];
     vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.join(' ')); });
     setTerminal(false);
     await secretCommand().parseAsync(['node', 'secret', 'op', 'DEPLOY', '--ref', REF, '--policy', 'auto'], { from: 'node' });
-    await secretCommand().parseAsync(['node', 'secret', 'approve', 'DEPLOY'], { from: 'node' });
-    expect(errors.join('\n')).toMatch(/terminal/);
     expect(process.exitCode).toBe(1);
-    expect(store.listSecrets(dir)).toEqual([expect.objectContaining({ name: 'DEPLOY', policy: 'deny' })]);
+    process.exitCode = undefined;
+    await secretCommand().parseAsync(['node', 'secret', 'approve', 'DEPLOY'], { from: 'node' });
+    expect(errors).toHaveLength(2);
+    expect(errors.every((line) => /terminal/.test(line))).toBe(true);
+    expect(process.exitCode).toBe(1);
+    expect(store.listSecrets(dir)).toEqual([expect.objectContaining({ name: 'DEPLOY', policy: 'approve', grantUntil: null })]);
+    expect(rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir })?.deny).toMatch(/omc secret approve DEPLOY/);
   });
 
-  it('omc secret get reads the item with opRead when the nonce is valid, and audits the read', async () => {
+  it.skipIf(IS_WINDOWS)('omc secret get reads the item with opRead when the nonce is valid, and audits the read', async () => {
     fakeOpOnPath();
     store.setOpItem(dir, { name: 'DEPLOY', ref: 'op://V/I/f', policy: 'auto' });
     const nonce = store.issueNonce(dir, 'DEPLOY');
@@ -149,5 +171,6 @@ describe('1Password items in the secrets store', () => {
     await secretCommand().parseAsync(['node', 'secret', 'get', 'DEPLOY', '--nonce', nonce], { from: 'node' });
     expect(written.join('')).toBe('123:ABC');
     expect(readAudit(dir).map((row) => row.decision)).toEqual(['read']);
+    expect(JSON.stringify(auditRowsRaw())).not.toContain('123:ABC');
   });
 });

@@ -116,8 +116,8 @@ describe("notification secrets from 1Password (secrets.op)", () => {
     expect(runs(sb.counter)).toBe(2);
   });
 
-  it("keeps the whole helper call within one budget: a read that runs past it leaves the next names unread", async () => {
-    const sb = opSandbox(0o600, 500);
+  it("keeps the whole helper call within one budget: a read that runs past it leaves the next names unread, and they are skipped", async () => {
+    const sb = opSandbox(0o600, 1500);
     writeConfig(sb, {
       op: {
         OMC_TELEGRAM_BOT_TOKEN: "op://V/I/f",
@@ -127,9 +127,32 @@ describe("notification secrets from 1Password (secrets.op)", () => {
     });
     enter(sb);
     const { loadSecretsHelper } = await loadModules();
-    const result = loadSecretsHelper(1000);
-    expect(result.opAttempts.map((attempt) => attempt.status)).toEqual(["ok", "timeout", "timeout"]);
+    const result = loadSecretsHelper(3000);
+    expect(result.opAttempts.map((attempt) => attempt.status)).toEqual(["ok", "timeout", "skipped"]);
     expect(runs(sb.counter)).toBe(2);
+  });
+
+  it("does not keep a failed read for the 300 s window: the next call reads again after a few seconds", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-19T10:00:00Z"));
+    const sb = opSandbox();
+    writeConfig(sb, { op: { OMC_TELEGRAM_BOT_TOKEN: "op://V/I/missing" } });
+    enter(sb);
+    const { loadSecretsHelper } = await loadModules();
+    expect(loadSecretsHelper().opAttempts).toEqual([{ name: "OMC_TELEGRAM_BOT_TOKEN", status: "failed" }]);
+    vi.setSystemTime(new Date("2026-12-19T10:00:10Z"));
+    loadSecretsHelper();
+    expect(runs(sb.counter)).toBe(2);
+  });
+
+  it("checks secrets.op only while OMC_SECRETS_OP is on, so an op entry does not block the command helper", async () => {
+    vi.stubEnv("OMC_SECRETS_OP", "0");
+    const sb = opSandbox();
+    writeConfig(sb, { command: [process.execPath, "-e", ""], op: { PATH: "op://V/I/f" } });
+    enter(sb);
+    const { loadSecretsHelper } = await loadModules();
+    expect(loadSecretsHelper().status).not.toBe("config-error");
+    expect(runs(sb.counter)).toBe(0);
   });
 
   it("gives op only the service token, the two desktop switches, PATH and HOME", async () => {

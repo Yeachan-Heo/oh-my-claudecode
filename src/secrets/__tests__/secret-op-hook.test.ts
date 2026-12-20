@@ -66,14 +66,32 @@ describe('PreToolUse with 1Password items', () => {
     expect(auditRows()).toEqual([expect.objectContaining({ name: 'DEPLOY', decision: 'deny' })]);
   });
 
-  it('rewrites a marker of an auto item to a nonce read, and neither the output nor the audit holds the value', () => {
+  it('rewrites a marker of an auto item to a nonce read and audits the allowed use', () => {
     store.setOpItem(secrets, { name: 'DEPLOY', ref: REF, policy: 'auto' });
-    const { raw, out } = hookFor('echo {{omc-secret:DEPLOY}}');
+    const { out } = hookFor('echo {{omc-secret:DEPLOY}}');
     const updated = hookSpecific(out).updatedInput as { command: string };
     expect(updated.command).toMatch(/omc secret get DEPLOY --nonce [A-Za-z0-9_-]+/);
-    expect(raw).not.toContain('123:ABC');
-    expect(JSON.stringify(auditRows())).not.toContain('123:ABC');
     expect(auditRows()).toEqual([expect.objectContaining({ name: 'DEPLOY', decision: 'allow' })]);
+  });
+
+  it.each([
+    ['an absolute path', '/usr/local/bin/omc secret approve DEPLOY'],
+    ['npx', 'npx omc secret approve DEPLOY'],
+    ['an environment prefix', 'FOO=1 omc secret approve DEPLOY'],
+    ['bash -c', "bash -c 'omc secret approve DEPLOY'"],
+    ['extra spaces', 'omc  secret  approve DEPLOY'],
+    ['op', 'omc secret op DEPLOY --ref op://V/I/f --policy auto'],
+  ])('refuses a model-written approve or op written with %s, and says why', (_form, command) => {
+    store.setOpItem(secrets, { name: 'DEPLOY', ref: REF, policy: 'deny' });
+    const specific = hookSpecific(hookFor(command).out);
+    expect(specific.permissionDecision).toBe('deny');
+    expect(String(specific.permissionDecisionReason)).toMatch(/terminal/);
+  });
+
+  it('does not refuse the commands the person and the agent may run: list, and proxy doctor', () => {
+    store.setOpItem(secrets, { name: 'DEPLOY', ref: REF, policy: 'deny' });
+    expect(hookSpecific(hookFor('omc secret list').out).permissionDecision).not.toBe('deny');
+    expect(hookSpecific(hookFor('omc secret proxy doctor').out).permissionDecision).not.toBe('deny');
   });
 
   it('refuses a model-written omc secret approve or op, and the item keeps its deny policy', () => {

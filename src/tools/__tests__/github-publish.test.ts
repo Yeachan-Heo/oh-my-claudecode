@@ -95,7 +95,7 @@ const botConfig = { githubIdentity: { profileId: 'bot', kind: 'pat' } };
 async function loadTools(): Promise<Map<string, Tool>> {
   vi.resetModules();
   const { buildOptInTools } = await import('../opt-in-tools.js');
-  return new Map(buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).map((t) => [t.name, t as unknown as Tool]));
+  return new Map(buildOptInTools({ OMC_ENABLE_TOOLS: 'github,github-write' }).map((t) => [t.name, t as unknown as Tool]));
 }
 
 function tool(name: string): Tool {
@@ -221,6 +221,14 @@ describe.skipIf(IS_WINDOWS)('github_publish and github_identity_status', () => {
     expect(calls().at(-1)?.args).toEqual(['pr', 'edit', '3', '--add-assignee', 'alice']);
   });
 
+  it('merge refuses a head that moved since the agent read the pull request, before gh merges', async () => {
+    process.env.FAKE_GH_HEAD = 'zzz';
+    const merged = await tool('github_publish').handler({ action: 'merge', prNumber: 3, expectedHeadCommit: 'abc123', method: 'squash' });
+    expect(merged.isError).toBe(true);
+    expect(textOf(merged)).toContain('head-moved');
+    expect(calls().some((call) => call.args[0] === 'pr' && call.args[1] === 'merge')).toBe(false);
+  });
+
   it('merge writes only when the head still matches, and gh is told to match it too', async () => {
     const merged = await tool('github_publish').handler({
       action: 'merge',
@@ -259,6 +267,28 @@ describe.skipIf(IS_WINDOWS)('github_publish and github_identity_status', () => {
     expect(text).toContain('acme/widgets');
     expect(text).not.toContain('bot-token');
     expect(calls()).toEqual([]);
+  });
+
+  it('does not write with the github group alone: github_publish needs its own github-write group', async () => {
+    const { buildOptInTools } = await import('../opt-in-tools.js');
+    expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).map((t) => t.name)).not.toContain('github_publish');
+    expect(buildOptInTools({ OMC_ENABLE_TOOLS: 'github,github-write' }).map((t) => t.name)).toContain('github_publish');
+  });
+
+  it('keeps the inherited GH_TOKEN, GITHUB_TOKEN and GH_CONFIG_DIR of the caller out of a write, which runs as the bot', async () => {
+    process.env.GH_TOKEN = 'user-token';
+    process.env.GITHUB_TOKEN = 'user-token-2';
+    process.env.GH_CONFIG_DIR = join(root, 'user-gh');
+    const result = await tool('github_publish').handler({ action: 'create_comment', issueNumber: 7, body: 'ok' });
+    expect(result.isError).toBeFalsy();
+    expect(calls().at(-1)).toMatchObject({ configDir: profileDir(), token: 'bot-token' });
+  });
+
+  it('github_view without a repository argument reads the origin remote, and gh is not asked to resolve the repository', async () => {
+    const result = await tool('github_view').handler({ kind: 'issue', number: 1 });
+    expect(result.isError).toBeFalsy();
+    expect(calls().some((call) => call.args[0] === 'repo')).toBe(false);
+    expect(calls().at(-1)).toMatchObject({ args: ['issue', 'view', '1', '--repo', 'acme/widgets'], token: 'bot-token' });
   });
 
   it('is absent from the tool list without the github group', async () => {
