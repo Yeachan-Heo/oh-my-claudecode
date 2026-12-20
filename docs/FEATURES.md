@@ -570,15 +570,22 @@ state, and a non-terminal state takes no receipt; `accepted`, `rejected` and `no
 returns the stored decision and receipt.
 
 A scope is canonical lower case, matches `[a-z0-9][a-z0-9_-]*` (no dots, which Windows would strip) and is not a Win32
-device name (`con`, `nul`, `com1` and so on), so two scopes cannot share a directory on a case-insensitive filesystem. A key is a string without unpaired UTF-16 surrogates: a lone
-surrogate would encode as U+FFFD and alias another key's record, so it is refused.
+device name (`con`, `nul`, `com1` and so on), so two scopes cannot share a directory on a case-insensitive filesystem.
+A key is a string without unpaired UTF-16 surrogates: a lone surrogate would encode as U+FFFD and alias another key's
+record, so it is refused.
 
 ### Usage example
 
 ```ts
 const begun = beginEffect({ stateDir, scope: 'release', key: 'tag-v1', bindingSha256 });
-if (begun.status !== 'binding_conflict') {
+if (begun.status === 'binding_conflict') throw new Error('the key is bound to another effect');
+
+// A retry may find the record left at any earlier step of this same effect.
+const state = begun.record.state;
+if (state === 'intent') {
   transitionEffect({ stateDir, scope: 'release', key: 'tag-v1', bindingSha256, to: 'dispatched' });
+}
+if (state === 'intent' || state === 'dispatched' || state === 'outcome_unknown') {
   transitionEffect({
     stateDir,
     scope: 'release',
@@ -588,4 +595,5 @@ if (begun.status !== 'binding_conflict') {
     receipt: { decision: 'accepted', receipt_id, projection, source: 'provider' },
   });
 }
+// accepted, rejected and no_change are terminal: read the stored receipt instead of moving the record again.
 ```
