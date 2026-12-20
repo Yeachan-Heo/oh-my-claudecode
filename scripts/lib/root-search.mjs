@@ -6,7 +6,7 @@ import { realpathSync } from 'fs';
 import { homedir } from 'os';
 import { isAbsolute, parse, resolve } from 'path';
 import { isBroadDirectory } from './broad-directory.mjs';
-import { tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
+import { tokenizeBash, wordValue } from './shell-parse.mjs';
 import { GIT_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 
 const ALLOW_PREFIX = 'OMC_ALLOW_ROOT_SEARCH=1';
@@ -104,37 +104,6 @@ function bashOperand(word, src, ctx) {
 function pathOf(item, src, ctx) {
   if (item.literal) return absolutePath(item.text, ctx, false);
   return item.word === undefined ? null : bashOperand(item.word, src, ctx);
-}
-
-// The simple commands of a token list, each as its word tokens. A redirection leaves out its target word, a here-document has none.
-function simpleCommands(tokens) {
-  const commands = [];
-  let words = [];
-  let skipTarget = false;
-  for (const token of tokens) {
-    if (token.type === 'op') {
-      if (words.length > 0) commands.push(words);
-      words = [];
-      skipTarget = false;
-    } else if (token.type === 'redir') {
-      if (token.target === undefined) skipTarget = true;
-    } else if (token.type === 'word') {
-      if (skipTarget) skipTarget = false;
-      else words.push(token);
-    }
-  }
-  if (words.length > 0) commands.push(words);
-  return commands;
-}
-
-// The token lists of a Bash text, each with the text its offsets refer to: the text itself, then the lists of every substitution
-// in it (the text of a backtick is the one its tokens were read from).
-function tokenLists(tokens, src) {
-  const lists = [{ tokens, src }];
-  walkBashParts(tokens, (part) => {
-    if (part.tokens) lists.push({ tokens: part.tokens, src: part.kind === 'backtick' ? part.text : src });
-  });
-  return lists;
 }
 
 // The operands of find: the starting points before its first expression. -H, -L, -P and -O take no operand.
@@ -274,34 +243,144 @@ function commandTarget(words, src, ctx) {
   }
 }
 
-// The working directory after a simple command: cd and pushd move it to their operand (cd alone to the home directory); null when
-// it is not known (cd -, pushd alone, a directory that does not exist). pushd -n and every other command leave it where it is.
-function directoryAfter(words, src, ctx) {
-  const name = commandName(wordValue(words[0], src));
-  if (name !== 'cd' && name !== 'pushd') return ctx.cwd;
-  const texts = words.slice(1).map((word) => wordValue(word, src));
-  if (name === 'pushd' && texts.includes('-n')) return ctx.cwd;
+// The directory a cd goes to: the home directory for cd alone, null when it is not known (cd -, a directory that does not exist).
+function cdTarget(texts, words, src, ctx) {
   const at = texts.findIndex((text) => !isOption(text) && text !== '--');
-  if (at === -1) return name === 'cd' ? ctx.home : null;
+  if (at === -1) return ctx.home;
   if (texts[at] === '-') return null;
   const target = pathOf({ word: words[at + 1] }, src, ctx);
   return target === null ? null : realOf(target);
 }
 
-function bashTarget(command, ctx) {
-  if (typeof command !== 'string') return null;
-  const { tokens } = tokenizeBash(command);
-  for (const list of tokenLists(tokens, command)) {
-    // Each token list starts in the working directory of the call, and a cd in it moves the commands after it.
-    let cwd = ctx.cwd;
-    for (const words of simpleCommands(list.tokens)) {
-      const here = { ...ctx, cwd };
-      const hit = commandTarget(words, list.src, here);
+// The directory stack holds the directories pushd saved, the last one on top; null when it is not known. A pushd or popd with an
+// option that is not modelled (+N, -N) leaves both unknown. popd on an empty stack fails and changes nothing.
+const DIRECTORY_INDEX = /^[+-]\d+$/;
+function afterDirectoryStack(name, texts, words, src, state, ctx) {
+  const { cwd, stack } = state;
+  if (texts.some((text) => DIRECTORY_INDEX.test(text))) return { cwd: null, stack: null };
+  // -n changes only the stack: pushd -n and popd -n leave the working directory where it is.
+  const quiet = texts.includes('-n');
+  if (name === 'popd') {
+    if (stack === null) return { cwd: quiet ? cwd : null, stack: null };
+    if (stack.length === 0) return { cwd, stack };
+    return { cwd: quiet ? cwd : stack[stack.length - 1], stack: stack.slice(0, -1) };
+  }
+  if (quiet) return { cwd, stack: null };
+  const at = texts.findIndex((text) => !isOption(text) && text !== '--');
+  if (at === -1) {
+    // pushd alone swaps the working directory with the top of the stack.
+    if (stack === null) return { cwd: null, stack: null };
+    if (stack.length === 0) return { cwd, stack };
+    return { cwd: stack[stack.length - 1], stack: [...stack.slice(0, -1), cwd] };
+  }
+  const target = pathOf({ word: words[at + 1] }, src, ctx);
+  return { cwd: target === null ? null : realOf(target), stack: stack === null ? null : [...stack, cwd] };
+}
+
+// The working directory and directory stack after a simple command: cd, pushd and popd move them, every other command leaves them.
+function afterCommand(words, src, state, ctx) {
+  const name = commandName(wordValue(words[0], src));
+  const texts = words.slice(1).map((word) => wordValue(word, src));
+  if (name === 'cd') return { cwd: cdTarget(texts, words, src, ctx), stack: state.stack };
+  if (name === 'pushd' || name === 'popd') return afterDirectoryStack(name, texts, words, src, state, ctx);
+  return { cwd: state.cwd, stack: state.stack };
+}
+
+// The shell state a list runs in: the working directory and the directory stack. line and pipe are the states a background list and
+// a pipeline start in; piped is whether the pipeline being read has a |; frames are the states of the open subshells.
+const snapshot = (state) => ({ cwd: state.cwd, stack: state.stack });
+const restore = (state, saved) => Object.assign(state, { cwd: saved.cwd, stack: saved.stack });
+
+// Judges the simple command that ends a list item, then moves the state for the commands after it.
+function finishCommand(words, src, state, ctx) {
+  if (words.length === 0) return null;
+  const here = { ...ctx, cwd: state.cwd };
+  const hit = commandTarget(words, src, here);
+  if (hit) return hit;
+  restore(state, afterCommand(words, src, state, here));
+  return null;
+}
+
+// Applies a list operator. ; and a newline end a list item and && and || continue it. & runs the list before it in a child shell, and
+// | runs the command before it in one: the directory changes of a child shell end with it. ( opens a subshell and ) ends it.
+function applyOperator(op, state) {
+  if (op === '(') {
+    state.frames.push({ ...snapshot(state), line: state.line, pipe: state.pipe, piped: state.piped });
+    state.line = snapshot(state);
+    state.pipe = state.line;
+    state.piped = false;
+    return;
+  }
+  if (op === ')') {
+    // A ) with no open subshell closes a case pattern, which changes nothing.
+    const frame = state.frames.pop();
+    if (frame) Object.assign(state, frame);
+    return;
+  }
+  if (op === '|' || op === '|&') {
+    restore(state, state.pipe);
+    state.piped = true;
+    return;
+  }
+  if (state.piped) {
+    restore(state, state.pipe);
+    state.piped = false;
+  }
+  if (op === '&') restore(state, state.line);
+  if (op === '&&' || op === '||') state.pipe = snapshot(state);
+  else state.line = state.pipe = snapshot(state);
+}
+
+// The root a substitution in the parts of a word searches, or null. A substitution runs in the directory its command starts in (cwd).
+function substitutionTarget(parts, src, cwd, ctx) {
+  for (const part of parts) {
+    if (part.tokens) {
+      const hit = scanTokens(part.tokens, part.kind === 'backtick' ? part.text : src, { ...ctx, cwd });
       if (hit) return hit;
-      cwd = directoryAfter(words, list.src, here);
+    }
+    if (part.parts) {
+      const hit = substitutionTarget(part.parts, src, cwd, ctx);
+      if (hit) return hit;
     }
   }
   return null;
+}
+
+// The root a token list of a Bash text searches, or null. The list runs in order, so a cd or pushd moves the commands after it; a
+// redirection's target word is not a command word, but its substitutions run too.
+function scanTokens(tokens, src, ctx) {
+  const state = { cwd: ctx.cwd, stack: [], line: null, pipe: null, piped: false, frames: [] };
+  state.line = snapshot(state);
+  state.pipe = state.line;
+  let words = [];
+  let skipTarget = false;
+  for (const token of tokens) {
+    if (token.type === 'op') {
+      const hit = finishCommand(words, src, state, ctx);
+      if (hit) return hit;
+      words = [];
+      skipTarget = false;
+      applyOperator(token.value, state);
+    } else if (token.type === 'redir') {
+      if (token.target === undefined) {
+        skipTarget = true;
+      } else {
+        const hit = substitutionTarget(token.target.parts, src, state.cwd, ctx);
+        if (hit) return hit;
+      }
+    } else if (token.type === 'word') {
+      const hit = substitutionTarget(token.parts, src, state.cwd, ctx);
+      if (hit) return hit;
+      if (skipTarget) skipTarget = false;
+      else words.push(token);
+    }
+  }
+  return finishCommand(words, src, state, ctx);
+}
+
+function bashTarget(command, ctx) {
+  if (typeof command !== 'string') return null;
+  return scanTokens(tokenizeBash(command).tokens, command, ctx);
 }
 
 // The root a tool call reads, or null: { root, reason } when the call searches the filesystem root, the home directory or a directory

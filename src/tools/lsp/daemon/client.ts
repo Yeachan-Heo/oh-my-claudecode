@@ -150,7 +150,8 @@ export class LspDaemonConnection {
 
   /** Runs one LSP tool on the daemon. Rejects on a tool error, on cancel, on timeout, or when the connection is lost. */
   call(tool: string, args: Record<string, unknown>, options: LspDaemonCallOptions): Promise<LspToolResult> {
-    if (this.closed) {
+    // Refused before anything is written, so the caller may run the tool locally.
+    if (this.closed || this.socket.destroyed) {
       return Promise.reject(new LspDaemonUnavailableError('LSP daemon connection is closed'));
     }
     if (options.signal?.aborted) {
@@ -230,6 +231,8 @@ export class LspDaemonConnection {
     this.closed = true;
     const settles = [...this.pending.values()];
     this.pending.clear();
-    for (const settle of settles) settle(error);
+    // A call that was already sent may have run on the daemon (a rename writes its files), so losing it is not an unavailable
+    // daemon: the caller answers the call as failed and does not run it again locally.
+    for (const settle of settles) settle(new Error(error.message));
   }
 }
