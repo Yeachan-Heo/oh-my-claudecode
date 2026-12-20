@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (93 Total)](#skills-93-total)
+|- [Skills (97 Total)](#skills-97-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -143,6 +143,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_STATE_DIR`            | _(unset)_            | Centralized state directory. When set, OMC stores state at `$OMC_STATE_DIR/{project-id}/` instead of `{worktree}/.omc/`. This preserves state across worktree deletions. The project identifier is derived from the git remote URL (or worktree path for local-only repos). |
 | `OMC_AFK_INCLUDE_USER_SETTINGS` | `0` | Set to `1` to load user-level settings and hooks in factory chain links and `omc ralph afk`; see the AFK settings note below. |
 | `OMC_BRIDGE_SCRIPT`        | _(auto-detected)_    | Path to the Python bridge script                                                                                                                                                                                                                                            |
+| `OMC_MODEL_COST`           | `0` (off)            | Set to `1` to enable `omc model-cost`, the cost per model from CodexBar cost reports                                                                                                                                                                                         |
 | `OMC_PARALLEL_EXECUTION`   | `true`               | Enable/disable parallel agent execution                                                                                                                                                                                                                                     |
 | `OMC_CODEX_DEFAULT_MODEL`  | _(provider default)_ | Default model for Codex CLI workers                                                                                                                                                                                                                                         |
 | `OMC_GEMINI_DEFAULT_MODEL`       | _(provider default)_ | Default model for Gemini CLI workers                                                                                                                                                                                                                                    |
@@ -356,7 +357,11 @@ Multi-plan layout, enabled by `--plan-id <id>` or `--auto-plan-id` on `omc ultra
 .omc/ultragoal/plans/{planId}/ledger.jsonl
 ```
 
-`--auto-plan-id` derives `{epochMs}-{slug}` from the brief title, so two parallel sessions running `omc ultragoal create-goals --auto-plan-id ...` never collide. Subsequent commands (`status`, `add-goal`, `complete-goals`, `checkpoint`, `record-review-blockers`) auto-resolve the plan when there is exactly one; when there are multiple, they require `--plan-id <id>`. `omc ultragoal list-plans` enumerates the available plan ids.
+`--auto-plan-id` derives `{epochMs}-{slug}` from the brief title, so two parallel sessions running `omc ultragoal create-goals --auto-plan-id ...` never collide. Subsequent commands (`status`, `add-goal`, `complete-goals`, `checkpoint`, `record-review-blockers`) auto-resolve the plan when there is exactly one; when there are multiple, they require `--plan-id <id>`. `omc ultragoal list-plans` enumerates the available plan ids. The plan a mutating command (`create-goals`, `add-goal`, `complete-goals`, `checkpoint`, `steer`, `classify-blocker`, `record-user-blocker`, `record-review-blockers`) resolves is recorded as `plan_id` in the session's ultragoal state once the command has succeeded (a refused command leaves `plan_id` unchanged), which the Stop hook reads to find the plan when several exist. `status` and `list-plans` do not record. The session is the first of `OMC_SESSION_ID` and `CLAUDE_CODE_SESSION_ID` (the session id Claude Code sets in Bash commands, with its aliases `CLAUDE_SESSION_ID` and `CLAUDECODE_SESSION_ID`) that has an active ultragoal state. Without either no `plan_id` is written, and with several plans the hooks fall back to the legacy directory, which holds no plan. `omc ralph afk` exports `OMC_SESSION_ID`.
+
+#### Ultragoal review blocker ceiling
+
+`OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS` caps the goals a plan holds in `review_blocked` status; opt-in: unset (or `0`) means no ceiling. The count is cumulative over the plan, not consecutive rounds. Only digits are a valid value: anything else gives no ceiling with one warning line on stderr. A refused round is kept in `ledger.jsonl` as a `final_review_failed` row with `"capped":true`, and with `OMC_JEV_STOP_PROGRESS=1` the Stop hook releases the turn on it, for the plan the session resolves: the `plan_id` in its state, else the legacy layout or the only plan under `plans/`. See [docs/ultragoal.md](ultragoal.md#review-blocker-ceiling).
 
 ### When to Re-run Setup
 
@@ -705,6 +710,47 @@ omc session friction report --project all --json
 - Highlights context-bloat and operator-friction indicators such as high estimated context usage, large JSONL entries, tool error rates, long idle gaps, failed agents, and hook noise
 - Supports `--limit`, `--session`, `--since`, `--project`, and `--json`
 
+### `omc memory directives`
+
+```bash
+omc memory directives list
+omc memory directives list --json
+omc memory directives remove dir-1a2b3c4d
+```
+
+- Works on the project memory of the current directory (same file as `project_memory_read`)
+- `list` prints each directive with its id and whether it is `active` or `expired`; `--json` prints the same entries as the MCP read
+- `remove <id>` deletes one directive by id and exits with 1 when the id is not found
+- Directives added with `ttl` (for example `2h`) or `expiresAt` stop applying when they expire; expired entries are removed when a new directive is added
+
+### `omc session timeline | turns | usage | compare | export`
+
+```bash
+omc session timeline <id>
+omc session turns <id> --json
+omc session usage --session <id> --since 7d
+omc session compare <idA> <idB>
+omc session export <id> --format md --out session.md
+```
+
+- Read one session transcript (and its `subagents/` transcripts) from the current project; `--project all` reads every local project
+- `timeline` lists prompts, tool calls, compactions, and subagent calls in time order
+- `turns` prints one line per user turn with tool calls and response characters
+- `usage` sums input, output, and cache tokens per model; a repeated message id counts once
+- `compare` prints the difference of turns, tool calls per tool, tokens, and duration (second minus first)
+- `export` writes markdown or JSON without thinking blocks; tool results are cut at 2000 characters unless `--full`; `--out` refuses to overwrite without `--force`
+- `timeline`, `turns`, `compare`, and `export` exit with code 1 and print `session not found: <id>` for an unknown id; `--no-subagents` leaves subagent transcripts out
+
+### `omc memory rebuild | view | clear | skills list | skills promote` (autonomous memory, opt-in)
+
+With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project that have been idle for 12 hours to 30 days. It asks a fresh `claude` (model `haiku`, one turn) for an extract of each session, then asks once for the summary of all extracts. One rebuild makes at most 8 extract calls and 1 summary call. SessionStart starts a rebuild in the background and injects the summary as the `[AUTO MEMORY]` block.
+
+- `rebuild [--limit N] [--project DIR] [--exclude-session ID]` runs one rebuild now. `--limit` is from 1 to 8 (default 8). Without `OMC_AUTO_MEMORY=1` it exits with code 2 before it starts anything.
+- `view` prints the summary; `clear` deletes the store of this project only.
+- `skills list` lists the skill drafts; `skills promote <name> [--force]` copies one draft into `.omc/skills`. A rebuild never writes drafts into the project.
+- The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
+- The summary and the drafts are heuristic. Check them against the repository before relying on them.
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
@@ -735,6 +781,41 @@ omc lookout scan --strict   # exit 1 when review is recommended (for scripts)
 - Every finding carries `id`, `severity`, `confidence`, `actionable`, `evidence`, and `advice` — the same vocabulary drydock's `--check` audit documents, so a structured contract can be shared by both surfaces
 - `--json` emits the full report; exit codes: `0` for every successful non-strict scan and for strict scans without a review-recommended verdict, `1` for `--strict` with a review-recommended verdict, `2` for a usage/scan error
 - High-risk verdicts pair with approval gates and checkpoints: `omc graph run --approval-mode remote --checkpoint`, `omc checkpoint create`
+
+### `omc mcp search`
+
+Search the Smithery MCP registry by server name. Read-only: it fetches results and never writes configuration.
+
+```bash
+omc mcp search github
+omc mcp search github --limit 5 --json
+```
+
+- Up to three result pages are read; results are sorted by use count, highest first
+- Each result shows the name, description, use count, connection type, input fields from the server schema (`required`/`optional`, `sensitive`), and warnings
+- Each request times out after 15 seconds; a response larger than 2 MB is rejected
+- `--json` prints the full result list; exit code `1` when the registry answers with an error
+- `OMC_SMITHERY_API_KEY` (optional) is sent as `Authorization: Bearer <key>`
+
+### `omc mcp add`
+
+Add a Smithery server after showing its configuration and asking for confirmation.
+
+```bash
+omc mcp add @owner/server                                   # user scope, asks first
+omc mcp add @owner/server --input apiKey=... --yes          # required input, no prompt
+omc mcp add @owner/server --scope project --yes             # Claude Code project scope
+```
+
+- `--scope user` (default) adds the entry to the OMC MCP registry and syncs Claude and Codex config from it
+- `--scope project` runs `claude mcp add-json --scope project <name> <json>`; it refuses any sensitive input, because the value would go into the repository's `.mcp.json` (meant to be committed) and onto the `claude` command line (visible in `ps`). Use `--scope user` for such a server
+- The name is the server name in lowercase with dashes (`@Owner/My Server` becomes `owner-my-server`)
+- A server with inputs always runs over stdio; its input values are passed as the `--config` JSON of the Smithery CLI
+- `--input key=value` is repeatable. A missing required input, an unknown key, or a value that does not match its type (number, true/false) stops the command before anything is written
+- Sensitive input values are never printed
+- A sensitive value is stored in plain text in the entry's args, because the Smithery CLI takes `--config` only as a JSON string on its command line. The OMC registry, the Claude config and the Codex `config.toml` are written with mode `0600`, and a directory created for them with mode `0700`, so other local users cannot read the value from those files
+- Refused while `disableRemoteMcp` is on (`OMC_SECURITY=strict` or the config file)
+- Without `--yes`, a `y` answer is required; any other answer leaves everything unchanged and exits `1`
 
 ### Graph approval gates (remote approvals)
 
@@ -1028,7 +1109,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (93 Total)
+## Skills (97 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1056,6 +1137,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `cancel`                  | Unified cancellation for active modes                                          | `/oh-my-claudecode:cancel`                  |
 | `cancel-ralph`            | Deprecated compatibility alias for `cancel`                                   | `/oh-my-claudecode:cancel-ralph`            |
 | `co-change`               | Lists companion files a change must also touch, checked against the diff       | `/oh-my-claudecode:co-change`               |
+| `compress-file`           | Compress one prompt file for a model reader; checker blocks lost placeholders, code, numbers, and modal or negation words | `/oh-my-claudecode:compress-file`           |
 | `configure-notifications` | Configure Telegram, Discord, and Slack notification integrations               | `/oh-my-claudecode:configure-notifications` |
 | `correct`                 | Make repeated agent mistakes impossible at the highest enforcing level         | `/oh-my-claudecode:correct`                 |
 | `create-formal-verification-skill` | Generate a project-local skill that formally verifies one high-risk property (TLA+/Lean/Kani) | `/oh-my-claudecode:create-formal-verification-skill` |
@@ -1069,6 +1151,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `drydock`                 | Shipyard harness scaffold: 4-pillar shared environment, --check drift audit    | `/oh-my-claudecode:drydock`                 |
 | `execute`                 | Carry an approved task through to working, verified code                       | `/oh-my-claudecode:execute`                |
 | `external-context`        | Parallel document-specialist research                                          | `/oh-my-claudecode:external-context`       |
+| `extragoal`               | External review gate: a read-only reviewer from another model family judges the branch diff (`omc extragoal review`) | `/oh-my-claudecode:extragoal`              |
 | `figure-it-out`           | Design a bespoke playbook for tasks no bundled skill fits                      | `/oh-my-claudecode:figure-it-out`           |
 | `fix-ci`                  | Classify CI failures (real/flaky/environmental) and fix the real ones          | `/oh-my-claudecode:fix-ci`                  |
 | `fix-merge-conflicts`     | Resolve conflicts preserving both sides' intent, non-interactively             | `/oh-my-claudecode:fix-merge-conflicts`     |
@@ -1111,6 +1194,7 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `remember`                | Save and retrieve durable session memory                                        | `/oh-my-claudecode:remember`                |
 | `research`                | Investigate an open question and return grounded findings                       | `/oh-my-claudecode:research`               |
 | `self-improve`            | Autonomous evolutionary code improvement engine                                | `/oh-my-claudecode:self-improve`           |
+| `session-audit`           | Audit the session premises in a fresh context (critic verdict)                 | `/oh-my-claudecode:session-audit`          |
 | `session-flow`            | Reorient in the current session with an evidence-backed map of its flow        | `/oh-my-claudecode:session-flow`           |
 | `sharpen`                 | Aim a task at its real objective: consumer, expert lens, done-check, non-goals | `/oh-my-claudecode:sharpen`                 |
 | `stacked-delivery`         | Deliver a queue as one linear stacked PR chain, bottom-up landing              | `/oh-my-claudecode:stacked-delivery`        |

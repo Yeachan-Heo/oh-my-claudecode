@@ -1,0 +1,881 @@
+/**
+ * Background media jobs (video_generate, music_generate): the job store, the provider chain and adapters, the worker
+ * that runs a job, the wake hook and the delivery at session start. Provider HTTP is a real local server; no test
+ * reaches an external service.
+ */
+import { fork, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createServer, type RequestListener, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { fileURLToPath } from 'node:url';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { buildOptInTools } from '../../opt-in-tools.js';
+import { isExternalLLMDisabled } from '../../../lib/security-config.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { musicGenerateTool, videoGenerateTool } from '../tool.js';
+import {
+  MUSIC_REUSE_WINDOW_MS,
+  TERMINAL_STATES,
+  createJob,
+  findReusableJob,
+  jobsDirOf,
+  listJobs,
+  readJob,
+  requestHashOf,
+  undeliveredSummary,
+  updateJob,
+} from '../../../../scripts/lib/media-jobs.mjs';
+import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
+import {
+  ADAPTERS,
+  isAllowedMediaUrl,
+  providerChain,
+  readMediaConfig,
+  saveDownload,
+  timeoutFor,
+} from '../../../../scripts/lib/media-providers.mjs';
+
+const WORKER = fileURLToPath(new URL('../../../../scripts/media-worker.mjs', import.meta.url));
+const WAKE = fileURLToPath(new URL('../../../../scripts/media-wake.mjs', import.meta.url));
+const HOOKS_JSON = fileURLToPath(new URL('../../../../hooks/hooks.json', import.meta.url));
+const SESSION_ADVISORY = fileURLToPath(new URL('../../../../scripts/lib/session-advisory.mjs', import.meta.url));
+
+let root = '';
+let omcRoot = '';
+let servers: Server[] = [];
+let projectRoot = '';
+
+vi.mock('../../../lib/worktree-paths.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/worktree-paths.js')>();
+  return { ...actual, validateWorkingDirectory: () => projectRoot };
+});
+
+vi.mock('../../../lib/security-config.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/security-config.js')>();
+  return { ...actual, isExternalLLMDisabled: vi.fn(() => false) };
+});
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-media-'));
+  omcRoot = join(root, '.omc');
+  mkdirSync(omcRoot, { recursive: true });
+});
+
+afterEach(async () => {
+  for (const server of servers) await new Promise((resolve) => server.close(resolve));
+  servers = [];
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** A local HTTP server for one test. It answers `handler`; the base URL is returned. */
+async function localServer(handler: RequestListener): Promise<string> {
+  const server = createServer(handler);
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+describe('media jobs: the job store (08.1)', () => {
+  it('creates a queued job file under state/media-jobs with the fields of the plan', () => {
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'] });
+
+    expect(job.status).toBe('queued');
+    expect(job.delivered).toBe(false);
+    expect(job.attempts).toEqual([]);
+    expect(job.outputPath).toBeNull();
+    expect(job.requestHash).toBe(requestHashOf('video', 'x'));
+    const onDisk = JSON.parse(readFileSync(join(jobsDirOf(omcRoot), `${job.id}.json`), 'utf8'));
+    expect(onDisk).toMatchObject({ id: job.id, kind: 'video', status: 'queued', requestHash: job.requestHash });
+  });
+
+  it('returns the same job for the same request while it is queued or running', () => {
+    const first = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'] });
+
+    expect(findReusableJob(omcRoot, 'video', 'x', Date.now())?.id).toBe(first.id);
+    updateJob(omcRoot, first.id, { status: 'running' });
+    expect(findReusableJob(omcRoot, 'video', 'x', Date.now())?.id).toBe(first.id);
+    expect(findReusableJob(omcRoot, 'video', 'other prompt', Date.now())).toBeUndefined();
+  });
+
+  it('reuses a finished music job for 120 s, but not a finished video job', () => {
+    const music = createJob(omcRoot, { kind: 'music', prompt: 'x', candidates: ['fal'] });
+    const video = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'] });
+    const finishedAt = Date.now();
+    updateJob(omcRoot, music.id, { status: 'succeeded', finishedAt });
+    updateJob(omcRoot, video.id, { status: 'succeeded', finishedAt });
+
+    expect(findReusableJob(omcRoot, 'music', 'x', finishedAt + MUSIC_REUSE_WINDOW_MS - 1)?.id).toBe(music.id);
+    expect(findReusableJob(omcRoot, 'music', 'x', finishedAt + MUSIC_REUSE_WINDOW_MS)).toBeUndefined();
+    expect(findReusableJob(omcRoot, 'video', 'x', finishedAt)).toBeUndefined();
+  });
+
+  it('a keyed request reuses its finished job at any age, and an unkeyed video request does not', () => {
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'k', candidates: [], idempotencyKey: 'key-1' }, 1_000);
+    updateJob(omcRoot, job.id, { status: 'succeeded', finishedAt: 1_000 });
+    const now = 1_000 + 10 * MUSIC_REUSE_WINDOW_MS;
+
+    expect(findReusableJob(omcRoot, 'video', 'k', now, 'key-1')?.id).toBe(job.id);
+    expect(findReusableJob(omcRoot, 'video', 'k', now, 'key-2')).toBeUndefined();
+    expect(findReusableJob(omcRoot, 'video', 'k', now)).toBeUndefined();
+  });
+
+  it('does not read a job whose id is not a UUID, so an id cannot point outside the jobs directory', () => {
+    expect(readJob(omcRoot, '../../secret')).toBeNull();
+    expect(readJob(omcRoot, 'not-a-uuid')).toBeNull();
+  });
+
+  it('lists jobs of one kind, newest first, and leaves no temporary file behind', () => {
+    const older = createJob(omcRoot, { kind: 'video', prompt: 'a', candidates: ['fal'] }, 1_000);
+    const newer = createJob(omcRoot, { kind: 'video', prompt: 'b', candidates: ['fal'] }, 2_000);
+    createJob(omcRoot, { kind: 'music', prompt: 'c', candidates: ['fal'] }, 3_000);
+
+    expect(listJobs(omcRoot, 'video').map((job) => job.id)).toEqual([newer.id, older.id]);
+    expect(readdirSync(jobsDirOf(omcRoot)).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+});
+
+/** A config directory whose .omc-config.json holds `config`. */
+function configDirWith(config: unknown): string {
+  const dir = mkdtempSync(join(root, 'config-'));
+  writeFileSync(join(dir, '.omc-config.json'), JSON.stringify(config));
+  return dir;
+}
+
+const MIB = 1024 * 1024;
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe('media providers: settings, chain and adapters (08.2)', () => {
+  it('reads the defaults when the config has no media section', () => {
+    const config = readMediaConfig(configDirWith({}));
+
+    expect(config.maxBytes).toBe(16 * MIB);
+    expect(timeoutFor('video', config)).toBe(300_000);
+    expect(timeoutFor('music', config)).toBe(300_000);
+  });
+
+  it('raises a music timeout below 120 s to 120 s and leaves a video timeout as set', () => {
+    const config = readMediaConfig(
+      configDirWith({ media: { models: { music: { timeoutMs: 1000 }, video: { timeoutMs: 1000 } } } }),
+    );
+
+    expect(timeoutFor('music', config)).toBe(120_000);
+    expect(timeoutFor('video', config)).toBe(1000);
+  });
+
+  it('refuses a fal base URL that is neither https nor a loopback http address, and an unknown provider name', () => {
+    expect(() => readMediaConfig(configDirWith({ media: { falBaseUrl: 'http://example.com' } }))).toThrow(/falBaseUrl/);
+    expect(() =>
+      readMediaConfig(configDirWith({ media: { models: { video: { primary: 'nope' } } } })),
+    ).toThrow(/nope/);
+  });
+
+  it('the gateway base URL follows the fal rule, and retries are an integer from 0 to 5', () => {
+    expect(() => readMediaConfig(configDirWith({ media: { gatewayBaseUrl: 'http://example.com' } }))).toThrow(/gatewayBaseUrl/);
+    expect(readMediaConfig(configDirWith({ media: { gatewayBaseUrl: 'http://127.0.0.1:9/' } })).gatewayBaseUrl).toBe(
+      'http://127.0.0.1:9',
+    );
+    expect(() => readMediaConfig(configDirWith({ media: { models: { video: { retries: 6 } } } }))).toThrow(/retries/);
+    expect(() => readMediaConfig(configDirWith({ media: { models: { video: { retries: 1.5 } } } }))).toThrow(/retries/);
+    expect(readMediaConfig(configDirWith({})).models.video.retries).toBe(0);
+  });
+
+  it('the chain is the requested model, then the configured primary, then the fallbacks, without repeats', () => {
+    const config = readMediaConfig(
+      configDirWith({ media: { models: { video: { primary: 'command', fallbacks: ['fal', 'command'] } } } }),
+    );
+
+    expect(providerChain('video', config, {}, 'fal')).toEqual(['fal', 'command']);
+    expect(providerChain('video', config, {}, undefined)).toEqual(['command', 'fal']);
+  });
+
+  it('without a primary, autodetection keeps only the adapters that have their settings, in order fal, command', () => {
+    const config = readMediaConfig(
+      configDirWith({
+        media: { models: { video: { fal: 'fal-ai/test-model', command: [process.execPath, 'x.mjs'] } } },
+      }),
+    );
+
+    expect(providerChain('video', config, { FAL_KEY: 'key' }, undefined)).toEqual(['fal', 'command']);
+    expect(providerChain('video', config, {}, undefined)).toEqual(['command']);
+    expect(providerChain('music', config, { FAL_KEY: 'key' }, undefined)).toEqual([]);
+  });
+
+  it('accepts only https URLs and loopback http URLs', () => {
+    expect(isAllowedMediaUrl('https://v3.fal.media/a.mp4')).toBe(true);
+    expect(isAllowedMediaUrl('http://127.0.0.1:9/a.mp4')).toBe(true);
+    expect(isAllowedMediaUrl('http://localhost:9/a.mp4')).toBe(true);
+    expect(isAllowedMediaUrl('http://example.com/a.mp4')).toBe(false);
+    expect(isAllowedMediaUrl('file:///etc/passwd')).toBe(false);
+    expect(isAllowedMediaUrl('not a url')).toBe(false);
+  });
+
+  it('fal: a 500 reply fails the start with the status and without the key', async () => {
+    const base = await localServer((_req, res) => {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end('{"detail":"boom"}');
+    });
+    const config = readMediaConfig(configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } }));
+
+    const started = ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'SECRETKEY123' } });
+    await expect(started).rejects.toThrow(/500/);
+    await expect(started).rejects.not.toThrow(/SECRETKEY123/);
+  });
+
+  it('fal: the queue runs to COMPLETED, and the output names the video URL', async () => {
+    let base = '';
+    let statusCalls = 0;
+    base = await localServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'POST' && req.url === '/fal-ai/t') {
+        res.end(JSON.stringify({ request_id: 'r1', status_url: `${base}/s`, response_url: `${base}/r` }));
+      } else if (req.url === '/s') {
+        statusCalls += 1;
+        res.end(JSON.stringify({ status: statusCalls === 1 ? 'IN_QUEUE' : statusCalls === 2 ? 'IN_PROGRESS' : 'COMPLETED' }));
+      } else if (req.url === '/r') {
+        res.end(JSON.stringify({ video: { url: `${base}/out.mp4` } }));
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+    const config = readMediaConfig(configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } }));
+    const env = { FAL_KEY: 'key' };
+
+    const handle = await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env });
+    const states: string[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const { state } = await ADAPTERS.fal.poll(handle, { config, env });
+      states.push(state);
+      if (state === 'done') break;
+    }
+    expect(states).toEqual(['running', 'running', 'done']);
+    expect(await ADAPTERS.fal.download(handle, { config, env, kind: 'video' })).toEqual({
+      url: `${base}/out.mp4`,
+      trustedBase: base,
+    });
+  });
+
+  it('command: the request arrives on stdin as JSON, the output path on stdout, and a non-zero exit fails', async () => {
+    const script = join(root, 'provider.mjs');
+    writeFileSync(
+      script,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        "import { join } from 'node:path';",
+        "let text = '';",
+        "process.stdin.on('data', (chunk) => (text += chunk));",
+        "process.stdin.on('end', () => {",
+        '  const request = JSON.parse(text);',
+        "  if (request.prompt === 'fail') { process.stderr.write('no quota'); process.exit(3); }",
+        "  const file = join(process.env.OUT_DIR, 'out.mp4');",
+        "  writeFileSync(file, `${request.kind}:${request.prompt}`);",
+        '  process.stdout.write(JSON.stringify({ path: file }));',
+        '});',
+      ].join('\n'),
+    );
+    const config = readMediaConfig(configDirWith({ media: { models: { video: { command: [process.execPath, script] } } } }));
+    const env = { OUT_DIR: root };
+
+    const runTo = async (prompt: string) => {
+      const handle = await ADAPTERS.command.start({ kind: 'video', prompt, config, env });
+      let poll = await ADAPTERS.command.poll(handle, { config, env });
+      for (let i = 0; i < 100 && poll.state === 'running'; i += 1) {
+        await pause(20);
+        poll = await ADAPTERS.command.poll(handle, { config, env });
+      }
+      return { handle, poll };
+    };
+
+    const ok = await runTo('hello');
+    expect(ok.poll.state).toBe('done');
+    const download = await ADAPTERS.command.download(ok.handle, { config, env, kind: 'video' });
+    expect(readFileSync(download.file as string, 'utf8')).toBe('video:hello');
+
+    const failed = await runTo('fail');
+    expect(failed.poll).toMatchObject({ state: 'failed', error: expect.stringMatching(/exit 3/) });
+  });
+
+  it('saveDownload writes the body with its extension and refuses a body above the limit, leaving no file', async () => {
+    const base = await localServer((req, res) => {
+      const size = req.url === '/big.mp4' ? 2048 : 512;
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(size) });
+      res.end(Buffer.alloc(size, 7));
+    });
+    const mediaDir = join(omcRoot, 'media');
+
+    const saved = await saveDownload({ url: `${base}/small.mp4`, trustedBase: base }, join(mediaDir, 'job1'), 1024);
+    expect(saved.path).toBe(join(mediaDir, 'job1.mp4'));
+    expect(readFileSync(saved.path).length).toBe(512);
+
+    await expect(
+      saveDownload({ url: `${base}/big.mp4`, trustedBase: base }, join(mediaDir, 'job2'), 1024),
+    ).rejects.toMatchObject({
+      code: 'too_large',
+    });
+    expect(readdirSync(mediaDir).filter((name) => name.startsWith('job2'))).toEqual([]);
+  });
+
+  it('a download on another origin is fetched only when validateUrlForSSRF accepts it', async () => {
+    const base = await localServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'video/mp4' });
+      res.end(Buffer.alloc(8, 1));
+    });
+    const mediaDir = join(omcRoot, 'media');
+
+    await expect(
+      saveDownload({ url: `${base}/a.mp4`, trustedBase: 'https://queue.fal.run' }, join(mediaDir, 'other'), 1024),
+    ).rejects.toThrow('The output URL is not allowed.');
+    const own = await saveDownload({ url: `${base}/a.mp4`, trustedBase: base }, join(mediaDir, 'own'), 1024);
+    expect(own.path).toBe(join(mediaDir, 'own.mp4'));
+    expect(own.mimeType).toBe('video/mp4');
+    expect(own.sizeBytes).toBe(8);
+  });
+});
+
+/** A fal queue on a local server: POST <model> returns the status and response URLs; the status steps through `statuses`. */
+async function falQueueServer(options: { startStatus?: number; statuses?: string[]; fileBytes?: Buffer }): Promise<string> {
+  const ref = { base: '' };
+  const statuses = options.statuses ?? ['IN_QUEUE', 'IN_PROGRESS', 'COMPLETED'];
+  const fileBytes = options.fileBytes ?? Buffer.alloc(1024, 1);
+  let polls = 0;
+  ref.base = await localServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.method === 'POST' && req.url === '/fal-ai/t') {
+      if (options.startStatus) {
+        res.writeHead(options.startStatus).end('{}');
+        return;
+      }
+      res.end(JSON.stringify({ status_url: `${ref.base}/s`, response_url: `${ref.base}/r` }));
+    } else if (req.url === '/s') {
+      res.end(JSON.stringify({ status: statuses[Math.min(polls, statuses.length - 1)] }));
+      polls += 1;
+    } else if (req.url === '/r') {
+      res.end(JSON.stringify({ video: { url: `${ref.base}/out.mp4` } }));
+    } else if (req.url === '/out.mp4') {
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(fileBytes.length) });
+      res.end(fileBytes);
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  return ref.base;
+}
+
+/** A command provider: reads the request from stdin and writes out.mp4 to OUT_DIR, then prints its path. */
+function writeCommandProvider(): string[] {
+  const script = join(root, 'provider.mjs');
+  writeFileSync(
+    script,
+    [
+      "import { writeFileSync } from 'node:fs';",
+      "import { join } from 'node:path';",
+      "let text = '';",
+      "process.stdin.on('data', (chunk) => (text += chunk));",
+      "process.stdin.on('end', () => {",
+      "  const file = join(process.env.OUT_DIR, 'out.mp4');",
+      "  writeFileSync(file, Buffer.alloc(2048, 2));",
+      '  process.stdout.write(JSON.stringify({ path: file }));',
+      '});',
+    ].join('\n'),
+  );
+  return [process.execPath, script];
+}
+
+/** Runs the worker for one job as a child process, as the tool does detached, and resolves with its exit code. */
+function runWorker(jobId: string, configDir: string): Promise<number | null> {
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: configDir, FAL_KEY: 'test-key', OUT_DIR: root };
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [WORKER, omcRoot, jobId], { env, stdio: 'ignore' });
+    child.once('exit', (code) => resolve(code));
+  });
+}
+
+describe('media worker: runs one job (08.3)', { timeout: 20_000 }, () => {
+  it('queued, running, succeeded: the output lands in .omc/media and the job records it', async () => {
+    const base = await falQueueServer({});
+    const configDir = configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'] });
+
+    expect(await runWorker(job.id, configDir)).toBe(0);
+
+    const done = readJob(omcRoot, job.id);
+    expect(done).toMatchObject({ status: 'succeeded', provider: 'fal', error: null, delivered: false });
+    expect(done?.outputPath).toBe(join(omcRoot, 'media', `${job.id}.mp4`));
+    expect(readFileSync(done?.outputPath as string).length).toBe(1024);
+    expect(done?.attempts).toMatchObject([{ provider: 'fal', status: 'succeeded' }]);
+  });
+
+  it('a first provider that fails to start hands over to the second, and the job records both attempts', async () => {
+    const base = await falQueueServer({ startStatus: 500 });
+    const command = writeCommandProvider();
+    const configDir = configDirWith({
+      media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', command } } },
+    });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal', 'command'] });
+
+    await runWorker(job.id, configDir);
+
+    const done = readJob(omcRoot, job.id);
+    expect(done).toMatchObject({ status: 'succeeded', provider: 'command' });
+    expect(done?.attempts).toMatchObject([
+      { provider: 'fal', status: 'failed', error: 'provider_error' },
+      { provider: 'command', status: 'succeeded' },
+    ]);
+  });
+
+  it('an output of 17 MiB with the 16 MiB limit fails with too_large and leaves no file', async () => {
+    const base = await falQueueServer({ fileBytes: Buffer.alloc(17 * MIB, 3) });
+    const configDir = configDirWith({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'] });
+
+    await runWorker(job.id, configDir);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'too_large', outputPath: null });
+    const mediaDir = join(omcRoot, 'media');
+    expect(existsSync(mediaDir) ? readdirSync(mediaDir).filter((name) => name.startsWith(job.id)) : []).toEqual([]);
+  });
+
+  it('a job that runs past its timeout fails with timeout and the provider request is not waited for', async () => {
+    const base = await falQueueServer({ statuses: ['IN_PROGRESS'] });
+    const configDir = configDirWith({
+      media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', timeoutMs: 1000 } } },
+    });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['fal'] });
+
+    const started = Date.now();
+    await runWorker(job.id, configDir);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'timeout' });
+    expect(Date.now() - started).toBeLessThan(15_000);
+  });
+
+  it('a job with no provider in its chain fails with no_provider', async () => {
+    const configDir = configDirWith({});
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: [] });
+
+    await runWorker(job.id, configDir);
+
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'no_provider' });
+  });
+});
+
+/**
+ * A gateway on a local server. POST videos/generations answers { id: 'v1' } (or `startStatus`), GET videos/v1 answers
+ * `pollStatus` with the URL of the file, and DELETE videos/v1 answers 204. It records each request as "METHOD path" and
+ * the body of each start request.
+ */
+async function gatewayServer(options: { startStatus?: number; pollStatus?: string; fileBytes?: Buffer } = {}) {
+  const ref = { base: '' };
+  const requests: string[] = [];
+  const bodies: Array<Record<string, unknown>> = [];
+  const fileBytes = options.fileBytes ?? Buffer.alloc(1024, 5);
+  ref.base = await localServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    let raw = '';
+    req.on('data', (chunk) => (raw += chunk));
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url === '/videos/generations') {
+        bodies.push(JSON.parse(raw));
+        if (options.startStatus) {
+          res.writeHead(options.startStatus).end('{}');
+          return;
+        }
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ id: 'v1' }));
+      } else if (req.method === 'GET' && req.url === '/videos/v1') {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ id: 'v1', status: options.pollStatus ?? 'completed', url: `${ref.base}/out.mp4` }));
+      } else if (req.method === 'DELETE' && req.url === '/videos/v1') {
+        res.writeHead(204).end();
+      } else if (req.method === 'GET' && req.url === '/out.mp4') {
+        res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(fileBytes.length) });
+        res.end(fileBytes);
+      } else {
+        res.writeHead(404).end();
+      }
+    });
+  });
+  return { base: ref.base, requests, bodies };
+}
+
+/** The worker for one job as a child process that the test can signal. */
+function spawnWorker(jobId: string, configDir: string) {
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: configDir };
+  return spawn(process.execPath, [WORKER, omcRoot, jobId], { env, stdio: 'ignore' });
+}
+
+/** Waits until `condition` holds, polling every 20 ms for up to 10 s. */
+async function waitUntil(condition: () => boolean): Promise<void> {
+  for (let i = 0; i < 500; i += 1) {
+    if (condition()) return;
+    await pause(20);
+  }
+  throw new Error('the condition did not hold');
+}
+
+describe('media gateway: start, poll, download, retries and cancel', { timeout: 20_000 }, () => {
+  it('start, poll and download through the worker: the job records the MIME type, size and SHA-256 of the saved bytes', async () => {
+    const fileBytes = Buffer.alloc(3000, 9);
+    const gateway = await gatewayServer({ fileBytes });
+    const configDir = configDirWith({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['gateway'] });
+
+    expect(await runWorker(job.id, configDir)).toBe(0);
+
+    const done = readJob(omcRoot, job.id);
+    expect(done).toMatchObject({ status: 'succeeded', provider: 'gateway', error: null });
+    expect(done?.outputPath).toBe(join(omcRoot, 'media', `${job.id}.mp4`));
+    expect(done?.artifact).toEqual({
+      mimeType: 'video/mp4',
+      sizeBytes: 3000,
+      sha256: createHash('sha256').update(fileBytes).digest('hex'),
+    });
+    expect(readFileSync(done?.outputPath as string)).toEqual(fileBytes);
+    expect(gateway.requests).toEqual(['POST /videos/generations', 'GET /videos/v1', 'GET /videos/v1', 'GET /out.mp4']);
+    expect(gateway.bodies).toEqual([{ model: 'm', prompt: 'x', idempotency_key: job.id }]);
+  });
+
+  it('a 503 on the start hands over to the backup provider after one request', async () => {
+    const gateway = await gatewayServer({ startStatus: 503 });
+    const configDir = configDirWith({
+      media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm', command: writeCommandProvider() } } },
+    });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['gateway', 'command'] });
+
+    await runWorker(job.id, configDir);
+
+    expect(gateway.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'succeeded', provider: 'command' });
+    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([
+      { provider: 'gateway', status: 'failed', error: 'provider_error' },
+      { provider: 'command', status: 'succeeded' },
+    ]);
+  });
+
+  it('retries repeat a 503 start up to the configured count, and a 400 start is never repeated', async () => {
+    const command = writeCommandProvider();
+    const unavailable = await gatewayServer({ startStatus: 503 });
+    const retried = createJob(omcRoot, { kind: 'video', prompt: 'r', candidates: ['gateway', 'command'] });
+    await runWorker(
+      retried.id,
+      configDirWith({ media: { gatewayBaseUrl: unavailable.base, models: { video: { gateway: 'm', retries: 2, command } } } }),
+    );
+    expect(unavailable.requests.filter((request) => request.startsWith('POST'))).toHaveLength(3);
+    expect(readJob(omcRoot, retried.id)?.attempts).toHaveLength(4);
+
+    const refused = await gatewayServer({ startStatus: 400 });
+    const rejected = createJob(omcRoot, { kind: 'video', prompt: 'b', candidates: ['gateway', 'command'] });
+    await runWorker(
+      rejected.id,
+      configDirWith({ media: { gatewayBaseUrl: refused.base, models: { video: { gateway: 'm', retries: 2, command } } } }),
+    );
+    expect(refused.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
+    expect(readJob(omcRoot, rejected.id)?.attempts).toHaveLength(2);
+  });
+
+  it('SIGTERM cancels the running request with DELETE, and the job fails with cancelled', async () => {
+    const gateway = await gatewayServer({ pollStatus: 'in_progress' });
+    const configDir = configDirWith({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'x', candidates: ['gateway'] });
+    const child = spawnWorker(job.id, configDir);
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+
+    await waitUntil(() => gateway.requests.includes('GET /videos/v1'));
+    child.kill('SIGTERM');
+    await exited;
+
+    expect(gateway.requests).toContain('DELETE /videos/v1');
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'cancelled' });
+    expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'gateway', status: 'failed', error: 'cancelled' }]);
+  });
+
+});
+
+describe('media tools: idempotency key', { timeout: 20_000 }, () => {
+  it('two generate calls with the same idempotency_key start one provider request and answer with the same job_id', async () => {
+    const gateway = await gatewayServer();
+    useConfig({ media: { gatewayBaseUrl: gateway.base, models: { video: { gateway: 'm' } } } });
+
+    const first = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'generate', prompt: 'x', idempotency_key: 'key-1' })));
+    const second = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'generate', prompt: 'x', idempotency_key: 'key-1' })));
+
+    expect(second.job_id).toBe(first.job_id);
+    await waitForTerminal(first.job_id);
+    expect(gateway.requests.filter((request) => request.startsWith('POST'))).toHaveLength(1);
+    expect(gateway.bodies[0]).toMatchObject({ idempotency_key: 'key-1' });
+  });
+
+  it('the idempotency_key is a non-empty string of at most 200 characters', () => {
+    const schema = z.object(videoGenerateTool.schema as z.ZodRawShape);
+
+    expect(schema.safeParse({ action: 'generate', prompt: 'x', idempotency_key: 'key' }).success).toBe(true);
+    expect(schema.safeParse({ action: 'generate', prompt: 'x', idempotency_key: '' }).success).toBe(false);
+    expect(schema.safeParse({ action: 'generate', prompt: 'x', idempotency_key: 'k'.repeat(201) }).success).toBe(false);
+  });
+});
+
+function names(tools: Array<{ name: string }>): string[] {
+  return tools.map((tool) => tool.name);
+}
+
+function textOf(result: { content: Array<{ type: 'text'; text: string }> }): string {
+  return result.content.map((part) => part.text).join('\n');
+}
+
+/** The config dir and FAL_KEY of the tool calls; the worker inherits them, so the environment is restored after each test. */
+const SAVED_ENV = ['CLAUDE_CONFIG_DIR', 'FAL_KEY'] as const;
+let savedEnv: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  savedEnv = Object.fromEntries(SAVED_ENV.map((key) => [key, process.env[key]]));
+  projectRoot = root;
+  vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+});
+
+afterEach(() => {
+  for (const key of SAVED_ENV) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+});
+
+function useConfig(config: unknown, falKey: string | undefined = 'test-key'): void {
+  process.env.CLAUDE_CONFIG_DIR = configDirWith(config);
+  if (falKey === undefined) delete process.env.FAL_KEY;
+  else process.env.FAL_KEY = falKey;
+}
+
+async function waitForTerminal(id: string): Promise<{ status: string }> {
+  for (let i = 0; i < 300; i += 1) {
+    const job = readJob(getOmcRoot(projectRoot), id);
+    if (job && TERMINAL_STATES.includes(job.status)) return job;
+    await pause(50);
+  }
+  throw new Error(`job ${id} did not finish`);
+}
+
+describe('media tools: registration and input (08.4)', () => {
+  it('registers the two tools only with the media group and a provider for that kind', () => {
+    useConfig({ media: { models: { video: { fal: 'fal-ai/t' } } } });
+
+    expect(names(buildOptInTools({ OMC_ENABLE_TOOLS: 'media', FAL_KEY: 'key' }))).toEqual(['video_generate']);
+    expect(names(buildOptInTools({ OMC_ENABLE_TOOLS: 'media' }))).toEqual([]);
+    expect(names(buildOptInTools({ FAL_KEY: 'key' }))).toEqual([]);
+    expect(names(buildOptInTools({ OMC_ENABLE_TOOLS: 'media', OMC_DISABLE_TOOLS: 'media', FAL_KEY: 'key' }))).toEqual([]);
+  });
+
+  it('takes the three actions and rejects any other', () => {
+    const schema = z.object(videoGenerateTool.schema as z.ZodRawShape);
+
+    expect(schema.safeParse({ action: 'generate', prompt: 'x' }).success).toBe(true);
+    expect(schema.safeParse({ action: 'status', job_id: 'x' }).success).toBe(true);
+    expect(schema.safeParse({ action: 'list' }).success).toBe(true);
+    expect(schema.safeParse({ action: 'cancel' }).success).toBe(false);
+  });
+});
+
+describe('media wake hook (08.5)', { timeout: 20_000 }, () => {
+  const PLUGIN_TOOL = (name: string) => `mcp__plugin_oh-my-claudecode_t__${name}`;
+
+  function wakeEntry(): { matcher: string; hooks: Array<{ command: string; args: string[]; timeout: number; asyncRewake?: boolean }> } {
+    const manifest = JSON.parse(readFileSync(HOOKS_JSON, 'utf8')) as { hooks: { PostToolUse: Array<{ matcher: string; hooks: Array<{ command: string; args: string[]; timeout: number; asyncRewake?: boolean }> }> } };
+    const entry = manifest.hooks.PostToolUse.find((group) => group.hooks.some((hook) => hook.args.some((arg) => arg.endsWith('media-wake.mjs'))));
+    if (!entry) throw new Error('no PostToolUse entry runs media-wake.mjs');
+    return entry;
+  }
+
+  /** Runs the wake hook with a PostToolUse input on stdin and resolves with its exit code and stderr. */
+  function runWake(input: unknown): Promise<{ code: number | null; stderr: string; elapsedMs: number }> {
+    const started = Date.now();
+    return new Promise((resolve) => {
+      const child = spawn(process.execPath, [WAKE], { stdio: ['pipe', 'ignore', 'pipe'] });
+      let stderr = '';
+      child.stderr.on('data', (chunk) => (stderr += chunk));
+      child.once('exit', (code) => resolve({ code, stderr, elapsedMs: Date.now() - started }));
+      child.stdin.end(JSON.stringify(input));
+    });
+  }
+
+  function hookInput(action: string, jobId: string, cwd: string) {
+    return {
+      session_id: 'test-session',
+      cwd,
+      hook_event_name: 'PostToolUse',
+      tool_name: PLUGIN_TOOL('video_generate'),
+      tool_input: { action, prompt: 'x' },
+      tool_response: { content: [{ type: 'text', text: JSON.stringify({ job_id: jobId, status: 'queued' }) }] },
+    };
+  }
+
+  it('the hooks.json entry matches only the plugin server video and music generate tools', () => {
+    const entry = wakeEntry();
+    const matcher = new RegExp(entry.matcher);
+
+    expect(matcher.test(PLUGIN_TOOL('video_generate'))).toBe(true);
+    expect(matcher.test(PLUGIN_TOOL('music_generate'))).toBe(true);
+    expect(matcher.test('mcp__t__video_generate')).toBe(false);
+    expect(matcher.test(PLUGIN_TOOL('video_status'))).toBe(false);
+  });
+
+  it('the entry is asyncRewake with a 900 s timeout and runs the wake script through run.cjs', () => {
+    const hook = wakeEntry().hooks[0];
+
+    expect(hook).toMatchObject({ command: 'node', asyncRewake: true, timeout: 900 });
+    expect(hook.args[0]).toMatch(/scripts\/run\.cjs$/);
+    expect(hook.args[1]).toMatch(/scripts\/media-wake\.mjs$/);
+  });
+
+  it('status and list exit 0 at once, without waiting for the job', async () => {
+    const stateRoot = await resolveOmcStateRoot(root);
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'w', candidates: [] });
+
+    const result = await runWake(hookInput('status', job.id, root));
+
+    expect(result.code).toBe(0);
+    expect(result.elapsedMs).toBeLessThan(1000);
+  });
+
+  it('a generate whose job already succeeded exits 2 with the path on stderr, and marks the job delivered', async () => {
+    const stateRoot = await resolveOmcStateRoot(root);
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'done', candidates: [] });
+    updateJob(stateRoot, job.id, { status: 'succeeded', outputPath: join(stateRoot, 'media', `${job.id}.mp4`), finishedAt: Date.now() });
+
+    const result = await runWake(hookInput('generate', job.id, root));
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(`media job ${job.id} succeeded: ${join(stateRoot, 'media', `${job.id}.mp4`)}`);
+    expect(readJob(stateRoot, job.id)?.delivered).toBe(true);
+  });
+
+  it('a generate whose job is still running waits, then exits 2 when the worker finishes', async () => {
+    const stateRoot = await resolveOmcStateRoot(root);
+    const job = createJob(stateRoot, { kind: 'video', prompt: 'slow', candidates: [] });
+    setTimeout(() => updateJob(stateRoot, job.id, { status: 'failed', error: 'timeout', finishedAt: Date.now() }), 1200);
+
+    const result = await runWake(hookInput('generate', job.id, root));
+
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(`media job ${job.id} failed: timeout`);
+  });
+});
+
+describe('media delivery at session start (08.6)', () => {
+  /** Finished jobs with created times 1..n, so the newest is the last one created. */
+  function finishedJobs(count: number, delivered: (index: number) => boolean): string[] {
+    return Array.from({ length: count }, (_, index) => {
+      const job = createJob(omcRoot, { kind: 'video', prompt: `p${index}`, candidates: [] }, 1_000 + index);
+      updateJob(omcRoot, job.id, {
+        status: index % 2 === 0 ? 'succeeded' : 'failed',
+        error: index % 2 === 0 ? null : 'timeout',
+        delivered: delivered(index),
+        finishedAt: 1_000 + index,
+      });
+      return job.id;
+    });
+  }
+
+  it('lists up to five finished jobs that were not delivered, newest first, and skips delivered and running ones', () => {
+    const ids = finishedJobs(7, (index) => index === 6);
+    createJob(omcRoot, { kind: 'video', prompt: 'running', candidates: [] }, 9_000);
+
+    const lines = (undeliveredSummary(omcRoot) ?? '').split('\n');
+
+    expect(lines).toHaveLength(6);
+    expect(lines[1]).toContain(ids[5]);
+    expect(lines[5]).toContain(ids[1]);
+    expect(lines.join('\n')).not.toContain(ids[6]);
+    expect(lines[3]).toContain(ids[3]);
+    expect(lines[3]).toContain('failed: timeout');
+  });
+
+  it('lists a job that finished long ago, since no time limit applies to the delivery', () => {
+    const job = createJob(omcRoot, { kind: 'music', prompt: 'old', candidates: [] }, 1_000);
+    updateJob(omcRoot, job.id, { status: 'succeeded', outputPath: '/x.mp3', finishedAt: 1_000 });
+
+    expect(undeliveredSummary(omcRoot)).toContain(job.id);
+  });
+
+  it('returns null when nothing is left to report', () => {
+    expect(undeliveredSummary(omcRoot)).toBeNull();
+  });
+
+  it('the advisory child step reports the same summary to SessionStart', async () => {
+    const ids = finishedJobs(2, () => false);
+    const expected = undeliveredSummary(omcRoot);
+    const child = fork(SESSION_ADVISORY, [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    const reply = await new Promise((resolve) => {
+      child.once('message', resolve);
+      child.send({ step: 'media', options: { stateRoot: omcRoot }, deadline: Date.now() + 10_000 });
+    });
+    child.kill();
+
+    expect(reply).toBe(expected);
+    expect(String(reply)).toContain(ids[0]);
+  });
+});
+
+describe('media tools: actions (08.4)', { timeout: 20_000 }, () => {
+  it('generate answers at once with a queued job, and the same request while it runs answers with the same id', async () => {
+    const base = await falQueueServer({ statuses: ['IN_PROGRESS'] });
+    useConfig({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t', timeoutMs: 1000 } } } });
+
+    const started = Date.now();
+    const first = await videoGenerateTool.handler({ action: 'generate', prompt: 'x' });
+    expect(Date.now() - started).toBeLessThan(500);
+    const second = await videoGenerateTool.handler({ action: 'generate', prompt: 'x' });
+
+    const job = JSON.parse(textOf(first));
+    expect(job).toMatchObject({ status: 'queued' });
+    expect(JSON.parse(textOf(second)).job_id).toBe(job.job_id);
+    await waitForTerminal(job.job_id);
+  });
+
+  it('status of a finished job returns succeeded with its outputPath, and marks the job delivered', async () => {
+    const base = await falQueueServer({ statuses: ['COMPLETED'] });
+    useConfig({ media: { falBaseUrl: base, models: { video: { fal: 'fal-ai/t' } } } });
+    const { job_id } = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'generate', prompt: 'y' })));
+    await waitForTerminal(job_id);
+
+    const status = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'status', job_id })));
+    expect(status).toMatchObject({ job_id, status: 'succeeded', delivered: true });
+    expect(existsSync(status.outputPath)).toBe(true);
+    expect(readJob(getOmcRoot(projectRoot), job_id)?.delivered).toBe(true);
+  });
+
+  it('list returns the jobs of this kind only', async () => {
+    useConfig({});
+    const omc = getOmcRoot(projectRoot);
+    const video = createJob(omc, { kind: 'video', prompt: 'a', candidates: [] });
+    const music = createJob(omc, { kind: 'music', prompt: 'b', candidates: [] });
+
+    // The store of a directory that is not a git repo is shared by the whole test run, so other tests' jobs can be listed too.
+    const listed = JSON.parse(textOf(await videoGenerateTool.handler({ action: 'list' })));
+    const ids = listed.jobs.map((job: { job_id: string }) => job.job_id);
+    expect(ids).toContain(video.id);
+    expect(ids).not.toContain(music.id);
+    expect(listed.jobs.every((job: { kind: string }) => job.kind === 'video')).toBe(true);
+  });
+
+  it('generate without a provider answers with an error that names the settings it needs', async () => {
+    useConfig({}, undefined);
+
+    const result = await musicGenerateTool.handler({ action: 'generate', prompt: 'x' });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/media\.models\.music/);
+  });
+
+  it('generate is refused when disableExternalLLM is set, and an unknown job id is an error', async () => {
+    useConfig({ media: { models: { video: { fal: 'fal-ai/t' } } } });
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(true);
+
+    expect((await videoGenerateTool.handler({ action: 'generate', prompt: 'x' })).isError).toBe(true);
+
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+    const unknown = await videoGenerateTool.handler({ action: 'status', job_id: '00000000-0000-4000-8000-000000000000' });
+    expect(unknown.isError).toBe(true);
+  });
+});

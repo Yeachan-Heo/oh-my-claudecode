@@ -1,0 +1,203 @@
+/* global process, Buffer */
+// PostToolUse hook for Read (scripts/vision-bridge.mjs, switch OMC_VISION_BRIDGE=1), run through scripts/run.cjs as the hooks
+// run it. The upstream is one fake provider on 127.0.0.1 that answers "A red square" and records every request. The main model
+// of the profile is text-only (vision false) unless a case says otherwise.
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { spawn } from 'node:child_process';
+import http from 'node:http';
+import { join } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
+import pdfLib from 'pdf-lib';
+import { makeTmp, writeProfile } from './_helpers.mjs';
+
+const { PDFDocument } = pdfLib;
+
+const RUN = fileURLToPath(new URL('../../../scripts/run.cjs', import.meta.url));
+const HOOK = fileURLToPath(new URL('../../../scripts/vision-bridge.mjs', import.meta.url));
+const KEY = 'FAKE-KEY-VISION-0123456789';
+const PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
+// The image result of Read in the shape the hook accepts (assumed; the owner's shape probe confirms it).
+const IMAGE_RESULT = { type: 'image', file: { base64: PNG_BASE64, type: 'image/png' } };
+const READ_INPUT = { tool_name: 'Read', tool_input: { file_path: '/project/red.png' }, tool_response: IMAGE_RESULT };
+
+// A PDF of `count` pages; page n is 100 + n points wide, so a test can tell which pages were sent.
+async function makePdfBase64(count) {
+  const doc = await PDFDocument.create();
+  for (let n = 1; n <= count; n++) doc.addPage([100 + n, 200]);
+  return Buffer.from(await doc.save()).toString('base64');
+}
+
+// Widths of the pages of a PDF given as base64, in order.
+async function pageWidths(base64) {
+  const doc = await PDFDocument.load(Buffer.from(base64, 'base64'));
+  return doc.getPages().map((page) => page.getWidth());
+}
+
+let tmp;
+let server;
+let port = 0;
+let requests = [];
+let answer = () => answerText('A red square');
+let baseEnv;
+
+function answerText(text) {
+  const body = {
+    id: 'msg_1', type: 'message', role: 'assistant', model: 'acme-vision', content: [{ type: 'text', text }],
+    stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 },
+  };
+  return { status: 200, text: JSON.stringify(body) };
+}
+
+// Runs the hook with the given environment and JSON input; resolves to the parsed last stdout line.
+function runHook(env, input) {
+  return new Promise((done, fail) => {
+    const child = spawn(process.execPath, [RUN, HOOK], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (chunk) => { out += chunk; });
+    child.on('error', fail);
+    child.on('close', () => {
+      const line = out.trim().split('\n').pop();
+      done(JSON.parse(line));
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+// Environment of a provider session with the switch on, the vision model in extraModels and the fake provider as the upstream.
+function sessionEnv(overrides = {}, { bridge = true } = {}) {
+  const env = { ...baseEnv, ...(bridge ? { OMC_VISION_BRIDGE: '1' } : {}) };
+  return { ...env, ...overrides };
+}
+
+function profileWith(models = {}) {
+  const dir = join(tmp.dir, `profile-${Math.random().toString(36).slice(2, 8)}`);
+  const written = writeProfile(dir, {
+    models: { sonnet: { id: 'acme-large[1m]', vision: false }, ...models },
+    extraModels: { v: { id: 'acme-vision', vision: true, agent: false } },
+  });
+  return {
+    ...written.env,
+    OMC_PROVIDER_BASE_URL: `http://127.0.0.1:${port}`,
+    OMC_PROVIDER_API_KEY_FILE: join(dir, 'fake.key'),
+  };
+}
+
+beforeAll(async () => {
+  tmp = makeTmp('provider-vision-hook-');
+  server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      const reply = answer();
+      res.writeHead(reply.status, { 'content-type': 'application/json' });
+      res.end(reply.text);
+    });
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', () => done()));
+  port = server.address().port;
+  baseEnv = profileWith();
+});
+
+afterEach(() => {
+  requests = [];
+  answer = () => answerText('A red square');
+});
+
+afterAll(async () => {
+  await new Promise((done) => server.close(() => done()));
+  tmp.cleanup();
+});
+
+describe('vision bridge hook (Read of an image)', () => {
+  it('replaces the image with its description when the main model has no vision', async () => {
+    const out = await runHook(sessionEnv(), READ_INPUT);
+    const updated = out.hookSpecificOutput.updatedToolOutput;
+    expect(out.hookSpecificOutput.hookEventName).toBe('PostToolUse');
+    expect(updated.type).toBe('text');
+    expect(updated.file.content).toContain('A red square');
+    expect(updated.file.content).toContain('--- UNTRUSTED CLI RESPONSE (Read:vision-model) ---');
+    expect(JSON.stringify(updated)).not.toContain('"type":"image"');
+    expect(JSON.stringify(out)).not.toContain(KEY);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].messages[0].content[0]).toEqual({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG_BASE64 } });
+  });
+
+  it('changes nothing when the switch is off', async () => {
+    const out = await runHook(sessionEnv({}, { bridge: false }), READ_INPUT);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('changes nothing when the main model reads images (vision true)', async () => {
+    const env = profileWith({ sonnet: { id: 'acme-large[1m]', vision: true } });
+    const out = await runHook({ ...env, OMC_VISION_BRIDGE: '1' }, READ_INPUT);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('changes nothing when the result has a shape the hook does not know', async () => {
+    const input = { tool_name: 'Read', tool_input: { file_path: '/project/red.png' }, tool_response: { type: 'text', file: { content: 'x' } } };
+    const out = await runHook(sessionEnv(), input);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('changes nothing for a tool other than Read', async () => {
+    const out = await runHook(sessionEnv(), { ...READ_INPUT, tool_name: 'Bash' });
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('keeps the original result when the vision model fails', async () => {
+    answer = () => ({ status: 500, text: '{"type":"error","error":{"type":"api_error","message":"down"}}' });
+    const out = await runHook(sessionEnv(), READ_INPUT);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(2);
+  });
+
+  it('changes nothing without a provider profile', async () => {
+    const env = { PATH: process.env.PATH, HOME: join(tmp.dir, 'empty-home'), OMC_VISION_BRIDGE: '1' };
+    const out = await runHook(env, READ_INPUT);
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+});
+
+describe('vision bridge hook (Read of a PDF)', () => {
+  // The PDF result of Read in the shape the hook accepts (assumed; the owner's shape probe confirms it).
+  const pdfRead = async (count, toolInput = { file_path: '/project/doc.pdf' }) => ({
+    tool_name: 'Read',
+    tool_input: toolInput,
+    tool_response: { type: 'pdf', file: { filePath: '/project/doc.pdf', base64: await makePdfBase64(count) } },
+  });
+
+  it('replaces the PDF with the description of the pages Read was asked for, and sends only those pages', async () => {
+    const out = await runHook(sessionEnv(), await pdfRead(4, { file_path: '/project/doc.pdf', pages: '2-3' }));
+    const updated = out.hookSpecificOutput.updatedToolOutput;
+    expect(out.hookSpecificOutput.hookEventName).toBe('PostToolUse');
+    expect(updated.type).toBe('text');
+    expect(updated.file.filePath).toBe('/project/doc.pdf');
+    expect(updated.file.content).toContain('A red square');
+    expect(updated.file.content).toContain('--- UNTRUSTED CLI RESPONSE (Read:vision-model) ---');
+    expect(JSON.stringify(updated)).not.toContain('"type":"pdf"');
+    expect(requests).toHaveLength(1);
+    const block = requests[0].messages[0].content[0];
+    expect(block.type).toBe('document');
+    expect(block.source.media_type).toBe('application/pdf');
+    expect(await pageWidths(block.source.data)).toEqual([102, 103]);
+  });
+
+  it('sends every page when Read names no pages and the PDF has 20 pages at most', async () => {
+    const out = await runHook(sessionEnv(), await pdfRead(3));
+    expect(out.hookSpecificOutput.updatedToolOutput.file.content).toContain('A red square');
+    expect(requests).toHaveLength(1);
+    expect(await pageWidths(requests[0].messages[0].content[0].source.data)).toEqual([101, 102, 103]);
+  });
+
+  it('keeps the result of a PDF with more than 20 pages that Read was not asked to limit', async () => {
+    const out = await runHook(sessionEnv(), await pdfRead(21));
+    expect(out).toEqual({ continue: true });
+    expect(requests).toHaveLength(0);
+  });
+});
