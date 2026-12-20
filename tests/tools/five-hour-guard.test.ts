@@ -4791,6 +4791,39 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('includes parameter context in the PATH ranking cache key', () => {
+    const f = fixture('nested-path-context-alias-output');
+    const inner = `IGNORED=foo; echo $SESSION/unused ${Array.from({ length: 300 }, (_, i) => `i${i}`).join(' ')} ; DIR=hooks; PATH=$DIR alias.sh`;
+    const outerArgs = Array.from({ length: 3800 }, (_, i) => `a${i}`).join(' ');
+    const command = `export PATH=$DIR; echo 12:30; cd C:/base; C:/Git/bash.exe -c '${inner}' ${outerArgs}`;
+    writeFileSync(f.settings, JSON.stringify({ env: { DIR: 'decoy' }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.environ.pop("SESSION", None)',
+      'real_isabs = ntpath.isabs',
+      'ntpath.isabs = lambda p: bool(ntpath.splitdrive(str(p))[0]) or str(p).startswith(("/", "\\\\")) or real_isabs(p)',
+      'key = lambda p: ntpath.normcase(ntpath.normpath(p))',
+      'aliases = {key("C:/base/hooks/audit.py"), key("C:/base/hooks/alias.sh")}',
+      'real_exists = os.path.exists',
+      'os.path.exists = lambda p: key(p) in aliases or real_exists(p)',
+      'os.path.isdir = lambda p: key(p) in (key("C:/base"), key("C:/base/hooks"))',
+      'real_same = scan.__globals__["same_file"]',
+      'scan.__globals__["same_file"] = lambda a, b: (key(a) in aliases and key(b) in aliases) or real_same(a, b)',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/base/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/base/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('recurses into a nested Windows command reclaimed from the trailing token budget', () => {
     const f = fixture('nested-reclaimed-budget');
     const args = Array.from({ length: 3900 }, (_, i) => `arg${i}`).join(' ');
@@ -6344,7 +6377,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const settingsEnv = { A: '/tmp/safe' };
     const refused = [`bash -c 'printf -v A "${hooks}/a\\x75dit"; python3 "$A"'`, `printf -v A "${hooks}/a\\x75dit"; python3 "$A"`, `printf -vA "${hooks}/a\\x75dit"; python3 "$A"`, `printf -- -v; read A; python3 "$A"`,
       `read A; python3 "$A"`, `read -r A < input.txt; python3 "$A"`, `command read A; python3 "$A"`, `mapfile A; python3 "$A"`, `readarray -t A; python3 "$A"`, `getopts ab A; python3 "$A"`, `let A=1+1; python3 "$A"`,
-      `declare -n R=A; R=${hooks}/audit; python3 "$A"`, `typeset -gn R=A; python3 "$A"`, `local -n R=A; python3 "$A"`, `builtin declare -n SCRIPT=TARGET; python3 "$SCRIPT"`, `command builtin declare -n R=A; python3 "$A"`, `true && read A`, `bash -c 'read A'`];
+      `declare -n R=A; R=${hooks}/audit; python3 "$A"`, `typeset -gn R=A; python3 "$A"`, `local -n R=A; python3 "$A"`, `builtin declare -n SCRIPT=TARGET; python3 "$SCRIPT"`, `command builtin declare -n R=A; python3 "$A"`, `builtin declare -l SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `builtin typeset -u SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `true && read A`, `bash -c 'read A'`];
     for (const command of refused) {
       const r = start(command, settingsEnv);
       expect(r.status, `${JSON.stringify(command)}: ${r.stdout}${r.stderr}`).toBe(2);

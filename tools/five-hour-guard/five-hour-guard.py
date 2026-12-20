@@ -572,6 +572,26 @@ def sets_by_name(words, run, assigned):
         names_one_of(names, {'declare', 'typeset', 'local'}) and any(re.fullmatch(r'-[A-Za-z]*n[A-Za-z]*', o) for o in options))
 
 
+def transforms_declared_value(words, assigned):
+    """Whether a declaration builtin sets an attribute that transforms the value it is given (`declare -l`, `-u`, `-i`), so the
+    literal value in the command is not what the variable holds."""
+    index = effective_builtin_index(words)
+    if index is None:
+        return False
+    try:
+        names = program_names(words[index], assigned)
+    except ScanIncomplete:
+        return False
+    if not names_one_of(names, {'declare', 'typeset', 'local'}):
+        return False
+    for word in words[index + 1:]:
+        if word == '--' or not word.startswith('-') or word == '-':
+            break
+        if re.fullmatch(r'-[A-Za-z]*[lui][A-Za-z]*', word):
+            return True
+    return False
+
+
 def has_unsettled(text, settled):
     """Whether the text holds a parameter that nothing gives a value to at its place (`settled`: the names that have one there), or a leading `~` (the
     HOME of the session): what it names is known only to the session."""
@@ -1500,6 +1520,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         run = command_word(words)
         if run is not None and sets_by_name(words, run, assigned):
             raise ScanIncomplete('command runs a builtin that assigns to a variable it is given by name (printf -v, read, mapfile, readarray, getopts, let, declare -n), so what the variable holds cannot be known without running it')
+        if transforms_declared_value(words, assigned):
+            raise ScanIncomplete('command runs a declaration builtin with an option that transforms the value it assigns (declare -l, -u, -i), so what the variable holds cannot be known without running it')
     settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
     branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
     groups = []   # for each `{` group that is not closed yet: the names that have a value before it (a group that a pipe or `&` follows runs in a subshell, so what it sets is gone after it)
@@ -1958,11 +1980,22 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         values = source.get('PATH', [])
         if isinstance(values, str):
             values = [values]
-        key = tuple(value for value in values if isinstance(value, str))
+        paths = tuple(value for value in values if isinstance(value, str))
+        referenced = set()
+        pending = list(paths)
+        while pending:
+            text = pending.pop()
+            for m in PARAMETER.finditer(text):
+                name = m.group(1) or m.group(2) or m.group(5)
+                if name and name not in referenced:
+                    referenced.add(name)
+                    expanded = source.get(name, [])
+                    pending.extend(v for v in ([expanded] if isinstance(expanded, str) else expanded if isinstance(expanded, (list, tuple)) else []) if isinstance(v, str))
+        key = (paths, tuple(sorted((name, tuple(v for v in ([source[name]] if isinstance(source.get(name), str) else source.get(name, [])) if isinstance(v, str))) for name in referenced)))
         if key in path_dir_cache:
             return path_dir_cache[key]
         dirs = []
-        for value in key:
+        for value in paths:
             try:
                 variants = literal_parameter_variants(value, source)
             except ScanIncomplete:
