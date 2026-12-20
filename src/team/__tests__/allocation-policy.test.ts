@@ -134,9 +134,9 @@ describe('allocation-policy', () => {
         expect(results[0].workerName).toBe('w2');
       });
 
-      it('breaks an exact score tie in favour of the role match', () => {
-        // Both workers score exactly -0.2 in decimal arithmetic:
-        // w1 = 1.0 - 6 * 0.2, w2 = 0.0 - 1 * 0.2.
+      it('breaks an exact score tie by array order, with no role preference (integer scores keep the tie exact)', () => {
+        // Both workers score exactly -2 with integer scores:
+        // w1 = 10 - 6 * 2, w2 = 0 - 1 * 2.
         const tasks = [makeTask('t1', 'executor')];
         const workers = [
           makeWorker('w1', 'executor', 6),
@@ -145,6 +145,11 @@ describe('allocation-policy', () => {
 
         const results = allocateTasksToWorkers(tasks, workers);
         expect(results[0].workerName).toBe('w1');
+
+        // Reversed order: the first worker wins the tie even though it does not match the role.
+        // A role-based tie-break would pick w1 here and fail this check.
+        const reversed = allocateTasksToWorkers(tasks, [workers[1], workers[0]]);
+        expect(reversed[0].workerName).toBe('w2');
       });
     });
 
