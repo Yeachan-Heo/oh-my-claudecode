@@ -517,6 +517,8 @@ describe('git-guardrails hook', () => {
     // The options after -c end with --, or are read as options: the script is the first word that is no option. bash, dash, sh and ksh take it.
     ["bash -c -- 'git push -f'", 'git push'],
     ["sh -c -- 'git reset --hard'", 'git reset --hard'],
+    ["bash -c - 'git push -f'", 'git push'],
+    ["bash -c -e - 'git push -f'", 'git push'],
     ["bash -c -e 'git push -f'", 'git push'],
     ["bash -c -x 'git push -f'", 'git push'],
     ["bash -c -o pipefail 'git push -f'", 'git push'],
@@ -736,6 +738,8 @@ describe('git-guardrails hook', () => {
     "bash -c -e 'echo ok'",
     // After -- the next word is the script even when it is an option word: the -c after it is a positional parameter, not a script.
     "bash -c -- --login -c 'git push -f'",
+    // A bare - ends the options too: the script is the function definition, and the -c after it is a positional parameter.
+    "bash -c - '-(){ :; }; -' -c 'git push -f'",
     "fish -iC 'echo ok'",
     "fish -C 'echo ok' -c 'ls'",
     "fish -D 1 -c 'echo ok'",

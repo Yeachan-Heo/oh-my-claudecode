@@ -754,9 +754,9 @@ function readShellOptions(command, tokens, spec, nextValue) {
       scripted = true;
       break;
     }
-    if (option === '--') {
-      // -- ends the options: after a -c the next word is the script (bash -c -- --login), even when it starts with - or +, and a -c after it is its
-      // positional parameter. Before a -c the next word is the script file, which runs no text.
+    if (option === '--' || option === '-') {
+      // -- (or a bare - in bash) ends the options: after a -c the next word is the script (bash -c -- --login), even when it starts with - or +, and
+      // a -c after it is its positional parameter. Before a -c the next word is the script file, which runs no text.
       if (afterScript && index + 1 < tokens.length) {
         add(shellScript(command, tokens[index + 1], index + 2 < tokens.length));
         scripted = true;
