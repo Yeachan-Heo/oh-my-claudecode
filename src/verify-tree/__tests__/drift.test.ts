@@ -17,6 +17,27 @@ function ownersOf(tree: VerifyTree): Set<string> {
   return new Set(tree.nodes.map((node) => node.owner));
 }
 
+/** Whether the file text declares a test with this title. */
+function declaresTest(text: string, title: string): boolean {
+  return text.includes(title);
+}
+
+/**
+ * Appends a probe function with one statement to a copy of the ultragoal artifacts, and scans only that copy.
+ * Returns the probe's line and a check that throws when the statement's write has no owner.
+ */
+function probeUnowned(statement: string): { line: number; check: () => void } {
+  const original = readFileSync(join(REPO_ROOT, ARTIFACTS), 'utf-8');
+  const text = `${original}\nfunction unownedProbe(goal: UltragoalItem, plan: UltragoalPlan): void {\n  ${statement}\n}\n`;
+  const line = text.slice(0, text.indexOf(statement)).split('\n').length;
+  const writers = findUltragoalStatusWriters({
+    cwd: REPO_ROOT,
+    files: [ARTIFACTS],
+    overlay: { [ARTIFACTS]: text },
+  });
+  return { line, check: () => assertOwned(writers, ownersOf(loadTree('ultragoal.json'))) };
+}
+
 describe('verify tree drift guard', () => {
   it('gives every write to an UltragoalItem status a tree node, and every node a write', () => {
     const writers = findUltragoalStatusWriters({ cwd: REPO_ROOT, files: productionSourceFiles(REPO_ROOT) });
@@ -28,19 +49,20 @@ describe('verify tree drift guard', () => {
   }, SCAN_TIMEOUT_MS);
 
   it('fails on an unowned status writer in a copy of the ultragoal artifacts', () => {
-    const original = readFileSync(join(REPO_ROOT, ARTIFACTS), 'utf-8');
-    const statement = "goal.status = 'failed';";
-    const text = `${original}\nfunction unownedProbe(goal: UltragoalItem): void {\n  ${statement}\n}\n`;
-    const line = text.slice(0, text.indexOf(statement)).split('\n').length;
-    const writers = findUltragoalStatusWriters({
-      cwd: REPO_ROOT,
-      files: productionSourceFiles(REPO_ROOT),
-      overlay: { [ARTIFACTS]: text },
-    });
-    expect(() => assertOwned(writers, ownersOf(loadTree('ultragoal.json')))).toThrow(
-      `unowned status writer at ${ARTIFACTS}:${line}`,
-    );
-  }, SCAN_TIMEOUT_MS);
+    const probe = probeUnowned("goal.status = 'failed';");
+    expect(probe.check).toThrow(`unowned status writer at ${ARTIFACTS}:${probe.line}`);
+  });
+
+  it.each([
+    ['an element access', "goal['status'] = 'failed';"],
+    ['an object spread of a typed goal', "plan.goals = plan.goals.map((g) => ({ ...g, status: 'failed' }));"],
+    ['Object.assign', "Object.assign(goal, { status: 'failed' });"],
+    ['a destructuring assignment', "({ status: goal.status } = { status: 'failed' });"],
+    ['a receiver typed by Array.find', "const found = plan.goals.find((g) => g === goal); if (found) found.status = 'failed';"],
+  ])('finds an unowned write made by %s', (_shape, statement) => {
+    const probe = probeUnowned(statement);
+    expect(probe.check).toThrow(`unowned status writer at ${ARTIFACTS}:${probe.line}`);
+  });
 
   it('names an owner function that exists in its file', () => {
     for (const name of TREE_FILES) {
@@ -52,6 +74,14 @@ describe('verify tree drift guard', () => {
     }
   });
 
+  it('does not take a title in a comment, a skipped test or a deleted test for a declared one', () => {
+    const title = 'requires explicit retry for a named failed goal';
+    expect(declaresTest(`// the test '${title}' was removed\nit('other', () => {});`, title)).toBe(false);
+    expect(declaresTest(`it.skip('${title}', () => {});`, title)).toBe(false);
+    expect(declaresTest(`it('${title}', () => {});`, title)).toBe(true);
+    expect(declaresTest('test(\n  "starts one story at a time", () => {});', 'starts one story at a time')).toBe(true);
+  });
+
   it('names an existing test for every test evidence ref', () => {
     for (const name of TREE_FILES) {
       for (const node of loadTree(name).nodes) {
@@ -60,7 +90,7 @@ describe('verify tree drift guard', () => {
           const { file, name: title } = splitTestRef(leaf.ref);
           const path = join(REPO_ROOT, file);
           expect(existsSync(path), leaf.ref).toBe(true);
-          expect(readFileSync(path, 'utf-8').includes(title), leaf.ref).toBe(true);
+          expect(declaresTest(readFileSync(path, 'utf-8'), title), leaf.ref).toBe(true);
         }
       }
     }
