@@ -363,7 +363,9 @@ function worktreeActivityMs(path) {
   if (sec && sec.trim()) last = Math.max(last, Number(sec.trim()) * 1000);
   // --no-optional-locks: the status refresh would take the worktree's index.lock, which a branch agent's git add or commit needs.
   // -z prints paths verbatim (no quotePath C-escaping), NUL-delimited; a rename or copy entry is followed by its original path.
-  const out = run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "-z"]);
+  // --untracked-files=all lists files inside an untracked directory separately, so an edited child file is seen even when
+  // the directory's own mtime is old. A deleted path has no mtime; its parent directory's mtime records the removal.
+  const out = run("git", ["--no-optional-locks", "-C", path, "status", "--porcelain", "-z", "--untracked-files=all"]);
   if (out === null) return last;
   const entries = out.split("\0");
   for (let i = 0; i < entries.length; i++) {
@@ -372,10 +374,16 @@ function worktreeActivityMs(path) {
     const xy = entry.slice(0, 2);
     const p = entry.slice(3);
     if (xy.includes("R") || xy.includes("C")) i++;
+    const full = join(path, p);
     try {
-      const mt = statSync(join(path, p)).mtimeMs;
+      const mt = statSync(full).mtimeMs;
       if (mt > last) last = mt;
-    } catch {}
+    } catch {
+      try {
+        const mt = statSync(dirname(full)).mtimeMs;
+        if (mt > last) last = mt;
+      } catch {}
+    }
   }
   return last;
 }

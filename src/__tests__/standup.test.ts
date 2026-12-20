@@ -184,6 +184,32 @@ describe('standup skill: worktrees and prs', () => {
     expect(rows[0].lastActivityMs).toBeGreaterThan(Date.now() - 60_000);
   });
 
+  posixIt('--since sees a recent edit inside an untracked directory whose own mtime is old', () => {
+    const { repo, wtA } = makeWorktreeRepo();
+    const dir = join(wtA, 'drafts');
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'note.txt'), 'x\n');
+    const old = new Date(Date.now() - 2 * 3600_000);
+    utimesSync(dir, old, old);
+
+    const result = standup(repo, ['worktrees', '--since', '30m', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{ branch: string }>;
+    expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
+  });
+
+  posixIt('--since sees a recent deletion of a tracked file', () => {
+    const { repo, wtA } = makeWorktreeRepo();
+    rmSync(join(wtA, 'a.txt'));
+
+    const result = standup(repo, ['worktrees', '--since', '30m', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{ branch: string }>;
+    expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
+  });
+
   posixIt('returns open PRs from gh in PATH, and an empty list with a warning without gh', () => {
     const { repo } = makeWorktreeRepo();
     const bin = join(tempRoot(), 'bin');
