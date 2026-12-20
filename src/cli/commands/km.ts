@@ -6,7 +6,7 @@
  */
 
 import { readWorkContextMode, writeWorkContextMode, type WorkContextMode } from '../../../scripts/lib/work-context.mjs';
-import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation } from '../../lib/worktree-paths.js';
 
 export type KmAction = 'on' | 'off' | 'auto' | 'status';
 
@@ -27,8 +27,12 @@ export function kmCommand(
 ): number {
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
+  const workspaceRoot = findWorkspaceRoot(cwd, env);
   const resolveRoot = env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
-  const omcRoot = getOmcRoot(resolveRoot(cwd) ?? cwd, env);
+  const anchor = workspaceRoot && (env.OMC_STATE_DIR || !isSensitiveStateLocation(workspaceRoot))
+    ? workspaceRoot
+    : resolveRoot(cwd) ?? cwd;
+  const omcRoot = getOmcRoot(anchor, env);
   const switchOn = knowledgeSwitchOn(env);
   try {
     if (action === 'status') {

@@ -534,6 +534,37 @@ describe('resolveOmcStateRoot plugin delegation', () => {
       rmSync(pluginRoot, { recursive: true, force: true });
     }
   });
+
+  it('preserves a workspace marker below the enclosing git root before delegating', async () => {
+    const base = mkdtempSync(join(homedir(), 'work-context-state-root-workspace-'));
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'work-context-state-root-'));
+    const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    try {
+      const repo = join(base, 'repo');
+      const workspace = join(repo, 'workspace');
+      const subdir = join(workspace, 'sub');
+      mkdirSync(subdir, { recursive: true });
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+      mkdirSync(join(pluginRoot, 'dist', 'lib'), { recursive: true });
+      writeFileSync(join(pluginRoot, 'package.json'), '{"type":"module"}');
+      writeFileSync(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js'), [
+        `export function getWorktreeRoot() { return ${JSON.stringify(repo)}; }`,
+        `export function getGitTopLevel() { return ${JSON.stringify(repo)}; }`,
+        'export function getOmcRoot(directory) {',
+        `  if (directory !== ${JSON.stringify(workspace)}) throw new Error('expected workspace root');`,
+        `  return ${JSON.stringify(join(workspace, '.omc'))};`,
+        '}',
+      ].join('\n'));
+      process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+      expect(await resolveOmcStateRoot(subdir)).toBe(join(workspace, '.omc'));
+    } finally {
+      if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
+      rmSync(base, { recursive: true, force: true });
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 /** A git project with the given files (relative paths) written into it. */

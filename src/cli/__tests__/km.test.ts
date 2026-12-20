@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
@@ -102,6 +102,26 @@ describe('omc km', () => {
     expect(submoduleRoot).not.toBe(parentRoot);
     expect(JSON.parse(readFileSync(join(submoduleRoot, 'state', 'work-context.json'), 'utf8')).mode).toBe('knowledge');
     expect(existsSync(join(parentRoot, 'state', 'work-context.json'))).toBe(false);
+  });
+
+  it('honors a workspace marker below the enclosing git root', () => {
+    const base = mkdtempSync(join(homedir(), 'omc-km-workspace-'));
+    try {
+      const repo = join(base, 'repo');
+      const workspace = join(repo, 'workspace');
+      const subdir = join(workspace, 'sub');
+      mkdirSync(subdir, { recursive: true });
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+      writeFileSync(join(workspace, '.omc-workspace'), '{}');
+
+      expect(kmCommand('on', { cwd: subdir, env: { OMC_KNOWLEDGE_MODE: '1' } })).toBe(0);
+
+      const statePath = join(workspace, '.omc', 'state', 'work-context.json');
+      expect(JSON.parse(readFileSync(statePath, 'utf8')).mode).toBe('knowledge');
+      expect(existsSync(join(repo, '.omc'))).toBe(false);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it('on leaves a state file that already says knowledge exactly as it is', () => {

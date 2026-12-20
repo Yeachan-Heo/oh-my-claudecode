@@ -216,10 +216,13 @@ export async function resolveOmcStateRoot(directory) {
     const distPath = join(pluginRoot, 'dist', 'lib', 'worktree-paths.js');
     if (existsSync(distPath)) {
       const { getOmcRoot, getWorktreeRoot, getGitTopLevel } = await import(pathToFileURL(distPath).href);
+      const workspaceRoot = findWorkspaceRoot(resolve(directory));
       const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
-      const normalized = typeof resolveRoot === 'function'
-        ? resolveRoot(resolve(directory)) || resolve(directory)
-        : resolve(directory);
+      const normalized = workspaceRoot && (process.env.OMC_STATE_DIR || isSafeWorkspaceRoot(workspaceRoot))
+        ? workspaceRoot
+        : typeof resolveRoot === 'function'
+          ? resolveRoot(resolve(directory)) || resolve(directory)
+          : resolve(directory);
       return getOmcRoot(normalized);
     }
   }
