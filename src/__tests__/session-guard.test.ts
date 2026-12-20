@@ -4,7 +4,7 @@
  */
 
 import { createHash } from 'crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -13,6 +13,7 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { spawnSync } from 'child_process';
+import { copyHookLibDir } from './helpers/hook-lib.js';
 // @ts-expect-error the script module has no type declarations
 import { readGuardState } from '../../scripts/lib/session-guard.mjs';
 
@@ -70,10 +71,11 @@ interface CallOptions {
   env?: Record<string, string | undefined>;
   cwd?: string;
   agentType?: string;
+  hookPath?: string;
 }
 
 function callTool(toolName: string, toolInput: Record<string, unknown>, options: CallOptions = {}) {
-  const { sessionId = SESSION, permissionMode, env = {}, cwd = projectDir, agentType } = options;
+  const { sessionId = SESSION, permissionMode, env = {}, cwd = projectDir, agentType, hookPath = HOOK_PATH } = options;
   const payload: Record<string, unknown> = {
     hook_event_name: 'PreToolUse',
     tool_name: toolName,
@@ -87,7 +89,7 @@ function callTool(toolName: string, toolInput: Record<string, unknown>, options:
     payload.agent_type = agentType;
   }
   if (permissionMode !== undefined) payload.permission_mode = permissionMode;
-  return spawnSync(process.execPath, [HOOK_PATH], {
+  return spawnSync(process.execPath, [hookPath], {
     input: JSON.stringify(payload),
     env: hookEnv(env),
     encoding: 'utf8',
@@ -192,7 +194,11 @@ describe('session guard: careful mode for Bash', () => {
     'psql -c "DROP TABLE users"',
     'git push --force origin main',
     '>/dev/null rm -rf build',
+    'sudo -iu root rm -rf build',
+    'sudo -s -u root rm -rf build',
+    'cat <<EOF\n$(rm -rf build)\nEOF\n',
     'sqlite3 db "DELETE FROM [where]"',
+    "sqlite3 db 'DELETE /* /* */ FROM users'",
     'echo `sqlite3 db <<EOF\nDROP TABLE x;\nEOF\n`',
   ])('asks before %j', (command) => {
     setState(SESSION, { careful: true, freeze: null });
@@ -201,7 +207,7 @@ describe('session guard: careful mode for Bash', () => {
     expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
   });
 
-  it.each(['ls -la', 'echo "rm -rf x"', 'grep "DROP TABLE" a.sql', '>/dev/null ls -la', 'sqlite3 db "DELETE FROM [t] WHERE id = 1"'])('gives no decision for %j', (command) => {
+  it.each(['ls -la', 'echo "rm -rf x"', 'grep "DROP TABLE" a.sql', '>/dev/null ls -la', 'sqlite3 db "DELETE FROM [t] WHERE id = 1"', "cat <<'EOF'\n$(rm -rf build)\nEOF\n"])('gives no decision for %j', (command) => {
     setState(SESSION, { careful: true, freeze: null });
     expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
   });
@@ -461,6 +467,33 @@ describe('session guard CLI', () => {
     const result = runCli(['guard', 'src'], null);
     expect(result.status).toBe(2);
     expect(await readGuardState(guardStateDir, '')).toBeNull();
+  });
+});
+
+describe('session guard in the standalone pre-tool-use template', () => {
+  let standaloneRoot = '';
+  let standaloneHook = '';
+
+  beforeAll(() => {
+    standaloneRoot = realpathSync(mkdtempSync(join(tmpdir(), 'session-guard-standalone-')));
+    copyHookLibDir(join(standaloneRoot, 'lib'));
+    copyFileSync(join(process.cwd(), 'templates', 'hooks', 'pre-tool-use.mjs'), join(standaloneRoot, 'pre-tool-use.mjs'));
+    standaloneHook = join(standaloneRoot, 'pre-tool-use.mjs');
+  });
+
+  afterAll(() => {
+    rmSync(standaloneRoot, { recursive: true, force: true });
+  });
+
+  it('enforces the freeze and careful mode of the installed template hook', () => {
+    setState(SESSION, { careful: true, freeze: join(projectDir, 'src') });
+    expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'README.md') }, { hookPath: standaloneHook }))).toBe('deny');
+    expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'src', 'a.ts') }, { hookPath: standaloneHook }))).toBe('allow');
+    for (const command of ['>/dev/null rm -rf build', 'cat <<EOF\n$(rm -rf build)\nEOF\n']) {
+      const result = callTool('Bash', { command }, { hookPath: standaloneHook });
+      expect(decisionOf(result)).toBe('ask');
+      expect(reasonOf(result)).toMatch(/^\[GUARD\] /);
+    }
   });
 });
 

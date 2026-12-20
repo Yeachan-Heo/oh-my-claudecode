@@ -186,6 +186,12 @@ describe('carefulLabel', () => {
     'git >/dev/null push --force origin main',
     'git push --force >/dev/null origin main',
     'echo `sqlite3 db <<EOF\nDROP TABLE x;\nEOF\n`',
+    'sudo -iu root rm -rf build',
+    'sudo -s -u root rm -rf build',
+    'cat <<EOF\n$(rm -rf build)\nEOF\n',
+    'cat <<EOF\n`rm -rf build`\nEOF\n',
+    "sqlite3 db 'DELETE /* /* */ FROM users'",
+    "psql -c 'DELETE /* /* */ */ FROM users'",
     '$RM -rf dir',
     "$'\\x72m' -rf dir",
     'bash -c "$CMD"',
@@ -228,6 +234,9 @@ describe('carefulLabel', () => {
     'rm >/dev/null file.txt',
     'git >/dev/null status',
     'echo `cat <<EOF\nhello\nEOF\n`',
+    "cat <<'EOF'\n$(rm -rf build)\nEOF\n",
+    'sudo -iu root echo hi',
+    "psql -c 'SELECT 1 /* /* */ */'",
     'for f in a b; do echo "$f"; done',
   ])('does not ask before running %j', (command) => {
     expect(carefulLabel(command)).toBeNull();

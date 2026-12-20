@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join, relative, sep } from 'path';
 import { WRITE_PATH_FIELDS, WRITE_TOOLS, walkKernelPath } from './kernel-path.mjs';
-import { ansiValue, tokenizeBash, walkBashParts, wordValue } from './shell-parse.mjs';
+import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './shell-parse.mjs';
 import { DEV_WRAPPERS, GIT_WRAPPERS, longOption, wrapperTakesValue } from './shell-wrappers.mjs';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
@@ -197,12 +197,14 @@ function unwrap(words) {
     const textOptions = GIT_WRAPPERS[name].text ?? [];
     const shellOptions = GIT_WRAPPERS[name].shell ?? [];
     index += 1;
+    let shell = false;
     while (index < words.length && readValue(words[index]).startsWith('-')) {
-      if (isShellOption(wrapper, shellOptions, readValue(words[index]))) return { script: words.slice(index + 1).map(readValue).join(' ') };
+      if (isShellOption(wrapper, shellOptions, readValue(words[index]))) shell = true;
       const option = readOption(wrapper, textOptions, words, index);
       if (option.text !== undefined) return { script: [option.text, ...words.slice(option.next).map(readValue)].join(' ') };
       index = option.next;
     }
+    if (shell) return { script: words.slice(index).map(readValue).join(' ') };
     index += wrapper.skip ?? 0;
   }
   return { words: words.slice(index) };
@@ -231,9 +233,9 @@ function gitLabel(args) {
 }
 
 // The SQL text with comments replaced by a space and the contents of quoted strings and identifiers emptied, so a keyword in a
-// comment or a literal is not read as statement syntax. Handles -- and # line comments, /* */ block comments (nested too),
-// '...' strings (a doubled '' is a quote), and "..." / `...` quoted identifiers.
-function sqlCode(text) {
+// comment or a literal is not read as statement syntax. Handles -- and # line comments, /* */ block comments (nested for
+// PostgreSQL, non-nested for SQLite and MySQL), '...' strings (a doubled '' is a quote), and "..." / `...` / [...] quoted identifiers.
+function sqlCode(text, nestedComments) {
   let code = '';
   let index = 0;
   while (index < text.length) {
@@ -273,7 +275,7 @@ function sqlCode(text) {
       index += 2;
       let depth = 1;
       while (index < text.length && depth > 0) {
-        if (text[index] === '/' && text[index + 1] === '*') {
+        if (nestedComments && text[index] === '/' && text[index + 1] === '*') {
           depth += 1;
           index += 2;
         } else if (text[index] === '*' && text[index + 1] === '/') {
@@ -294,8 +296,8 @@ function sqlCode(text) {
 // True when one SQL text (an argument, or a here-document body) holds a DROP, a TRUNCATE, or a DELETE FROM whose own statement has no
 // WHERE. The statements are the parts split at ';', so a WHERE of a later statement does not make an earlier DELETE FROM safe.
 // Comments and quoted literals are ignored: SQLite runs `DELETE FROM users -- WHERE omitted` without a filter.
-function sqlDestructive(text) {
-  const code = sqlCode(text);
+function sqlDestructive(text, nestedComments) {
+  const code = sqlCode(text, nestedComments);
   return SQL_DROP.test(code) || code.split(';').some((statement) => SQL_DELETE.test(statement) && !SQL_WHERE.test(statement));
 }
 
@@ -316,7 +318,10 @@ function classify(words, heredocs) {
   if (SQL_CLIENTS.has(name)) {
     // An ANSI-C SQL text that does not decode (a \n or a \t) is unreadable, as it is for rm and git: its text is not the one the client gets.
     if (argWords.some((word) => word.value === null)) return UNREADABLE_LABEL;
-    return [...argWords.map(readValue), ...heredocs].some(sqlDestructive) ? 'SQL DROP, TRUNCATE or DELETE without WHERE' : null;
+    const nestedComments = name === 'psql';
+    return [...argWords.map(readValue), ...heredocs].some((text) => sqlDestructive(text, nestedComments))
+      ? 'SQL DROP, TRUNCATE or DELETE without WHERE'
+      : null;
   }
   if (SHELLS.has(name)) {
     const option = args.findIndex((arg) => arg === null || SHELL_COMMAND_OPTION.test(arg));
@@ -334,14 +339,21 @@ export function carefulLabel(command) {
   const parsed = tokenizeBash(command);
   if (parsed.errors.length > 0) return UNREADABLE_LABEL;
   const segments = collectSegments(parsed.tokens, command, []);
-  const heredocs = parsed.heredocs.map((doc) => doc.body);
-  walkBashParts(parsed.tokens, (part) => {
+  const heredocs = [];
+  const addHeredoc = (doc) => {
+    heredocs.push(doc.body);
+    // A quoted here-document is inert; an unquoted one runs its substitutions while it is expanded.
+    if (!doc.quoted && doc.parts) walkParts(doc.parts, collectPart);
+  };
+  const collectPart = (part) => {
     // A backtick substitution keeps its own here-documents on the part, not on the outer token list.
-    if (part.heredocs) for (const doc of part.heredocs) heredocs.push(doc.body);
+    if (part.heredocs) for (const doc of part.heredocs) addHeredoc(doc);
     if (!part.tokens) return;
     const text = part.kind === 'backtick' ? part.text.replace(/\\([`\\$])/g, '$1') : command;
     collectSegments(part.tokens, text, segments);
-  });
+  };
+  walkBashParts(parsed.tokens, collectPart);
+  for (const doc of parsed.heredocs) addHeredoc(doc);
   for (const words of segments) {
     const label = classify(words, heredocs);
     if (label) return label;
