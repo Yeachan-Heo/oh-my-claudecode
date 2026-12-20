@@ -489,7 +489,7 @@ def command_word(words, functions=()):
     the word after it, which is its file. A name that a function definition of the command `functions` gives is the word it runs (Bash looks a
     function up before a builtin or a wrapper: `builtin() { true; }; builtin declare SCRIPT=x` runs the function), unless `command` suppresses
     function lookup for it. Nothing else is recognised."""
-    wrapped = skip = command_bypass = options_done = False
+    wrapped = skip = command_bypass = options_done = assignment_seen = False
     active_wrapper = None
     for i, word in enumerate(words):
         if skip:
@@ -500,12 +500,17 @@ def command_word(words, functions=()):
             continue
         if isinstance(word, FdWord) and i + 1 < len(words) and is_operator(words[i + 1]) and ('<' in words[i + 1] or '>' in words[i + 1]) and not words[i + 1].endswith('('):
             continue
-        if (is_operator(word) or (word in SHELL_KEYWORDS and not isinstance(word, QuotedWord))
-                or (re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL) and active_wrapper != 'command')):
+        if is_operator(word) or (word in SHELL_KEYWORDS and not isinstance(word, QuotedWord)):
             continue
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
+            if active_wrapper == 'command':
+                pass
+            elif not isinstance(word, QuotedWord) or active_wrapper == 'env':
+                assignment_seen = True   # a leading assignment turns the reserved `time` into an ordinary command
+                continue
         if word in functions and not command_bypass:
             return i
-        if word in SHELL_WRAPPERS and not isinstance(word, QuotedWord) and not (word == 'time' and wrapped):
+        if word in SHELL_WRAPPERS and not isinstance(word, QuotedWord) and not (word == 'time' and (wrapped or assignment_seen)):
             active_wrapper = word
             if word == 'command':
                 command_bypass = True
@@ -532,7 +537,7 @@ def command_bypasses_functions(words, end):
             continue
         if isinstance(word, FdWord) and i + 1 < len(words) and is_operator(words[i + 1]) and ('<' in words[i + 1] or '>' in words[i + 1]) and not words[i + 1].endswith('('):
             continue
-        if is_operator(word) or (word in SHELL_KEYWORDS and not isinstance(word, QuotedWord)) or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL):
+        if is_operator(word) or (word in SHELL_KEYWORDS and not isinstance(word, QuotedWord)) or (re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL) and not isinstance(word, QuotedWord)):
             continue
         if word in SHELL_WRAPPERS and not isinstance(word, QuotedWord) and not (word == 'time' and wrapped):
             if word == 'command':
@@ -1630,6 +1635,33 @@ def is_descriptor(text, token, end):
     return begin >= 0 and text[begin:end - 1] == token and (begin == 0 or text[begin - 1] in ' \t' + PUNCTUATION)
 
 
+def is_unquoted_assignment_prefix(text, token, end, mask=None):
+    """Whether an assignment-looking word has its name and `=` unquoted (`A=x`, `A="x y"` but not `'A=x'`, `'A'=x` or `A\\=x`): a quoted
+    name or `=` is an ordinary command word in Bash, not an assignment."""
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', token, re.DOTALL):
+        return False
+    if mask is None:
+        mask = unquoted_mask(text)
+    if is_unquoted_token(text, token, end, mask):
+        return True
+    for end0 in (end, end - 1):
+        if end0 <= 0 or end0 > len(text):
+            continue
+        start = end0
+        while start > 0:
+            ch = text[start - 1]
+            if mask[start - 1] and (ch in ' \t\n' or ch in PUNCTUATION):
+                break
+            start -= 1
+        if start == end0:
+            continue
+        raw = text[start:end0]
+        equals = raw.find('=')
+        if equals >= 0 and all(mask[start:start + equals + 1]):
+            return True
+    return False
+
+
 def command_tokens(command, quoted=False, locale_raises=True):
     """The words and the operators of a command as the shell splits them (shlex), None for a command with a NUL character or one that cannot be
     parsed. Raises ScanIncomplete past MAX_COMMAND_CHARS or MAX_COMMAND_WORDS: a prefix would pass for the whole command."""
@@ -1658,6 +1690,8 @@ def command_tokens(command, quoted=False, locale_raises=True):
                     token = QuotedWord(token)   # a quoted or escaped word of operator or brace characters is a word, no delimiter of a scope or a pipe
                 elif token in RESERVED_SYNTAX_WORDS and not is_unquoted_token(text, token, end, mask):
                     token = QuotedWord(token)   # a quoted or escaped reserved word is a command word, no keyword (`'time'` does not time a pipeline)
+                elif re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', token, re.DOTALL) and not is_unquoted_assignment_prefix(text, token, end, mask):
+                    token = QuotedWord(token)   # `'DUMMY=x'` runs a command of that name, not an assignment
                 found.append(token)
                 if len(found) > MAX_COMMAND_WORDS:
                     raise ScanIncomplete('command has too many words to scan')
@@ -2176,13 +2210,15 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     prefix_mode = None
                 elif at_command_start:
                     if word in ('fi', 'done', 'esac') and compound_scopes and compound_scopes[-1][0] == word:
-                        compound_scopes.pop()
+                        _, _, before = compound_scopes.pop()
+                        if following in ('|', '|&', '&'):   # the compound command ran in a subshell: the commands after it see the names they saw before it
+                            settled = before
                         at_command_start = False
                         prefix_mode = None
                     else:
                         closer = {'if': 'fi', 'while': 'done', 'until': 'done', 'for': 'done', 'select': 'done', 'case': 'esac'}.get(word)
                         if closer is not None:
-                            compound_scopes.append((closer, (not own) or bool((group_conditional and group_conditional[-1]) or (compound_scopes and compound_scopes[-1][1]))))
+                            compound_scopes.append((closer, (not own) or bool((group_conditional and group_conditional[-1]) or (compound_scopes and compound_scopes[-1][1])), set(settled)))
                         if word in SHELL_KEYWORDS:
                             pass
                         elif word in ('time', 'coproc'):
@@ -2197,7 +2233,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                             prefix_mode = None
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
-            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and name not in prefix_names and (run is None or (assignment_builtin is not None and not display_only and wi > run)):
+            if own and not isinstance(word, QuotedWord) and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and name not in prefix_names and (run is None or (assignment_builtin is not None and not display_only and wi > run)):
                 if name not in readonly_names and not (name == 'PATH' and 'PATH' not in settled and any((m.group(1) or m.group(2) or m.group(5)) == 'PATH' for m in PARAMETER.finditer(_value))):   # a $PATH in the value is the PATH that the session has before this assignment: where no PATH is given before it, no PATH is known after it
                     settled.add(name)
             if own and not display_only:
