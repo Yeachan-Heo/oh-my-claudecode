@@ -224,6 +224,21 @@ describe('Directory Context Injector - AGENTS.md support (issue #613)', () => {
       expect(hook.processToolExecution('read', filePath, sessionId)).not.toContain('Sibling project README');
     });
 
+    it('does not read a README from a directory outside the working directory', () => {
+      const cwd = join(testDir, 'app');
+      const outside = join(testDir, 'outside');
+      mkdirSync(cwd, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(outside, 'README.md'), '# Outside README');
+      writeFileSync(join(outside, 'file.ts'), 'export {};');
+
+      const hook = createDirectoryReadmeInjectorHook(cwd);
+      const filePath = join(outside, 'file.ts');
+
+      expect(hook.getContextFilesForFile(filePath)).not.toContain(join(outside, 'README.md'));
+      expect(hook.processToolExecution('read', filePath, sessionId)).not.toContain('Outside README');
+    });
+
     it('does not walk above the working directory from a file outside it', () => {
       const cwd = join(testDir, 'app');
       mkdirSync(cwd, { recursive: true });
