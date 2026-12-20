@@ -44,13 +44,6 @@ export const RULE_PATHS = {
   ],
 } as const;
 
-export const ALL_RULE_PATHS: readonly string[] = [
-  ...RULE_PATHS.allowLists,
-  ...RULE_PATHS.denyLists,
-  ...RULE_PATHS.requireLists,
-  ...RULE_PATHS.flags,
-];
-
 /** The value at a dotted path, or undefined. */
 export function readPath(data: object, path: string): unknown {
   let node: unknown = data;

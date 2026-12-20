@@ -952,6 +952,12 @@ export function getReplyPlatforms(): ("discord-bot" | "telegram" | "slack-bot")[
   return platforms;
 }
 
+/** Whether Feishu is an enabled reply platform. getReplyPlatforms does not list it. */
+export function isFeishuReplyEnabled(): boolean {
+  const notifConfig = getNotificationConfig();
+  return !!notifConfig?.enabled && isPlatformActivated("feishu") && !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
+}
+
 /**
  * Get reply injection configuration.
  *
@@ -974,12 +980,7 @@ export function getReplyConfig(): import("./types.js").ReplyConfig | null {
   // Check if any reply-capable platform (discord-bot, telegram, or slack-bot) is enabled.
   const platforms = getReplyPlatforms();
   // Feishu also counts as reply-capable; getReplyPlatforms lists the three bot platforms only.
-  const notifConfig = getNotificationConfig();
-  const hasFeishu =
-    !!notifConfig?.enabled &&
-    isPlatformActivated("feishu") &&
-    !!getEnabledReplyPlatformConfig<FeishuNotificationConfig>(notifConfig, "feishu");
-  if (platforms.length === 0 && !hasFeishu) return null;
+  if (platforms.length === 0 && !isFeishuReplyEnabled()) return null;
 
   // Read reply-specific config
   const raw = readRawConfig();

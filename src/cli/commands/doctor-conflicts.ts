@@ -700,7 +700,7 @@ export function runConflictCheck(): ConflictReport {
   // Determine if there are actual conflicts
   const hasConflicts =
     hookConflicts.some(h => !h.isOmc) || // Non-OMC hooks present
-    (policy !== undefined && policy.findings.length > 0) || // The policy file has findings
+    (policy !== undefined && (policy.findings.length > 0 || policy.error !== undefined)) || // The policy file has findings or cannot be read
     legacySkills.length > 0 || // Legacy skills colliding with plugin
     envFlags.disableOmc || // OMC is disabled
     envFlags.skipHooks.length > 0 || // Hooks are being skipped

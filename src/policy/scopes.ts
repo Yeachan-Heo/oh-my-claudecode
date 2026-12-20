@@ -8,7 +8,7 @@
 import { comparePolicies } from './compare.js';
 import type { PolicyDocument, PolicyScope } from './schema.js';
 import type { PolicyFinding } from './types.js';
-import { ALL_RULE_PATHS, RULE_PATHS, readPath, writePath } from './vocabulary.js';
+import { RULE_PATHS, readPath, writePath } from './vocabulary.js';
 
 /** What a scope rule applies to: one team role, or one reply channel. */
 export type PolicySelector = { role: string } | { channel: string };
@@ -89,12 +89,13 @@ export function comparePolicyFiles(base: PolicyDocument, file: PolicyDocument): 
 }
 
 /**
- * The fields that a scope repeats and that are weaker than the global field: a scope may add rules, but a field it
- * repeats must be at least as strict as the global one (comparePolicies, over the repeated fields only).
+ * The fields that a scope repeats and that are weaker than the global field: a scope may add rules, but an allow-list
+ * or a flag it repeats must be at least as strict as the global one (comparePolicies, over those fields only). A deny
+ * list or a required list is merged with the global one by effectiveDocument, so a scope can only add to it.
  */
 export function weakerScopeFindings(policy: PolicyDocument, scope: PolicyScope): PolicyFinding[] {
   const repeatedGlobal: PolicyDocument = {};
-  for (const path of ALL_RULE_PATHS) {
+  for (const path of [...RULE_PATHS.allowLists, ...RULE_PATHS.flags]) {
     if (readPath(scope, path) === undefined) continue;
     const global = readPath(policy, path);
     if (global !== undefined) writePath(repeatedGlobal, path, global);

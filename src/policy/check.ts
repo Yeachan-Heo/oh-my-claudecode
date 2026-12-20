@@ -25,7 +25,7 @@ export interface CheckOptions {
   security: () => SecurityConfig;
   /** The OMC state that the team and ingress rules read; the repository's configuration by default, read only when a rule names it. */
   omc?: OmcStateSource;
-  /** The team role that is checked: its worker profile and provider only. Without a role, every canonical role's worker profile and every configured role's provider. */
+  /** The team role that is checked: its worker profile and provider only. Without a role, every canonical role's worker profile and provider. */
   role?: string;
 }
 
@@ -301,7 +301,8 @@ type RoleRouting = NonNullable<NonNullable<PolicyDocument['team']>['roleRouting'
 
 /** The provider of each role the policy checks: the role's entry, or claude where the role has none (the default). */
 function roleRoutingRules(ctx: CheckContext, section: RoleRouting, routing: Record<string, string>): PolicyFinding[] {
-  const roles = ctx.role !== undefined ? [ctx.role] : Object.keys(routing);
+  // Without a role, every canonical role is checked, so a role without an entry is checked on its default provider too.
+  const roles = ctx.role !== undefined ? [ctx.role] : [...new Set([...CANONICAL_TEAM_ROLES, ...Object.keys(routing)])];
   const findings: PolicyFinding[] = [];
   for (const role of roles) {
     const provider = routing[role] ?? 'claude';
@@ -326,13 +327,18 @@ function roleRoutingRules(ctx: CheckContext, section: RoleRouting, routing: Reco
   return findings;
 }
 
+/** The read profile is stricter than guarded (read tools only, no edits), so an allow-list that names guarded allows it too. */
+function profileAllowed(allowed: string[], profile: WorkerProfile): boolean {
+  return allowed.includes(profile) || (profile === 'read' && allowed.includes('guarded'));
+}
+
 /** The permission profile of a checked role's team worker, when the policy names the profiles it may run. */
 function workerProfileRules(allowed: string[], role: string, profile: WorkerProfile): PolicyFinding[] {
-  if (allowed.includes(profile)) return [];
+  if (profileAllowed(allowed, profile)) return [];
   return [finding(
     'policy/team-worker-profile-disallowed',
     'team.workers.allowPermissionProfiles',
-    `the ${role} worker runs the "${profile}" permission profile, which the policy does not allow`,
+    `the ${role} worker runs the "${profile}" permission profile in the environment of this check, which the policy does not allow`,
     `Give the ${role} worker one of the profiles: ${allowed.join(', ')}`,
   )];
 }
@@ -346,15 +352,23 @@ function openReply(platform: ReplyPlatform, ocPath: string): PolicyFinding {
   );
 }
 
-/** The reply rules of one enabled platform. Telegram keeps no user list in OMC, so its user rule cannot be observed. */
-function ingressRules(reply: NonNullable<NonNullable<PolicyDocument['ingress']>['reply']>, platform: ReplyPlatform, state: ReplyState): PolicyFinding[] {
+/** A reply platform the rules can name: the policy vocabulary's platforms, and Feishu, which the vocabulary does not have. */
+type ReplyChannel = ReplyPlatform | 'feishu';
+
+/**
+ * The reply rules of one enabled platform. Telegram and Feishu keep no user check that OMC can read, so their user rule
+ * cannot be observed. Feishu is not in the policy vocabulary, so an allow-list never names it and always excludes it.
+ */
+function ingressRules(reply: NonNullable<NonNullable<PolicyDocument['ingress']>['reply']>, platform: ReplyChannel, state: ReplyState): PolicyFinding[] {
   const findings: PolicyFinding[] = [];
-  if (reply.allowPlatforms !== undefined && !reply.allowPlatforms.includes(platform)) {
+  if (reply.allowPlatforms !== undefined && !reply.allowPlatforms.some((allowed) => allowed === platform)) {
     findings.push(finding(
       'policy/ingress-reply-platform-disallowed',
       'notifications.reply.platforms',
       `reply platform "${platform}" is enabled, but the policy does not allow it`,
-      `Disable the ${platform} reply platform or add it to ingress.reply.allowPlatforms`,
+      platform === 'feishu'
+        ? 'Disable the feishu reply platform; the policy cannot name it in ingress.reply.allowPlatforms'
+        : `Disable the ${platform} reply platform or add it to ingress.reply.allowPlatforms`,
     ));
   }
   if (reply.requireAuthorizedUsers === true) {
@@ -364,6 +378,8 @@ function ingressRules(reply: NonNullable<NonNullable<PolicyDocument['ingress']>[
       findings.push(openReply(platform, 'notifications.reply.authorizedSlackUserIds'));
     } else if (platform === 'telegram') {
       findings.push(unobservable('ingress.reply', 'OMC keeps no Telegram user list to check requireAuthorizedUsers against'));
+    } else if (platform === 'feishu') {
+      findings.push(unobservable('ingress.reply', 'OMC does not check the Feishu authorized open IDs against requireAuthorizedUsers'));
     }
   }
   return findings;
@@ -391,17 +407,22 @@ export function checkPolicy(policy: PolicyDocument, evidence: PolicyEvidence, op
   // The worker profile depends on the role: a checked role is checked alone; without one, every canonical role is checked
   // under the profiles that its own scopes allow (the global ones included), so a plain check enforces the rule too.
   const workerRoles: readonly string[] = options.role === undefined ? CANONICAL_TEAM_ROLES : [options.role];
+  let workersUnreadable = false;
   for (const role of workerRoles) {
     const allowedProfiles = effectiveDocument(policy, { role }).team?.workers?.allowPermissionProfiles;
-    if (allowedProfiles === undefined) continue;
-    findings.push(...withEvidence('team.workers', () => ctx.omc.workerProfile(role), (profile) => workerProfileRules(allowedProfiles, role, profile)));
+    if (allowedProfiles === undefined || workersUnreadable) continue;
+    const found = withEvidence('team.workers', () => ctx.omc.workerProfile(role), (profile) => workerProfileRules(allowedProfiles, role, profile));
+    // An unreadable state is the same for every role, so one unobservable finding stands for all of them.
+    workersUnreadable = found.some((item) => item.checkId === 'policy/omc-state-unobservable');
+    findings.push(...found);
   }
   // Reply channels: a channel scope applies to its own platform, so each enabled platform gets its own effective rules.
   const hasChannelScope = Object.values(policy.scopes ?? {}).some((scope) => scope.channels !== undefined);
   if (policy.ingress !== undefined || hasChannelScope) {
     findings.push(...withEvidence('ingress.reply', () => ctx.omc.reply(), (state) => {
       if (state === null) return [];
-      return state.platforms.flatMap((platform) => {
+      const platforms: ReplyChannel[] = state.feishu === true ? [...state.platforms, 'feishu'] : state.platforms;
+      return platforms.flatMap((platform) => {
         const reply = effectiveDocument(policy, { channel: platform }).ingress?.reply;
         return reply === undefined ? [] : ingressRules(reply, platform, state);
       });
