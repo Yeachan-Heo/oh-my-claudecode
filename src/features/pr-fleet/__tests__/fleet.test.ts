@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import type { GhRunner } from '../../../factory/map-ingest.js';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../../lib/file-lock.js';
+import { getProcessStartIdentitySync } from '../../../platform/index.js';
 import {
   FLEET_NEEDS_HUMAN_LABEL,
   FLEET_TAKEOVER_LABEL,
@@ -295,7 +296,7 @@ describe('PR fleet record', () => {
     const childPidFile = `${lockPath}.child`;
     mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
     writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
-    writeFileSync(childPidFile, String(process.pid));
+    writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: getProcessStartIdentitySync(process.pid) }));
 
     record(fake.runner, 8, 'progress');
     expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(0);
@@ -304,9 +305,27 @@ describe('PR fleet record', () => {
       escalationPendingAt: expect.any(String),
     });
 
-    writeFileSync(childPidFile, '2147483647');
+    writeFileSync(childPidFile, JSON.stringify({ pid: 2147483647, start: 'dead' }));
     record(fake.runner, 9, 'waiting');
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      needsHumanAt: expect.any(String),
+      escalationPendingAt: null,
+    });
+  });
+
+  it('reclaims an effects lock when the tracked child PID was reused by another process', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    const childPidFile = `${lockPath}.child`;
+    mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
+    writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
+    writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: 'unrelated-start-identity' }));
+
+    record(fake.runner, 8, 'progress');
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
       needsHumanAt: expect.any(String),
       escalationPendingAt: null,

@@ -21,7 +21,7 @@ import {
 } from "fs";
 import * as path from "path";
 import { ensureDirSync } from "./atomic-write.js";
-import { isProcessAlive } from "../platform/index.js";
+import { getProcessStartIdentitySync, isProcessAlive } from "../platform/index.js";
 
 // ============================================================================
 // Types
@@ -82,9 +82,19 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
   for (const pidFile of pidFiles) {
     try {
       const raw = readFileSync(pidFile, "utf-8").trim();
-      const pid = Number(raw);
-      if (Number.isInteger(pid) && pid > 0) {
-        if (isLiveProcess(pid)) return true;
+      let pid: number | null = null;
+      let start: string | null = null;
+      try {
+        const parsed = JSON.parse(raw) as { pid?: unknown; start?: unknown } | null;
+        if (parsed && typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+          pid = parsed.pid;
+          if (typeof parsed.start === "string" && parsed.start.length > 0) start = parsed.start;
+        }
+      } catch {
+        // Non-JSON payloads are treated as in-flight markers below.
+      }
+      if (pid !== null) {
+        if (start !== null && getProcessStartIdentitySync(pid) === start && isLiveProcess(pid)) return true;
         continue;
       }
       const ageMs = Date.now() - statSync(pidFile).mtimeMs;

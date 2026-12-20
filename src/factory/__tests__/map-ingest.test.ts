@@ -41,9 +41,10 @@ describe('defaultGhRunner tracking', () => {
       const result = defaultGhRunner(['--version']);
       expect(result.status).toBe(0);
       expect(result.stdout).toHaveLength(1_000_000);
-      const recorded = Number(readFileSync(pidFile, 'utf8'));
-      expect(Number.isInteger(recorded)).toBe(true);
-      expect(recorded).not.toBe(process.pid);
+      const recorded = JSON.parse(readFileSync(pidFile, 'utf8')) as { pid: number; start: string | null };
+      expect(Number.isInteger(recorded.pid)).toBe(true);
+      expect(recorded.pid).not.toBe(process.pid);
+      expect(typeof recorded.start).toBe('string');
     } finally {
       if (oldPath === undefined) delete process.env.PATH;
       else process.env.PATH = oldPath;

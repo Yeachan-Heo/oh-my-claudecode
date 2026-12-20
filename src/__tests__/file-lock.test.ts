@@ -3,6 +3,7 @@ import { spawn } from 'child_process';
 import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { getProcessStartIdentitySync } from '../platform/index.js';
 import {
   acquireFileLockSync,
   releaseFileLockSync,
@@ -129,11 +130,23 @@ describe('file-lock', () => {
       const childPidFile = join(testDir, 'test.lock.child');
       const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
       writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
-      writeFileSync(childPidFile, String(process.pid));
+      writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: getProcessStartIdentitySync(process.pid) }));
 
       expect(acquireFileLockSync(lockPath, opts)).toBeNull();
 
-      writeFileSync(childPidFile, '999999999');
+      writeFileSync(childPidFile, JSON.stringify({ pid: 999999999, start: 'dead' }));
+      const handle = acquireFileLockSync(lockPath, opts);
+      expect(handle).not.toBeNull();
+      releaseFileLockSync(handle!);
+    });
+
+    it('should not treat a reused live PID with another start identity as a live child', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: 'unrelated-start-identity' }));
+
       const handle = acquireFileLockSync(lockPath, opts);
       expect(handle).not.toBeNull();
       releaseFileLockSync(handle!);
@@ -156,7 +169,7 @@ describe('file-lock', () => {
           if (Date.now() > deadline) throw new Error('child did not become a zombie');
         }
         writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
-        writeFileSync(childPidFile, String(child.pid));
+        writeFileSync(childPidFile, JSON.stringify({ pid: child.pid, start: getProcessStartIdentitySync(child.pid!) }));
 
         const handle = acquireFileLockSync(lockPath, {
           staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile],
