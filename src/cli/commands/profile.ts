@@ -87,8 +87,10 @@ export function isProfileName(name: string): boolean {
   return PROFILE_NAME_PATTERN.test(name);
 }
 
+// Claude Code writes `.claude.json.backup*`, `.claude.json.corrupted.*` and `.claude.json.tmp*`
+// beside `.claude.json`; they hold the same account state, so the prefix covers them too.
 function isNeverCopied(name: string): boolean {
-  return NEVER_COPIED.has(name) || name.startsWith('.omc-launch');
+  return NEVER_COPIED.has(name) || name.startsWith('.claude.json') || name.startsWith('.omc-launch');
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
