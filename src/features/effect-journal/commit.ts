@@ -121,7 +121,14 @@ export function resolveEffectByOwner(input: {
   }
   // Only an unconfirmed effect is settled by the owner. An intent or dispatched effect may still be with the provider.
   if (current.state !== 'outcome_unknown') {
-    return { ok: false, error: 'effect_in_flight', message: `effect ${input.effectId} is ${current.state}; only an outcome_unknown effect can be settled` };
+    return {
+      ok: false,
+      error: 'effect_in_flight',
+      message:
+        `effect ${input.effectId} is ${current.state}; only an outcome_unknown effect can be settled. ` +
+        'Once the provider timeout has passed, retry effect_commit with the same effect_id and args (OMC_EFFECT_PROVIDER_CMD set) ' +
+        'so the provider is asked and the record becomes outcome_unknown.',
+    };
   }
   const settled = transitionEffect({
     stateDir: input.stateDir,
@@ -209,6 +216,7 @@ async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
   );
   const known = call.ok ? readProviderDecision(call.value) : undefined;
   if (known) return settleWith(locator, known, true);
+  if (acceptMayStillBeRunning(locator)) return unknownOutcome(locator.key);
   const unknown = transitionEffect({
     stateDir: locator.stateDir,
     scope: locator.scope,
@@ -218,6 +226,16 @@ async function queryProvider(locator: Locator): Promise<EffectCommitOutcome> {
   });
   if (isTerminalState(unknown.record.state)) return outcomeOf(unknown.record, true);
   return unknownOutcome(locator.key);
+}
+
+/**
+ * A record written less than one provider timeout ago may still have its first accept running (the provider call is
+ * killed at the timeout). Such a record is not moved to outcome_unknown, so the owner cannot settle it under that call.
+ */
+function acceptMayStillBeRunning(locator: Locator): boolean {
+  const record = readEffectRecord(locator.stateDir, locator.scope, locator.key);
+  if (!record || record.state === 'outcome_unknown' || isTerminalState(record.state)) return false;
+  return Date.now() - Date.parse(record.updated_at) < locator.timeoutMs;
 }
 
 function settleWith(

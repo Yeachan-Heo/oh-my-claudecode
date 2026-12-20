@@ -169,6 +169,14 @@ function editLabel(ctx: FleetContext, repo: string, pr: number, flag: '--add-lab
   run(ctx, ['pr', 'edit', String(pr), '--repo', repo, flag, label]);
 }
 
+/** Removes omc:needs-human; a 404 is fine, the label is already gone. */
+function removeNeedsHumanLabel(ctx: FleetContext, repo: string, pr: number): void {
+  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
+  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
+    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
+  }
+}
+
 /** True when a comment carrying the marker was written since `since` (the marker is the once-per-escalation key). */
 function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, since: string): boolean {
   const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
@@ -202,6 +210,8 @@ export interface RoundInput {
  * Records one babysit round. The first record takes the PR over (`omc:takeover`).
  * Escalation happens once per PR: after `maxRounds` records, or after three
  * failed rounds in a row, babysit's stop gets `omc:needs-human` and one comment.
+ * Two processes that cross at the escalation can both post it: the gh calls run
+ * outside the registry lock, and GitHub has no atomic check-and-post (accepted).
  * The round is persisted before escalation, so a failed label edit is retried by
  * the next record instead of losing the count.
  */
@@ -247,6 +257,10 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
       state.prs[key] = escalated;
       return escalated;
     });
+    if (entry.armedAt !== escalating.armedAt && entry.needsHumanAt === null) {
+      // A rearm landed between the label add and the state write: the label now sits on an armed PR. Best effort, as rearm's own.
+      removeNeedsHumanLabel(ctx, input.repo, input.pr);
+    }
   }
   return entry;
 }
@@ -379,17 +393,16 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
  * Clears an escalation after a person has looked at the PR: removes
  * omc:needs-human (a 404 is fine, the label is already gone), restores
  * omc:takeover and starts the round counts again. The marker comments written
- * before the rearm no longer count, so the next escalation comments again.
+ * before the rearm no longer count, so the next escalation comments again. An
+ * escalation that was already calling gh when the rearm landed still posts its
+ * comment after it; that comment counts (accepted, like the race at escalation).
  */
 export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {
   const key = prKey(repo, pr);
   const entry = readFleetState(ctx.stateDir).prs[key];
   if (!entry) throw new FleetError(`no fleet record for ${key}`);
 
-  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
-  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
-    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
-  }
+  removeNeedsHumanLabel(ctx, repo, pr);
   editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
 
   return updateFleetState(ctx, (state) => {
