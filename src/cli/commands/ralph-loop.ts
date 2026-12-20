@@ -57,8 +57,10 @@ export interface RalphLoopDeps {
   workerArgv: (task: string, sessionId: string) => string[];
   /** Materializes the ralph skill into the project before the first session. */
   prepareSkill: (directory: string) => { status: string; path: string } | null;
-  /** `omc ralph verify` for one session. Its console output is captured as the gate report. */
-  verify: (sessionId: string, directory: string) => number;
+  /** The SHIP gate's commands, read once before the first session: a worker can rewrite the PRD later. */
+  gateCommands: (directory: string) => { commands: string[]; prdError?: string };
+  /** `omc ralph verify` for one session, run with the gate commands. Its console output is captured as the gate report. */
+  verify: (sessionId: string, directory: string, commands: string[]) => number;
   /** Env var that pins a session's own `omc ralph verify` to no commands (ralph's AFK feedback env). */
   feedbackEnv: string;
 }
@@ -112,6 +114,11 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
   const workerModel = nonEmpty(options.workerModel) ?? nonEmpty(process.env.OMC_RALPH_WORKER_MODEL);
   const reviewerModel = nonEmpty(options.reviewerModel);
   if (!(await confirmSessions(2 * maxIterations, options.yes === true))) return 1;
+  const gateCommands = deps.gateCommands(directory);
+  if (gateCommands.prdError) {
+    console.error(`omc ralph loop refused: ${gateCommands.prdError}`);
+    return 1;
+  }
 
   let materialized: ReturnType<RalphLoopDeps['prepareSkill']>;
   try {
@@ -175,7 +182,7 @@ async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopD
     let verdict = judged.verdict;
     let notes = judged.notes;
     if (verdict === 'SHIP') {
-      const gate = captureConsole(() => deps.verify(sessionId, directory));
+      const gate = captureConsole(() => deps.verify(sessionId, directory, gateCommands.commands));
       if (gate.value === 0) {
         console.log(`omc ralph loop: SHIP verified by omc ralph verify in iteration ${iteration}`);
         return 0;

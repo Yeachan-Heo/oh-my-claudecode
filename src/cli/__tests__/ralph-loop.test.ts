@@ -113,6 +113,7 @@ function deps(): RalphLoopDeps {
   return {
     workerArgv: (task, sessionId) => ralphAfkArgv(task, [], sessionId),
     prepareSkill: prepareRalphSkill,
+    gateCommands: () => ({ commands: [] }),
     verify,
     feedbackEnv: RALPH_AFK_FEEDBACK_ENV,
   };
