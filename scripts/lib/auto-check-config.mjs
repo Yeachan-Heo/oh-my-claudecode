@@ -1,14 +1,14 @@
 /**
  * Settings of the auto lint and test hook (scripts/auto-check.mjs): the `autoCheck` section of the OMC config.
  *
- * The files are the ones loadOmcConfig reads in scripts/pre-tool-enforcer.mjs: the user file in the Claude config
- * directory, then the project file. The first one that exists and parses is used; a file that does not parse is skipped.
+ * Only the user file in the Claude config directory is read. A project file never sets a command, so a cloned repository cannot
+ * make the hook run one; a file that does not parse is skipped.
  *
  * Commands are argv arrays run without a shell. `{file}` in an argument is replaced by the absolute path of the edited file.
  * The presets name the linter for a language; an explicit `lint` entry for the same extension wins over the preset.
  */
 
-import { existsSync, readFileSync } from 'fs';
+import { readFileSync } from 'fs';
 import { extname, join } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
@@ -67,19 +67,13 @@ function normalize(raw) {
   };
 }
 
-/** The `autoCheck` settings of the project at `cwd`, with defaults for every missing or invalid field. */
-export function readAutoCheckConfig(cwd) {
-  // The user file is read first and the project file after it: an `autoCheck` key of the project file wins.
-  const candidates = [join(getClaudeConfigDir(), '.omc-config.json'), join(cwd, '.omc', 'config.json')];
+/** The `autoCheck` settings of the user config file, with defaults for every missing or invalid field. */
+export function readAutoCheckConfig() {
   let section;
-  for (const path of candidates) {
-    if (!existsSync(path)) continue;
-    try {
-      const parsed = JSON.parse(readFileSync(path, 'utf-8'));
-      if (parsed && Object.hasOwn(parsed, 'autoCheck')) section = parsed.autoCheck;
-    } catch {
-      // A file that does not parse is skipped, as loadOmcConfig skips it.
-    }
+  try {
+    section = JSON.parse(readFileSync(join(getClaudeConfigDir(), '.omc-config.json'), 'utf-8'))?.autoCheck;
+  } catch {
+    // A file that is missing or does not parse gives the defaults.
   }
   return normalize(section);
 }

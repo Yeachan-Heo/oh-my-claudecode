@@ -137,7 +137,7 @@ async function postToolUse(data) {
   const state = readState(statePath);
   state.dirty = true;
 
-  const config = readAutoCheckConfig(cwd);
+  const config = readAutoCheckConfig();
   const argv = lintArgvFor(config, file);
   if (!argv) {
     writeState(statePath, state);
@@ -170,7 +170,7 @@ async function stop(data) {
   const cwd = data.cwd || process.cwd();
   const statePath = await stateFileFor(cwd, data.session_id || data.sessionId || '');
   const state = readState(statePath);
-  const config = readAutoCheckConfig(cwd);
+  const config = readAutoCheckConfig();
   if (!config.test || !state.dirty) return emitContinue();
 
   state.dirty = false;

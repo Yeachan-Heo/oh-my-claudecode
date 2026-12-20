@@ -14,6 +14,9 @@ export const SCOPES = ['project', 'local', 'user'];
 
 const BYPASS_MODES = new Set(['bypassPermissions', 'dontAsk']);
 
+// A Bash text the tokenizer cannot read: every enabled Bash policy except the advice one refuses it, since none can check it.
+const UNREADABLE = { decision: 'deny', reason: 'the command cannot be read, so the policy cannot check it' };
+
 // The decision of a policy hit. A destructive policy's deny becomes ask where a prompt can answer it: in the auto mode, and in the
 // default mode while the session is careful. Under bypassPermissions and dontAsk no prompt shows, so the deny stays.
 export function decisionFor(policy, decision, { permissionMode = '', careful = false } = {}) {
@@ -118,7 +121,8 @@ export function evaluateToolPolicies({
   const bash = toolName === 'Bash' && typeof input.command === 'string' ? bashPipelines(input.command) : null;
   const hits = [];
   for (const policy of candidates) {
-    const result = policy.decide({ toolName, toolInput: input, cwd, params: config.paramsOf(policy.name), bash });
+    const refuse = bash?.unreadable === true && policy.category !== 'advice';
+    const result = refuse ? UNREADABLE : policy.decide({ toolName, toolInput: input, cwd, params: config.paramsOf(policy.name), bash });
     if (result.decision !== 'allow') hits.push({ policy, reason: result.reason, decision: decisionFor(policy, result.decision, { permissionMode, careful }) });
   }
   if (hits.length === 0) return null;

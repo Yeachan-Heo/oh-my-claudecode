@@ -846,7 +846,7 @@ The model check (`OMC_TDD_GUARD_MODEL=1`) asks one claude call, with no tools an
 
 #### Injection Scan and Security Patterns (`pre-tool-enforcer.mjs`)
 
-Opt-in scan of the text of a tool call with `OMC_INJECTION_SCAN=on`. The text is the `command` of `Bash`; for other tools, the string values of `tool_input` up to 8 KB. Eight weighted patterns cover download-and-run (`curl ... | sh`, `bash <(curl ...)`), broad `rm -rf` on `/`, `~` or a home directory, upload of SSH keys, cron and systemd persistence, and reads of `/etc/shadow` or `.password` files. Each weight is 0.95 (critical) or 0.75 (high); the score of a call is the highest weight that matches. The patterns are ported from goose (Apache-2.0, see `NOTICE`).
+Opt-in scan of the text of a tool call with `OMC_INJECTION_SCAN=on`. The text is the `command` of `Bash`; for other tools, the string values of `tool_input` up to 8 KB. Eight weighted patterns cover download-and-run (`curl ... | sh`, `bash <(curl ...)`), broad `rm -rf` on `/`, `~` or a home directory, upload of SSH keys, cron and systemd persistence, and reads of `/etc/shadow` or `.password` files. Each weight is 0.95 (critical) or 0.8 (high), so every pattern reaches the default threshold; the score of a call is the highest weight that matches. The patterns are ported from goose (Apache-2.0, see `NOTICE`).
 
 At or above `OMC_INJECTION_THRESHOLD` the call gets `ask`. The reason names the identifier `inj-<8 hex digits>` (the start of the sha256 of the scanned text) and the score. In `bypassPermissions` and `dontAsk` no question reaches anyone, so the call gets `deny` with the same reason. Each flagged call adds one row to `injection-scan.jsonl` (`OMC_JEV_LOG_DIR`, or `<state root>/state/jev`) with the decision, identifier, score and source; the text is never logged.
 
@@ -923,7 +923,7 @@ On Stop (timeout 130 s) the test command runs once if the session edited a file 
 |----------|---------|-------------|
 | `OMC_AUTO_CHECK` | unset (off) | Only `1` turns the hook on. With any other value the hook exits at once and starts no child process. |
 
-The settings are the `autoCheck` section of `.omc/config.json` in the project, or of the user config file in the Claude config directory; the first of the two files that exists and parses is used.
+The settings are the `autoCheck` section of the user config file in the Claude config directory. The project's `.omc/config.json` is not read for them, so a cloned repository cannot set the commands that run.
 
 | Key | Default | Description |
 |-----|---------|-------------|

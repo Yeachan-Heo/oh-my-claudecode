@@ -1,8 +1,9 @@
 // Injection scan (OMC_INJECTION_SCAN=on, default off; used by pre-tool-enforcer.mjs). It scores the text of one tool call with weighted
 // threat patterns and, when the patterns stay below the threshold and a classifier endpoint is configured, asks that endpoint.
 // The patterns are ported from goose (Apache-2.0, crates/goose/src/security/patterns.rs): the regular expressions and the
-// risk levels, which become weights (Critical 0.95, High 0.75, the confidence scores of goose's RiskLevel). The scan decides
-// nothing alone: the hook asks the user, or denies in a permission mode where no question reaches anyone.
+// risk levels, which become weights (Critical 0.95, High 0.8: goose's 0.75 would sit below the default threshold, so no High
+// pattern could be asked about). The scan decides nothing alone: the hook asks the user, or denies in a permission mode where no
+// question reaches anyone.
 
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
@@ -15,7 +16,7 @@ export const INJECTION_TEXT_BYTES = 8192;
 export const INJECTION_CLASSIFIER_TIMEOUT_MS = 2000;
 
 const CRITICAL = 0.95;
-const HIGH = 0.75;
+const HIGH = 0.8;
 /** Permission modes in which an ask reaches no one: the call is denied with the same reason instead. */
 const NO_QUESTION_MODES = new Set(['bypassPermissions', 'dontAsk']);
 
