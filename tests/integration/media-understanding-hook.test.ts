@@ -60,8 +60,9 @@ function calls(name: string): number {
 
 /** The argument parsing of a recognizer stand-in: the directory of --output_dir or --output-dir becomes $out. */
 // The name of the transcript is the audio file's name without its extension, as the real recognizers write it. The first
-// argument is the audio file, so it is read before the loop shifts the arguments.
-const PARSE_OUT = 'base=$(basename "$1"); stem="${base%.*}"; out=""; while [ $# -gt 0 ]; do case "$1" in --output_dir|--output-dir) out="$2"; shift;; esac; shift; done';
+// argument is the audio file, so it is read before the loop shifts the arguments. Only shell expansions are used: the
+// sandbox PATH has no basename.
+const PARSE_OUT = 'base="${1##*/}"; stem="${base%.*}"; out=""; while [ $# -gt 0 ]; do case "$1" in --output_dir|--output-dir) out="$2"; shift;; esac; shift; done';
 
 /** A fake recognizer that logs each call and writes `text` as the transcript of the file it was given. */
 function fakeRecognizer(name: string, text: string, exit = 0): void {
