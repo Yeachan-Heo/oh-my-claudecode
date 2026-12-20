@@ -3,11 +3,12 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { wishesPath } from '../../scripts/lib/wishlist.mjs';
 import { attentionCommand, attentionReply } from '../cli/commands/attention.js';
-import { collectAttention, readAttentionForHud, type AttentionItem } from '../features/attention/index.js';
+import { attentionCachePath, collectAttention, readAttentionForHud, type AttentionItem } from '../features/attention/index.js';
 import { sendToPane } from '../features/rate-limit-wait/tmux-detector.js';
 import { renderAttention } from '../hud/elements/attention.js';
-import { resolveSessionStatePaths } from '../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStatePaths } from '../lib/worktree-paths.js';
 import { loadAllMappings, type SessionMapping } from '../notifications/session-registry.js';
 import { ultragoalGoalsPath } from '../ultragoal/artifacts.js';
 
@@ -272,6 +273,30 @@ describe('omc attention switch and HUD cache', () => {
     expect(cache?.items.map((entry) => entry.session_id)).toEqual(['A']);
     expect(typeof cache?.generatedAt).toBe('string');
     expect(JSON.parse(readFileSync(join(process.env.OMC_HOME ?? '', 'state', 'attention-cache.json'), 'utf8')).host).toBe('ok');
+  });
+});
+
+describe('omc attention: wish section', () => {
+  it('keeps the queue when the wish file cannot be read', async () => {
+    hostRows([{ sessionId: 'A', kind: 'interactive', status: 'waiting', waitingFor: 'permission prompt', cwd: repo }]);
+    mkdirSync(wishesPath(getOmcRoot(repo)), { recursive: true });
+
+    const result = await collectAttention({ cwd: repo, env: { ...env, OMC_WISHLIST: '1' } });
+
+    expect(result.items.map((entry) => entry.session_id)).toEqual(['A']);
+    expect(result.wishes).toEqual([]);
+  });
+});
+
+describe('HUD attention cache', () => {
+  it('reads a cache written before the wish section as having no wishes', () => {
+    mkdirSync(dirname(attentionCachePath()), { recursive: true });
+    writeFileSync(attentionCachePath(), JSON.stringify({ generatedAt: NOW, cwd: repo, host: 'ok', items: [] }));
+
+    const cache = readAttentionForHud({ OMC_ATTENTION: '1' } as NodeJS.ProcessEnv);
+
+    expect(cache?.items).toEqual([]);
+    expect(cache?.wishes).toEqual([]);
   });
 });
 
