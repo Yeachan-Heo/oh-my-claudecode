@@ -2001,6 +2001,85 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     expect(installed).not.toContain('9.9.14');
   });
 
+  it('uses the doctor prerelease ordering when choosing between managed cache versions', () => {
+    const fixture = createIssue3743Fixture();
+    const configDir = join(fixture.homeRoot, '.claude');
+    const currentCache = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    const roots = [
+      ['5.22.0-beta', join(currentCache, '5.22.0-beta')],
+      ['5.22.0-RC.1', join(currentCache, '5.22.0-RC.1')],
+    ] as const;
+    for (const [version, root] of roots) {
+      const canonical = `<!-- OMC:START -->\n<!-- OMC:VERSION:${version} -->\n# ${version}\n<!-- OMC:END -->\n`;
+      mkdirSync(join(root, 'docs'), { recursive: true });
+      installSetupSurface(root);
+      writeFileSync(join(root, 'docs', 'CLAUDE.md'), canonical);
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ version }));
+      buildCoordinatorFixture(root, canonical, version);
+    }
+    const betaRoot = roots[0][1];
+    writeInstalledPlugins(fixture.homeRoot, betaRoot);
+
+    const result = spawnSync('bash', [join(betaRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+      cwd: fixture.projectRoot,
+      env: {
+        ...process.env,
+        HOME: fixture.homeRoot,
+        CLAUDE_CONFIG_DIR: configDir,
+        OMC_SETUP_DOCTOR_ROOT: betaRoot,
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(result.status).toBe(0);
+    const installed = readFileSync(join(configDir, 'CLAUDE.md'), 'utf-8');
+    expect(installed).toContain('5.22.0-RC.1');
+    expect(installed).not.toContain('5.22.0-beta');
+  });
+
+  it('rejects a selected cache candidate that lacks the coordinator surface without mutating configuration', () => {
+    const fixture = createIssue3743Fixture();
+    const configDir = join(fixture.homeRoot, '.claude');
+    const currentCache = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    const currentRoot = join(currentCache, '9.9.10');
+    const canonical = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.10 -->\n# Complete root\n<!-- OMC:END -->\n`;
+    mkdirSync(join(currentRoot, 'docs'), { recursive: true });
+    installSetupSurface(currentRoot);
+    writeFileSync(join(currentRoot, 'docs', 'CLAUDE.md'), canonical);
+    writeFileSync(join(currentRoot, 'package.json'), JSON.stringify({ version: '9.9.10' }));
+    buildCoordinatorFixture(currentRoot, canonical, '9.9.10');
+    writeInstalledPlugins(fixture.homeRoot, currentRoot);
+
+    const incompleteCandidate = join(currentCache, '9.9.12');
+    mkdirSync(join(incompleteCandidate, 'docs'), { recursive: true });
+    writeFileSync(join(incompleteCandidate, 'docs', 'CLAUDE.md'), canonical.replaceAll('9.9.10', '9.9.12'));
+    writeFileSync(join(incompleteCandidate, 'package.json'), JSON.stringify({ version: '9.9.12' }));
+
+    const claudeMd = join(configDir, 'CLAUDE.md');
+    const companion = join(configDir, 'CLAUDE-omc.md');
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(claudeMd, 'keep me\n');
+    writeFileSync(companion, 'keep companion\n');
+
+    const result = spawnSync('bash', [join(currentRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+      cwd: fixture.projectRoot,
+      env: {
+        ...process.env,
+        HOME: fixture.homeRoot,
+        CLAUDE_CONFIG_DIR: configDir,
+        OMC_SETUP_DOCTOR_ROOT: currentRoot,
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('Managed doctor root lacks the required coordinator surface');
+    expect(readFileSync(claudeMd, 'utf-8')).toBe('keep me\n');
+    expect(readFileSync(companion, 'utf-8')).toBe('keep companion\n');
+  });
+
   it('classifies a symlinked managed-cache doctor root lexically instead of by its target', () => {
     const fixture = createIssue3743Fixture();
     const configDir = join(fixture.homeRoot, '.claude');

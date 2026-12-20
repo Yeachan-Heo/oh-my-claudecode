@@ -132,9 +132,13 @@ const compare = (a, b) => {
     const xn = /^\d+$/.test(x); const yn = /^\d+$/.test(y);
     if (xn && yn) return Number(x) - Number(y);
     if (xn !== yn) return xn ? -1 : 1;
-    return x < y ? -1 : 1;
+    return x.localeCompare(y);
   }
   return 0;
+};
+const readJson = (file) => {
+  if (!fs.statSync(file).isFile()) throw 0;
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
 };
 const cacheDir = path.join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
 let latest = '';
@@ -142,13 +146,13 @@ try {
   const names = fs.readdirSync(cacheDir)
     .filter((name) => /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(name))
     .filter((name) => {
-      try { return JSON.parse(fs.readFileSync(path.join(cacheDir, name, 'package.json'), 'utf8')).version === name; } catch { return false; }
+      try { return readJson(path.join(cacheDir, name, 'package.json')).version === name; } catch { return false; }
     })
     .sort(compare);
   latest = names.length ? names[names.length - 1] : '';
 } catch {}
 let loaded = '';
-try { loaded = JSON.parse(fs.readFileSync(path.join(doctorRoot, 'package.json'), 'utf8')).version || ''; } catch {}
+try { loaded = readJson(path.join(doctorRoot, 'package.json')).version || ''; } catch {}
 if (latest && (!loaded || compare(latest, loaded) > 0)) process.stdout.write(path.join(cacheDir, latest));
 else if (loaded) process.stdout.write(doctorRoot);
 else process.exitCode = 1;
