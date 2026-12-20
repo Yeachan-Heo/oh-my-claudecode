@@ -1018,7 +1018,7 @@ describe('model-contract', () => {
         uid: 1000,
         mode: 0o755,
         size: '2048',
-        mtimeMs: '1766220000000',
+        mtimeNs: '1766220000000000000',
         chain: [
           { path: '/usr', dev: '66305', ino: '1' },
           { path: '/usr/local/bin', dev: '66305', ino: '2' },
@@ -1074,7 +1074,7 @@ describe('model-contract', () => {
           uid: 1000,
           mode: 0o755,
           size: '2048',
-          mtimeMs: '1766220000000',
+          mtimeNs: '1766220000000000000',
           chain: [{ path: '/usr/local/bin', dev: '66305' }],
         },
       })).toThrow('Invalid worker launch descriptor');

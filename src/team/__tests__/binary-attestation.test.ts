@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { chmodSync, chownSync, linkSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, chownSync, linkSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -65,6 +65,38 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     symlinkSync(binary, link);
     const attestation = attestBinary(link);
     expect(attestation.status === 'attested' && attestation.realpath).toBe(binary);
+  });
+
+  it('follows a relative leaf link', () => {
+    const { dir, binary } = fixture();
+    const link = join(dir, 'relative');
+    symlinkSync('codex', link);
+    const attestation = attestBinary(link);
+    expect(attestation.status === 'attested' && attestation.realpath).toBe(binary);
+    expect(verifyAttestation(attestation)).toBeUndefined();
+  });
+
+  it('follows a relative link that climbs with .. to the binary', () => {
+    const { root, binary } = fixture();
+    const nested = join(root, 'nested');
+    mkdirSync(nested);
+    const link = join(nested, 'codex');
+    symlinkSync('../bin/codex', link);
+    const attestation = attestBinary(link);
+    expect(attestation.status === 'attested' && attestation.realpath).toBe(binary);
+  });
+
+  it('refuses a writable directory reached through a relative hop', () => {
+    const { root, binary } = fixture();
+    const open = join(root, 'open');
+    mkdirSync(open);
+    symlinkSync(binary, join(open, 'hop'));
+    const linkDir = join(root, 'relative-links');
+    mkdirSync(linkDir);
+    const link = join(linkDir, 'codex');
+    symlinkSync('../open/hop', link);
+    chmodSync(open, 0o777);
+    expect(refusalCode(() => attestBinary(link))).toBe('ancestor_writable');
   });
 
   it('refuses a symlink that sits in a directory another user can write', () => {
@@ -156,6 +188,27 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     writeFileSync(`${binary}.new`, '#!/bin/sh\nexit 1\n');
     chmodSync(`${binary}.new`, 0o755);
     renameSync(`${binary}.new`, binary);
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
+  });
+
+  it('reports binary_replaced when the same file is rewritten in place with the same size', () => {
+    const { binary } = fixture();
+    const attestation = attestBinary(binary);
+    if (attestation.status !== 'attested') throw new Error('expected an attested fixture');
+    writeFileSync(binary, '#!/bin/sh\nexit 1\n');
+    // Move the time inside the recorded millisecond: only nanosecond precision sees this rewrite.
+    const storedNs = BigInt(attestation.mtimeNs);
+    const nudgeNs = storedNs % 1_000_000n < 500_000n ? 400_000n : -400_000n;
+    const seconds = Number(storedNs + nudgeNs) / 1e9;
+    utimesSync(binary, seconds, seconds);
+    expect(statSync(binary, { bigint: true }).mtimeMs).toBe(storedNs / 1_000_000n);
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
+  });
+
+  it('reports binary_replaced when the same file grows in place', () => {
+    const { binary } = fixture();
+    const attestation = attestBinary(binary);
+    writeFileSync(binary, '#!/bin/sh\nexit 0\n#\n');
     expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
   });
 

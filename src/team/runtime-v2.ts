@@ -2061,8 +2061,8 @@ async function applyRequiredLayoutBeforeOwnedLaunch(
  * Refuse a launch whose stored binary attestation no longer holds. The split
  * already allocated the pane and the launch has not started, so no launch
  * receipt exists and startup rollback cannot find the pane: reclaim it here.
- * When its termination cannot be proven, report the cleanup gap in the code
- * startup rollback treats as an unresolved launch, so the state is kept.
+ * When its termination cannot be proven, register the pane for the rollback,
+ * which cleans and verifies it without a launch receipt.
  */
 async function assertLaunchBinaryAttested(
   opts: SpawnV2WorkerOptions,
@@ -2076,11 +2076,13 @@ async function assertLaunchBinaryAttested(
     );
   } catch (error) {
     if (await settleOwnedPaneTermination(ownership)) throw error;
-    const cleanupError = new Error(
-      `worker_launch_cleanup_unverified:${opts.workerName}:${paneId}`,
-    );
-    (cleanupError as Error & { cause?: unknown }).cause = error;
-    throw cleanupError;
+    const failure =
+      error instanceof Error ? error : new Error(String(error));
+    (failure as StartupLaunchError).cleanupPendingPane = {
+      name: opts.workerName,
+      paneId,
+    };
+    throw failure;
   }
 }
 
@@ -2093,6 +2095,11 @@ interface UnresolvedStartupLaunch {
 
 type StartupLaunchError = Error & {
   unresolvedLaunch?: UnresolvedStartupLaunch;
+  /**
+   * A pane this attempt allocated and could not prove terminated before any launch started. It has no launch attempt, so
+   * startup rollback takes it as a pane to kill, not as a launch to retire.
+   */
+  cleanupPendingPane?: { name: string; paneId: string };
 };
 
 /**
@@ -7379,6 +7386,18 @@ export async function startTeamV2(
         error && typeof error === "object" && "unresolvedLaunch" in error
           ? (error as StartupLaunchError).unresolvedLaunch
           : undefined;
+      const cleanupPendingPane =
+        error && typeof error === "object" && "cleanupPendingPane" in error
+          ? (error as StartupLaunchError).cleanupPendingPane
+          : undefined;
+      if (
+        cleanupPendingPane &&
+        !workerPaneIds.includes(cleanupPendingPane.paneId)
+      ) {
+        // The pane was allocated but never launched: the rollback kills it as a pane and keeps the state when that
+        // cannot be verified, so a later shutdown or recovery retries the cleanup.
+        workerPaneIds.push(cleanupPendingPane.paneId);
+      }
       if (
         unresolvedLaunch &&
         !launchedWorkers.some(

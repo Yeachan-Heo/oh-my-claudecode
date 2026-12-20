@@ -5998,22 +5998,35 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
-    it('keeps the state when the refused pane cannot be proven gone', async () => {
+    it('registers the refused pane for rollback when it cannot be proven gone', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       mocks.getOwnedWorkerLiveness.mockResolvedValue('alive');
       try {
         const error = await startWithBinaryReplacedAfterPreflight();
+        expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
+        // No launch receipt exists, so the pane is cleaned as a pane of the session and not as an unresolved launch.
+        expect(mocks.killTeamSession).toHaveBeenCalledWith(
+          'dispatch-session',
+          expect.arrayContaining(['%2']),
+          expect.anything(),
+          expect.anything(),
+        );
+        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('keeps a retryable cleanup record, not a launch record, when the session cleanup fails', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      mocks.getOwnedWorkerLiveness.mockResolvedValue('alive');
+      mocks.killTeamSession.mockResolvedValue(false as unknown as void);
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight();
         expect(error?.message).toContain('worker_cleanup_incomplete');
+        expect((error?.cause as Error).message).toContain('session_cleanup_unverified');
+        expect((error?.cause as Error).message).not.toContain('missing_launch_attempt_id');
         expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(true);
-        const marker = JSON.parse(await readFile(
-          absPath(cwd, `${TeamPaths.root('dispatch-team')}/startup-failure.json`),
-          'utf8',
-        )) as { cleanup_incomplete?: boolean; launch_attempts?: Array<Record<string, unknown>> };
-        expect(marker.cleanup_incomplete).toBe(true);
-        expect(marker.launch_attempts).toContainEqual(expect.objectContaining({
-          worker: 'worker-1',
-          pane_id: '%2',
-        }));
       } finally {
         vi.unstubAllEnvs();
       }

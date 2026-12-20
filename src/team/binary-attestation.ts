@@ -37,7 +37,7 @@ export interface AttestedBinary {
   uid: number;
   mode: number;
   size: string;
-  mtimeMs: string;
+  mtimeNs: string;
   chain: BinaryAttestationChainEntry[];
 }
 
@@ -158,7 +158,7 @@ export function attestBinary(binaryPath: string): WorkerBinaryAttestation {
     uid: Number(file.uid),
     mode: Number(file.mode & 0o7777n),
     size: file.size.toString(),
-    mtimeMs: file.mtimeMs.toString(),
+    mtimeNs: file.mtimeNs.toString(),
     chain,
   };
 }
@@ -191,7 +191,7 @@ export function verifyAttestation(attestation: WorkerBinaryAttestation): void {
     fresh.dev !== attestation.dev ||
     fresh.ino !== attestation.ino ||
     fresh.size !== attestation.size ||
-    fresh.mtimeMs !== attestation.mtimeMs ||
+    fresh.mtimeNs !== attestation.mtimeNs ||
     !sameChain
   ) {
     refuse('binary_replaced');
@@ -210,7 +210,7 @@ export function isWorkerBinaryAttestation(value: unknown): value is WorkerBinary
     && typeof record.uid === 'number'
     && typeof record.mode === 'number'
     && typeof record.size === 'string'
-    && typeof record.mtimeMs === 'string'
+    && typeof record.mtimeNs === 'string'
     && Array.isArray(record.chain)
     && record.chain.every(entry => {
       const link = entry as Record<string, unknown> | null;
