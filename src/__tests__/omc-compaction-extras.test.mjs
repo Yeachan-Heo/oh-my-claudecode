@@ -1,4 +1,4 @@
-/* global Buffer, process, URL */
+/* global Buffer, process, setTimeout, URL */
 /**
  * Facts saved before a compaction (OMC_MEMORY_FLUSH). The hooks module asks a fork of the session for at most 8 facts once per
  * compaction cycle, near the host's threshold, and writes the answer; SessionStart after the compaction adds it as one block.
