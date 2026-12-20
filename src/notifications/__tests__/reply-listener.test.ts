@@ -420,7 +420,7 @@ describe("reply-listener", () => {
       );
 
       // The injection feedback POST should include message_reference
-      expect(source).toContain("message_reference: { message_id: messageId }");
+      expect(source).toContain("message_reference: { message_id: msg.id }");
     });
 
     it("Telegram sends reply confirmation on successful injection", () => {
@@ -496,10 +496,10 @@ describe("reply-listener", () => {
       // The brace limit stops a match at the first closing brace, so the injectReply log branch is not joined to the ingress counter
       const successBlocks = source.match(/if \(success\) \{[^}]*?messagesInjected/g);
       expect(successBlocks).not.toBeNull();
-      // one for a routed chat message (no confirmation message, see deliverRoutedMessages), one for injectReply, one for
-      // Discord, one for Telegram text, one for Telegram files (handleTelegramMedia), one for Telegram voice (no feedback),
-      // one for Slack inline, one for processSlackSocketMessage
-      expect(successBlocks!.length).toBe(8);
+      // one for a routed chat message (no confirmation message, see deliverRoutedMessages), one for Discord, one for
+      // Telegram text, one for Telegram files (handleTelegramMedia), one for Telegram voice (no feedback), one for Slack
+      // inline, one for processSlackSocketMessage (the injectReply log branch is excluded by the brace limit)
+      expect(successBlocks!.length).toBe(7);
     });
   });
 
