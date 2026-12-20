@@ -152,6 +152,33 @@ describe('errorSeriesKey', () => {
     expect(exit('echo $(ls -a)')).not.toBe(exit('echo $(ls -la)'));
   });
 
+  it('matches inner parentheses before leaving a substitution', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit('test -f "$( (pwd) )"/missing')).toBe(exit('test -f "$( (pwd))"/missing'));
+    expect(exit('test -f "$( (pwd ) )"/missing')).toBe(exit('test -f "$( (pwd))"/missing'));
+    expect(exit('echo $( (echo a) )')).toBe(exit('echo $( (echo a))'));
+  });
+
+  it('preserves command-separator newlines while normalizing line layout', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    const multiline = "printf '%s\\n' one\nprintf '%s\\n' two; false";
+    const oneline = "printf '%s\\n' one printf '%s\\n' two; false";
+    expect(exit(multiline)).not.toBe(exit(oneline));
+    // Indentation and blank lines around command separators do not split a series.
+    expect(exit('echo one\n  echo two')).toBe(exit('echo one\necho two'));
+    expect(exit('echo one\n\necho two')).toBe(exit('echo one\necho two'));
+  });
+
+  it('keeps heredoc bodies out of shell-whitespace normalization', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    const kept = "python3 - <<'PY'\nif False:\n    raise ValueError('first')\nraise ValueError('last')\nPY";
+    const dedented = "python3 - <<'PY'\nif False:\nraise ValueError('first')\nraise ValueError('last')\nPY";
+    expect(exit(kept)).not.toBe(exit(dedented));
+    expect(exit("python3 - <<'PY'\n    print('indented')\nPY")).not.toBe(exit("python3 - <<'PY'\nprint('indented')\nPY"));
+    // Whitespace outside the heredoc is still collapsed.
+    expect(exit("python3   -  <<'PY'\n    print('indented')\nPY")).toBe(exit("python3 - <<'PY'\n    print('indented')\nPY"));
+  });
+
   it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     // An escaped apostrophe inside $'...' does not close the string.

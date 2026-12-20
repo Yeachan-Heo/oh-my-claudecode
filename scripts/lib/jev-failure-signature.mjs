@@ -14,6 +14,7 @@
 // Hashes are 16 hex characters of sha256; neither the error text nor the path ever reaches the
 // state file (privacy: only hashes are persisted).
 import { createHash } from 'node:crypto';
+import { tokenizeBash } from './shell-parse.mjs';
 
 export const SIGNATURE_MAX = 200; // cut length of the masked signature
 export const DEFAULT_NUDGE_THRESHOLD = 3; // series repetition that fires the nudge
@@ -40,6 +41,16 @@ const commandText = (toolInput) => {
 const collapseShellWhitespace = (command, shell = 'Bash') => {
   const escapeChar = shell === 'PowerShell' ? '`' : '\\';
   const stack = [{ quote: 'none', paren: false, start: 0 }]; // `$(` opens a plain shell context until `)`
+  const heredocBodies = new Map();
+  if (shell !== 'PowerShell') {
+    try {
+      for (const heredoc of tokenizeBash(command).heredocs) {
+        if (heredoc.end > heredoc.start) heredocBodies.set(heredoc.start, heredoc.end);
+      }
+    } catch {
+      // Unreadable shell text is still normalized as plain words.
+    }
+  }
   let out = '';
   let pendingSpace = false;
   const flushSpace = () => {
@@ -51,6 +62,14 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   for (let i = 0; i < command.length; i++) {
     const top = stack[stack.length - 1];
     const ch = command[i];
+    if (heredocBodies.has(i)) {
+      const end = heredocBodies.get(i);
+      out += command.slice(i, end);
+      i = end - 1;
+      pendingSpace = false;
+      top.start = out.length; // the delimiter line starts a fresh line
+      continue;
+    }
     if (top.quote === 'single') {
       out += ch;
       if (ch === "'") stack.pop();
@@ -83,7 +102,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       } else if (ch === '$' && command[i + 1] === '(') {
         out += '$(';
         i++;
-        stack.push({ quote: 'none', paren: true, start: out.length });
+        stack.push({ quote: 'none', paren: true, depth: 0, start: out.length });
       } else {
         out += ch;
       }
@@ -97,16 +116,29 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       flushSpace();
       out += '$(';
       i++;
-      stack.push({ quote: 'none', paren: true, start: out.length });
+      stack.push({ quote: 'none', paren: true, depth: 0, start: out.length });
     } else if (ch === '$' && command[i + 1] === "'" && escapeChar === '\\') {
       flushSpace();
       stack.push({ quote: 'ansi', paren: false });
       out += "$'";
       i++;
-    } else if (ch === ')' && top.paren) {
-      stack.pop();
-      pendingSpace = false; // trailing whitespace of the substitution is insignificant
+    } else if (ch === '(' && top.paren) {
+      flushSpace();
+      top.depth++;
       out += ch;
+    } else if (ch === ')' && top.paren) {
+      pendingSpace = false; // trailing whitespace before a closing parenthesis is insignificant
+      if (top.depth > 0) {
+        top.depth--;
+      } else {
+        stack.pop();
+      }
+      out += ch;
+    } else if (ch === '\n' || (ch === '\r' && command[i + 1] === '\n')) {
+      if (ch === '\r') i++;
+      pendingSpace = false;
+      if (out.length > 0 && !out.endsWith('\n')) out += '\n'; // a command separator, not a space
+      top.start = out.length;
     } else if (/\s/.test(ch)) {
       pendingSpace = out.length > top.start;
     } else {
