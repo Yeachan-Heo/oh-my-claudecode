@@ -117,9 +117,12 @@ export function advanceWishTurn(omcRoot) {
 }
 
 /**
- * Records a wish. A wish_key already on file is updated (`duplicate`) and does not count toward the turn limit.
- * A new wish is refused with `wish_limit_turn` when one was already accepted in this turn, and with `wish_list_full`
- * when OPEN_WISH_LIMIT wishes are open. Invalid input throws WishInputError.
+ * Records a wish. A wish_key already on file is updated (`duplicate`) and does not count toward the turn limit; a done
+ * or dropped wish keeps its status, so a repeated key never reopens it.
+ * A new wish is refused with `wish_limit_turn` when one was already accepted in the current user turn, and with
+ * `wish_list_full` when OPEN_WISH_LIMIT wishes are open. The turn limit applies once a user turn has been counted
+ * (the keyword-detector hook counts it with OMC_WISHLIST=1); before that it cannot apply.
+ * Invalid input throws WishInputError.
  * @returns {{ status: 'accepted' | 'duplicate' | 'wish_limit_turn' | 'wish_list_full', wish?: object }}
  */
 export function captureWish(omcRoot, input, now = new Date()) {
@@ -129,13 +132,13 @@ export function captureWish(omcRoot, input, now = new Date()) {
 
   const existing = records.get(fields.wish_key);
   if (existing) {
-    const wish = { ...existing, ...fields, status: 'open', updated_at: stamp };
+    const wish = { ...existing, ...fields, status: existing.status, updated_at: stamp };
     appendRecord(omcRoot, wish);
     return { status: 'duplicate', wish };
   }
 
   const turn = readWishTurn(omcRoot);
-  if (turn.capturedTurn === turn.turn) return { status: 'wish_limit_turn' };
+  if (turn.turn > 0 && turn.capturedTurn === turn.turn) return { status: 'wish_limit_turn' };
   if (listFrom(records, 'open').length >= OPEN_WISH_LIMIT) return { status: 'wish_list_full' };
 
   const wish = { ...fields, status: 'open', created_at: stamp, updated_at: stamp };
@@ -190,7 +193,8 @@ export function wishSummary(omcRoot) {
   for (const wish of open.slice(0, SUMMARY_ITEMS)) {
     const prefix = `- ${wish.wish_key} (${wish.kind}): `;
     const room = WISH_SUMMARY_BYTES - Buffer.byteLength(`${lines.join('\n')}\n${prefix}`);
-    const text = fitBytes(wish.text.replace(/\s+/g, ' '), room);
+    // Angle brackets go: the text must not close the <wishes-context> block it is put in.
+    const text = fitBytes(wish.text.replace(/\s+/g, ' ').replace(/[<>]/g, ''), room);
     if (text === null) break;
     lines.push(`${prefix}${text}`);
   }

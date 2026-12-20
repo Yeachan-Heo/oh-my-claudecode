@@ -867,13 +867,13 @@ codegraph(op="status")
 
 ## Wish List
 
-Notes for a person, kept per project in `.omc/state/wishes.jsonl`. Registered only when `OMC_WISHLIST=1` is set when the MCP server starts. A wish never blocks work and never sends a notification.
+Notes for a person, kept per project in `.omc/state/wishes.jsonl`. Registered only when `OMC_WISHLIST=1` is set when the MCP server starts. The hooks read the same switch: `OMC_WISHLIST=1` must be set for them too, because the `keyword-detector` hook counts the user turns. A hook that returns early (`DISABLE_OMC`, `OMC_SKIP_HOOKS` naming `keyword-detector`, a team worker, an empty prompt) counts no turn; then the one-new-wish-per-turn limit does not apply, and the 20-open limit still does. A wish never blocks work and never sends a notification.
 
 ### Tool
 
 #### `wish_capture`
 
-Records one wish: `wish_key` (a stable slug, `[a-z0-9:_-]`, up to 80 characters), `kind` (`question`, `decision`, `review` or `idea`), `text` (up to 300 characters) and `evidence` (a commit, `file:line` or PR, required). At most one new wish is accepted per user turn; a repeated `wish_key` updates that wish. The reply status is `accepted`, `duplicate`, `wish_limit_turn` or `wish_list_full` (20 open wishes).
+Records one wish: `wish_key` (a stable slug, `[a-z0-9:_-]`, up to 80 characters), `kind` (`question`, `decision`, `review` or `idea`), `text` (up to 300 characters) and `evidence` (a commit, `file:line` or PR, required). At most one new wish is accepted per user turn; a repeated `wish_key` updates that wish. A done or dropped wish stays closed when its key is captured again: its text is updated, its status is not. The reply status is `accepted`, `duplicate`, `wish_limit_turn` or `wish_list_full` (20 open wishes).
 
 ```
 wish_capture(wish_key="ux:menu", kind="question", text="Keep the side menu?", evidence="src/menu.ts:3")

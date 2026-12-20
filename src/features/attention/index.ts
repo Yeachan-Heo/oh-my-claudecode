@@ -305,7 +305,14 @@ export async function collectAttention(options: CollectAttentionOptions): Promis
   const items = [...hostItems, ...ultragoal, ...missionItems(cwd, here, hasPanel)]
     .filter((entry) => options.all === true || entry.location === here)
     .sort(compareItems);
-  const wishes = env.OMC_WISHLIST === '1' ? openWishes(getOmcRoot(cwd)) : [];
+  let wishes: AttentionWish[] = [];
+  if (env.OMC_WISHLIST === '1') {
+    try {
+      wishes = openWishes(getOmcRoot(cwd));
+    } catch {
+      // an unreadable wish file adds no wishes; the queue stays as collected
+    }
+  }
   return { host: host.host, items, wishes };
 }
 
@@ -333,8 +340,9 @@ export function writeAttentionCache(result: AttentionResult, cwd: string, now: D
 export function readAttentionCache(): AttentionCache | null {
   try {
     const parsed = JSON.parse(readFileSync(attentionCachePath(), 'utf8')) as Partial<AttentionCache>;
-    const valid = typeof parsed.generatedAt === 'string' && Array.isArray(parsed.items) && Array.isArray(parsed.wishes);
-    return valid ? (parsed as AttentionCache) : null;
+    const valid = typeof parsed.generatedAt === 'string' && Array.isArray(parsed.items);
+    // a cache written before the wish section has no `wishes`: it reads as none
+    return valid ? { ...(parsed as AttentionCache), wishes: Array.isArray(parsed.wishes) ? parsed.wishes : [] } : null;
   } catch {
     return null;
   }

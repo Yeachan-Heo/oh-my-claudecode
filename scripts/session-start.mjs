@@ -2265,8 +2265,9 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
       try {
         const wishes = wishSummary(omcRoot);
         if (wishes) {
+          const framed = envelopeText ? envelopeText.untrustedEnvelopeAround(wishes, 'transcript-text') : wishes;
           messages.push(`<wishes-context>
-${wishes}
+${framed}
 </wishes-context>`);
         }
       } catch {
