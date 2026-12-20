@@ -7,10 +7,12 @@
 // by path and through `node` or a shell (`node provider-launch.cjs`); (2) printing the environment (`env`, `printenv`,
 // `export -p`, /proc/*/environ); (3) reading credential files (.credentials.json, copies of the --settings file, the profile and key files named in the configuration).
 // It works only when the process env has OMC_PROVIDER set (the marker from the --settings copy) or OMC_ACCOUNT_POOL set (an account session, which
-// applies the credential rules only, see guardConfig); in other processes it does nothing. The parsing is a
-// heuristic: it does not see commands hidden in scripts, interpreters with an expansion (python -c, node -e), variables, or a program that reads its commands from a pipe
-// (ssh host, su, make -f -, a literal sed e or awk program, a pipe into a shell), so it is not a security boundary; the forms that need unusual syntax are
-// named residuals in docs/HOOKS.md.
+// applies the credential rules only, see guardConfig); in other processes it does nothing. The guard is best effort
+// transcript hygiene, not a security boundary: it keeps the credential out of ordinary command output and refuses the forms it can read. It does not see commands
+// hidden in scripts, names built at run time, interpreters that read their own environment (python -c, node -e), a program that reads its commands from a pipe
+// (ssh host, su, make -f -, a literal sed e or awk program, a pipe into a shell), other members of /proc, or a program that prints the environment without a listed word.
+// The residual list and the accepted false positives are in docs/PROVIDER-WORKERS.md (Account sessions); the provider key stays in the proxy, and the client
+// token works only against the local proxy (loopback, Host check), so a missed command gives no more than the session already has.
 // Reason: a `claude` process with the provider address in its env but without the provider credentials sends the user's login token to that address;
 // the env from --settings is inherited by child processes.
 // Allowed commands (the guard configuration): the advisor command of the worker. The exception applies only to the bare name (no slash; a shim in
@@ -35,7 +37,7 @@
 // ANSI C quoting is decoded the way Bash joins the word: numeric escapes (\0 to \777, \xHH, \uHHHH, \UHHHHHHHH) and the control escape \cX; a NUL ends the span for the stop words, so $'kill\c@' is read as kill.
 // A program word that a glob, a brace or an expansion spells as a stop word or an environment word (k?ll, print?nv, {printenv,}, $CMD in the program position) is refused (programDenial).
 // A literal stop word is refused in any position, so a command holding one is refused whole. Generic refusals of globs, braces, expansions, pipes, xargs, find -exec, wrappers with an expansion
-// and nested shells were removed: a command that uses them passes unless it names a stop word or an environment word, and the forms that need unusual syntax are named residuals in docs/HOOKS.md.
+// and nested shells were removed: a command that uses them passes unless it names a stop word or an environment word, and the residuals are listed in docs/PROVIDER-WORKERS.md (Account sessions).
 const { basename, dirname, isAbsolute, join, normalize, resolve } = require('node:path');
 const { homedir } = require('node:os');
 const { realpathSync } = require('node:fs');
@@ -45,7 +47,7 @@ const { COMMAND_NAMES } = require('./lib/settings.cjs');
 // ---- configuration: OMC_PROVIDER_GUARD (JSON) from the --settings env block; without it general values ----
 const ESCAPE_RE = (s) => String(s).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 const GENERAL_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s;|&]*\\/environ|\\.claude\\.json';
-const GENERAL_FILE_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s/]*\\/environ|\\.claude\\.json';
+const GENERAL_FILE_CREDENTIAL_PATTERN = '\\.credentials\\.json|\\/proc\\/[^\\s/]*(\\/task\\/[^\\s/]*)?\\/environ|\\.claude\\.json';
 // The path as a file tool resolves it: the real path of an existing file, else the normalised path.
 const realOf = (p) => { try { return realpathSync(p); } catch { return normalize(p); } };
 // A path reaches a protected entry when it is the entry, a parent of it, or (for an entry with `inside`) a path under it.
@@ -490,7 +492,8 @@ const CREDENTIAL_MESSAGE = 'reading credential files and the environment of a pr
 // assignments or with a command that prints, printenv, export or declare with -p or no name, set with no argument, and the PowerShell forms (Get-Variable, GetEnvironmentVariable, Env:).
 // A token variable is refused by its reference ($ANTHROPIC_CUSTOM_HEADERS, ${ANTHROPIC_AUTH_TOKEN}, %ANTHROPIC_API_KEY%), and an indirect expansion ${!x} and a glob in /proc
 // by their text. The command word is read at its position (the first word of a statement that is no assignment, shell word, shell, wrapper, option or duration),
-// so a word in a message or an argument (git commit -m "set up CI", kubectl set image, grep -r anthropic) is no hit.
+// so a word in a message or an argument is no hit for this reader. The account backstop (accountBackstop) reads the words of the whole command and does refuse such a word
+// (git commit -m "set up CI", kubectl set image); grep -r anthropic is allowed because the token name needs its underscore.
 const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the session (env with no command or with a printing command, printenv, export or declare with -p or no name, set with no argument, Env:, ps with an option word that holds e) or names a token variable (ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY); instead name the one value you need, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), or read a file with the Read and Grep tools';
 const CREDENTIAL_ENV_TEXT = [/\$\{?ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|%ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|\$env:ANTHROPIC_/i, /\/proc\/[^\s;|&]*[*?[{]/];
 const CREDENTIAL_ENV_PRINTERS = new Set(['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'get-variable', 'getenvironmentvariable', 'getenvironmentvariables']);
@@ -674,7 +677,7 @@ const credentialEnvHit = (plain, quoted, depth = 0) => {
   }
   return null;
 };
-// The account backstop: a fail-closed check of the words of the whole command, run after the precise reader. It refuses a command when a word of it names an environment
+// The account backstop: a check of the words of the whole command, run after the precise reader; a denylist of words, best effort, not a boundary. It refuses a command when a word of it names an environment
 // printer or eval (in quotes, a substitution, a here-document, an env -S string, a command string of watch, flock -c or sh -c: the whole text is read), when a word holds the
 // token name ANTHROPIC_, when ps shows the environment (an option word that holds e, also after a backtick), when a glob, a brace or an expansion can spell a printer, a
 // token or a process environ file (builtWordDenial, the rule of the worker scope), or when the command word is built by a glob, a brace or an expansion. The words are read in
