@@ -53,7 +53,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     for (const block of callers) {
       const lines = block.split('\n');
       expect(lines.filter((line) => line === locatorLine)).toEqual([locatorLine]);
-      expect(lines.indexOf(locatorLine)).toBeLessThan(lines.findIndex((line) => line.startsWith('node "$S" ') || line.startsWith('bash "$(dirname')));
+      expect(lines.indexOf(locatorLine)).toBeLessThan(lines.findIndex((line) => line.startsWith('node "$S" ') || line.startsWith('bash "$(dirname') || line.startsWith('CLAUDE_CONFIG_DIR="$C" bash "$(dirname')));
     }
     // The plugin root the host gives is the first argument, then OMC_PLUGIN_ROOT, then the global npm package, which npm
     // is asked for only when neither variable has the file.
@@ -574,7 +574,7 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
       const fix = section('fix-missing-claude-md');
       expect(fix).not.toContain('WebFetch');
       expect(fix).not.toContain('raw.githubusercontent.com');
-      expect(fix).toContain('bash "$(dirname "$(dirname "$S")")/scripts/setup-claude-md.sh" global "$STYLE"\n```');
+      expect(fix).toContain('CLAUDE_CONFIG_DIR="$C" bash "$(dirname "$(dirname "$S")")/scripts/setup-claude-md.sh" global "$STYLE"\n```');
       // The backup is the script's own: no fixed .bak name, and the path comes from its Coordinator backup: lines.
       expect(fix).toContain('backs up an existing file before it changes it');
       expect(fix).toContain('`Coordinator backup:`');
@@ -583,18 +583,28 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
       const block = bashBlocks(fix).find((candidate) => candidate.includes('setup-claude-md.sh')) ?? '';
       expect(block).not.toBe('');
       const dir = mkdtempSync(path.join(tmpdir(), 'omc-doctor-claude-md-'));
-      const styleOf = () => {
-        const run = spawnSync('bash', ['-c', `bash() { echo "\${@:2}"; }\n${runnable(block)}`], {
+      const configDir = path.join(dir, 'profile');
+      mkdirSync(configDir, { recursive: true });
+      const styleOf = (configured: string = configDir) => {
+        const run = spawnSync('bash', ['-c', `bash() { echo "\${CLAUDE_CONFIG_DIR}|\${@:2}"; }\n${runnable(block)}`], {
           encoding: 'utf8',
           timeout: 30_000,
-          env: { ...process.env, CLAUDE_CONFIG_DIR: dir, HOME: dir, USERPROFILE: dir, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: ROOT },
+          env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: dir, USERPROFILE: dir, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: ROOT },
         });
-        return { status: run.status, out: run.stdout.trim() };
+        return { status: run.status, out: run.stdout.trim(), err: run.stderr };
       };
       try {
-        expect(styleOf()).toEqual({ status: 0, out: 'global overwrite' });
-        writeFileSync(path.join(dir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n');
-        expect(styleOf()).toEqual({ status: 0, out: 'global preserve' });
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global preserve`, err: '' });
+        // User content outside the managed block, or a companion with no block, is refused before any mutation.
+        writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '# mine\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE-omc.md') });
+        writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n# mine\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE-omc.md') });
+        // The coordinator receives the normalized configuration directory, not the raw CLAUDE_CONFIG_DIR.
+        rmSync(path.join(configDir, 'CLAUDE-omc.md'));
+        expect(styleOf(`${dir}/link/../profile`)).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

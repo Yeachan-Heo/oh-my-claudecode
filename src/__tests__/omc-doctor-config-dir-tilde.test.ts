@@ -82,7 +82,8 @@ describe('omc-doctor: every command computes the config directory with one expre
     expect(standard).toHaveLength(5);
     for (const block of standard) {
       expect(block.split('\n')[0]).toBe(configDirLine);
-      expect(block.split('\n').filter((l) => !l.startsWith('#')).join('\n')).not.toContain('CLAUDE_CONFIG_DIR');
+      const code = block.split('\n').filter((l) => !l.startsWith('#')).join('\n');
+      expect(code.replaceAll('CLAUDE_CONFIG_DIR="$C"', '')).not.toContain('CLAUDE_CONFIG_DIR');
     }
     const runtime = blocks.find((block) => !standard.includes(block));
     expect(runtime?.split('\n')[0]).toBe('node --version || echo "Node for Ralph: MISSING"');
