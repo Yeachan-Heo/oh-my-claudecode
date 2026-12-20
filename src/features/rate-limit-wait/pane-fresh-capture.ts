@@ -134,8 +134,8 @@ function fingerprint(text: string): number {
  *
  * On the very first scan for a pane, returns the recent tail (up to
  * `maxLines`) so the first stop-event notification always carries context.
- * When history_size grew, returns the appended lines. When it did not grow but
- * the visible tail changed, returns the newest `maxLines` lines of that tail.
+ * When history_size grew, or it did not grow but the visible tail changed,
+ * returns the newest `maxLines` non-blank lines of the captured pane.
  *
  * @param paneId   tmux pane ID (e.g. "%3")
  * @param stateDir directory for persisting per-pane positions
@@ -175,10 +175,10 @@ export function getNewPaneTail(
     return tail;
   }
 
-  const newLines = currentSize - lastSize;
-  if (newLines > 0) {
-    // Emit only the delta, capped at maxLines to bound payload size.
-    return newestLines(captured, Math.min(newLines, maxLines));
+  if (currentSize > lastSize) {
+    // Output reached scrollback. A menu redrawn in place can add only one history
+    // row while its other rows stay on screen, so return the whole bounded tail.
+    return tail;
   }
 
   // history_size did not grow, yet output can still reach the screen: the
