@@ -290,6 +290,17 @@ describe('errorSeriesKey', () => {
     expect(exit(globEmbeddedBacktickComment)).toBe(exit(globEmbeddedBacktickComment.replace('; test -f', ';   test   -f')));
     const globCrHash = globWrap("printf %s a\r#one");
     expect(exit(globCrHash)).not.toBe(exit(globCrHash.replace('a\r#one', 'a\r#two')));
+    const globChildDollar = globWrap('printf %s $value');
+    expect(exit(globChildDollar)).not.toBe(exit(globChildDollar.replace('$value', '$other')));
+    expect(exit(globChildDollar)).toBe(exit(globChildDollar.replace('; test -f', ';   test   -f')));
+    const globChildDoubleDollar = globWrap('printf %s "$value"');
+    expect(exit(globChildDoubleDollar)).not.toBe(exit(globChildDoubleDollar.replace('$value', '$other')));
+    expect(exit(globChildDoubleDollar)).toBe(exit(globChildDoubleDollar.replace('; test -f', ';   test   -f')));
+    const globChildLiteralDollar = globWrap('printf %s "$"');
+    expect(exit(globChildLiteralDollar)).toBe(exit(globChildLiteralDollar.replace('; test -f', ';   test   -f')));
+    const globParamChild = 'unset v; echo banner; a=(@("' + '${v:-$(printf /__omc_review_missing__/abc)}' + '"))' + globTail;
+    expect(exit(globParamChild)).toBe(exit(globParamChild.replace('printf /', 'printf  /')));
+    expect(exit(globParamChild)).not.toBe(exit(globParamChild.replace('v:-$(', 'v:-x$(')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -502,6 +513,34 @@ describe('errorSeriesKey', () => {
     const joinedClosing = 'echo banner; [[ abc =~ abc ]' + bs + '\n' + ']; test -f /__omc_review_missing__';
     expect(exit(joinedClosing)).toBe(exit('echo banner; [[ abc =~ abc ]]; test -f /__omc_review_missing__'));
     expect(exit(joinedClosing)).toBe(exit(joinedClosing.replace('test -f', 'test  -f')));
+    const regexDollarScalar = String.raw`echo banner; [[ "a  b" =~ $pattern ]] && echo matched; false`;
+    expect(exit(regexDollarScalar)).not.toBe(exit(regexDollarScalar.replace('$pattern', '$other')));
+    expect(exit(regexDollarScalar)).toBe(exit(regexDollarScalar.replace(']] && echo', ']]   &&   echo')));
+    const regexQuotedDollarScalar = String.raw`echo banner; [[ "a  b" =~ "$pattern" ]] && echo matched; false`;
+    expect(exit(regexQuotedDollarScalar)).not.toBe(exit(regexQuotedDollarScalar.replace('$pattern', '$other')));
+    expect(exit(regexQuotedDollarScalar)).toBe(exit(regexQuotedDollarScalar.replace(']] && echo', ']]   &&   echo')));
+    const regexChildDollar = String.raw`echo banner; [[ x =~ "$(printf '%s' $value)" ]] && echo matched; false`;
+    expect(exit(regexChildDollar)).not.toBe(exit(regexChildDollar.replace('$value', '$other')));
+    expect(exit(regexChildDollar)).toBe(exit(regexChildDollar.replace(']] && echo', ']]   &&   echo')));
+    const regexChildDoubleDollar = String.raw`echo banner; [[ x =~ "$(printf '%s' "$value")" ]] && echo matched; false`;
+    expect(exit(regexChildDoubleDollar)).not.toBe(exit(regexChildDoubleDollar.replace('$value', '$other')));
+    expect(exit(regexChildDoubleDollar)).toBe(exit(regexChildDoubleDollar.replace(']] && echo', ']]   &&   echo')));
+    const regexChildLiteralDollar = String.raw`echo banner; [[ x =~ "$(printf '%s' "$")" ]] && echo matched; false`;
+    expect(exit(regexChildLiteralDollar)).toBe(exit(regexChildLiteralDollar.replace(']] && echo', ']]   &&   echo')));
+    const continuationBetweenTokens = 'echo banner; echo ' + bs + '\ncase; [[ "a  b" =~ (a  b) ]] && echo matched; false';
+    expect(exit(continuationBetweenTokens)).not.toBe(exit(continuationBetweenTokens.replace('(a  b)', '(a b)')));
+    expect(exit(continuationBetweenTokens)).toBe(exit(continuationBetweenTokens.replace(']] && echo', ']]   &&   echo')));
+    const arrayProcessSub = 'echo banner; a=(<(echo first >&2\necho second >&2)); wait; false';
+    expect(exit(arrayProcessSub)).not.toBe(exit(arrayProcessSub.replace('\n', ' ')));
+    const conditionalProcessSub = 'echo banner; [[ x == <(echo first\necho second) ]] && echo matched; false';
+    expect(exit(conditionalProcessSub)).not.toBe(exit(conditionalProcessSub.replace('\n', ' ')));
+    const regexChildNestedBacktick = 'echo banner; [[ ")  abc" =~ "' + '$(printf "%s" "' + commentTick + 'printf ")  abc"' + commentTick + '"' + ')' + '"' + ' ]]; test -f /__omc_review_missing__';
+    expect(exit(regexChildNestedBacktick)).not.toBe(exit(regexChildNestedBacktick.replace('printf ")  abc"', 'printf ") abc"')));
+    expect(exit(regexChildNestedBacktick)).toBe(exit(regexChildNestedBacktick.replace('test -f', 'test  -f')));
+    const arithNewline = 'echo banner; ((1 +\n2)); false';
+    expect(exit(arithNewline)).toBe(exit('echo banner; ((1 + 2)); false'));
+    const arithSubstNewline = 'echo $((1 +\n2))';
+    expect(exit(arithSubstNewline)).toBe(exit('echo $((1 + 2))'));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
