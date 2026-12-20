@@ -1013,7 +1013,8 @@ function forwardRouted(res, upstreamRes, virtualModel, maxBytes) {
   const statusCode = upstreamRes.statusCode;
   if (String(upstreamRes.headers['content-type'] ?? '').startsWith('text/event-stream') && !upstreamRes.headers['content-encoding']) {
     return new Promise((done) => {
-      res.writeHead(statusCode, upstreamRes.statusMessage, filterResponseHeaders(upstreamRes.rawHeaders));
+      // The rewrite changes the byte count, so the provider's Content-Length is not forwarded.
+      res.writeHead(statusCode, upstreamRes.statusMessage, keptHeaders(upstreamRes.rawHeaders));
       res.flushHeaders();
       pipeline(upstreamRes, new routerLib.FirstEventRewriter(virtualModel), res, () => done());
     });
@@ -1471,7 +1472,7 @@ function startServer(opts, auth, clientToken, onReady) {
 
   // The fallback request of an exhausted pool: the model is mapped to the fallback profile's, the body is translated when that model
   // translates, and the request goes to the fallback upstream. Null when the fallback cannot take it.
-  function toFallback(pool, body, ctx, session, req) {
+  function toFallback(pool, body, ctx, session, req, virtualModel) {
     if (!fallbackRoute) return null;
     const doc = parseBody(body);
     if (doc === null || typeof doc.model !== 'string') return null;
@@ -1486,6 +1487,8 @@ function startServer(opts, auth, clientToken, onReady) {
       if (!(error instanceof wire.WireError)) throw error;
       return null;
     }
+    // As on the main route, the translated answer names the virtual id the client asked for, not the fallback model.
+    if (translated && virtualModel !== null) translated.model = virtualModel;
     const sessionKey = session ?? '';
     if (!onFallback.has(sessionKey)) {
       onFallback.add(sessionKey);
@@ -1537,7 +1540,7 @@ function startServer(opts, auth, clientToken, onReady) {
           return { status: final.status, attempts };
         }
         // Only an exhausted pool goes to the fallback profile. A strict pin (pinned_exhausted) never moves: it gets its own answer.
-        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, body, ctx, session, req) : null;
+        const via = allowFallback && pick.reason === 'exhausted' ? toFallback(pool, body, ctx, session, req, virtualModel) : null;
         if (via) {
           const nested = await poolRequest({
             req, res, body: via.body, xlate: via.xlate, ctx: via.ctx, abort, session, agent, virtualModel, route: via.route, allowFallback: false,

@@ -316,6 +316,7 @@ const STANDALONE_HOOK_LIB_FILES = [
   'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'regular-file.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',

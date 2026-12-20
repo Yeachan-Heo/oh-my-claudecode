@@ -103,7 +103,7 @@ function pruneStates(stateDir, at) {
     return; // no route directory yet
   }
   for (const name of names) {
-    if (!name.endsWith('.json')) continue;
+    if (!/\.json(\.\d+\.tmp)?$/.test(name)) continue; // a session state, or one left half-written by a gateway that stopped
     const file = join(dir, name);
     try {
       if (at - statSync(file).mtimeMs > STATE_TTL_MS) rmSync(file, { force: true });
@@ -180,8 +180,8 @@ class FirstEventRewriter extends Transform {
       return;
     }
     this.pending += this.decoder.write(chunk);
-    const cut = this.pending.indexOf('\n\n');
-    if (cut === -1) {
+    const delimiter = /\r?\n\r?\n/.exec(this.pending);
+    if (delimiter === null) {
       if (this.pending.length <= FIRST_EVENT_LIMIT) {
         done();
         return;
@@ -193,13 +193,18 @@ class FirstEventRewriter extends Transform {
       return;
     }
     this.open = false;
-    const out = rewriteFirstEvent(this.pending.slice(0, cut + 2), this.model) + this.pending.slice(cut + 2);
+    const end = delimiter.index + delimiter[0].length;
+    const out = rewriteFirstEvent(this.pending.slice(0, end), this.model) + this.pending.slice(end);
     this.pending = '';
     done(null, out);
   }
 
+  // A stream that ends before the first event has its blank line is still an event: it is rewritten here too.
   _flush(done) {
-    const tail = this.open ? this.pending + this.decoder.end() : this.decoder.end();
+    let tail = this.decoder.end();
+    if (this.open) {
+      tail = rewriteFirstEvent(this.pending + tail, this.model);
+    }
     this.pending = '';
     if (tail !== '') this.push(tail);
     done();

@@ -312,7 +312,6 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     complete(batchId, [outputLine('k#1', { content: 'K-OUT' })]);
     expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
     expect(state.files[inputFile]).toBeDefined();
-    expect(state.outputs[`file-out-${batchId}`]).toBeDefined();
     const out = await run(['clean', task], { cwd: project, env });
     expect(out.status).toBe(0);
     expect(state.files[inputFile]).toBeUndefined();

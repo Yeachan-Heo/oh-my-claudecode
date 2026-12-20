@@ -1644,9 +1644,9 @@ async function runAbsorbedStep(step, options, budgetMs = ABSORBED_STEP_BUDGET_MS
     });
   } finally {
     clearTimeout(timer);
-    // Rescans and wiki updates may hold file locks. Stop waiting without
-    // interrupting an atomic save or the lock helper's finally block.
-    if (step === 'rescan' || step === 'wiki') {
+    // Rescans, wiki updates and the batch collect may hold file locks. Stop waiting without
+    // interrupting an atomic save, a collect write or the lock helper's finally block.
+    if (step === 'rescan' || step === 'wiki' || step === 'batch') {
       if (child.connected) child.disconnect();
     } else {
       child.kill('SIGKILL');
