@@ -578,6 +578,17 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(sp(`rsync --log-file ${settings} ${dir}/ ${target}`)), 'a separate rsync --log-file path is still checked').toBe(true);
     expect(deniedRun(sp(`rsync --log-file=${gitConfig} ${dir}/ ${target}`)), 'an rsync --log-file path in .git is still refused').toBe(true);
     expect(deniedRun(sp(`rsync --backup-dir=${settings} ${dir}/ ${target}`)), 'an rsync --backup-dir path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync ${rsyncSource} -M--log-file=${gitConfig} ${target}`)), 'a forwarded -M option path is still checked').toBe(true);
+    expect(deniedRun(sp(`rsync ${rsyncSource} --remote-option=--log-file=${settings} ${target}`)), 'a forwarded --remote-option path is still checked').toBe(true);
+    expect(sp(`rsync ${rsyncSource} -M--log-file=${join(dir, 'log.txt')} ${target}`).stdout, 'a permitted forwarded option path passes').toBe('');
+    expect(deniedRun(sp(`rsync ${rsyncSource} -e --exclude ${settings}`)), 'a separate -e argument that spells --exclude is not an option').toBe(true);
+    expect(sp(`rsync ${rsyncSource} -e --exclude ${target}`).stdout, 'the separate -e form passes for a permitted target').toBe('');
+    expect(deniedRun(sp(`rsync -T ${settings} ${rsyncSource} ${target}`)), 'a separate -T path is still checked').toBe(true);
+    expect(sp(`rsync -T ${target} ${rsyncSource} ${target}`).stdout, 'a permitted separate -T path passes').toBe('');
+    expect(deniedRun(sp(`rsync -T${settings} ${rsyncSource} ${target}`)), 'an attached -T path is still checked').toBe(true);
+    expect(deniedRun(sp(`sed -i -e 's/a/b/w ${gitConfig}' ${target}`)), 'a sed substitution w destination is still checked').toBe(true);
+    expect(sp(`sed -i -e 's/a/b/w ${join(dir, 'notes-out.txt')}' ${target}`).stdout, 'a permitted sed w destination passes').toBe('');
+    expect(deniedRun(sp(`sed -i'${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a sed in-place backup destination in .git is refused').toBe(true);
     expect(deniedRun(sp(`sed -i -f ${settings} ${target}`)), 'a protected -f script file is still refused').toBe(true);
     expect(deniedRun(sp(`sed -i --file=${settings} ${target}`)), 'a protected --file script file is still refused').toBe(true);
   });

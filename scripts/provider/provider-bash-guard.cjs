@@ -711,11 +711,88 @@ function inExtraPaths(path, config, home = homedir()) {
 // The path operands of sed: the -f script file and the target files; the -e expression and the script text (the first non-option when no -e/-f
 // is given) are not filesystem paths, so a long substitution script is not passed to the fail-closed path resolver.
 const SED_LONG_OPTIONS = ['binary', 'debug', 'expression', 'file', 'follow-symlinks', 'help', 'in-place', 'line-length', 'null-data', 'posix', 'quiet', 'regexp-extended', 'sandbox', 'separate', 'silent', 'unbuffered', 'version', 'zero-terminated'];
+// Write destinations inside a sed script: `w FILE` / `W FILE` commands and the `w FILE` / `W FILE` substitution flag.
+function sedExpressionWriteTargets(script) {
+  const text = String(script);
+  const targets = [];
+  let i = 0;
+  const space = (c) => c === ' ' || c === '\t';
+  const skipSpaces = () => { while (i < text.length && space(text[i])) i++; };
+  const readFilename = () => {
+    skipSpaces();
+    const start = i;
+    while (i < text.length && text[i] !== '\n' && text[i] !== '\r' && text[i] !== ';') i++;
+    const name = text.slice(start, i).trim();
+    if (name) targets.push(name);
+  };
+  const skipToDelimiter = (delim) => {
+    while (i < text.length) {
+      if (text[i] === '\\') { i += 2; continue; }
+      if (text[i] === delim) { i++; return true; }
+      i++;
+    }
+    return false;
+  };
+  const skipAddress = () => {
+    const c = text[i];
+    if (c === '/') { i++; return skipToDelimiter('/'); }
+    if (c === '\\') { const delim = text[i + 1]; if (!delim) return false; i += 2; return skipToDelimiter(delim); }
+    if (c === '$' || /[0-9]/.test(c)) {
+      while (i < text.length && (text[i] === '$' || /[0-9]/.test(text[i]))) i++;
+      if (text[i] === '~') { i++; while (i < text.length && /[0-9]/.test(text[i])) i++; }
+      return true;
+    }
+    return false;
+  };
+  while (i < text.length) {
+    while (i < text.length && (space(text[i]) || text[i] === ';' || text[i] === '\n' || text[i] === '\r')) i++;
+    if (i >= text.length) break;
+    skipSpaces();
+    if (skipAddress()) {
+      skipSpaces();
+      if (text[i] === ',') { i++; skipSpaces(); skipAddress(); skipSpaces(); }
+    }
+    if (text[i] === '!') { i++; skipSpaces(); }
+    if (i >= text.length) break;
+    const cmd = text[i];
+    if (cmd === '#') { while (i < text.length && text[i] !== '\n') i++; continue; }
+    if (cmd === 'w' || cmd === 'W') { i++; readFilename(); continue; }
+    if (cmd === 's') {
+      const delim = text[i + 1];
+      if (!delim || delim === '\\' || delim === '\n' || delim === '\r' || space(delim)) { i++; continue; }
+      i += 2;
+      if (!skipToDelimiter(delim) || !skipToDelimiter(delim)) break;
+      const flagsStart = i;
+      while (i < text.length && !space(text[i]) && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r') i++;
+      const flags = text.slice(flagsStart, i);
+      const wAt = flags.search(/[wW]/);
+      if (wAt >= 0) {
+        const attached = flags.slice(wAt + 1).trim();
+        if (attached) targets.push(attached);
+        else readFilename();
+      }
+      continue;
+    }
+    if (cmd === 'y') {
+      const delim = text[i + 1];
+      if (!delim || delim === '\\' || delim === '\n' || delim === '\r') { i++; continue; }
+      i += 2;
+      if (!skipToDelimiter(delim) || !skipToDelimiter(delim)) break;
+      continue;
+    }
+    if (cmd === 'a' || cmd === 'i' || cmd === 'c' || cmd === 'e') { i++; while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
+    if (cmd === 'r' || cmd === 'R' || cmd === 'b' || cmd === 't' || cmd === 'T' || cmd === ':') { i++; while (i < text.length && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
+    i++;
+  }
+  return targets;
+}
 function sedPathOperands(args) {
   const positionals = [];
   const filePaths = [];
+  const scripts = [];
   let hasScriptOption = false;
   let afterOptions = false;
+  let inPlaceSuffix = null;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (!afterOptions && arg === '--') { afterOptions = true; continue; }
@@ -724,25 +801,30 @@ function sedPathOperands(args) {
       const raw = arg.slice(2, eq < 0 ? undefined : eq);
       const matches = SED_LONG_OPTIONS.filter((option) => option.startsWith(raw));
       const option = raw && matches.length === 1 ? matches[0] : raw; // GNU getopt_long accepts a unique abbreviation
-      if (option === 'expression') { hasScriptOption = true; if (eq < 0 && i + 1 < args.length) i++; continue; }
+      if (option === 'expression') { hasScriptOption = true; if (eq >= 0) scripts.push(arg.slice(eq + 1)); else if (i + 1 < args.length) scripts.push(args[++i]); continue; }
       if (option === 'file') { hasScriptOption = true; if (eq >= 0) filePaths.push(arg.slice(eq + 1)); else if (i + 1 < args.length) filePaths.push(args[++i]); continue; }
+      if (option === 'in-place') { inPlaceSuffix = eq >= 0 ? arg.slice(eq + 1) : ''; continue; }
       if (option === 'line-length' && eq < 0 && i + 1 < args.length) i++;
       continue;
     }
     if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
       for (let j = 1; j < arg.length; j++) {
         const ch = arg[j];
-        if (ch === 'e') { hasScriptOption = true; if (j + 1 === arg.length && i + 1 < args.length) i++; break; }
+        if (ch === 'e') { hasScriptOption = true; if (j + 1 < arg.length) scripts.push(arg.slice(j + 1)); else if (i + 1 < args.length) scripts.push(args[++i]); break; }
         if (ch === 'f') { hasScriptOption = true; if (j + 1 < arg.length) filePaths.push(arg.slice(j + 1)); else if (i + 1 < args.length) filePaths.push(args[++i]); break; }
         if (ch === 'l') { if (j + 1 === arg.length && i + 1 < args.length) i++; break; }
-        if (ch === 'i') break; // an optional suffix attached to -i is not an option
+        if (ch === 'i') { inPlaceSuffix = arg.slice(j + 1); break; } // an optional suffix attached to -i is not an option
       }
       continue;
     }
     positionals.push(arg);
   }
   // With any -e/-f option the positional operands are files (GNU sed permutes options); otherwise the first positional is the script.
-  return [...filePaths, ...(hasScriptOption ? positionals : positionals.slice(1))];
+  const targets = hasScriptOption ? positionals : positionals.slice(1);
+  if (!hasScriptOption && positionals.length) scripts.push(positionals[0]);
+  const scriptTargets = scripts.flatMap(sedExpressionWriteTargets);
+  const backupTargets = inPlaceSuffix ? targets.map((target) => (inPlaceSuffix.includes('*') ? inPlaceSuffix.split('*').join(target) : `${target}${inPlaceSuffix}`)) : [];
+  return [...filePaths, ...targets, ...scriptTargets, ...backupTargets];
 }
 // Convert a Bash command to the text the heuristic scans: quoted whitespace stays in its word, empty quoted spans disappear
 // unless they are the whole word, escaped whitespace stays in its word, and unquoted redirect operators are separated from words.
@@ -778,10 +860,16 @@ function writeCheckText(command) {
   return out.replace(/["'\\]/g, '');
 }
 const RSYNC_PATH_OPTIONS = new Set(['--backup-dir', '--compare-dest', '--copy-dest', '--early-input', '--exclude-from', '--files-from', '--include-from', '--link-dest', '--log-file', '--only-write-batch', '--partial-dir', '--password-file', '--read-batch', '--rsync-path', '--temp-dir', '--write-batch']);
-const RSYNC_DATA_OPTIONS = new Set(['--exclude', '--include', '--filter', '--out-format', '--log-file-format', '--log-format', '--chmod', '--usermap', '--groupmap', '--suffix', '--remote-option', '--max-size', '--min-size', '--bwlimit', '--timeout', '--contimeout', '--compress-level', '--block-size', '--port', '--sockopts', '--max-delete', '--modify-window', '--checksum-choice', '--compress-choice', '--iconv', '--info', '--debug', '--protocol', '--address', '--outbuf', '--stop-after', '--stop-at', '--time-limit', '--max-alloc']);
+const RSYNC_DATA_OPTIONS = new Set(['--exclude', '--include', '--filter', '--out-format', '--log-file-format', '--log-format', '--chmod', '--usermap', '--groupmap', '--suffix', '--max-size', '--min-size', '--bwlimit', '--timeout', '--contimeout', '--compress-level', '--block-size', '--port', '--sockopts', '--max-delete', '--modify-window', '--checksum-choice', '--compress-choice', '--iconv', '--info', '--debug', '--protocol', '--address', '--outbuf', '--stop-after', '--stop-at', '--time-limit', '--max-alloc']);
 const RSYNC_SHORT_PATH_OPTIONS = new Set(['T']);
-const RSYNC_SHORT_DATA_OPTIONS = new Set(['B', 'M', 'e', 'f']);
-function rsyncPathOperands(args) {
+const RSYNC_SHORT_DATA_OPTIONS = new Set(['B', 'e', 'f']);
+function rsyncForwardedOperands(value, depth) {
+  if (!value || depth >= 4) return [];
+  const text = String(value);
+  if (text.startsWith('--') && text.includes('=')) return rsyncPathOperands([text], depth + 1);
+  return rsyncPathOperands(text.trim().split(/[ \t]+/).filter(Boolean), depth + 1);
+}
+function rsyncPathOperands(args, depth = 0) {
   const operands = [];
   let afterOptions = false;
   for (let i = 0; i < args.length; i++) {
@@ -790,6 +878,11 @@ function rsyncPathOperands(args) {
     if (!afterOptions && arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       const option = arg.slice(0, eq < 0 ? undefined : eq);
+      if (option === '--remote-option') {
+        const value = eq >= 0 ? arg.slice(eq + 1) : i + 1 < args.length ? args[++i] : '';
+        operands.push(...rsyncForwardedOperands(value, depth));
+        continue;
+      }
       if (RSYNC_PATH_OPTIONS.has(option)) {
         if (eq >= 0) operands.push(arg.slice(eq + 1));
         else if (i + 1 < args.length) operands.push(args[++i]);
@@ -802,6 +895,11 @@ function rsyncPathOperands(args) {
     if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
       for (let j = 1; j < arg.length; j++) {
         const ch = arg[j];
+        if (ch === 'M') {
+          const value = j + 1 < arg.length ? arg.slice(j + 1) : i + 1 < args.length ? args[++i] : '';
+          operands.push(...rsyncForwardedOperands(value, depth));
+          break;
+        }
         if (RSYNC_SHORT_PATH_OPTIONS.has(ch)) {
           if (j + 1 < arg.length) operands.push(arg.slice(j + 1));
           else if (i + 1 < args.length) operands.push(args[++i]);
