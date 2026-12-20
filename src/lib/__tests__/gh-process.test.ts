@@ -12,6 +12,9 @@ if (mode === 'utf8-split') {
   const buf = Buffer.from('😀', 'utf8');
   process.stdout.write(buf.subarray(0, 2));
   setTimeout(() => process.stdout.write(buf.subarray(2)), 30);
+} else if (mode === 'hang-solo') {
+  fs.writeFileSync(process.env.TEST_LEADER_PID_FILE, String(process.pid));
+  setInterval(() => {}, 1000);
 } else if (mode === 'flood-out' || mode === 'flood-err' || mode === 'hang-tree') {
   fs.writeFileSync(process.env.TEST_LEADER_PID_FILE, String(process.pid));
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
@@ -76,6 +79,35 @@ describe.skipIf(process.platform === 'win32')('gh process helper', () => {
       }),
     ).rejects.toThrow(/ENOENT/);
     expect(activeGhProcessCount()).toBe(0);
+  });
+
+  it.each(['missing', 'nonzero'])('falls back to child.kill when taskkill fails on Windows (%s)', async (kind) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    const originalPath = process.env.PATH;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const env = envFor('hang-solo');
+      delete env.TEST_CHILD_PID_FILE;
+      if (kind === 'nonzero') {
+        const taskkillBin = join(root, 'taskkill-bin');
+        mkdirSync(taskkillBin);
+        writeFileSync(join(taskkillBin, 'taskkill'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+        process.env.PATH = `${taskkillBin}${delimiter}${originalPath ?? ''}`;
+      }
+      await expect(
+        runGhProcess(['issue', 'view'], {
+          timeoutMs: 150,
+          maxBufferBytes: 1024,
+          killGraceMs: 50,
+          env,
+        }),
+      ).rejects.toThrow(/timed out/);
+      await expectDead(env.TEST_LEADER_PID_FILE as string);
+      expect(activeGhProcessCount()).toBe(0);
+    } finally {
+      process.env.PATH = originalPath;
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
   });
 
   it('preserves multibyte UTF-8 split across stream chunks', async () => {

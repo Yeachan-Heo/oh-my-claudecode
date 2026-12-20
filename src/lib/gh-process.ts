@@ -13,20 +13,26 @@ export interface GhProcessOptions {
 function terminateTree(child: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform === 'win32') {
     if (child.pid === undefined) return;
+    const fallback = (): void => {
+      try {
+        child.kill(signal);
+      } catch {
+        // already exited
+      }
+    };
     try {
       // taskkill /T walks the live tree; killing the root first would orphan descendants.
       const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
       });
-      killer.on('error', () => {});
+      killer.on('error', fallback);
+      killer.on('exit', (code) => {
+        if (code !== 0) fallback();
+      });
       killer.unref();
     } catch {
-      try {
-        child.kill(signal);
-      } catch {
-        // already exited
-      }
+      fallback();
     }
     return;
   }

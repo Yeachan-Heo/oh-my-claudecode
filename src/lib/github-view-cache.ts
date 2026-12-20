@@ -7,7 +7,7 @@
  */
 
 import { createHash } from 'crypto';
-import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'fs';
+import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { runGhProcess } from './gh-process.js';
@@ -412,26 +412,69 @@ function releaseFetch(file: string, seq: number): void {
   if (latestFetch.get(file) === seq) latestFetch.delete(file);
 }
 
-function publishIfLatest(dir: string, file: string, claim: FetchClaim, text: string): boolean {
-  if (latestFetch.get(file) !== claim.seq) return false;
-  // Another process may have published a later-started fetch while this one was running; never roll it back.
-  const existing = readStoredView(dir, file);
-  const existingStarted = existing?.fetchStartedAt ?? existing?.fetchedAt;
-  if (existingStarted !== undefined && existingStarted > claim.startedAt) {
-    releaseFetch(file, claim.seq);
-    return false;
+const LOCK_RETRY_MS = 10;
+const LOCK_TIMEOUT_MS = 2_000;
+const LOCK_STALE_MS = 30_000;
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function withFileLock<T>(dir: string, file: string, fn: () => T): Promise<T> {
+  const lock = join(dir, `${file}.lock`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const start = performance.now();
+  for (;;) {
+    let locked = false;
+    try {
+      closeSync(openSync(lock, 'wx', 0o600));
+      locked = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    if (locked) {
+      try {
+        return fn();
+      } finally {
+        rmSync(lock, { force: true });
+      }
+    }
+    try {
+      if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
+        rmSync(lock, { force: true });
+        continue;
+      }
+    } catch {
+      continue;
+    }
+    if (performance.now() - start > LOCK_TIMEOUT_MS) throw new Error('timed out waiting for the view cache lock');
+    await sleep(LOCK_RETRY_MS);
   }
-  writeStoredView(dir, file, { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, text });
-  releaseFetch(file, claim.seq);
-  return true;
+}
+
+async function publishIfLatest(dir: string, file: string, claim: FetchClaim, text: string): Promise<boolean> {
+  if (latestFetch.get(file) !== claim.seq) return false;
+  try {
+    return await withFileLock(dir, file, () => {
+      // Another process may have published a later-started fetch while this one was running; never roll it back.
+      const existing = readStoredView(dir, file);
+      const existingStarted = existing?.fetchStartedAt ?? existing?.fetchedAt;
+      if (existingStarted !== undefined && existingStarted > claim.startedAt) return false;
+      writeStoredView(dir, file, { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, text });
+      return true;
+    });
+  } catch (error) {
+    console.error(`github_view: the view was not stored: ${message(error)}`);
+    return false;
+  } finally {
+    releaseFetch(file, claim.seq);
+  }
 }
 
 function scheduleRefresh(dir: string, file: string, fetchView: () => Promise<string>): void {
   if (refreshing.has(file)) return;
   const claim = claimFetch(file);
   const job = fetchView()
-    .then((text) => {
-      publishIfLatest(dir, file, claim, text);
+    .then(async (text) => {
+      await publishIfLatest(dir, file, claim, text);
     })
     .catch((error: unknown) => {
       console.error(`github_view: background refresh failed: ${message(error)}`);
@@ -490,6 +533,6 @@ export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
     throw error;
   }
   const fetchedAt = Date.now();
-  publishIfLatest(dir, file, claim, text);
+  await publishIfLatest(dir, file, claim, text);
   return { text, status: 'miss', fetchedAt };
 }

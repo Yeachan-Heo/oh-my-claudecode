@@ -214,6 +214,34 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
   });
 
+  it('waits for the interprocess lock before publishing a background refresh', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    vi.setSystemTime(T0 + 301_000);
+    process.env.FAKE_GH_ISSUE_BODY = 'background locked';
+    process.env.FAKE_GH_ISSUE_DELAY_MS = '100';
+    writeFileSync(lock, '', { mode: 0o600 });
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const whileLocked = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
+    expect(whileLocked.text).not.toContain('background locked');
+
+    vi.setSystemTime(T0 + 301_500);
+    writeFileSync(
+      path,
+      JSON.stringify({ fetchedAt: T0 + 301_500, fetchStartedAt: T0 + 301_500, text: 'newer while locked' }),
+    );
+    rmSync(lock, { force: true });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
+    expect(stored.text).toContain('newer while locked');
+    expect(stored.text).not.toContain('background locked');
+  });
+
   it('does not let an older background refresh overwrite a newer publication from another process', async () => {
     await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
     const [file] = cachedFiles();
