@@ -79,8 +79,9 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     await writeFile(path, JSON.stringify(notebook));
   }
 
-  async function writeLedger(claims: Array<{ id: string; verdict?: 'accepted' | 'rejected' }>) {
+  async function writeLedger(claims: Array<{ id: string; verdict?: 'accepted' | 'rejected' }>, evidenceAfterVerdict = false) {
     const before = new Date(Date.now() - 60_000).toISOString();
+    const after = new Date(Date.now() + 60_000).toISOString();
     const evaluatedAt = new Date().toISOString();
     const state = {
       claims: claims.map(({ id, verdict }) => ({
@@ -88,7 +89,9 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
         counterexampleQueries: ['q'], sourceConflictPolicy: 'p', dropCondition: 'd', verifierChecks: ['v'],
         ...(verdict ? { evaluation: { finalVerdict: verdict, survivingSources: ['s'], evaluatedAt } } : {}),
       })),
-      evidence: claims.map(({ id }) => ({ claimId: id, source: 's', confidence: 'high', verdict: 'support', addedAt: before })),
+      evidence: claims.map(({ id }) => ({
+        claimId: id, source: 's', confidence: 'high', verdict: 'support', addedAt: evidenceAfterVerdict ? after : before,
+      })),
     };
     await writeFile(join(runDir(), 'ledger.json'), JSON.stringify(state));
   }
@@ -99,6 +102,16 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
       researchSessionID: RUN_ID, _meta: { sessionId: id }, updatedAt: new Date().toISOString(),
       blocks: 0, progressAtLastBlock: 0, ...overrides,
     }));
+  }
+
+  /** Runs the PostToolUse hook for a research_* call of this session, as Claude Code does after the tool. */
+  function callResearchTool(toolName: string, toolInput: Record<string, unknown> = { researchSessionID: RUN_ID }) {
+    execFileSync(process.execPath, [join(root, 'scripts/post-tool-verifier.mjs')], {
+      cwd: repo,
+      input: JSON.stringify({ cwd: repo, tool_name: toolName, tool_input: toolInput, tool_response: 'ok', session_id: sessionId }),
+      env: { PATH: process.env.PATH ?? '', HOME: repo, USERPROFILE: repo, OMC_RESEARCH_GATE: '1' },
+      encoding: 'utf8',
+    });
   }
 
   async function stop(context: StopContext & { stop_hook_active?: boolean } = {}, { gate = true, id = sessionId } = {}) {
@@ -169,14 +182,70 @@ describe.each(['registered', 'template', 'TypeScript'])('research gate at Stop (
     expect((await stop()).shouldBlock).toBe(false);
   });
 
-  it('blocks a closed run whose ledger has a claim without an accepted or rejected verdict, naming the claim', async () => {
+  it('releases a closed run even when a claim lacks a verdict: the closing call removes the marker, and a marker left by another session is not enforced', async () => {
     await writeRun('closed');
     await writeLedger([{ id: 'c1', verdict: 'accepted' }, { id: 'c2' }]);
     await writeMarker(sessionId);
+    expect((await stop()).shouldBlock).toBe(false);
+  });
+
+  it('a research_complete that closes the run removes the marker that research_start wrote, so the Stop passes (PostToolUse, then Stop)', async () => {
+    await writeRun('active');
+    callResearchTool('mcp__t__research_start');
+    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).researchSessionID).toBe(RUN_ID);
+    await writeRun('closed');
+    callResearchTool('mcp__t__research_complete', { researchSessionID: RUN_ID, final: true });
+    await expect(readFile(markerPath(sessionId), 'utf8')).rejects.toThrow();
     const result = await stop();
-    expect(result.shouldBlock).toBe(true);
-    expect(result.message).toContain('c2');
-    expect(result.message).not.toContain('c1');
+    expect(result.shouldBlock).toBe(false);
+    expect(result.systemMessage).toBeUndefined();
+  });
+
+  it('a Stop that the gate blocked is released when the re-entry of the same turn arrives (stop_hook_active)', async () => {
+    await writeRun('active');
+    await writeMarker(sessionId);
+    expect((await stop()).shouldBlock).toBe(true);
+    expect((await stop({ stop_hook_active: true })).shouldBlock).toBe(false);
+  });
+
+  it('keeps releasing later Stops while the run has no new progress, and the marker keeps blocks at 3', async () => {
+    await writeRun('active');
+    await writeMarker(sessionId);
+    for (let i = 0; i < 3; i += 1) {
+      expect((await stop()).shouldBlock).toBe(true);
+    }
+    expect((await stop()).shouldBlock).toBe(false);
+    expect((await stop()).shouldBlock).toBe(false);
+    expect(JSON.parse(await readFile(markerPath(sessionId), 'utf8')).blocks).toBe(3);
+  });
+
+  it('a verdict is void when evidence was added after its evaluation', async () => {
+    await writeRun('active');
+    await writeMarker(sessionId);
+    await writeLedger([{ id: 'c1', verdict: 'accepted' }]);
+    expect(((await stop()).message ?? '')).not.toContain('verdict for c1');
+    await writeLedger([{ id: 'c1', verdict: 'accepted' }], true);
+    expect((await stop()).message).toContain('verdict for c1');
+  });
+
+  it('does not block on a marker older than 24 hours', async () => {
+    await writeRun('active');
+    await writeMarker(sessionId, { updatedAt: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString() });
+    expect((await stop()).shouldBlock).toBe(false);
+  });
+
+  it('does not block on a marker whose _meta.sessionId is another session', async () => {
+    await writeRun('active');
+    await writeMarker(sessionId, { _meta: { sessionId: otherSession } });
+    expect((await stop()).shouldBlock).toBe(false);
+  });
+
+  it('does not read a run outside runs/ when the marker names it with ..', async () => {
+    await mkdir(join(repo, '.omc', 'research', 'x'), { recursive: true });
+    await writeFile(join(repo, '.omc', 'research', 'x', 'run.json'), JSON.stringify({ researchSessionID: '../x', status: 'active' }));
+    await writeFile(join(repo, '.omc', 'research', 'x', 'notebook.ipynb'), JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: [] }));
+    await writeMarker(sessionId, { researchSessionID: '../x' });
+    expect((await stop()).shouldBlock).toBe(false);
   });
 
   it('releases a closed run whose claims all have a verdict', async () => {
@@ -218,5 +287,46 @@ describe('research gate library copies', () => {
     } finally {
       await rm(libDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('research gate with its library file missing from an installed hooks/lib', () => {
+  const root = process.cwd();
+  const sessionId = 'research-session-a';
+  let repo: string;
+  let hooks: string;
+
+  beforeAll(async () => {
+    repo = await initRepo();
+    hooks = join(repo, 'installed-hooks');
+    await cp(join(root, 'templates/hooks'), hooks, { recursive: true });
+    copyHookLibDir(join(hooks, 'lib'));
+    provisionStandaloneStateLockBridge(root, join(hooks, 'lib/state-lock.mjs'));
+    await rm(join(hooks, 'lib', 'research-gate.mjs'));
+  });
+  afterAll(async () => {
+    await rm(repo, { recursive: true, force: true });
+  });
+
+  function stopWith(env: Record<string, string>) {
+    const output = execFileSync(process.execPath, [join(hooks, 'persistent-mode.mjs')], {
+      cwd: repo,
+      input: JSON.stringify({ hook_event_name: 'Stop', cwd: repo, session_id: sessionId, stop_hook_active: false }),
+      env: { PATH: process.env.PATH ?? '', HOME: repo, USERPROFILE: repo, ...env },
+      encoding: 'utf8',
+    });
+    return JSON.parse(output) as { continue?: boolean; decision?: string };
+  }
+
+  it('the Stop still runs with the switch off (the default)', () => {
+    const output = stopWith({});
+    expect(output.decision).toBeUndefined();
+    expect(output.continue).toBe(true);
+  });
+
+  it('the Stop is released, not broken, with the switch on', () => {
+    const output = stopWith({ OMC_RESEARCH_GATE: '1' });
+    expect(output.decision).toBeUndefined();
+    expect(output.continue).toBe(true);
   });
 });

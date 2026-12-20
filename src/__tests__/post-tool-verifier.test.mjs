@@ -1786,6 +1786,15 @@ describe('research gate marker (OMC_RESEARCH_GATE)', () => {
     });
   });
 
+  it('writes no marker for a researchSessionID that is not a safe folder name, even when the run exists outside runs/', () => {
+    withTempDir((dir) => {
+      mkdirSync(join(dir, '.omc', 'research', 'x'), { recursive: true });
+      writeFileSync(join(dir, '.omc', 'research', 'x', 'run.json'), JSON.stringify({ status: 'active' }));
+      callResearchTool(dir, 'session-a', 'mcp__t__research_start', GATE_ENV, { researchSessionID: '../x' });
+      expect(existsSync(markerFile(dir, 'session-a'))).toBe(false);
+    });
+  });
+
   it('writes nothing without OMC_RESEARCH_GATE=1, and nothing for tools that are not research tools', () => {
     withTempDir((dir) => {
       writeRun(dir, 'active');
