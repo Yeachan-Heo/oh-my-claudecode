@@ -191,7 +191,7 @@ describe('omc tdd-guard init', () => {
       const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
       const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
       try {
-        await buildProgram().parseAsync(['node', 'omc', 'tdd-guard', 'init'], { from: 'user' });
+        await buildProgram().parseAsync(['tdd-guard', 'init'], { from: 'user' });
         expect(exit).toHaveBeenCalledWith(0);
         expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'rules.json'), 'utf8')).toContain('"testPaths"');
         expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'instructions.md'), 'utf8')).toContain('1. It implements');
