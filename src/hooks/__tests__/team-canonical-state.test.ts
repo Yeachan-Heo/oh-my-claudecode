@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
@@ -39,6 +39,8 @@ describe('readCanonicalTeamStateCandidate team selection', () => {
   let dir: string;
 
   beforeEach(() => {
+    // OMC_STATE_DIR moves the team state out of the temp dir; clear it for these tests.
+    vi.stubEnv('OMC_STATE_DIR', '');
     dir = mkdtempSync(join(tmpdir(), 'team-canonical-'));
     // A git root keeps the team state inside this temp dir. A non-git dir
     // resolves to the shared per-run HOME, so teams would leak between tests.
@@ -46,6 +48,7 @@ describe('readCanonicalTeamStateCandidate team selection', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -89,5 +92,29 @@ describe('readCanonicalTeamStateCandidate team selection', () => {
     expect(result?.teamName).toBe('alpha');
     expect(result?.stage).toBe('complete');
     expect(canonicalTeamStateIsTerminal(result)).toBe(true);
+  });
+
+  it('keeps the first of two terminal teams as the fallback', () => {
+    writeTeam('alpha', 'sess-1', 'completed');
+    writeTeam('beta', 'sess-1', 'failed');
+    expect(readCanonicalTeamStateCandidate(dir, 'sess-1')?.teamName).toBe('alpha');
+  });
+
+  it('keeps the first of two live teams', () => {
+    writeTeam('alpha', 'sess-1', 'executing');
+    writeTeam('beta', 'sess-1', 'fixing');
+    expect(readCanonicalTeamStateCandidate(dir, 'sess-1')?.teamName).toBe('alpha');
+  });
+
+  it('does not select a team whose phase file says cancelled', () => {
+    writeTeam('alpha', 'sess-1', 'cancelled');
+    writeTeam('beta', 'sess-1', 'executing');
+    expect(readCanonicalTeamStateCandidate(dir, 'sess-1')?.teamName).toBe('beta');
+    expect(readCanonicalTeamStateCandidate(dir, 'sess-1')?.stage).toBe('team-exec');
+  });
+
+  it('returns no team when the only phase file says cancelled', () => {
+    writeTeam('alpha', 'sess-1', 'cancelled');
+    expect(readCanonicalTeamStateCandidate(dir, 'sess-1')).toBeNull();
   });
 });
