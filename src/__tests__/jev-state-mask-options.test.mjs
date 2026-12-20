@@ -228,6 +228,10 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     [`bash -c 'curl $(echo "$(printf "https://example.com/(")") -U user:${SECRET}'`, `bash -c 'curl $(echo "$(printf "https://example.com/(")") -U user:***'`],
     // a serialized login list does not clear an unrelated program's scope
     [`{"program":"curl","args":["docker","login","-U","user:${SECRET}"]}`, `{"program":"curl","args":["docker","login","-U","user:***"]}`],
+    // an escaped quote in an ANSI-C string does not close the string early
+    [`bash -c "curl \\$(printf $'https://example.com/\\'(') -U user:${SECRET}"`, `bash -c "curl \\$(printf $'https://example.com/\\'(') -U user:***"`],
+    // an escaped space keeps `#` inside the assignment word rather than starting a comment
+    [`bash -c 'curl $(x=\\ #; printf https://example.com) -U user:${SECRET}'`, `bash -c 'curl $(x=\\ #; printf https://example.com) -U user:***'`],
     [`{"command":"bash -c 'echo $(curl x);curl -U user:${SECRET}'"}`, `{"command":"bash -c 'echo $(curl x);curl -U user:***"}`],
     // a line continuation between the login tool and its subcommand keeps them adjacent shell words
     [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],

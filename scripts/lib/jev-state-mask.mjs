@@ -490,20 +490,44 @@ function lexShell(text) {
     let j = open + 1;
     const cases = [];
     let commandStart = true;
+    let atWordStart = true;
     while (j < end) {
       const c = text[j];
       if (c === '\\') {
-        if (text[j + 1] === 'n' || text[j + 1] === 'r') commandStart = true;
+        if (text[j + 1] === 'n' || text[j + 1] === 'r') {
+          commandStart = true;
+          atWordStart = true;
+        } else if (text[j + 1] !== '\n' && text[j + 1] !== '\r') atWordStart = false;
         j += 2;
         continue;
       }
+      if (/\s/.test(c)) {
+        if (c === '\n' || c === '\r') commandStart = true;
+        atWordStart = true;
+        j++;
+        continue;
+      }
+      if (c === '$' && text[j + 1] === "'") {
+        atWordStart = false;
+        j += 2;
+        while (j < end) {
+          if (text[j] === '\\') j += 2;
+          else if (text[j] === "'") {
+            j++;
+            break;
+          } else j++;
+        }
+        continue;
+      }
       if (c === "'") {
+        atWordStart = false;
         j++;
         while (j < end && text[j] !== "'") j++;
         j++;
         continue;
       }
       if (c === '"') {
+        atWordStart = false;
         j++;
         while (j < end) {
           if (text[j] === '\\') j += 2;
@@ -516,13 +540,16 @@ function lexShell(text) {
         }
         continue;
       }
-      if (c === '#' && (j === open + 1 || /[\s;|&()<>]/.test(text[j - 1]))) {
+      if (c === '#' && atWordStart) {
         j++;
         while (j < end && text[j] !== '\n' && text[j] !== '\r' && !(text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r'))) j++;
         if (j < end) j += text[j] === '\\' ? 2 : 1;
+        commandStart = true;
+        atWordStart = true;
         continue;
       }
       if (c === '$' && text[j + 1] === '{') {
+        atWordStart = false;
         let braces = 1;
         j += 2;
         while (j < end && braces > 0) {
@@ -555,6 +582,7 @@ function lexShell(text) {
         continue;
       }
       if ((c === '$' && text[j + 1] === '(' && text[j + 2] === '(') || (c === '(' && text[j + 1] === '(')) {
+        atWordStart = false;
         let nesting = 2;
         j += c === '$' ? 3 : 2;
         while (j < end && nesting > 0) {
@@ -607,6 +635,8 @@ function lexShell(text) {
             if (line === delim) break;
           }
           j = k;
+          atWordStart = true;
+          commandStart = true;
           continue;
         }
       }
@@ -622,23 +652,27 @@ function lexShell(text) {
         if (token === 'case' && commandStart) cases.push('start');
         commandStart = /^(?:then|do|else|elif|if|while|until|!)$/.test(token);
         if (cases.length > 0 && cases[cases.length - 1] === 'pattern') commandStart = false;
+        atWordStart = false;
         j = k;
         continue;
       }
       if (cases.length > 0 && cases[cases.length - 1] === 'pattern' && c === ')' && depth === 1) {
         cases[cases.length - 1] = 'body';
         commandStart = true;
+        atWordStart = true;
         j++;
         continue;
       }
       if ((c === ';' && (text[j + 1] === ';' || text[j + 1] === '&')) && cases.length > 0 && cases[cases.length - 1] === 'body') {
         cases[cases.length - 1] = 'pattern';
+        atWordStart = true;
         j += 2;
         continue;
       }
       if (c === '(' || (c === '$' && text[j + 1] === '(')) {
         depth++;
         commandStart = true;
+        atWordStart = true;
         j += c === '$' ? 2 : 1;
         continue;
       }
@@ -646,14 +680,17 @@ function lexShell(text) {
         depth--;
         if (depth === 0) return j;
         commandStart = true;
+        atWordStart = true;
         j++;
         continue;
       }
       if (c === ';' || c === '&' || c === '|' || c === '\n' || c === '\r') {
         commandStart = true;
+        atWordStart = true;
         j++;
         continue;
       }
+      atWordStart = false;
       j++;
     }
     return end;
