@@ -410,9 +410,9 @@ describe('omc-doctor: no shell line uses $C outside the block that sets it', () 
   });
 
   test('every shell block that uses the directory sets C first, and the skill says to run a block whole', () => {
-    expect(blocks).toHaveLength(5);
+    expect(blocks).toHaveLength(6);
     const standard = blocks.filter((block) => block.split('\n').includes(configDirLine));
-    expect(standard).toHaveLength(4);
+    expect(standard).toHaveLength(5);
     for (const block of standard) expect(block.split('\n')[0]).toBe(configDirLine);
     const runtime = blocks.find((block) => !standard.includes(block));
     expect(runtime?.split('\n')[0]).toBe('node --version || echo "Node for Ralph: MISSING"');

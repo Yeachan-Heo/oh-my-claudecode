@@ -32,7 +32,7 @@ describe('omc-doctor: the skill calls the script through one locator, and holds 
     const lookup = locateScript.match(/node -p '[^']+'/g) ?? [];
     expect(lookup).toHaveLength(1);
     const program = lookup.join('');
-    expect(skillAndGuide.split(program)).toHaveLength(15); // Nine script blocks (the CLAUDE.md fix of the guide is one) and five config blocks.
+    expect(skillAndGuide.split(program)).toHaveLength(16); // Nine script blocks (the CLAUDE.md fix of the guide is one) and six config blocks.
     for (const text of [skillAndGuide, locateScript]) {
       expect(text.replaceAll(program, '')).not.toMatch(/\bnode -[pe]\b|\$\(npm /);
     }
@@ -574,13 +574,30 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
       const fix = section('fix-missing-claude-md');
       expect(fix).not.toContain('WebFetch');
       expect(fix).not.toContain('raw.githubusercontent.com');
-      expect(fix).toContain('bash "$(dirname "$(dirname "$S")")/scripts/setup-claude-md.sh" global\n```');
+      expect(fix).toContain('bash "$(dirname "$(dirname "$S")")/scripts/setup-claude-md.sh" global "$STYLE"\n```');
       // The backup is the script's own: no fixed .bak name, and the path comes from its Coordinator backup: lines.
       expect(fix).toContain('backs up an existing file before it changes it');
       expect(fix).toContain('`Coordinator backup:`');
       expect(fix).not.toContain('.bak-<UTC time>');
-      // Global deletes a companion the file-split layout keeps, so the section says so and the report names the change.
-      expect(fix).toContain('`global` deletes a `CLAUDE-omc.md` companion');
+      // A split layout keeps its companion and launch semantics instead of being overwritten inline.
+      const block = bashBlocks(fix).find((candidate) => candidate.includes('setup-claude-md.sh')) ?? '';
+      expect(block).not.toBe('');
+      const dir = mkdtempSync(path.join(tmpdir(), 'omc-doctor-claude-md-'));
+      const styleOf = () => {
+        const run = spawnSync('bash', ['-c', `bash() { echo "\${@:2}"; }\n${runnable(block)}`], {
+          encoding: 'utf8',
+          timeout: 30_000,
+          env: { ...process.env, CLAUDE_CONFIG_DIR: dir, HOME: dir, USERPROFILE: dir, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: ROOT },
+        });
+        return { status: run.status, out: run.stdout.trim() };
+      };
+      try {
+        expect(styleOf()).toEqual({ status: 0, out: 'global overwrite' });
+        writeFileSync(path.join(dir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n');
+        expect(styleOf()).toEqual({ status: 0, out: 'global preserve' });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     test('the legacy section names the rule once: a destination that does not exist yet, never a fixed .bak name', () => {
