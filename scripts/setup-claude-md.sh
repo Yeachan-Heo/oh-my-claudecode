@@ -421,10 +421,12 @@ if [ "$MODE" != "local" ] && claude_md_management_is_disabled; then
 else
   run_claude_md_coordinator
 fi
-if plugin_is_active; then
-  echo "Skipped wiki skill install (OMC plugin is active)"
-else
-  install_reference_skill "$CANONICAL_REFERENCE_SKILL"
+if [ -z "${OMC_SETUP_DOCTOR_ROOT:-}" ]; then
+  if plugin_is_active; then
+    echo "Skipped wiki skill install (OMC plugin is active)"
+  else
+    install_reference_skill "$CANONICAL_REFERENCE_SKILL"
+  fi
 fi
 if [ "$MODE" = "local" ]; then ensure_local_omc_git_exclude; fi
 

@@ -2080,6 +2080,122 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     expect(readFileSync(companion, 'utf-8')).toBe('keep companion\n');
   });
 
+  it('does not overwrite an existing custom wiki skill during a doctor repair', () => {
+    const fixture = createIssue3743Fixture();
+    const configDir = join(fixture.homeRoot, '.claude');
+    const skillPath = join(configDir, 'skills', 'wiki', 'SKILL.md');
+    mkdirSync(join(configDir, 'skills', 'wiki'), { recursive: true });
+    writeFileSync(skillPath, '# User-managed wiki skill\n');
+
+    const result = spawnSync('bash', [join(fixture.checkoutRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+      cwd: fixture.projectRoot,
+      env: {
+        ...process.env,
+        HOME: fixture.homeRoot,
+        CLAUDE_CONFIG_DIR: configDir,
+        OMC_SETUP_DOCTOR_ROOT: fixture.checkoutRoot,
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(result.status).toBe(0);
+    expect(readFileSync(skillPath, 'utf-8')).toBe('# User-managed wiki skill\n');
+    expect(readFileSync(join(configDir, 'CLAUDE.md'), 'utf-8')).toContain('9.9.9');
+  });
+
+  if (process.platform !== 'win32') {
+    const nonRegularManifestCases = ['fifo', 'symlink-to-fifo'] as const;
+    const makeNonRegularManifest = (root: string, kind: (typeof nonRegularManifestCases)[number]) => {
+      if (kind === 'fifo') {
+        expect(spawnSync('mkfifo', [join(root, 'package.json')]).status).toBe(0);
+      } else {
+        const fifo = join(root, 'manifest.fifo');
+        expect(spawnSync('mkfifo', [fifo]).status).toBe(0);
+        symlinkSync(fifo, join(root, 'package.json'));
+      }
+    };
+
+    for (const kind of nonRegularManifestCases) {
+      it(`skips a newer managed cache candidate whose package.json is a ${kind}`, () => {
+        const fixture = createIssue3743Fixture();
+        const configDir = join(fixture.homeRoot, '.claude');
+        const currentCache = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+        const currentRoot = join(currentCache, '9.9.10');
+        const canonicalCurrent = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.10 -->\n# Complete profile cache\n<!-- OMC:END -->\n`;
+        mkdirSync(join(currentRoot, 'docs'), { recursive: true });
+        installSetupSurface(currentRoot);
+        writeFileSync(join(currentRoot, 'docs', 'CLAUDE.md'), canonicalCurrent);
+        writeFileSync(join(currentRoot, 'package.json'), JSON.stringify({ version: '9.9.10' }));
+        buildCoordinatorFixture(currentRoot, canonicalCurrent, '9.9.10');
+        writeInstalledPlugins(fixture.homeRoot, currentRoot);
+
+        const badRoot = join(currentCache, '9.9.12');
+        const canonicalBad = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.12 -->\n# Non-regular manifest\n<!-- OMC:END -->\n`;
+        mkdirSync(join(badRoot, 'docs'), { recursive: true });
+        installSetupSurface(badRoot);
+        writeFileSync(join(badRoot, 'docs', 'CLAUDE.md'), canonicalBad);
+        buildCoordinatorFixture(badRoot, canonicalBad, '9.9.12');
+        makeNonRegularManifest(badRoot, kind);
+
+        const result = spawnSync('bash', [join(currentRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+          cwd: fixture.projectRoot,
+          env: {
+            ...process.env,
+            HOME: fixture.homeRoot,
+            CLAUDE_CONFIG_DIR: configDir,
+            OMC_SETUP_DOCTOR_ROOT: currentRoot,
+          },
+          encoding: 'utf-8',
+          timeout: 5_000,
+        });
+
+        expect(result.error).toBeUndefined();
+        expect(result.status).toBe(0);
+        const installed = readFileSync(join(configDir, 'CLAUDE.md'), 'utf-8');
+        expect(installed).toContain('9.9.10');
+        expect(installed).not.toContain('9.9.12');
+      });
+
+      it(`refuses a loaded managed root whose package.json is a ${kind}` , () => {
+        const fixture = createIssue3743Fixture();
+        const configDir = join(fixture.homeRoot, '.claude');
+        const currentCache = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+        const loadedRoot = join(currentCache, '9.9.12');
+        const canonicalLoaded = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.12 -->\n# Non-regular loaded manifest\n<!-- OMC:END -->\n`;
+        mkdirSync(join(loadedRoot, 'docs'), { recursive: true });
+        installSetupSurface(loadedRoot);
+        writeFileSync(join(loadedRoot, 'docs', 'CLAUDE.md'), canonicalLoaded);
+        buildCoordinatorFixture(loadedRoot, canonicalLoaded, '9.9.12');
+        makeNonRegularManifest(loadedRoot, kind);
+
+        mkdirSync(configDir, { recursive: true });
+        const claudeMd = join(configDir, 'CLAUDE.md');
+        const companion = join(configDir, 'CLAUDE-omc.md');
+        writeFileSync(claudeMd, 'keep me\n');
+        writeFileSync(companion, 'keep companion\n');
+
+        const result = spawnSync('bash', [join(loadedRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+          cwd: fixture.projectRoot,
+          env: {
+            ...process.env,
+            HOME: fixture.homeRoot,
+            CLAUDE_CONFIG_DIR: configDir,
+            OMC_SETUP_DOCTOR_ROOT: loadedRoot,
+          },
+          encoding: 'utf-8',
+          timeout: 5_000,
+        });
+
+        expect(result.error).toBeUndefined();
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain('Doctor plugin root has no complete OMC version');
+        expect(readFileSync(claudeMd, 'utf-8')).toBe('keep me\n');
+        expect(readFileSync(companion, 'utf-8')).toBe('keep companion\n');
+      });
+    }
+  }
+
   it('classifies a symlinked managed-cache doctor root lexically instead of by its target', () => {
     const fixture = createIssue3743Fixture();
     const configDir = join(fixture.homeRoot, '.claude');
