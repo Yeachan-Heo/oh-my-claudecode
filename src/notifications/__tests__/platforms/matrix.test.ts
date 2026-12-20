@@ -306,6 +306,9 @@ describe("matrix inbound", () => {
     let syncCalls = 0;
     const fetchImpl = fakeFetch((url) => {
       if (url.pathname === "/_matrix/client/v3/account/whoami") return jsonResponse({ user_id: BOT });
+      if (url.pathname === `/_matrix/client/v3/user/${encodeURIComponent(BOT)}/account_data/m.direct`) {
+        return jsonResponse({ errcode: "M_NOT_FOUND" }, 404);
+      }
       syncCalls++;
       if (syncCalls === 1) return jsonResponse({ errcode: "M_UNKNOWN" }, 500);
       controller.abort();
@@ -331,6 +334,9 @@ describe("matrix inbound", () => {
     const onMessage = vi.fn();
     const fetchImpl = fakeFetch((url) => {
       if (url.pathname === "/_matrix/client/v3/account/whoami") return jsonResponse({ user_id: BOT });
+      if (url.pathname === `/_matrix/client/v3/user/${encodeURIComponent(BOT)}/account_data/m.direct`) {
+        return jsonResponse({ errcode: "M_NOT_FOUND" }, 404);
+      }
       return jsonResponse({ errcode: "M_UNKNOWN_TOKEN" }, 401);
     });
     await runMatrixInbound({
@@ -343,7 +349,7 @@ describe("matrix inbound", () => {
       isApprovalTarget: () => false,
       onMessage,
     });
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
     expect(logs).toHaveLength(1);
     expect(logs[0]).toContain("401");
     expect(logs[0]).not.toContain("mt_x");
