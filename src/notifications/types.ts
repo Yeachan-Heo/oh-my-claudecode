@@ -17,7 +17,9 @@ export type NotificationEvent =
   | "ask-user-question"
   | "agent-call"
   | "approval-request"
-  | "compact-start";
+  | "compact-start"
+  | "human-ask"
+  | "cron-output";
 
 /** Supported notification platforms */
 export type NotificationPlatform =
@@ -188,6 +190,8 @@ export interface NotificationConfig {
     "agent-call"?: EventNotificationConfig;
     "approval-request"?: EventNotificationConfig;
     "compact-start"?: EventNotificationConfig;
+    "human-ask"?: EventNotificationConfig;
+    "cron-output"?: EventNotificationConfig;
   };
 }
 
@@ -248,6 +252,8 @@ export interface NotificationPayload {
   agentName?: string;
   /** Agent type for agent-call events (e.g., "oh-my-claudecode:executor") */
   agentType?: string;
+  /** Output of a scheduled cron script (for cron-output events) */
+  cronOutput?: string;
   /** Captured tmux pane content (last N lines) */
   tmuxTail?: string;
   /** Max meaningful lines to display from tmux tail */

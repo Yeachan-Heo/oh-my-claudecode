@@ -33,6 +33,8 @@ export const TOOL_CATEGORIES = {
   RESEARCH: 'research',
   SSH: 'ssh',
   IMAGE: 'image',
+  AGENT: 'agent',
+  ACP: 'acp',
   BINARY: 'binary',
   ARTIFACT: 'artifact',
 } as const;

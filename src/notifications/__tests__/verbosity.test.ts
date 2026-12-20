@@ -65,6 +65,17 @@ describe("getVerbosity", () => {
   });
 });
 
+describe("isEventAllowedByVerbosity: events that take no session tail", () => {
+  // A graph question must reach the chat at every level, or its run waits for an answer nobody was asked for;
+  // a cron output is the only message of a scripted job.
+  const levels: VerbosityLevel[] = ["minimal", "session", "agent", "verbose"];
+
+  it.each(levels)("allows human-ask and cron-output at %s", (level) => {
+    expect(isEventAllowedByVerbosity(level, "human-ask")).toBe(true);
+    expect(isEventAllowedByVerbosity(level, "cron-output")).toBe(true);
+  });
+});
+
 describe("isEventAllowedByVerbosity", () => {
   const sessionEvents: NotificationEvent[] = [
     "session-start",
