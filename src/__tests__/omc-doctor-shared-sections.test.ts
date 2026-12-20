@@ -703,6 +703,18 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // A link reference definition is not prose and its destination is not an import candidate.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '[notes]: @notes.md\n\nExample: `cat @file.md`.\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        // A rejected reference-definition line is prose and its import candidate still blocks repair.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '[notes]: invalid reference text @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // An escaped HTML-comment opener is literal prose and cannot hide a later live import.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n\nThe comment opener is \\<!--.\n\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A generic HTML tag cannot interrupt a paragraph and hide the live import in its continuation.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), 'paragraph\n<span>\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // Inline-code scanning resets at heading boundaries, so unrelated backticks cannot pair across blocks.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), 'paragraph `\n# Heading\n**Rules** @omc.md\n# Another ` heading\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // An email address is not an import candidate when another paragraph only warns about inline markup.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'me@example.com\n\nExample: `cat @notes.md`.\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });

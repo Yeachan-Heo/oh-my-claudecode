@@ -155,6 +155,8 @@ const defaultCompanion = path.resolve(configDirReal, 'CLAUDE-omc.md');
 const stripCode = (text) => {
   const lines = text.replace(/\r\n|\r/g, '\n').split('\n');
   const active = [];
+  const breakBlock = () => { if (active.length && active[active.length - 1] != '') active.push(''); };
+  const defRe = /^ {0,3}\[(?!\s*\])(?:\\.|[^[\]\\])+\]: *(?:<[^>\n]*>|[^<\s][^\s]*)(?: +(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\)))? *$/;
   let inParagraph = false;
   let inIndented = false;
   let fence = null;
@@ -190,22 +192,23 @@ const stripCode = (text) => {
         code = 0;
         continue;
       }
+      if (line[at] === '\\' && at + 1 < line.length) {
+        out += line.slice(at, at + 2);
+        at += 2;
+        continue;
+      }
       if (line.startsWith('<!--', at)) {
         comment = true;
         at += 4;
         continue;
       }
       if (line[at] === '`') {
-        let slashes = 0;
-        for (let i = at - 1; i >= 0 && line[i] === '\\'; i -= 1) slashes += 1;
-        if (slashes % 2 === 0) {
-          let end = at;
-          while (end < line.length && line[end] === '`') end += 1;
-          code = end - at;
-          out += line.slice(at, end);
-          at = end;
-          continue;
-        }
+        let end = at;
+        while (end < line.length && line[end] === '`') end += 1;
+        code = end - at;
+        out += line.slice(at, end);
+        at = end;
+        continue;
       }
       out += line[at];
       at += 1;
@@ -240,41 +243,46 @@ const stripCode = (text) => {
         inParagraph = true;
       } else if (rawIndented && !inParagraph) {
         inIndented = true;
+        breakBlock();
         continue;
       }
-      if (!inParagraph && /^ {0,3}\[(?!\s*\])(?:\\.|[^[\]\\])+\]:/.test(line)) continue;
+      if (!inParagraph && defRe.test(line)) { breakBlock(); continue; }
       const raw = line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s>])/i);
       if (raw) {
         inParagraph = false;
         rawTag = raw[1].toLowerCase();
         if (new RegExp(`</${rawTag}\\s*>`, 'i').test(line.slice(raw[0].length))) rawTag = null;
+        breakBlock();
         continue;
       }
-      const pi = line.match(/^ {0,3}<\?/);
+      const pi = !inParagraph && line.match(/^ {0,3}<\?/);
       if (pi) {
         inParagraph = false;
         rawUntil = /\?>/;
         if (/\?>/.test(line.slice(pi[0].length))) rawUntil = null;
+        breakBlock();
         continue;
       }
-      const cdata = line.match(/^ {0,3}<!\[CDATA\[/);
+      const cdata = !inParagraph && line.match(/^ {0,3}<!\[CDATA\[/);
       if (cdata) {
         inParagraph = false;
         rawUntil = /\]\]>/;
         if (/\]\]>/.test(line.slice(cdata[0].length))) rawUntil = null;
+        breakBlock();
         continue;
       }
-      const decl = line.match(/^ {0,3}<![A-Z]/);
+      const decl = !inParagraph && line.match(/^ {0,3}<![A-Z]/);
       if (decl) {
         inParagraph = false;
         rawUntil = />/;
         if (/>/.test(line.slice(decl[0].length))) rawUntil = null;
+        breakBlock();
         continue;
       }
-      if (/^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line)) { inParagraph = false; rawBlock = true; continue; }
-      if (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line)) { inParagraph = false; rawBlock = true; continue; }
+      if (/^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line)) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
+      if (!inParagraph && (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line))) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
       const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
-      if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { inParagraph = false; fence = open[1]; continue; }
+      if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { inParagraph = false; fence = open[1]; breakBlock(); continue; }
     }
     const stripped = withoutComments(line);
     const blank = /^[ \t]*$/.test(stripped);
@@ -298,37 +306,48 @@ const stripCode = (text) => {
   const stripInlineCode = (text) => {
     let out = '';
     for (let at = 0; at < text.length;) {
+      if (text[at] === '\\' && at + 1 < text.length) {
+        out += text.slice(at, at + 2);
+        at += 2;
+        continue;
+      }
       if (text[at] === '`') {
-        let slashes = 0;
-        for (let i = at - 1; i >= 0 && text[i] === '\\'; i -= 1) slashes += 1;
-        if (slashes % 2 === 0) {
-          let end = at;
-          while (end < text.length && text[end] === '`') end += 1;
-          const len = end - at;
-          let close = -1;
-          for (let i = end; i < text.length;) {
-            if (text[i] === '`') {
-              let j = i;
-              while (j < text.length && text[j] === '`') j += 1;
-              if (j - i === len) { close = j; break; }
-              i = j;
-            } else i += 1;
-          }
-          if (close >= 0) { at = close; continue; }
-          out += text.slice(at, end);
-          at = end;
-          continue;
+        let end = at;
+        while (end < text.length && text[end] === '`') end += 1;
+        const len = end - at;
+        let close = -1;
+        for (let i = end; i < text.length;) {
+          if (text[i] === '`') {
+            let j = i;
+            while (j < text.length && text[j] === '`') j += 1;
+            if (j - i === len) { close = j; break; }
+            i = j;
+          } else i += 1;
         }
+        if (close >= 0) { at = close; continue; }
+        out += text.slice(at, end);
+        at = end;
+        continue;
       }
       out += text[at];
       at += 1;
     }
     return out;
   };
-  return active.join('\n')
-    .split(/\n[ \t]*\n/)
-    .map(stripInlineCode)
-    .join('\n');
+  const blocks = [];
+  let block = [];
+  const flushBlock = () => { if (block.length) { blocks.push(block.join('\n')); block = []; } };
+  for (const line of active) {
+    if (/^[ \t]*$/.test(line)) { flushBlock(); continue; }
+    if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line)) {
+      flushBlock();
+      blocks.push(line);
+      continue;
+    }
+    block.push(line);
+  }
+  flushBlock();
+  return blocks.map(stripInlineCode).join('\n');
 };
 const queue = [{ file: path.resolve(file), depth: 0 }];
 const seen = new Set();
