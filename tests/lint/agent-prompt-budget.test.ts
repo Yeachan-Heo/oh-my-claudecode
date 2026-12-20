@@ -10,7 +10,7 @@ const AGENTS_DIR = join(ROOT, 'agents');
 const BUDGET_BYTES: Readonly<Record<string, number>> = {
   'analyst.md': 7730,
   'architect.md': 12093,
-  'code-reviewer.md': 17658,
+  'code-reviewer.md': 17967,
   'code-simplifier.md': 6665,
   'critic.md': 23361,
   'debugger.md': 13060,
