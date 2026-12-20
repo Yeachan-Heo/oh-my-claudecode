@@ -44,6 +44,7 @@ import { bashInterceptRules, denyBashCommand, interceptCoveredCommands, rewriteB
 import { openContentRules, preToolContentDecision } from './lib/content-rules.mjs';
 import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
+import { SANDBOX_TOOL_PATTERN, sandboxImportDenial, sandboxRuns } from './lib/sandbox-guard.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3412,6 +3413,28 @@ function evaluatePlanWriteGuard(toolName, data, directory, stateDir) {
   } catch { return null; }
 }
 
+// Sandbox guard (sandbox_run, sandbox_batch, always on): a python or node program that imports a module on the deny list is refused, and
+// a bash run is refused when the Bash intercept (OMC_BASH_INTERCEPT) would refuse the same command. The role profiles of a sandbox
+// bash run are in evaluateRoleBashGuard. Fail-open: an error here passes the call.
+function evaluateSandboxGuard(toolName, data, stateDir) {
+  if (!SANDBOX_TOOL_PATTERN.test(toolName)) return null;
+  const rules = bashInterceptRules().rules;
+  try {
+    for (const run of sandboxRuns(toolName, data.tool_input ?? data.toolInput)) {
+      const reason = sandboxImportDenial(run.language, run.code) ?? (run.language === 'bash' ? denyBashCommand(run.code, rules)?.reason : null);
+      if (!reason) continue;
+      appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'deny', reason: reason.slice(0, 300) });
+      return {
+        continue: true,
+        hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason },
+      };
+    }
+  } catch (error) {
+    appendGuardLogRow(data, toolName, stateDir, 'sandbox-guard', { decision: 'error', reason: String(error?.message ?? error).slice(0, 300) });
+  }
+  return null;
+}
+
 // Opt-in role Bash guard (OMC_ROLE_BASH_GUARD=shadow|deny; roles in OMC_ROLE_BASH_GUARD_ROLES, see role-bash-guard.mjs). A call of a
 // role in the map that the profile judges adds one row to role-bash-guard.jsonl: allow, would-deny (shadow) or deny (deny mode,
 // which refuses the call). Tools the profile does not judge, and calls without a listed agent_type, add no row.
@@ -3713,6 +3736,13 @@ async function main() {
       emitPreToolUseOutput(acpRunDeny, data);
       return;
     }
+    const sandboxDeny = evaluateSandboxGuard(toolName, data, stateDir);
+    if (sandboxDeny) {
+      sandboxDeny.hookSpecificOutput.permissionDecisionReason = denialReasonWithCounter('sandbox-guard', sandboxDeny.hookSpecificOutput.permissionDecisionReason, data, stateDir);
+      emitPreToolUseOutput(sandboxDeny, data);
+      return;
+    }
+
     // Opt-in shell checks (OMC_SHELL_CHECKS=1) for Bash and PowerShell commands, and for the file writers whose path field
     // shows /dev. Fail-open: any error here leaves the hook behaving as without the checks.
     if (process.env.OMC_SHELL_CHECKS === '1' && (toolName === 'Bash' || toolName === 'PowerShell' || isDevFileCall(toolName))) {

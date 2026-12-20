@@ -24,6 +24,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'agent-result': 'agent-result',
   'repo-map': 'repo-map',
   'agent': 'agent',
+  'output': 'output',
   'sqlite': 'sqlite',
   'mermaid': 'mermaid',
   'archive': 'archive',
@@ -39,6 +40,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'binary': 'binary',
   'artifact': 'artifact',
   'mem': 'mem',
+  'sandbox': 'sandbox',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -58,6 +60,7 @@ const OPT_IN_GROUPS = [
   'binary',
   'artifact',
   'mem',
+  'sandbox',
 ];
 
 function parseGroupList(value) {

@@ -707,6 +707,7 @@ Opt-in rules for `Bash` calls, default off. `OMC_BASH_INTERCEPT` is a comma-sepa
 | `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `bash-intercept.jsonl`. |
 
 Both kinds of rule read the same words as the role bash guard (`splitSimpleCommands`). A `$'...'` word is matched on its decoded value, so `$'\x63at' f.txt` is a `cat` read. A text with a `$'...'` word that does not decode is left alone, as any text the splitter cannot read is (see the role bash guard for the escapes); `producer $'x\ty' | tail -5` is not rewritten.
+The sandbox guard (always on for the `sandbox_run` and `sandbox_batch` tools, which exist only with `OMC_ENABLE_TOOLS=sandbox`) refuses a python or node program that imports a module on its deny list (`subprocess`, `socket`, `ctypes`, `pty`, `multiprocessing`, `shutil` for python; `child_process`, `cluster`, `worker_threads`, `net`, `dgram`, `tls` for node). The check reads the program text only, so it is a best-effort check and not a sandbox boundary. A bash run is judged by the Bash intercept rules above and by the role profile of the calling agent, as the same command would be. Each refusal writes one row with point `sandbox-guard` to the guard log.
 
 Refusing rules stop the call with a reason that names the tool to use instead:
 
@@ -986,6 +987,7 @@ Set `OMC_COMPRESS_OUTPUT` to `1` to have the PostToolUse hook cut a long tool re
 |----------|---------|-------------|
 | `OMC_COMPRESS_OUTPUT` | (unset, off) | `1` replaces the cut results as described above; `shadow` only writes the savings log. Any other value leaves the results unchanged. |
 | `OMC_COMPRESS_TOOLS` | (unset) | Comma-separated tool names cut in addition to the default tools (`mcp__` tools only by this list). |
+| `OMC_OUTPUT_INDEX` | (unset, off) | `1` indexes the original of each cut result in the `output` index (7 days) and names its `sha` in the marker as `output_fetch {sha: <sha12>}`; the tools `output_search` and `output_fetch` read it (see [Output Index](TOOLS.md#output-index)). A JSON result is indexed, but its marker names no sha. |
 
 ### Read skeleton (`read-budget-preflight.mjs`)
 
