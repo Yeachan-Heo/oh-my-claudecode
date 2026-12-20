@@ -177,6 +177,20 @@ describe('document_read on docx files', () => {
     expect(result.text).toContain('| a | b |\n| --- | --- |\n| c | d |');
   });
 
+  it('pages a long docx table by row, so that the last row is reachable with an offset', async () => {
+    const rows = [['name', 'note'], ...Array.from({ length: 300 }, (_, index) => [`row-${index + 1}`, 'x'.repeat(400)])];
+    const path = writeFile(
+      'long-table.docx',
+      buildZip([{ name: 'word/document.xml', data: docxDocument(docxTable(rows)) }]),
+    );
+    const first = await readTool(path);
+    expect(first.isError).toBe(false);
+    expect(first.text).toContain('next_offset: ');
+    const last = await readTool(path, { offset: 300, limit: 1 });
+    expect(last.isError).toBe(false);
+    expect(last.text).toContain('| row-300 |');
+  });
+
   it('refuses a .docx file that has no word/document.xml part', async () => {
     const path = writeFile(
       'not-word.docx',

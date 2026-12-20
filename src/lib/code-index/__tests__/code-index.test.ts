@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, appendFileSync, symlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -9,6 +9,7 @@ import { enclosingAt, lexicalSearch, searchCode } from '../graph.js';
 import { calleesOf, callersOf, diagramOf, historyOf, impactOf, testGate, testsFor } from '../edges.js';
 import { pointerBlock, POINTER_HEADER, promptQuery, codePointersEnabled, codePointersAgentsEnabled } from '../pointers.js';
 import { parseFileBatch } from '../parse.js';
+import { listCodeFiles } from '../files.js';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'Fixture',
@@ -113,6 +114,17 @@ describe('index contents', () => {
     await refreshCodeIndex(root);
     expect(lexicalSearch(db, 'retry delay', { limit: 10, defsOnly: true }).map((hit) => hit.name)).toContain('retryDelay');
   });
+
+  it('does not list a symlink that points outside the repository, and keeps a symlink inside it', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'omc-code-index-outside-'));
+    roots.push(outside);
+    writeFileSync(join(outside, 'secret.txt'), 'outside secret marker\n');
+    symlinkSync(join(outside, 'secret.txt'), join(root, 'docs-notes.txt'));
+    symlinkSync('retry.ts', join(root, 'uploads/alias.ts'));
+    const listed = listCodeFiles(root).map((file) => file.path);
+    expect(listed).not.toContain('docs-notes.txt');
+    expect(listed).toContain('uploads/alias.ts');
+  });
 });
 
 describe('code_search and code_enclosing', () => {
@@ -162,6 +174,24 @@ describe('graph', () => {
 
   it('history lists both commits that changed the definition', () => {
     expect(historyOf(root, db, 'retryUpload').data.commits).toHaveLength(2);
+  });
+
+  it('history follows an indented method by the lines the index holds for it', async () => {
+    write(root, 'uploads/repo.ts', 'export class Repo {\n  save(): void {\n    return;\n  }\n}\n');
+    git(root, ['add', '-A']);
+    git(root, ['commit', '-q', '-m', 'add repo']);
+    await refreshCodeIndex(root);
+    expect(historyOf(root, db, 'save').data.commits).toHaveLength(1);
+  });
+
+  it('history of a short name follows its own definition, not an earlier name that contains it', async () => {
+    write(root, 'uploads/cache.ts', 'export function reloadAll(): number {\n  return 1;\n}\n\nexport function load(): number {\n  return 2;\n}\n');
+    git(root, ['add', '-A']);
+    git(root, ['commit', '-q', '-m', 'add cache']);
+    write(root, 'uploads/cache.ts', 'export function reloadAll(): number {\n  return 3;\n}\n\nexport function load(): number {\n  return 2;\n}\n');
+    git(root, ['commit', '-q', '-am', 'change reloadAll only']);
+    await refreshCodeIndex(root);
+    expect(historyOf(root, db, 'load').data.commits).toHaveLength(1);
   });
 
   it('diagram is Mermaid source with the symbol as a node', () => {
