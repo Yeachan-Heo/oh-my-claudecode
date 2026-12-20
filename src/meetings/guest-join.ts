@@ -66,8 +66,11 @@ export interface GuestJoinOptions {
 
 const JOIN_CONFIRM_TIMEOUT_MS = 20_000;
 const JOIN_POLL_MS = 500;
-/** Polls in a row with the join button gone and no admission or blocking state before the join counts as done. */
-const JOIN_SETTLE_POLLS = 4;
+/**
+ * Polls in a row with the join button gone and no admission or blocking state before the join counts as done. About six
+ * seconds at JOIN_POLL_MS, so a lobby that shows a few seconds after the click is still read.
+ */
+const JOIN_SETTLE_POLLS = 12;
 
 /** A state before the form that the person must handle, or null when the form can be filled. */
 async function blockingState(driver: PageDriver, selectors: GuestSelectors): Promise<ManualAction | null> {
