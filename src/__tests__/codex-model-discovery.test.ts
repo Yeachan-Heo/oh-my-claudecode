@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { codexModelListed, discoverCodexModels } from '../lib/codex-model-discovery.js';
 
 // Fake `codex app-server`: one JSON object per line on stdin and stdout. It refuses every method before `initialize`.
-// STUB_MODE: list (two pages), unauthorized (model/list fails), logged-out (account is null), silent (never answers).
+// STUB_MODE: list (two pages), unauthorized (model/list fails), logged-out (account is null), silent (never answers),
+// custom-provider (account is null and requiresOpenaiAuth is false, so no OpenAI login is needed).
 const STUB = `#!${process.execPath}
 const fs = require('node:fs');
 const log = (line) => fs.appendFileSync(process.env.STUB_LOG, line + '\\n');
@@ -38,7 +39,8 @@ function handle(message) {
   }
   if (!initialized) return fail(message.id, 'Not initialized');
   if (message.method === 'account/read') {
-    send({ id: message.id, result: { account: mode === 'logged-out' ? null : { type: 'apiKey' }, requiresOpenaiAuth: true } });
+    const custom = mode === 'custom-provider';
+    send({ id: message.id, result: { account: mode === 'logged-out' || custom ? null : { type: 'apiKey' }, requiresOpenaiAuth: !custom } });
     return;
   }
   if (message.method === 'model/list') {
@@ -107,6 +109,14 @@ describe.skipIf(isWindows)('codex model discovery', () => {
     const result = await discoverCodexModels();
 
     expect(result).toMatchObject({ models: [], reason: 'unauthorized' });
+  });
+
+  it('lists the models when the account is null but the provider does not require OpenAI auth', async () => {
+    process.env.STUB_MODE = 'custom-provider';
+
+    const result = await discoverCodexModels();
+
+    expect(result).toEqual({ models: [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }], entitlement: 'unverified' });
   });
 
   it('stops at the timeout, reports reason timeout, and leaves no app-server process behind', async () => {
