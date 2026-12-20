@@ -201,14 +201,37 @@ describe('quota snapshot sources', () => {
     expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env: { OMC_QUOTA_HORIZON: '1' } })?.text).toContain('Quota: critical | week 96%');
   });
 
-  it('lets a fresh usage cache with both percentages win over a HUD reading that has only the week percentage', () => {
+  it('takes the five-hour figure of a fresh usage cache over a HUD reading that has only the week percentage, and keeps the higher week', () => {
     const dir = join(omcRoot, 'state', 'sessions', 's1');
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'hud-stdin-cache.json'), JSON.stringify({ rate_limits: { seven_day: { used_percentage: 40 } } }));
     writeUsageCache(95, 12, new Date(Date.now() + 42 * MINUTE).toISOString(), Date.now());
     const snap = readUsageSnapshot({ omcRoot, sessionId: 's1' });
-    expect(snap?.source).toBe('usage');
+    expect(snap?.source).toBe('hud');
     expect(snap?.fiveHourPct).toBe(95);
+    expect(snap?.weekPct).toBe(40);
+    expect(currentHorizon({ omcRoot, sessionId: 's1' })?.posture).toBe('critical');
+  });
+
+  it('keeps a critical week from a HUD reading that has only the week percentage beside a calm fresh usage cache', () => {
+    const dir = join(omcRoot, 'state', 'sessions', 's1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'hud-stdin-cache.json'), JSON.stringify({ rate_limits: { seven_day: { used_percentage: 96 } } }));
+    writeUsageCache(10, 12, new Date(Date.now() + 42 * MINUTE).toISOString(), Date.now());
+    const snap = readUsageSnapshot({ omcRoot, sessionId: 's1' });
+    expect(snap?.fiveHourPct).toBe(10);
+    expect(snap?.weekPct).toBe(96);
+    expect(currentHorizon({ omcRoot, sessionId: 's1' })?.posture).toBe('critical');
+  });
+
+  it('keeps the week of a fresher HUD reading when an older usage cache holds a lower week', () => {
+    const dir = join(omcRoot, 'state', 'sessions', 's1');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'hud-stdin-cache.json'), JSON.stringify({ rate_limits: { seven_day: { used_percentage: 95 } } }));
+    writeUsageCache(10, 60, new Date(Date.now() + 42 * MINUTE).toISOString(), Date.now() - 14 * MINUTE);
+    const snap = readUsageSnapshot({ omcRoot, sessionId: 's1' });
+    expect(snap?.fiveHourPct).toBe(10);
+    expect(snap?.weekPct).toBe(95);
     expect(currentHorizon({ omcRoot, sessionId: 's1' })?.posture).toBe('critical');
   });
 

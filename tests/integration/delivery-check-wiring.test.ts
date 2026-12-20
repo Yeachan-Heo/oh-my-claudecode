@@ -163,8 +163,12 @@ describe('deliveryTargets', () => {
     },
   );
 
-  it.each(['git --work-tree=/other/repo push origin main', 'git --work-tree /other/repo push origin main'])(
-    'keeps the directory of the shell for %s: --work-tree does not change the repository that is pushed',
+  it.each([
+    'git --work-tree=/other/repo push origin main',
+    'git --work-tree /other/repo push origin main',
+    'git -c core.worktree=/other/repo push origin main',
+  ])(
+    'keeps the directory of the shell for %s: --work-tree or core.worktree does not change the repository that is pushed',
     (command) => {
       expect(deliveryTargets(command, '/here')).toEqual([{ stage: 'push', dir: '/here', targetUncertain: false }]);
     },
