@@ -74,4 +74,23 @@ describe('report_stuck notification gate', () => {
     await report();
     expect(mockDispatch).not.toHaveBeenCalled();
   });
+
+  it('still sends one message without OMC_SESSION_ID, naming the session unknown', async () => {
+    delete process.env.OMC_SESSION_ID;
+    mockGetNotificationConfig.mockReturnValue({ ...discordOn, events: { 'agent-stuck': { enabled: true } } });
+    await report();
+    expect(mockDispatch).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(mockDispatch.mock.calls[0])).toContain('unknown');
+    expect(JSON.stringify(mockDispatch.mock.calls[0])).toContain('looping');
+  });
+
+  it('sends at most one message per session and category, and a new category is sent', async () => {
+    mockGetNotificationConfig.mockReturnValue({ ...discordOn, events: { 'agent-stuck': { enabled: true } } });
+    const { stuckReportTool } = await import('../../tools/stuck-tools.js');
+    await stuckReportTool.handler({ category: 'looping', detail: 'first' });
+    await stuckReportTool.handler({ category: 'looping', detail: 'second' });
+    expect(mockDispatch).toHaveBeenCalledTimes(1);
+    await stuckReportTool.handler({ category: 'task_failure', detail: 'third' });
+    expect(mockDispatch).toHaveBeenCalledTimes(2);
+  });
 });

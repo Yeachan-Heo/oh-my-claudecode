@@ -74,6 +74,9 @@ describe('report_stuck handler', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0].category).toBe('looping');
     expect(rows[0].detail).toBe('no id');
+    // The fallback row names the process that started the server, so two sessions in one project can be told apart.
+    expect(rows[0].ppid).toBe(process.ppid);
+    expect(existsSync(getSessionStateDir('s1'))).toBe(false);
   });
 });
 
