@@ -650,6 +650,7 @@ def unreadable_entry(entry):
 
 
 WINDOWS_DRIVE = re.compile(r'(?:^|(?<=:))(?:[\\/]{2}[?.][\\/])?[A-Za-z]:(?=[/\\$]|$)')   # a drive at the start of a piece or of a PATH entry (after a colon), with the extended-length and device prefixes; the colon of a drive is followed by a separator, a parameter or the end
+DRIVE_RELATIVE = re.compile(r'(?:[\\/]{2}[?.][\\/])?([A-Za-z]):(?![\\/])(.+)', re.DOTALL)   # `C:audit`, `C:sub/audit`, `C:..\\audit`: a path relative to the working directory of that drive, which only the session has
 
 
 STREAM_PARAMETER = re.compile(r'\$(?:\w+|\{[^{}]*\})')
@@ -809,9 +810,9 @@ def session_dependent(piece, runs, program, directories, named, moved, shell_kno
     if '$' in path:
         return False
     if os.name == 'nt':
-        drive_relative = re.fullmatch(r'(?:[\\/]{2}[?.][\\/])?[A-Za-z]:(?![\\/])(.+)', path, re.DOTALL)   # `C:audit`, `C:sub/audit`, `C:` then `..` and a name: a path relative to the working directory of that drive, which only the session has
+        drive_relative = DRIVE_RELATIVE.fullmatch(path)
         if drive_relative:
-            parts = [p for p in re.split(r'[\\/]+', drive_relative.group(1)) if p not in ('', '.')]
+            parts = [p for p in re.split(r'[\\/]+', drive_relative.group(2)) if p not in ('', '.')]
             while parts and parts[0] == '..':
                 parts.pop(0)
             if parts:
@@ -1705,15 +1706,15 @@ def entry_roles(command):
 
 
 def literal_parameter_variants(piece, assigned):
-    """Parameter values that Windows literal recovery can fill in: only the plain forms `$NAME` and `${NAME}` whose
-    value is already known (the settings env, the process env, or an assignment before the word). A default or
-    trimming operator, or a name only the session can give, is left to the unread refusal of the scan."""
+    """Parameter values that Windows literal recovery can fill in: every supported expansion whose names are already known (the settings
+    env, the process env, or an assignment before the word). A name only the session can give, or an unmodeled form, is left to the
+    unread refusal of the scan."""
     matches = list(PARAMETER.finditer(piece))
     if not matches:
         return [piece]
     for m in matches:
-        name = m.group(1) or m.group(2)
-        if m.group(3) is not None or m.group(5) is not None or not (name in assigned or name in os.environ):
+        name = m.group(1) or m.group(2) or m.group(5)
+        if not (name in assigned or name in os.environ):
             return [piece]
     try:
         return parameter_variants(piece, assigned)
@@ -1721,11 +1722,14 @@ def literal_parameter_variants(piece, assigned):
         return [piece]
 
 
-def windows_literal_entries(command, env, recovered, search=(), cwd=()):
-    """Keep literal candidates outside the word that interrupted the scan, with bounded brace expansion of the literal pieces. `cwd`: the
-    directories that a cd of the command names, where a bare word or a relative path is looked up as a file too (an operand of a program,
-    `python audit.py` or `python ./audit.py` after `cd DIR`)."""
+def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=()):
+    """Keep literal candidates outside the word that interrupted the scan, with bounded brace expansion of the literal pieces and
+    normalization of `~` and known variables as word_files does. `cwd`: the directories that a cd of the command names, where a bare
+    word or a relative path is looked up as a file too (an operand of a program, `python audit.py` or `python ./audit.py` after
+    `cd DIR`, and a drive-relative `C:audit.py` against the cwd of its drive). Tokens in `exclude` (the generated words of an entry) are
+    not recovered as programs of another hook."""
     tokens = []
+    excluded = set(exclude)
 
     def collect(text, depth):
         if len(tokens) >= MAX_COMMAND_WORDS:
@@ -1740,6 +1744,8 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=()):
         for token in found or []:
             if len(tokens) >= MAX_COMMAND_WORDS:
                 return
+            if token in excluded or token.strip('\'"') in excluded:
+                continue
             tokens.append(token)
             if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
                 collect(token, depth + 1)
@@ -1803,8 +1809,12 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=()):
         except (OSError, ValueError):
             pass
 
+    def path_forms(word):
+        expanded = os.path.expanduser(os.path.expandvars(word))
+        return dict.fromkeys((msys_drive(expanded), expanded, msys_drive(word), word))
+
     for word in words:
-        for path in dict.fromkeys((msys_drive(word), word)):
+        for path in path_forms(word):
             if not os.path.isabs(path):
                 continue
             for candidate in glob_paths(path):
@@ -1818,11 +1828,21 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=()):
     for word in words:
         if not word or is_operator(word):
             continue
-        for path in dict.fromkeys((msys_drive(word), word)):
-            if not path or os.path.isabs(path) or path[:1] in ('/', '\\') or path.startswith('-') or ':' in path or not os.path.dirname(path) or is_operator(path):
+        for path in path_forms(word):
+            if not path or is_operator(path):
                 continue
-            for directory in cwd_dirs:
-                joined = os.path.join(directory, path)
+            drive_relative = DRIVE_RELATIVE.fullmatch(path) if os.name == 'nt' else None
+            if drive_relative:
+                drive = drive_relative.group(1).lower() + ':'
+                directories = [d for d in cwd_dirs if os.path.splitdrive(d)[0].lower().endswith(drive)]
+                relative = drive_relative.group(2)
+            else:
+                if os.path.isabs(path) or path[:1] in ('/', '\\') or path.startswith('-') or ':' in path or not os.path.dirname(path):
+                    continue
+                directories = cwd_dirs
+                relative = path
+            for directory in directories:
+                joined = os.path.join(directory, relative)
                 for base in dict.fromkeys((os.path.normpath(joined), joined)):
                     for candidate in glob_paths(base):
                         if candidate in recovered:
@@ -1882,6 +1902,7 @@ def registered_runtime_files():
         settings_env = hook_env(data.get('env'))   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
         SCANNED[0] = True   # the document was read and has the shape of a settings file: what the scan below finds is what it holds
         generated = [t for t in command_tokens(ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())) if not is_operator(t)]
+        generated_set = set(generated)
         own_text = lambda command: ' '.join(w for w in re.findall(r'\S+', command) if w.strip('\'"') not in generated)   # the entry without the words the guard generates: its own paths name no file that the session may run
         if entries:
             found += [('registered hook', BUNDLED_HOOK), ('registered interpreter', sys.executable)]
@@ -1898,9 +1919,13 @@ def registered_runtime_files():
                 except UnknownProgram as e:
                     words = []
                     found += unknown_entries(f'{e}: {handler["command"][:60]}', e)
+                    if os.name == 'nt':
+                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), e.search, e.cwd, generated_set)]
                 except ScanIncomplete as e:
                     words = []
                     found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
+                    if os.name == 'nt':
+                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), cwd=e.cwd, exclude=generated_set)]
                 found += [(ENTRY_FILE, t) for t in words]
                 if marked and id(handler) not in recorded_handlers:   # also where the command is not read to its end: its hook, interpreter and log stay protected
                     recorded_handlers.add(id(handler))
