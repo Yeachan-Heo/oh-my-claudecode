@@ -59,4 +59,35 @@ describe('GIF decoder', () => {
     );
     expect(() => decodeGif(bytes.subarray(0, bytes.length - 6))).toThrow(/truncated/);
   });
+
+  it('refuses a logical screen over 1024 pixels on a side before it allocates the canvas', () => {
+    const screenOnly = Buffer.from([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+      0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, // screen 65535x65535, no global table
+      0x3b,
+    ]);
+    expect(() => decodeGif(screenOnly)).toThrow('1024 pixels on a side');
+  });
+
+  it('refuses a 17th frame while it decodes, before the other frames are kept', () => {
+    const tiny = { width: 1, height: 1, data: new Uint8Array([9, 9, 9, 255]) };
+    const bytes = encodeGif(
+      Array.from({ length: 17 }, () => ({ image: tiny, delayMs: 100 })),
+      0,
+    );
+    expect(() => decodeGif(bytes)).toThrow('2-16 frames');
+  });
+
+  it('refuses a frame over 1024 pixels on a side before it allocates the frame', () => {
+    // A 1x1 screen with a frame descriptor 1025 pixels wide and no image data after it.
+    const wideFrame = Buffer.from([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+      0x01, 0x00, 0x01, 0x00, 0xf0, 0x00, 0x00, // screen 1x1, global table of 2 entries
+      0xff, 0x00, 0x00, 0x00, 0xff, 0x00, // red, green
+      0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, // descriptor at (0,0), 1025x1, no local table
+      0x02, 0x00, // min code size 2, no data
+      0x3b,
+    ]);
+    expect(() => decodeGif(wideFrame)).toThrow('1024 pixels on a side');
+  });
 });
