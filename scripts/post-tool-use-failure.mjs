@@ -556,7 +556,7 @@ async function main() {
 
     // The series that ends here (final state) marks its call as stopped when the loop guard runs in stop mode
     // (OMC_LOOP_GUARD=stop, lib/loop-guard.mjs): the same call is refused by PreToolUse. Fail-open.
-    if (steeringText && seriesFlags.end) {
+    if (steeringText && seriesFlags.end && String(process.env.OMC_LOOP_GUARD ?? '').trim() === 'stop') {
       try {
         await (await import('./lib/loop-guard.mjs')).markLoopGuardStopped(data, directory);
       } catch { /* the guard never changes the failure output */ }

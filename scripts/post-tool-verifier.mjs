@@ -1215,6 +1215,9 @@ function listReplyOutput(text) {
 // The repeat and cycle warnings of tool-loop-warning.mjs, on with OMC_JEV_LOOP_WARNING=1 or OMC_LOOP_GUARD=warn|stop. Fail-open.
 async function loopWarningText(data) {
   try {
+    // The module is loaded only when one of its switches is set, so the default path pays nothing.
+    const env = process.env;
+    if (!env.OMC_JEV_LOOP_WARNING && !['warn', 'stop'].includes(String(env.OMC_LOOP_GUARD ?? '').trim())) return '';
     const hook = await import('./tool-loop-warning.mjs');
     const config = hook.loopWarningConfig();
     if (!config.enabled) return '';
