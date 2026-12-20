@@ -76,6 +76,10 @@ const BLOCKED: string[] = [
   "xargs -I{} chmod 666 {} <<'EOF'\n/dev/null\nEOF", 'xargs rm <<< "/dev/null"', `xargs rm <<< '"/dev/null"'`, 'xargs rm <<< "a /dev/null"', 'cd /dev && xargs rm <<< null',
   // xargs removes the quotes and backslashes of its input inside a word, so a path split by them is one path under /dev
   `xargs rm <<< '/de"v"/null'`, `xargs rm <<< '/de\\v/null'`, `xargs rm <<< "'/de'v/null"`,
+  // inside double quotes a backslash is an ordinary character for xargs, so the quote closes before the blank and /dev/null is a word of its own
+  `xargs rm <<< '"x\\" /dev/null'`,
+  // an unquoted here-document delimiter, <<- with a tab, and -d or -0 (the delimiter changes, the input is read with the same quote rules)
+  "xargs rm <<EOF\n/dev/null\nEOF", "xargs rm <<-EOF\n\t/dev/null\nEOF", `xargs -d '\\n' rm <<< /dev/null`, 'xargs -0 rm <<< /dev/null',
   'ls /dev | xargs rm -rf', 'find /dev -name x | xargs sed -i s/a/b/',
   // long options of the wrappers with their value in the next argument, env -S, more than ten wrappers, coproc
   'sudo --user root rm /dev/null', 'sudo --chdir /tmp rm /dev/null', 'env --unset X rm /dev/null', 'env --chdir /tmp rm /dev/null', "env -S 'rm -f /dev/null'", 'env --split-string="rm /dev/null"', "env -S'rm /dev/null'",
@@ -259,6 +263,8 @@ const ALLOWED: string[] = [
   'bash script.sh', "bash -c 'echo hi > /dev/null'", 'sudo ls /dev', 'sudo -u root ls /dev', "bash <<'EOF'\necho hi > /dev/null\nEOF",
   // a here-string or a here-document to xargs that names no path under /dev, a scratch path, or a command that only reads it
   'xargs rm <<< /tmp/x', 'xargs rm <<< /dev/shm/x', 'xargs cat <<< /dev/null', 'xargs echo <<< /dev/null', "xargs rm <<'EOF'\nx\nEOF", 'xargs -I{} cp {} ./e <<< /dev/null',
+  // a word that only looks like /dev after the split: a relative path, or a quoted word whose blank stays inside it
+  'xargs rm <<< "x/dev/null"', `xargs rm <<< '"x /dev/null"'`,
   // xargs -I puts the path in the place of the replace string, and the file after a find test such as -newer is only compared with
   'echo /dev/null | xargs -I{} cp {} ./empty', 'ls /dev/disk/by-id/* | xargs -I{} ln -s {} ./links/', "find . -newer /dev/null -name '*.tmp' | xargs rm -f", 'find . -samefile /dev/null | xargs rm', 'find . -newerBt /dev/null | xargs rm',
   'echo /dev/null | xargs -i cp {} ./e', 'echo /dev/null | xargs --replace=@ cp @ ./e', 'echo /dev/null | xargs -I @ cp @ ./e',
