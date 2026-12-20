@@ -8,6 +8,7 @@ import { resolveOmcPath } from '../../../lib/worktree-paths.js';
 import { readUnifiedMcpRegistry } from '../../../installer/mcp-registry.js';
 import { applyMigrationPlan, rollbackMigration } from '../apply.js';
 import { buildMigrationPlan } from '../plan.js';
+import type { MigrationPlan } from '../types.js';
 
 // Makes only the manifest write fail on request: the manifest and the backups share one directory, so a filesystem blocker
 // would hit the backups first.
@@ -269,5 +270,55 @@ describe('config migration apply and rollback', () => {
     expect(readJson(mcpPath).mcpServers.remote).toBeUndefined();
     expect(written.map(item => item.name)).not.toContain('remote');
     expect(skipped).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'remote', action: 'conflict' })]));
+  });
+
+  it('plans a server named constructor as a new server, not as a conflict with Object.prototype', () => {
+    writeFileSync(join(codexDir, 'config.toml'), ['[mcp_servers.constructor]', 'command = "ctor-bin"', ''].join('\n'));
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+
+    expect(plan.items).toContainEqual(expect.objectContaining({ kind: 'mcp', name: 'constructor', action: 'add' }));
+  });
+
+  it('applies and rolls back a server named constructor without reading Object.prototype', () => {
+    writeFileSync(join(codexDir, 'config.toml'), ['[mcp_servers.constructor]', 'command = "ctor-bin"', ''].join('\n'));
+    const before = readFileSync(mcpPath, 'utf-8');
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+
+    const { id } = applyMigrationPlan(plan, { overwrite: true });
+    expect(readJson(mcpPath).mcpServers.constructor).toEqual({ command: 'ctor-bin' });
+
+    const rollback = rollbackMigration(id, projectDir);
+    expect(rollback.refused).toEqual([]);
+    expect(readFileSync(mcpPath, 'utf-8')).toBe(before);
+  });
+
+  it('writes a server named __proto__ as an own key of .mcp.json instead of setting the prototype', () => {
+    const plan: MigrationPlan = {
+      from: 'codex',
+      scope: 'project',
+      projectRoot: projectDir,
+      sideEffects: [],
+      items: [{ kind: 'mcp', action: 'add', origin: 'codex', scope: 'project', name: '__proto__', source: 'codex', entry: { command: 'proto-bin' } }],
+    };
+
+    applyMigrationPlan(plan, { overwrite: false });
+
+    expect(Object.keys(readJson(mcpPath).mcpServers)).toContain('__proto__');
+  });
+
+  it('keeps the .mcp.json record when a rollback fails on that file, so a retry restores the file', () => {
+    const before = readFileSync(mcpPath, 'utf-8');
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+    const { id, manifestPath } = applyMigrationPlan(plan, { overwrite: false });
+    const applied = readFileSync(mcpPath, 'utf-8');
+    writeFileSync(mcpPath, '{ not json');
+
+    expect(() => rollbackMigration(id, projectDir)).toThrow();
+    expect(readJson(manifestPath).files.map((file: { kind: string }) => file.kind)).toEqual(['mcp-config']);
+
+    writeFileSync(mcpPath, applied);
+    rollbackMigration(id, projectDir);
+
+    expect(readFileSync(mcpPath, 'utf-8')).toBe(before);
   });
 });
