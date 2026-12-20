@@ -35,6 +35,7 @@ export const TOOL_CATEGORIES = {
   AGENT: 'agent',
   ACP: 'acp',
   BINARY: 'binary',
+  MEMORY_DIRECTIVES: 'memory-directives',
   ARTIFACT: 'artifact',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
