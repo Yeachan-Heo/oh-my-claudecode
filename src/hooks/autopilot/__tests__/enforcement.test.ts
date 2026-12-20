@@ -56,7 +56,8 @@ describe("autopilot enforcement regressions", () => {
 
     const state = readAutopilotState(testDir, sessionId);
     expect(state).not.toBeNull();
-    expect(state!.iteration).toBe(1);
+    // initAutopilot starts the overall iteration at 1; one check increments it to 2.
+    expect(state!.iteration).toBe(2);
     expect(readPipelineTracking(state!)!.stages[0].iterations).toBe(1);
   });
 
