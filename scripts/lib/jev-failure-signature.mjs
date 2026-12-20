@@ -33,10 +33,12 @@ const commandText = (toolInput) => {
   return toolInput && typeof toolInput === 'object' && typeof toolInput.command === 'string' ? toolInput.command : '';
 };
 
-// Collapse runs of whitespace the shell ignores (outside quotes and not escaped by a backslash),
-// while keeping quoted or escaped whitespace verbatim, so `grep -F 'foo  bar' file` and
-// `grep -F 'foo bar' file` stay different commands.
-const collapseShellWhitespace = (command) => {
+// Collapse runs of whitespace the shell ignores (outside quotes and not escaped by the shell's
+// escape character: backslash for Bash, backtick for PowerShell), while keeping quoted or escaped
+// whitespace verbatim, so `grep -F 'foo  bar' file` and `grep -F 'foo bar' file` stay different
+// commands.
+const collapseShellWhitespace = (command, shell = 'Bash') => {
+  const escapeChar = shell === 'PowerShell' ? '`' : '\\';
   const stack = [{ quote: 'none', paren: false }]; // `$(` opens a plain shell context until `)`
   let out = '';
   let pendingSpace = false;
@@ -54,7 +56,7 @@ const collapseShellWhitespace = (command) => {
       if (ch === "'") stack.pop();
       continue;
     }
-    if (ch === '\\') {
+    if (ch === escapeChar) {
       const next = command[i + 1];
       if (next === '\n' || (next === '\r' && command[i + 2] === '\n')) { // line continuation
         i += next === '\r' ? 2 : 1;
@@ -89,6 +91,7 @@ const collapseShellWhitespace = (command) => {
       i++;
     } else if (ch === ')' && top.paren) {
       stack.pop();
+      pendingSpace = false; // trailing whitespace of the substitution is insignificant
       out += ch;
     } else if (/\s/.test(ch)) {
       pendingSpace = out.length > 0;
@@ -103,7 +106,7 @@ const collapseShellWhitespace = (command) => {
 // The whole command with insignificant whitespace collapsed: `cd x && grep a` and `grep b`
 // differ, and so do two `python -m` or `bash -c` calls to different tools. Quoted and escaped
 // whitespace is significant and stays as written. Only its hash reaches the state file.
-const commandHash = (toolInput) => hash16(collapseShellWhitespace(commandText(toolInput)));
+const commandHash = (toolName, toolInput) => hash16(collapseShellWhitespace(commandText(toolInput), toolName));
 
 // Positive-integer threshold override from the environment, or the default.
 function thresholdFromEnv(value, fallback) {
@@ -186,7 +189,7 @@ export function errorSeriesKey(toolName, toolInput, error) {
   const key = pathHash
     ? `mut|${toolName}|${pathHash}` // the path replaces the signature for a mutating command
     : shellExit
-      ? `${toolName}|${hash}|${commandHash(toolInput)}`
+      ? `${toolName}|${hash}|${commandHash(toolName, toolInput)}`
       : `${toolName}|${hash}`;
   return { signature, hash, path, pathHash, key };
 }

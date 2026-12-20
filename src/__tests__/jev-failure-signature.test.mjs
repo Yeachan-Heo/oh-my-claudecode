@@ -137,6 +137,33 @@ describe('errorSeriesKey', () => {
     expect(exit("grep   -F  'foo  bar'   file")).toBe(exit("grep -F 'foo  bar' file"));
     // A command substitution inside double quotes parses its own quoting.
     expect(exit('echo "$(grep -F "foo  bar" file)"')).not.toBe(exit('echo "$(grep -F "foo bar" file)"'));
+    // Trailing whitespace before the closing parenthesis of a substitution is insignificant.
+    expect(exit('test -f "$(pwd )"/missing')).toBe(exit('test -f "$(pwd)"/missing'));
+    expect(exit('test -f "$(pwd\t)"/missing')).toBe(exit('test -f "$(pwd)"/missing'));
+  });
+
+  it('normalizes backslash-newline continuations in Bash commands', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit('grep foo \\\nbar file')).toBe(exit('grep foo bar file'));
+    expect(exit('grep foo \\\r\nbar file')).toBe(exit('grep foo bar file'));
+    expect(exit('echo "foo \\\nbar"')).toBe(exit('echo "foo bar"'));
+    // A backslash not followed by a line break still escapes the next character.
+    expect(exit('echo \\ foo')).not.toBe(exit('echo foo'));
+  });
+
+  it('keys PowerShell commands by the command with PowerShell escaping', () => {
+    const exit = (command) => errorSeriesKey('PowerShell', { command }, 'Exit code 1').key;
+    const listing = exit('Get-ChildItem   C:\\repo');
+    expect(listing).toMatch(/^PowerShell\|[0-9a-f]{16}\|[0-9a-f]{16}$/);
+    expect(exit('Get-ChildItem C:\\repo')).toBe(listing);
+    expect(exit('Get-Content README.md')).not.toBe(listing);
+    // PowerShell continues a line with a backtick, not a backslash.
+    expect(exit('Get-ChildItem `\nC:\\repo')).toBe(exit('Get-ChildItem C:\\repo'));
+    expect(exit('Get-ChildItem `\r\nC:\\repo')).toBe(exit('Get-ChildItem C:\\repo'));
+    // PowerShell escapes whitespace with a backtick; a backslash is a literal path character.
+    expect(exit('Write-Output foo` bar')).not.toBe(exit('Write-Output foo bar'));
+    expect(exit('Write-Output foo`  bar')).not.toBe(exit('Write-Output foo` bar'));
+    expect(exit('Get-Item dir\\ sub')).toBe(exit('Get-Item dir\\  sub'));
   });
 
   it('keys a non-bare Exit code failure by the command too, so a shared banner does not join commands', () => {
