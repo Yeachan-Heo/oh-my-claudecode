@@ -1,10 +1,10 @@
 /* global process */
 // Result validator of provider tasks: pure evaluation, all data in memory.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const require = createRequire(import.meta.url);
 const { STATUSES, CAUSES, evaluateResult, evaluateMissingTask } = require('../../../scripts/provider/lib/task-result.cjs');
@@ -277,7 +277,15 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
     assert.equal(clean.status, 'success', js(clean));
   });
 
-  it('a finished success whose Summary opens with an announcement stays success (the Summary value is not judged for announcements)', () => {
+  it('a Summary that only announces work is not success (no completion statement in the Summary)', () => {
+    for (const summary of ['Summary: I will continue with the remaining files shortly.', 'Summary: I will do the rest in a follow-up.']) {
+      const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', summary) } });
+      assert.equal(w.status, 'unknown', js(w));
+      assert.ok(w.errors.some((b) => b.includes('announcement')), js(w.errors));
+    }
+  });
+
+  it('a finished success whose Summary states it is finished stays success (an earlier promise in such a Summary does not count)', () => {
     const w = evaluateResult({ task: { status: 'completed', result: DONECLAIM.replace('Summary: Task done, branch and report ready.', 'Summary: I will do the port of the parser and the port is finished.') } });
     assert.equal(w.status, 'success', js(w));
     assert.deepEqual(w.errors, [], js(w.errors));
@@ -599,7 +607,7 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
       assert.deepEqual(after.verdict, { status: 'start_failed', cause: 'environment', handoff: true, errors: MISSING }, js(after));
     });
 
-    it('(40) a zombie _start (exited, not reaped yet) is not alive: the default liveness check gives start_failed', async () => {
+    it.skipIf(!existsSync('/proc/self/stat'))('(40) a zombie _start (exited, not reaped yet) is not alive: the default liveness check gives start_failed', async () => {
       const child = spawn(process.execPath, ['-e', '0']);
       const statOf = (pid) => readFileSync(`/proc/${pid}/stat`, 'utf8');
       const fields = (text) => text.slice(text.lastIndexOf(')') + 2).split(' ');
@@ -613,9 +621,30 @@ describe.skipIf(process.platform === 'win32')('provider task result validator', 
     });
 
     it('(41) a _start owned by another user (kill gives EPERM) is alive: the default liveness check gives queue, not start_failed', () => {
-      // pid 1 is readable and owned by root; a non-root runner gets EPERM from kill(1, 0), a root runner gets success: both mean alive.
-      const o = evaluateMissingTask(startFile({ start_pid: 1, start_pid_starttime: null, start: new Date(NOW4 - 5_000).toISOString() }), { now: NOW4 });
-      assert.deepEqual(o, { state: 'queue', verdict: null }, js(o));
+      // kill is stubbed, so the result does not depend on the uid of the runner (a root runner gets success from kill(1, 0)).
+      const kill = vi.spyOn(process, 'kill').mockImplementation((pid, sig) => {
+        if (pid !== 4242 || sig !== 0) return true;
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      });
+      try {
+        const o = evaluateMissingTask(startFile({ start_pid: 4242, start_pid_starttime: null, start: new Date(NOW4 - 5_000).toISOString() }), { now: NOW4 });
+        assert.deepEqual(o, { state: 'queue', verdict: null }, js(o));
+      } finally {
+        kill.mockRestore();
+      }
+    });
+
+    it('(41b) a _start that does not exist (kill gives ESRCH) is dead: the default liveness check gives start_failed', () => {
+      const kill = vi.spyOn(process, 'kill').mockImplementation((pid, sig) => {
+        if (pid !== 4242 || sig !== 0) return true;
+        throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+      });
+      try {
+        const o = evaluateMissingTask(startFile({ start_pid: 4242, start_pid_starttime: null, start: new Date(NOW4 - 5_000).toISOString() }), { now: NOW4 });
+        assert.equal(o.state, 'start_failed', js(o));
+      } finally {
+        kill.mockRestore();
+      }
     });
   });
 });

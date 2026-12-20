@@ -93,7 +93,7 @@ const procState = (pid) => {
 // from /proc matches (protection against pid reuse); with a null start time a live pid is enough.
 const isStartAliveDefault = (pid, starttime) => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); } catch (e) { if (!(e && e.code === 'EPERM')) return false; }
+  try { process.kill(pid, 0); } catch { return false; }
   if (procState(pid) === 'Z') return false;
   if (starttime == null) return true;
   return readStarttime(pid) === starttime;
