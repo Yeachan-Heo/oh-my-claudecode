@@ -36,17 +36,15 @@ describe("loadConfig() — permissionMode and role of a model profile", () => {
     expect(loadConfig(tempDir).modelProfiles?.eco).toMatchObject({ main: "haiku", permissionMode: "plan", role: "executor" });
   });
 
-  it("rejects a permissionMode outside the profile set and names the profile", () => {
-    writeProject(JSON.stringify({ modelProfiles: { eco: { permissionMode: "bypassPermissions" } } }));
+  it("does not fail the config load for malformed profiles, the ACP session checks the one it selects", () => {
+    writeProject(JSON.stringify({
+      modelProfiles: {
+        eco: null,
+        bad: { permissionMode: "bypassPermissions" },
+        odd: { role: 3 },
+      },
+    }));
 
-    expect(() => loadConfig(tempDir)).toThrow(/eco[\s\S]*permissionMode/);
-  });
-
-  it("rejects an empty or non-string role and names the profile", () => {
-    writeProject(JSON.stringify({ modelProfiles: { eco: { role: "" } } }));
-    expect(() => loadConfig(tempDir)).toThrow(/eco[\s\S]*role/);
-
-    writeProject(JSON.stringify({ modelProfiles: { eco: { role: 3 } } }));
-    expect(() => loadConfig(tempDir)).toThrow(/eco[\s\S]*role/);
+    expect(() => loadConfig(tempDir)).not.toThrow();
   });
 });

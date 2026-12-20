@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAgentDefinitions } from '../../../agents/definitions.js';
+import type { PluginConfig } from '../../../shared/types.js';
 import { loadConfig } from '../../../config/loader.js';
 import { runAcpAgentCommand } from '../command.js';
 import { resolveSessionProfile } from '../profile.js';
@@ -69,6 +70,15 @@ describe('profile of the ACP agent (E26b-07 step 7)', () => {
 
     expect(() => resolveSessionProfile(config, 'brak')).toThrow(/brak[\s\S]*eco/);
     expect(() => resolveSessionProfile(config, 'eco')).toThrow(/nope-agent/);
+  });
+
+  it('checks the selected profile only: a malformed entry fails when a session selects it', () => {
+    const withProfiles = (modelProfiles: object) => ({ modelProfiles }) as unknown as PluginConfig;
+
+    expect(() => resolveSessionProfile(withProfiles({ eco: null }), 'eco')).toThrow(/modelProfiles\.eco must be an object/);
+    expect(() => resolveSessionProfile(withProfiles({ eco: { permissionMode: 'bypassPermissions' } }), 'eco')).toThrow(/eco[\s\S]*permissionMode/);
+    expect(() => resolveSessionProfile(withProfiles({ eco: { role: 3 } }), 'eco')).toThrow(/modelProfiles\.eco\.role must be a non-empty agent name/);
+    expect(() => resolveSessionProfile(withProfiles({ eco: { role: '' } }), 'eco')).toThrow(/modelProfiles\.eco\.role must be a non-empty agent name/);
   });
 
   it('session/new applies the profile to the SDK query', async () => {
