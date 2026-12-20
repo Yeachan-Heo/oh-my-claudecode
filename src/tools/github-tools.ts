@@ -146,26 +146,34 @@ function reviewCommentLines(pages: string): string[] {
 
 async function fetchGhView(kind: ViewKind, repo: string, number: number, comments: boolean, inlineComments: boolean): Promise<string> {
   const n = String(number);
-  const commentFlag = comments ? ['--comments'] : [];
   let text: string;
   if (kind === 'issue') {
-    text = await runGh(['issue', 'view', n, '--repo', repo, ...commentFlag]);
+    text = (await runGh(['issue', 'view', n, '--repo', repo])).trimEnd();
+    if (comments) {
+      // gh --comments renders only the comment blocks, so fetch the base view too.
+      const commentText = (await runGh(['issue', 'view', n, '--repo', repo, '--comments'])).trimEnd();
+      if (commentText) text += `\n\nComments:\n${commentText}`;
+    }
   } else if (kind === 'pr') {
-    text = await runGh(['pr', 'view', n, '--repo', repo, ...commentFlag]);
-    if (comments && inlineComments) {
-      const { host, nameWithOwner } = splitRepo(repo);
-      const hostFlag = host ? ['--hostname', host] : [];
-      const pages = await runGh([
-        'api',
-        `repos/${nameWithOwner}/pulls/${n}/comments`,
-        '--paginate',
-        ...hostFlag,
-      ]);
-      const lines = reviewCommentLines(pages);
-      if (lines.length > 0) text += `\n\nReview comments:\n${lines.join('\n')}`;
+    text = (await runGh(['pr', 'view', n, '--repo', repo])).trimEnd();
+    if (comments) {
+      const commentText = (await runGh(['pr', 'view', n, '--repo', repo, '--comments'])).trimEnd();
+      if (commentText) text += `\n\nComments:\n${commentText}`;
+      if (inlineComments) {
+        const { host, nameWithOwner } = splitRepo(repo);
+        const hostFlag = host ? ['--hostname', host] : [];
+        const pages = await runGh([
+          'api',
+          `repos/${nameWithOwner}/pulls/${n}/comments`,
+          '--paginate',
+          ...hostFlag,
+        ]);
+        const lines = reviewCommentLines(pages);
+        if (lines.length > 0) text += `\n\nReview comments:\n${lines.join('\n')}`;
+      }
     }
   } else {
-    text = await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never']);
+    text = (await runGh(['pr', 'diff', n, '--repo', repo, '--color', 'never'])).trimEnd();
   }
   return capToolText(text, VIEW_MAX_BYTES);
 }

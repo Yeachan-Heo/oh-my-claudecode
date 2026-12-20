@@ -171,30 +171,49 @@ function yamlTopLevelKey(line: string): string | undefined {
   return key;
 }
 
-/** The top-level host names configured in gh's hosts.yml, in file order. */
-function configuredHosts(): string[] {
-  const hosts = readHostsFile();
-  if (hosts === undefined) return [];
+/**
+ * The top-level host names of a gh hosts.yml document. A compact JSON root mapping is supported; any other
+ * unsupported YAML form returns undefined so that credential reuse is disabled rather than guessed.
+ */
+function configuredHosts(hosts: string): string[] | undefined {
+  const text = hosts.replace(/^\uFEFF/, '');
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return [...new Set(Object.keys(parsed).map(normalizeGhHost))];
+      }
+    } catch {
+      // unsupported flow-style YAML: fall through to disable reuse
+    }
+    return undefined;
+  }
+  if (trimmed.startsWith('[')) return undefined;
   const names: string[] = [];
-  for (const line of hosts.split(/\r?\n/)) {
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim() || line.trimStart().startsWith('#')) continue;
+    if (/^(---|\.\.\.)(\s|$)/.test(line)) continue;
+    if (/^\s/.test(line)) continue;
     const key = yamlTopLevelKey(line);
-    if (key !== undefined) names.push(normalizeGhHost(key));
+    if (key === undefined) return undefined;
+    names.push(normalizeGhHost(key));
   }
   return [...new Set(names)];
 }
 
 /** gh's default host: GH_HOST, else the only configured host in hosts.yml, else github.com. */
-function defaultGhHost(): string {
+function defaultGhHost(hosts: string[]): string {
   if (process.env.GH_HOST) return normalizeGhHost(process.env.GH_HOST);
-  const hosts = configuredHosts();
   return hosts.length === 1 ? hosts[0] : 'github.com';
 }
 
 /** The host of a `[HOST/]OWNER/REPO` repository, or gh's default host when none is given. */
-function targetHost(repo: string | undefined): string {
+function targetHost(repo: string | undefined, hosts: string[]): string {
   const parts = repo?.split('/') ?? [];
   if (parts.length === 3 && parts[0]) return normalizeGhHost(parts[0]);
-  return defaultGhHost();
+  return defaultGhHost(hosts);
 }
 
 /** gh treats github.com, its ghe.com subdomains and github.localhost as public hosts; all others are Enterprise. */
@@ -210,7 +229,10 @@ function isPublicHost(host: string): boolean {
  * disabled.
  */
 export async function credentialAuthKey(repo?: string): Promise<string | undefined> {
-  const host = targetHost(repo);
+  const hostsFile = readHostsFile();
+  const configured = hostsFile === undefined ? [] : configuredHosts(hostsFile);
+  if (configured === undefined) return undefined;
+  const host = targetHost(repo, configured);
   const parts = [`host:${host}`];
   let found = false;
   let hasTokenVariable = false;
@@ -224,10 +246,9 @@ export async function credentialAuthKey(repo?: string): Promise<string | undefin
       break;
     }
   }
-  const hosts = readHostsFile();
-  if (hosts !== undefined) {
+  if (hostsFile !== undefined) {
     found = true;
-    parts.push(`hosts:${hosts}`);
+    parts.push(`hosts:${hostsFile}`);
   }
   if (!found) return undefined;
   if (!hasTokenVariable) {

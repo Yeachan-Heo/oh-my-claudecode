@@ -74,12 +74,13 @@ if (args[0] === 'auth' && args[1] === 'token') {
 } else if (args[0] === 'issue' && args[1] === 'view') {
   const size = Number(process.env.FAKE_GH_BODY_BYTES || 0);
   const body = process.env.FAKE_GH_ISSUE_BODY || (size > 0 ? 'x'.repeat(size) : 'issue body');
-  const output = 'Issue ' + args[2] + '\\n' + body + '\\n' + (args.includes('--comments') ? 'issue comment\\n' : '');
+  // Like gh, --comments renders only the comment blocks rather than the base view.
+  const output = args.includes('--comments') ? 'issue comment\\n' : ('Issue ' + args[2] + '\\n' + body + '\\n');
   const delay = Number(process.env.FAKE_GH_ISSUE_DELAY_MS || 0);
   if (delay > 0) setTimeout(() => process.stdout.write(output), delay);
   else process.stdout.write(output);
 } else if (args[0] === 'pr' && args[1] === 'view') {
-  process.stdout.write('PR ' + args[2] + '\\npr body\\n' + (args.includes('--comments') ? 'pr comment\\n' : ''));
+  process.stdout.write(args.includes('--comments') ? 'pr comment\\n' : ('PR ' + args[2] + '\\npr body\\n'));
 } else if (args[0] === 'pr' && args[1] === 'diff') {
   process.stdout.write('diff --git a/f b/f\\n+added\\n');
 } else if (args[0] === 'api') {
@@ -331,6 +332,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     ['inline flow map', 'ghe.example.com: {user: alice, oauth_token: token}\n'],
     ['double-quoted key', '"ghe.example.com":\n  user: enterprise\n'],
     ['single-quoted port key', "'ghe.example.com:8443':\n  user: enterprise\n"],
+    ['root flow JSON', '{"ghe.example.com":{"user":"alice","oauth_token":"token"}}\n'],
   ])('uses gh default host for unqualified repositories with a %s hosts.yml', async (_label, hostsYml) => {
     writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), hostsYml);
     process.env.GH_TOKEN = 'public-token-one';
@@ -375,6 +377,73 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       expect(callsOf('issue')).toHaveLength(2);
     },
   );
+
+  it('disables the cache when hosts.yml is unsupported flow-style YAML', async () => {
+    writeFileSync(
+      join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'),
+      '{ghe.example.com: {user: alice, oauth_token: token}}\n',
+    );
+    process.env.GH_TOKEN = 'public-token';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token';
+    const first = await tool.handler(issue1);
+    const second = await tool.handler(issue1);
+    expect(firstLine(first)).toBe('Cache disabled; fetched live');
+    expect(firstLine(second)).toBe('Cache disabled; fetched live');
+    expect(cachedFiles()).toEqual([]);
+  });
+
+  it('lets GH_HOST override hosts.yml for default-host credential selection', async () => {
+    writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), 'github.com:\n  user: pub\n');
+    process.env.GH_HOST = 'ghe.example.com';
+    process.env.GH_TOKEN = 'public-token-one';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
+    const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_TOKEN = 'public-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+  });
+
+  it('uses fallback token variables when the first-choice token is unset', async () => {
+    delete process.env.GH_TOKEN;
+    process.env.GITHUB_TOKEN = 'public-fallback-one';
+    const publicRepo = { kind: 'issue', number: 1, repo: 'github.com/a/b' } as const;
+    expect(firstLine(await tool.handler(publicRepo))).toBe('Fetched live');
+    expect(firstLine(await tool.handler(publicRepo))).toBe('Cached: 0s ago');
+    process.env.GITHUB_TOKEN = 'public-fallback-two';
+    expect(firstLine(await tool.handler(publicRepo))).toBe('Fetched live');
+
+    process.env.GITHUB_ENTERPRISE_TOKEN = 'enterprise-fallback-one';
+    const enterpriseRepo = { kind: 'issue', number: 2, repo: 'ghe.example.com/a/b' } as const;
+    expect(firstLine(await tool.handler(enterpriseRepo))).toBe('Fetched live');
+    expect(firstLine(await tool.handler(enterpriseRepo))).toBe('Cached: 0s ago');
+    process.env.GITHUB_ENTERPRISE_TOKEN = 'enterprise-fallback-two';
+    expect(firstLine(await tool.handler(enterpriseRepo))).toBe('Fetched live');
+  });
+
+  it('prefers GH_TOKEN and GH_ENTERPRISE_TOKEN over their GITHUB_* fallbacks', async () => {
+    process.env.GH_TOKEN = 'public-primary-one';
+    process.env.GITHUB_TOKEN = 'public-fallback-one';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-primary-one';
+    process.env.GITHUB_ENTERPRISE_TOKEN = 'enterprise-fallback-one';
+    const publicRepo = { kind: 'issue', number: 1, repo: 'github.com/a/b' } as const;
+    expect(firstLine(await tool.handler(publicRepo))).toBe('Fetched live');
+    expect(firstLine(await tool.handler(publicRepo))).toBe('Cached: 0s ago');
+    process.env.GITHUB_TOKEN = 'public-fallback-two';
+    expect(firstLine(await tool.handler(publicRepo))).toBe('Cached: 0s ago');
+    process.env.GH_TOKEN = 'public-primary-two';
+    expect(firstLine(await tool.handler(publicRepo))).toBe('Fetched live');
+
+    const enterpriseRepo = { kind: 'issue', number: 2, repo: 'ghe.example.com/a/b' } as const;
+    expect(firstLine(await tool.handler(enterpriseRepo))).toBe('Fetched live');
+    expect(firstLine(await tool.handler(enterpriseRepo))).toBe('Cached: 0s ago');
+    process.env.GITHUB_ENTERPRISE_TOKEN = 'enterprise-fallback-two';
+    expect(firstLine(await tool.handler(enterpriseRepo))).toBe('Cached: 0s ago');
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-primary-two';
+    expect(firstLine(await tool.handler(enterpriseRepo))).toBe('Fetched live');
+  });
 
   it('disables the cache when the active token cannot be read', async () => {
     delete process.env.GH_TOKEN;
@@ -446,17 +515,32 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(callsOf('issue')).toHaveLength(0);
   });
 
-  it('reads the review comments of a pull request only with comments true, and keeps that view apart', async () => {
+  it('reads the review comments of a pull request only with comments true, keeps the base view and keeps that view apart', async () => {
     const withComments = await tool.handler({ kind: 'pr', number: 2, repo: 'a/b', comments: true });
     expect(calls()).toEqual([
+      ['pr', 'view', '2', '--repo', 'a/b'],
       ['pr', 'view', '2', '--repo', 'a/b', '--comments'],
       ['api', 'repos/a/b/pulls/2/comments', '--paginate'],
     ]);
+    expect(textOf(withComments)).toContain('PR 2');
+    expect(textOf(withComments)).toContain('pr body');
+    expect(textOf(withComments)).toContain('pr comment');
     expect(textOf(withComments)).toContain('f.ts:3 x: a][b');
     expect(textOf(withComments)).toContain('g.ts:5 y: c d');
     await tool.handler({ kind: 'pr', number: 2, repo: 'a/b' });
-    expect(calls()).toHaveLength(3);
-    expect(calls()[2]).toEqual(['pr', 'view', '2', '--repo', 'a/b']);
+    expect(calls()).toHaveLength(4);
+    expect(calls()[3]).toEqual(['pr', 'view', '2', '--repo', 'a/b']);
+  });
+
+  it('keeps an issue base view together with its comments', async () => {
+    const withComments = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b', comments: true });
+    expect(textOf(withComments)).toContain('Issue 1');
+    expect(textOf(withComments)).toContain('issue body');
+    expect(textOf(withComments)).toContain('issue comment');
+    expect(callsOf('issue')).toEqual([
+      ['issue', 'view', '1', '--repo', 'a/b'],
+      ['issue', 'view', '1', '--repo', 'a/b', '--comments'],
+    ]);
   });
 
   it('skips the inline review comment fetch with inlineComments false and keeps that view apart', async () => {
@@ -467,11 +551,17 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       comments: true,
       inlineComments: false,
     });
-    expect(calls()).toEqual([['pr', 'view', '2', '--repo', 'a/b', '--comments']]);
+    expect(calls()).toEqual([
+      ['pr', 'view', '2', '--repo', 'a/b'],
+      ['pr', 'view', '2', '--repo', 'a/b', '--comments'],
+    ]);
+    expect(textOf(withoutInline)).toContain('pr body');
+    expect(textOf(withoutInline)).toContain('pr comment');
     expect(textOf(withoutInline)).not.toContain('Review comments:');
 
     const withInline = await tool.handler({ kind: 'pr', number: 2, repo: 'a/b', comments: true });
-    expect(calls().slice(1)).toEqual([
+    expect(calls().slice(2)).toEqual([
+      ['pr', 'view', '2', '--repo', 'a/b'],
       ['pr', 'view', '2', '--repo', 'a/b', '--comments'],
       ['api', 'repos/a/b/pulls/2/comments', '--paginate'],
     ]);
@@ -568,6 +658,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(calls()).toEqual([
       ['repo', 'view', '--json', 'nameWithOwner,url'],
       ['auth', 'token', '--hostname', 'ghe.example.com'],
+      ['pr', 'view', '2', '--repo', 'ghe.example.com/e/r'],
       ['pr', 'view', '2', '--repo', 'ghe.example.com/e/r', '--comments'],
       ['api', 'repos/e/r/pulls/2/comments', '--paginate', '--hostname', 'ghe.example.com'],
     ]);
@@ -579,8 +670,9 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     process.chdir(github);
     const second = await tool.handler(enterprisePr);
     expect(firstLine(second)).toBe('Fetched live');
-    expect(calls().slice(4)).toEqual([
+    expect(calls().slice(5)).toEqual([
       ['repo', 'view', '--json', 'nameWithOwner,url'],
+      ['pr', 'view', '2', '--repo', 'github.com/e/r'],
       ['pr', 'view', '2', '--repo', 'github.com/e/r', '--comments'],
       ['api', 'repos/e/r/pulls/2/comments', '--paginate', '--hostname', 'github.com'],
     ]);
