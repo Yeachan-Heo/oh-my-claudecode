@@ -226,7 +226,7 @@ describe('panelQuotaTmux adapter', () => {
       expect(calls.map((args) => args[3])).toEqual([
         'capture-pane -t %7 -p -S -15',
         'display-message -t %7 -p "#{pane_dead} #{pane_pid} #{pane_current_command}"',
-        'send-keys -t %7 -l continue',
+        'send-keys -t %7 -l -- continue',
         'send-keys -t %7 Enter',
       ]);
     });
