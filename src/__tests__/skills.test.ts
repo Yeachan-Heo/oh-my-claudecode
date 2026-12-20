@@ -69,7 +69,7 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (92 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (93 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
       // 95 entries: 93 canonical skills (88 + goal-draft + session-audit + co-change + blue-green-deploy + pr-program) + 2 aliases (cancel-ralph, psm)
       expect(skills).toHaveLength(95);
