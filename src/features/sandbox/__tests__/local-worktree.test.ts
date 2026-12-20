@@ -1,7 +1,7 @@
 import { execFileSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
@@ -103,17 +103,27 @@ describe('local_worktree sandbox provider', () => {
     expect(provider.destroy(branch.branch_isolation_id)).toBe(false);
   });
 
-  it('destroys a branch whose worktree was deleted by hand', () => {
+  it('destroys a branch whose worktree was deleted by hand without pruning other missing worktrees', () => {
     const provider = createLocalWorktreeProvider(repo);
     const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
     const branch = provider.fork(snapshot.snapshot_id);
+    const missingParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-missing-'));
+    const missing = join(missingParent, 'checkout');
+    git(repo, ['worktree', 'add', '--detach', missing, 'HEAD']);
+    rmSync(missing, { recursive: true, force: true });
     rmSync(branch.location, { recursive: true, force: true });
 
-    expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
+    try {
+      expect(provider.destroy(branch.branch_isolation_id)).toBe(true);
 
-    expect(git(repo, ['worktree', 'list', '--porcelain'])).not.toContain(branch.location);
-    expect(provider.list().branches).toEqual([]);
-    expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+      const worktrees = git(repo, ['worktree', 'list', '--porcelain']);
+      expect(worktrees).not.toContain(branch.location);
+      expect(worktrees).toContain(missing);
+      expect(provider.list().branches).toEqual([]);
+      expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+    } finally {
+      rmSync(missingParent, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(process.platform === 'win32')('refuses to destroy a branch whose location reaches outside through a symlink', () => {
@@ -252,6 +262,39 @@ describe('local_worktree sandbox provider', () => {
     const paths = git(repo, ['ls-tree', '-r', '--name-only', second.rootfs_digest]).split('\n');
     expect(paths.sort()).toEqual(['a.txt', 'b.txt']);
     expect(second.byte_size).toBe('original\n'.length + 'untracked\n'.length);
+  });
+
+  it('removes the new ref when the registry cannot be saved after snapshot', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
+    mkdirSync(dirname(blocker), { recursive: true });
+    mkdirSync(blocker);
+    try {
+      expect(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' })).toThrow();
+    } finally {
+      rmSync(blocker, { recursive: true, force: true });
+    }
+
+    expect(provider.list().snapshots).toEqual([]);
+    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+  });
+
+  it('keeps an existing snapshot ref when a repeat snapshot cannot be saved', () => {
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), '.omc/\n');
+    withFixedCommitClock(() => {
+      const provider = createLocalWorktreeProvider(repo);
+      const first = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      const blocker = `${registryPathFor(repo)}.${process.pid}.tmp`;
+      mkdirSync(blocker);
+      try {
+        expect(() => provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' })).toThrow();
+      } finally {
+        rmSync(blocker, { recursive: true, force: true });
+      }
+
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(first.snapshot_id);
+      expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([first.snapshot_id]);
+    });
   });
 
   it('removes the new worktree when the registry cannot be saved after fork', () => {

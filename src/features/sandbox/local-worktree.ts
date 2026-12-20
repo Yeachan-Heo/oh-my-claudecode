@@ -105,10 +105,18 @@ function removeShadowRef(root: string, nativeRef: string): void {
   git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`]);
 }
 
-/** Removes a branch's worktree and its directory. A worktree already deleted by hand is pruned from git. */
+/** Removes only a branch's worktree registration and its directory, never pruning other worktrees. */
 function removeBranchWorktree(root: string, location: string): void {
-  if (existsSync(location)) git(root, ['worktree', 'remove', '--force', location]);
-  else git(root, ['worktree', 'prune']);
+  if (existsSync(location)) {
+    git(root, ['worktree', 'remove', '--force', location]);
+  } else {
+    try {
+      // git worktree remove also unregisters a missing directory, without touching other worktree records.
+      git(root, ['worktree', 'remove', '--force', location]);
+    } catch {
+      // The worktree is already unregistered or was never registered; there is nothing else to clean up.
+    }
+  }
   rmSync(location, { recursive: true, force: true });
 }
 
@@ -139,28 +147,40 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         // their otherwise identical commits (same tree, parent, and second) on separate refs.
         const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${registryKey}`, { exclude: ownPaths });
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
-        const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
-        const descriptor: SandboxSnapshotDescriptor = {
-          snapshot_id: shortId,
-          parent_sandbox_id: handle.sandbox_id,
-          fidelity_tier: 'filesystem_only',
-          rootfs_digest: tree,
-          byte_size: treeByteSize(root, tree),
-        };
-        // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
-        if (existing) {
-          if (!existing.holders.includes(PARENT_HOLDER)) existing.holders.push(PARENT_HOLDER);
-        } else {
-          registry.snapshots[nativeRef] = {
-            provider_id: 'local_worktree',
-            native_ref: nativeRef,
-            descriptor,
-            holders: [PARENT_HOLDER],
+        try {
+          const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
+          const descriptor: SandboxSnapshotDescriptor = {
+            snapshot_id: shortId,
+            parent_sandbox_id: handle.sandbox_id,
+            fidelity_tier: 'filesystem_only',
+            rootfs_digest: tree,
+            byte_size: treeByteSize(root, tree),
           };
+          // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
+          if (existing) {
+            if (!existing.holders.includes(PARENT_HOLDER)) existing.holders.push(PARENT_HOLDER);
+          } else {
+            registry.snapshots[nativeRef] = {
+              provider_id: 'local_worktree',
+              native_ref: nativeRef,
+              descriptor,
+              holders: [PARENT_HOLDER],
+            };
+          }
+          save(registry);
+          return descriptor;
+        } catch (error) {
+          // The record never reached the registry, so no holder could ever release the ref it created.
+          if (!existing) {
+            try {
+              removeShadowRef(root, nativeRef);
+            } catch {
+              // The save error is the one to report.
+            }
+          }
+          throw error;
         }
-        save(registry);
-        return descriptor;
       });
     },
 
