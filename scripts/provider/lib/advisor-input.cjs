@@ -74,8 +74,9 @@ function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env, p
   if (!pathWithin(real, baseReal, platform)) return { refusal: `outside the worktree (${base})` };
   const rel = pathApi.relative(baseReal, real);
   // A case-insensitive Windows file system opens `.ENV.LOCAL` and `sub/.OMC/state` via the same paths, and realpath keeps the
-  // requested casing, so fold the components and basename before the sensitive-name checks.
-  const foldCase = platform === 'win32' ? (x) => x.toLowerCase() : (x) => x;
+  // requested casing, so fold the components and basename before the sensitive-name checks. NTFS also opens `.env::$DATA`
+  // and `.env:name` as the file `.env` and realpath keeps the stream suffix, so cut each component at its first colon.
+  const foldCase = platform === 'win32' ? (x) => x.toLowerCase().replace(/:.*/s, '') : (x) => x;
   if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(foldCase(x)))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
   if (KEY_NAME_PATTERN.test(foldCase(pathApi.basename(rel)))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
   return { real };
