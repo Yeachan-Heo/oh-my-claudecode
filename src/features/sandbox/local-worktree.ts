@@ -107,12 +107,18 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       };
       locked(() => {
         const registry = load();
-        registry.snapshots[nativeRef] = {
-          provider_id: 'local_worktree',
-          native_ref: nativeRef,
-          descriptor,
-          holders: [PARENT_HOLDER],
-        };
+        // The same tree taken again in the same second is the same commit: keep the holders already recorded.
+        const existing = registry.snapshots[nativeRef];
+        if (existing) {
+          if (!existing.holders.includes(PARENT_HOLDER)) existing.holders.push(PARENT_HOLDER);
+        } else {
+          registry.snapshots[nativeRef] = {
+            provider_id: 'local_worktree',
+            native_ref: nativeRef,
+            descriptor,
+            holders: [PARENT_HOLDER],
+          };
+        }
         save(registry);
       });
       return descriptor;

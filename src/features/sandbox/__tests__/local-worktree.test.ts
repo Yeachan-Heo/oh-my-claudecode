@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileS
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveOmcPath } from '../../../lib/worktree-paths.js';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
@@ -68,6 +68,7 @@ describe('local_worktree sandbox provider', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(repo, { recursive: true, force: true });
   });
 
@@ -161,6 +162,28 @@ describe('local_worktree sandbox provider', () => {
     const registry = JSON.parse(readFileSync(resolveOmcPath('state/sandbox/registry.json', repo), 'utf8')) as {
       snapshots: Record<string, unknown>;
     };
-    expect(Object.keys(registry.snapshots)).toHaveLength(2 * trials);
+    // Two snapshots of the same tree in the same second are one commit, so one entry. Every checkpoint ref must
+    // have its registry entry, and each process alone makes at least `trials` distinct trees.
+    const refs = git(repo, ['for-each-ref', '--format=%(objectname)', 'refs/omc/checkpoints/']).split('\n');
+    expect(Object.keys(registry.snapshots).sort()).toEqual([...refs].sort());
+    expect(refs.length).toBeGreaterThanOrEqual(trials);
   }, 120_000);
+
+  it('keeps a branch hold when the same tree is snapshotted again', () => {
+    writeFileSync(join(repo, '.gitignore'), '.omc/\n');
+    // Fixed commit dates make two snapshots of the unchanged tree one commit, so they share one registry entry.
+    vi.stubEnv('GIT_AUTHOR_DATE', '1767225600 +0000');
+    vi.stubEnv('GIT_COMMITTER_DATE', '1767225600 +0000');
+    const provider = createLocalWorktreeProvider(repo);
+    const first = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(first.snapshot_id);
+
+    const again = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    expect(again.snapshot_id).toBe(first.snapshot_id);
+    provider.release(first.snapshot_id);
+
+    expect(provider.list().snapshots.map((snapshot) => snapshot.snapshot_id)).toEqual([first.snapshot_id]);
+    provider.destroy(branch.branch_isolation_id);
+    expect(provider.list().snapshots).toEqual([]);
+  });
 });
