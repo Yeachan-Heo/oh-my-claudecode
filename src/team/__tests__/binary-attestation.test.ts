@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { chmodSync, chownSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, chownSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 
 const ownershipMock = vi.hoisted(() => ({ uids: new Map<string, number>() }));
 vi.mock('fs', async (importOriginal) => {
@@ -99,6 +99,16 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     expect(attestation.status === 'attested' && attestation.realpath).toBe(binary);
   });
 
+  it('reports binary_replaced for a same-size in-place rewrite within the same millisecond', () => {
+    const { binary } = fixture();
+    const base = 1_600_000_000.1231;
+    utimesSync(binary, base, base);
+    const attestation = attestBinary(binary);
+    writeFileSync(binary, '#!/bin/sh\nexit 1\n');
+    utimesSync(binary, base + 0.0001, base + 0.0001);
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
+  });
+
   it('reports binary_replaced when a new file is renamed onto the same path', () => {
     const { binary } = fixture();
     const attestation = attestBinary(binary);
@@ -117,10 +127,10 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
   it('validates stored attestation payloads with the shared schema', () => {
     expect(isWorkerBinaryAttestation({ status: 'skipped_platform' })).toBe(true);
     expect(isWorkerBinaryAttestation({ status: 'attested', path: '/x', realpath: '/x', dev: '1', ino: '2', uid: 1,
-      mode: 493, size: '3', mtimeMs: '4', chain: [{ path: '/', dev: '1', ino: '2' }] })).toBe(true);
+      mode: 493, size: '3', mtimeNs: '4', chain: [{ path: '/', dev: '1', ino: '2' }] })).toBe(true);
     expect(isWorkerBinaryAttestation({ status: 'attested', path: '/x' })).toBe(false);
     expect(isWorkerBinaryAttestation({ status: 'attested', path: '/x', realpath: '/x', dev: '1', ino: '2', uid: 1,
-      mode: 493, size: '3', mtimeMs: '4', chain: [{ path: '/', dev: 1, ino: '2' }] })).toBe(false);
+      mode: 493, size: '3', mtimeNs: '4', chain: [{ path: '/', dev: 1, ino: '2' }] })).toBe(false);
     expect(isWorkerBinaryAttestation(null)).toBe(false);
   });
 

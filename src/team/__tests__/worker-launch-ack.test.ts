@@ -2261,6 +2261,106 @@ describe('worker launch acknowledgement', () => {
     expect(existsSync(launchAttempt.currentPath)).toBe(false);
   });
 
+  it.runIf(process.platform !== 'win32')('retries transient refusal receipt write failures before pre-spawn launch retirement', async () => {
+    const launchAttempt = await attempt();
+    const binDir = join(cwd, 'bin');
+    await mkdir(binDir);
+    const binary = join(binDir, 'codex');
+    const marker = join(cwd, 'provider-ran');
+    await writeFile(binary, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 0\n`);
+    chmodSync(binary, 0o755);
+    chmodSync(binDir, 0o755);
+    const attestation = attestBinary(binary);
+    const spec = buildWorkerLaunchBootstrapSpec(launchAttempt, [binary], cwd, { binaryAttestation: attestation });
+    const receiptPath = `${launchAttempt.startedPath}.binary-attestation-failed`;
+    await mkdir(receiptPath);
+    const bootstrap = runWorkerLaunchBootstrap(spec);
+    await vi.waitFor(() => expect(existsSync(launchAttempt.ackPath)).toBe(true), { timeout: 2_000, interval: 5 });
+    writeFileSync(`${binary}.new`, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 1\n`);
+    chmodSync(`${binary}.new`, 0o755);
+    renameSync(`${binary}.new`, binary);
+    const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(launchAttempt.decisionPath, JSON.stringify({
+      ...expected,
+      kind: 'worker_launch_decision',
+      decision: 'accepted',
+      reason: 'fixture_provider_authority',
+      written_at: new Date().toISOString(),
+    }), 'utf8');
+    await expect(Promise.race([
+      bootstrap.then(() => 'settled'),
+      new Promise<string>(resolve => setTimeout(() => resolve('pending'), 150)),
+    ])).resolves.toBe('pending');
+    await rm(receiptPath, { recursive: true, force: true });
+    await expect(bootstrap).resolves.toMatchObject({
+      outcome: 'binary_attestation_failed',
+      error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
+    });
+    expect(existsSync(launchAttempt.startedPath)).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+    await expect(readWorkerLaunchBinaryAttestationFailure(launchAttempt)).resolves.toContain('worker_binary_attestation_failed:codex:binary_replaced');
+    await expect(observeWorkerLaunchProvider(launchAttempt)).resolves.toBe('dead');
+    const cleanup = vi.fn(async () => true);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'launch_failed', cleanup)).resolves.toBe(true);
+    expect(cleanup).toHaveBeenCalledOnce();
+  });
+
+  it.runIf(process.platform !== 'win32')('retries transient refusal receipt write failures after ownership proof', async () => {
+    const launchAttempt = await attempt();
+    const binDir = join(cwd, 'bin');
+    await mkdir(binDir);
+    const binary = join(binDir, 'codex');
+    await writeFile(binary, '#!/bin/sh\nexit 0\n');
+    chmodSync(binary, 0o755);
+    chmodSync(binDir, 0o755);
+    const attestation = attestBinary(binary);
+    const marker = join(cwd, 'provider-ran');
+    const spec = buildWorkerLaunchBootstrapSpec(launchAttempt, [binary], cwd, { binaryAttestation: attestation });
+    const receiptPath = `${launchAttempt.startedPath}.binary-attestation-failed`;
+    await mkdir(receiptPath);
+    const originalCapture = processUtils.captureOwnedProcessGroup;
+    let replaced = false;
+    const captureSpy = vi.spyOn(processUtils, 'captureOwnedProcessGroup').mockImplementation((...args) => {
+      const result = originalCapture(...args);
+      if (!replaced) {
+        replaced = true;
+        writeFileSync(`${binary}.new`, `#!/bin/sh\nprintf ran > ${JSON.stringify(marker)}\nexit 1\n`);
+        chmodSync(`${binary}.new`, 0o755);
+        renameSync(`${binary}.new`, binary);
+      }
+      return result;
+    });
+    try {
+      const bootstrap = runWorkerLaunchBootstrap(spec);
+      await vi.waitFor(() => expect(existsSync(launchAttempt.ackPath)).toBe(true), { timeout: 2_000, interval: 5 });
+      const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8')) as Record<string, unknown>;
+      await writeFile(launchAttempt.decisionPath, JSON.stringify({
+        ...expected,
+        kind: 'worker_launch_decision',
+        decision: 'accepted',
+        reason: 'fixture_provider_authority',
+        written_at: new Date().toISOString(),
+      }), 'utf8');
+      await vi.waitFor(() => expect(replaced).toBe(true), { timeout: 2_000, interval: 5 });
+      await expect(Promise.race([
+        bootstrap.then(() => 'settled'),
+        new Promise<string>(resolve => setTimeout(() => resolve('pending'), 150)),
+      ])).resolves.toBe('pending');
+      expect(existsSync(marker)).toBe(false);
+      await rm(receiptPath, { recursive: true, force: true });
+      await expect(bootstrap).resolves.toMatchObject({
+        outcome: 'binary_attestation_failed',
+        error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
+      });
+      expect(existsSync(launchAttempt.startedPath)).toBe(false);
+      expect(existsSync(marker)).toBe(false);
+      await expect(readWorkerLaunchBinaryAttestationFailure(launchAttempt)).resolves.toContain('worker_binary_attestation_failed:codex:binary_replaced');
+    } finally {
+      captureSpy.mockRestore();
+      await rm(receiptPath, { recursive: true, force: true });
+    }
+  });
+
   it.runIf(process.platform !== 'win32')('revalidates the binary after ownership proof immediately before releasing the provider gate', async () => {
     const launchAttempt = await attempt();
     const binDir = join(cwd, 'bin');

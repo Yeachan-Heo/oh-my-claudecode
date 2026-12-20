@@ -30,14 +30,14 @@ export interface RecoverySagaDependencies {
    * Runs after the liveness decision and before any task is reserved. An error ends the recovery there with nothing
    * reserved; null lets the saga continue.
    */
-  refuseBeforeReservation?: (input: RecoverySagaInput) => Promise<RecoverDeadWorkerV2Error | null>;
+  refuseBeforeReservation?: (input: RecoverySagaInput) => Promise<RecoverDeadWorkerV2Error | 'refused_resources_held' | null>;
   listOwnedInProgressTasks: (teamName: string, workerName: string) => Promise<TeamTask[]>;
   /** Must validate every checkpoint before any transition is made. */
   validateCheckpoint: (teamName: string, task: TeamTask) => Promise<{ ok: true; sequence: number } | { ok: false; error: RecoverDeadWorkerV2Error }>;
   requeue: (input: RecoverySagaInput, taskId: string, adoptionTokenHash: string) => Promise<{ ok: true; sequence: number } | { ok: false; error: RecoverDeadWorkerV2Error }>;
   /** Returns a task this recovery reserved to the queue. False leaves the reservation held, so the recovery stays transient. */
   releaseReservation: (input: RecoverySagaInput, taskId: string) => Promise<boolean>;
-  spawnGatedPane: (input: RecoverySagaInput) => Promise<{ ok: true; paneId: string; paneAttemptId: string; committed: boolean; stateRevision?: number; manifestSync?: 'synced' | 'repair_required' } | { ok: false; error: RecoverDeadWorkerV2Error }>;
+  spawnGatedPane: (input: RecoverySagaInput, options?: { cleanupOnly?: boolean }) => Promise<{ ok: true; paneId: string; paneAttemptId: string; committed: boolean; stateRevision?: number; manifestSync?: 'synced' | 'repair_required' } | { ok: false; error: RecoverDeadWorkerV2Error }>;
   /** Writes activate only after the attempt-specific ready marker is observed. */
   activatePane: (input: RecoverySagaInput, paneAttemptId: string) => Promise<{ ok: true } | { ok: false; error: RecoverDeadWorkerV2Error }>;
   /** Runtime-owner operation: adopts all reservations in order, before run. */
@@ -74,7 +74,7 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
   }
   if (!input.originalPaneId?.trim()) return finalize(failure(input, 'worker_liveness_unknown'), 'none', 'not_started');
   const refusal = await deps.refuseBeforeReservation?.(input);
-  if (refusal) {
+  if (refusal && refusal !== 'refused_resources_held') {
     if (refusal === 'worker_binary_attestation_failed') {
       try {
         // A retry after the last release may still carry the previous attempt's reserved continuation in the phase log.
@@ -87,6 +87,23 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
   }
 
   const tasks = await deps.listOwnedInProgressTasks(input.teamName, input.workerName);
+  if (refusal === 'refused_resources_held') {
+    // Settle a known refusal without letting checkpoint validity defer or strand its pane and claims.
+    const pane = await deps.spawnGatedPane(input, { cleanupOnly: true });
+    if (!pane.ok && pane.error === 'worker_binary_attestation_failed') {
+      for (const task of tasks) {
+        if (!(await deps.releaseReservation(input, task.id))) return finalize(failure(input, 'worker_cleanup_incomplete'), 'reserved', 'not_started');
+      }
+      try {
+        persistPhase('reserved', 'none', 'not_started');
+      } catch (error) {
+        return finalize(failure(input, 'invalid_persisted_state', error instanceof Error ? error.message : String(error)), 'none', 'not_started');
+      }
+      return finalize(failure(input, pane.error), 'none', 'not_started');
+    }
+    if (!pane.ok) return finalize(failure(input, pane.error), tasks.length ? 'reserved' : 'none', 'not_started');
+    return finalize(failure(input, 'worker_cleanup_incomplete'), tasks.length ? 'reserved' : 'none', 'not_started');
+  }
   // The idle branch is deliberately neutral: no checkpoint, reservation, or adoption.
   if (tasks.length === 0) persistPhase('reserved', 'none', 'not_started');
   const checks = await Promise.all(tasks.map(task => deps.validateCheckpoint(input.teamName, task)));

@@ -6164,6 +6164,34 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('settles a known refusal without validating an unreadable continuation checkpoint', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('adopted-checkpoint-unreadable');
+        const before = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(before).toMatchObject({ status: 'in_progress', recovery_adoption: { recovery_id: fixture.recoveryId } });
+        await writeFile(before.recovery_adoption.checkpoint_path, '{bad checkpoint', 'utf8');
+        await replaceCodexBinary(binaryPath);
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(existsSync(splitPath)).toBe(false);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('handles a known attestation refusal before re-resolving a vanished binary', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {

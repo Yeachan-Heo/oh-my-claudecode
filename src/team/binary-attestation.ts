@@ -37,7 +37,7 @@ export interface AttestedBinary {
   uid: number;
   mode: number;
   size: string;
-  mtimeMs: string;
+  mtimeNs: string;
   chain: BinaryAttestationChainEntry[];
 }
 
@@ -53,7 +53,7 @@ export const workerBinaryAttestationSchema: z.ZodType<WorkerBinaryAttestation> =
     uid: z.number(),
     mode: z.number(),
     size: z.string(),
-    mtimeMs: z.string(),
+    mtimeNs: z.string(),
     chain: z.array(z.object({ path: z.string(), dev: z.string(), ino: z.string() })),
   }),
   z.object({ status: z.literal('skipped_platform') }),
@@ -138,7 +138,7 @@ export function attestBinary(binaryPath: string): WorkerBinaryAttestation {
     uid: Number(file.uid),
     mode: Number(file.mode & 0o7777n),
     size: file.size.toString(),
-    mtimeMs: file.mtimeMs.toString(),
+    mtimeNs: file.mtimeNs.toString(),
     chain,
   };
 }
@@ -173,7 +173,7 @@ export function verifyAttestation(attestation: WorkerBinaryAttestation): void {
     fresh.uid !== attestation.uid ||
     fresh.mode !== attestation.mode ||
     fresh.size !== attestation.size ||
-    fresh.mtimeMs !== attestation.mtimeMs ||
+    fresh.mtimeNs !== attestation.mtimeNs ||
     !sameChain
   ) {
     refuse('binary_replaced');

@@ -5080,7 +5080,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           currentWorker,
         );
         if (holds === null) return "worker_cleanup_incomplete";
-        return holds ? null : "worker_binary_attestation_failed";
+        return holds ? "refused_resources_held" : "worker_binary_attestation_failed";
       },
       isCommittedReplacement: async (sagaInput) => {
         const current = await ensureFence();
@@ -5387,7 +5387,19 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         );
         return released.ok;
       },
-      spawnGatedPane: async (sagaInput) => {
+      spawnGatedPane: async (sagaInput, options) => {
+        const cleanupOnly = options?.cleanupOnly === true;
+        const assertAttested = (): void => {
+          if (cleanupOnly) {
+            throw new Error(
+              `worker_binary_attestation_failed:${launchDescriptor.provider}:binary_replaced`,
+            );
+          }
+          assertWorkerBinaryAttested(
+            launchDescriptor.provider,
+            launchDescriptor.binary_attestation,
+          );
+        };
         const config = await ensureFence();
         const currentWorker = config.workers.find(
           (candidate) => candidate.name === sagaInput.workerName,
@@ -5441,10 +5453,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               if (!adopted.ok)
                 return { ok: false, error: "worker_activation_failed" };
               try {
-                assertWorkerBinaryAttested(
-                  launchDescriptor.provider,
-                  launchDescriptor.binary_attestation,
-                );
+                assertAttested();
               } catch (error) {
                 return {
                   ok: false,
@@ -5479,10 +5488,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             // Every adopted pane is checked, including one this owner process already holds: its provider was started by
             // this recovery under an attestation that the binary may no longer satisfy.
             try {
-              assertWorkerBinaryAttested(
-                launchDescriptor.provider,
-                launchDescriptor.binary_attestation,
-              );
+              assertAttested();
             } catch (error) {
               return {
                 ok: false,
@@ -5588,10 +5594,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             if (!adopted.ok)
               return { ok: false, error: "worker_activation_failed" };
             try {
-              assertWorkerBinaryAttested(
-                launchDescriptor.provider,
-                launchDescriptor.binary_attestation,
-              );
+              assertAttested();
             } catch (error) {
               return {
                 ok: false,
@@ -5745,10 +5748,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
 
         try {
-          assertWorkerBinaryAttested(
-            launchDescriptor.provider,
-            launchDescriptor.binary_attestation,
-          );
+          assertAttested();
         } catch (error) {
           // A split an earlier attempt left behind is stopped through the pane its marker names before the refusal is final.
           if (!isWorkerBinaryAttestationRefusal(error))
