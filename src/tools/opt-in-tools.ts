@@ -10,6 +10,10 @@ import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups
 import { isAcpEnabled } from '../acp/config.js';
 import { acpTools } from './acp-tools.js';
 import { binaryTools } from './binary/tools.js';
+import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
+import { artifactTools } from './artifact-tools.js';
+import { artifactProviders } from './artifact/providers.js';
+import { conflictTools } from './conflict-tools.js';
 import { sqliteTools } from './sqlite-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
 import { archiveTools } from './archive-tools.js';
@@ -19,11 +23,10 @@ import { codegraphTool } from './codegraph-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { sshTools } from './ssh-tools.js';
-import { artifactTools } from './artifact-tools.js';
-import { artifactProviders } from './artifact/providers.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
 import { ttsTools } from './tts/tool.js';
+import { mediaToolsFor } from './media/tool.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -88,6 +91,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
     ...(isToolGroupEnabled(TOOL_CATEGORIES.SSH, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(sshTools as unknown as ToolDef[], TOOL_CATEGORIES.SSH)
       : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEMORY_DIRECTIVES, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? [{ ...(projectMemoryRemoveDirectiveTool as unknown as ToolDef), category: TOOL_CATEGORIES.MEMORY_DIRECTIVES }]
+      : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
@@ -96,6 +102,12 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MEDIA, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(mediaToolsFor(env), TOOL_CATEGORIES.MEDIA)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.CONFLICT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(conflictTools as unknown as ToolDef[], TOOL_CATEGORIES.CONFLICT)
       : []),
   ];
 }
@@ -107,10 +119,15 @@ function groupOn(group: string, env: OptInEnv = process.env): boolean {
 }
 
 /**
- * Server instructions for the enabled opt-in groups: one line per enabled group, in OPT_IN_GROUPS order.
- * undefined when no opt-in group is enabled, so the default server sends no instructions.
+ * Server instructions for the opt-in groups: one index line that names each group with a registered tool, in
+ * OPT_IN_GROUPS order. `tools` is the list the server exposes (after OMC_DISABLE_TOOLS): every registration gate has
+ * already decided what is in it, so a group is listed only when the list holds one of its tools. undefined when no
+ * group is listed, so the default server sends no instructions.
  */
-export function optInInstructions(env: OptInEnv = process.env): string | undefined {
-  const lines = OPT_IN_GROUPS.filter((group) => groupOn(group, env)).map((group) => GROUP_INSTRUCTIONS[group]);
-  return lines.length > 0 ? lines.join('\n') : undefined;
+export function optInInstructions(tools: ToolDef[]): string | undefined {
+  if (!Array.isArray(tools)) {
+    throw new TypeError(`optInInstructions(tools) takes the exposed tool list (ToolDef[]), got ${typeof tools}`);
+  }
+  const groups = OPT_IN_GROUPS.filter((group) => tools.some((tool) => tool.category === group));
+  return groups.length > 0 ? `Opt-in tool groups on: ${groups.join(', ')}` : undefined;
 }

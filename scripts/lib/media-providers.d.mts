@@ -1,0 +1,52 @@
+import type { MediaKind } from './media-jobs.mjs';
+
+export type MediaProviderName = 'fal' | 'command';
+
+export interface MediaModelConfig {
+  primary: MediaProviderName | undefined;
+  fallbacks: MediaProviderName[];
+  timeoutMs: number | undefined;
+  fal: string | undefined;
+  command: string[] | undefined;
+}
+
+export interface MediaConfig {
+  maxBytes: number;
+  falBaseUrl: string;
+  models: Record<MediaKind, MediaModelConfig>;
+}
+
+export type MediaEnv = Record<string, string | undefined>;
+
+export type MediaPollResult = { state: 'running' } | { state: 'done' } | { state: 'failed'; error: string };
+
+export interface MediaDownload {
+  url?: string;
+  file?: string;
+}
+
+export interface MediaAdapter<H = unknown> {
+  readonly name: MediaProviderName;
+  available(kind: MediaKind, config: MediaConfig, env: MediaEnv): boolean;
+  start(request: { kind: MediaKind; prompt: string; config: MediaConfig; env: MediaEnv }): Promise<H>;
+  poll(handle: H, context: { env: MediaEnv; config?: MediaConfig; kind?: MediaKind }): Promise<MediaPollResult>;
+  download(handle: H, context: { env: MediaEnv; kind: MediaKind; config: MediaConfig }): Promise<MediaDownload>;
+  cancel?(handle: H): void;
+}
+
+export const DEFAULT_MAX_BYTES: number;
+export const DEFAULT_TIMEOUT_MS: number;
+export const MUSIC_MIN_TIMEOUT_MS: number;
+export const DEFAULT_FAL_BASE_URL: string;
+export const PROVIDER_NAMES: readonly MediaProviderName[];
+export const ADAPTERS: Record<MediaProviderName, MediaAdapter<any>>;
+export function isAllowedMediaUrl(value: string): boolean;
+export function readMediaConfig(configDir?: string): MediaConfig;
+export function timeoutFor(kind: MediaKind, config: MediaConfig): number;
+export function providerChain(
+  kind: MediaKind,
+  config: MediaConfig,
+  env: MediaEnv,
+  requested: string | undefined,
+): MediaProviderName[];
+export function saveDownload(download: MediaDownload, destBase: string, maxBytes: number): Promise<string>;
