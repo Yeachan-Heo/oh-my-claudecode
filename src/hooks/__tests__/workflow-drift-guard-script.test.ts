@@ -566,6 +566,82 @@ describe('workflow-drift-guard Stop hook', () => {
     expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
   });
 
+  it('blocks an unimplemented throw whose message is a string literal', () => {
+    for (const body of [
+      'export function f() {\n  throw new Error("Not implemented");\n}\n',
+      "export function f() {\n  throw new Error('TODO: wire up');\n}\n",
+      'export function f() {\n  throw new Error(`stub`);\n}\n',
+    ]) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, 'index.ts'), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain('unimplemented throw');
+    }
+  });
+
+  it('blocks a placeholder or skipped test that sits before a trailing // comment', () => {
+    const cases: Array<[string, string, string]> = [
+      ['index.ts', 'export function f() {\n  return null;// stub\n}\n', 'placeholder return'],
+      ['index.ts', 'export function f() {\n  return undefined;// TODO\n}\n', 'placeholder return'],
+      ['index.test.ts', "test.skip('x', () => {});// flaky\n", 'skipped test'],
+      ['index.test.ts', "it.only('x', () => {});// debug\n", 'focused test'],
+    ];
+    for (const [path, body, kind] of cases) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, path), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain(kind);
+    }
+  });
+
+  it('reads code after a block comment, a spaced division and a spaced trailing comment', () => {
+    const cases: Array<[string, string, string]> = [
+      ['index.ts', 'export function f() {\n  /* TODO: implement auth */\n  return 1;\n}\n', 'placeholder TODO'],
+      ['index.ts', 'export function f() {\n  return null; // stub\n  return 1;\n}\n', 'placeholder return'],
+      ['index.test.ts', "const r = a / b; test.skip('x', () => {});\n", 'skipped test'],
+    ];
+    for (const [path, body, kind] of cases) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, path), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain(kind);
+    }
+  });
+
+  it('reads a TODO after an apostrophe inside a line comment', () => {
+    const cases: Array<[string, string, string]> = [
+      ['index.ts', "export function next() {\n  // don't forget: TODO: implement auth\n  return 1;\n}\n", 'placeholder TODO'],
+      ['app.py', "# don't ship yet, TODO: implement auth\n", 'placeholder TODO'],
+      ['index.ts', "export function next() {\n  // it's a placeholder implementation for now\n  return 1;\n}\n", 'placeholder implementation'],
+    ];
+    for (const [path, body, kind] of cases) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, path), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain(kind);
+    }
+  });
+
+  it('does not let a question clause count as an English completion claim', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    expectPass(runGuard({
+      hook_event_name: 'Stop',
+      last_assistant_message: 'Should I finish the TODO in index.ts before this is done?',
+      cwd,
+    }));
+    expect(runGuard({
+      hook_event_name: 'Stop',
+      last_assistant_message: 'Should I finish the TODO first? Everything is fixed now.',
+      cwd,
+    }).decision).toBe('block');
+  });
+
   it.each([
     '작업을 모두 완료했습니다.',
     '버그를 고쳤습니다.',
