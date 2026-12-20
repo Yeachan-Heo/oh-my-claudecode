@@ -219,7 +219,19 @@ describe('buildTree and renderTree', () => {
     expect(srcIdx).toBeLessThan(zzzIdx);
   });
 
-  it('does not follow symlinks (no outside directories, loops or dangling targets)', () => {
+  it('follows symlinks by default, as before (a symlinked directory keeps its files in the map)', () => {
+    writeFile(tempDir, 'shared/docs/guide.md', '');
+    symlinkSync(join(tempDir, 'shared', 'docs'), join(tempDir, 'docs'), 'dir');
+    const fileCount = { value: 0 };
+    const tree = buildTree(tempDir, 0, 4, fileCount, 200, []);
+    const lines: string[] = [];
+    renderTree(tree, '', lines);
+    const output = lines.join('\n');
+    expect(output).toContain('docs/');
+    expect(output).toContain('guide.md');
+  });
+
+  it('skips symlinks when skipSymlinks is set (no outside directories, loops or dangling targets)', () => {
     const outsideDir = createTempDir();
     try {
       writeFile(outsideDir, 'secret.ts', '');
@@ -228,7 +240,7 @@ describe('buildTree and renderTree', () => {
       symlinkSync(tempDir, join(tempDir, 'loop'), 'dir');
       symlinkSync(join(tempDir, 'missing.ts'), join(tempDir, 'broken.ts'), 'file');
       const fileCount = { value: 0 };
-      const tree = buildTree(tempDir, 0, 4, fileCount, 200, []);
+      const tree = buildTree(tempDir, 0, 4, fileCount, 200, [], true);
       const lines: string[] = [];
       renderTree(tree, '', lines);
       const output = lines.join('\n');
