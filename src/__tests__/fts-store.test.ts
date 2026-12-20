@@ -36,7 +36,7 @@ const indexFile = (stateRoot: string, name: string) => join(stateRoot, 'state', 
 
 afterEach(() => {
   vi.useRealTimers();
-  for (const store of openedStores.splice(0)) if (store.db.open) closeStore(store);
+  for (const store of openedStores.splice(0)) closeStore(store);
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 });
 
