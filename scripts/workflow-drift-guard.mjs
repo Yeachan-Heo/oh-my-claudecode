@@ -64,7 +64,8 @@ const BLOCKER_PATTERNS = [
   { kind: 'skipped test', pattern: /\b(?:it|test|describe)\.skip\s*\(\s*(?:\)|,|$)/i },
   { kind: 'focused test', pattern: /\b(?:it|test|describe)\.only\s*\(/i },
   { kind: 'placeholder TODO', pattern: /\bTODO\b(?:\([^)]*\))?\s*:?\s*(?:implement|fix|replace|stub|placeholder|later|follow[- ]?up|wire|add\b|fill)/i },
-  { kind: 'unimplemented throw', pattern: /throw\s+new\s+Error\s*\(\s*["'`](?:TODO|Not implemented|unimplemented|stub)/i },
+  // The message is a string literal, which the scan text blanks, so this pattern reads the raw line.
+  { kind: 'unimplemented throw', raw: true, pattern: /throw\s+new\s+Error\s*\(\s*["'`](?:TODO|Not implemented|unimplemented|stub)/i },
   { kind: 'placeholder return', pattern: /\breturn\s+(?:null|undefined)\s*;?\s*\/\/\s*(?:TODO|stub|placeholder|not implemented)/i },
   { kind: 'placeholder implementation', pattern: /\b(?:stub|placeholder|not implemented|unimplemented)\s+(?:implementation|branch|path|test|coverage)\b/i },
 ];
@@ -91,7 +92,7 @@ const BLOCKER_PATTERNS = [
 const KOREAN_COMPLETION_CLAIM_RE = /(?<!미)(?<!(?<![\p{L}\p{N}])(?:안|못|덜)[*_~]*\s+[*_~]*)(?<!(?<![\p{L}\p{N}])(?:거의|일부분|일부|부분적으로|부분|절반|반쯤|반만|대부분)(?:만|을|를|은|는|의|이|가)?[*_~]*\s+(?:[*_~]*[\p{L}\p{N}-]+[*_~]*\s+){0,2}[*_~]*[\p{L}\p{N}]{0,6})(?:(?:완료|완성|구현|해결|마무리)(?:했|하였|됐|되었)(?:습니다|어요|다|음)|(?:완료|완성|구현|해결|마무리)됨|(?:끝났|끝냈|마쳤|고쳤)(?:습니다|어요|다|음)|(?<![\p{L}\p{N}])다\s+(?:됐|되었)(?:습니다|어요|다|음)|(?:(?:리뷰|검토|QA)\s*|(?:병합|머지|배포|릴리스|출시)\s*(?:할\s+)?)준비가?\s*(?:됐|되었|끝났)(?:습니다|어요|다|음)|완료(?:입니다)?(?=(?:[\s*_~]|\p{Extended_Pictographic}|️)*(?:[.!]|$)))(?!_*[\p{L}\p{N}])(?![*_~]*["'”’」』]\s*(?:이)?라[고는])(?![\s.…*_~]*[?？])/imu;
 
 function claimsCompletion(message) {
-  if (ENGLISH_COMPLETION_RE.test(message) || KOREAN_COMPLETION_CLAIM_RE.test(message)) return true;
+  if (KOREAN_COMPLETION_CLAIM_RE.test(message)) return true;
   // Fold soft wraps before stripping emphasis. Preserve paragraph breaks,
   // explicit hard breaks and new Markdown blocks as clause boundaries.
   const folded = message.replace(/\r\n?/g, '\n')
@@ -102,7 +103,7 @@ function claimsCompletion(message) {
   const plain = folded.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
   // A question may extend beyond the matched phrase. Keep separate assertions.
   for (const [clause] of plain.matchAll(/[^.!?;\r\n]+\??/gu)) {
-    if (!clause.endsWith('?') && RUSSIAN_COMPLETION_RE.test(clause)) return true;
+    if (!clause.endsWith('?') && (ENGLISH_COMPLETION_RE.test(clause) || RUSSIAN_COMPLETION_RE.test(clause))) return true;
   }
   return false;
 }
@@ -216,7 +217,11 @@ function stripQuotedAndRegexLiterals(line) {
       result += ' ';
       continue;
     }
-    if (char === '/' && prev !== '/' && prev !== '*' && /[=(:,\[]/.test(prev.trim() || '=')) {
+    // A comment keeps its text and its quotes: an apostrophe in `// don't` would
+    // otherwise open a string that blanks the rest of the line.
+    if (char === '/' && line[index + 1] === '/') return result + line.slice(index);
+    if (char === '#' && (index === 0 || /\s/.test(prev))) return result + line.slice(index);
+    if (char === '/' && line[index + 1] !== '*' && startsRegexLiteral(line, index)) {
       inRegex = true;
       result += ' ';
       continue;
@@ -226,11 +231,15 @@ function stripQuotedAndRegexLiterals(line) {
   return result;
 }
 
-function blockerScanText(text) {
-  const stripped = stripQuotedAndRegexLiterals(text);
-  const commentIndex = stripped.indexOf('//');
-  if (commentIndex >= 0) return stripped.slice(commentIndex);
-  return stripped;
+// A slash opens a regex literal only where an operand can start: after an
+// operator or an opening bracket, after a keyword such as return, or at the start
+// of the line. Whitespace before the slash does not count, so `a / b` divides.
+function startsRegexLiteral(line, index) {
+  let end = index - 1;
+  while (end >= 0 && /\s/.test(line[end])) end -= 1;
+  if (end < 0) return true;
+  const tail = line.slice(Math.max(0, end - 16), end + 1);
+  return /[=(:,\[]$/.test(tail) || /(?:^|[^\p{L}\p{N}_$.])(?:return|typeof|case|void|throw|await|yield|else|do)$/u.test(tail);
 }
 
 // One `git diff` for all changed code files instead of one spawn per path
@@ -337,9 +346,9 @@ function findCompletionBlockers(cwd) {
       ? wholeFileLines(cwd, path)
       : (batched && batched.has(path) ? batched.get(path) : addedLinesForPath(cwd, path));
     lines.forEach(({ lineNumber, text }) => {
-      const scanText = blockerScanText(text);
-      for (const { kind, pattern } of BLOCKER_PATTERNS) {
-        if (pattern.test(scanText)) {
+      const scanText = stripQuotedAndRegexLiterals(text);
+      for (const { kind, pattern, raw } of BLOCKER_PATTERNS) {
+        if (pattern.test(raw ? text : scanText)) {
           blockers.push({ path, line: lineNumber, kind, text: text.trim().slice(0, 160) });
           break;
         }
