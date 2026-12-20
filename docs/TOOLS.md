@@ -1217,7 +1217,15 @@ While a group is enabled, the server sends one instructions line for it.
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `review` | `report_findings` |
 
-`report_findings` saves the review under the session id the server started in, which `/clear` does not change. After a `/clear`, pass `session` with the current session id; without it the reply names the id it saved under.
+### Review findings (`review`)
+
+#### `report_findings`
+
+Saves the findings of a code review in this session as typed data; the review verdict comes from the saved findings. The file belongs to the session: a later call replaces the whole list. The tool saves under the session id the server started in, which `/clear` does not change. After a `/clear`, pass `session` with the current session id; without it the reply names the id it saved under.
+
+```
+report_findings(findings=[{severity: "HIGH", confidence: "HIGH", file: "src/auth.ts", line: 42, summary: "Token is not checked.", failureScenario: "A request without a token reaches the handler."}])
+```
 
 ### Binary analysis (`binary`)
 
