@@ -230,13 +230,13 @@ A task file that exists but is not valid JSON (an empty file included) or is val
 
 ## GitHub Copilot account
 
-`node scripts/provider/provider-copilot.mjs login --allow-plaintext` signs in with a GitHub account that has a Copilot subscription, by the device-code page (`https://github.com/login/device`), and writes the `copilot` profile. `start` runs a loopback gateway on 127.0.0.1 (default port 33178) and then `provider-proxy.mjs start --profile copilot`; the profile sends Chat Completions to the gateway (`wireApi: chat-completions`).
+`node scripts/provider/provider-copilot.mjs login --allow-plaintext` signs in with a GitHub account that has a Copilot subscription, by the device-code page (`https://github.com/login/device`), and writes the `copilot` profile. `start` runs a loopback gateway on 127.0.0.1 and then `provider-proxy.mjs start --profile copilot`; the profile sends Chat Completions to the gateway (`wireApi: chat-completions`). The port is 33178 unless `--port N` is given to `login` or `start`; a command without `--port` keeps the port the profile already names. `stop` ends the background gateway.
 
 - Off unless `OMC_COPILOT_GATEWAY=1`. `OMC_COPILOT_PYTHON` names the Python 3.11 or newer interpreter that has `microsoft-copilot-sdk==2.0.6`.
-- Commands: `login [--opus M] [--sonnet M] [--haiku M]` (a model defaults to `auto`), `logout`, `status`, `models`, `start`.
+- Commands: `login [--port N] [--opus M] [--sonnet M] [--haiku M]` (a model defaults to `auto`; a model that is not given keeps the id the profile has), `logout`, `status`, `models`, `start [--port N]`, `stop`. A login keeps a `contextWindow` that the profile sets by hand.
 - Without a terminal `login` needs `--allow-plaintext`: the SDK may keep the sign-in in a file under the gateway state directory, and only with your consent. OMC never reads or copies the OAuth token.
 - Each answered request is one premium request on the account. `status` prints the number of calls and warns when the profile `contextWindow` is larger than the window Copilot reports for a model.
-- The adapter (`scripts/provider/copilot/adapter.py`) is a port of FreeHand's Copilot adapter (MIT). Only the SDK's `GH_TOKEN`, `GITHUB_TOKEN` and `COPILOT_GITHUB_TOKEN` reach it; BYOK and endpoint overrides do not.
+- The adapter (`scripts/provider/copilot/adapter.py`) is a port of FreeHand's Copilot adapter (MIT). Only the SDK's `GH_TOKEN`, `GITHUB_TOKEN` and `COPILOT_GITHUB_TOKEN`, the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase forms), `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE` and on Windows `APPDATA` and `LOCALAPPDATA` reach it; BYOK and endpoint overrides do not. Errors of the adapter's own stderr are not shown, because SDK tracebacks may carry tokens.
 
 ## Exit codes
 

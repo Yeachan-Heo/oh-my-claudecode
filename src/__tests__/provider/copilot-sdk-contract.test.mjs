@@ -8,6 +8,7 @@ import { spawnSync } from 'node:child_process';
 const python = process.env.OMC_TEST_COPILOT_RUNTIME || '';
 
 const CHECK = [
+  'import inspect',
   'import copilot.rpc as sdk',
   'from copilot import CopilotClient, RuntimeConnection',
   'from copilot._generated.rpc import _InternalServerRpc',
@@ -15,6 +16,9 @@ const CHECK = [
   'for name in ("AccountDeviceCodeLoginBeginRequest", "AccountDeviceCodeLoginAdvanceRequest",',
   '             "AccountDeviceCodeLoginRequest", "SessionHistoryImportConversationRequest", "SendMessagesRequest"):',
   '    assert hasattr(sdk, name), name',
+  'assert hasattr(sdk.SessionHistoryImportConversationRequest, "from_dict"), "from_dict"',
+  'assert hasattr(CopilotClient, "_started_client"), "_started_client"',
+  'assert {"name", "description", "parameters", "handler", "defer", "overrides_built_in_tool"} <= set(inspect.signature(Tool).parameters), "Tool"',
   'assert callable(RuntimeConnection.for_inprocess)',
   'print("contract ok")',
 ].join('\n');

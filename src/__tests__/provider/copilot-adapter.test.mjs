@@ -1,4 +1,4 @@
-/* global process */
+/* global process, URL */
 // The turn state machine of scripts/provider/copilot/adapter.py, driven with SDK-shaped events. No SDK, no network.
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
