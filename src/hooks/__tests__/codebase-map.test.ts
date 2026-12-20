@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -217,6 +217,29 @@ describe('buildTree and renderTree', () => {
     const srcIdx = lines.findIndex((l) => l.includes('src/'));
     const zzzIdx = lines.findIndex((l) => l.includes('zzz.ts'));
     expect(srcIdx).toBeLessThan(zzzIdx);
+  });
+
+  it('does not follow symlinks (no outside directories, loops or dangling targets)', () => {
+    const outsideDir = createTempDir();
+    try {
+      writeFile(outsideDir, 'secret.ts', '');
+      writeFile(tempDir, 'src/index.ts', '');
+      symlinkSync(outsideDir, join(tempDir, 'external'), 'dir');
+      symlinkSync(tempDir, join(tempDir, 'loop'), 'dir');
+      symlinkSync(join(tempDir, 'missing.ts'), join(tempDir, 'broken.ts'), 'file');
+      const fileCount = { value: 0 };
+      const tree = buildTree(tempDir, 0, 4, fileCount, 200, []);
+      const lines: string[] = [];
+      renderTree(tree, '', lines);
+      const output = lines.join('\n');
+      expect(output).not.toContain('external');
+      expect(output).not.toContain('secret.ts');
+      expect(output).not.toContain('loop');
+      expect(output).not.toContain('broken.ts');
+      expect(fileCount.value).toBe(1);
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 });
 
