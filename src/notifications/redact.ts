@@ -26,9 +26,11 @@ const AUTH_VALUE_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: st
   [/(Bot\s+)\S+/gi, '$1****'],
 ];
 
-// The same in a reply (prose): the value must have the shape of a token, so `chatbot framework` or `telegram bot handler` stay as they are.
+// The same in a reply (prose): a Bearer value is always masked (a short opaque credential must not be forwarded),
+// while a Bot value must have the shape of a token, so `chatbot framework` or `telegram bot handler` stay as they are.
 const REPLY_AUTH_VALUE_RULES: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = [
-  [/\b((?:Bearer|Bot)\s+)[A-Za-z0-9._+/=~-]{20,}/gi, '$1****'],
+  [/\b(Bearer\s+)\S+/gi, '$1****'],
+  [/\b(Bot\s+)[A-Za-z0-9._+/=~-]{20,}/gi, '$1****'],
 ];
 
 const TOKEN_RULES_AFTER_AUTH: ReadonlyArray<readonly [pattern: RegExp, replacement: string]> = [
@@ -79,9 +81,8 @@ export function redactTokens(input: string, options: { keyShapes?: boolean } = {
 }
 
 /**
- * Redact a reply of the assistant (prose) for a notification: the same rules as redactTokens, except that the Bearer and Bot
- * values must have the shape of a token (20 or more token characters). The always-on rules of the text outside a reply keep
- * their loose Bearer/Bot form.
+ * Redact a reply of the assistant (prose) for a notification: the same rules as redactTokens, except that a Bot value
+ * must have the shape of a token (20 or more token characters), while a Bearer value is always masked.
  */
 export function redactReplyTokens(input: string, options: { keyShapes?: boolean } = {}): string {
   return redactWithRules(input, REPLY_TOKEN_RULES, options);

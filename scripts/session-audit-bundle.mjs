@@ -18,7 +18,7 @@
 // answer is invalid (nothing written).
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -46,6 +46,9 @@ export const LIMITS = Object.freeze({
   targetChars: 200,
   statusChars: 6000,
   diffChars: 30000,
+  untrackedChars: 30000,
+  untrackedFileChars: 8000,
+  untrackedFiles: 40,
   artifactPaths: 40,
   focusChars: 2000,
   totalChars: 120000,
@@ -94,17 +97,72 @@ function gitOut(cwd, args) {
   return r.status === 0 ? r.stdout : null;
 }
 
-// Git state of the workspace: `git status --porcelain` and `git diff HEAD`, both limited. Outside git: { kind: 'not_git' }.
+// Reads at most maxBytes of a regular file as UTF-8.
+function readPrefix(filePath, maxBytes) {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    const buffer = Buffer.alloc(maxBytes);
+    let total = 0;
+    while (total < maxBytes) {
+      const n = readSync(fd, buffer, total, maxBytes - total, null);
+      if (n === 0) break;
+      total += n;
+    }
+    return buffer.subarray(0, total).toString('utf8');
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+// Contents of untracked files in a git workspace: `git diff HEAD` omits them. Capped by file count and total characters,
+// masked like every other text of the bundle.
+function untrackedOf(cwd) {
+  const listed = gitOut(cwd, ['ls-files', '--others', '--exclude-standard', '-z']);
+  if (listed === null) return { files: [], droppedFiles: 0 };
+  const files = [];
+  let used = 0;
+  let droppedFiles = 0;
+  for (const rel of listed.split('\0')) {
+    if (!rel) continue;
+    if (files.length >= LIMITS.untrackedFiles || used >= LIMITS.untrackedChars) {
+      droppedFiles += 1;
+      continue;
+    }
+    let info;
+    try { info = lstatSync(join(cwd, rel)); } catch { continue; }
+    if (!info.isFile()) continue;
+    const remaining = Math.min(LIMITS.untrackedFileChars, LIMITS.untrackedChars - used);
+    const maxBytes = Math.min(info.size, remaining * 4);
+    let raw;
+    try { raw = readPrefix(join(cwd, rel), maxBytes); } catch { continue; }
+    const path = capped(rel, LIMITS.targetChars);
+    const content = capped(raw, remaining);
+    const entry = { path: chunks(path.text), content: chunks(content.text) };
+    if (path.truncatedChars) entry.pathTruncatedChars = path.truncatedChars;
+    const truncatedChars = Math.max(content.truncatedChars, info.size > maxBytes ? 1 : 0);
+    if (truncatedChars) entry.truncatedChars = truncatedChars;
+    used += content.text.length;
+    files.push(entry);
+  }
+  return { files, droppedFiles };
+}
+
+// Git state of the workspace: `git status --porcelain`, `git diff HEAD` and the contents of untracked files, all limited.
+// Outside git: { kind: 'not_git' }.
 export function workspaceOf(cwd) {
   if (gitOut(cwd, ['rev-parse', '--is-inside-work-tree']) === null) return { kind: 'not_git' };
   const status = capped(gitOut(cwd, ['status', '--porcelain']) ?? '', LIMITS.statusChars);
   const diff = capped(gitOut(cwd, ['diff', 'HEAD']) ?? '', LIMITS.diffChars);
+  const untracked = untrackedOf(cwd);
   return {
     kind: 'git',
     status: chunks(status.text),
     statusTruncatedChars: status.truncatedChars,
     diff: chunks(diff.text),
     diffTruncatedChars: diff.truncatedChars,
+    untracked: untracked.files,
+    ...(untracked.droppedFiles ? { untrackedDroppedFiles: untracked.droppedFiles } : {}),
   };
 }
 
@@ -189,7 +247,10 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
   const artifactPaths = artifactPathsOf(entries);
   const fixedChars = focusText.length
     + requests.reduce((sum, r) => sum + r.text.join('').length, 0)
-    + (workspace.kind === 'git' ? workspace.status.join('').length + workspace.diff.join('').length : 0)
+    + (workspace.kind === 'git'
+      ? workspace.status.join('').length + workspace.diff.join('').length
+        + workspace.untracked.reduce((sum, f) => sum + f.path.join('').length + f.content.join('').length, 0)
+      : 0)
     + artifactPaths.reduce((sum, p) => sum + p.length, 0);
   const traceBudget = Math.max(0, Math.min(LIMITS.traceChars, LIMITS.totalChars - fixedChars));
   const { trace, dropped: droppedEntries } = traceOf(traceCandidates(entries), traceBudget);

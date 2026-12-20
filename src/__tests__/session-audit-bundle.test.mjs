@@ -160,6 +160,38 @@ describe('session audit bundle', () => {
     expect(textOf(workspace.diff)).toContain('changed-file.txt');
   });
 
+  it('includes capped, masked contents of untracked files in the git workspace', () => {
+    const repo = join(root, 'repo-untracked');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'tracked.txt'), 'base\n');
+    git('add', 'tracked.txt');
+    git('commit', '-q', '-m', 'base');
+    writeFileSync(join(repo, 'new-file.js'), 'export const answer = 42;\nconst api_key = "sk-ant-api03-abcdefghijklmnop";\n');
+    writeFileSync(join(repo, 'big.txt'), 'word '.repeat(8000));
+    const sid = 'sess-untracked';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Dodaj plik.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: 'new-file.js' } }] } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-untracked') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    const bundle = JSON.parse(text);
+    expect(bundle.workspace.kind).toBe('git');
+    const file = bundle.workspace.untracked.find((entry) => textOf(entry.path) === 'new-file.js');
+    expect(file).toBeDefined();
+    expect(textOf(file.content)).toContain('export const answer = 42;');
+    expect(textOf(file.content)).toContain('sk-ant-[REDACTED]');
+    expect(text).not.toContain('abcdefghijklmnop');
+    const big = bundle.workspace.untracked.find((entry) => textOf(entry.path) === 'big.txt');
+    expect(big).toBeDefined();
+    expect(big.truncatedChars).toBeGreaterThan(0);
+    expect(textOf(big.content).length).toBeLessThanOrEqual(8000);
+    for (const l of text.split('\n')) expect(l.length).toBeLessThan(2000);
+  });
+
   it('does not take the compact summary or a meta record for a user request', () => {
     const sid = 'sess-compact';
     writeSessionTranscript(sid, [

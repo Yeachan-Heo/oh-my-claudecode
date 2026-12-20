@@ -281,6 +281,25 @@ describe('memory-tools payload validation', () => {
     expect(again.content[0].text).toContain('directive not found');
   });
 
+  it('reports a failed save instead of reporting directive removal', async () => {
+    const memoryPath = writeBaseMemory();
+    await projectMemoryAddDirectiveTool.handler({ directive: 'Keep me', workingDirectory: TEST_DIR });
+    await projectMemoryAddDirectiveTool.handler({ directive: 'Drop me', workingDirectory: TEST_DIR });
+    const [, drop] = await readDirectiveSection();
+
+    const storage = await import('../../hooks/project-memory/storage.js');
+    const saveSpy = vi.spyOn(storage, 'saveProjectMemory').mockRejectedValueOnce(new Error('disk full'));
+    try {
+      const removed = await projectMemoryRemoveDirectiveTool.handler({ id: drop.id, workingDirectory: TEST_DIR });
+      expect(removed.content[0].text).toContain('Error removing directive: disk full');
+      expect(removed.content[0].text).not.toContain('Removed directive');
+      expect(saveSpy).toHaveBeenCalledWith(expect.any(String), expect.anything(), { throwOnError: true });
+      expect(JSON.parse(readFileSync(memoryPath, 'utf-8')).userDirectives).toHaveLength(2);
+    } finally {
+      saveSpy.mockRestore();
+    }
+  });
+
   it('should allow normal-sized memory writes', async () => {
     const result = await projectMemoryWriteTool.handler({
       memory: {
