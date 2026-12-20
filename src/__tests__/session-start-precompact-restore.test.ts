@@ -94,7 +94,7 @@ function runHook(
       // No plugin root: the restore import is skipped when unset, which is
       // covered separately; with it unset this returns the baseline output.
     },
-    timeout: 30000,
+    timeout: 15000,
   });
   return { stdout };
 }
@@ -152,7 +152,7 @@ function runHookWithPlugin(
       CLAUDE_PLUGIN_ROOT: join(__dirname, '..', '..'),
       ...extraEnv,
     },
-    timeout: 30000,
+    timeout: 15000,
   });
   return { stdout };
 }
@@ -170,7 +170,7 @@ function runTemplateHook(
       HOME: home,
       USERPROFILE: home,
     },
-    timeout: 30000,
+    timeout: 15000,
   });
   return { stdout };
 }
