@@ -3,14 +3,16 @@
 // installed and logged in. The file is written only after every gh call succeeds.
 //
 // Usage: node collect-metrics.mjs [--out FILE] [--date YYYY-MM-DD]
+// Default --date: the last completed UTC day, so its seven-day window is complete.
 // Default FILE: repo-health/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
 // Merge windows are UTC days: the 7 days that end on --date.
+// A rerun for a date that already has a row replaces that row, so one date stays one sample.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
-// Exit codes: 0 row appended; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
+// Exit codes: 0 row written; 2 bad arguments, bad date, gh failure, truncated list, or write failure.
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
@@ -23,14 +25,13 @@ const HOUR_MS = 3_600_000;
 const WINDOW_DAYS = 7;
 const GH_LIMIT = '1000';
 
-function localToday() {
-  const now = new Date();
-  const pad = (value) => String(value).padStart(2, '0');
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+// The window of this date ends at the UTC midnight that has most recently passed.
+function lastCompletedUtcDay() {
+  return new Date(Date.now() - DAY_MS).toISOString().slice(0, 10);
 }
 
 function parseArgs(argv) {
-  const options = { out: null, date: localToday() };
+  const options = { out: null, date: lastCompletedUtcDay() };
   for (let index = 0; index < argv.length; index += 2) {
     const flag = argv[index];
     const value = argv[index + 1];
@@ -100,10 +101,15 @@ function buildRow(date) {
   return [date, issues.length, openPulls.length, merged.length, median(hours), untriaged].join(',');
 }
 
-function appendRow(out, row) {
+// Replace the row of an existing date so a rerun leaves one sample per date; append otherwise.
+function writeRow(out, row) {
   mkdirSync(dirname(out), { recursive: true });
-  const needsHeader = !existsSync(out) || statSync(out).size === 0;
-  appendFileSync(out, `${needsHeader ? `${HEADER}\n` : ''}${row}\n`);
+  const date = row.split(',', 1)[0];
+  const lines = existsSync(out) && statSync(out).size > 0 ? readFileSync(out, 'utf8').trimEnd().split('\n') : [HEADER];
+  const index = lines.findIndex((line) => line.split(',', 1)[0] === date);
+  if (index === -1) lines.push(row);
+  else lines[index] = row;
+  writeFileSync(out, `${lines.join('\n')}\n`);
 }
 
 async function main(argv) {
@@ -111,7 +117,7 @@ async function main(argv) {
     const options = parseArgs(argv);
     const row = buildRow(options.date);
     const out = options.out ?? join(await resolveOmcStateRoot(process.cwd()), 'repo-health', 'metrics-timeseries.csv');
-    appendRow(out, row);
+    writeRow(out, row);
     return 0;
   } catch (error) {
     process.stderr.write(`collect-metrics: ${error instanceof Error ? error.message : String(error)}\n`);

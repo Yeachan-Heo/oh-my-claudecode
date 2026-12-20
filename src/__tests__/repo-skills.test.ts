@@ -217,6 +217,27 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(existsSync(join(sub, '.omc'))).toBe(false);
   });
 
+  it('replaces the row of a date that is already recorded', () => {
+    const out = join(root, 'rerun.csv');
+    const first = runCollector(okDir, ['--out', out, '--date', '2026-12-16']);
+    expect(first.status, first.stderr).toBe(0);
+    const second = runCollector(mergedDir, ['--out', out, '--date', '2026-12-16']);
+    expect(second.status, second.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,1,2,17,2']);
+  });
+
+  it('defaults to the last completed UTC day, not the local date', () => {
+    const out = join(root, 'default-date.csv');
+    const before = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    const result = spawnSync(process.execPath, [COLLECTOR, '--out', out], {
+      encoding: 'utf8',
+      env: { ...process.env, TZ: 'Pacific/Kiritimati', PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+    });
+    const after = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    expect(result.status, result.stderr).toBe(0);
+    expect([before, after]).toContain(readRows(out)[1].split(',')[0]);
+  });
+
   it('exits 2 and writes nothing for an impossible date', () => {
     const out = join(root, 'bad-date.csv');
     const result = runCollector(okDir, ['--out', out, '--date', '2026-02-30']);
