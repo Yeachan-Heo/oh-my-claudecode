@@ -51,6 +51,7 @@ const EXPECTED_LINUX: Record<string, number> = {
   InstructionsLoaded: 2,
   Stop: 9, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   SessionEnd: 1,
+  ConfigChange: 2,
 };
 
 const EXPECTED_WINDOWS: Record<string, number> = {
@@ -66,6 +67,7 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   InstructionsLoaded: 3,
   Stop: 13, // workflow-drift-guard.mjs and code-simplifier.mjs run as children so they can be killed on timeout
   SessionEnd: 1,
+  ConfigChange: 3,
 };
 
 // Mirrors the branch order of run.cjs main (Worker, SessionEnd, spawned child). Keep in sync with run.cjs.
