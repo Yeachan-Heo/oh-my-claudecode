@@ -979,6 +979,22 @@ function readRoutingForceInheritFromConfig(directory) {
   return false;
 }
 
+// The loopback gateway of the account pool counts as Anthropic: OMC_ACCOUNT_POOL=anthropic, the port of OMC_ALLOW_LOOPBACK_PROXY_PORT and
+// http://127.0.0.1:<that port>. The same rule as isAccountPoolGateway in scripts/provider/lib/env.cjs.
+function isAccountPoolGateway(baseUrl) {
+  if (process.env.OMC_ACCOUNT_POOL !== 'anthropic') return false;
+  const raw = process.env.OMC_ALLOW_LOOPBACK_PROXY_PORT || '';
+  if (!/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  if (!(port >= 1 && port <= 65535)) return false;
+  try {
+    const url = new URL(String(baseUrl).trim());
+    return url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port === String(port);
+  } catch {
+    return false;
+  }
+}
+
 function shouldEmitModelRoutingOverride(directory) {
   if (process.env.OMC_ROUTING_FORCE_INHERIT === 'true') return true;
   if (process.env.OMC_ROUTING_FORCE_INHERIT === 'false') return false;
@@ -990,7 +1006,7 @@ function shouldEmitModelRoutingOverride(directory) {
   if (modelId && !modelId.toLowerCase().includes('claude')) return true;
 
   const baseUrl = process.env.ANTHROPIC_BASE_URL || '';
-  if (baseUrl && !baseUrl.includes('anthropic.com')) return true;
+  if (baseUrl && !baseUrl.includes('anthropic.com') && !isAccountPoolGateway(baseUrl)) return true;
 
   return false;
 }
@@ -1574,6 +1590,16 @@ async function jevCompactionAfterSessionStart(data, logDirOf, omcRoot) {
 }
 
 /**
+ * Deprecation notice for OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD. The setting was retired with
+ * the agent-spawn preflight context gate and has no effect. Printed once per session here.
+ * Returns the notice text or null when the variable is unset or blank.
+ */
+function retiredAgentPreflightNotice(env = process.env) {
+  if (String(env.OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD ?? '').trim() === '') return null;
+  return '[omc] OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD is retired and has no effect: the agent-spawn preflight context gate was removed. Use OMC_CONTEXT_GUARD_THRESHOLD for context-guard-stop instead (see docs/HOOKS.md).';
+}
+
+/**
  * Retired-point notice for OMC_JEV=intent and OMC_JEV_INTENT_APPLY (scripts/lib/jev-shadow.mjs).
  * Printed once per session here; per-prompt hooks and the HUD do not print it.
  * Returns the notice text or null; any failure leaves session start unchanged.
@@ -1853,6 +1879,8 @@ async function main() {
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
     const retiredIntent = await jevRetiredIntentAtSessionStart();
     if (retiredIntent) userMessages.push(retiredIntent);
+    const retiredPreflight = retiredAgentPreflightNotice();
+    if (retiredPreflight) userMessages.push(retiredPreflight);
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
@@ -1896,6 +1924,14 @@ async function main() {
     }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
     reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);
+    // Opt-in tool pruning (OMC_TOOLPRUNE=apply): after the project has been quiet, its unused tools go to permissions.deny.
+    if (process.env.OMC_TOOLPRUNE === 'apply') {
+      try {
+        const lib = await import(pathToFileURL(join(__dirname, 'lib', 'toolprune.mjs')).href);
+        const pruneNotice = lib.applyToolPruneAtSessionStart(directory);
+        if (pruneNotice) messages.push(pruneNotice);
+      } catch { /* pruning is best-effort and must not delay SessionStart */ }
+    }
 
     // Check for version drift between components
     const driftInfo = detectVersionDrift();

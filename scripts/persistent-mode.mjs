@@ -32,7 +32,9 @@ import { ProgressState, classifyTranscript, isAcknowledgedBlockedExit, MAX_BLOCK
 import { JEV_POINTS } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
+import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -829,12 +831,34 @@ function hasRunningSubagent(trackingPath) {
   });
 }
 
-function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath) {
+function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data) {
+  // OMC_BG_JOBS_GATE=1: when the host lists its background jobs or session crons, the host decides. The HUD and the
+  // tracker are read only when the host lists neither.
+  if (process.env.OMC_BG_JOBS_GATE === "1" && (listsHostWork(data.background_tasks) || listsHostWork(data.session_crons))) {
+    return hostListsPendingWork(data);
+  }
   return (
     hasPendingBackgroundTask(stateDir, sessionId) ||
     hasRunningSubagent(subagentTrackingPath) ||
     hasPendingScheduledWakeup(stateDir, sessionId)
   );
+}
+
+// A Stop field the host fills in: a list, an object or a count (the shapes nonEmptyWait reads).
+function listsHostWork(value) {
+  return (value !== null && typeof value === "object") || typeof value === "number";
+}
+
+// The host decides for the gate: the same reading of background_tasks and session_crons as the Stop wait (waitsOnBackgroundWork).
+function hostListsPendingWork(data) {
+  return waitsOnBackgroundWork(data);
+}
+
+// Team loop (OMC_BG_JOBS_GATE=1): the block reason names the teammates still waiting on the leader.
+function teamWaitersNote(omcRoot, sessionId) {
+  if (process.env.OMC_BG_JOBS_GATE !== "1") return "";
+  const notice = stalledWaitersNotice(stalledWaiters(omcRoot, sessionId));
+  return notice ? `\n\n${notice}` : "";
 }
 
 function normalizeTeamPhase(state) {
@@ -1507,40 +1531,6 @@ function isValidSessionId(sessionId) {
   return typeof sessionId === "string" && SESSION_ID_ALLOWLIST.test(sessionId);
 }
 
-/**
- * Detect if stop was triggered by context-limit related reasons.
- * When context is exhausted, Claude Code needs to stop so it can compact.
- * Blocking these stops causes a deadlock: can't compact because can't stop,
- * can't continue because context is full.
- *
- * See: https://github.com/Yeachan-Heo/oh-my-claudecode/issues/213
- */
-function isContextLimitStop(data) {
-  const reasons = [
-    data.stop_reason,
-    data.stopReason,
-    data.end_turn_reason,
-    data.endTurnReason,
-    data.reason,
-  ]
-    .filter((value) => typeof value === "string" && value.trim().length > 0)
-    .map((value) => value.toLowerCase().replace(/[\s-]+/g, "_"));
-
-  const contextPatterns = [
-    "context_limit",
-    "context_window",
-    "context_exceeded",
-    "context_full",
-    "max_context",
-    "token_limit",
-    "max_tokens",
-    "conversation_too_long",
-    "input_too_long",
-  ];
-
-  return reasons.some((reason) => contextPatterns.some((p) => reason.includes(p)));
-}
-
 const CRITICAL_CONTEXT_STOP_PERCENT = 95;
 
 function estimateContextPercent(transcriptPath) {
@@ -1571,61 +1561,6 @@ function estimateContextPercent(transcriptPath) {
     if (fd !== -1) try { closeSync(fd); } catch { /* best-effort */ }
     return 0;
   }
-}
-
-/**
- * Detect if stop was triggered by user abort (Ctrl+C, cancel button, etc.)
- */
-function isUserAbort(data) {
-  if (data.user_requested || data.userRequested) return true;
-
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-  // Exact-match patterns: short generic words that cause false positives with .includes()
-  const exactPatterns = ["aborted", "abort", "cancel", "interrupt"];
-  // Substring patterns: compound words safe for .includes() matching
-  const substringPatterns = [
-    "user_cancel",
-    "user_interrupt",
-    "ctrl_c",
-    "manual_stop",
-  ];
-
-  return (
-    exactPatterns.some((p) => reason === p) ||
-    substringPatterns.some((p) => reason.includes(p))
-  );
-}
-
-const AUTHENTICATION_ERROR_PATTERNS = [
-  "authentication_error",
-  "authentication_failed",
-  "auth_error",
-  "unauthorized",
-  "unauthorised",
-  "401",
-  "403",
-  "forbidden",
-  "invalid_token",
-  "token_invalid",
-  "token_expired",
-  "expired_token",
-  "oauth_expired",
-  "oauth_token_expired",
-  "invalid_grant",
-  "insufficient_scope",
-];
-
-function isAuthenticationError(data) {
-  const reason = (data.stop_reason || data.stopReason || "").toLowerCase();
-  const endTurnReason = (
-    data.end_turn_reason ||
-    data.endTurnReason ||
-    ""
-  ).toLowerCase();
-
-  return AUTHENTICATION_ERROR_PATTERNS.some(
-    (pattern) => reason.includes(pattern) || endTurnReason.includes(pattern),
-  );
 }
 
 function isScheduledWakeupStop(data) {
@@ -2067,7 +2002,7 @@ async function main() {
       return;
     }
 
-    if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath)) {
+    if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
       emit({ continue: true, suppressOutput: true });
       return;
     }
@@ -2734,6 +2669,7 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
+            reason += teamWaitersNote(omcRoot, sessionIdRaw);
 
             emit({
               decision: "block",
@@ -2770,6 +2706,7 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
+            reason += teamWaitersNote(omcRoot, sessionIdRaw);
 
             emit({ decision: "block", reason });
             return;
