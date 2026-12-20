@@ -662,6 +662,7 @@ def unsafe_declaration(words, assigned):
         return False
     valid = DECLARATION_OPTIONS[builtin]
     transform = frozenset('luiIn') if builtin in ('declare', 'typeset', 'local') else frozenset()
+    compound = frozenset('aA') if builtin in ('declare', 'typeset', 'local') else frozenset()
     for word in words[index + 1:]:
         if word == '--' or word == '-':
             break
@@ -672,6 +673,8 @@ def unsafe_declaration(words, assigned):
             if any(c not in valid for c in flags):
                 return True
             if word.startswith('-') and any(c in transform for c in flags):
+                return True
+            if any(c in compound for c in flags):
                 return True
             continue
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL) and (PARAMETER.search(word) or any(c in word for c in '$`{}*?[')):
@@ -1733,9 +1736,29 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 function_brace_depth += 1
             elif token == '}':
                 function_brace_depth -= 1
+    subshell_events = {}
+    arith_depth = 0
+    for ti, token in enumerate(tokens):
+        if not is_operator(token):
+            continue
+        if token == '((':
+            arith_depth += 1
+            continue
+        opens = len(token) - len(token.lstrip('(')) if token.startswith('(') and token != '(' else 0
+        if token == '(':
+            subshell_events[ti] = ('open', 1)
+        elif token.startswith(')'):
+            closes = len(token) - len(token.lstrip(')'))
+            if arith_depth:
+                consume = min(closes, arith_depth * 2)
+                arith_depth -= consume // 2
+                closes -= consume
+            if closes:
+                subshell_events[ti] = ('close', closes)
     settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
     branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
     groups = []   # for each `{` group that is not closed yet: the names that have a value before it (a group that a pipe or `&` follows runs in a subshell, so what it sets is gone after it)
+    subshell_groups = []
     readonly_names = set()
     for k, words in enumerate(simple):
         run = command_word(words)
@@ -1752,6 +1775,15 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             groups.append(set(settled))
         row = []
         for wi, word in enumerate(words):
+            event = subshell_events.get(starts[k] + wi)
+            if event:
+                kind, count = event
+                if kind == 'open':
+                    for _ in range(count):
+                        subshell_groups.append(set(settled))
+                else:
+                    for _ in range(min(count, len(subshell_groups))):
+                        settled = subshell_groups.pop()
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
             if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or (assignment_builtin is not None and not display_only and wi > run)):
