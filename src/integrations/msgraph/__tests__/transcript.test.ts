@@ -118,24 +118,52 @@ describe('transcript job', () => {
         }),
       }),
     );
-    expect(await handleTranscriptNotification({ id: 'n-5', resource: RESOURCE }, deps)).toBe('failed');
+    expect(await handleTranscriptNotification({ id: 'n-5', resource: RESOURCE }, { ...deps, retryDelaysMs: [] })).toBe('failed');
     expect(emit).not.toHaveBeenCalled();
     expect(jobs()['n-5']).toMatchObject({ state: 'failed', reason: 'Graph transcript: HTTP 500' });
   });
 
-  it('retries a failed notification when it comes again', async () => {
-    let fail = true;
+  it('retries a failed fetch inside the same call, without a second notification, and delivers', async () => {
+    let calls = 0;
     const graph = fakeGraph({
       transcriptContent: vi.fn(async () => {
-        if (fail) throw new GraphError('Graph transcript: HTTP 503', 503);
+        calls += 1;
+        if (calls === 1) throw new GraphError('Graph transcript: HTTP 503', 503);
         return VTT;
       }),
     });
     const { emit, deps } = harness(graph);
-    expect(await handleTranscriptNotification({ id: 'n-6', resource: RESOURCE }, deps)).toBe('failed');
-    fail = false;
-    expect(await handleTranscriptNotification({ id: 'n-6', resource: RESOURCE }, deps)).toBe('delivered');
+    expect(await handleTranscriptNotification({ id: 'n-6', resource: RESOURCE }, { ...deps, retryDelaysMs: [0] })).toBe('delivered');
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(2);
     expect(emit).toHaveBeenCalledTimes(1);
+    expect(jobs()['n-6']?.state).toBe('delivered');
+  });
+
+  it('stops after the last retry and keeps the failed job with its reason', async () => {
+    const graph = fakeGraph({
+      transcriptContent: vi.fn(async () => {
+        throw new GraphError('Graph transcript: HTTP 503', 503);
+      }),
+    });
+    const { emit, deps } = harness(graph);
+    expect(await handleTranscriptNotification({ id: 'n-8', resource: RESOURCE }, { ...deps, retryDelaysMs: [0, 0] })).toBe('failed');
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(3);
+    expect(emit).not.toHaveBeenCalled();
+    expect(jobs()['n-8']).toMatchObject({ state: 'failed', reason: 'Graph transcript: HTTP 503' });
+  });
+
+  it('retries when the channel does not take the event', async () => {
+    const { graph, deps } = harness();
+    let accepted = false;
+    const emit = vi.fn(async () => {
+      const ok = accepted;
+      accepted = true;
+      return ok;
+    });
+    expect(await handleTranscriptNotification({ id: 'n-9', resource: RESOURCE }, { ...deps, emit, retryDelaysMs: [0] })).toBe('delivered');
+    expect(emit).toHaveBeenCalledTimes(2);
+    expect(graph.transcriptContent).toHaveBeenCalledTimes(2);
+    expect(jobs()['n-9']?.state).toBe('delivered');
   });
 
   it('keeps the transcript inside the msgraph folder when the meeting id has path characters', async () => {
