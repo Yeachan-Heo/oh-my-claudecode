@@ -7,3 +7,17 @@ export interface PolicyFinding {
   /** What to do about it; never empty. */
   fixHint: string;
 }
+
+/** The level of a finding: an error, or a warning that the reader should look at but that does not fail a gate. */
+export type FindingSeverity = 'error' | 'warn';
+
+// The checks that report a warning. Every other check reports an error.
+const WARN_CHECKS: ReadonlySet<string> = new Set(['policy/omc-state-unobservable', 'policy/sandbox-allowlist-missing']);
+
+export function severityOf(finding: PolicyFinding): FindingSeverity {
+  return WARN_CHECKS.has(finding.checkId) ? 'warn' : 'error';
+}
+
+export function isFindingSeverity(value: string): value is FindingSeverity {
+  return value === 'error' || value === 'warn';
+}

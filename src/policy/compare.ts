@@ -4,30 +4,12 @@
  * flag may not be dropped. A key the base does not set is no requirement.
  */
 
-import { valueAt } from './evidence.js';
 import type { PolicyDocument } from './schema.js';
 import type { PolicyFinding } from './types.js';
+import { RULE_PATHS, readPath } from './vocabulary.js';
 
 export const CONFORMANCE_WEAKER = 'policy/policy-conformance-weaker';
 export const CONFORMANCE_MISSING = 'policy/policy-conformance-missing';
-
-// Lists that restrict: the file may name fewer entries than the base, and a base list the file omits is a loosening.
-const ALLOW_LISTS = ['permissions.allowModes', 'mcp.servers.allow', 'plugins.allow'];
-// Lists that forbid: the file must keep every entry the base names.
-const DENY_LISTS = ['permissions.denyAllow', 'mcp.servers.deny', 'plugins.deny', 'env.denyVars', 'hooks.denyCommands'];
-// Lists that require: the file must name every entry the base names.
-const REQUIRE_LISTS = ['permissions.requireDeny', 'hooks.requireCommands', 'omc.requireSecurity'];
-// Flags that the base sets to true: the file may not turn them off.
-const REQUIRED_FLAGS = [
-  'sandbox.requireEnabled',
-  'sandbox.requireStrictAllowlist',
-  'mcp.denyRemote',
-  'env.denyPlaintextSecrets',
-];
-
-function at(document: PolicyDocument, path: string): unknown {
-  return valueAt(document, path.split('.'));
-}
 
 function strings(value: unknown): string[] | undefined {
   return Array.isArray(value) && value.every((item) => typeof item === 'string') ? (value as string[]) : undefined;
@@ -46,10 +28,10 @@ function finding(checkId: string, path: string, message: string): PolicyFinding 
 export function comparePolicies(base: PolicyDocument, file: PolicyDocument): PolicyFinding[] {
   const findings: PolicyFinding[] = [];
 
-  for (const path of ALLOW_LISTS) {
-    const baseList = strings(at(base, path));
+  for (const path of RULE_PATHS.allowLists) {
+    const baseList = strings(readPath(base, path));
     if (baseList === undefined) continue;
-    const fileList = strings(at(file, path));
+    const fileList = strings(readPath(file, path));
     if (fileList === undefined) {
       findings.push(finding(CONFORMANCE_WEAKER, path, `${path} is not set, but the base policy restricts it`));
       continue;
@@ -60,29 +42,29 @@ export function comparePolicies(base: PolicyDocument, file: PolicyDocument): Pol
     }
   }
 
-  for (const path of DENY_LISTS) {
-    const baseList = strings(at(base, path));
+  for (const path of RULE_PATHS.denyLists) {
+    const baseList = strings(readPath(base, path));
     if (baseList === undefined) continue;
-    const fileList = strings(at(file, path)) ?? [];
+    const fileList = strings(readPath(file, path)) ?? [];
     const dropped = baseList.filter((entry) => !fileList.includes(entry));
     if (dropped.length > 0) {
       findings.push(finding(CONFORMANCE_WEAKER, path, `${path} drops ${dropped.map((entry) => `"${entry}"`).join(', ')}, which the base policy denies`));
     }
   }
 
-  for (const path of REQUIRE_LISTS) {
-    const baseList = strings(at(base, path));
+  for (const path of RULE_PATHS.requireLists) {
+    const baseList = strings(readPath(base, path));
     if (baseList === undefined) continue;
-    const fileList = strings(at(file, path)) ?? [];
+    const fileList = strings(readPath(file, path)) ?? [];
     const missing = baseList.filter((entry) => !fileList.includes(entry));
     if (missing.length > 0) {
       findings.push(finding(CONFORMANCE_MISSING, path, `${path} lacks ${missing.map((entry) => `"${entry}"`).join(', ')}, which the base policy requires`));
     }
   }
 
-  for (const path of REQUIRED_FLAGS) {
-    if (at(base, path) !== true) continue;
-    const fileValue = at(file, path);
+  for (const path of RULE_PATHS.flags) {
+    if (readPath(base, path) !== true) continue;
+    const fileValue = readPath(file, path);
     if (fileValue === undefined) {
       findings.push(finding(CONFORMANCE_MISSING, path, `${path} is not set, but the base policy requires it`));
     } else if (fileValue !== true) {

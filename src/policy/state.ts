@@ -15,8 +15,15 @@ import {
 } from './attestation.js';
 import { checkPolicy } from './check.js';
 import { collectEvidence, type EvidenceOptions } from './evidence.js';
+import type { OmcStateSource } from './omc-state.js';
 import { parsePolicy, POLICY_RELATIVE_PATH } from './schema.js';
 import type { PolicyFinding } from './types.js';
+
+/** What a check reads beyond the policy file: the team role checked, and the OMC state (the repository's by default). */
+export interface PolicyCheckScope {
+  role?: string;
+  omc?: OmcStateSource;
+}
 
 export interface PolicyState {
   findings: PolicyFinding[];
@@ -39,13 +46,15 @@ function omcSecurity(): ReturnType<typeof getSecurityConfig> {
  * The findings and the attestation of the policy file in `cwd`, or null when there is no policy file. An invalid file
  * gives only its own findings; the attestation covers the file as written either way.
  */
-export function evaluatePolicyState(cwd: string, evidence?: EvidenceOptions): PolicyState | null {
+export function evaluatePolicyState(cwd: string, evidence?: EvidenceOptions, scope: PolicyCheckScope = {}): PolicyState | null {
   const path = join(cwd, POLICY_RELATIVE_PATH);
   if (!existsSync(path)) return null;
   const policyText = readFileSync(path, 'utf8');
   const parsed = parsePolicy(policyText);
   const collected = collectEvidence({ cwd, ...evidence });
-  const findings = parsed.policy === null ? parsed.findings : checkPolicy(parsed.policy, collected, { security: omcSecurity });
+  const findings = parsed.policy === null
+    ? parsed.findings
+    : checkPolicy(parsed.policy, collected, { security: omcSecurity, role: scope.role, omc: scope.omc });
   return { findings, attestation: attestPolicy({ policyText, evidence: collected, findings }) };
 }
 

@@ -9,6 +9,7 @@ import type { PolicyEvidence } from '../evidence.js';
 
 function evidenceWith(mode: string, file = '/repo/.claude/settings.local.json'): PolicyEvidence {
   return {
+    cwd: '/repo',
     settings: [{ label: 'settings.local', file, data: { permissions: { defaultMode: mode } } }],
     mcpServers: [],
   };
@@ -53,7 +54,7 @@ describe('policy attestation', () => {
   });
 
   it('hashes the policy text as written', () => {
-    const attestation = attestPolicy({ policyText: '', evidence: { settings: [], mcpServers: [] }, findings: [] });
+    const attestation = attestPolicy({ policyText: '', evidence: { cwd: '/repo', settings: [], mcpServers: [] }, findings: [] });
     expect(attestation.policyHash).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
   });
 });
