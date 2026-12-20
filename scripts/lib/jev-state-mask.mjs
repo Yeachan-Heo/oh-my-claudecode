@@ -506,6 +506,126 @@ function lexShell(text) {
     }
     return k;
   };
+  const skipRawWord = (at, limit = n) => {
+    let k = at;
+    while (k < limit) {
+      const ch = text[k];
+      if (/\s/.test(ch) || ch === ';' || ch === '&' || ch === '|' || ch === '(' || ch === ')' || ch === '<' || ch === '>') break;
+      if (ch === '\\') { k += 2; continue; }
+      if (ch === "'") {
+        k++;
+        while (k < limit && text[k] !== "'") k++;
+        k++;
+        continue;
+      }
+      if (ch === '"') {
+        k++;
+        while (k < limit && text[k] !== '"') {
+          if (text[k] === '\\') k++;
+          k++;
+        }
+        k++;
+        continue;
+      }
+      if (ch === '`') {
+        k++;
+        while (k < limit && text[k] !== '`') {
+          if (text[k] === '\\') k++;
+          k++;
+        }
+        k++;
+        continue;
+      }
+      if (ch === '$' && text[k + 1] === "'") {
+        k += 2;
+        while (k < limit) {
+          if (text[k] === '\\') k += 2;
+          else if (text[k] === "'") {
+            k++;
+            break;
+          } else k++;
+        }
+        continue;
+      }
+      if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = Math.min(skipRawArithmetic(k + 3), limit); continue; }
+      if (ch === '$' && text[k + 1] === '(') { k = Math.min(skipRawParen(k + 2), limit); continue; }
+      if (ch === '$' && text[k + 1] === '{') { k = Math.min(skipRawParameter(k + 2), limit); continue; }
+      k++;
+    }
+    return k;
+  };
+  const skipRawConditional = (at, limit = n) => {
+    let k = at;
+    while (k < limit) {
+      const ch = text[k];
+      if (ch === '\\') { k += 2; continue; }
+      if (ch === "'") {
+        k++;
+        while (k < limit && text[k] !== "'") k++;
+        k++;
+        continue;
+      }
+      if (ch === '"') {
+        k++;
+        while (k < limit && text[k] !== '"') {
+          if (text[k] === '\\') k++;
+          k++;
+        }
+        k++;
+        continue;
+      }
+      if (ch === '`') {
+        k++;
+        while (k < limit && text[k] !== '`') {
+          if (text[k] === '\\') k++;
+          k++;
+        }
+        k++;
+        continue;
+      }
+      if (ch === '$' && text[k + 1] === "'") {
+        k += 2;
+        while (k < limit) {
+          if (text[k] === '\\') k += 2;
+          else if (text[k] === "'") {
+            k++;
+            break;
+          } else k++;
+        }
+        continue;
+      }
+      if (ch === '$' && text[k + 1] === '(' && text[k + 2] === '(') { k = Math.min(skipRawArithmetic(k + 3), limit); continue; }
+      if (ch === '$' && text[k + 1] === '(') { k = Math.min(skipRawParen(k + 2), limit); continue; }
+      if (ch === '$' && text[k + 1] === '{') { k = Math.min(skipRawParameter(k + 2), limit); continue; }
+      if (ch === ']' && text[k + 1] === ']') return k + 2;
+      k++;
+    }
+    return k;
+  };
+  const scanReservedToken = (at, limit = n) => {
+    let k = at;
+    let token = '';
+    while (k < limit) {
+      const ch = text[k];
+      if (/[A-Za-z0-9_]/.test(ch)) {
+        token += ch;
+        k++;
+        continue;
+      }
+      if (ch === '\\') {
+        if (text[k + 1] === '\n') {
+          k += 2;
+          continue;
+        }
+        if (text[k + 1] === '\r') {
+          k += text[k + 2] === '\n' ? 3 : 2;
+          continue;
+        }
+      }
+      break;
+    }
+    return { token, end: k };
+  };
   const beforeParenIsWord = (openAt) => {
     let p = openAt - 1;
     while (p >= 0 && (text[p] === ' ' || text[p] === '\t')) p--;
@@ -750,11 +870,15 @@ function lexShell(text) {
       state.redirectionPending = false;
       if (!/[\s;&|()<>'"$`\\]/.test(c)) {
         state.atWordStart = false;
-        let k = i;
-        while (k < n && !/[\s;&|()<>]/.test(text[k])) k++;
-        i = k;
+        i = skipRawWord(i);
         continue;
       }
+    }
+    if (c === '[' && text[i + 1] === '[' && state.commandStart && (i + 2 >= n || /[\s;&|()<>]/.test(text[i + 2]))) {
+      consumeWord(state);
+      state.atWordStart = false;
+      i = skipRawConditional(i + 2);
+      continue;
     }
     if (c === '#' && state.atWordStart) {
       i++;
@@ -900,14 +1024,14 @@ function lexShell(text) {
       continue;
     }
     if (/[A-Za-z_]/.test(c) && (i === 0 || /[\s;&|()<>]/.test(text[i - 1]))) {
-      let k = i + 1;
-      while (k < n && /[A-Za-z0-9_]/.test(text[k])) k++;
+      const scanned = scanReservedToken(i);
+      const k = scanned.end;
       if (k < n && !/[\s;&|()<>]/.test(text[k])) {
         consumeWord(state);
         i = k;
         continue;
       }
-      const token = text.slice(i, k);
+      const token = scanned.token;
       if (state.cases.length > 0) {
         const top = state.cases[state.cases.length - 1];
         if (top.state === 'start' && token === 'in') {
@@ -1233,11 +1357,15 @@ function lexShell(text) {
         redirectionPending = false;
         if (!/[\s;&|()<>'"$`\\]/.test(c)) {
           atWordStart = false;
-          let k = j;
-          while (k < end && !/[\s;&|()<>]/.test(text[k])) k++;
-          j = k;
+          j = Math.min(skipRawWord(j, end), end);
           continue;
         }
+      }
+      if (c === '[' && text[j + 1] === '[' && commandStart && (j + 2 >= end || /[\s;&|()<>]/.test(text[j + 2]))) {
+        commandStart = false;
+        atWordStart = false;
+        j = Math.min(skipRawConditional(j + 2, end), end);
+        continue;
       }
       if (c === '$' && text[j + 1] === "'") {
         atWordStart = false;
@@ -1467,8 +1595,8 @@ function lexShell(text) {
         if (top.state === 'pattern' && top.depth === depth && top.patternStart && !/\s/.test(c) && c !== '(') top.patternStart = false;
       }
       if (/[A-Za-z_]/.test(c) && (j === open + 1 || /[\s;&|()<>]/.test(text[j - 1]))) {
-        let k = j + 1;
-        while (k < end && /[A-Za-z0-9_]/.test(text[k])) k++;
+        const scanned = scanReservedToken(j, end);
+        const k = scanned.end;
         if (k < end && !/[\s;&|()<>]/.test(text[k])) {
           // The run is only part of a shell word (`case-helper`, `in-x`): consume it as an ordinary word.
           commandStart = false;
@@ -1476,7 +1604,7 @@ function lexShell(text) {
           j = k;
           continue;
         }
-        const token = text.slice(j, k);
+        const token = scanned.token;
         if (cases.length > 0) {
           const top = cases[cases.length - 1];
           if (top.depth === depth) {

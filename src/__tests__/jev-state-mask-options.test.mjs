@@ -690,6 +690,31 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('consumes mixed-quoted and escaped redirection operands as complete shell words', () => {
+    for (const input of [
+      `curl $(> out" file"; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(> out" file"; printf https://example.com/) -U user:${SECRET}'`,
+      `curl $(> out\\ file; printf https://example.com/) -U user:${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps conditional-expression operands out of keyword recognition', () => {
+    for (const input of [
+      `curl $([[ a == x || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $([[ a == x || case == case && in == in ]]; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('joins line continuations before recognizing reserved words', () => {
+    const raw = [
+      `command $(ca${String.fromCharCode(92)}`,
+      `se x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+    ].join(String.fromCharCode(10));
+    const quoted = `bash -c 'command $(ca${String.fromCharCode(92)}${String.fromCharCode(10)}se x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(raw)).not.toContain(SECRET);
+    expect(asText(quoted)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],
