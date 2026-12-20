@@ -123,6 +123,18 @@ describe('omc instructions propose', () => {
     expect(comments).toHaveLength(1);
   });
 
+  it('exits 2 when there is no origin to push to', async () => {
+    await seedMemory(sandbox);
+    git(sandbox.root, ['remote', 'remove', 'origin']);
+    const logger = captureLogger();
+
+    const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(2);
+    expect(logger.errors.join('\n')).toMatch(/origin/);
+    expect(existsSync(join(sandbox.root, '.omc', 'instructions-decisions.json'))).toBe(false);
+  });
+
   it('starts fresh from the base when the PR was closed after a person committed', async () => {
     await seedMemory(sandbox);
     await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger());
