@@ -14,4 +14,8 @@ describe('isExplicitCancelCommand stop reason fields', () => {
   it('should fall through an empty stop_reason to stopReason', () => {
     expect(isExplicitCancelCommand({ stop_reason: '', stopReason: 'cancel' })).toBe(true);
   });
+
+  it('should not throw on a numeric stop reason', () => {
+    expect(isExplicitCancelCommand({ stop_reason: 1 as unknown as string })).toBe(false);
+  });
 });

@@ -44,4 +44,12 @@ describe('isAuthenticationError (fix #1308 - OAuth expiry loop)', () => {
     const context: StopContext = { stop_reason: null as unknown as string };
     expect(isAuthenticationError(context)).toBe(false);
   });
+
+  it('does not throw on a numeric HTTP status and matches it', () => {
+    expect(isAuthenticationError({ stop_reason: 401 as unknown as string })).toBe(true);
+  });
+
+  it('does not read the generic reason field', () => {
+    expect(isAuthenticationError({ reason: 'finished 4032 lines' })).toBe(false);
+  });
 });

@@ -82,6 +82,10 @@ describe('isUserAbort', () => {
     expect(isUserAbort({ stop_reason: '', stopReason: 'cancel' })).toBe(true);
   });
 
+  it('should not throw on a numeric stop reason', () => {
+    expect(isUserAbort({ stop_reason: 401 as unknown as string })).toBe(false);
+  });
+
   it('should return false for empty stop reason', () => {
     expect(isUserAbort({ stop_reason: '' })).toBe(false);
   });

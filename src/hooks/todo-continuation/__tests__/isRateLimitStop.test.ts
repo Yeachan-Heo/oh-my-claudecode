@@ -7,9 +7,13 @@ describe('isRateLimitStop (fix #777 - ralph infinite retry loop)', () => {
     expect(isRateLimitStop({ stop_reason: 'Rate Limited' })).toBe(true);
   });
 
-  it('should read the reason field and fall through an empty stop_reason', () => {
-    expect(isRateLimitStop({ reason: 'rate_limit' })).toBe(true);
+  it('should fall through an empty stop_reason to stopReason', () => {
     expect(isRateLimitStop({ stop_reason: '', stopReason: 'rate_limit' })).toBe(true);
+  });
+
+  it('should not read the generic reason field', () => {
+    expect(isRateLimitStop({ reason: 'rate_limit' })).toBe(false);
+    expect(isRateLimitStop({ reason: 'Task complete: capacity planning done' })).toBe(false);
   });
 
   it('should not throw on a numeric HTTP status and should match it', () => {
