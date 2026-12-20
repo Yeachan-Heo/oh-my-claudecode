@@ -1047,6 +1047,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       "command -p bash -c 'echo changed > .git/config'", "bash -c -o pipefail 'echo changed > .git/config'", "<<'EOF' bash\ncp src .git/config\nEOF",
       "'bash' <<'EOF'\ncp src .git/config\nEOF", "bash <<<'echo start; ''cp src .git/config;'", "# <<'EOF'\nbash <<'EOF'\ncp src .git/config\nEOF",
       "echo \"$(ca\\\nse x in x) cp src .git/config;; esac)\"",
+      "bash -c</dev/null 'echo changed > .git/config'", "bash -c -eo pipefail 'echo changed > .git/config'", 'echo "<<\'EOF\'"; bash <<\'EOF\'\ncp src .git/config\nEOF',
+      "cat <<'DATA'; bash <<'SCRIPT'\nignored\nDATA\ncp src .git/config\nSCRIPT",
     ])).toEqual([]);
     expect(passedOf([
       'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
@@ -1059,6 +1061,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       'eval echo hi', "bash <<< 'echo hi'", "bash -c '< /dev/null; ls'", 'find . -maxdepth 0 -exec echo hi \\;',
       'command -p ls', "bash -c -o pipefail 'ls'", "<<'EOF' cat\nhi\nEOF",
       "'bash' -c 'ls'", '# comment\nls',
+      "bash -c</dev/null 'ls'", "bash -c -eo pipefail 'ls'", 'echo "<<\'EOF\'"', "cat <<'DATA'; cat <<'S'\na\nDATA\nb\nS",
     ])).toEqual([]);
   });
 });

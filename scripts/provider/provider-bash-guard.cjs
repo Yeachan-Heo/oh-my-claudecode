@@ -963,7 +963,11 @@ const shellScriptOperands = (command) => {
   try { text = normalizeRedirects(writeCheckText(command)); } catch { return []; }
   const out = [];
   for (const segment of text.split(SCAN_SEGMENTS)) {
-    const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean));
+    // an option word may carry its redirect (bash -c</dev/null script): the two parts are read apart
+    const words = withoutRedirects(segment.trim().split(/\s+/).filter(Boolean).flatMap((w) => {
+      const m = /^(-[A-Za-z]+)(\d*(?:<<<|<<|<>|<|>>|>).*)$/.exec(w);
+      return m ? [m[1], m[2]] : [w];
+    }));
     if (!SHELLS.has(programWord(words.map(restoreQuoted)))) continue;
     const k = words.findIndex((w) => /^-[A-Za-z]*c[A-Za-z]*$/.test(restoreQuoted(w)));
     if (k < 0) continue;
@@ -974,7 +978,7 @@ const shellScriptOperands = (command) => {
       const word = restoreQuoted(words[index]);
       if (!/^-/.test(word)) break;
       index++;
-      if (/^-[oO]$/.test(word) || /^--(?:rcfile|init-file)$/.test(word)) index++; // an option of the shell that follows -c takes its own operand (bash -c -o pipefail 'script')
+      if (/^-[A-Za-z]*[oO][A-Za-z]*$/.test(word) || /^--(?:rcfile|init-file)$/.test(word)) index++; // an option of the shell that follows -c takes its own operand (bash -c -o pipefail 'script', -eo too)
     }
     if (index < words.length) out.push(restoreQuoted(words[index]));
   }
@@ -1007,38 +1011,63 @@ function shellHeredocBodies(command) {
     const head = readsScript(before);
     return programWord(head.words) ? head.shell : readsScript(after).shell;
   };
-  const commented = (index) => {
-    const lineStart = source.lastIndexOf('\n', index - 1) + 1;
-    for (let k = lineStart; k < index; k++) if (source[k] === '#' && (k === lineStart || /[ \t;&|()]/.test(source[k - 1]))) return true; // the # starts a word: the rest of the line is a comment
-    return false;
-  };
+  let lineStart = 0;
+  let heredocs = []; // the heredocs opened on the current line: their bodies follow the newline, in that order
   for (let i = 0; i < source.length; i++) {
-    if (source[i] !== '<' || source[i + 1] !== '<' || commented(i)) continue;
+    const ch = source[i];
+    if (ch === '\\') { i++; continue; }
+    if (ch === "'" || ch === '"') { // a quoted span is data: no operator and no comment starts inside it (echo "<<'EOF'" prints text)
+      for (i++; i < source.length; i++) { if (ch === '"' && source[i] === '\\') { i++; continue; } if (source[i] === ch) break; }
+      continue;
+    }
+    if (ch === '#' && (i === lineStart || /[ \t;&|()]/.test(source[i - 1]))) { // a comment runs to the end of the line
+      const nl = source.indexOf('\n', i);
+      if (nl < 0) break;
+      i = nl - 1;
+      continue;
+    }
+    if (ch === '\n') {
+      let bodyStart = i + 1;
+      let lineEnd = i;
+      for (const open of heredocs) {
+        const scan = scanHeredoc(source, bodyStart, open.heredoc);
+        if (!scan.found) { lineEnd = source.length; break; }
+        if (open.shell) bodies.push(source.slice(bodyStart, scan.bodyEnd));
+        bodyStart = scan.nextStart;
+        lineEnd = scan.lineEnd;
+      }
+      heredocs = [];
+      lineStart = lineEnd + 1;
+      i = lineEnd;
+      continue;
+    }
+    if (ch !== '<' || source[i + 1] !== '<') continue;
     if (source[i + 2] === '<') { // a here-string is literal text: its word (quoted or bare) is the script the shell reads
       let j = i + 3;
       while (source[j] === ' ' || source[j] === '\t') j++;
       // the operand is the concatenation of its quoted spans and bare characters (<<<'a''b' is the word ab)
       let word = '';
       for (let k = j; k < source.length; k++) {
-        const ch = source[k];
-        if (ch === "'") { k++; while (k < source.length && source[k] !== "'") { word += source[k]; k++; } continue; }
-        if (ch === '"') { k++; while (k < source.length && source[k] !== '"') { if (source[k] === '\\' && k + 1 < source.length) { word += source[k + 1]; k += 2; continue; } word += source[k]; k++; } continue; }
-        if (ch === '\\' && k + 1 < source.length) { word += source[k + 1]; k++; continue; }
-        if (/[ \t\n;&|<>()]/.test(ch)) { j = k; break; }
-        word += ch;
+        const c = source[k];
+        if (c === "'") { k++; while (k < source.length && source[k] !== "'") { word += source[k]; k++; } continue; }
+        if (c === '"') { k++; while (k < source.length && source[k] !== '"') { if (source[k] === '\\' && k + 1 < source.length) { word += source[k + 1]; k += 2; continue; } word += source[k]; k++; } continue; }
+        if (c === '\\' && k + 1 < source.length) { word += source[k + 1]; k++; continue; }
+        if (/[ \t\n;&|<>()]/.test(c)) { j = k; break; }
+        word += c;
         j = k + 1;
       }
-      if (word && receives(source.slice(0, i), source.slice(j))) bodies.push(word);
-      i = j;
+      if (word && receives(source.slice(lineStart, i), source.slice(j))) bodies.push(word);
+      i = j - 1;
       continue;
     }
     const wordInfo = readHeredocWord(source, i + 2);
     if (!wordInfo.present) continue;
     const newline = source.indexOf('\n', wordInfo.end);
-    if (newline < 0) break;
-    const scan = scanHeredoc(source, newline + 1, { delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
-    if (receives(source.slice(0, i), source.slice(wordInfo.end, newline))) bodies.push(source.slice(newline + 1, scan.bodyEnd));
-    i = scan.found ? scan.lineEnd : source.length;
+    heredocs.push({
+      heredoc: { delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted },
+      shell: receives(source.slice(lineStart, i), source.slice(wordInfo.end, newline < 0 ? source.length : newline)),
+    });
+    i = wordInfo.end - 1;
   }
   return bodies;
 }
