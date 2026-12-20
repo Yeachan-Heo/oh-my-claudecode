@@ -129,6 +129,13 @@ describe.skipIf(process.platform === 'win32')('account session guard (credential
     expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
   });
 
+  it('refuses env when the command it runs prints the environment (printenv under any env option or path), and lets env run an ordinary command', () => {
+    const yes = ['env printenv', 'env -i printenv', 'env -- printenv', 'env -u PATH printenv', '/usr/bin/env printenv', 'env /usr/bin/printenv', 'env bash -c printenv'];
+    expect(yes.filter((c) => !denied(bash(c)))).toEqual([]);
+    const no = ['env NAME=value make build', 'env -i ls -la', 'env -u PATH node script.js', 'env -- git status', 'env FOO=1 npm test'];
+    expect(no.filter((c) => denied(bash(c)))).toEqual([]);
+  });
+
   it('lets through the text that names the environment only inside a message, a single-quoted string or a quoted here-document', () => {
     const ordinary = ["curl -d '{\"Env\":[\"A=1\"]}' http://localhost:2375/containers/create", 'git commit -m "Env: add staging"', "cat > x.sh <<'EOF'\nfor k in \"${!map[@]}\"\nEOF", 'grep -c printenv file.txt', 'git commit -m "print env"'];
     expect(ordinary.filter((c) => denied(bash(c)))).toEqual([]);
