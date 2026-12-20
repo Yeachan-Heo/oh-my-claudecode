@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -9,9 +9,10 @@ const REPO = fileURLToPath(new URL('../../../../', import.meta.url));
 const BUILD_CLI = join(REPO, 'scripts', 'build-cli.mjs');
 const BUILD_TIMEOUT = 120_000;
 
-// The bundle is built from the current sources into a directory at the repo root, the same depth as bridge/, so the
-// dist/ import and the packages kept external resolve as they do for the shipped bundle. The committed bridge/cli.cjs
-// is not used: a stale or unbuilt bundle must not pass or fail this test.
+// The bundle is built from the current sources into <tmp>/bridge/cli.cjs under a directory at the repo root, so the
+// packages kept external resolve as they do for the shipped bundle. The package root of a bundle is the parent of bridge/,
+// and the agent prompts are read from its agents/ folder: a copy of the repo's agents/ is put there. The committed
+// bridge/cli.cjs is not used: a stale or unbuilt bundle must not pass or fail this test.
 let buildDir: string;
 let bundle: string;
 
@@ -19,7 +20,9 @@ let box: Sandbox & { restore: () => void };
 
 beforeAll(() => {
   buildDir = mkdtempSync(join(REPO, 'tuner-bundle-'));
-  bundle = join(buildDir, 'cli.cjs');
+  mkdirSync(join(buildDir, 'bridge'));
+  cpSync(join(REPO, 'agents'), join(buildDir, 'agents'), { recursive: true });
+  bundle = join(buildDir, 'bridge', 'cli.cjs');
   execFileSync(process.execPath, [BUILD_CLI, bundle], { cwd: REPO, stdio: 'pipe', timeout: BUILD_TIMEOUT });
 }, BUILD_TIMEOUT);
 
