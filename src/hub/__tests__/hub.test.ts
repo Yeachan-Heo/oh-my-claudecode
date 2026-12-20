@@ -422,4 +422,45 @@ describe('hub page', () => {
     expect(dom.created.some((element) => element.textContent === NAME)).toBe(true);
     expect(dom.created.some((element) => element.tagName === 'IMG')).toBe(false);
   });
+
+  it('keeps the answer a person picked when the page refreshes', async () => {
+    const { port } = await start({}, { secret: SECRET });
+    const reply = await send(port, 'GET', '/', { cookie: `omc_hub=${encodeURIComponent(SECRET)}` });
+    const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(reply.body)?.[1] ?? '';
+    const dom = fakeDocument(reply.body);
+    const fetchStub = async (url: string) => {
+      const data: Record<string, unknown> = url.startsWith('/api/sessions')
+        ? { sessions: [] }
+        : url.startsWith('/api/questions')
+          ? { questions: [{ ...QUESTION, session: 's1' }], errors: [] }
+          : { requests: [], errors: [] };
+      return { ok: true, status: 200, json: async () => data };
+    };
+    let tick: () => void = () => {};
+    runInNewContext(script, {
+      document: dom.document,
+      fetch: fetchStub,
+      EventSource: class {
+        close() {}
+      },
+      setInterval: (refresh: () => void) => {
+        tick = refresh;
+        return 0;
+      },
+      clearInterval: () => {},
+      console,
+    });
+    const settle = async () => {
+      for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setTimeout(resolve, 5));
+    };
+    await settle();
+    const [picked] = dom.created.filter((element) => element.tagName === 'SELECT');
+    expect(picked).toBeDefined();
+    picked.value = 'B';
+    tick();
+    await settle();
+    const selects = dom.created.filter((element) => element.tagName === 'SELECT');
+    expect(selects).toHaveLength(2);
+    expect(selects[1].value).toBe('B');
+  });
 });
