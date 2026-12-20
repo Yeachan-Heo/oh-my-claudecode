@@ -45,5 +45,13 @@ describe('recovery error classification', () => {
         )
       ).toMatchObject({ currentTokens: 215000, maxTokens: 200000 });
     });
+
+    it('takes the count when one or two words sit between it and "tokens"', () => {
+      expect(
+        parseTokenLimitError(
+          'HTTP 400: token limit exceeded: 215000 input tokens exceed the limit of 200000'
+        )
+      ).toMatchObject({ currentTokens: 215000, maxTokens: 200000 });
+    });
   });
 });
