@@ -1,10 +1,10 @@
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAllTools, buildListToolsResponse, builtinToolNames } from '../../mcp/tool-registry.js';
-import { configureCustomTools, reloadCustomTools } from '../custom/state.js';
+import { configureCustomTools, getCustomTools, reloadCustomTools } from '../custom/state.js';
 
 let root: string;
 let toolsDir: string;
@@ -301,6 +301,73 @@ describe('custom tools: reload', () => {
 
     const entry = listedTools({ OMC_ENABLE_TOOLS: 'custom' }).find((tool) => tool.name === 'echo_upper');
     expect(entry?.description).toBe('Edited description.');
+  });
+
+  it('keeps the tools of the newer reload when an older, slower load finishes last', async () => {
+    writeModule(
+      toolsDir,
+      'slow.mjs',
+      `export default async ({ z }) => {
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  return { name: 'slow_tool', description: 'Slow factory.', schema: { text: z.string() }, handler: ({ text }) => text };
+};
+`,
+    );
+    configureCustomTools({
+      env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir },
+      cwd: root,
+      reserved: builtinToolNames(),
+      log: (line) => logs.push(line),
+    });
+    const older = reloadCustomTools();
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    writeModule(
+      toolsDir,
+      'slow.mjs',
+      `export default ({ z }) => ({ name: 'fast_tool', description: 'Replacement.', schema: { text: z.string() }, handler: ({ text }) => text });
+`,
+    );
+    expect(await reloadCustomTools()).toEqual(['fast_tool']);
+    await older;
+    expect(getCustomTools().map((tool) => tool.name)).toEqual(['fast_tool']);
+  }, 20_000);
+});
+
+describe('custom tools: error results', () => {
+  const MODE_TOOL = `export default ({ z }) => ({
+  name: 'mode_tool',
+  description: 'Picks a mode.',
+  schema: { mode: z.enum(['fast', 'slow']) },
+  handler: ({ mode }) => { if (mode === 'fast') throw new Error('C'.repeat(200000)); return mode; },
+});
+`;
+
+  async function callModeTool(mode: string) {
+    writeModule(toolsDir, 'mode_tool.mjs', MODE_TOOL);
+    await load({ OMC_ENABLE_TOOLS: 'custom' });
+    const tool = buildAllTools({ OMC_ENABLE_TOOLS: 'custom' }).find((t) => t.name === 'mode_tool');
+    return tool!.handler({ mode });
+  }
+
+  it('caps and frames a validation message that embeds a long argument', async () => {
+    const result = await callModeTool('A'.repeat(80000));
+    expect(result.isError).toBe(true);
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(64 * 1024);
+    expect(result.content[0].text).toContain('UNTRUSTED CLI RESPONSE (mode_tool:custom)');
+  });
+
+  it('caps and frames the message of an error that a handler throws', async () => {
+    const result = await callModeTool('fast');
+    expect(result.isError).toBe(true);
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(64 * 1024);
+    expect(result.content[0].text).toContain('UNTRUSTED CLI RESPONSE (mode_tool:custom)');
+  });
+});
+
+describe('custom tools: the documented global directory', () => {
+  it('names the directory the loader reads on Linux, which is under XDG_CONFIG_HOME', () => {
+    const docs = readFileSync(join(import.meta.dirname, '../../../docs/TOOLS.md'), 'utf8');
+    expect(docs).toContain('${XDG_CONFIG_HOME:-~/.config}/omc/tools');
   });
 });
 

@@ -250,6 +250,25 @@ describe('computer observation (PostToolUse, opt-in OMC_COMPUTER=1)', () => {
     const cut = trimTree(tree, TREE_BUDGET_BYTES);
     expect(cut.split('\n').some(line => line.startsWith(`  - [${focusedLate}] `) && line.endsWith(' focused'))).toBe(true);
   });
+
+  // The marker and a focused row that is nearly the whole budget do not fit together: the quoted value gives way, not the flag.
+  it.each([11900, 13000])('keeps the word focused of a row with a %i-byte value when the marker and the row are over the budget', (size) => {
+    const row = (i) => (i === 20
+      ? `  [20] TextArea "Note" value="${'A'.repeat(size)}" focused`
+      : `  [${i}] Button "Save ${i}"`);
+    const lines = ['window_id=7 pid=42 elements=21', ''];
+    for (let i = 0; i < 21; i++) lines.push(row(i));
+    const tree = lines.join('\n');
+
+    const cut = trimTree(tree, TREE_BUDGET_BYTES);
+    expect(bytes(cut)).toBeLessThanOrEqual(TREE_BUDGET_BYTES);
+    expect(cut.startsWith('[tree trimmed:')).toBe(true);
+    expect(cut.split('\n').some(line => line.startsWith('  [20] TextArea "Note" value="') && line.endsWith('" focused'))).toBe(true);
+
+    const result = observeComputerResult(CUA_TREE, { content: [{ type: 'text', text: tree }] }, TREE_BUDGET_BYTES);
+    expect(result.changed).toBe(true);
+    expect(result.value.content[0].text.endsWith('" focused')).toBe(true);
+  });
 });
 
 describe('computer failure note (PostToolUseFailure, opt-in OMC_COMPUTER=1)', () => {
