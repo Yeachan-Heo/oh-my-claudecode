@@ -1,8 +1,8 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { whatsNewList, whatsNewRecord } from '../../../cli/commands/whats-new.js';
 import { getRuntimePackageVersion } from '../../../lib/version.js';
 import { ledgerPath, readLedger, writeLedger } from '../ledger.js';
@@ -63,16 +63,29 @@ describe('whats-new manifest', () => {
 });
 
 describe('whats-new consent', () => {
+  // Scripts that the real-dist test runs. Session start loads dist/ from next to its own scripts/ directory.
+  let scriptRoot = REPO_ROOT;
+  let buildRoot: string | undefined;
+
   beforeAll(() => {
-    // The session-start notice loads the compiled notifications module from dist/; it is built here when missing.
-    if (!existsSync(NOTICE_MODULE)) {
-      execFileSync(process.execPath, [join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', join(REPO_ROOT, 'tsconfig.build.json')], {
-        cwd: REPO_ROOT,
-        stdio: 'pipe',
-        timeout: 600_000,
-      });
-    }
+    // The session-start notice loads whatsNewNotice from the compiled notifications module in dist/. When that module is
+    // missing or was built before the export existed, the build goes to a temp dir, so the shared REPO_ROOT/dist is never written.
+    if (existsSync(NOTICE_MODULE) && readFileSync(NOTICE_MODULE, 'utf8').includes('whatsNewNotice')) return;
+    buildRoot = mkdtempSync(join(tmpdir(), 'omc-whats-new-build-'));
+    cpSync(join(REPO_ROOT, 'package.json'), join(buildRoot, 'package.json'));
+    symlinkSync(join(REPO_ROOT, 'node_modules'), join(buildRoot, 'node_modules'), 'junction');
+    cpSync(join(REPO_ROOT, 'scripts'), join(buildRoot, 'scripts'), { recursive: true });
+    execFileSync(
+      process.execPath,
+      [join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', join(REPO_ROOT, 'tsconfig.build.json'), '--outDir', join(buildRoot, 'dist')],
+      { cwd: REPO_ROOT, stdio: 'pipe', timeout: 600_000 },
+    );
+    scriptRoot = buildRoot;
   }, 600_000);
+
+  afterAll(() => {
+    if (buildRoot !== undefined) rmSync(buildRoot, { recursive: true, force: true });
+  });
 
   let home: string;
   let config: string;
@@ -279,7 +292,7 @@ describe('whats-new consent', () => {
         OMC_NOTIFY: '0',
       };
       if (notice) env.OMC_WHATS_NEW_NOTICE = '1';
-      const result = spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'session-start.mjs')], {
+      const result = spawnSync(process.execPath, [join(scriptRoot, 'scripts', 'session-start.mjs')], {
         cwd: dir,
         input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: 'whats-new-notice', cwd: dir, source: 'startup' }),
         encoding: 'utf8',
@@ -303,13 +316,17 @@ describe('whats-new consent', () => {
   }, 120000);
 
   // The hook scripts are copied next to a stub of dist/notifications/index.js, so the test shows what session start
-  // reads from the shipped module, with no build and no dist/features file.
-  function runSessionStartWithStubNotifications(stub: string) {
+  // reads from the shipped module, with no build and no dist/features file unless oldPathFile is given.
+  function runSessionStartWithStubNotifications(stub: string, oldPathFile?: string) {
     const root = mkdtempSync(join(tmpdir(), 'omc-whats-new-stub-'));
     try {
       cpSync(join(REPO_ROOT, 'scripts'), join(root, 'scripts'), { recursive: true });
       mkdirSync(join(root, 'dist', 'notifications'), { recursive: true });
       writeFileSync(join(root, 'dist', 'notifications', 'index.js'), stub);
+      if (oldPathFile !== undefined) {
+        mkdirSync(join(root, 'dist', 'features', 'whats-new'), { recursive: true });
+        writeFileSync(join(root, 'dist', 'features', 'whats-new', 'notice.js'), oldPathFile);
+      }
       writeFileSync(join(root, 'package.json'), JSON.stringify({ version: CURRENT }));
       const project = join(home, 'project');
       mkdirSync(project, { recursive: true });
@@ -347,7 +364,25 @@ describe('whats-new consent', () => {
     expect(additionalContextOf(result.stdout)).toContain('notice from the shipped module');
   }, 120000);
 
-  it('session start adds no notice and exits 0 when the shipped notifications module lacks the export', () => {
+  it('session start keeps its normal output and adds no notice when the shipped module exports whatsNewNotice as a non-function', () => {
+    const answered = Object.fromEntries(
+      WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
+    );
+    writeLedger(ledgerPath(), { seenVersion: CURRENT, answered });
+
+    // A dist/features file from before the move would give a notice. The hook must not read it, so this test fails
+    // against the literal dist/features path that the hook read before. A crash would leave stdout empty and fail the JSON parse.
+    const result = runSessionStartWithStubNotifications(
+      "export const notify = async () => null;\nexport const whatsNewNotice = 'not a function';\n",
+      "export const whatsNewNotice = () => 'notice from the old path';\n",
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout.trim()).continue).toBe(true);
+    expect(additionalContextOf(result.stdout)).not.toContain('wait for a decision');
+    expect(additionalContextOf(result.stdout)).not.toContain('notice from the old path');
+  }, 120000);
+
+  it('session start adds no notice when the shipped module has no whatsNewNotice export', () => {
     const answered = Object.fromEntries(
       WHATS_NEW_MANIFEST.filter((entry) => entry.id !== 'OMC_JEV').map((entry) => [entry.id, 'off' as const]),
     );
@@ -355,6 +390,26 @@ describe('whats-new consent', () => {
 
     const result = runSessionStartWithStubNotifications('export const notify = async () => null;\n');
     expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout.trim()).continue).toBe(true);
     expect(additionalContextOf(result.stdout)).not.toContain('wait for a decision');
   }, 120000);
+
+  it('importing the notifications module reads no ledger while the notice is off', async () => {
+    const actual = await vi.importActual<typeof import('../ledger.js')>('../ledger.js');
+    const readLedgerSpy = vi.fn(actual.readLedger);
+    vi.resetModules();
+    vi.doMock('../ledger.js', () => ({ ...actual, readLedger: readLedgerSpy }));
+    try {
+      const { whatsNewNotice: barrelNotice } = await import('../../../notifications/index.js');
+      expect(readLedgerSpy).not.toHaveBeenCalled();
+
+      // Positive control: the same spy sees the read once the switch is on, so the zero count above is not a broken mock.
+      process.env.OMC_WHATS_NEW_NOTICE = '1';
+      barrelNotice();
+      expect(readLedgerSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.doUnmock('../ledger.js');
+      vi.resetModules();
+    }
+  });
 });
