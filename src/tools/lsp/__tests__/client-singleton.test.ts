@@ -32,13 +32,30 @@ describe('lspClientManager signal cleanup', () => {
     }
   }
 
-  it('ends the process with the signal when no other listener is left', async () => {
+  it('keeps the default: kills the servers and leaves the process running', async () => {
+    const { LspClientManager } = await import('../client.js');
     await withoutSigtermListeners(async () => {
-      const { LspClientManager } = await import('../client.js');
       // Spy instead of signalling: process.emit runs the listeners without sending a real signal.
       const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
       try {
         const manager = new LspClientManager();
+        process.emit('SIGTERM');
+
+        expect(kill).not.toHaveBeenCalled();
+        expect(process.listenerCount('SIGTERM')).toBe(1);
+        await manager.disconnectAll();
+      } finally {
+        kill.mockRestore();
+      }
+    });
+  });
+
+  it('ends the process with the signal when the option is on and no other listener is left', async () => {
+    const { LspClientManager } = await import('../client.js');
+    await withoutSigtermListeners(async () => {
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+      try {
+        const manager = new LspClientManager({ exitOnSignal: true });
         process.emit('SIGTERM');
 
         expect(kill).toHaveBeenCalledWith(process.pid, 'SIGTERM');
@@ -49,14 +66,14 @@ describe('lspClientManager signal cleanup', () => {
     });
   });
 
-  it('leaves the signal to another listener when one is still registered', async () => {
+  it('leaves the signal to another listener when the option is on and one is still registered', async () => {
+    const { LspClientManager } = await import('../client.js');
     await withoutSigtermListeners(async () => {
-      const { LspClientManager } = await import('../client.js');
       const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
       const other = vi.fn();
       process.on('SIGTERM', other);
       try {
-        const manager = new LspClientManager();
+        const manager = new LspClientManager({ exitOnSignal: true });
         process.emit('SIGTERM');
 
         expect(other).toHaveBeenCalledOnce();
