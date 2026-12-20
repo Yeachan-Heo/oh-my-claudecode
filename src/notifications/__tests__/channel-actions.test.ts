@@ -111,20 +111,20 @@ afterEach(() => {
 
 describe("runChannelAction: send, react and the target check", () => {
   it("reacts to a Discord message with the emoji in the URL", async () => {
-    const result = await act({ action: "react", channel: "discord-bot", target: "C1", messageId: "m1", emoji: "👍" });
+    const result = await act({ action: "react", channel: "discord-bot", target: "C1", messageId: "1001", emoji: "👍" });
 
     expect(result).toBe("reacted");
     expect(calls).toHaveLength(1);
     expect(calls[0].method).toBe("PUT");
-    expect(calls[0].url).toBe("https://discord.com/api/v10/channels/C1/messages/m1/reactions/%F0%9F%91%8D/@me");
+    expect(calls[0].url).toBe("https://discord.com/api/v10/channels/C1/messages/1001/reactions/%F0%9F%91%8D/@me");
     expect(calls[0].headers.Authorization).toBe("Bot dtoken");
   });
 
   it("removes a Discord reaction with DELETE on the same path", async () => {
-    await act({ action: "react", channel: "discord-bot", target: "C1", messageId: "m1", emoji: "👍", remove: true });
+    await act({ action: "react", channel: "discord-bot", target: "C1", messageId: "1001", emoji: "👍", remove: true });
 
     expect(calls[0].method).toBe("DELETE");
-    expect(calls[0].url).toBe("https://discord.com/api/v10/channels/C1/messages/m1/reactions/%F0%9F%91%8D/@me");
+    expect(calls[0].url).toBe("https://discord.com/api/v10/channels/C1/messages/1001/reactions/%F0%9F%91%8D/@me");
   });
 
   it("sends a Telegram message as a reply with reply_to_message_id", async () => {
@@ -397,7 +397,7 @@ describe("messageChannelTool", () => {
   it("runs the action with the configured platforms", async () => {
     const tool = messageChannelTool({ config: () => config, http });
 
-    const result = await tool.handler({ action: "react", channel: "discord-bot", target: "C1", messageId: "m1", emoji: "👍" });
+    const result = await tool.handler({ action: "react", channel: "discord-bot", target: "C1", messageId: "1001", emoji: "👍" });
 
     expect(result).toBe("reacted");
     expect(calls).toHaveLength(1);
