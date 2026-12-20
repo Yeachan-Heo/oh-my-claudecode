@@ -107,7 +107,7 @@ export function releaseTunerLock(handle: FileLockHandle): void {
 export function formatTunerStatus(directory: string, now: number = Date.now()): string[] {
   const state = readTunerState(directory);
   const lines = [
-    `tuner = ${state.mode}`,
+    `tuner: ${state.mode}`,
     `daily limit: ${dailyCallLimit()} calls per tuner (OMC_TUNER_DAILY_CALLS)`,
   ];
   if (state.pausedUntil !== undefined && state.pausedUntil > now) {
