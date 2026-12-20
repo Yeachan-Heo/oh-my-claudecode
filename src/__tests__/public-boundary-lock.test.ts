@@ -15,7 +15,7 @@ vi.unmock('child_process');
 vi.unmock('node:child_process');
 
 import { acceptPublicBoundaryRulesCommand, publicCheckCommand } from '../cli/commands/public-check.js';
-import { publicBoundaryLockDenial } from '../../scripts/lib/public-boundary.mjs';
+import { publicBoundaryLockDenial, publicBoundarySnapshotPath } from '../../scripts/lib/public-boundary.mjs';
 
 const PRE_TOOL_SCRIPT = join(process.cwd(), 'scripts', 'pre-tool-enforcer.mjs');
 const SESSION_START_SCRIPT = join(process.cwd(), 'scripts', 'session-start.mjs');
@@ -408,8 +408,10 @@ describe('public boundary lock: omc public-check and the rules acceptance', () =
     writeRules({ orgMarkers: ['Projekt-Tajny'] });
     startSession();
     writeRules({ orgMarkers: [] });
-    const snapshot = join(stateDir, 'sessions', SESSION_ID, 'public-boundary-rules.json');
-    const before = sha256(snapshot);
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
+    const snapshot = await publicBoundarySnapshotPath(repo, SESSION_ID);
+    expect(snapshot).not.toBeNull();
+    const before = sha256(snapshot as string);
     const errors: string[] = [];
     vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
       errors.push(args.map(String).join(' '));
@@ -433,8 +435,10 @@ describe('public boundary lock: omc public-check and the rules acceptance', () =
     writeRules({ orgMarkers: ['Projekt-Tajny'] });
     startSession();
     writeRules({ orgMarkers: [] });
-    const snapshot = join(stateDir, 'sessions', SESSION_ID, 'public-boundary-rules.json');
-    const before = sha256(snapshot);
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
+    const snapshot = await publicBoundarySnapshotPath(repo, SESSION_ID);
+    expect(snapshot).not.toBeNull();
+    const before = sha256(snapshot as string);
     const restore = stubTty(true);
     Object.defineProperty(process.stdout, 'isTTY', { value: false, configurable: true });
     try {
