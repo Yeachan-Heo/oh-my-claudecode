@@ -12,6 +12,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import { maskHighConfidenceSecrets, maskPrivateKeys } from './jev-mask.mjs';
+import { maskSecretLiterals } from './secret-mask.mjs';
 
 export const WITHHELD_MARKER = '[output withheld: not scanned]';
 export const REDACT_BUDGET_MS = 3000;
@@ -32,10 +33,11 @@ function segmentEnd(text, start) {
   return newline === -1 ? text.length : newline + 1;
 }
 
-// Masks one text leaf. The private key blocks are masked on the whole text first, so a block is never cut between parts.
+// Masks one text leaf. The private key blocks and the stored secret literals are masked on the whole text first, so a block or a
+// literal is never cut between parts. The credential patterns apply when ctx.patterns is set (the C1-04 switch).
 function maskText(text, ctx) {
   ctx.chars += text.length;
-  const body = maskPrivateKeys(text);
+  const body = maskSecretLiterals(ctx.patterns ? maskPrivateKeys(text) : text, ctx.literals);
   let out = '';
   for (let start = 0; start < body.length;) {
     if (Date.now() >= ctx.deadline) {
@@ -43,7 +45,8 @@ function maskText(text, ctx) {
       return out + WITHHELD_MARKER;
     }
     const end = segmentEnd(body, start);
-    out += maskHighConfidenceSecrets(body.slice(start, end));
+    const part = body.slice(start, end);
+    out += ctx.patterns ? maskHighConfidenceSecrets(part) : part;
     start = end;
   }
   return out;
@@ -75,8 +78,8 @@ function redactValue(value, skip, ctx) {
  * whose result is an object with a `content` array, the masked `content` array), `changed` says whether any text differs,
  * `unscanned` counts the characters withheld because the time ran out, and `chars` counts the characters of the text leaves.
  */
-export function redactToolResponse(toolName, toolResponse, { budgetMs = REDACT_BUDGET_MS } = {}) {
-  const ctx = { deadline: Date.now() + budgetMs, changed: false, unscanned: 0, chars: 0 };
+export function redactToolResponse(toolName, toolResponse, { budgetMs = REDACT_BUDGET_MS, literals = [], patterns = true } = {}) {
+  const ctx = { deadline: Date.now() + budgetMs, changed: false, unscanned: 0, chars: 0, literals, patterns };
   const isMcpContent = typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content);
   const value = redactValue(isMcpContent ? toolResponse.content : toolResponse, false, ctx);
   return { changed: ctx.changed, value, unscanned: ctx.unscanned, chars: ctx.chars };
