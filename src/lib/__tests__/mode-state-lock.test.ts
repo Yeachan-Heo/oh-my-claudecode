@@ -141,7 +141,8 @@ describe('state mutation lock fallback', () => {
     linkSync(walPath, join(directory, 'wal-alias'));
 
     expect(withStateFileMutationLock(statePath, () => 'held')).toEqual({ acquired: false, value: undefined });
-    expect(getStateMutationLockFailureMessage()).toContain('unverifiable');
+    expect(getStateMutationLockFailureMessage()).toContain('could not be verified');
+    expect(existsSync(`${statePath}.mutation.lock`)).toBe(false);
   });
 
   it('reports contention, not the file fallback, when the SQLite open is busy', () => {
