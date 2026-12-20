@@ -421,6 +421,20 @@ export function formatApprovalRequest(payload: NotificationPayload): string {
 }
 
 /**
+ * Format compact-start notification message.
+ * Sent when the host starts a context compaction (PreCompact).
+ */
+export function formatCompactStart(payload: NotificationPayload): string {
+  const trigger = payload.compactTrigger ? ` (trigger: ${payload.compactTrigger})` : "";
+  const lines = [`# Context compaction started${trigger}`, ""];
+  lines.push("Context compaction is running; the session will continue afterwards.");
+  lines.push("");
+  lines.push(buildFooter(payload, true));
+
+  return lines.join("\n");
+}
+
+/**
  * Format ask-user-question notification message.
  * Notifies the user that Claude is waiting for input.
  */
@@ -459,6 +473,27 @@ export function formatAskUserQuestion(payload: NotificationPayload): string {
 }
 
 /**
+ * Wraps arbitrary text in a code block. Plain text such as script output or a
+ * human question is not Markdown: a single `_` or `*` makes Telegram's Markdown
+ * mode reject the whole message; a run of three backticks inside the text would
+ * close the block, so it is neutralised.
+ */
+export function fenceText(text: string): string {
+  return ["```", text.replace(/`{3,}/g, (run) => "'".repeat(run.length)), "```"].join("\n");
+}
+
+/**
+ * Format the output of a scheduled cron script.
+ * The job name is the session id without its `cron:` prefix. The output, which
+ * also carries a failure alert, is fenced as code.
+ */
+export function formatCronOutput(payload: NotificationPayload): string {
+  const job = payload.sessionId.replace(/^cron:/, "");
+  const lines = [`**cron ${job}**`, "", fenceText(payload.cronOutput ?? ""), "", buildFooter(payload, true)];
+  return lines.join("\n");
+}
+
+/**
  * Format notification message based on event type.
  * Returns a markdown-formatted string suitable for Discord/Telegram.
  */
@@ -474,8 +509,12 @@ export function formatNotification(payload: NotificationPayload): string {
       return formatAskUserQuestion(payload);
     case "approval-request":
       return formatApprovalRequest(payload);
+    case "compact-start":
+      return formatCompactStart(payload);
     case "agent-call":
       return formatAgentCall(payload);
+    case "cron-output":
+      return formatCronOutput(payload);
     default:
       return payload.message || `Event: ${payload.event}`;
   }

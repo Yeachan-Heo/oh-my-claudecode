@@ -226,9 +226,19 @@ export function withContainedOperations<T>(runDir: RunDirHandle, operation: (ope
 }
 
 export function readOperationFileNoFollow(operations: DirectoryOperations, name: string): string {
+  return readOperationBytesNoFollow(operations, name).toString("utf8");
+}
+
+/** Binary-safe read of a regular file through a directory handle (no symlink at the final name). */
+export function readOperationBytesNoFollow(operations: DirectoryOperations, name: string): Buffer {
   const fd = operations.open(name, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
-  try { assertPrivateRegularFile(fd, name); return readFileSync(fd, "utf8"); }
+  try { assertPrivateRegularFile(fd, name); return readFileSync(fd); }
   finally { closeSync(fd); }
+}
+
+/** True for the temp name `writeOperationFileAtomically` gives a file while it is being written. */
+export function isTemporaryFileName(name: string): boolean {
+  return /\.tmp\.[0-9a-f]{12}$/.test(name);
 }
 
 /**
@@ -241,7 +251,7 @@ export function readOperationFileNoFollow(operations: DirectoryOperations, name:
 export function writeOperationFileAtomically(
   operations: DirectoryOperations,
   name: string,
-  contents: string,
+  contents: string | Buffer,
 ): void {
   assertSafeContainedFileName(name);
   const temporary = `${name}.tmp.${randomBytes(6).toString("hex")}`;
@@ -255,7 +265,7 @@ export function writeOperationFileAtomically(
   );
   try {
     assertPrivateRegularFile(fd, temporary);
-    writeSync(fd, contents);
+    writeSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
     fsyncSync(fd);
   } catch (error) {
     closeSync(fd);
@@ -268,6 +278,45 @@ export function writeOperationFileAtomically(
   } catch (error) {
     try { operations.unlink(temporary); } catch { /* best-effort temp cleanup */ }
     throw error;
+  }
+  operations.sync();
+}
+
+/**
+ * Create one contained artifact so that it appears complete or not at all: the contents are written and
+ * fsynced under a temp name, then hard-linked to `name`. The link fails with EEXIST when `name` exists, so of
+ * two racing writers exactly one lands, and a reader never sees a partial file under `name`. Nothing is ever
+ * unlinked at `name`: an existing file of any content is kept.
+ */
+export function linkOperationFileExclusively(
+  operations: DirectoryOperations,
+  name: string,
+  contents: string | Buffer,
+): void {
+  assertSafeContainedFileName(name);
+  const temporary = `${name}.tmp.${randomBytes(6).toString("hex")}`;
+  const fd = operations.open(
+    temporary,
+    fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      (fsConstants.O_NONBLOCK ?? 0),
+    0o600,
+  );
+  try {
+    assertPrivateRegularFile(fd, temporary);
+    writeSync(fd, typeof contents === "string" ? Buffer.from(contents, "utf8") : contents);
+    fsyncSync(fd);
+  } catch (error) {
+    closeSync(fd);
+    try { operations.unlink(temporary); } catch { /* best-effort temp cleanup */ }
+    throw error;
+  }
+  closeSync(fd);
+  try {
+    operations.link(temporary, name);
+  } finally {
+    try { operations.unlink(temporary); } catch { /* best-effort temp cleanup */ }
   }
   operations.sync();
 }
