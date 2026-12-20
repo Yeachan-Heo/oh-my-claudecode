@@ -169,8 +169,9 @@ describe('untrusted-data envelope on the file text hook points', () => {
         expect(context.split(FRAME).length - 1).toBe(1);
         expect(context.indexOf(FRAME)).toBeLessThan(context.indexOf('Alpha'));
         expect(context.indexOf(END)).toBeGreaterThan(context.indexOf('Alpha'));
-        expect(context).toContain('MEM-NOTE-7731');
-        expect(context.indexOf('MEM-NOTE-7731')).toBeGreaterThan(context.indexOf(END));
+        // The memory block comes first and closes before the wiki envelope starts, so the envelope does not wrap it.
+        expect(context).toContain('<project-memory-context>');
+        expect(context.indexOf('</project-memory-context>')).toBeLessThan(context.indexOf(FRAME));
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

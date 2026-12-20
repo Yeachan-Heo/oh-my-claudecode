@@ -6,7 +6,7 @@
 // projectMemoryRootOf follows resolveProjectMemoryRoot (src/hooks/project-memory/root.ts): a git or workspace directory keeps
 // its own path, any other directory uses the nearest project marker, or itself when there is none.
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 
@@ -95,6 +95,25 @@ function readLease(file) {
 // A lock that is older than this was left by a process that died while it held the lock.
 const LOCK_STALE_MS = 10 * 1000;
 
+// Takes over a stale lock. The lock is renamed before it is removed: a rename is atomic, so of two callers that judged the same
+// lock stale, one moves it and the other finds no lock (ENOENT). When the moved lock is fresh after all (its holder took it
+// between the judgement and the rename), it is put back and the caller gets no lock. Returns true when the stale lock is gone.
+function takeOverStaleLock(lock) {
+  const grave = `${lock}.${randomUUID()}`;
+  renameSync(lock, grave);
+  if (Date.now() - statSync(grave).mtimeMs >= LOCK_STALE_MS) {
+    rmdirSync(grave);
+    return true;
+  }
+  try {
+    renameSync(grave, lock);
+  } catch {
+    // Another caller created the lock in the meantime: the moved directory is empty and has no owner left to use it.
+    try { rmdirSync(grave); } catch { /* already gone */ }
+  }
+  return false;
+}
+
 // Runs `decide` while holding the lock of the lease file. The lock is a directory: mkdir is atomic, so one caller at a time
 // reads and writes the lease. A caller that finds the lock held gets null and decides nothing.
 function withLeaseLock(dir, decide) {
@@ -106,7 +125,7 @@ function withLeaseLock(dir, decide) {
       if (error.code !== 'EEXIST') throw error;
       try {
         if (Date.now() - statSync(lock).mtimeMs < LOCK_STALE_MS) return null;
-        rmdirSync(lock);
+        if (!takeOverStaleLock(lock)) return null;
       } catch (staleError) {
         if (staleError.code !== 'ENOENT') throw staleError;
       }
@@ -115,7 +134,12 @@ function withLeaseLock(dir, decide) {
     try {
       return decide();
     } finally {
-      rmdirSync(lock);
+      // The lock may already be gone when a stale takeover by another caller removed it: that is not an error here.
+      try {
+        rmdirSync(lock);
+      } catch (releaseError) {
+        if (releaseError.code !== 'ENOENT') throw releaseError;
+      }
     }
   }
   return null;
