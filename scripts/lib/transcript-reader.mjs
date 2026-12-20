@@ -1,0 +1,272 @@
+// Reader of Claude Code session transcripts (JSONL) and the list of transcripts to read. Shared by the session audit bundle (scripts/session-audit-bundle.mjs),
+// the omc session commands (src/features/session-history-search/transcript.ts), autonomous memory and the owner-goals skill.
+//
+// The file is streamed line by line. A line that is not a JSON object is counted in `skipped` and left out.
+// Each record gives one entry per content block:
+//   { ts, role, model, kind, tool, toolUseId, target, input, text, chars, usage, messageId, isSidechain, agent, line,
+//     origin, entrypoint, isMeta, sessionId, cwd }
+// kind: 'user' (text the user typed), 'meta' (user-role text that the transcript marks as not typed by the user: isMeta,
+// such as command caveats and injected context, or isCompactSummary, the summary written by /compact; the summary is
+// written by the assistant), 'text' (assistant text), 'thinking', 'tool_use', 'tool_result', 'image', 'compaction'.
+// `usage` is set on the first entry of a record only, so a sum over entries counts a record once.
+// `input` is the serialized input of a tool call. `origin` is the object the host writes for a message (or null), `entrypoint` the host
+// entrypoint string (or null), `isMeta` the record's meta flag, `sessionId` and `cwd` the record's session and working directory.
+// `line` numbers the records of one file from 1 (lines that are not JSON objects are not numbered), so the entries
+// of one record share it. `agent` is the subagent file name (agent-<id>) for entries read from a subagent transcript, otherwise null.
+//
+// Format probe: `node scripts/lib/transcript-reader.mjs --stats <file>` prints the counts of usage rows, repeated
+// message ids, sidechain rows and compaction rows as JSON. `--owner-stats <file>` prints the origin kinds and entrypoints of the user records.
+import { createReadStream } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
+import { getClaudeConfigDir } from './config-dir.mjs';
+
+const DAY_MS = 86_400_000;
+
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// Input fields that name what a tool call acts on; the first one present is the target.
+const TARGET_KEYS = ['file_path', 'path', 'notebook_path', 'command', 'pattern', 'url', 'description'];
+
+function targetOf(input) {
+  if (!isObject(input)) return null;
+  for (const key of TARGET_KEYS) if (typeof input[key] === 'string') return input[key];
+  return null;
+}
+
+// Text of a tool result: a plain string, or the text blocks of a content array.
+function resultText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block) => isObject(block) && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
+// Entries of one record (one JSONL line).
+export function entriesOf(record, agent = null) {
+  const ts = typeof record.timestamp === 'string' ? record.timestamp : null;
+  const isSidechain = record.isSidechain === true;
+  const host = {
+    origin: isObject(record.origin) ? record.origin : null,
+    entrypoint: typeof record.entrypoint === 'string' ? record.entrypoint : null,
+    isMeta: record.isMeta === true,
+    sessionId: typeof record.sessionId === 'string' ? record.sessionId : null,
+    cwd: typeof record.cwd === 'string' ? record.cwd : null,
+  };
+  if (record.type === 'system' && record.subtype === 'compact_boundary') {
+    return [{ ts, role: 'system', model: null, kind: 'compaction', tool: null, toolUseId: null, target: null, input: null, text: null, chars: 0, usage: null, messageId: null, isSidechain, agent, ...host }];
+  }
+  const message = isObject(record.message) ? record.message : {};
+  const role = typeof message.role === 'string' ? message.role : (typeof record.type === 'string' ? record.type : null);
+  const model = typeof message.model === 'string' ? message.model : null;
+  const messageId = typeof message.id === 'string' ? message.id : null;
+  const usage = isObject(message.usage) ? message.usage : null;
+  const meta = record.isMeta === true || record.isCompactSummary === true;
+  const blocks = typeof message.content === 'string'
+    ? [{ type: 'text', text: message.content }]
+    : (Array.isArray(message.content) ? message.content : []);
+  const entries = [];
+  for (const block of blocks) {
+    if (!isObject(block)) continue;
+    const base = { ts, role, model, tool: null, toolUseId: null, target: null, input: null, text: null, chars: 0, messageId, isSidechain, agent, ...host };
+    if (block.type === 'text' && typeof block.text === 'string') {
+      entries.push({ ...base, kind: role === 'user' ? (meta ? 'meta' : 'user') : 'text', text: block.text, chars: block.text.length });
+    } else if (block.type === 'thinking' || block.type === 'redacted_thinking') {
+      entries.push({ ...base, kind: 'thinking' });
+    } else if (block.type === 'tool_use') {
+      const serialized = JSON.stringify(block.input ?? null) ?? '';
+      entries.push({ ...base, kind: 'tool_use', tool: typeof block.name === 'string' ? block.name : null, toolUseId: typeof block.id === 'string' ? block.id : null, target: targetOf(block.input), input: serialized, chars: serialized.length });
+    } else if (block.type === 'tool_result') {
+      const text = resultText(block.content);
+      entries.push({ ...base, kind: 'tool_result', toolUseId: typeof block.tool_use_id === 'string' ? block.tool_use_id : null, text, chars: text.length });
+    } else if (block.type === 'image') {
+      entries.push({ ...base, kind: 'image' });
+    }
+  }
+  if (entries.length > 0) entries[0].usage = usage;
+  return entries;
+}
+
+// Reads a transcript file. Throws the file system error when the file cannot be read (ENOENT for a missing file).
+// With `dedupeUserPrompts`, a user entry with the same timestamp and text as an earlier one is left out and counted in `duplicates`:
+// host compaction rewrites the user rows of a session, so the same prompt can appear twice.
+export async function readTranscript(file, { agent = null, dedupeUserPrompts = false } = {}) {
+  await stat(file);
+  const entries = [];
+  const seen = new Set();
+  let skipped = 0;
+  let records = 0;
+  let duplicates = 0;
+  const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  for await (const raw of lines) {
+    if (!raw.trim()) continue;
+    let record;
+    try { record = JSON.parse(raw); } catch { skipped += 1; continue; }
+    if (!isObject(record)) { skipped += 1; continue; }
+    records += 1;
+    for (const entry of entriesOf(record, agent)) {
+      if (dedupeUserPrompts && entry.kind === 'user') {
+        const key = `${entry.ts}\n${entry.text}`;
+        if (seen.has(key)) { duplicates += 1; continue; }
+        seen.add(key);
+      }
+      entries.push({ ...entry, line: records });
+    }
+  }
+  return { entries, skipped, records, duplicates };
+}
+
+function toEpochMs(value) {
+  const ms = value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value);
+  if (!Number.isFinite(ms)) throw new TypeError(`not a date: ${value}`);
+  return ms;
+}
+
+// Names of the entries of a directory of the given kind ('file' or 'dir'); a missing directory has none.
+async function namesIn(dir, kind) {
+  let dirents;
+  try {
+    dirents = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return [];
+    throw error;
+  }
+  return dirents.filter((dirent) => (kind === 'dir' ? dirent.isDirectory() : dirent.isFile())).map((dirent) => dirent.name);
+}
+
+// Claude Code transcripts: projects/<folder>/<session>.jsonl, and with `includeSubagents` projects/<folder>/<session>/subagents/*.jsonl.
+async function claudeFiles(claudeDir, includeSubagents) {
+  const files = [];
+  const projects = join(claudeDir, 'projects');
+  for (const folder of await namesIn(projects, 'dir')) {
+    const projectDir = join(projects, folder);
+    for (const name of await namesIn(projectDir, 'file')) if (name.endsWith('.jsonl')) files.push(join(projectDir, name));
+    if (!includeSubagents) continue;
+    for (const session of await namesIn(projectDir, 'dir')) {
+      const subagents = join(projectDir, session, 'subagents');
+      for (const name of await namesIn(subagents, 'file')) if (name.endsWith('.jsonl')) files.push(join(subagents, name));
+    }
+  }
+  return files.map((file) => ({ file, source: 'claude' }));
+}
+
+// Codex sessions: <codexDir>/YYYY/MM/DD/<rollout>.jsonl.
+async function codexFiles(codexDir) {
+  const files = [];
+  for (const year of await namesIn(codexDir, 'dir')) {
+    for (const month of await namesIn(join(codexDir, year), 'dir')) {
+      for (const day of await namesIn(join(codexDir, year, month), 'dir')) {
+        const dayDir = join(codexDir, year, month, day);
+        for (const name of await namesIn(dayDir, 'file')) if (name.endsWith('.jsonl')) files.push(join(dayDir, name));
+      }
+    }
+  }
+  return files.map((file) => ({ file, source: 'codex' }));
+}
+
+/**
+ * Transcripts modified inside the window, oldest first. The window starts `days` back, or at `since` when given; it ends at `until`
+ * when given (by file modification time). `claudeDir` defaults to the Claude config directory, `codexDir` to ~/.codex/sessions; pass
+ * null to leave a source out. Transcripts are not opened here: a caller reads the ones it needs.
+ */
+export async function listTranscripts({
+  days = 31,
+  since,
+  until,
+  claudeDir = getClaudeConfigDir(),
+  codexDir = join(homedir(), '.codex', 'sessions'),
+  includeSubagents = false,
+  now = Date.now(),
+} = {}) {
+  const lower = since === undefined ? now - days * DAY_MS : toEpochMs(since);
+  const upper = until === undefined ? Infinity : toEpochMs(until);
+  const candidates = [];
+  if (claudeDir) candidates.push(...await claudeFiles(claudeDir, includeSubagents));
+  if (codexDir) candidates.push(...await codexFiles(codexDir));
+  const listed = [];
+  for (const candidate of candidates) {
+    const { mtimeMs } = await stat(candidate.file);
+    if (mtimeMs >= lower && mtimeMs <= upper) listed.push({ ...candidate, mtimeMs });
+  }
+  return listed.sort((a, b) => a.mtimeMs - b.mtimeMs || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+}
+
+// Counts for the format probe. Each count is per record, not per entry.
+export async function transcriptStats(file) {
+  const { entries, skipped, records } = await readTranscript(file);
+  const usageLines = new Set();
+  const sidechainLines = new Set();
+  const usageKeys = new Set();
+  const linesByMessage = new Map();
+  let compactBoundaries = 0;
+  for (const entry of entries) {
+    if (entry.usage) {
+      usageLines.add(entry.line);
+      for (const [key, value] of Object.entries(entry.usage)) if (typeof value === 'number') usageKeys.add(key);
+    }
+    if (entry.isSidechain) sidechainLines.add(entry.line);
+    if (entry.kind === 'compaction') compactBoundaries += 1;
+    if (entry.messageId) {
+      const lines = linesByMessage.get(entry.messageId) ?? new Set();
+      lines.add(entry.line);
+      linesByMessage.set(entry.messageId, lines);
+    }
+  }
+  let repeatedMessageIds = 0;
+  for (const lines of linesByMessage.values()) if (lines.size > 1) repeatedMessageIds += 1;
+  return {
+    lines: records,
+    skipped,
+    usageRows: usageLines.size,
+    repeatedMessageIds,
+    sidechainRows: sidechainLines.size,
+    compactBoundaries,
+    usageKeys: [...usageKeys].sort(),
+  };
+}
+
+/**
+ * Counts of the user-role records of one transcript (kind 'user', and the isMeta records of kind 'meta') by the host's origin kind and
+ * entrypoint: the probe that shows whether the host writes `origin.kind` and `entrypoint` on the owner's prompts (`absent` where the field is missing).
+ */
+export async function ownerStats(file) {
+  const { entries, skipped } = await readTranscript(file);
+  const stats = { file, skipped, users: 0, origin: {}, entrypoints: {}, isMeta: 0, isSidechain: 0 };
+  for (const entry of entries) {
+    if (entry.kind !== 'user' && !(entry.kind === 'meta' && entry.isMeta)) continue;
+    stats.users += 1;
+    const origin = entry.origin && typeof entry.origin.kind === 'string' ? entry.origin.kind : 'absent';
+    stats.origin[origin] = (stats.origin[origin] ?? 0) + 1;
+    const entrypoint = entry.entrypoint ?? 'absent';
+    stats.entrypoints[entrypoint] = (stats.entrypoints[entrypoint] ?? 0) + 1;
+    if (entry.isMeta) stats.isMeta += 1;
+    if (entry.isSidechain) stats.isSidechain += 1;
+  }
+  return stats;
+}
+
+const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (isMain) {
+  const args = process.argv.slice(2);
+  if (args.length === 2 && args[0] === '--stats') {
+    transcriptStats(args[1]).then(
+      (stats) => { process.stdout.write(`${JSON.stringify(stats, null, 2)}\n`); },
+      (error) => { process.stderr.write(`transcript-reader: ${error.message}\n`); process.exitCode = 1; },
+    );
+  } else if (args.length === 2 && args[0] === '--owner-stats') {
+    try {
+      process.stdout.write(`${JSON.stringify(await ownerStats(args[1]))}\n`);
+    } catch (error) {
+      process.stderr.write(`${error.message}\n`);
+      process.exitCode = 1;
+    }
+  } else {
+    process.stderr.write('usage: transcript-reader.mjs --stats <file.jsonl> | --owner-stats <transcript.jsonl>\n');
+    process.exitCode = 2;
+  }
+}

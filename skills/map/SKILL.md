@@ -80,6 +80,8 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | A reply was too dense | `bro` |
 | Shipping prose needs the standard | `technical-writing`; TS type discipline: `typescript-best-practices` |
 | The period's authored work needs summarizing | `what-did-i-get-done` |
+| Reference pages need their pattern and structure taken apart | `content-anatomy` |
+| The owner's own asks across sessions need a goal map or a request progress ledger | `owner-goals` |
 | A queue must land as one stacked PR chain | `stacked-delivery`; watch state: `babysit` |
 | A measured target needs climbing over multiple rounds | `hillclimb` |
 | A long session's lessons should be banked as skill edits | `reflect`; extraction: `skillify` |
