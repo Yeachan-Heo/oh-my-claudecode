@@ -17,7 +17,7 @@ const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'ima
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 // The untrusted frame of frameUntrusted (src/tools/tool-output.ts). The hook runs without the compiled sources, so the same text is here.
 export const CLI_END = '--- END UNTRUSTED CLI RESPONSE ---';
-export const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~';
+export const CLI_END_ESCAPED = '--- END UNTRUSTED CLI RESPONSE ~~~';
 
 /**
  * The image of a Read result as { media_type, data } (the image block form), or null when the result has another shape.
@@ -46,7 +46,7 @@ export function pdfOfReadResult(toolResponse) {
 
 // The description inside the untrusted frame; a closing marker in the text is escaped first, so the frame has one end.
 function frameDescription(text) {
-  return `\n--- UNTRUSTED CLI RESPONSE (Read:vision-model) ---\n${text}\n${CLI_END}\n`;
+  return `\n--- UNTRUSTED CLI RESPONSE (Read:vision-model) ---\n${text.split(CLI_END).join(CLI_END_ESCAPED)}\n${CLI_END}\n`;
 }
 
 // The Read result with the description: the text shape of a Read result, the description in file.content.
