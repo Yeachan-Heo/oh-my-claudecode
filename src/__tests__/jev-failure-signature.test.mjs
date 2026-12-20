@@ -160,6 +160,19 @@ describe('errorSeriesKey', () => {
       .not.toBe(exit('test -f "$(case x in y) pwd ;; esac)"/missing'));
   });
 
+  it('handles optional case-pattern parentheses and fall-through arms', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    const fallthrough = `test -f "$(case x in (x) echo 'a  b' ;& y) pwd ;;& z) true ;; esac)"/missing`;
+    expect(exit(fallthrough))
+      .toBe(exit(`test -f "$(case x in (x)   echo 'a  b' ;&   y) pwd ;;& z) true ;; esac)"/missing`));
+    // Quoted data in a fall-through arm stays significant.
+    expect(exit(fallthrough))
+      .not.toBe(exit(`test -f "$(case x in (x) echo 'a b' ;& y) pwd ;;& z) true ;; esac)"/missing`));
+    // Case keywords used as the subject or a pattern are not new case frames.
+    expect(exit('test -f "$(case case in case) pwd ;; esac)"/missing'))
+      .toBe(exit('test -f "$(case case in case)   pwd ;; esac)"/missing'));
+  });
+
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     expect(exit('test -f $(pwd)/missing')).toBe(exit('test -f $( pwd)/missing'));
@@ -174,6 +187,7 @@ describe('errorSeriesKey', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     expect(exit('test -f "$( (pwd) )"/missing')).toBe(exit('test -f "$( (pwd))"/missing'));
     expect(exit('test -f "$( (pwd ) )"/missing')).toBe(exit('test -f "$( (pwd))"/missing'));
+    expect(exit('test -f "$( ( pwd))"/missing')).toBe(exit('test -f "$( (pwd))"/missing'));
     expect(exit('echo $( (echo a) )')).toBe(exit('echo $( (echo a))'));
   });
 

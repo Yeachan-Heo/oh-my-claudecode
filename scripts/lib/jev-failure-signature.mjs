@@ -50,30 +50,58 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       for (const heredoc of parsed.heredocs) {
         if (heredoc.end > heredoc.start) heredocBodies.set(heredoc.start, heredoc.end);
       }
-      const isLiteralWord = (token, value) => token.type === 'word'
-        && token.parts?.length === 1 && token.parts[0].kind === 'lit' && token.parts[0].text === value;
+      const literalWord = (token) => (token.type === 'word'
+        && token.parts?.length === 1 && token.parts[0].kind === 'lit' ? token.parts[0].text : null);
+      const separatorOps = new Set([';', '&', '&&', '||', '|', '|&', '(', ')']);
+      const commandPrefixWords = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', 'time', '{']);
       const scanList = (list) => {
         const cases = [];
+        let atCommandStart = true;
+        let prevEnd = -1;
         for (const token of list) {
+          if (prevEnd >= 0 && token.start > prevEnd && command.slice(prevEnd, token.start).includes('\n')) atCommandStart = true;
+          prevEnd = token.end;
+          const open = cases[cases.length - 1];
           if (token.type === 'word') {
-            if (isLiteralWord(token, 'case')) cases.push({ phase: 'await-in' });
-            else if (isLiteralWord(token, 'in')) {
-              const open = cases[cases.length - 1];
-              if (open?.phase === 'await-in') open.phase = 'pattern';
-            } else if (isLiteralWord(token, 'esac')) {
+            const lit = literalWord(token);
+            if (open?.phase === 'subject') {
+              open.phase = 'await-in';
+              atCommandStart = false;
+            } else if (open?.phase === 'await-in') {
+              if (lit === 'in') open.phase = 'pattern';
+              atCommandStart = false;
+            } else if (open?.phase === 'pattern') {
+              if (lit === 'esac') cases.pop();
+              atCommandStart = false;
+            } else if (atCommandStart && lit === 'case') {
+              cases.push({ phase: 'subject' });
+              atCommandStart = false;
+            } else if (atCommandStart && lit === 'esac') {
               cases.pop();
+              atCommandStart = false;
+            } else if (atCommandStart && lit && commandPrefixWords.has(lit)) {
+              atCommandStart = true;
+            } else {
+              atCommandStart = false;
             }
             for (const part of token.parts ?? []) visitPart(part);
           } else if (token.type === 'op') {
-            const open = cases[cases.length - 1];
             if (open?.phase === 'pattern') {
               if (token.value === '(') casePatternOpens.add(token.start);
               else if (token.value === ')') {
                 caseArmClosers.add(token.start);
                 open.phase = 'body';
+                atCommandStart = true;
+              } else {
+                atCommandStart = false;
               }
             } else if (open?.phase === 'body' && (token.value === ';;' || token.value === ';&' || token.value === ';;&')) {
               open.phase = 'pattern';
+              atCommandStart = false;
+            } else if (separatorOps.has(token.value)) {
+              atCommandStart = true;
+            } else if (token.value === ';;' || token.value === ';&' || token.value === ';;&') {
+              atCommandStart = false;
             }
           } else {
             visitPart(token);
@@ -146,7 +174,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       } else if (ch === '$' && command[i + 1] === '(') {
         out += '$(';
         i++;
-        stack.push({ quote: 'none', paren: true, depth: 0, start: out.length });
+        stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length });
         wordStart = true;
       } else if (ch === '`' && escapeChar === '\\') {
         out += ch;
@@ -181,7 +209,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       flushSpace();
       out += '$(';
       i++;
-      stack.push({ quote: 'none', paren: true, depth: 0, start: out.length });
+      stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length });
       wordStart = true;
     } else if (ch === '$' && command[i + 1] === "'" && escapeChar === '\\') {
       flushSpace();
@@ -191,20 +219,26 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       wordStart = false;
     } else if (ch === '(' && top.paren) {
       flushSpace();
-      if (!casePatternOpens.has(i)) top.depth++;
       out += ch;
+      if (!casePatternOpens.has(i)) {
+        top.depth++;
+        top.savedStarts.push(top.start);
+        top.start = out.length; // whitespace at the start of the inner group is insignificant
+      }
       wordStart = false;
     } else if (ch === ')' && top.paren) {
       pendingSpace = false; // trailing whitespace before a closing parenthesis is insignificant
       if (caseArmClosers.has(i)) {
         out += ch;
+        top.start = out.length;
         wordStart = true; // a case arm body begins after its pattern terminator
+      } else if (top.depth > 0) {
+        top.depth--;
+        out += ch;
+        top.start = top.savedStarts.pop() ?? top.start;
+        wordStart = false;
       } else {
-        if (top.depth > 0) {
-          top.depth--;
-        } else {
-          stack.pop();
-        }
+        stack.pop();
         out += ch;
         wordStart = false;
       }
