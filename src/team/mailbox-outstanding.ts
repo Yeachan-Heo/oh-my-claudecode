@@ -37,10 +37,10 @@ function safeString(value: unknown): string {
 function isUndelivered(message: unknown): boolean {
   if (!message || typeof message !== 'object') return false;
   const candidate = message as Record<string, unknown>;
-  const deliveredAt = safeString(
-    candidate.delivered_at ?? candidate.deliveredAt ?? candidate.delivered,
-  ).trim();
-  return deliveredAt === '';
+  if (candidate.delivered === true) return false;
+  return [candidate.delivered_at, candidate.deliveredAt, candidate.delivered].every(
+    (value) => safeString(value).trim() === '',
+  );
 }
 
 function messageFromWorker(message: unknown): string {
@@ -53,6 +53,12 @@ function messageToWorker(message: unknown): string {
   if (!message || typeof message !== 'object') return '';
   const candidate = message as Record<string, unknown>;
   return safeString(candidate.to_worker ?? candidate.to).trim();
+}
+
+function messageId(message: unknown): string {
+  if (!message || typeof message !== 'object') return '';
+  const candidate = message as Record<string, unknown>;
+  return safeString(candidate.message_id).trim() || safeString(candidate.id).trim();
 }
 
 /** Parse the canonical mailbox JSON shape ({ worker, messages: [] } or a bare array). */
@@ -72,22 +78,26 @@ async function readMailboxFileMessages(filePath: string): Promise<unknown[]> {
   }
 }
 
-/** Parse the legacy JSONL mailbox shape (one message per line). */
+/** Parse the legacy JSONL mailbox shape (one message per line); the last row for a message id wins. */
 async function readMailboxFileMessagesJsonl(filePath: string): Promise<unknown[]> {
   try {
     if (!existsSync(filePath)) return [];
     const raw = await readFile(filePath, 'utf-8');
-    const messages: unknown[] = [];
+    const byMessageId = new Map<string, unknown>();
+    const withoutId: unknown[] = [];
     for (const line of raw.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
-        messages.push(JSON.parse(trimmed) as unknown);
+        const parsed = JSON.parse(trimmed) as unknown;
+        const id = messageId(parsed);
+        if (id) byMessageId.set(id, parsed);
+        else withoutId.push(parsed);
       } catch {
         // skip malformed legacy row
       }
     }
-    return messages;
+    return [...byMessageId.values(), ...withoutId];
   } catch {
     return [];
   }
@@ -121,6 +131,8 @@ export async function scanMailboxOutstanding(
       messages = await readMailboxFileMessages(join(mailboxDir, entry));
     } else if (entry.endsWith('.jsonl')) {
       recipient = entry.slice(0, -'.jsonl'.length);
+      // A canonical {recipient}.json takes precedence over its legacy twin (see readMailbox in team-ops.ts).
+      if (entries.includes(`${recipient}.json`)) continue;
       messages = await readMailboxFileMessagesJsonl(join(mailboxDir, entry));
     } else {
       continue;
