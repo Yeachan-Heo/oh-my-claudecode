@@ -681,6 +681,15 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(sp(`cat <<EO\\\nF\nhi\nEOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a folded opening delimiter passes').toBe('');
     expect(deniedRun(sp(`cat <<$"EOF"\nhi\nEOF\ncp ${rsyncSource} ${gitConfig}`)), 'a locale-quoted heredoc delimiter normalizes to the real terminator').toBe(true);
     expect(sp(`cat <<$"EOF"\nhi\nEOF\ncp ${rsyncSource} ${target}`).stdout, 'a permitted command after a locale-quoted delimiter passes').toBe('');
+    expect(deniedRun(sp(`echo "$(echo "$(echo ")")"; cp ${rsyncSource} ${gitConfig})"`)), 'a nested quoted substitution keeps outer quote boundaries').toBe(true);
+    expect(sp(`echo "$(echo "$(echo ")")"; cp ${rsyncSource} ${target})"`).stdout, 'a permitted nested quoted substitution passes').toBe('');
+    expect(deniedRun(sp(`echo a{#; cp ${rsyncSource} ${gitConfig}`)), 'a literal brace inside a word does not make # a comment').toBe(true);
+    expect(deniedRun(sp(`echo a}#; cp ${rsyncSource} ${gitConfig}`)), 'a literal closing brace inside a word does not make # a comment').toBe(true);
+    expect(sp(`echo a{#; cp ${rsyncSource} ${target}`).stdout, 'the permitted literal-brace command passes').toBe('');
+    expect(deniedRun(sp(`bash -coo pipefail errexit 'echo changed > ${gitConfig}'`)), 'each bundled -o option consumes its own operand').toBe(true);
+    expect(sp(`bash -coo pipefail errexit 'echo changed > ${target}'`).stdout, 'a permitted multi-operand shell invocation passes').toBe('');
+    expect(deniedRun(sp(`eval 'echo changed #' > ${gitConfig}`)), 'an eval outer redirect is checked independently of eval source').toBe(true);
+    expect(sp(`eval 'echo changed #' > ${target}`).stdout, 'a permitted eval outer redirect passes').toBe('');
     expect(deniedRun(sp(`sed -i'${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a sed in-place backup destination in .git is refused').toBe(true);
     expect(deniedRun(sp(`sed --in-place='${join(dir, '.git', '*')}' 's/a/b/' ${target}`)), 'a long --in-place backup destination in .git is refused').toBe(true);
     expect(sp(`sed -i.bak 's/a/b/' ${target}`).stdout, 'a permitted in-place backup suffix passes').toBe('');

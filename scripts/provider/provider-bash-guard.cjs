@@ -400,6 +400,19 @@ function commandSubEnd(source, open) {
     const d = source[j];
     if (quote) {
       if (quote === '"' && d === '\\') { j++; continue; }
+      if (quote === '"' && d === '$' && source[j + 1] === '(') {
+        const close = commandSubEnd(source, j + 1);
+        if (close >= source.length) return source.length;
+        j = close;
+        continue;
+      }
+      if (quote === '"' && d === '`') {
+        let k = j + 1;
+        while (k < source.length) { if (source[k] === '\\') { k += 2; continue; } if (source[k] === '`') break; k++; }
+        if (k >= source.length) return source.length;
+        j = k;
+        continue;
+      }
       if (d === quote) quote = null;
       continue;
     }
@@ -440,7 +453,7 @@ function commandSubEnd(source, open) {
       inWord = false;
       continue;
     }
-    inWord = !/[;&|{};]/.test(d);
+    inWord = !/[;&|()<>]/.test(d);
   }
   return source.length;
 }
@@ -1152,7 +1165,7 @@ function writeCheckText(command, depth = 0) {
     }
     out += escapeMarkers(ch);
     if (ch === ' ' || ch === '\t') inWord = false;
-    else if (/[;&|(){}<>]/.test(ch)) inWord = false;
+    else if (/[;&|()<>]/.test(ch)) inWord = false;
     else inWord = true;
   }
   return out;
@@ -1229,13 +1242,13 @@ function shellCommandString(args) {
     if (arg === '-' || arg === '+') continue;
     if (arg.startsWith('-') || arg.startsWith('+')) {
       const chars = arg.slice(1);
-      let optionArg = false;
+      let optionArgs = 0;
       for (let j = 0; j < chars.length; j++) {
         const c = chars[j];
         if (c === 'c') hasC = true;
-        else if (c === 'o' || c === 'O') optionArg = true; // keeps scanning the cluster; the option value is the next operand
+        else if (c === 'o' || c === 'O') optionArgs++; // each flag consumes its own following option operand
       }
-      if (optionArg && i + 1 < args.length) i++;
+      for (let n = 0; n < optionArgs && i + 1 < args.length; n++) i++;
       continue;
     }
     if (hasC) return arg;
@@ -1252,6 +1265,14 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
   for (const segment of segments) {
     const t = segment.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]+/).filter(Boolean).map(restoreQuoted);
     if (!t.length) continue;
+    for (let i = 0; i < t.length; i++) {
+      const m = t[i].match(/^(\d*)(>>|>)(.*)$/);
+      if (m) {
+        const target = m[3] || t[i + 1] || '';
+        if (target && isProtected(target)) return `write to the supervision configuration (redirect to ${target})`;
+        if (target && writesGit(target)) return `write to a .git component of the repository (redirect to ${target}); a hook written by the worker would run at the lead's next commit`;
+      }
+    }
     let u = t;
     for (let n = 0; n < 16 && u.length; n++) {
       const p = u[0];
@@ -1288,14 +1309,6 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
         if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
         const nested = bashWritesSupervision(script, config, depth + 1);
         if (nested) return nested;
-      }
-    }
-    for (let i = 0; i < t.length; i++) {
-      const m = t[i].match(/^(\d*)(>>|>)(.*)$/);
-      if (m) {
-        const target = m[3] || t[i + 1] || '';
-        if (target && isProtected(target)) return `write to the supervision configuration (redirect to ${target})`;
-        if (target && writesGit(target)) return `write to a .git component of the repository (redirect to ${target}); a hook written by the worker would run at the lead's next commit`;
       }
     }
   }
