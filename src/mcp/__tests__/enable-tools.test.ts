@@ -86,6 +86,7 @@ const BUDGET_BYTES: Record<string, number> = {
   binary: 2500,
   'memory-directives': 700,
   artifact: 1800,
+  media: 0, // media tools register only with a configured provider; no provider is set in this test, so none are listed
 };
 
 let savedHome: string | undefined;
