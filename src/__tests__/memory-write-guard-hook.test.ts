@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os';
 import { join } from 'path';
 
+import { getOmcRoot } from '../lib/worktree-paths.js';
+
 const SCRIPT = join(process.cwd(), 'scripts', 'memory-write-guard.mjs');
 const DEPLOY_PLAN = 'Deploy runs every week on friday at noon in production.';
 const DEPLOY_SCHEDULE = 'Deploy runs every week on thursday at noon in production.';
@@ -34,8 +36,8 @@ describe('memory-write-guard hook (native memory files)', () => {
 
   const memoryFile = (name: string) => join(home, '.claude', 'projects', 'x', 'memory', name);
 
-  function run(payload: unknown, guard = '1') {
-    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude') };
+  function run(payload: unknown, guard = '1', extraEnv: NodeJS.ProcessEnv = {}) {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), ...extraEnv };
     if (guard === '1') env.OMC_MEMORY_GUARD = '1';
     else delete env.OMC_MEMORY_GUARD;
     const stdout = execFileSync(process.execPath, [SCRIPT], {
@@ -126,5 +128,44 @@ describe('memory-write-guard hook (native memory files)', () => {
     }, '0');
 
     expect(output).toBeNull();
+  });
+
+  it('reads the blacklist from the project root when the session runs in a subdirectory', () => {
+    const sub = join(root, 'packages', 'x');
+    mkdirSync(sub, { recursive: true });
+
+    const output = run({
+      cwd: sub,
+      tool_name: 'Write',
+      tool_input: { file_path: memoryFile('a.md'), content: 'Set api_key=abc for the deploy' },
+    });
+
+    expect(output).toMatchObject({ permissionDecision: 'deny' });
+    expect(output.permissionDecisionReason).toContain('BLACKLISTED:bl-deadbeef');
+  });
+
+  it('reads the blacklist from OMC_STATE_DIR when it is set', () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'memory-write-guard-state-'));
+    try {
+      rmSync(join(root, '.omc', 'memory', 'blacklist.json'));
+      const memoryDir = join(getOmcRoot(root, { OMC_STATE_DIR: stateDir }), 'memory');
+      mkdirSync(memoryDir, { recursive: true });
+      writeFileSync(join(memoryDir, 'blacklist.json'), JSON.stringify([{
+        id: 'bl-deadbeef',
+        pattern: 'api_key=',
+        kind: 'substring',
+        reason: 'secret',
+        createdAt: new Date().toISOString(),
+      }]));
+
+      const output = run({
+        tool_name: 'Write',
+        tool_input: { file_path: memoryFile('a.md'), content: 'Set api_key=abc for the deploy' },
+      }, '1', { OMC_STATE_DIR: stateDir });
+
+      expect(output).toMatchObject({ permissionDecision: 'deny' });
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 });

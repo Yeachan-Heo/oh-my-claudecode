@@ -171,4 +171,24 @@ describe('memory_blacklist', () => {
     expect(result.isError).toBeUndefined();
     expect(existsSync(wikiFile('deploy.md'))).toBe(true);
   });
+
+  it('refuses a write with two items that share a timestamp, so each of them is judged', async () => {
+    await add('api_key=');
+    writeMemory();
+
+    const result = await projectMemoryWriteTool.handler({
+      memory: {
+        version: '1.0.0',
+        projectRoot: root,
+        customNotes: [
+          { timestamp: 1, source: 'manual', category: 'deploy', content: 'ok' },
+          { timestamp: 1, source: 'manual', category: 'deploy', content: SECRET_TEXT },
+        ],
+      },
+      workingDirectory: root,
+    });
+
+    expect(result.content[0].text).toContain('Error writing project memory');
+    expect(savedMemory().customNotes ?? []).toEqual([]);
+  });
 });

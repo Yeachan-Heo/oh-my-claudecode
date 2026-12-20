@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
-import { wikiAddTool } from '../wiki-tools.js';
+import { wikiAddTool, wikiIngestTool } from '../wiki-tools.js';
 import { projectMemoryAddDirectiveTool, projectMemoryAddNoteTool } from '../memory-tools.js';
 import { notepadWritePriorityTool } from '../notepad-tools.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
@@ -123,5 +123,15 @@ describe('memory guard on the write paths', () => {
 
     expect(result.isError).toBeUndefined();
     expect(result.content[0].text).toContain('Memory guard: conflict with wiki:deploy-schedule');
+  });
+
+  it('does not judge a wiki page against its own earlier text when wiki_ingest updates it', async () => {
+    process.env.OMC_MEMORY_GUARD = '1';
+    await wikiIngestTool.handler({ title: 'Deploy', content: DEPLOY_SCHEDULE, tags: ['deploy'], category: 'reference', workingDirectory: root });
+    const update = await wikiIngestTool.handler({ title: 'Deploy', content: DEPLOY_PLAN, tags: ['deploy'], category: 'reference', workingDirectory: root });
+
+    expect(update.isError).toBeUndefined();
+    expect(update.content[0].text).not.toContain('Memory guard');
+    expect(wikiPage('deploy.md')).not.toContain('conflicted');
   });
 });
