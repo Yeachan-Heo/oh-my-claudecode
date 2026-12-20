@@ -162,6 +162,16 @@ describe('merge gate decide', () => {
     expect(gateOnly.reasons).toContain('no_review_on_head');
   });
 
+  it('holds when the only reviewer approval is attached to an older commit than the head', () => {
+    const result = decide({
+      run: world({ reviews: [{ ...REVIEWER_APPROVAL, commit_id: OTHER }] }),
+      ledger: [VERIFIED],
+      config: {},
+      args: { pr: '12' },
+    });
+    expect(result.reasons).toContain('no_review_on_head');
+  });
+
   it('holds a pull request that is not open', () => {
     const run = world({ table: { 'gh pr view': ok(pullRequest({ state: 'CLOSED' })) } });
     expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('not_open');
@@ -364,7 +374,23 @@ describe('merge gate main', () => {
     try {
       const { run, calls } = recorded(world({ table: mergeTable }));
       expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, ledger: [VERIFIED] })).toBe(2);
+      expect(console.error).toHaveBeenCalledWith(expect.stringContaining('mergeMethod'));
       expect(mergeCalls(calls)).toHaveLength(0);
+    } finally {
+      cwd.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads a valid mergeMethod from .omc/merge-gate.json and merges with it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'merge-gate-config-'));
+    mkdirSync(join(dir, '.omc'));
+    writeFileSync(join(dir, '.omc', 'merge-gate.json'), JSON.stringify({ mergeMethod: 'rebase' }));
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const { run, calls } = recorded(world({ table: mergeTable }));
+      expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, ledger: [VERIFIED] })).toBe(0);
+      expect(mergeCalls(calls).map((call) => call.args.at(-1))).toEqual(['--rebase']);
     } finally {
       cwd.mockRestore();
       rmSync(dir, { recursive: true, force: true });
