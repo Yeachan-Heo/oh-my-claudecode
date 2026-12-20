@@ -95,6 +95,7 @@ const BUDGET_BYTES: Record<string, number> = {
   artifact: 1800,
   offload: 900,
   media: 0, // media tools register only with a configured provider; no provider is set in this test, so none are listed
+  vision: 650,
 };
 
 let savedHome: string | undefined;

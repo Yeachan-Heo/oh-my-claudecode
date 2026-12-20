@@ -27,9 +27,11 @@ import { sshTools } from './ssh-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
 import { mediaToolsFor } from './media/tool.js';
+import { visionTools } from './vision/index.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
+
 
 /**
  * Tools of the enabled opt-in groups, each tagged with its category. With the default environment the list is empty.
@@ -89,6 +91,8 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.OFFLOAD, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(offloadTools, TOOL_CATEGORIES.OFFLOAD) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.VISION, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(visionTools, TOOL_CATEGORIES.VISION) : []),
   ];
 }
 
