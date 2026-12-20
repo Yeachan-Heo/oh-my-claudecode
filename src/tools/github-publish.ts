@@ -1,8 +1,10 @@
 /**
- * github_publish and github_identity_status, the tools of the `github` opt-in group that write to GitHub. They act as the
+ * github_publish (the `github-write` opt-in group) and github_identity_status (the `github` group, read only). They act as the
  * configured githubIdentity profile (github-identity/profile.ts) on the repository of the working directory's `origin`
- * remote; the input has no repository field. A pull request write first checks that the head commit is the one the
- * caller expects, so a push made after the agent read the pull request is not merged or assigned over.
+ * remote; the input has no repository field. Two actions check that the head commit is the one the caller expects, so a
+ * push made after the agent read the pull request is not merged over: merge (gh is also told to match the head) and
+ * add_assignee (a best-effort check: a push between the check and the write is not caught). edit, ready, close and
+ * request_review on a pull request have no head check.
  */
 
 import { execFile } from 'child_process';

@@ -10,6 +10,7 @@ import { promisify } from 'util';
 import { z } from 'zod';
 import { formatFreshnessNote, getGithubView, type ViewKind } from '../lib/github-view-cache.js';
 import { readIdentity } from '../github-identity/read-identity.js';
+import { parseRemoteFromCwd } from '../providers/index.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 interface ToolResult {
@@ -61,7 +62,11 @@ async function resolveRepo(): Promise<string> {
   const cwd = process.cwd();
   const known = resolvedRepos.get(cwd);
   if (known !== undefined) return known;
-  const repo = (await runGh(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])).trim();
+  // The origin remote names the repository, as github_publish reads it; gh is asked only when there is no GitHub origin.
+  const remote = parseRemoteFromCwd();
+  const repo = remote?.provider === 'github'
+    ? `${remote.owner}/${remote.repo}`
+    : (await runGh(['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner'])).trim();
   if (!REPO_PATTERN.test(repo)) throw new Error(`gh repo view returned "${repo}"`);
   resolvedRepos.set(cwd, repo);
   return repo;

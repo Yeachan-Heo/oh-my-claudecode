@@ -27,6 +27,7 @@ export const TOOL_CATEGORIES = {
   ARCHIVE: 'archive',
   CONFLICT: 'conflict',
   GITHUB: 'github',
+  GITHUB_WRITE: 'github-write',
   TELEGRAM: 'telegram',
   CODEGRAPH: 'codegraph',
   HINDSIGHT: 'hindsight',

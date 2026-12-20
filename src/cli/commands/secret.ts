@@ -17,7 +17,10 @@ export function assertSecretsEnabled(env: NodeJS.ProcessEnv = process.env): void
   }
 }
 
-/** `op` and `approve` change the policy of an item, so they run only on a terminal: a process without one (the model's Bash) is refused. */
+/**
+ * `op` and `approve` change the policy of an item, so a process without a terminal (a plain, non-interactive Bash call) is refused.
+ * This blocks plain calls only: a process under a pseudo-terminal passes it, so the model's instructions, not this check, keep it off.
+ */
 function assertTerminal(): void {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     throw new Error('this command runs on a terminal: the person runs it, the model never does');
@@ -123,7 +126,7 @@ export function secretCommand(): Command {
 
   command
     .command('approve <name>')
-    .description('Grant an approve item for its grant length: the person runs this on a terminal, the model never does')
+    .description('Grant an approve item for its grant length: the person runs this, the model is told never to (a plain non-terminal call is refused)')
     .action(reporting((name: string) => {
       assertSecretsEnabled();
       assertTerminal();

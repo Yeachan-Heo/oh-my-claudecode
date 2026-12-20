@@ -16,7 +16,8 @@ const MARKER_START = /\{\{omc-secret:/;
 const MARKER_STARTS = /\{\{omc-secret:/g;
 // The commands only the hook writes: the nonce read (`omc secret get`) and the wrapper of a protected marker (`omc secret proxy`
 // with its command). `omc secret proxy doctor` is the person's diagnostic and stays allowed. The commands the person runs on a
-// terminal (`set`, `op`, `approve`, `delete`) are refused as well: a model that writes `approve` could lift its own deny policy.
+// person runs (`set`, `op`, `approve`, `delete`) are refused as well: a model that writes `approve` could lift its own deny policy.
+// The check reads the text of the command: a quoted or wrapped spelling is not caught, so it is a guard for the plain case.
 const MODEL_HOOK_ONLY = /\bomc\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b)|(?:set|op|approve|delete)\b)/;
 // The host of an http(s) URL: without scheme, userinfo, port or path.
 const URL_HOST = /\bhttps?:\/\/(?:[^/\s"'`<>?#@]*@)?([^/\s"'`<>?#:]+)/gi;
@@ -34,7 +35,7 @@ export function hasSecretMarker(command) {
 /** The refusal for a command the model wrote with `omc secret get` or `omc secret proxy` (not `doctor`), or null. */
 export function denyModelSecretGet(command) {
   if (typeof command !== 'string' || !MODEL_HOOK_ONLY.test(command)) return null;
-  return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead. omc secret set, op, approve and delete are run by the person on a terminal.';
+  return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead. omc secret op and approve are run by the person on a terminal; omc secret set and delete are for the person too.';
 }
 
 /** The host names of the http(s) URLs in a command, lowercased. */
@@ -147,17 +148,18 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
     const denial = hostDenial(name, entry, hosts);
     if (denial) return { deny: denial };
   }
+  // A marker in single quotes is refused before any row is written: it would not be read, so no use happens.
+  for (const match of matches) {
+    if (quotingAt(command, match.index) === 'single') {
+      return { deny: `[SECRETS] ${match[1]} is written inside single quotes, where it is not read: move the marker out of the quotes` };
+    }
+  }
   // A use of a 1Password item is audited before the command is rewritten; without the row the use does not happen.
   for (const { name, reason } of allowed) {
     try {
       recordAudit(dir, { name, decision: 'allow', reason }, now);
     } catch {
       return { deny: `[SECRETS] ${name} is not used: the audit log cannot be written` };
-    }
-  }
-  for (const match of matches) {
-    if (quotingAt(command, match.index) === 'single') {
-      return { deny: `[SECRETS] ${match[1]} is written inside single quotes, where it is not read: move the marker out of the quotes` };
     }
   }
   const protectedNames = names.filter((name) => entries.get(name).kind === 'protected');

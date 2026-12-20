@@ -44,6 +44,8 @@ export type SessionCommand =
  */
 export function parseSessionCommand(text: string): SessionCommand | null {
   const words = text.trim().split(/\s+/);
+  // Telegram sends a command in a group with the bot name attached, as /sessions@my_bot.
+  words[0] = words[0].replace(/^(\/\w+)@\w+$/, "$1");
   const [head] = words;
   if (head === "/sessions") return words.length === 1 ? { kind: "sessions" } : { kind: "usage" };
   if (head === "/approve" || head === "/deny") {
@@ -90,6 +92,8 @@ export interface SessionCommandDeps {
   pendingApproval(paneId: string): ApprovalRef | null;
   /** Records the decision on the gate. Returns the decision recorded, or null when the gate is stale. */
   decide(ref: ApprovalRef, decision: "approve" | "deny", channel: string): "approved" | "denied" | null;
+  /** Closes a pane that was started but could not be recorded in the task store. */
+  discardPane(paneId: string): void;
 }
 
 /**
@@ -156,19 +160,25 @@ export async function runSessionCommand(
       case "new": {
         assertCanAddChatTask(recordNow(), command.name);
         const started = await deps.launch({ name: command.name, worktree: command.worktree });
-        updateChatTasks(
-          sender,
-          (record) => {
-            addChatTask(record, {
-              name: command.name,
-              paneId: started.paneId,
-              worktree: started.worktree,
-              state: "active",
-            });
-            selectChatTask(record, command.name);
-          },
-          path,
-        );
+        try {
+          updateChatTasks(
+            sender,
+            (record) => {
+              addChatTask(record, {
+                name: command.name,
+                paneId: started.paneId,
+                worktree: started.worktree,
+                state: "active",
+              });
+              selectChatTask(record, command.name);
+            },
+            path,
+          );
+        } catch (error) {
+          // The pane is running but no record names it: close it, so no task runs unseen from the chat.
+          deps.discardPane(started.paneId);
+          throw error;
+        }
         return `Started task ${command.name} in ${started.paneId}. It is now the selected task.`;
       }
 
@@ -179,15 +189,24 @@ export async function runSessionCommand(
       case "close": {
         const name = command.name ?? selectedChatTask(recordNow())?.name;
         if (name === undefined) return NO_TASK_SELECTED;
+        let resumable = false;
         updateChatTasks(
           sender,
           (record) => {
             const task = activeTasks(record).find((candidate) => candidate.name === name);
-            closeChatTask(record, name, task && task.sessionId === undefined ? deps.sessionIdOfPane(task.paneId) : undefined);
+            const closed = closeChatTask(
+              record,
+              name,
+              task && task.sessionId === undefined ? deps.sessionIdOfPane(task.paneId) : undefined,
+            );
+            resumable = closed.sessionId !== undefined;
           },
           path,
         );
-        return `Closed task ${name}. Its session can be resumed.`;
+        // The pane is left running either way: only a recorded session can be resumed.
+        return resumable
+          ? `Closed task ${name}. Its session can be resumed.`
+          : `Closed task ${name}. Its pane is left running; no session was recorded, so it cannot be resumed.`;
       }
 
       case "current": {

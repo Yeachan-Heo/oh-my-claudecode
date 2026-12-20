@@ -291,6 +291,11 @@ export function redeemNonceTarget(dir, name, nonce, now = Date.now()) {
     if (spent.expiresAt <= now) throw new SecretError('the nonce has expired');
     const entry = data.entries.find((e) => e.name === name);
     if (!entry) throw new SecretError(`no secret named ${name}`);
+    // The policy is checked again at the read: a nonce from the hook may be redeemed minutes later, after a grant ran out.
+    if (entry.source === 'op' && entry.policy === 'deny') throw new SecretError(`${name} has the deny policy: it is not read`);
+    if (entry.source === 'op' && entry.policy === 'approve' && !grantActive(entry, now)) {
+      throw new SecretError(`${name} has no active grant: it is not read`);
+    }
     return entry.source === 'op' ? { source: 'op', ref: entry.ref } : { source: 'env', value: entry.value };
   });
 }

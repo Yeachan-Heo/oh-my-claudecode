@@ -386,8 +386,11 @@ export async function sendDiscord(
   }
 }
 
+let taskLabelWarned = false;
+
 /**
  * Puts the task name in front of a result when the sender has several named tasks in that chat (OMC_CHAT_SESSIONS=1).
+ * A chat task file that cannot be read costs the label, never the result: the message is sent without it.
  */
 function withTaskLabel(
   message: string,
@@ -397,7 +400,17 @@ function withTaskLabel(
   format: (label: string) => string = (label) => label,
 ): string {
   if (!chatSessionsEnabled() || chatId === undefined) return message;
-  return `${format(taskSourceLabel(channel, chatId, paneId))}${message}`;
+  let label: string;
+  try {
+    label = taskSourceLabel(channel, chatId, paneId);
+  } catch (error) {
+    if (!taskLabelWarned) {
+      taskLabelWarned = true;
+      console.warn(`[notifications] chat task labels are left off: the chat task file cannot be read (${String(error)})`);
+    }
+    return message;
+  }
+  return `${format(label)}${message}`;
 }
 
 /**

@@ -4,7 +4,8 @@
  *
  * - `command` (OMC_SECRETS_HELPER=1): an argv array that prints KEY=VALUE lines. It runs at most once per process.
  * - `op` (OMC_SECRETS_OP=1): a map from variable name to a 1Password reference (op://vault/item/field), read with
- *   `op read` under a service account (see ../secrets/onepassword.ts). Values are kept for 300 s, then read again.
+ *   `op read` under a service account (see ../secrets/onepassword.ts). Values are kept for 300 s, then read again;
+ *   a result with a failed or skipped read is kept for 5 s only.
  *
  * Only the names below are taken from either source. A value that comes from `op` replaces one from `command` for the
  * same name. A value fills a variable only when that variable is unset or empty (unless overrideExisting is true).
@@ -26,6 +27,8 @@ const HOOK_BUDGET_MS = 1000;
 const DEFAULT_HELPER_TIMEOUT_SECONDS = 3;
 /** How long values read through `op` stay in the process before they are read again. */
 const OP_CACHE_MS = 300_000;
+/** How long a result with a failed or skipped `op` read stays in the process: short, so a slow read is tried again soon. */
+const OP_FAILURE_CACHE_MS = 5_000;
 
 /**
  * The only variables the helper may provide: notification tokens and URLs, the factory HMAC secret, and the credentials of
@@ -51,6 +54,7 @@ export type SecretsHelperStatus =
   | "ok"
   | "timeout"
   | "failed"
+  | "skipped"
   | OpReadStatus;
 
 export interface SecretsHelperResult {
@@ -89,6 +93,8 @@ function readSettings(): HelperSettings | "not-configured" | "config-error" {
   if (secrets === undefined) return "not-configured";
   if (!secrets || typeof secrets !== "object" || Array.isArray(secrets)) return "config-error";
   const { command, op, helperTimeoutSeconds, overrideExisting } = secrets as Record<string, unknown>;
+  // The op map is checked only while its switch is on: an entry the switch does not use must not stop the command helper.
+  const opOn = process.env[SECRETS_OP_SWITCH] === "1";
 
   let argv: string[] | undefined;
   if (command !== undefined) {
@@ -98,7 +104,7 @@ function readSettings(): HelperSettings | "not-configured" | "config-error" {
   }
 
   let refs: Record<string, string> | undefined;
-  if (op !== undefined) {
+  if (op !== undefined && opOn) {
     if (!op || typeof op !== "object" || Array.isArray(op)) return "config-error";
     refs = {};
     for (const [name, ref] of Object.entries(op)) {
@@ -107,7 +113,7 @@ function readSettings(): HelperSettings | "not-configured" | "config-error" {
       refs[name] = ref;
     }
   }
-  if (argv === undefined && refs === undefined) return "config-error";
+  if (argv === undefined && refs === undefined && op === undefined) return "config-error";
 
   const seconds = helperTimeoutSeconds ?? DEFAULT_HELPER_TIMEOUT_SECONDS;
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return "config-error";
@@ -178,8 +184,14 @@ export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHel
   if (useOp && settings.op) {
     for (const [name, ref] of Object.entries(settings.op)) {
       const left = deadline - Date.now();
-      // A name that starts after the deadline is not read: its status is timeout.
-      const read: OpReadResult = left > 0 ? opRead(ref, { deadlineMs: left }) : { ok: false, status: "timeout" };
+      // A name that starts after the deadline is not read: its status is skipped, and the call reports a timeout.
+      if (left <= 0) {
+        opAttempts.push({ name, status: "skipped" });
+        if (status === "ok") status = "timeout";
+        console.warn(`[notifications] secrets op read skipped for ${name}: the helper budget is spent`);
+        continue;
+      }
+      const read: OpReadResult = opRead(ref, { deadlineMs: left });
       if (read.ok) {
         values[name] = read.value;
         opAttempts.push({ name, status: "ok" });
@@ -192,7 +204,8 @@ export function loadSecretsHelper(budgetMs: number = HOOK_BUDGET_MS): SecretsHel
   }
 
   const result: SecretsHelperResult = { status, values, overrideExisting: settings.overrideExisting, opAttempts };
-  memo = { result, expiresAt: useOp ? now + OP_CACHE_MS : Number.POSITIVE_INFINITY };
+  const allRead = opAttempts.every((attempt) => attempt.status === "ok");
+  memo = { result, expiresAt: useOp ? now + (allRead ? OP_CACHE_MS : OP_FAILURE_CACHE_MS) : Number.POSITIVE_INFINITY };
   return result;
 }
 

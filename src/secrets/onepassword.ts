@@ -45,6 +45,15 @@ function readServiceToken(): { ok: true; token: string } | { ok: false; status: 
   return token === "" ? { ok: false, status: "token-missing" } : { ok: true, token };
 }
 
+function windowsVariables(): Record<string, string> {
+  const variables: Record<string, string> = {};
+  for (const name of ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot", "TEMP"]) {
+    const value = process.env[name];
+    if (value) variables[name] = value;
+  }
+  return variables;
+}
+
 /**
  * Reads one reference through `op read`, within deadlineMs. Runs `op` once per call and never retries.
  * A token file that is readable by others is refused before `op` starts.
@@ -56,6 +65,8 @@ export function opRead(ref: string, { deadlineMs }: { deadlineMs: number }): OpR
   const run = runSecretCommand(["op", "read", ref], deadlineMs, {
     PATH: process.env.PATH ?? "",
     HOME: process.env.HOME ?? "",
+    // op.exe finds its profile and temporary files through these on Windows, where HOME is often unset.
+    ...(process.platform === "win32" ? windowsVariables() : {}),
     OP_SERVICE_ACCOUNT_TOKEN: token.token,
     OP_LOAD_DESKTOP_APP_SETTINGS: "false",
     OP_BIOMETRIC_UNLOCK_ENABLED: "false",

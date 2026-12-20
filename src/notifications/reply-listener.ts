@@ -660,6 +660,11 @@ export async function deliverRoutedMessages(
 
     const command = chatSessionsEnabled() ? parseSessionCommand(batch.text) : null;
     if (command) {
+      if (!rateLimiter.canProceed()) {
+        log(`WARN: Rate limit exceeded, dropping chat command ${first.messageId}`);
+        state.errors++;
+        continue;
+      }
       await runChatCommand(config, first, command);
       continue;
     }
@@ -720,6 +725,13 @@ function sessionCommandDeps(): SessionCommandDeps {
       loadAllMappings().findLast((mapping) => mapping.tmuxPaneId === paneId && mapping.approvalRef !== undefined)
         ?.approvalRef ?? null,
     decide: (ref, decision, channel) => handleApprovalReply(ref, decision, channel),
+    discardPane: (paneId) => {
+      try {
+        tmuxExec(["kill-window", "-t", paneId], { stripTmux: true, timeout: 5000 });
+      } catch {
+        // the window may already be gone; the command reports the store error either way
+      }
+    },
   };
 }
 

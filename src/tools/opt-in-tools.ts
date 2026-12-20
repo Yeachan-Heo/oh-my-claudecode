@@ -27,6 +27,10 @@ import { conflictTools } from './conflict-tools.js';
 import { reportFindingsTool } from './review-findings-tools.js';
 import { secretTools } from './secret-tools.js';
 
+// github_publish writes and has a group of its own; github_identity_status only reads and stays in the github group.
+const githubWriteTools = githubPublishTools.filter((tool) => tool.name === 'github_publish');
+const githubStatusTools = githubPublishTools.filter((tool) => tool.name !== 'github_publish');
+
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
 
@@ -36,7 +40,8 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders diagrams to text.',
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip, tar and tar.gz.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list, _resolve handle merge conflicts.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs and diffs; github_publish writes as the set identity.',
+  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, PRs and diffs as the set identity.',
+  [TOOL_CATEGORIES.GITHUB_WRITE]: 'github-write: github_publish writes to GitHub as the set identity.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a file to a chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph queries the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect use a memory server.',
@@ -72,7 +77,11 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(archiveTools as unknown as ToolDef[], TOOL_CATEGORIES.ARCHIVE)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory([...githubTools, ...githubPublishTools] as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
+      ? tagCategory([...githubTools, ...githubStatusTools] as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
+      : []),
+    // Writes are a group of their own, off unless named: enabling the read group does not ship merge, close or edit.
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB_WRITE, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(githubWriteTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB_WRITE)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)

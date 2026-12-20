@@ -16,6 +16,13 @@ export interface ReadIdentity {
   env: () => Promise<NodeJS.ProcessEnv>;
 }
 
+/** The GH_HOST of an API base URL. github.com needs none: gh uses its own host then. */
+function ghHostFor(apiBaseUrl: string | undefined): { GH_HOST?: string } {
+  if (apiBaseUrl === undefined) return {};
+  const { hostname } = new URL(apiBaseUrl);
+  return hostname === 'api.github.com' ? {} : { GH_HOST: hostname };
+}
+
 /** A private key may arrive with its line breaks written as the two characters backslash and n. */
 function pemFrom(value: string): string {
   return value.includes('\n') ? value : value.replace(/\\n/g, '\n');
@@ -32,7 +39,8 @@ export function readIdentity(repo: string): ReadIdentity {
     return { authKey: credentialAuthKey(env), env: async () => env };
   }
   return {
-    authKey: `app:${profile.appId}:${profile.installationId}`,
+    // The base URL is part of the key: the same installation id on two hosts is two different views.
+    authKey: `app:${profile.appId}:${profile.installationId}${profile.apiBaseUrl ? `:${profile.apiBaseUrl}` : ''}`,
     env: async () => {
       const privateKey = secretsEnvironment().OMC_GITHUB_APP_PRIVATE_KEY;
       if (!privateKey) {
@@ -47,7 +55,7 @@ export function readIdentity(repo: string): ReadIdentity {
         apiBaseUrl: profile.apiBaseUrl,
       });
       const { GH_CONFIG_DIR } = identityEnv(profile);
-      return identityProcessEnv({ GH_CONFIG_DIR, GH_TOKEN: token });
+      return identityProcessEnv({ GH_CONFIG_DIR, GH_TOKEN: token, ...ghHostFor(profile.apiBaseUrl) });
     },
   };
 }
