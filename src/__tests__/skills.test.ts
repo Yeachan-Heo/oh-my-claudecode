@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (112 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (113 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 114 entries: 112 canonical skills (88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session + api-debug + attach-debugger) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(114);
+      // 115 entries: 113 canonical skills (88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session + api-debug + attach-debugger + visual-qa) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(115);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -233,6 +233,7 @@ describe('Builtin Skills', () => {
         'ui-design-qa',
         'ultragoal',
         'verify',
+        'visual-qa',
         'visual-verdict',
         'what-did-i-get-done',
         'whats-new',
@@ -983,8 +984,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session + api-debug + attach-debugger = 112 canonical
-      expect(names).toHaveLength(112);
+      // 88 + goal-draft + co-change + blue-green-deploy + pr-program + blocked-page-recovery + perf-diagnosis + integration-branch + browser + actions-audit + repo-health + data-analysis + bot-webhook-ui + curate-skills + eval-integrity + moonshot + km + doc-delivery + whats-new + session-audit + aside + ui-design-qa + import-session + api-debug + attach-debugger + visual-qa = 113 canonical
+      expect(names).toHaveLength(113);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1027,8 +1028,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, the eleven layer-1 skills, km, doc-delivery, whats-new, session-audit, aside, ui-design-qa, import-session, api-debug and attach-debugger added as real skill directories (112 canonical + 2 aliases)
-      expect(names).toHaveLength(114);
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, the eleven layer-1 skills, km, doc-delivery, whats-new, session-audit, aside, ui-design-qa, import-session, api-debug, attach-debugger and visual-qa added as real skill directories (113 canonical + 2 aliases)
+      expect(names).toHaveLength(115);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
