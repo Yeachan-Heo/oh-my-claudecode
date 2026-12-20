@@ -482,6 +482,7 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
     const gitdir = join(main, '.git', 'worktrees', 'w1');
     for (const dir of [gitdir, worktree]) mkdirSync(dir, { recursive: true });
     writeFileSync(join(gitdir, 'commondir'), '../..\n');
+    writeFileSync(join(gitdir, 'gitdir'), `${join(worktree, '.git')}\n`); // git writes the back-link of a linked worktree into its admin directory
     writeFileSync(join(worktree, '.git'), `gitdir: ${gitdir}\n`);
     const broken = join(base, 'worktrees', 'w2');
     mkdirSync(broken, { recursive: true });
@@ -522,6 +523,36 @@ console.log(JSON.stringify(Array.from({ length: n }, () => ({ pid: null }))));
     try {
       const r = await start({ env: { CLAUDE_PROJECT_DIR: foreign } });
       assert.ok(r.result.code === 2 && r.result.stderr.includes('(source: CLAUDE_PROJECT_DIR)'), js({ code: r.result.code, stderr: r.result.stderr.slice(0, 300) }));
+    } finally { removeConfig(); }
+  }, SLOW);
+  it('(G9) a symbolic link under a trusted directory that points at an untrusted directory is not trusted: the session runs in the real directory, so that one decides', async () => {
+    const base = newBase();
+    const trusted = join(base, 'trusted');
+    const outside = join(base, 'outside');
+    for (const dir of [trusted, outside]) mkdirSync(dir, { recursive: true });
+    const escape = join(trusted, 'escape');
+    symlinkSync(outside, escape);
+    writeConfig({ projects: { [trusted]: { hasTrustDialogAccepted: true } } });
+    try {
+      const r = await start({ args: ['--cwd', escape] });
+      assert.ok(r.result.code === 2 && r.argv === null && r.queries.length === 0, js({ code: r.result.code, argv: r.argv, queries: r.queries.length, stderr: r.result.stderr.slice(0, 300) }));
+      const control = await start({ args: ['--cwd', trusted] });
+      assert.equal(control.result.code, 0, `the trusted directory itself: exit ${control.result.code}: ${control.result.stderr.slice(0, 200)}`);
+    } finally { removeConfig(); }
+  }, SLOW);
+  it('(G10) a .git file whose commondir names a trusted repository that does not list this directory as a worktree is not trusted, even with a back-link written by the same directory', async () => {
+    const base = newBase();
+    const main = join(base, 'main');
+    const forged = join(base, 'forged');
+    const fake = join(forged, 'fake-git');
+    for (const dir of [join(main, '.git'), fake]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(forged, '.git'), `gitdir: ${fake}\n`);
+    writeFileSync(join(fake, 'commondir'), `${join(main, '.git')}\n`);
+    writeFileSync(join(fake, 'gitdir'), `${join(forged, '.git')}\n`);
+    writeConfig({ projects: { [main]: { hasTrustDialogAccepted: true } } });
+    try {
+      const r = await start({ args: ['--cwd', forged] });
+      assert.ok(r.result.code === 2 && r.argv === null && r.queries.length === 0, js({ code: r.result.code, argv: r.argv, queries: r.queries.length, stderr: r.result.stderr.slice(0, 300) }));
     } finally { removeConfig(); }
   }, SLOW);
 
