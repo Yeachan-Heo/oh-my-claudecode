@@ -113,7 +113,7 @@ Optional: `OMC_MEMORY_JUDGE_URL` (with `OMC_MEMORY_JUDGE_MODEL`, `OMC_MEMORY_JUD
 
 ## Memory utility (opt-in, OMC_MEMORY_UTILITY=1)
 
-`scripts/memory-utility-posttool.mjs` runs on `PostToolUse` (async) for `Bash` and the wiki recall tools. With the switch on it records two kinds of observation: a project test or lint command that fails and then passes after a recall gives one `set` observation (helpful, deterministic effect); a prompt that corrects an item injected in this session and names it (`scripts/memory-recall.mjs` passes the prompt on) gives one harmful owner correction for that item. Nothing is recorded for a prompt that names no injected item. Off by default; the hook answers silently and records nothing.
+`scripts/memory-utility-posttool.mjs` runs on `PostToolUse` (async) for `Bash` and the wiki recall tools, and on `PostToolUseFailure` (async) for a failed `Bash` call, which Claude Code delivers with its output in the `error` field. With the switch on it records two kinds of observation: a project test or lint command that fails and then passes after a recall gives one `set` observation (helpful, deterministic effect); a prompt that corrects an item injected in this session and names it (`scripts/memory-recall.mjs` passes the prompt on) gives one harmful owner correction for that item. Nothing is recorded for a prompt that names no injected item. Off by default; the hook answers silently and records nothing.
 
 ## Five-hour limit guard (opt-in, not part of the plugin hook set)
 

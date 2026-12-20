@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * PostToolUse hook, OMC_MEMORY_UTILITY=1 only (default off). Records the results of the recall tools and whether the
+ * PostToolUse and PostToolUseFailure hook (failed Bash calls only), OMC_MEMORY_UTILITY=1 only (default off). Records the results of the recall tools and whether the
  * project's test or lint command passed after a recall (src/hooks/memory-utility/record.ts). Runs the bridge bundle
  * dist/hooks/memory-utility-bridge.cjs, built by scripts/build-memory-utility-bridge.mjs. Without the bundle, or on any
  * error, the hook answers silently.
@@ -45,7 +45,9 @@ async function main() {
 
   const data = parsePayload(await readStdin());
   const toolName = typeof data.tool_name === 'string' ? data.tool_name : '';
-  const raw = data.tool_response ?? '';
+  // A failed Bash call arrives as PostToolUseFailure, with its output in the error field and no tool_response.
+  const failed = data.hook_event_name === 'PostToolUseFailure';
+  const raw = failed ? (data.error ?? '') : (data.tool_response ?? '');
   const responseText = typeof raw === 'string' ? raw : JSON.stringify(raw);
   await bridge.recordPostToolEvent({
     cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : process.cwd(),
@@ -55,7 +57,7 @@ async function main() {
     toolName,
     toolInput: data.tool_input ?? {},
     responseText,
-    bashFailed: toolName === 'Bash' && detectBashFailure(responseText),
+    bashFailed: toolName === 'Bash' && (failed || detectBashFailure(responseText)),
   });
   console.log(SILENT);
 }
