@@ -154,6 +154,22 @@ describe("file config mentions and reply env overrides", () => {
     expect(getNotificationConfig()?.discord?.mention).toBeUndefined();
   });
 
+  it("keeps a Slack file mention as written when no platform env var is set", async () => {
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        slack: {
+          enabled: true,
+          webhookUrl: "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXX",
+          mention: "<!here|here>",
+        },
+      },
+    });
+    const { getNotificationConfig } = await import("../config.js");
+
+    expect(getNotificationConfig()?.slack?.mention).toBe("<!here|here>");
+  });
+
   it("lets OMC_REPLY_ENABLED=false turn off reply listening enabled in the file", async () => {
     mockConfigFile({
       notifications: {
