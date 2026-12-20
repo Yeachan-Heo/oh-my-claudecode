@@ -1,0 +1,201 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { tmuxExec } from '../../cli/tmux-utils.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { findSessionForPane, panePid, startClaudeSession, verifySessionLink } from '../session-link.js';
+import { fakeClock, makeRepo, writeMarker } from './helpers.js';
+
+vi.mock('../../cli/tmux-utils.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../cli/tmux-utils.js')>();
+  return { ...actual, tmuxExec: vi.fn(), tmuxSpawn: vi.fn() };
+});
+
+const REPO_ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..', '..');
+const SESSION_START = join(REPO_ROOT, 'scripts', 'session-start.mjs');
+
+const tmuxExecMock = vi.mocked(tmuxExec);
+
+describe('SessionStart marker carries the tmux pane', () => {
+  let repo: string;
+  let home: string;
+
+  beforeAll(() => {
+    repo = makeRepo('session-start');
+    home = makeRepo('session-start-home');
+  });
+
+  afterAll(() => {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  function runSessionStart(sessionId: string, transcriptPath: string, tmuxPane: string | undefined): void {
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined) env[key] = value;
+    }
+    delete env.OMC_STATE_DIR;
+    delete env.CLAUDE_PLUGIN_ROOT;
+    delete env.TMUX_PANE;
+    env.HOME = home;
+    env.USERPROFILE = home;
+    if (tmuxPane !== undefined) env.TMUX_PANE = tmuxPane;
+    execFileSync(process.execPath, [SESSION_START], {
+      cwd: repo,
+      input: JSON.stringify({
+        hook_event_name: 'SessionStart',
+        session_id: sessionId,
+        transcript_path: transcriptPath,
+        cwd: repo,
+        source: 'startup',
+      }),
+      env,
+      encoding: 'utf-8',
+      timeout: 30000,
+    });
+  }
+
+  it('writes tmux_pane and transcript_path from TMUX_PANE into the marker', () => {
+    const transcript = join(repo, 'transcript-7.jsonl');
+    runSessionStart('sess-pane-7', transcript, '%7');
+    const markerPath = join(getOmcRoot(repo), 'state', 'sessions', 'sess-pane-7', 'session-started.json');
+    const marker = JSON.parse(readFileSync(markerPath, 'utf-8')) as Record<string, unknown>;
+    expect(marker.tmux_pane).toBe('%7');
+    expect(marker.transcript_path).toBe(transcript);
+  });
+
+  it('omits tmux_pane when the session has no tmux pane', () => {
+    runSessionStart('sess-no-pane', join(repo, 'transcript-none.jsonl'), undefined);
+    const markerPath = join(getOmcRoot(repo), 'state', 'sessions', 'sess-no-pane', 'session-started.json');
+    expect(existsSync(markerPath)).toBe(true);
+    const marker = JSON.parse(readFileSync(markerPath, 'utf-8')) as Record<string, unknown>;
+    expect(marker).not.toHaveProperty('tmux_pane');
+  });
+});
+
+describe('session link', () => {
+  let repo: string;
+  let omcRoot: string;
+
+  beforeEach(() => {
+    repo = makeRepo('session-link');
+    omcRoot = getOmcRoot(repo);
+    tmuxExecMock.mockReset();
+    tmuxExecMock.mockImplementation((args: string[]) => {
+      if (args[0] === 'display-message') return '4242\n';
+      throw new Error(`unexpected tmux call: ${args.join(' ')}`);
+    });
+  });
+
+  it('finds the session whose start marker names the pane (drogi A)', () => {
+    writeMarker(omcRoot, 'sess-a', { tmux_pane: '%3', transcript_path: '/t/a.jsonl' });
+    writeMarker(omcRoot, 'sess-b', { tmux_pane: '%7', transcript_path: '/t/b.jsonl' });
+    const found = findSessionForPane(omcRoot, '%7');
+    expect(found).toEqual({
+      ok: true,
+      link: { paneId: '%7', panePid: '4242', sessionId: 'sess-b', transcriptPath: '/t/b.jsonl' },
+    });
+  });
+
+  it('blocks with a reason when no start marker names the pane', () => {
+    writeMarker(omcRoot, 'sess-a', { tmux_pane: '%3' });
+    const found = findSessionForPane(omcRoot, '%9');
+    expect(found.ok).toBe(false);
+    expect(found.ok ? '' : found.reason).toContain('no session start marker');
+  });
+
+  it('verifies that the marker still names the pane and the pane pid is the saved one', () => {
+    writeMarker(omcRoot, 'sess-v', { tmux_pane: '%7' });
+    const link = { paneId: '%7', panePid: '4242', sessionId: 'sess-v', transcriptPath: null };
+    expect(verifySessionLink(omcRoot, link)).toEqual({ ok: true });
+    expect(panePid('%7')).toBe('4242');
+  });
+
+  it('refuses to continue when the pane pid changed', () => {
+    writeMarker(omcRoot, 'sess-pid', { tmux_pane: '%7' });
+    const link = { paneId: '%7', panePid: '5555', sessionId: 'sess-pid', transcriptPath: null };
+    const check = verifySessionLink(omcRoot, link);
+    expect(check.ok).toBe(false);
+    expect(check.ok ? '' : check.reason).toContain('pane pid');
+  });
+
+  it('refuses to continue when the marker now names another session for the pane', () => {
+    writeMarker(omcRoot, 'sess-old', { tmux_pane: '%7', started_at: '2026-01-01T00:00:00.000Z' });
+    writeMarker(omcRoot, 'sess-new', { tmux_pane: '%7', started_at: '2026-01-02T00:00:00.000Z' });
+    const link = { paneId: '%7', panePid: '4242', sessionId: 'sess-old', transcriptPath: null };
+    const check = verifySessionLink(omcRoot, link);
+    expect(check.ok).toBe(false);
+    expect(check.ok ? '' : check.reason).toContain('sess-new');
+  });
+
+  it('starts a session in a new pane with --session-id when claude supports the flag (drogi B)', async () => {
+    tmuxExecMock.mockImplementation((args: string[]) => {
+      if (args[0] === 'display-message') return '4242\n';
+      if (args[0] === 'new-window') {
+        const command = args[args.length - 1];
+        const sessionId = /--session-id (\S+)/.exec(command)?.[1];
+        if (!sessionId) throw new Error(`no session id in ${command}`);
+        writeMarker(omcRoot, sessionId, { tmux_pane: '%9', transcript_path: '/t/new.jsonl' });
+        return '%9\n';
+      }
+      throw new Error(`unexpected tmux call: ${args.join(' ')}`);
+    });
+    const started = await startClaudeSession({
+      cwd: repo,
+      omcRoot,
+      claudeHelp: () => 'Usage: claude [options]\n  --session-id <uuid>  Use a specific session id\n',
+      ...fakeClock(),
+      timeoutMs: 30_000,
+      pollMs: 1000,
+    });
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+    expect(started.link.paneId).toBe('%9');
+    expect(started.link.panePid).toBe('4242');
+    expect(started.link.sessionId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(started.link.transcriptPath).toBe('/t/new.jsonl');
+  });
+
+  it('starts plain claude without the flag and takes the session id from the marker when the flag is missing', async () => {
+    tmuxExecMock.mockImplementation((args: string[]) => {
+      if (args[0] === 'display-message') return '4242\n';
+      if (args[0] === 'new-window') {
+        expect(args[args.length - 1]).toBe('claude');
+        writeMarker(omcRoot, 'sess-flagless', { tmux_pane: '%9' });
+        return '%9\n';
+      }
+      throw new Error(`unexpected tmux call: ${args.join(' ')}`);
+    });
+    const started = await startClaudeSession({
+      cwd: repo,
+      omcRoot,
+      claudeHelp: () => 'Usage: claude [options]\n',
+      ...fakeClock(),
+      timeoutMs: 30_000,
+      pollMs: 1000,
+    });
+    expect(started).toMatchObject({ ok: true, link: { paneId: '%9', sessionId: 'sess-flagless' } });
+  });
+
+  it('blocks when no start marker for the new pane appears within 30 s', async () => {
+    tmuxExecMock.mockImplementation((args: string[]) => {
+      if (args[0] === 'display-message') return '4242\n';
+      if (args[0] === 'new-window') return '%9\n';
+      throw new Error(`unexpected tmux call: ${args.join(' ')}`);
+    });
+    const clock = fakeClock();
+    const started = await startClaudeSession({
+      cwd: repo,
+      omcRoot,
+      claudeHelp: () => 'Usage: claude [options]\n',
+      ...clock,
+      timeoutMs: 30_000,
+      pollMs: 1000,
+    });
+    expect(started.ok).toBe(false);
+    expect(started.ok ? '' : started.reason).toContain('no session start marker within 30 s');
+  });
+});

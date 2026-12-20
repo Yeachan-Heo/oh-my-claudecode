@@ -702,12 +702,20 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RALPH_LOOP",
+      "class": "public"
+    },
+    {
       "name": "OMC_RALPH_VERIFY_REUSE",
       "class": "internal"
     },
     {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RALPH_WORKER_MODEL",
+      "class": "public"
     },
     {
       "name": "OMC_RALPLAN_INTENT",
@@ -1118,6 +1126,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ULTRAGOAL_BOUNDARY_REVIEW",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_GOAL_MAX_TURNS",
       "class": "internal"
     },
@@ -1130,7 +1142,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_ULTRAGOAL_MAX_REVIEW_BLOCKERS",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_MAX_STEER_GOALS",
+      "class": "internal"
+    },
+    {
       "name": "OMC_ULTRAGOAL_STRICT_GATE",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_ULTRAGOAL_STRICT_REVIEWERS",
       "class": "internal"
     },
     {
