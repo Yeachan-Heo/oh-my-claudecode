@@ -69,7 +69,35 @@ describe('recordTrackRecordOutcome', () => {
     const corrupt = mkdtempSync(join(tmpdir(), 'omc-track-record-'));
     mkdirSync(dirname(trackRecordPath(corrupt)), { recursive: true });
     writeFileSync(trackRecordPath(corrupt), '{not json');
-    await expect(readTrackRecord(corrupt)).rejects.toThrow();
+    await expect(readTrackRecord(corrupt)).rejects.toThrow(trackRecordPath(corrupt));
     expect(readFileSync(trackRecordPath(corrupt), 'utf-8')).toBe('{not json');
+  });
+
+  it('resets entries of the wrong shape to zeros and keeps valid ones', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-track-record-'));
+    mkdirSync(dirname(trackRecordPath(cwd)), { recursive: true });
+    writeFileSync(trackRecordPath(cwd), JSON.stringify({
+      'codex:executor': 5,
+      'claude:reviewer': { completions: 2, failures: 0, reopened: 0, total_ms: 10 },
+      'claude:writer': { completions: -1, failures: 0, reopened: 0, total_ms: 0 },
+    }));
+
+    const record = await readTrackRecord(cwd);
+
+    expect(record['codex:executor']).toEqual({ completions: 0, failures: 0, reopened: 0, total_ms: 0 });
+    expect(record['claude:reviewer']).toEqual({ completions: 2, failures: 0, reopened: 0, total_ms: 10 });
+    expect(record['claude:writer']).toEqual({ completions: 0, failures: 0, reopened: 0, total_ms: 0 });
+  });
+
+  it('moves a corrupt file aside on the next outcome instead of failing every later write', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-track-record-'));
+    mkdirSync(dirname(trackRecordPath(cwd)), { recursive: true });
+    writeFileSync(trackRecordPath(cwd), '{not json');
+
+    await recordTrackRecordOutcome(cwd, 'codex:executor', { kind: 'completed', durationMs: 7 });
+
+    const record = await readTrackRecord(cwd);
+    expect(record['codex:executor']).toEqual({ completions: 1, failures: 0, reopened: 0, total_ms: 7 });
+    expect(readFileSync(`${trackRecordPath(cwd)}.corrupt`, 'utf-8')).toBe('{not json');
   });
 });

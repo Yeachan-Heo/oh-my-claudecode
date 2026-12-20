@@ -58,6 +58,13 @@ describe('loadTeamRoutingState', () => {
     expect(state?.trackRecord['codex:executor']?.completions).toBe(5);
   });
 
+  it('names the profiles file when it is not JSON', async () => {
+    const cwd = workspaceWithProfiles('{not json');
+
+    await expect(loadTeamRoutingState(cwd, { OMC_TEAM_TRACK_RECORD: '1' }))
+      .rejects.toThrow(teamProfilesPath(cwd));
+  });
+
   it('rejects a profiles file whose root is not an object', async () => {
     const cwd = workspaceWithProfiles('[]');
 

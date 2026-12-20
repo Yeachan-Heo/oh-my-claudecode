@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -10,6 +10,7 @@ vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
 
 import { parseTeamArgs, teamCommand } from '../team.js';
 import { trackRecordPath } from '../../../team/track-record.js';
+import { teamProfilesPath } from '../../../team/routing-state.js';
 
 beforeEach(() => {
   vi.stubEnv('OMC_STATE_DIR', mkdtempSync(join(tmpdir(), 'omc-team-dry-state-')));
@@ -59,6 +60,32 @@ describe('omc team --dry-run', () => {
       provider_called: false,
     });
     expect(existsSync(join(cwd, '.omc'))).toBe(false);
+    // getOmcRoot honours OMC_STATE_DIR, so state written by the dry run would land here, not under cwd.
+    expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
+  });
+
+  it('names the profiles file and fails when the routing file is corrupt', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-team-dry-corrupt-'));
+    const profilesPath = teamProfilesPath(cwd);
+    mkdirSync(dirname(profilesPath), { recursive: true });
+    writeFileSync(profilesPath, '{not json');
+    vi.stubEnv('OMC_TEAM_TRACK_RECORD', '1');
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map(String).join(' '));
+    });
+    const logs = captureConsoleLog();
+
+    try {
+      await teamCommand(['2:codex:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+      expect(errors.join('\n')).toContain(profilesPath);
+      expect(process.exitCode).toBe(1);
+      expect(logs.join('\n')).not.toContain('configured_agents');
+    } finally {
+      process.exitCode = undefined;
+    }
   });
 
   it('shows the trust level from the track record and leaves the record unchanged', async () => {

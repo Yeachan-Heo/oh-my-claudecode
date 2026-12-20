@@ -1,9 +1,10 @@
-import { describe, it, expect } from 'vitest';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { describe, it, expect, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { resolveTeamStartupPlan } from '../runtime-v2.js';
+import { dirname, join } from 'node:path';
+import { resolveTeamStartupPlan, startTeamV2 } from '../runtime-v2.js';
 import type { StartTeamV2Config } from '../runtime-v2.js';
+import { teamProfilesPath } from '../routing-state.js';
 
 const deps = {
   pluginConfig: {},
@@ -40,5 +41,21 @@ describe('resolveTeamStartupPlan', () => {
     resolveTeamStartupPlan(makeConfig(cwd), deps);
 
     expect(existsSync(join(cwd, '.omc'))).toBe(false);
+  });
+
+  it('startTeamV2 rejects with the profiles path before any side effect when the routing file is corrupt', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-startup-corrupt-'));
+    const profilesPath = teamProfilesPath(cwd);
+    mkdirSync(dirname(profilesPath), { recursive: true });
+    writeFileSync(profilesPath, '{not json');
+    vi.stubEnv('OMC_TEAM_TRACK_RECORD', '1');
+
+    try {
+      await expect(startTeamV2({ ...makeConfig(cwd), pluginConfig: {} }))
+        .rejects.toThrow(profilesPath);
+      expect(existsSync(join(cwd, '.omc', 'state'))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
