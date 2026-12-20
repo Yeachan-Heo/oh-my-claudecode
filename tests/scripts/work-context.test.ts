@@ -637,6 +637,8 @@ describe('resolveOmcStateRoot plugin delegation', () => {
     const legacySessionDir = join(subdir, '.omc', 'state', 'sessions', 'legacy-session');
     mkdirSync(legacySessionDir, { recursive: true });
     writeFileSync(join(legacySessionDir, 'ralph-state.json'), JSON.stringify({ active: true }));
+    mkdirSync(join(root, '.omc', 'state'), { recursive: true });
+    writeFileSync(join(root, '.omc', 'state', 'ralph-state.json'), JSON.stringify({ active: false }));
     const pluginRoot = mkdtempSync(join(tmpdir(), 'work-context-legacy-session-'));
     mkdirSync(join(pluginRoot, 'dist', 'lib'), { recursive: true });
     writeFileSync(join(pluginRoot, 'package.json'), '{"type":"module"}');

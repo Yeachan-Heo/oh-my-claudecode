@@ -1024,7 +1024,7 @@ function sanitizeSessionId(sessionId) {
  * If sessionId is provided, prefers the session-scoped path, then scans other
  * session directories and legacy state for matching ownership.
  */
-function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId, legacyStateDir) {
+async function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId, legacyStateDir, directory) {
   const safeSessionId = sanitizeSessionId(sessionId);
   if (safeSessionId) {
     const sessionsDir = join(stateDir, "sessions", safeSessionId);
@@ -1034,9 +1034,15 @@ function readStateFileWithSession(stateDir, globalStateDir, filename, sessionId,
       return { state, path: sessionPath, isGlobal: false };
     }
 
-    if (legacyStateDir) {
-      const legacySessionPath = join(legacyStateDir, "sessions", safeSessionId, filename);
-      const legacyState = readJsonFile(legacySessionPath);
+    if (legacyStateDir && directory) {
+      let legacySessionPath = null;
+      try {
+        const paths = await resolveSessionStatePathsForHook(directory, "legacy", safeSessionId, { fileName: filename });
+        legacySessionPath = paths.sessionScopedPath;
+      } catch {
+        legacySessionPath = null;
+      }
+      const legacyState = legacySessionPath ? readJsonFile(legacySessionPath) : null;
       if (legacyState) {
         return { state: legacyState, path: legacySessionPath, isGlobal: false };
       }
@@ -2020,12 +2026,13 @@ async function main() {
     }
 
     // Read all mode states (session-scoped when sessionId provided)
-    const ralph = readStateFileWithSession(
+    const ralph = await readStateFileWithSession(
       stateDir,
       globalStateDir,
       "ralph-state.json",
       sessionId,
       legacyStateDir,
+      directory,
     );
 
     // [CC] sets stop_hook_active when a Stop hook is already running.
@@ -2047,12 +2054,13 @@ async function main() {
           const beforeStoryId = ralph.state.current_story_id;
           const delegated = delegateToBridge(data);
           const after = await reviewerWorkState({ directory, sessionId, omcRoot, stateDir });
-          const afterRalph = readStateFileWithSession(
+          const afterRalph = await readStateFileWithSession(
             stateDir,
             globalStateDir,
             "ralph-state.json",
             sessionId,
             legacyStateDir,
+            directory,
           );
           const ralphProgressed = afterRalph.state?.active === true
             && ((beforeIteration !== null
@@ -2070,12 +2078,13 @@ async function main() {
       // Process named workflow advancement/completion on re-entry without re-blocking.
       // The initial Stop already emitted a block; this re-entry must consume completion
       // or advancement without triggering safety overrides for repeated blocks.
-      const autopilot = readStateFileWithSession(
+      const autopilot = await readStateFileWithSession(
         stateDir,
         globalStateDir,
         "autopilot-state.json",
         sessionId,
         legacyStateDir,
+        directory,
       );
       const currentAutopilot = isCurrentAutopilotState(autopilot.state, directory, autopilot.isGlobal, hasValidSessionId, sessionId)
         ? autopilot.state
@@ -2118,33 +2127,37 @@ async function main() {
       }
       return;
     }
-    const ultragoal = readStateFileWithSession(
+    const ultragoal = await readStateFileWithSession(
       stateDir,
       globalStateDir,
       "ultragoal-state.json",
       sessionId,
       legacyStateDir,
+      directory,
     );
-    const autopilot = readStateFileWithSession(
+    const autopilot = await readStateFileWithSession(
       stateDir,
       globalStateDir,
       "autopilot-state.json",
       sessionId,
       legacyStateDir,
+      directory,
     );
-    const team = readStateFileWithSession(
+    const team = await readStateFileWithSession(
       stateDir,
       globalStateDir,
       "team-state.json",
       sessionId,
       legacyStateDir,
+      directory,
     );
-    const omcTeams = readStateFileWithSession(
+    const omcTeams = await readStateFileWithSession(
       stateDir,
       globalStateDir,
       "omc-teams-state.json",
       sessionId,
       legacyStateDir,
+      directory,
     );
 
     const currentAutopilot = isCurrentAutopilotState(autopilot.state, directory, autopilot.isGlobal, hasValidSessionId, sessionId)

@@ -1,4 +1,5 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -66,6 +67,25 @@ describe('mission board state tracking', () => {
     const teamMission = state.missions.find((mission) => mission.source === 'team');
     const eventIds = teamMission?.timeline.map((entry) => entry.id).filter((id) => id.startsWith('event:'));
     expect(eventIds).toEqual(['event:e1', 'event:e2']);
+  });
+
+  it('reads and refreshes session mission snapshots from a git subdirectory', () => {
+    const root = makeTempDir();
+    execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'pipe' });
+    const subdir = join(root, 'packages', 'app');
+    mkdirSync(subdir, { recursive: true });
+    recordMissionAgentStart(subdir, {
+      sessionId: 'sess-subdir',
+      agentId: 'agent-subdir',
+      agentType: 'oh-my-claudecode:executor',
+      parentMode: 'ultrawork',
+      taskDescription: 'Verify subdirectory discovery',
+      at: '2026-03-09T07:00:00.000Z',
+    }, 'sess-subdir');
+
+    expect(readMissionBoardState(subdir, 'sess-subdir')?.missions.some((mission) => mission.agents.some((agent) => agent.ownership === 'agent-subdir'))).toBe(true);
+    expect(listMissionBoardSessionIds(subdir)).toContain('sess-subdir');
+    expect(refreshMissionBoardState(subdir, { enabled: true }, 'sess-subdir').missions.some((mission) => mission.agents.some((agent) => agent.ownership === 'agent-subdir'))).toBe(true);
   });
 
   it('records session-scoped agent starts and completions', () => {

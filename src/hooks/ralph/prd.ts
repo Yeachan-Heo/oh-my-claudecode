@@ -16,7 +16,7 @@ import { createHash } from 'crypto';
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { stripLeadingUtf8Bom } from '../../../scripts/lib/utf8-bom.mjs';
-import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getSessionStateDir, getWorktreeRoot, isSensitiveStateLocation } from '../../lib/worktree-paths.js';
+import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getSessionStateDir, getWorktreeRoot, isSensitiveStateLocation, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { withStateFileMutationLock } from '../../lib/mode-state-io.js';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import type { ObservableCheck, PrdReconciliationConfig } from './stale-prd.js';
@@ -559,8 +559,13 @@ export function findPrdPath(directory: string, sessionId?: string): string | nul
     if (existsSync(sessionPath)) {
       return sessionPath;
     }
-    const legacySessionPath = join(legacyRoot, '.omc', 'state', 'sessions', sessionId, PRD_FILENAME);
-    if (existsSync(legacySessionPath)) {
+    let legacySessionPath: string | null = null;
+    try {
+      legacySessionPath = resolveSessionStatePaths('ralph', sessionId, directory, { fileName: PRD_FILENAME }).sessionScoped || null;
+    } catch {
+      legacySessionPath = null;
+    }
+    if (legacySessionPath && legacySessionPath !== sessionPath && existsSync(legacySessionPath)) {
       return legacySessionPath;
     }
   }

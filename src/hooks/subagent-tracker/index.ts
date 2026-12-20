@@ -2013,9 +2013,17 @@ export async function handleSubagentStop(
  */
 export function clearTrackingState(directory: string, sessionId?: string): void {
   const statePath = resolveWritePath(directory, sessionId);
-  if (existsSync(statePath)) {
+  const targets = new Set([statePath]);
+  const rawDirectory = resolve(directory);
+  const normalizedDirectory = resolveStateDirectory(directory);
+  if (rawDirectory !== normalizedDirectory) {
+    const legacyPath = resolveSessionStatePaths(STATE_NAME, sessionId, rawDirectory).effectiveWrite as string;
+    if (legacyPath && legacyPath !== statePath) targets.add(legacyPath);
+  }
+  for (const path of targets) {
+    if (!existsSync(path)) continue;
     try {
-      unlinkSync(statePath);
+      unlinkSync(path);
     } catch (error) {
       console.error("[SubagentTracker] Error clearing state:", error);
     }

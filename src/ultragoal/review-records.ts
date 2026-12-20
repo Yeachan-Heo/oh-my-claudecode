@@ -5,7 +5,7 @@
  */
 
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation } from '../lib/worktree-paths.js';
 
 export const REVIEW_RECORDS_FILE = 'review-records.jsonl';
@@ -36,6 +36,14 @@ function reviewRecordsPath(cwd: string): string {
   return join(getOmcRoot(resolveReviewDirectory(cwd)), 'ultragoal', REVIEW_RECORDS_FILE);
 }
 
+function legacyReviewRecordsPath(cwd: string): string | null {
+  const rawDirectory = resolve(cwd);
+  const normalizedDirectory = resolveReviewDirectory(cwd);
+  if (rawDirectory === normalizedDirectory) return null;
+  const legacyPath = join(getOmcRoot(rawDirectory), 'ultragoal', REVIEW_RECORDS_FILE);
+  return legacyPath === reviewRecordsPath(cwd) ? null : legacyPath;
+}
+
 export function appendReviewRecord(cwd: string, record: ReviewRecord): void {
   const path = reviewRecordsPath(cwd);
   mkdirSync(join(getOmcRoot(resolveReviewDirectory(cwd)), 'ultragoal'), { recursive: true });
@@ -44,20 +52,25 @@ export function appendReviewRecord(cwd: string, record: ReviewRecord): void {
 
 /** Every record in file order. A line that is not a JSON object is skipped. */
 export function readReviewRecords(cwd: string): ReviewRecord[] {
-  let text: string;
-  try {
-    text = readFileSync(reviewRecordsPath(cwd), 'utf8');
-  } catch {
-    return [];
-  }
+  const primaryPath = reviewRecordsPath(cwd);
+  const legacyPath = legacyReviewRecordsPath(cwd);
+  const paths = legacyPath && legacyPath !== primaryPath ? [primaryPath, legacyPath] : [primaryPath];
   const records: ReviewRecord[] = [];
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
+  for (const path of paths) {
+    let text: string;
     try {
-      const parsed: unknown = JSON.parse(line);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) records.push(parsed as ReviewRecord);
+      text = readFileSync(path, 'utf8');
     } catch {
-      // A torn or foreign line is not a record.
+      continue;
+    }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const parsed: unknown = JSON.parse(line);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) records.push(parsed as ReviewRecord);
+      } catch {
+        // A torn or foreign line is not a record.
+      }
     }
   }
   return records;

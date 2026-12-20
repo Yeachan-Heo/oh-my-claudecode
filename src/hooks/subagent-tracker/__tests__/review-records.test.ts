@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  clearTrackingState,
   processSubagentStart,
   processSubagentStop,
   flushPendingWrites,
@@ -288,6 +289,42 @@ describe("review records written by SubagentStop", () => {
 
     const record = readReviewRecords(repo).find((entry) => entry.agent_id === "ag-legacy-resume");
     expect(record).toMatchObject({ valid: true, invalidReason: null });
+  });
+
+  it("reads legacy subdirectory review records alongside normalized records", () => {
+    const subdir = join(repo, "packages", "app");
+    const legacyDir = join(subdir, ".omc", "ultragoal");
+    mkdirSync(legacyDir, { recursive: true });
+    const legacyRecord = { ts: "2026-01-01T00:00:00.000Z", session_id: SESSION, agent_id: "ag-legacy-record", agent_type: ARCHITECT, head: null, dirtyHash: null, startDirtyHash: null, verdict: "CLEAR", source: "last_assistant_message", valid: true, invalidReason: null };
+    writeFileSync(join(legacyDir, "review-records.jsonl"), `${JSON.stringify(legacyRecord)}\n`);
+
+    expect(readReviewRecords(subdir).some((entry) => entry.agent_id === "ag-legacy-record")).toBe(true);
+  });
+
+  it("clears legacy subdirectory tracking state on cleanup", () => {
+    const subdir = join(repo, "packages", "app");
+    mkdirSync(subdir, { recursive: true });
+    processSubagentStart({
+      session_id: SESSION,
+      transcript_path: "",
+      cwd: subdir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStart",
+      agent_id: "ag-clear-legacy",
+      agent_type: ARCHITECT,
+      prompt: "review the change",
+    });
+    flushPendingWrites();
+    const rootTracking = join(repo, ".omc", "state", "sessions", SESSION, "subagent-tracking-state.json");
+    const legacyTracking = join(subdir, ".omc", "state", "sessions", SESSION, "subagent-tracking-state.json");
+    mkdirSync(join(subdir, ".omc", "state", "sessions", SESSION), { recursive: true });
+    writeFileSync(legacyTracking, readFileSync(rootTracking, "utf8"));
+    rmSync(rootTracking, { force: true });
+
+    clearTrackingState(subdir, SESSION);
+
+    expect(existsSync(legacyTracking)).toBe(false);
+    expect(readTrackingState(subdir, SESSION).agents).toEqual([]);
   });
 
   it("takes the agent type from the tracked state when the stop carries none", () => {

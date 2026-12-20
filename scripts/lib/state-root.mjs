@@ -319,12 +319,24 @@ export async function resolveSessionStatePathsForHook(directory, stateName, sess
         if (fallback && existsSync(fallback)) return fallback;
         return primary;
       };
+      const primarySession = result.sessionScoped || '';
+      const legacySession = legacyResult?.sessionScoped || '';
+      let effectiveRead;
+      if (primarySession && existsSync(primarySession)) effectiveRead = primarySession;
+      else if (legacySession && existsSync(legacySession)) effectiveRead = legacySession;
+      else if (result.effectiveRead && existsSync(result.effectiveRead)) effectiveRead = result.effectiveRead;
+      else if (legacyResult?.effectiveRead && existsSync(legacyResult.effectiveRead)) effectiveRead = legacyResult.effectiveRead;
+      else effectiveRead = result.effectiveRead;
+      let sessionScopedPath = null;
+      if (primarySession) {
+        if (existsSync(primarySession)) sessionScopedPath = primarySession;
+        else if (legacySession && existsSync(legacySession)) sessionScopedPath = legacySession;
+        else sessionScopedPath = primarySession;
+      }
       return {
-        readPath: readPath(result.effectiveRead, legacyResult?.effectiveRead),
+        readPath: effectiveRead,
         writePath: result.effectiveWrite,
-        sessionScopedPath: result.sessionScoped
-          ? readPath(result.sessionScoped, legacyResult?.sessionScoped)
-          : null,
+        sessionScopedPath,
         legacyPath: readPath(result.legacy, legacyResult?.legacy),
       };
     } catch {

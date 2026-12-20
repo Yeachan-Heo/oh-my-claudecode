@@ -4,9 +4,13 @@ import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { parseJsonLines } from '../lib/jsonl.js';
 import {
+  findWorkspaceRoot,
+  getGitTopLevel,
   getOmcRoot,
   getProcessSessionId,
+  getWorktreeRoot,
   isLegacyStateMigrationEnabled,
+  isSensitiveStateLocation,
   resolveSessionStatePaths,
   validateSessionId,
 } from '../lib/worktree-paths.js';
@@ -215,8 +219,15 @@ function maybeMigrateLegacy(paths: ReturnType<typeof resolveSessionStatePaths>):
   }
 }
 
+function resolveMissionDirectory(directory: string): string {
+  const workspaceRoot = findWorkspaceRoot(directory);
+  if (workspaceRoot && (process.env.OMC_STATE_DIR || !isSensitiveStateLocation(workspaceRoot))) return workspaceRoot;
+  const resolveRoot = process.env.OMC_STATE_DIR ? getGitTopLevel : getWorktreeRoot;
+  return resolveRoot(directory) ?? directory;
+}
+
 function writeState(directory: string, state: MissionBoardState, sessionId?: string): MissionBoardState {
-  const paths = resolveSessionStatePaths('mission-state', sessionId, directory);
+  const paths = resolveSessionStatePaths('mission-state', sessionId, resolveMissionDirectory(directory));
   const writePath = paths.effectiveWrite;
   const stateDir = join(writePath, '..');
   if (!existsSync(stateDir)) {
@@ -309,7 +320,7 @@ function recalcSessionMission(mission: MissionBoardMission): void {
 
 export function readMissionBoardState(directory: string, sessionId?: string): MissionBoardState | null {
   const effectiveSessionId = sessionId ?? getProcessSessionId();
-  const paths = resolveSessionStatePaths('mission-state', effectiveSessionId, directory);
+  const paths = resolveSessionStatePaths('mission-state', effectiveSessionId, resolveMissionDirectory(directory));
   maybeMigrateLegacy(paths);
 
   if (effectiveSessionId) {
@@ -568,7 +579,7 @@ function mergeMissions(previous: MissionBoardState | null, teamMissions: Mission
 }
 
 function collectTeamMissions(directory: string, config: Required<MissionBoardConfig>): MissionBoardMission[] {
-  const teamsRoot = join(getOmcRoot(directory), 'state', 'team');
+  const teamsRoot = join(getOmcRoot(resolveMissionDirectory(directory)), 'state', 'team');
   return existsSync(teamsRoot)
     ? readdirSync(teamsRoot, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
@@ -610,7 +621,7 @@ export function refreshMissionBoardState(directory: string, rawConfig: MissionBo
  * directories are per-process scratch files that never name a [CC] session.
  */
 export function listMissionBoardSessionIds(directory: string): string[] {
-  const sessionsRoot = join(getOmcRoot(directory), 'state', 'sessions');
+  const sessionsRoot = join(getOmcRoot(resolveMissionDirectory(directory)), 'state', 'sessions');
   if (!existsSync(sessionsRoot)) return [];
 
   const sessions: Array<{ sessionId: string; updatedAt: number }> = [];
