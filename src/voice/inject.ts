@@ -62,6 +62,9 @@ function paneFor(request: InjectRequest, env: NodeJS.ProcessEnv): string | null 
   if (configured) return configured;
   const current = getCurrentTmuxPaneId();
   if (current && TMUX_PANE_ID.test(current)) return current;
+  // A Herdr context makes getCurrentTmuxPaneId answer with the Herdr id, so read the live tmux pane here.
+  const livePane = env.TMUX ? env.TMUX_PANE : undefined;
+  if (livePane && TMUX_PANE_ID.test(livePane)) return livePane;
   const now = Date.now();
   const last = loadAllMappings()
     .filter((mapping) => TMUX_PANE_ID.test(mapping.tmuxPaneId) && now - new Date(mapping.createdAt).getTime() < MAX_AGE_MS)
@@ -70,7 +73,7 @@ function paneFor(request: InjectRequest, env: NodeJS.ProcessEnv): string | null 
 }
 
 /**
- * Types one utterance into a pane and submits it. Throws when the text is empty or when the text may
+ * Types one utterance into a pane and submits it. Throws when the text is empty after sanitizing or when the text may
  * have been typed but its Enter failed (the text is then not retried).
  */
 export function injectVoiceText(request: InjectRequest, env: NodeJS.ProcessEnv = process.env): InjectResult {
@@ -78,13 +81,15 @@ export function injectVoiceText(request: InjectRequest, env: NodeJS.ProcessEnv =
 
   const { text, checkTriggers } = textFor(request, env);
   const typed = text.trim();
-  if (typed === "") throw new Error("no text: set SWABBLE_TEXT, pass --text or a text argument");
+  // Sanitizing can empty a non-blank text (control characters, bidi marks); nothing may be typed then, not even Enter.
+  const clean = sanitizeReplyInput(typed);
+  if (clean === "") throw new Error("no text: set SWABBLE_TEXT, pass --text or a text argument");
   if (checkTriggers && !lineWakes(typed, readWakeTriggers())) return { outcome: "rejected", pane: null };
 
   const pane = paneFor(request, env);
   if (pane === null) return { outcome: "no-pane", pane: null };
 
-  const sent = sendToPaneOutcome(pane, sanitizeReplyInput(typed), true);
+  const sent = sendToPaneOutcome(pane, clean, true);
   if (sent === "not_attempted") return { outcome: "no-pane", pane };
   if (sent === "unconfirmed") {
     throw new Error(`pane ${pane}: the text may be typed but its Enter failed; not retried`);
