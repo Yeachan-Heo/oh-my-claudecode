@@ -157,11 +157,11 @@ function writeState(overrides: Record<string, unknown>): void {
   writeFileSync(statePathOf(tag, repo), JSON.stringify(state));
 }
 
-function runScript(args: string[]) {
+function runScript(args: string[], env: Record<string, string> = {}) {
   return spawnSync(process.execPath, [SCRIPT, ...args], {
     cwd: work,
     encoding: 'utf8',
-    env: { PATH: bin, OMC_STATE_DIR: join(work, 'omc-state') },
+    env: { PATH: bin, OMC_STATE_DIR: join(work, 'omc-state'), ...env },
     timeout: 60_000,
   });
 }
@@ -360,6 +360,78 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(r.status).toBe(1);
     const out = JSON.parse(r.stdout) as SweepOutput;
     expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'fail', evidence: 'exit:3' });
+  });
+
+  it('a successful custom probe settles and lets a finished window be done', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [[process.execPath, '-e', 'process.exit(0)']] });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'ok', evidence: 'exit:0' });
+    expect(out.coverage_gaps).toEqual([]);
+    expect(out.done).toBe(true);
+  });
+
+  it('a missing custom probe executable is unavailable and reports a coverage gap', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [[join(work, 'missing-probe')]] });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'probe-1').status).toBe('unavailable');
+    expect(surfaceOf(out, 'probe-1').evidence).toContain('cannot start');
+    expect(out.coverage_gaps).toEqual(['probe-1']);
+    expect(out.done).toBe(false);
+  });
+
+  it('a timed-out custom probe is unavailable and reports a coverage gap', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    const preload = join(work, 'clamp-probe-timeout.cjs');
+    writeFileSync(
+      preload,
+      [
+        "const cp = require('node:child_process');",
+        "const util = require('node:util');",
+        'const original = cp.execFile;',
+        'const originalAsync = util.promisify(original);',
+        'function clampProbeTimeout(args) {',
+        "  const options = args.find((arg) => arg && typeof arg === 'object' && !Array.isArray(arg));",
+        "  if (options && typeof options.cwd === 'string' && options.cwd.includes('release-watch-probe-')) {",
+        '    args[args.indexOf(options)] = { ...options, timeout: 100 };',
+        '  }',
+        '}',
+        'const wrapped = function (...args) { clampProbeTimeout(args); return original.apply(this, args); };',
+        'wrapped[util.promisify.custom] = (...args) => { clampProbeTimeout(args); return originalAsync(...args); };',
+        'cp.execFile = wrapped;',
+        '',
+      ].join('\n'),
+    );
+    writeState({ started_at: hoursAgo(25), last_delay_seconds: 7200, probes: [[process.execPath, '-e', 'setTimeout(() => {}, 5000)']] });
+
+    const r = runScript(['sweep', TAG], { NODE_OPTIONS: `--require=${preload}` });
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    expect(surfaceOf(out, 'probe-1')).toMatchObject({ status: 'unavailable', evidence: 'timed out or output limit reached' });
+    expect(out.coverage_gaps).toEqual(['probe-1']);
+    expect(out.done).toBe(false);
+  });
+
+  it('bases swept_at and the next deadline on probe completion', () => {
+    fakeGh({ runs: GREEN_RUNS });
+    const probeDone = join(work, 'probe-done.txt');
+    const probeScript = `setTimeout(() => { require('node:fs').writeFileSync(${JSON.stringify(probeDone)}, String(Date.now())); }, 1000)`;
+    writeState({ started_at: hoursAgo(1), probes: [[process.execPath, '-e', probeScript]] });
+
+    const r = runScript(['sweep', TAG]);
+    expect(r.status, r.stderr).toBe(0);
+    const out = JSON.parse(r.stdout) as SweepOutput;
+    const probeDoneMs = Number(readFileSync(probeDone, 'utf8'));
+    expect(Date.parse(out.swept_at)).toBeGreaterThanOrEqual(probeDoneMs);
+    expect(Date.parse(out.next_check_at!)).toBeGreaterThanOrEqual(probeDoneMs + out.next_delay_seconds * 1000);
+    expect(out.missed_checks).toBe(0);
   });
 
   it('a latest dist-tag that points elsewhere is pending', () => {

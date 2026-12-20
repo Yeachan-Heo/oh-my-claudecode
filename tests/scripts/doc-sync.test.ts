@@ -96,6 +96,43 @@ describe('doc-sync scan', () => {
     expect(result.capped).toBe(false);
   });
 
+  it('recognizes Setext risky headings alongside stale path and version findings', () => {
+    const cwd = tempDir();
+    git(cwd, ['init', '-q', '-b', 'main']);
+    write(
+      cwd,
+      'README.md',
+      [
+        '# Demo',
+        '',
+        'Current version v1.2.3.',
+        '',
+        'Security',
+        '--------',
+        '',
+        'Report issues in `src/old.ts` privately.',
+        '',
+        'Rationale',
+        '=========',
+        '',
+      ].join('\n'),
+    );
+    write(cwd, 'package.json', `${JSON.stringify({ name: 'demo', version: '1.2.3' }, null, 2)}\n`);
+    write(cwd, 'src/old.ts', 'export const value = 1;\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'base']);
+    git(cwd, ['checkout', '-q', '-b', 'feature']);
+    git(cwd, ['mv', 'src/old.ts', 'src/new.ts']);
+    write(cwd, 'package.json', `${JSON.stringify({ name: 'demo', version: '1.2.4' }, null, 2)}\n`);
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'ship']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toEqual(expect.arrayContaining(['Security', 'Rationale']));
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+    expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+  });
+
   it('marks a README with an unstaged edit as dirty', () => {
     const cwd = makeRepo();
     appendFileSync(join(cwd, 'README.md'), '\nUnreviewed local note.\n');

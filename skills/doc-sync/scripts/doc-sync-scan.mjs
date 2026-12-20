@@ -147,16 +147,24 @@ function dirtyDocs() {
 
 function riskyHeadings(text) {
   const risky = [];
+  const lines = text.split(/\r?\n/);
   let inFence = false;
-  for (const line of text.split('\n')) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     if (/^\s*(```|~~~)/.test(line)) {
       inFence = !inFence;
       continue;
     }
     if (inFence) continue;
     const heading = line.match(/^#{1,6}\s+(.*?)\s*#*\s*$/);
-    if (!heading) continue;
-    const title = heading[1];
+    const setextUnderline = /^ {0,3}(?:=+|-+)[ \t]*$/;
+    const next = lines[i + 1];
+    const title = heading
+      ? heading[1]
+      : line.trim() !== '' && next !== undefined && setextUnderline.test(next) && !setextUnderline.test(line)
+        ? line.trim()
+        : null;
+    if (title === null) continue;
     if (RISKY_HEADINGS.some((word) => new RegExp(`\\b${escapeRegExp(word)}\\b`, 'i').test(title))) {
       risky.push(title);
     }

@@ -101,6 +101,15 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('accepts an EOF-terminated final flowchart block when every node is cited', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> B["Next<br/>src/a.ts:10-10"]\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it.each(['src/app/[slug]/page.tsx', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts'])(
     'accepts a citation containing route or leading-dot path segments: %s',
     (routePath) => {
@@ -145,6 +154,14 @@ describe('pathfinder check-citations.mjs', () => {
       name: 'a flowchart edge to a node that is never labelled',
       overrides: {
         flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> C\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'an EOF-terminated final flowchart node without a citation',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> B["Bez cytatu"]\n',
       },
       file: join('01-flowcharts', 'main.md'),
       kind: 'node-no-citation',

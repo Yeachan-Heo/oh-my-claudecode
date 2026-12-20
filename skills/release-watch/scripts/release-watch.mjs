@@ -461,18 +461,19 @@ function countMissed(state, nowMs) {
  */
 async function sweep({ repo, tag, acknowledgeGaps }) {
   const state = await readState(repo, tag);
-  const nowMs = Date.now();
   const startedMs = Date.parse(state.started_at);
   const windowEndMs = startedMs + state.window_hours * HOUR_S * 1000;
-  const gaps = state.missed_checks + countMissed(state, nowMs);
+  const sweepStartedMs = Date.now();
+  const gaps = state.missed_checks + countMissed(state, sweepStartedMs);
   const acknowledged = acknowledgeGaps ? gaps : 0;
   const missedChecks = acknowledgeGaps ? 0 : gaps;
   const surfaces = await probeSurfaces(state);
+  const completedMs = Date.now();
   const unsettled = surfaces.some((item) => item.status === 'fail' || item.status === 'pending');
   const clean = surfaces.every((item) => item.status === 'ok');
-  const done = nowMs >= windowEndMs && clean && missedChecks === 0;
-  const delaySeconds = done ? 0 : nextDelay((nowMs - startedMs) / 1000, { unsettled });
-  const nextCheckAt = done ? null : iso(nowMs + delaySeconds * 1000);
+  const done = completedMs >= windowEndMs && clean && missedChecks === 0;
+  const delaySeconds = done ? 0 : nextDelay((completedMs - startedMs) / 1000, { unsettled });
+  const nextCheckAt = done ? null : iso(completedMs + delaySeconds * 1000);
   const statuses = Object.fromEntries(surfaces.map((item) => [item.name, item.status]));
   await writeState(state.repo, state.tag, {
     ...state,
@@ -483,13 +484,13 @@ async function sweep({ repo, tag, acknowledgeGaps }) {
     done,
     history: [
       ...state.history,
-      { at: iso(nowMs), statuses, ...(acknowledged > 0 ? { acknowledged_gaps: acknowledged } : {}) },
+      { at: iso(completedMs), statuses, ...(acknowledged > 0 ? { acknowledged_gaps: acknowledged } : {}) },
     ].slice(-HISTORY_LIMIT),
   });
   return {
     tag,
     repo: state.repo,
-    swept_at: iso(nowMs),
+    swept_at: iso(completedMs),
     surfaces,
     coverage_gaps: surfaces.filter((item) => item.status === 'unavailable').map((item) => item.name),
     next_delay_seconds: delaySeconds,

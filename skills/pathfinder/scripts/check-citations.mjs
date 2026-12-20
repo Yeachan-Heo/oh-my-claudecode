@@ -139,6 +139,7 @@ function checkFlowchartLabels(file, lines, problems) {
     }
     parseMermaidLine(text, index + 1, block);
   });
+  if (block !== null) closeMermaidBlock(file, block, problems);
 }
 
 function checkDuplicationSections(file, lines, problems) {
