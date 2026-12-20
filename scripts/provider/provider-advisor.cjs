@@ -47,12 +47,14 @@
 // Limit with OMC_PROVIDER_ADVISOR_LIMIT=1 (advisor-limit.cjs; off by default): consultation limit per task and per group
 // and a FIFO queue for the top-model bucket.
 const { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } = require('node:fs');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { tmpdir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { ProfileError, PROFILE_DEFAULTS, advisorModel, loadProfile } = require('./lib/profile.cjs');
-const { isForeignProvider, stripOverrides, stripProviderEnv } = require('./lib/env.cjs');
+const { isForeignProvider } = require('./lib/env.cjs');
+const { childEnv, safeCallArgs, startChild } = require('./lib/claude-child.cjs');
 const { shimDir } = require('./lib/settings.cjs');
 const { ADVISOR_EVENTS, ADVISOR_STATUSES } = require('./lib/vocab.cjs');
 const input = require('./lib/advisor-input.cjs');
@@ -195,10 +197,10 @@ const ownSessionAddress = () => {
 if (isForeignProvider(env) && !ownSessionAddress()) finish(2, S.REFUSED_ENV, 'the incoming env has a foreign ANTHROPIC_BASE_URL; start aborted (the advisor goes to the Claude login; the login token must not go to a foreign address)', question.length, 0);
 
 // Env without the provider: the helpers of env.cjs plus every ANTHROPIC_*; PATH without the shim directories.
-const clean = stripProviderEnv(stripOverrides(env));
-for (const k of Object.keys(clean)) if (/^ANTHROPIC_/.test(k)) delete clean[k];
+const clean = childEnv(env);
 clean.PATH = pathEntries.join(':');
 // Kill switches in the env of the advisor process: the advisor does not call the native advisor on its own transcript (double cost) and the OMC hooks do not load.
+// childEnv sets the same two switches for the other callers of the launcher; they stay here so the advisor's own guarantee reads in this file.
 clean.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = '1';
 clean.DISABLE_OMC = '1';
 // The stderr of claude goes through the redaction of secrets (computed above, before writeRow: the journal redacts the advice field too).
@@ -350,7 +352,7 @@ if (journal.enabled(env)) {
 // A safe call: no user and project settings (no hooks, no advisor model and no OMC_JEV*), no session on disk, no slash commands, plan mode as a second layer next to the lack of tools,
 // a JSON answer (cost and tokens), the role from a file; the prompt on stdin, no shell.
 // The call lives in run(): one retry after a rate-limit refusal (429) after Retry-After, with no consultation slot consumed (the slot and the bucket slot are held for the whole consultation, retry included).
-const claudeArgs = ['-p', '--model', MODEL, '--tools', '', '--setting-sources', '', '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json', '--permission-mode', 'plan', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--system-prompt', role];
+const claudeArgs = safeCallArgs({ model: MODEL, role });
 let currentChild = null;
 let ended = false;
 let lastOutputLength = 0; // the output length of the last attempt (journal on abort)
@@ -358,14 +360,12 @@ const kill = (signal) => { try { if (currentChild) currentChild.kill(signal); } 
 for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => { ended = true; kill('SIGKILL'); finish(1, S.ABORTED, `signal ${signal}`, question.length, lastOutputLength); });
 const run = () => {
   ended = false;
-  const child = spawn(binary, claudeArgs, { stdio: ['pipe', 'pipe', 'pipe'], env: clean, cwd: workDir });
+  const child = startChild({ binary, args: claudeArgs, env: clean, cwd: workDir, prompt });
   currentChild = child;
   let output = ''; let errors = '';
   child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
   child.stdout.on('data', (c) => { output += c; lastOutputLength = output.length; });
   child.stderr.on('data', (c) => { errors += c; });
-  child.stdin.on('error', () => { /* claude closed stdin before the write ended: the result comes in exit */ });
-  child.stdin.end(prompt);
   const timer = setTimeout(() => { if (ended) return; ended = true; kill('SIGKILL'); finish(124, S.TIMEOUT, `time limit of ${Math.round(LIMIT_MS / 1000)} s exceeded`, question.length, output.length); }, Math.max(1000, LIMIT_MS - (Date.now() - START))); // a time budget for all attempts together (the 429 retry does not stretch the consultation beyond the limit)
   child.on('error', (e) => { if (ended) return; ended = true; clearTimeout(timer); finish(127, S.START_ERROR, `could not start claude: ${e.code || e.message}`, question.length, 0); });
   child.on('close', (code, signal) => {
@@ -414,7 +414,16 @@ const run = () => {
         }
         const limitLine = limit.enabled(env) ? `ADVISOR-LIMIT: ${consultationSlot ? consultationSlot.left : 0} left\n` : '';
         const canonStatus = parsed.state !== 'ok' && parsed.reason === 'empty' ? S.EMPTY_ANSWER_ON_ZERO_EXIT : parsed.state !== 'ok' && parsed.reason === S.NO_VERDICT ? S.NO_VERDICT : decision.status; // the parser reasons mapped to canonical statuses
-        process.stdout.write(printed + limitLine, () => finish(decision.code, canonStatus, '', question.length, (printed + limitLine).length, result, extra));
+        const printAnswer = () => process.stdout.write(printed + limitLine, () => finish(decision.code, canonStatus, '', question.length, (printed + limitLine).length, result, extra));
+        // A final GO that passed the gate is an approval receipt for HEAD (only with OMC_FINALIZE=1). A failed write never changes the answer.
+        if (activeProtocol === 'final' && decision.code === 0 && parsed.verdict === 'GO') {
+          import(pathToFileURL(join(__dirname, '..', 'lib', 'finalize-advisor.mjs')).href)
+            .then((core) => core.recordAdvisorGo(diffBaseDir || process.cwd()))
+            .catch(() => false)
+            .then(printAnswer);
+        } else {
+          printAnswer();
+        }
         return;
       }
       if (!answer.trim() && journal.enabled(env)) finish(0, S.EMPTY_ANSWER_ON_ZERO_EXIT, '', question.length, 0, result); // (the status only with the journal on; with it off an empty answer is stdout '\n', status ok)
