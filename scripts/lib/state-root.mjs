@@ -105,6 +105,7 @@ function gitTopLevelBySpawn(directory) {
   }
 }
 
+// Returns { root, fromGit }: the git root (or the filesystem root when git gave no top level) and whether git gave one.
 function probeGitRoot(directory) {
   // The filesystem walk is the primary probe. The git spawn is a refinement
   // for exotic layouts only, and its failure must NEVER degrade the answer
@@ -113,7 +114,8 @@ function probeGitRoot(directory) {
   // consumer (guardrails, watchdog, session restore) at ~/.omc.
   const fsRoot = findGitRootFs(directory);
   if (!fsRoot) return null;
-  return gitTopLevelBySpawn(directory) || fsRoot;
+  const top = gitTopLevelBySpawn(directory);
+  return { root: top || fsRoot, fromGit: top !== null };
 }
 
 function isSafeWorkspaceRoot(workspaceRoot) {
@@ -153,7 +155,7 @@ export async function resolveOmcStateRoot(directory, inlineOnly = false) {
   if (customDir) {
     const workspaceRoot = findWorkspaceRoot(directory);
     if (workspaceRoot) return join(customDir, workspaceIdentifier(workspaceRoot));
-    const gitRoot = probeGitRoot(directory);
+    const gitRoot = probeGitRoot(directory)?.root;
     if (!gitRoot) return join(customDir, 'non-git');
     const primaryRoot = primaryGitRoot(gitRoot);
     let source = primaryRoot;
@@ -163,7 +165,7 @@ export async function resolveOmcStateRoot(directory, inlineOnly = false) {
   }
   const workspaceRoot = findWorkspaceRoot(directory);
   if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return join(workspaceRoot, '.omc');
-  const gitRoot = probeGitRoot(directory);
+  const gitRoot = probeGitRoot(directory)?.root;
   if (gitRoot) {
     // Mirror the canonical resolver: a Git submodule's state lives in the
     // superproject's .omc, not the submodule checkout. The inline fallback
@@ -191,14 +193,15 @@ export async function resolveOmcStateRoot(directory, inlineOnly = false) {
 export async function projectOmcRoot(directory) {
   const workspaceRoot = findWorkspaceRoot(directory);
   const inWorkspace = workspaceRoot !== null && isSafeWorkspaceRoot(workspaceRoot);
-  const gitRoot = probeGitRoot(directory);
-  if (!inWorkspace && !gitRoot) return join(directory, '.omc');
+  const probe = probeGitRoot(directory);
+  if (!inWorkspace && !probe) return join(directory, '.omc');
   // The resolver is called with the repository top level: from a subdirectory, the dist getOmcRoot would otherwise return
   // <subdirectory>/.omc, which splits the state tree.
-  const root = inWorkspace ? workspaceRoot : gitRoot;
+  const root = inWorkspace ? workspaceRoot : probe.root;
   // The built resolver finds a repository by running git. When git is not on PATH it sees none, and answers with the home
-  // directory for a repository the filesystem walk above found; the inline resolver works from that walk.
-  return resolveOmcStateRoot(root, !inWorkspace && gitTopLevelBySpawn(root) === null);
+  // directory for a repository the filesystem walk above found; the inline resolver works from that walk. The probe above
+  // already asked git, so its answer decides here and git is not asked a second time.
+  return resolveOmcStateRoot(root, !inWorkspace && !probe.fromGit);
 }
 
 /**
