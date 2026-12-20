@@ -13,8 +13,8 @@ const lstatFailures = vi.hoisted(() => new Map<string, string>());
 // One-shot hooks run right after a path is read or lstat'ed, to interleave workers.
 const readHooks = vi.hoisted(() => new Map<string, () => void>());
 const lstatHooks = vi.hoisted(() => new Map<string, () => void>());
-// Fault-injected write/rename/unlink prefixes for renewal failure and lock tests.
-const fsFailures = vi.hoisted(() => ({ write: '', rename: '', unlink: '' }));
+// Fault-injected write/rename/unlink prefixes for renewal failure and lock tests; lockWrite and lockClose fail the descriptor calls that initialize a lock file.
+const fsFailures = vi.hoisted(() => ({ write: '', rename: '', unlink: '', lockWrite: false, lockClose: false }));
 // What the machine id file holds while a test plays another machine; empty reads the real file.
 const machineId = vi.hoisted(() => ({ value: '' }));
 // The host name a test plays; empty reads the real one.
@@ -77,6 +77,14 @@ vi.mock('fs', async () => {
       if (fsFailures.rename && (String(args[0]).startsWith(fsFailures.rename) || String(args[1]).startsWith(fsFailures.rename))) throw Object.assign(new Error('injected rename failure'), { code: 'EIO' });
       return actual.renameSync(...args);
     }),
+    writeSync: vi.fn((...args: Parameters<typeof actual.writeSync>) => {
+      if (fsFailures.lockWrite) throw Object.assign(new Error('injected lock write failure'), { code: 'EIO' });
+      return actual.writeSync(...args);
+    }),
+    closeSync: vi.fn((...args: Parameters<typeof actual.closeSync>) => {
+      actual.closeSync(...args);
+      if (fsFailures.lockClose) throw Object.assign(new Error('injected lock close failure'), { code: 'EIO' });
+    }),
     unlinkSync: vi.fn((...args: Parameters<typeof actual.unlinkSync>) => {
       if (fsFailures.unlink && String(args[0]).startsWith(fsFailures.unlink)) throw Object.assign(new Error('injected unlink failure'), { code: 'EIO' });
       return actual.unlinkSync(...args);
@@ -87,7 +95,7 @@ vi.mock('fs', async () => {
 describe('cache occupancy registry', () => {
   let dir: string;
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'omc-occupancy-')); });
-  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); readHooks.clear(); lstatHooks.clear(); fsFailures.write = ''; fsFailures.rename = ''; fsFailures.unlink = ''; placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
+  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); readHooks.clear(); lstatHooks.clear(); fsFailures.write = ''; fsFailures.rename = ''; fsFailures.unlink = ''; fsFailures.lockWrite = false; fsFailures.lockClose = false; placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
 
   it.each([
     ['typescript', null],
@@ -781,6 +789,100 @@ describe('cache occupancy registry', () => {
       readHooks.clear();
       machineId.value = '';
     }
+  });
+
+  // A failure while the lock file is initialized (the token write or the close) must not throw, change the record, or leave the partial lock behind;
+  // an expiring reader keeps the record occupied.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ].flatMap(([name, path]) => ['lockWrite', 'lockClose'].flatMap(stage => ['renewal', 'expiry'].map(operation => [name, stage, operation, path])))) (
+    '%s: keeps the record and removes the partial lock when %s fails during %s lock initialization', async (_name, stage, operation, path) => {
+      const mod = path
+        ? await import(path)
+        : { publishCacheOccupancy, renewCacheOccupancy, readOccupiedPluginRoots, pathIdentity };
+      const registry = join(dir, '.omc', 'cache-occupancy');
+      const root = join(dir, 'checkout');
+      mkdirSync(root, { recursive: true });
+      const day = 24 * 60 * 60 * 1000;
+      machineId.value = 'id-of-this-machine';
+      try {
+        const published = path
+          ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+          : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+        expect(published).toBe(true);
+        const name = readdirSync(registry)[0];
+        const file = join(registry, name);
+        const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+        const stale = JSON.stringify({ ...record, updatedAt: new Date(Date.now() - 40 * day).toISOString() });
+        writeFileSync(file, stale);
+        if (operation === 'expiry') machineId.value = 'id-of-reader-machine';
+        if (stage === 'lockWrite') fsFailures.lockWrite = true;
+        else fsFailures.lockClose = true;
+
+        if (operation === 'renewal') {
+          let result: boolean | undefined;
+          expect(() => { result = mod.renewCacheOccupancy(root, dir, process.pid); }).not.toThrow();
+          expect(result).toBe(true);
+        } else {
+          let result: { roots: Set<string> } | undefined;
+          expect(() => { result = mod.readOccupiedPluginRoots(dir); }).not.toThrow();
+          expect([...(result?.roots ?? [])]).toEqual([mod.pathIdentity(root)]);
+        }
+        expect(readFileSync(file, 'utf8')).toBe(stale);
+        expect(existsSync(`${file}.lock`)).toBe(false);
+        expect(readdirSync(registry)).toEqual([name]);
+      } finally {
+        fsFailures.lockWrite = false;
+        fsFailures.lockClose = false;
+        machineId.value = '';
+      }
+    });
+
+  // A FIFO or a dangling link at the lock path must not be opened or retried without a deadline: the run is bounded, the record stays, and the entry is left alone.
+  // The scenario runs in a child process with a timeout, because a blocked read cannot be interrupted from inside the test process.
+  describe.skipIf(process.platform === 'win32')('a non-regular entry at the record lock path', () => {
+    const cases = [
+      ['typescript', fileURLToPath(new URL('../cache-occupancy.ts', import.meta.url))],
+      ['script', fileURLToPath(new URL('../../../scripts/lib/cache-occupancy.mjs', import.meta.url))],
+    ].flatMap(([name, modulePath]) => ['fifo', 'dangling link'].flatMap(kind => ['renewal', 'expiry'].map(operation => [name, kind, operation, modulePath])));
+    it.each(cases)('%s: rejects a %s at the lock path within a bound during %s', async (_name, kind, operation, modulePath) => {
+      const registry = join(dir, '.omc', 'cache-occupancy');
+      const root = join(dir, 'checkout');
+      mkdirSync(root, { recursive: true });
+      const day = 24 * 60 * 60 * 1000;
+      expect(await publishCacheOccupancy(root, dir, 'owner-start')).toBe(true);
+      const file = join(registry, readdirSync(registry)[0]);
+      const record = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+      const stale = JSON.stringify({
+        ...record,
+        ...(operation === 'expiry' ? { host: 'another-machine-id|' } : {}),
+        updatedAt: new Date(Date.now() - 40 * day).toISOString(),
+      });
+      writeFileSync(file, stale);
+      const lock = `${file}.lock`;
+      if (kind === 'fifo') expect(spawnSync('mkfifo', [lock]).status).toBe(0);
+      else symlinkSync(join(dir, 'nowhere'), lock);
+
+      const script = `
+        const [modulePath, root, dir, pid] = process.argv.slice(1);
+        const mod = await import(modulePath);
+        const out = ${operation === 'renewal'
+          ? 'mod.renewCacheOccupancy(root, dir, Number(pid))'
+          : '[...mod.readOccupiedPluginRoots(dir).roots]'};
+        process.stdout.write(JSON.stringify(out));
+      `;
+      const args = modulePath.endsWith('.ts') ? ['--import', 'tsx'] : [];
+      const started = Date.now();
+      const child = spawnSync(process.execPath, [...args, '--input-type=module', '-e', script, pathToFileURL(modulePath).href, root, dir, String(process.pid)], {
+        cwd: process.cwd(), encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL',
+      });
+      expect({ signal: child.signal, status: child.status }).toEqual({ signal: null, status: 0 });
+      expect(Date.now() - started).toBeLessThan(15_000);
+      expect(JSON.parse(child.stdout)).toEqual(operation === 'renewal' ? true : [pathIdentity(root)]);
+      expect(readFileSync(file, 'utf8')).toBe(stale);
+      expect(lstatSync(lock).isFile()).toBe(false);
+    }, 30_000);
   });
 
   // Reclaiming a stale lock must not unlink a fresh lock installed by another worker after the stale snapshot was observed.
