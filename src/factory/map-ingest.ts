@@ -231,15 +231,17 @@ export function drainTrackedChild(pidFile: string, expectedToken: string, scanTo
   let identityUnverified = false;
   let confirmed = true;
   if (pid !== null && pid !== process.pid && isProcessLive(pid)) {
-    let identityOk = true;
-    if (start !== null) {
+    let identityOk = false;
+    if (start === null) {
+      identityUnverified = true;
+    } else {
       const current = getProcessStartIdentitySync(pid);
       if (current === null) {
-        identityOk = false;
         identityUnverified = true;
       } else if (current !== start) {
-        identityOk = false;
         identityMismatch = true;
+      } else {
+        identityOk = true;
       }
     }
     if (identityOk) {

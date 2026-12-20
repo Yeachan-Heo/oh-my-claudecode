@@ -1,0 +1,231 @@
+import { describe, it, expect, vi } from 'vitest';
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return { ...actual, readdirSync: vi.fn(actual.readdirSync) };
+});
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
+import { spawn } from 'child_process';
+import * as childProcess from 'child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import * as fsModule from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { defaultGhRunner, drainTrackedChild } from '../map-ingest.js';
+import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/index.js';
+import * as platform from '../../platform/index.js';
+
+describe('tracked gh cleanup', () => {
+  it.skipIf(process.platform !== 'linux')('drain skips Windows descendant cleanup when the tracked PID is reused', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+    const identitySpy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('ticks:2');
+    const root = mkdtempSync(join(tmpdir(), 'gh-drain-reused-'));
+    const pidFile = join(root, 'gh.pid');
+    const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    writeFileSync(pidFile, JSON.stringify({ pid: unrelated.pid, start: 'ticks:1', token: 'unused-token' }));
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    spawnSyncMock.mockClear();
+    try {
+      expect(drainTrackedChild(pidFile, 'unused-token', true)).toBe(true);
+      expect(spawnSyncMock.mock.calls.some((call) => call[0] === 'powershell')).toBe(false);
+      expect(isProcessAlive(unrelated.pid!)).toBe(true);
+    } finally {
+      unrelated.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (unrelated.exitCode !== null || unrelated.signalCode !== null) resolve();
+        else unrelated.once('exit', () => resolve());
+      });
+      Object.defineProperty(process, 'platform', originalPlatform);
+      identitySpy.mockRestore();
+      spawnSyncMock.mockClear();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('drain treats an unavailable identity probe as unconfirmed and preserves the fence', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+    const identitySpy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue(null);
+    const root = mkdtempSync(join(tmpdir(), 'gh-drain-unverified-'));
+    const pidFile = join(root, 'gh.pid');
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    writeFileSync(pidFile, JSON.stringify({ pid: child.pid, start: 'recorded-start', token: 'unused-token' }));
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    spawnSyncMock.mockClear();
+    try {
+      expect(drainTrackedChild(pidFile, 'unused-token', false)).toBe(false);
+      expect(spawnSyncMock.mock.calls.some((call) => call[0] === 'powershell')).toBe(false);
+      expect(isProcessAlive(child.pid!)).toBe(true);
+    } finally {
+      child.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once('exit', () => resolve());
+      });
+      Object.defineProperty(process, 'platform', originalPlatform);
+      identitySpy.mockRestore();
+      spawnSyncMock.mockClear();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('drain refuses direct kills when the sidecar has no saved start identity', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+    const root = mkdtempSync(join(tmpdir(), 'gh-drain-nostart-'));
+    const pidFile = join(root, 'gh.pid');
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    writeFileSync(pidFile, JSON.stringify({ pid: child.pid, start: null, token: 'unused-token' }));
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    spawnSyncMock.mockClear();
+    try {
+      expect(drainTrackedChild(pidFile, 'unused-token', false)).toBe(false);
+      expect(spawnSyncMock.mock.calls.some((call) => call[0] === 'powershell')).toBe(false);
+      expect(isProcessAlive(child.pid!)).toBe(true);
+    } finally {
+      child.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once('exit', () => resolve());
+      });
+      Object.defineProperty(process, 'platform', originalPlatform);
+      spawnSyncMock.mockClear();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('drain reports unconfirmed when the tracked child kill is rejected', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-drain-killfail-'));
+    const pidFile = join(root, 'gh.pid');
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    writeFileSync(pidFile, JSON.stringify({
+      pid: child.pid,
+      start: getProcessStartIdentitySync(child.pid!),
+      token: 'unused-token',
+    }));
+    const originalKill = process.kill.bind(process);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(((...args: Parameters<typeof process.kill>) => {
+      if (args[1] === 'SIGKILL') throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+      return originalKill(...args);
+    }) as typeof process.kill);
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    try {
+      expect(drainTrackedChild(pidFile, 'unused-token', false)).toBe(false);
+      expect(isProcessAlive(child.pid!)).toBe(true);
+    } finally {
+      killSpy.mockRestore();
+      child.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once('exit', () => resolve());
+      });
+      Object.defineProperty(process, 'platform', originalPlatform);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('Windows wrapper preserves a cleanup fence and fails when descendant cleanup fails', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-win-descendant-fail-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const childPidFile = join(root, 'gh-child.pid');
+    const marker = join(root, 'gh-ran');
+    const pidFile = join(root, 'gh.pid');
+    const script = join(bin, 'gh');
+    writeFileSync(script, [
+      '#!/usr/bin/env node',
+      "const fs = require('fs');",
+      `fs.writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));`,
+      `setTimeout(() => { fs.writeFileSync(${JSON.stringify(marker)}, 'ran'); process.exit(0); }, 10000);`,
+    ].join('\n'));
+    chmodSync(script, 0o755);
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    const oldDelay = process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS = '3000';
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+
+    const readdirMock = fsModule.readdirSync as unknown as ReturnType<typeof vi.fn>;
+    const actualReaddir = readdirMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+    const actualSpawnSync = spawnSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    readdirMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === '/proc') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return actualReaddir(...args);
+    });
+    spawnSyncMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === 'powershell') {
+        return { status: 1, stdout: '', stderr: 'cleanup failed', output: [], pid: 1, signal: null };
+      }
+      return actualSpawnSync(...args);
+    });
+    const killer = spawn(process.execPath, [
+      '-e',
+      [
+        "const fs = require('fs');",
+        'const childPidFile = process.argv[1];',
+        'const pidFile = process.argv[2];',
+        'const deadline = Date.now() + 5000;',
+        'const timer = setInterval(() => {',
+        '  try {',
+        '    if (fs.existsSync(childPidFile)) {',
+        "      const sidecar = JSON.parse(fs.readFileSync(pidFile, 'utf8'));",
+        '      if (Number.isInteger(sidecar.pid) && sidecar.pid > 0) {',
+        "        process.kill(sidecar.pid, 'SIGKILL');",
+        '        clearInterval(timer);',
+        '        process.exit(0);',
+        '      }',
+        '    }',
+        '  } catch {}',
+        '  if (Date.now() > deadline) { clearInterval(timer); process.exit(1); }',
+        '}, 5);',
+      ].join('\n'),
+      childPidFile,
+      pidFile,
+    ], { stdio: 'ignore' });
+
+    let childPid: number | null = null;
+    try {
+      const result = defaultGhRunner(['--version'], { timeoutMs: 5000 });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain('cleanup could not be confirmed');
+      const sidecar = JSON.parse(readFileSync(pidFile, 'utf8')) as { cleanupPending?: boolean };
+      expect(sidecar.cleanupPending).toBe(true);
+      childPid = Number(readFileSync(childPidFile, 'utf8').trim());
+      expect(isProcessAlive(childPid)).toBe(true);
+      const killerCode = await new Promise<number | null>((resolve) => {
+        if (killer.exitCode !== null) resolve(killer.exitCode);
+        else killer.once('exit', (code) => resolve(code));
+      });
+      expect(killerCode).toBe(0);
+    } finally {
+      if (childPid !== null) {
+        try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      if (killer.exitCode === null) killer.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (killer.exitCode !== null) resolve();
+        else killer.once('exit', () => resolve());
+      });
+      readdirMock.mockImplementation(actualReaddir);
+      spawnSyncMock.mockImplementation(actualSpawnSync);
+      Object.defineProperty(process, 'platform', originalPlatform);
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      if (oldDelay === undefined) delete process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
+      else process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS = oldDelay;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
