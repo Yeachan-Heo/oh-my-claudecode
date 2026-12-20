@@ -78,6 +78,24 @@ export const graphHumanApprovalNodeSchema = z
     prompt: textSchema,
   })
   .strict();
+const humanAskFieldSchema = z
+  .object({
+    name: idSchema,
+    type: z.enum(["string", "number", "boolean", "enum", "filepath"]),
+    required: z.boolean(),
+    values: z.array(z.string().min(1).max(256)).min(1).max(64).optional(),
+  })
+  .strict();
+export const graphHumanAskNodeSchema = z
+  .object({
+    ...nodeBase,
+    kind: z.literal("human-ask"),
+    prompt: textSchema,
+    fields: z.array(humanAskFieldSchema).min(1).max(32),
+    timeout_ms: z.number().int().min(100).max(2_592_000_000).default(604_800_000),
+    publish: z.array(idSchema).max(32).optional(),
+  })
+  .strict();
 export const graphJoinNodeSchema = z
   .object({
     ...nodeBase,
@@ -91,6 +109,7 @@ export const graphNodeSchema = z.discriminatedUnion("kind", [
   graphAgentNodeSchema,
   graphCommandNodeSchema,
   graphHumanApprovalNodeSchema,
+  graphHumanAskNodeSchema,
   graphJoinNodeSchema,
 ]);
 
