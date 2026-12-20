@@ -195,6 +195,33 @@ describe('PR fleet record', () => {
     expect(fake.comments.get(12)).toHaveLength(1);
   });
 
+  it('retries a pending escalation without duplicating its arm-tagged comment', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 8; round++) record(fake.runner, round, 'progress');
+    const completed = registry().prs['o/r#12'];
+    expect(completed.needsHumanAt).not.toBeNull();
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+
+    // Simulate exiting after posting the arm-tagged comment but before persisting needsHumanAt.
+    const pending = registry();
+    pending.prs['o/r#12'] = {
+      ...pending.prs['o/r#12'],
+      needsHumanAt: null,
+      escalationPendingAt: new Date().toISOString(),
+    };
+    writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify(pending));
+    const callCount = fake.calls.length;
+
+    record(fake.runner, 9, 'waiting');
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+    expect(fake.calls.slice(callCount).some((c) => c[0] === 'pr' && c[1] === 'comment')).toBe(false);
+    expect(registry().prs['o/r#12']).toMatchObject({
+      armId: completed.armId,
+      needsHumanAt: expect.any(String),
+      escalationPendingAt: null,
+    });
+  });
+
   it('refuses a corrupt registry instead of resetting the round counts', () => {
     const fake = fakeGh();
     record(fake.runner, 1, 'progress');
