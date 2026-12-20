@@ -17,6 +17,8 @@ const hostName = vi.hoisted(() => ({ value: '' }));
 const interfaces = vi.hoisted(() => ({ value: undefined as Record<string, unknown[]> | undefined }));
 // The operating system a test plays, and what the one program that names the machine answers; an empty kind is the real system.
 const system = vi.hoisted(() => ({ kind: '', stdout: '', status: 0, runs: 0 }));
+// How many times the place of this machine was probed (the machine-id files and, on Linux, the PID namespace).
+const placeProbes = vi.hoisted(() => ({ machineId: 0, namespace: 0 }));
 const batch = vi.hoisted(() => vi.fn());
 vi.mock('os', async () => {
   const actual = await vi.importActual<typeof import('os')>('os');
@@ -38,6 +40,7 @@ vi.mock('fs', async () => {
   return {
     ...actual,
     readlinkSync: ((...args: Parameters<typeof actual.readlinkSync>) => {
+      if (String(args[0]) === '/proc/self/ns/pid') placeProbes.namespace++;
       if (system.kind === 'Windows_NT' && args[0] === '/proc/self/ns/pid') throw new Error('no namespace');
       return actual.readlinkSync(...args);
     }) as typeof actual.readlinkSync,
@@ -47,6 +50,7 @@ vi.mock('fs', async () => {
       return actual.lstatSync(...args);
     }),
     readFileSync: vi.fn((...args: Parameters<typeof actual.readFileSync>) => {
+      if (String(args[0]) === '/etc/machine-id' || String(args[0]) === '/var/lib/dbus/machine-id') placeProbes.machineId++;
       const code = readFailures.get(String(args[0]));
       if (code) throw Object.assign(new Error(code), { code });
       if (machineId.value && String(args[0]) === '/etc/machine-id') return `${machineId.value}\n`;
@@ -58,7 +62,7 @@ vi.mock('fs', async () => {
 describe('cache occupancy registry', () => {
   let dir: string;
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'omc-occupancy-')); });
-  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); rmSync(dir, { recursive: true, force: true }); });
+  afterEach(() => { vi.unstubAllEnvs(); readFailures.clear(); lstatFailures.clear(); placeProbes.machineId = 0; placeProbes.namespace = 0; rmSync(dir, { recursive: true, force: true }); });
 
   it.each([
     ['typescript', null],
@@ -386,6 +390,65 @@ describe('cache occupancy registry', () => {
         roots: [mod.pathIdentity(root)],
         unavailable: true,
       });
+    } finally {
+      machineId.value = '';
+    }
+  });
+
+  // A hook runs on every prompt: a record already renewed today is left alone without even naming the machine (a subprocess on Windows and macOS),
+  // and a record of another host that has the same root and PID (one per machine) is never refreshed by this machine.
+  it.each([
+    ['typescript', null],
+    ['script', '../../../scripts/lib/cache-occupancy.mjs'],
+  ])('leaves fresh records unwritten and foreign records unrefreshed during renewal, for %s', async (_name, path) => {
+    const mod = path
+      ? await import(path)
+      : { publishCacheOccupancy, renewCacheOccupancy, pathIdentity };
+    const registry = join(dir, '.omc', 'cache-occupancy');
+    const root = join(dir, 'checkout');
+    mkdirSync(root, { recursive: true });
+    const name = `${'b'.repeat(64)}.json`;
+    const file = join(registry, name);
+    const hour = 60 * 60 * 1000;
+    const day = 24 * hour;
+    machineId.value = 'id-of-this-machine';
+    try {
+      const published = path
+        ? mod.publishCacheOccupancy(root, dir, process.pid, 'owner-start')
+        : await mod.publishCacheOccupancy(root, dir, 'owner-start');
+      expect(published).toBe(true);
+      const publishedName = readdirSync(registry)[0];
+      const localHost = (JSON.parse(readFileSync(join(registry, publishedName), 'utf8')) as { host: string }).host;
+      rmSync(join(registry, publishedName));
+
+      const record = (ageMs: number, host: string) => ({
+        version: 1,
+        pid: process.pid,
+        processStartIdentity: 'owner-start',
+        pluginRoot: mod.pathIdentity(root),
+        host,
+        updatedAt: new Date(Date.now() - ageMs).toISOString(),
+      });
+
+      const fresh = record(hour, localHost);
+      writeFileSync(file, JSON.stringify(fresh));
+      placeProbes.machineId = 0;
+      placeProbes.namespace = 0;
+      const runsBefore = system.runs;
+      expect(mod.renewCacheOccupancy(root, dir, process.pid)).toBe(true);
+      expect({ machineId: placeProbes.machineId, namespace: placeProbes.namespace, namingProgram: system.runs - runsBefore }).toEqual({
+        machineId: 0,
+        namespace: 0,
+        namingProgram: 0,
+      });
+      expect(readFileSync(file, 'utf8')).toBe(JSON.stringify(fresh));
+      expect(readdirSync(registry)).toEqual([name]);
+
+      const foreign = record(40 * day, 'another-machine|pid:[4026539999]');
+      writeFileSync(file, JSON.stringify(foreign));
+      expect(mod.renewCacheOccupancy(root, dir, process.pid)).toBe(false);
+      expect(readFileSync(file, 'utf8')).toBe(JSON.stringify(foreign));
+      expect(readdirSync(registry)).toEqual([name]);
     } finally {
       machineId.value = '';
     }
