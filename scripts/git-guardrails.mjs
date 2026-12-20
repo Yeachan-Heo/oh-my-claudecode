@@ -17,6 +17,9 @@
  *   git clean -f / --force        - destroys untracked files
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
+ *   omc checkpoint rollback --force - restores the tree and removes files made after the checkpoint
+ *   omc graph approvals decide --rollback ID --force - the same rollback, after a denial
+ *   omc undo                      - resets HEAD (a rollback of the last commit)
  *
  * A guardrail must bite to count: feed it a planted violation and watch it
  * block before trusting it in a session (see refit's landing rule).
@@ -43,6 +46,8 @@ const LABELS = {
   forceDelete: 'git branch -D',
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
+  omcRollback: 'omc checkpoint rollback --force',
+  omcUndo: 'omc undo',
 };
 
 // The mark of a $'...' part whose escapes do not decode (ansiValue gives null): bash may read any text there, so the value of the word
@@ -54,6 +59,19 @@ const INPUT_TEXT = '\u0001';
 const SCANNED = '\u0002scan';
 const PARALLEL = '\u0002parallel';
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
+// The names of the omc command: the bin names of this package (package.json bin).
+const OMC_NAMES = new Set(['omc', 'oh-my-claudecode', 'omc-cli']);
+// The options of npx that take a value as the next word: the package to install (-p, --package) and the npm options of the run (registry, workspace,
+// prefix, cache). npx -c TEXT is read as a shell text (commandStart).
+const NPX_VALUE_OPTIONS = new Set(['-p', '--package', '-w', '--workspace', '--registry', '--prefix', '--cache']);
+// The package runners run a package's command after their options: npx and bunx directly; npm exec, pnpm dlx and yarn dlx after their subcommand word.
+const PACKAGE_RUNNERS = new Map([['npx', null], ['bunx', null], ['npm', 'exec'], ['pnpm', 'dlx'], ['yarn', 'dlx']]);
+// node and bun run a script as their first word after their options. The plugin-only installs run the bridge and the bin of this package that way
+// (skills document `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`). The options of node that take a value as the next word are listed; bun run takes the script after its word.
+const SCRIPT_RUNTIMES = new Set(['node', 'bun']);
+const RUNTIME_VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--input-type']);
+// The script of the omc command in a plugin-only install: the bridge (bridge/cli.cjs) and the bin (bin/oh-my-claudecode.js) of this package.
+const OMC_SCRIPT = /(^|[\\/])(bridge[\\/]cli\.cjs|bin[\\/]oh-my-claudecode\.js)$/i;
 // A positional parameter ($0, $1, $@, $*, ${1}, ${@}...): its value is a word after the shell text, or the input of xargs.
 const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
 // The options of the shells the guard reads (readShellOptions). script: the letter whose value is the shell text (-c). init: the letter whose value fish
@@ -454,6 +472,13 @@ function skipWrapper(tokens, at, name, spec) {
   return { index: i + (spec.skip ?? 0), replace };
 }
 
+// The index of the first word after the options that start at `from`: an option of NPX_VALUE_OPTIONS takes the next word as its value.
+function skipRunnerOptions(tokens, from) {
+  let next = from;
+  while (next < tokens.length && tokens[next].startsWith('-')) next += NPX_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+  return next;
+}
+
 // The default {} is always a replace string: under xargs, a word with it is the input.
 function commandStart(tokens) {
   let index = 0;
@@ -477,6 +502,43 @@ function commandStart(tokens) {
     const executable = tokens[index].split(/[\\/]/).pop().toLowerCase();
     if (executable === 'git' || executable === 'git.exe')
       return { executable: 'git', index, xargs, text, replace };
+
+    // A package runner runs its package's command after its options: `npx omc undo`, `npx -p oh-my-claude-sisyphus omc undo`, `npm exec -- omc undo`.
+    // `npx -c TEXT` runs TEXT as a shell text.
+    if (PACKAGE_RUNNERS.has(executable)) {
+      const subcommand = PACKAGE_RUNNERS.get(executable);
+      let next = index + 1;
+      if (subcommand !== null) {
+        next = skipRunnerOptions(tokens, next);
+        if (tokens[next] !== subcommand) return { executable, index, xargs, text, replace };
+        next += 1;
+      }
+      while (next < tokens.length && tokens[next].startsWith('-')) {
+        if (tokens[next] === '-c' || tokens[next] === '--call' || tokens[next].startsWith('--call=')) {
+          const call = tokens[next].startsWith('--call=') ? tokens[next].slice('--call='.length) : tokens.slice(next + 1).join(' ');
+          // Under xargs the input is appended to the text, so what runs is not known.
+          if (xargs) return { executable: 'xargs', index, label: XARGS_LABEL };
+          return { executable: 'text', index: tokens.length, text: joinTexts(text, call) };
+        }
+        next += NPX_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+      }
+      if (!OMC_NAMES.has(commandName(tokens[next] ?? ''))) return { executable, index, xargs, text, replace };
+      index = next;
+      continue;
+    }
+
+    // node and bun run a script: the bridge or the bin of this package is the omc command, and its words are read by omcInvocation.
+    if (SCRIPT_RUNTIMES.has(executable)) {
+      let next = index + 1;
+      while (next < tokens.length && tokens[next].startsWith('-')) next += RUNTIME_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+      if (executable === 'bun' && tokens[next] === 'run') next += 1;
+      if (next < tokens.length && tokens[next].includes(UNDECODED)) return { executable: UNDECODED, index: next };
+      if (next < tokens.length && OMC_SCRIPT.test(tokens[next])) return { executable: 'omc', index: next, xargs, replace };
+      return { executable, index, xargs, text, replace };
+    }
+
+    // The omc command: its words are read by omcInvocation (gitInvocation).
+    if (OMC_NAMES.has(executable)) return { executable: 'omc', index, xargs, replace };
 
     // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`.
     if (executable === '{') {
@@ -553,6 +615,7 @@ function gitInvocation(tokens) {
     const label = command.executable === SCANNED ? scanLabel(tokens, command.index) : parallelLabel(tokens, command.index);
     return label ? { label } : null;
   }
+  if (command.executable === 'omc') return omcInvocation(tokens, command);
   if (command.executable !== 'git') return null;
   let index = command.index + 1;
   // The directory options in the order git reads them: -C and --work-tree, each with its value.
@@ -578,6 +641,32 @@ function gitInvocation(tokens) {
   return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
 }
 
+// The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
+// checkpoint; without --force the command itself refuses a dirty tree), `graph approvals decide ... --rollback ID --force` (the same rollback, run when a
+// denial is recorded), and `undo`, which resets HEAD. The words after the command name decide it.
+// Under xargs the input can add words to the command, so a form the input can complete is refused whatever its static words are.
+function omcInvocation(tokens, command) {
+  const args = tokens.slice(command.index + 1);
+  if (command.xargs && args.some((arg) => isReplaced(arg, command.replace))) return { label: XARGS_LABEL };
+  const [subcommand, action] = args;
+  if (subcommand === undefined) return command.xargs ? { label: XARGS_LABEL } : null;
+  if (subcommand.includes(UNDECODED)) return { label: UNDECODED_LABEL };
+  if (subcommand === 'undo') return { label: LABELS.omcUndo };
+  if (subcommand === 'graph') {
+    if (action !== 'approvals' || args[2] !== 'decide') return null;
+    if (args.some((arg) => arg.includes(UNDECODED))) return { label: UNDECODED_LABEL };
+    const rollback = args.some((arg) => arg === '--rollback' || arg.startsWith('--rollback='));
+    // Under xargs the input can add the rollback or its flag.
+    return command.xargs || (rollback && args.includes('--force')) ? { label: LABELS.omcRollback } : null;
+  }
+  if (subcommand !== 'checkpoint') return null;
+  if (action === undefined) return command.xargs ? { label: XARGS_LABEL } : null;
+  if (action !== 'rollback') return action.includes(UNDECODED) ? { label: UNDECODED_LABEL } : null;
+  if (args.some((arg) => arg.includes(UNDECODED))) return { label: UNDECODED_LABEL };
+  // Without --force the rollback refuses a dirty tree itself; under xargs the input can add the flag.
+  return command.xargs || args.includes('--force') ? { label: LABELS.omcRollback } : null;
+}
+
 // The words of a scanned wrapper (find, strace, su, ...): its options are not read, so every word is read where it stands, and every hit is read,
 // not only the first. A git word starts a git command, a shell word starts its text, and any word that holds shell syntax is read as that text.
 function scanLabel(tokens, from) {
@@ -588,7 +677,7 @@ function scanLabel(tokens, from) {
     // su, runuser and sg take the command text as --command=TEXT or -cTEXT (one word once the quotes are removed): that text is a shell text.
     const attached = /^--command=/.test(word) ? word.slice('--command='.length) : /^-c./.test(word) ? word.slice(2) : null;
     const label =
-      (name === 'git' || name === 'git.exe' ? destructiveLabel(tokens.slice(j)) : null) ??
+      (name === 'git' || name === 'git.exe' || name === 'npx' || OMC_NAMES.has(name) ? destructiveLabel(tokens.slice(j)) : null) ??
       (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j)) : null) ??
       parsedDestructiveLabel(word) ??
       (attached === null ? null : textLabel(attached));
@@ -973,6 +1062,9 @@ function gitTarget(tokens) {
 }
 
 function destructiveTarget(label, tokens, location) {
+  const command = commandStart(tokens);
+  // An omc command has no git -C: it runs in the directory of the shell, which the guard tracks. Only an xargs input can make that uncertain.
+  if (command?.executable === 'omc') return { label, dir: location.dir, gitArgs: null, targetUncertain: location.uncertain || command.xargs === true };
   const invocation = gitTarget(tokens);
   if (invocation === null) return { label, dir: location.dir, gitArgs: null, targetUncertain: true };
   let dir = location.dir;
