@@ -583,6 +583,18 @@ def assignment_builtin_index(words):
     return index if index is not None and words[index] in ASSIGNMENT_BUILTINS else None
 
 
+def runs_enable(words, assigned):
+    """Whether a simple command runs Bash's enable builtin, which can disable a declaration builtin."""
+    index = effective_builtin_index(words)
+    if index is None:
+        return False
+    try:
+        names = program_names(words[index], assigned)
+    except ScanIncomplete:
+        return False
+    return names_one_of(names, {'enable'})
+
+
 def standalone_assignment_words(plain_words):
     """The NAME=value words of a standalone assignment command, after an optional `time [-p]` prefix, or [] if any word is not an assignment."""
     candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
@@ -662,7 +674,7 @@ def unsafe_declaration(words, assigned):
         return False
     valid = DECLARATION_OPTIONS[builtin]
     transform = frozenset('luiIn') if builtin in ('declare', 'typeset', 'local') else frozenset()
-    compound = frozenset('aA') if builtin in ('declare', 'typeset', 'local') else frozenset()
+    compound = frozenset('aA') if builtin in ('declare', 'typeset', 'local', 'readonly') else frozenset()
     for word in words[index + 1:]:
         if word == '--' or word == '-':
             break
@@ -763,30 +775,6 @@ def local_declaration(words, assigned):
     except ScanIncomplete:
         return False
     return names_one_of(names, {'local'})
-
-
-def function_local_declaration(words, assigned, in_function):
-    """Whether a declare/typeset in a function body creates a function-local variable (no -g option)."""
-    if not in_function:
-        return False
-    index = effective_builtin_index(words)
-    if index is None:
-        return False
-    try:
-        names = program_names(words[index], assigned)
-    except ScanIncomplete:
-        return False
-    if not names_one_of(names, {'declare', 'typeset'}):
-        return False
-    for word in words[index + 1:]:
-        if word == '--' or word == '-':
-            break
-        if word.startswith('-') or word.startswith('+'):
-            if word.startswith('-') and 'g' in word[1:]:
-                return False
-            continue
-        break
-    return True
 
 
 def has_unsettled(text, settled):
@@ -1760,12 +1748,13 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     groups = []   # for each `{` group that is not closed yet: the names that have a value before it (a group that a pipe or `&` follows runs in a subshell, so what it sets is gone after it)
     subshell_groups = []
     readonly_names = set()
+    builtins_disabled = False
     for k, words in enumerate(simple):
         run = command_word(words)
         assignment_builtin = assignment_builtin_index(words)
         in_function = any(ti in function_token_indices for ti in range(starts[k], starts[k] + len(words)))
         has_redirection = bool(redirect_words(words))
-        display_only = display_declaration(words, assigned) or local_declaration(words, assigned) or function_local_declaration(words, assigned, in_function) or (assignment_builtin is not None and has_redirection)
+        display_only = in_function or display_declaration(words, assigned) or local_declaration(words, assigned) or (assignment_builtin is not None and (has_redirection or builtins_disabled))
         branch = branch or next((w for w in words if not is_operator(w)), None) in BRANCH_WORDS
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
         following = simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else ''
@@ -1798,6 +1787,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         row.append(frozenset(settled))
         settled_at.append(row)
         readonly_names.update(readonly_declared_names(words, assigned))
+        if runs_enable(words, assigned):
+            builtins_disabled = True
         if first == '}' and groups:
             before = groups.pop()
             if following in ('|', '|&', '&'):   # the group ran in a subshell: the commands after it see the names they saw before it
