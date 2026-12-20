@@ -5,8 +5,9 @@
 
 import * as fs from 'fs';
 import * as net from 'net';
+import * as os from 'os';
 import * as path from 'path';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { getCurrentProcessStartTime, isProcessAlive } from '../../python-repl/session-lock.js';
 import { withProcessIdentityFileLock } from '../../../team/process-identity-lock.js';
 import {
@@ -77,14 +78,20 @@ function stagingSocketPath(socketPath: string): string {
     if (length === 1) {
       const alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789';
       name = alphabet[randomBytes(1)[0] % alphabet.length];
-      if (name === base) continue;
     } else {
       name = `.${randomBytes(8).toString('hex').slice(0, length - 1)}`;
     }
+    if (name === base) continue;
     const candidate = path.join(dir, name);
     if (!fs.existsSync(candidate)) return candidate;
   }
   throw new Error(`cannot choose a staging socket path for ${socketPath}`);
+}
+
+/** Serializes Unix startup by socket pathname across daemons that use different pid-file paths. */
+function startupLockPath(socketPath: string): string {
+  const digest = createHash('sha256').update(path.resolve(socketPath)).digest('hex');
+  return path.join(os.tmpdir(), `omc-lsp-start-${digest}`);
 }
 
 /** Whether the pid file names this process, so this daemon may remove the files of its paths. */
@@ -277,20 +284,27 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
       });
     });
   let stagedSocketPath: string | undefined;
+  const startUnix = async (): Promise<void> => {
+    if (await socketAnswers(options.socketPath)) {
+      throw new Error(`an LSP daemon already answers at ${options.socketPath}`);
+    }
+    fs.rmSync(options.socketPath, { force: true });
+    // Node unlinks the pathname passed to listen() when the server closes. Bind a private staging name and publish it
+    // only after setup, so closing this listener can never remove a replacement socket that another daemon published.
+    stagedSocketPath = stagingSocketPath(options.socketPath);
+    await listen(stagedSocketPath);
+    server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
+    fs.chmodSync(stagedSocketPath, 0o600);
+    const stagingPath = stagedSocketPath;
+    // A hard link publishes the live listener atomically without replacing a socket another start published concurrently.
+    fs.linkSync(stagingPath, options.socketPath);
+    stagedSocketPath = options.socketPath;
+    fs.unlinkSync(stagingPath);
+    stagedSocketPath = undefined;
+  };
   try {
     if (process.platform !== 'win32') {
-      if (await socketAnswers(options.socketPath)) {
-        throw new Error(`an LSP daemon already answers at ${options.socketPath}`);
-      }
-      fs.rmSync(options.socketPath, { force: true });
-      // Node unlinks the pathname passed to listen() when the server closes. Bind a private staging name and publish it
-      // only after setup, so closing this listener can never remove a replacement socket that another daemon published.
-      stagedSocketPath = stagingSocketPath(options.socketPath);
-      await listen(stagedSocketPath);
-      server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
-      fs.chmodSync(stagedSocketPath, 0o600);
-      fs.renameSync(stagedSocketPath, options.socketPath);
-      stagedSocketPath = undefined;
+      await withProcessIdentityFileLock(startupLockPath(options.socketPath), startUnix);
     } else {
       await listen(options.socketPath);
       server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
