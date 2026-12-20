@@ -101,9 +101,23 @@ function hasLiveProcessWithToken(token: string): boolean {
   return false;
 }
 
-function hasLiveWindowsDescendant(parentPid: number): boolean {
+function ticksOf(identity: string | null): string | null {
+  return identity ? /^ticks:(\d+)$/.exec(identity)?.[1] ?? null : null;
+}
+
+function hasLiveWindowsDescendant(
+  parentPid: number,
+  lifetime?: { afterTicks: string | null; beforeTicks: string | null },
+): boolean {
   try {
-    const cmd = `$c = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${parentPid}" | Where-Object { $_.ProcessId -ne ${parentPid} }); if ($c.Count -gt 0) { 'yes' } else { 'no' }`;
+    const filters = [`$_.ProcessId -ne ${parentPid}`];
+    if (lifetime?.afterTicks) {
+      filters.push(`$_.CreationDate -ne $null -and ([DateTime]$_.CreationDate).ToUniversalTime().Ticks -ge ${lifetime.afterTicks}`);
+    }
+    if (lifetime?.beforeTicks) {
+      filters.push(`$_.CreationDate -ne $null -and ([DateTime]$_.CreationDate).ToUniversalTime().Ticks -lt ${lifetime.beforeTicks}`);
+    }
+    const cmd = `$c = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${parentPid}" | Where-Object { ${filters.join(' -and ')} }); if ($c.Count -gt 0) { 'yes' } else { 'no' }`;
     const result = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], {
       encoding: 'utf8', timeout: 3000, windowsHide: true,
     });
@@ -134,15 +148,21 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
       }
       if (pid !== null) {
         let identityMismatch = false;
+        let replacementStart: string | null = null;
         if (isLiveProcess(pid)) {
           if (start === null) return true;
           const current = getProcessStartIdentitySync(pid);
           if (current === null || current === start) return true;
           identityMismatch = true;
+          replacementStart = current;
         }
         if (token !== null && hasLiveProcessWithToken(token)) return true;
-        // A reused PID's children belong to an unrelated process; never block recovery on them.
-        if (!identityMismatch && process.platform === 'win32' && hasLiveWindowsDescendant(pid)) return true;
+        // Check descendants even after PID reuse: a pre-reuse child keeps the old ParentProcessId.
+        // When the PID was reused, keep only descendants created during the recorded wrapper's lifetime.
+        if (process.platform === 'win32' && hasLiveWindowsDescendant(pid, {
+          afterTicks: ticksOf(start),
+          beforeTicks: identityMismatch ? ticksOf(replacementStart) : null,
+        })) return true;
         continue;
       }
       if (token !== null && hasLiveProcessWithToken(token)) return true;

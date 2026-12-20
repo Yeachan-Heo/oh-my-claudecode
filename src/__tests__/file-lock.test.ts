@@ -231,7 +231,42 @@ describe('file-lock', () => {
       }
     });
 
-    it('should ignore native Windows descendants when the sidecar PID belongs to a reused process', () => {
+    it('should ignore post-reuse native Windows descendants when the sidecar PID belongs to a reused process', () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+      const identitySpy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('ticks:2');
+      const actualSpawnSync = spawnSyncMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      spawnSyncMock.mockImplementation((...args: unknown[]) => {
+        if (args[0] === 'powershell') {
+          return { status: 0, stdout: 'no', stderr: '', output: [], pid: 1, signal: null };
+        }
+        return actualSpawnSync(...args);
+      });
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: 'ticks:1' }));
+
+        const handle = acquireFileLockSync(lockPath, opts);
+        expect(handle).not.toBeNull();
+        expect(spawnSyncMock).toHaveBeenCalledWith('powershell', expect.any(Array), expect.any(Object));
+        const command = (spawnSyncMock.mock.calls[0]?.[1] as string[])[3] ?? '';
+        expect(command).toContain('CreationDate');
+        expect(command).toContain('-ge 1');
+        expect(command).toContain('-lt 2');
+        releaseFileLockSync(handle!);
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+        identitySpy.mockRestore();
+        spawnSyncMock.mockImplementation(actualSpawnSync);
+        spawnSyncMock.mockClear();
+      }
+    });
+
+    it('should retain the lock for a surviving pre-reuse Windows child after PID reuse', () => {
       const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
       const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
       const identitySpy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('ticks:2');
@@ -246,10 +281,8 @@ describe('file-lock', () => {
         writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
         writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: 'ticks:1' }));
 
-        const handle = acquireFileLockSync(lockPath, opts);
-        expect(handle).not.toBeNull();
-        expect(spawnSyncMock).not.toHaveBeenCalled();
-        releaseFileLockSync(handle!);
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        expect(spawnSyncMock).toHaveBeenCalledWith('powershell', expect.any(Array), expect.any(Object));
       } finally {
         Object.defineProperty(process, 'platform', originalPlatform);
         identitySpy.mockRestore();
