@@ -3,8 +3,8 @@
 // the blocked and allowed command names, credential patterns and paths come from a fixture guard configuration.
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, win32 } from 'node:path';
 import { createRequire } from 'node:module';
 import { makeTmp, writeProfile } from './_helpers.mjs';
 
@@ -276,7 +276,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(reasonOfRun(hookWrite), 'the reason names the supervision configuration').toMatch(/write to the supervision configuration/);
     expect(deniedRun(sp('Write', { file_path: join(wt, 'loop') })), 'a link loop is refused (fail-closed)').toBe(true);
   });
-  it('(22e-links) links are followed by the .git rule, the extra protected paths and `..` after a link; a symlinked task directory or HOME causes no false denial', () => {
+  it('(22e-links) links are followed by the .git rule, the extra protected paths and `..` after a link; a symlinked task directory pinned by the setup or a symlinked HOME causes no false denial', () => {
     const wt = join(tmp.dir, 'wt-links');
     const wtAlias = join(tmp.dir, 'wt-links-alias');
     const outside = join(tmp.dir, 'outside-links');
@@ -309,8 +309,8 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(deniedRun(afterLink), '`..` after a link, absolute path').toBe(true);
     expect(JSON.parse(afterLink.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the task directory').toMatch(/path outside the task directory/);
     expect(deniedRun(sp('Write', { file_path: 'out-link/../after-link.txt' })), '`..` after a link, path relative to the task directory').toBe(true);
-    // a symlinked task directory: an existing and a new file pass, a file outside is refused
-    const aliasEnv = { OMC_TEAM_WORKTREE_PATH: wtAlias };
+    // a symlinked task directory pinned by the setup (OMC_PROVIDER_FILE_ROOT_REAL): an existing and a new file pass, a file outside is refused
+    const aliasEnv = { OMC_TEAM_WORKTREE_PATH: wtAlias, OMC_PROVIDER_FILE_ROOT_REAL: wt };
     expect(sp('Write', { file_path: join(wt, 'existing.txt') }, aliasEnv).stdout, 'an existing file under a symlinked task directory passes').toBe('');
     expect(sp('Write', { file_path: join(wtAlias, 'sub', 'new.txt') }, aliasEnv).stdout, 'a new file under a symlinked task directory passes').toBe('');
     expect(deniedRun(sp('Write', { file_path: `${wtAlias}/../outside-links/y.txt` }, aliasEnv)), 'a file outside a symlinked task directory refused').toBe(true);
@@ -409,6 +409,55 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const read = run({ tool_name: 'Read', tool_input: { file_path: join(home, '.claude.json') } }, { ...ENV, HOME: home });
     expect(deniedRun(read), 'Read of a linked .claude.json').toBe(true);
     expect(JSON.parse(read.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the credential files').toMatch(/reading credential files/);
+  });
+  it('(22e-root-swap) the boundary is not the pathname of the task directory resolved on every request: a root replaced by a link to / refuses a Read and a Write of files outside it, with and without the pin of the setup; a root that is a link passes only when the setup pinned its canonical form', () => {
+    const base = join(tmp.dir, 'root-swap');
+    const outside = join(tmp.dir, 'outside-root-swap');
+    mkdirSync(join(base, 'wt'), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'secret.txt'), 'x');
+    writeFileSync(join(base, 'wt', 'file.txt'), 'x');
+    const sp = (tool, input, env) => run({ tool_name: tool, tool_input: input }, { ...ENV, ...env });
+    const root = { OMC_TEAM_WORKTREE_PATH: join(base, 'wt') };
+    expect(sp('Read', { file_path: join(base, 'wt', 'file.txt') }, root).stdout, 'before the swap a file in the root passes').toBe('');
+    renameSync(join(base, 'wt'), join(base, 'wt.old'));
+    symlinkSync('/', join(base, 'wt')); // mv <root> <root>.old && ln -s / <root>
+    const read = sp('Read', { file_path: `${join(base, 'wt')}${join(outside, 'secret.txt')}` }, root);
+    expect(deniedRun(read), 'Read of a file outside through the swapped root').toBe(true);
+    expect(JSON.parse(read.stdout).hookSpecificOutput.permissionDecisionReason, 'the reason names the task directory').toMatch(/task directory/);
+    expect(deniedRun(sp('Write', { file_path: `${join(base, 'wt')}${join(outside, 'new.txt')}` }, root)), 'Write of a new file outside through the swapped root').toBe(true);
+    symlinkSync(join(base, 'wt.old'), join(base, 'alias')); // a root under a link is not trusted either
+    expect(deniedRun(sp('Read', { file_path: join(base, 'alias', 'file.txt') }, { OMC_TEAM_WORKTREE_PATH: join(base, 'alias') })), 'a root that is itself a link, not pinned').toBe(true);
+    const pinned = { OMC_PROVIDER_FILE_ROOT_REAL: join(base, 'wt.old') };
+    expect(sp('Read', { file_path: join(base, 'alias', 'file.txt') }, { OMC_TEAM_WORKTREE_PATH: join(base, 'alias'), ...pinned }).stdout, 'a root that is a link passes when its canonical form is pinned').toBe('');
+    expect(deniedRun(sp('Read', { file_path: `${join(base, 'wt')}${join(outside, 'secret.txt')}` }, { ...root, ...pinned })), 'a pinned boundary is not moved by the swapped root').toBe(true);
+    expect(deniedRun(sp('Write', { file_path: `${join(base, 'wt')}${join(outside, 'new.txt')}` }, { ...root, ...pinned })), 'a pinned boundary refuses a Write through the swapped root').toBe(true);
+  });
+  it('(22e-win32-root) canonicalization keeps the drive root and the separators of a Windows path, also through an absolute and a relative link', () => {
+    const enoent = () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); };
+    expect(guard.canonicalPath('C:\\Users\\u\\.claude', { pathApi: win32, lstat: enoent }), 'a drive-rooted path').toBe('C:\\Users\\u\\.claude');
+    expect(guard.canonicalPath('C:/Users/u/.claude', { pathApi: win32, lstat: enoent }), 'forward slashes').toBe('C:\\Users\\u\\.claude');
+    const links = { 'C:\\work\\lnk': 'D:\\real\\dir', 'C:\\work\\rel': '..\\other' };
+    const lstat = (p) => ({ isSymbolicLink: () => p in links });
+    const readlink = (p) => links[p];
+    expect(guard.canonicalPath('C:\\work\\lnk\\x', { pathApi: win32, lstat, readlink }), 'an absolute link to another drive').toBe('D:\\real\\dir\\x');
+    expect(guard.canonicalPath('C:\\work\\rel\\x', { pathApi: win32, lstat, readlink }), 'a relative link').toBe('C:\\other\\x');
+    expect(guard.canonicalPath('/a/b/../c', { lstat: enoent }), 'a POSIX path keeps the root /').toBe('/a/c');
+  });
+  it('(22e-fs-error) a filesystem error other than a missing component fails closed: a name over the limit denies a Read and a Write through guardResponse, EACCES and EIO throw, ENOENT and ENOTDIR keep the component', () => {
+    const wt = join(tmp.dir, 'wt-fs-error');
+    mkdirSync(wt, { recursive: true });
+    const env = { ...ENV, OMC_TEAM_WORKTREE_PATH: wt };
+    const tooLong = join(wt, 'n'.repeat(300), 'x'); // lstat fails with ENAMETOOLONG
+    for (const tool of ['Read', 'Write']) {
+      const r = guard.guardResponse({ tool_name: tool, tool_input: { file_path: tooLong } }, env);
+      expect(denied(r), `${tool} with an unresolvable path is denied`).toBe(true);
+      expect(reasonOf(r), 'the denial is the fail-closed one').toMatch(/blocked fail-closed/);
+    }
+    expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(wt, 'missing', 'x') } }, env), 'a missing path inside the root passes').toBe(null);
+    const failing = (code) => () => { throw Object.assign(new Error(code), { code }); };
+    for (const code of ['EACCES', 'EIO']) expect(() => guard.canonicalPath('/a/b', { lstat: failing(code) }), code).toThrow(code);
+    for (const code of ['ENOENT', 'ENOTDIR']) expect(guard.canonicalPath('/a/b', { lstat: failing(code) }), code).toBe('/a/b');
   });
   it('(22f) guard: a protected key directory without a slash and credential globs refused; a write to a .git component through Bash refused (command and redirect), reading .gitignore passes; kill/pkill/killall aimed at the proxy and `provider-proxy stop` refused, kill 12345 passes; git commit -m with a blocked name in the body passes, cat of a binary path passes', () => {
     // relative key directory and globs
