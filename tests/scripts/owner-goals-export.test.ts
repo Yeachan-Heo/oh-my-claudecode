@@ -1,0 +1,193 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
+const EXPORT = join(REPO, 'skills', 'owner-goals', 'scripts', 'export-owner-prompts.mjs');
+
+const NOW = Date.now();
+const MINUTE = 60_000;
+const at = (minutesAgo: number): string => new Date(NOW - minutesAgo * MINUTE).toISOString();
+
+let root: string;
+let claudeDir: string;
+let home: string;
+let out: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'owner-export-'));
+  claudeDir = join(root, 'claude');
+  home = join(root, 'home');
+  out = join(root, 'out');
+  mkdirSync(home, { recursive: true });
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+interface Turn {
+  type: 'user' | 'assistant';
+  ts: string;
+  text: string;
+  entrypoint?: string;
+  origin?: string | null;
+  isSidechain?: boolean;
+  isMeta?: boolean;
+  messageId?: string;
+}
+
+function record(turn: Turn): Record<string, unknown> {
+  const content = turn.type === 'user' ? turn.text : [{ type: 'text', text: turn.text }];
+  const base: Record<string, unknown> = {
+    type: turn.type,
+    timestamp: turn.ts,
+    sessionId: 'aaaaaaaa-1111-2222-3333-444444444444',
+    cwd: '/work/app',
+    isSidechain: turn.isSidechain ?? false,
+    message: { role: turn.type, id: turn.messageId, content },
+  };
+  if (turn.type === 'user') {
+    base.entrypoint = turn.entrypoint ?? 'cli';
+    if (turn.origin !== null) base.origin = { kind: turn.origin ?? 'human' };
+    if (turn.isMeta) base.isMeta = true;
+  }
+  return base;
+}
+
+function writeTranscript(name: string, turns: Turn[], folder = 'app'): string {
+  const file = join(claudeDir, 'projects', folder, `${name}.jsonl`);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, turns.map((turn) => JSON.stringify(record(turn))).join('\n') + '\n');
+  return file;
+}
+
+function runExport(args: string[], options: { allowFailure?: boolean } = {}): { status: number; stdout: string; stderr: string } {
+  try {
+    const stdout = execFileSync(process.execPath, [EXPORT, '--out', out, ...args], {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claudeDir },
+    });
+    return { status: 0, stdout, stderr: '' };
+  } catch (err) {
+    const e = err as { status?: number; stdout?: string; stderr?: string };
+    if (!options.allowFailure) throw err;
+    return { status: e.status ?? -1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' };
+  }
+}
+
+const TOKEN = `ghp_${'a'.repeat(36)}`;
+const PLAN = 'the plan: rewrite the login parser so the session token is checked first, then run the suite and report the result.';
+const LONG_ROLE = `You are the reviewer for this change. ${'Check the diff carefully. '.repeat(20)}`;
+
+function fixtureTurns(): Turn[] {
+  return [
+    // Assistant text the owner's lowercase prompt repeats: lowercase prompts are kept.
+    { type: 'assistant', ts: at(260), text: PLAN, messageId: 'm-1' },
+    // Kept: typed by hand, from the CLI, with a secret that must be masked.
+    { type: 'user', ts: at(120), text: `Please fix the login bug in the parser module before lunch. The sync token is ${TOKEN}.` },
+    { type: 'user', ts: at(250), text: PLAN.charAt(0).toLowerCase() + PLAN.slice(1), origin: 'human' },
+    // Not the owner: a subagent, a meta note, an SDK run and a long role assignment.
+    { type: 'user', ts: at(110), text: 'Search the repository for every use of the legacy token helper and list the paths.', isSidechain: true },
+    { type: 'user', ts: at(105), text: 'Caveat: a meta note the tool wrote for itself, typed by nobody.', isMeta: true },
+    { type: 'user', ts: at(100), text: 'Summarize the open pull requests for the release notes draft today.', entrypoint: 'sdk-cli' },
+    { type: 'user', ts: at(90), text: LONG_ROLE },
+  ];
+}
+
+describe('owner-goals export: owner prompts', () => {
+  it('keeps the owner prompts, moves the long role-assigned prompt to the excluded file, drops the rest and masks secrets', () => {
+    writeTranscript('main', fixtureTurns());
+
+    const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 2, excluded_agent_written: 1 });
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    const excluded = readFileSync(join(out, 'excluded-agent-written-prompts.md'), 'utf-8');
+    expect(owner.match(/^## /gm)).toHaveLength(2);
+    expect(owner).toContain('Please fix the login bug');
+    expect(owner).toContain(PLAN.charAt(0).toLowerCase() + PLAN.slice(1));
+    expect(owner).not.toContain('a'.repeat(36));
+    expect(owner).toContain('ghp_');
+    expect(excluded.match(/^## /gm)).toHaveLength(1);
+    expect(excluded).toContain('You are the reviewer');
+    for (const dropped of ['Search the repository', 'Caveat: a meta note', 'Summarize the open pull requests']) {
+      expect(owner).not.toContain(dropped);
+      expect(excluded).not.toContain(dropped);
+    }
+  });
+
+  it('excludes an uppercase prompt that opens with text an agent wrote earlier', () => {
+    const agentText = `Here is the summary of the migration plan we agreed on: move every cached report into the new store, keep the old paths as links, and delete nothing until the owner confirms the switch.`;
+    writeTranscript('copy', [
+      { type: 'assistant', ts: at(400), text: agentText, messageId: 'm-2' },
+      { type: 'user', ts: at(390), text: agentText },
+    ]);
+
+    const summary = JSON.parse(runExport(['--days', '31']).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 0, excluded_agent_written: 1 });
+  });
+
+  it('writes new-owner-prompts.md with the prompts from the given local minute on, when --since is set', () => {
+    writeTranscript('main', fixtureTurns());
+    const since = new Date(NOW - 24 * 60 * MINUTE);
+    const pad = (value: number): string => String(value).padStart(2, '0');
+    const minute = `${since.getFullYear()}-${pad(since.getMonth() + 1)}-${pad(since.getDate())} ${pad(since.getHours())}:${pad(since.getMinutes())}`;
+
+    const summary = JSON.parse(runExport(['--days', '31', '--since', minute]).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ owner_prompts: 2, new_prompts: 2 });
+    expect(readFileSync(join(out, 'new-owner-prompts.md'), 'utf-8').match(/^## /gm)).toHaveLength(2);
+  });
+
+  it('reads Codex interactive sessions and skips non-interactive ones', () => {
+    const codexFile = join(home, '.codex', 'sessions', '2026', '12', '10', 'rollout-1.jsonl');
+    mkdirSync(dirname(codexFile), { recursive: true });
+    const meta = (id: string, originator: string, source: string): string =>
+      JSON.stringify({ timestamp: at(200), type: 'session_meta', payload: { id, cwd: '/work/proj', source, originator } });
+    const prompt = (text: string): string =>
+      JSON.stringify({
+        timestamp: at(30),
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+      });
+    writeFileSync(codexFile, [meta('c-1', 'codex_tui', 'cli'), prompt('Refactor the export helper so it reads the cache first.')].join('\n') + '\n');
+    const execFile = join(home, '.codex', 'sessions', '2026', '12', '10', 'rollout-2.jsonl');
+    writeFileSync(execFile, [meta('c-2', 'codex_exec', 'exec'), prompt('Run the nightly report without asking anything.')].join('\n') + '\n');
+
+    runExport(['--days', '31']);
+
+    const owner = readFileSync(join(out, 'owner-prompts.md'), 'utf-8');
+    expect(owner).toContain('· codex ·');
+    expect(owner).toContain('Refactor the export helper');
+    expect(owner).not.toContain('Run the nightly report');
+  });
+
+  it('adds the output folder to the checkout exclude file when it sits inside a git worktree', () => {
+    execFileSync('git', ['init', '-q', join(root, 'repo')]);
+    writeTranscript('main', fixtureTurns());
+    const repoOut = join(root, 'repo', '.omc', 'owner-goals', 'prompts');
+
+    execFileSync(process.execPath, [EXPORT, '--out', repoOut, '--days', '31'], {
+      encoding: 'utf-8',
+      env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: claudeDir },
+    });
+
+    const exclude = readFileSync(join(root, 'repo', '.git', 'info', 'exclude'), 'utf-8');
+    expect(exclude).toContain('/.omc/');
+    expect(existsSync(join(repoOut, 'owner-prompts.md'))).toBe(true);
+  });
+
+  it('refuses --start without --end and an unknown --since format', () => {
+    const start = runExport(['--start', '2026-12-01'], { allowFailure: true });
+    expect(start.status).toBe(1);
+    const since = runExport(['--since', 'yesterday'], { allowFailure: true });
+    expect(since.status).toBe(1);
+    expect(existsSync(join(out, 'owner-prompts.md'))).toBe(false);
+  });
+});

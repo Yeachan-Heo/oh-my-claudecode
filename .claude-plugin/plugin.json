@@ -73,6 +73,7 @@
     "./skills/models/",
     "./skills/omc-doctor/",
     "./skills/omc-setup/",
+    "./skills/owner-goals/",
     "./skills/personal-mode/",
     "./skills/plan/",
     "./skills/pr/",

@@ -1,0 +1,206 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
+const SAVE = join(REPO, 'skills', 'owner-goals', 'scripts', 'save-goals.mjs');
+
+let root: string;
+let project: string;
+let prompts: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'owner-save-'));
+  project = join(root, 'project');
+  mkdirSync(project, { recursive: true });
+  prompts = join(root, 'owner-prompts.md');
+  writeFileSync(
+    prompts,
+    [
+      '# Owner prompts',
+      '',
+      '2 prompts, oldest first.',
+      '',
+      '## 2026-12-10 08:00 · claude · app',
+      'session `aaaaaaaa`',
+      '',
+      'Please fix the login bug in the parser module before lunch.',
+      '',
+      '---',
+      '',
+      '## 2026-12-10 09:30 · claude · app',
+      'session `aaaaaaaa`',
+      '',
+      'Keep the export path stable for the nightly job.',
+      '',
+    ].join('\n'),
+  );
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+const FIRST = { text: 'Please fix the login bug in the parser module before lunch.', at: '2026-12-10 08:00' };
+const SECOND = { text: 'Keep the export path stable for the nightly job.', at: '2026-12-10 09:30' };
+const RULE_QUOTES = [FIRST, SECOND];
+
+function writeGoals(name: string, goals: unknown): string {
+  const file = join(root, name);
+  writeFileSync(file, JSON.stringify(goals));
+  return file;
+}
+
+function runSave(args: string[], allowFailure = false): { status: number; stdout: string } {
+  try {
+    const stdout = execFileSync(process.execPath, [SAVE, ...args], {
+      cwd: project,
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return { status: 0, stdout };
+  } catch (err) {
+    const e = err as { status?: number; stdout?: string };
+    if (!allowFailure) throw err;
+    return { status: e.status ?? -1, stdout: e.stdout ?? '' };
+  }
+}
+
+const storeDir = (): string => join(project, '.omc', 'owner-goals');
+const storeFile = (): string => join(storeDir(), 'owner-goals.json');
+
+interface Position {
+  id: string;
+  text: string;
+  status: string;
+  quotes: Array<{ text: string; at: string }>;
+}
+interface Store {
+  focus_areas: Position[];
+  asks: Position[];
+  rules: Position[];
+}
+
+function readStore(): Store {
+  return JSON.parse(readFileSync(storeFile(), 'utf-8')) as Store;
+}
+
+function activeCount(store: Store): number {
+  return [...store.focus_areas, ...store.asks, ...store.rules].filter((position) => position.status === 'active').length;
+}
+
+describe('owner-goals save-goals: quote coverage', () => {
+  it('keeps the covered positions, drops the uncovered quote and the position left without quotes, and stores the map', () => {
+    const goals = writeGoals('goals.json', {
+      focus_areas: [
+        { text: 'Login parser', quotes: [FIRST] },
+        { text: 'Invented area', quotes: [{ text: 'This sentence is in no prompt at all.', at: '2026-12-10 08:00' }] },
+      ],
+      asks: [{ text: 'Stable export path', quotes: [SECOND] }],
+    });
+    const map = join(root, 'owner-map.md');
+    writeFileSync(map, '# Map\n');
+
+    const summary = JSON.parse(runSave(['--goals', goals, '--prompts', prompts, '--map', map]).stdout) as Record<string, unknown>;
+
+    expect(summary).toMatchObject({ dropped_quotes: 1, dropped_positions: 1 });
+    const store = readStore();
+    expect(activeCount(store)).toBe(2);
+    expect(store.focus_areas.map((position) => position.text)).toEqual(['Login parser']);
+    expect(existsSync(join(storeDir(), 'owner-map.md'))).toBe(true);
+  });
+
+  it('refuses the write and creates no file when every position is uncovered', () => {
+    const goals = writeGoals('goals.json', {
+      focus_areas: [{ text: 'Invented', quotes: [{ text: 'Nothing like this was typed.', at: '2026-12-10 08:00' }] }],
+    });
+
+    const result = runSave(['--goals', goals, '--prompts', prompts], true);
+
+    expect(result.status).toBe(1);
+    expect(existsSync(storeFile())).toBe(false);
+  });
+
+  it('refuses a quote longer than 240 characters', () => {
+    const goals = writeGoals('goals.json', {
+      asks: [{ text: 'Too long', quotes: [{ text: 'x'.repeat(241), at: '2026-12-10 08:00' }] }],
+    });
+
+    expect(runSave(['--goals', goals, '--prompts', prompts], true).status).toBe(1);
+    expect(existsSync(storeFile())).toBe(false);
+  });
+});
+
+describe('owner-goals save-goals: updates', () => {
+  it('marks a position that is gone and has newer evidence as dropped', () => {
+    const first = writeGoals('first.json', {
+      focus_areas: [{ text: 'Login parser', quotes: [FIRST] }],
+      asks: [{ text: 'Stable export path', quotes: [SECOND] }],
+    });
+    runSave(['--goals', first, '--prompts', prompts]);
+
+    const second = writeGoals('second.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST] }] });
+    runSave(['--goals', second, '--prompts', prompts, '--carried-before', '2026-12-10 09:00']);
+
+    const store = readStore();
+    expect(store.asks[0]?.status).toBe('dropped');
+    expect(store.focus_areas[0]?.status).toBe('active');
+  });
+
+  it('carries a position whose every quote is older than --carried-before', () => {
+    const first = writeGoals('first.json', {
+      focus_areas: [{ text: 'Login parser', quotes: [FIRST] }],
+      asks: [{ text: 'Early ask', quotes: [FIRST] }],
+    });
+    runSave(['--goals', first, '--prompts', prompts]);
+
+    const second = writeGoals('second.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST] }] });
+    runSave(['--goals', second, '--prompts', prompts, '--carried-before', '2026-12-10 09:00']);
+
+    expect(readStore().asks[0]?.status).toBe('active');
+  });
+
+  it('stops the write when an update brings a new quote that no prompt covers, and leaves the stored file as it was', () => {
+    const first = writeGoals('first.json', { focus_areas: [{ text: 'Login parser', quotes: [FIRST] }] });
+    runSave(['--goals', first, '--prompts', prompts]);
+    const before = readFileSync(storeFile(), 'utf-8');
+
+    const update = writeGoals('update.json', {
+      focus_areas: [{ text: 'Login parser', quotes: [FIRST, { text: 'A new sentence no prompt holds.', at: '2026-12-10 08:00' }] }],
+    });
+    const result = runSave(['--goals', update, '--prompts', prompts], true);
+
+    expect(result.status).toBe(1);
+    expect(readFileSync(storeFile(), 'utf-8')).toBe(before);
+  });
+});
+
+describe('owner-goals save-goals: rules and dismissal', () => {
+  it('keeps a rule with two covered quotes out of the memory store and lists it in rules-suggested.md until it is dismissed', () => {
+    const first = writeGoals('first.json', { rules: [{ text: 'Keep export paths stable', quotes: RULE_QUOTES }] });
+    runSave(['--goals', first, '--prompts', prompts]);
+    const ruleId = readStore().rules[0]?.id ?? '';
+    expect(ruleId).toMatch(/^[0-9a-f]{12}$/);
+    expect(readFileSync(join(storeDir(), 'rules-suggested.md'), 'utf-8')).toContain(ruleId);
+
+    runSave(['--dismiss-rule', ruleId]);
+    expect(JSON.parse(readFileSync(join(storeDir(), 'dismissed-rules.json'), 'utf-8'))).toEqual([ruleId]);
+
+    const again = writeGoals('again.json', { rules: [{ text: 'Keep export paths stable', quotes: RULE_QUOTES }] });
+    runSave(['--goals', again, '--prompts', prompts]);
+
+    expect(readStore().rules).toEqual([]);
+    expect(readFileSync(join(storeDir(), 'rules-suggested.md'), 'utf-8')).not.toContain(ruleId);
+  });
+
+  it('refuses a rule with fewer than two or more than four quotes', () => {
+    const one = writeGoals('one.json', { rules: [{ text: 'One quote only', quotes: [FIRST] }] });
+    expect(runSave(['--goals', one, '--prompts', prompts], true).status).toBe(1);
+    const five = writeGoals('five.json', { rules: [{ text: 'Five quotes', quotes: [FIRST, SECOND, FIRST, SECOND, FIRST] }] });
+    expect(runSave(['--goals', five, '--prompts', prompts], true).status).toBe(1);
+    expect(existsSync(storeFile())).toBe(false);
+  });
+});
