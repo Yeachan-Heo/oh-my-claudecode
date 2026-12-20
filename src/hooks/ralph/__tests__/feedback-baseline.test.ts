@@ -200,14 +200,14 @@ describe('diffAgainstBaseline', () => {
   it('reports a command absent from the baseline that is unrunnable or timed out', () => {
     expect(
       diffAgainstBaseline(baseline({ test: { signatures: [] } }), { test: { signatures: [] }, lint: { signatures: [], unrunnable: true } }).newSignatures,
-    ).toEqual(['lint: <command became unrunnable>']);
+    ).toEqual(['lint: <command cannot run>']);
     expect(
       diffAgainstBaseline(baseline({ test: { signatures: [] } }), { test: { signatures: [] }, lint: { signatures: [], timedOut: true } }).newSignatures,
     ).toEqual(['lint: <command timed out>']);
   });
 
   it('reports an unrunnable or timed-out command when there is no baseline at all', () => {
-    expect(diffAgainstBaseline(null, { test: { signatures: [], unrunnable: true } }).newSignatures).toEqual(['test: <command became unrunnable>']);
+    expect(diffAgainstBaseline(null, { test: { signatures: [], unrunnable: true } }).newSignatures).toEqual(['test: <command cannot run>']);
     expect(diffAgainstBaseline(null, { test: { signatures: [], timedOut: true } }).newSignatures).toEqual(['test: <command timed out>']);
   });
 
