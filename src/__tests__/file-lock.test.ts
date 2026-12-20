@@ -118,8 +118,10 @@ describe('file-lock', () => {
       expect(reaped).not.toBeNull();
       releaseFileLockSync(reaped!);
 
-      // A complete payload naming a dead PID is reaped without waiting for the grace period.
+      // A complete payload naming a dead PID is reaped without waiting for the grace period, even with a future mtime.
       writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      const future = new Date(Date.now() + 5000);
+      utimesSync(lockPath, future, future);
       const dead = acquireFileLockSync(lockPath, opts);
       expect(dead).not.toBeNull();
       releaseFileLockSync(dead!);

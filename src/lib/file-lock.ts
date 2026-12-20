@@ -117,7 +117,7 @@ function isLockStale(
 ): boolean {
   try {
     const stat = statSync(lockPath);
-    const ageMs = Date.now() - stat.mtimeMs;
+    const ageMs = Math.max(0, Date.now() - stat.mtimeMs);
     if (ageMs < staleLockMs) return false;
 
     // Establish owner death before sampling its related children: a live owner may still publish a child.
