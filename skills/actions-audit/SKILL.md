@@ -45,7 +45,7 @@ Audit the staged scripts and GitHub Actions workflows before they are committed.
 9. **Terminal escalation and anti-spam:** Loops have an end state. An automated nudge records its state, for example with a label, so later runs do not repeat it.
 10. **Graceful closure:** Items are never closed without a prior warning and a reasonable grace period for the author.
 11. **Targeted mitigation:** The action moves the target metric, for example by closing or routing an item, not only by adding a label.
-12. **Surgical staging:** Only the necessary script, workflow, or configuration files are staged. Bot state files such as anything under `.omc/` are not staged; unstage them with `git reset <file>`.
+12. **Surgical staging:** Only the necessary script, workflow, or configuration files are staged. Bot state files, such as anything under `.omc/` except the version-controlled `.omc/skills/`, are not staged; unstage them with `git reset <file>`.
 13. **One change at a time:** The change makes one improvement or fix. If it bundles unrelated changes, reject it.
 
 ### Security and payloads

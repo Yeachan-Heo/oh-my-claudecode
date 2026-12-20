@@ -68,4 +68,8 @@ describe('actions-audit --report-only and decision log', () => {
     expect(text).toContain('when `--report-only` is set and any item fails');
     expect(text).not.toContain('claude -p');
   });
+
+  it('leaves version-controlled project skills under .omc/skills/ staged', () => {
+    expect(text).toContain('except the version-controlled `.omc/skills/`');
+  });
 });
