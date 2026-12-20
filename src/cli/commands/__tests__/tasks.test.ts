@@ -241,7 +241,7 @@ describe('tasksCommand gated tasks with a timer whose time has come', () => {
     vi.stubEnv('OMC_GRAPH_WAITS', '1');
     const sid = session();
     const path = saveTimers(sid);
-    L.setGateStates(path, (gate) => (gate.until === past ? 'failed' : 'open'), env());
+    L.setGateStates(path, (gate) => (gate.type === 'timer' && gate.until === past ? 'failed' : 'open'), env());
 
     const text = (await run({ session: sid })).stdout;
 
