@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { getSessionStateDir } from '../lib/worktree-paths.js';
+import { getOmcRoot, getSessionStateDir } from '../lib/worktree-paths.js';
 import { stuckReportTool } from '../tools/stuck-tools.js';
 import { formatNotification } from '../notifications/formatter.js';
 
@@ -65,10 +65,15 @@ describe('report_stuck handler', () => {
     expect(rowsOf(reportsPath())[0].detail).toBe('a'.repeat(300));
   });
 
-  it('refuses to record when no session id is known', async () => {
+  it('records without a session id in the global state dir, because the MCP server gets no OMC_SESSION_ID', async () => {
     delete process.env.OMC_SESSION_ID;
-    const result = await stuckReportTool.handler({ category: 'looping' });
-    expect(result.isError).toBe(true);
+    const result = await stuckReportTool.handler({ category: 'looping', detail: 'no id' });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0].text).toBe('Recorded.');
+    const rows = rowsOf(join(getOmcRoot(), 'state', 'stuck-reports.jsonl'));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].category).toBe('looping');
+    expect(rows[0].detail).toBe('no id');
   });
 });
 
