@@ -86,6 +86,7 @@ const BUDGET_BYTES: Record<string, number> = {
   binary: 2500,
   'memory-directives': 700,
   artifact: 1800,
+  channels: 1500,
 };
 
 let savedHome: string | undefined;

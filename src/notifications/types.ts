@@ -299,6 +299,8 @@ export interface ReplyConfig {
   authorizedSlackUserIds: string[];
   /** Chat routes for messages that are not replies (read only when OMC_REPLY_ROUTES=1) */
   routes?: ReplyRoute[];
+  /** Rooms (platform:chat): recorded for room_events, never injected; read only when OMC_ROOM_EVENTS=1 */
+  rooms?: string[];
   /** X mention adapter; undefined unless notifications.reply.x.enabled is true */
   x?: XReplyConfig;
 }
@@ -340,4 +342,6 @@ export interface ReplyRoute {
   historyLimit: number;
   /** Maximum length of one injected text */
   maxInjectChars: number;
+  /** auto: injected as the route says; message_tool: a room, recorded for room_events and never injected */
+  visibleReplies: "auto" | "message_tool";
 }
