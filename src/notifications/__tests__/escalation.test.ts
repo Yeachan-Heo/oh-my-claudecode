@@ -637,6 +637,66 @@ describe("escalate: stale re-escalation", () => {
     }
   });
 
+  it("an older batch skips a queued raise reclaimed by another runner without changing its state", async () => {
+    writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const raisedAt = new Date(Date.now() - 5 * HOUR_MS).toISOString();
+    const entry = (id: string) => ({
+      id,
+      severity: "MEDIUM",
+      original_severity: "MEDIUM",
+      source: "test",
+      message: id,
+      created_at: raisedAt,
+      last_escalated_at: raisedAt,
+      acked_at: null,
+      reescalation_count: 0,
+      closed_at: null,
+    });
+    writeStore(file, [entry("esc-owner"), entry("esc-reclaimed")]);
+    const replacementMarker = {
+      token: "replacement-token",
+      pid: process.pid,
+      started_at: new Date().toISOString(),
+      before: { severity: "MEDIUM", reescalation_count: 0, last_escalated_at: raisedAt },
+    };
+    fetchMock.mockImplementationOnce(async () => {
+      const store = readStore(file);
+      writeStore(
+        file,
+        store.map((record) =>
+          record.id === "esc-reclaimed"
+            ? {
+                ...record,
+                severity: "CRITICAL",
+                reescalation_count: 2,
+                last_escalated_at: new Date().toISOString(),
+                pending_raise: replacementMarker,
+              }
+            : record,
+        ),
+      );
+      return { ok: true, status: 200 };
+    });
+
+    const changes = await esc.reescalateStale(file);
+
+    expect(changes).toMatchObject([
+      { record: { id: "esc-owner" }, delivered: true },
+      { record: { id: "esc-reclaimed" }, delivered: false },
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const records = readStore(file);
+    expect(records.find((record) => record.id === "esc-owner")).toMatchObject({ severity: "HIGH", reescalation_count: 1 });
+    expect(records.find((record) => record.id === "esc-owner")!.pending_raise).toBeUndefined();
+    expect(records.find((record) => record.id === "esc-reclaimed")).toMatchObject({
+      severity: "CRITICAL",
+      reescalation_count: 2,
+      pending_raise: replacementMarker,
+    });
+  });
+
   it("settles a delivered raise before waiting on the next delivery", async () => {
     writeConfig({ routes: { medium: ["inbox"], high: ["webhook"] }, stale_threshold_minutes: 1 });
     const { esc } = await load();
