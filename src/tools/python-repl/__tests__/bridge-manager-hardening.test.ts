@@ -154,7 +154,7 @@ describe('bridge-manager hardening', () => {
     }
   });
 
-  it('removes the session own socket on kill', async () => {
+  it.skipIf(process.platform === 'win32')('removes the session own socket on kill', async () => {
     const sessionId = 'own-socket-session';
     fs.mkdirSync(getSessionDir(sessionId), { recursive: true });
     const ownSocket = getBridgeSocketPath(sessionId);
