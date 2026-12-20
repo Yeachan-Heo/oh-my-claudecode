@@ -837,11 +837,17 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // A comment inside a list item ends with the item, so the sibling item's heading is live.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '- <!--\n- # **Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
-        // A raw HTML block opened inside a list item ends with that item too.
-        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- <pre>\n  open\n- # **Rules** @omc.md\n');
+        // A raw HTML block opened in a list item ends with that item too, even when it opens on a continuation line.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  <pre>\n  open\n- # **Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // A heading inside a blockquote is a block boundary, so backticks on either side cannot pair across it.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '> intro `\n> # **Rules** @omc.md\n> outro `\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A `>`-only line is blank, so it separates the quoted paragraphs and their spans cannot pair.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '> one `\n>\n> **Rules** @omc.md\n>\n> two `\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A comment that opens inside a paragraph does not persist past the paragraph.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), 'An HTML comment starts with <!--\n\n**Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // An extensionless import is still inspected for OMC instructions.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@rules\n');

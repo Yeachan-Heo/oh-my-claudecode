@@ -197,6 +197,7 @@ const stripCode = (text) => {
     const body = fenceSource(line);
     return /^ {0,3}#{1,6}(?:[ \t]|$)/.test(body) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|-+|=+) *$/.test(body);
   };
+  const blankLine = (line) => /^[ \t]*$/.test(fenceSource(line));
   const itemMarkerIndent = (line) => {
     const body = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
     const marker = body.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
@@ -223,7 +224,7 @@ const stripCode = (text) => {
     inParagraph = false;
     code = 0;
     rawTag = raw[1].toLowerCase();
-    rawTagItem = itemMarkerIndent(line);
+    rawTagItem = itemMarkerIndent(line) >= 0 ? itemMarkerIndent(line) : currentItem;
     if (new RegExp(`</${rawTag}>`, 'i').test(line.slice(raw[0].length))) { rawTag = null; rawTagItem = -1; }
     breakBlock();
     return true;
@@ -240,6 +241,7 @@ const stripCode = (text) => {
   let code = 0;
   let rawTag = null;
   let rawTagItem = -1;
+  let currentItem = -1;
   let rawUntil = null;
   let rawBlock = false;
   const withoutComments = (line) => {
@@ -277,9 +279,10 @@ const stripCode = (text) => {
       if (line.startsWith('<!-->', at)) { at += 5; continue; }
       if (line.startsWith('<!--->', at)) { at += 6; continue; }
       if (line.startsWith('<!--', at)) {
-        comment = true;
-        at += 4;
-        continue;
+        const end = line.indexOf('-->', at + 4);
+        if (end >= 0) { at = end + 3; continue; }
+        if (fenceSource(line.slice(0, at)).trim() === '') comment = true;
+        return out;
       }
       if (line[at] === '`') {
         let end = at;
@@ -343,6 +346,8 @@ const stripCode = (text) => {
       lastDepth = depth;
       lastKey = key;
     }
+    if (newItem) currentItem = itemMarkerIndent(line);
+    else if (!/^[ \t]*$/.test(line) && currentItem >= 0 && line.length - line.trimStart().length <= currentItem) currentItem = -1;
     if (code && (/^[ \t]*$/.test(line) || blockLine || newItem)) code = 0;
     // A fenced code block interrupts a paragraph, so its opener is read before an open inline-code span suppresses blocks.
     if (openFence(line)) continue;
@@ -453,7 +458,7 @@ const stripCode = (text) => {
   let block = [];
   const flushBlock = () => { if (block.length) { blocks.push(block.join('\n')); block = []; } };
   for (const line of active) {
-    if (/^[ \t]*$/.test(line)) { flushBlock(); lastKey = ''; continue; }
+    if (blankLine(line)) { flushBlock(); lastKey = ''; continue; }
     const key = containerKey(line);
     if (key != lastKey || listStartOf(line)) { flushBlock(); lastKey = key; }
     if (headingLine(line)) {
