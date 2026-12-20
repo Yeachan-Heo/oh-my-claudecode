@@ -1078,7 +1078,9 @@ function hasActionableKeyword(text, pattern) {
       continue;
     }
 
-    if (isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
+    // The emergency stop is not dropped as informational context either ("stopomc it keeps looping, why is it still running?").
+    if (!EMERGENCY_STOP_KEYWORD_PATTERN.test(match[0]) &&
+        isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
       continue;
     }
 

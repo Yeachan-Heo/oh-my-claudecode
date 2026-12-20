@@ -1957,7 +1957,7 @@ describe('keyword-detector script: ralph RALPLAN gate (issue #997)', () => {
     'force: ralph fix this',
     '!ralph fix this',
     'ralph fix function login in the parser',
-    'ralph let me tidy the buttons a bit',
+    '/ralph let me tidy the buttons a bit',
   ])('gates exactly when the TypeScript gate does for %j', (prompt) => {
     const gated = detectInFreshRepo(prompt, 'session-ralph-gate-parity').context.includes('[RALPLAN GATE]');
 
