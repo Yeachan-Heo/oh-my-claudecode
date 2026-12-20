@@ -431,19 +431,24 @@ const isLeaderImportMerge = (sha, mergeSha, leader, cwd, env, opts) => {
   if (!imported || !isAncestor(imported, shas[idx + 1], cwd, env, opts)) return false;
   return git(['diff', '--quiet', '--no-relative', '--ignore-submodules=none', imported, sha], cwd, env, opts).code === 0;
 };
-// A worker merge is recorded as `merge <ref>:` or, for `git merge --no-commit` followed by a separate `git commit`, as
-// `commit (merge):`; both are excluded when they only bring the leader state in (a fast-forward, a sync by name, or an
-// import of the leader tip proven by the leader's reflog).
-const isWorkerMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(merge |commit \(merge\):)/.test(subject) && !/Fast-forward|Already up to date/i.test(subject) && !isLeaderSyncMergeSubject(subject, leader) && !isLeaderImportMerge(sha, mergeSha, leader, cwd, env, opts);
+// A merge that only brought the leader state in (a fast-forward, a sync by name, an import proven by the leader's reflog)
+// keeps the worker history on its first parent, so a chain step through it lands on the pre-merge worker tip. The
+// fast-forward wording belongs to merge actions only: in `commit (merge): <message>` the rest is the user's message.
+const isInheritedMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => {
+  if (!/^(merge |commit \(merge\):)/.test(subject)) return false;
+  return (/^merge /.test(subject) && (/Fast-forward|Already up to date/i.test(subject) || isLeaderSyncMergeSubject(subject, leader))) || isLeaderImportMerge(sha, mergeSha, leader, cwd, env, opts);
+};
+const isWorkerMergeReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(merge |commit \(merge\):)/.test(subject) && !isInheritedMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
 const isDirectWorkerReflogEntry = (sha, subject, leader, mergeSha, cwd, env, opts) => /^(commit( \(amend\))?|cherry-pick|revert):/.test(subject) || isWorkerMergeReflogEntry(sha, subject, leader, mergeSha, cwd, env, opts);
-// `rebase (finish)` re-points the branch at a rewritten tip and refers back to the pre-rebase tip, which is another
-// `rebase (finish)` after consecutive rebases: follow the chain to the entry that created the rewritten commits. A
-// `reset:` before the rewrite keeps the target commit's own provenance (only the commits above it were discarded).
+// `rebase (finish)` re-points the branch at a rewritten tip and refers back to the pre-rebase tip, which can be another
+// `rebase (finish)` or an inherited leader merge after consecutive rewrites: follow the chain to the entry that created
+// the rewritten commits. A `reset:` before the rewrite keeps the target commit's own provenance (only the commits above
+// it were discarded).
 const isWorkerReflogEntry = (entries, index, leader, mergeSha, cwd, env, opts) => {
   const entry = entries[index];
   if (!entry) return false;
   if (isDirectWorkerReflogEntry(entry.sha, entry.subject, leader, mergeSha, cwd, env, opts)) return true;
-  if (/^rebase \(finish\)/.test(entry.subject)) return isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts);
+  if (/^rebase \(finish\)/.test(entry.subject) || isInheritedMergeReflogEntry(entry.sha, entry.subject, leader, mergeSha, cwd, env, opts)) return isWorkerReflogEntry(entries, index + 1, leader, mergeSha, cwd, env, opts);
   if (/^reset: /.test(entry.subject)) {
     const target = entries.findIndex((e, i) => i > index && e.sha === entry.sha);
     return target > index && isWorkerReflogEntry(entries, target, leader, mergeSha, cwd, env, opts);
@@ -469,17 +474,21 @@ const branchTipInheritedFromLeader = (branch, branchTip, cwd, env, opts) => {
   if (!entries || entries[0].sha !== branchTip) return false;
   const leader = currentBranchName(cwd, env, opts);
   if (/^rebase \(finish\)/.test(entries[0].subject)) return !isWorkerReflogEntry(entries, 0, leader, branchTip, cwd, env, opts);
-  if (/^(merge |commit \(merge\):)/.test(entries[0].subject)) return isLeaderSyncMergeSubject(entries[0].subject, leader) || /Fast-forward|Already up to date/i.test(entries[0].subject) || isLeaderImportMerge(entries[0].sha, branchTip, leader, cwd, env, opts);
+  if (/^merge /.test(entries[0].subject)) return isLeaderSyncMergeSubject(entries[0].subject, leader) || /Fast-forward|Already up to date/i.test(entries[0].subject) || isLeaderImportMerge(entries[0].sha, branchTip, leader, cwd, env, opts);
+  if (/^commit \(merge\):/.test(entries[0].subject)) return isLeaderImportMerge(entries[0].sha, branchTip, leader, cwd, env, opts);
   return /^(reset:|branch:|pull |checkout: removing)/.test(entries[0].subject);
 };
 // The leader state a worker history was replayed onto (`rebase (finish): refs/heads/<branch> onto <sha>`). After a rewrite
 // the worker's contribution starts at that target, not at the pre-rebase worktree base: the leader commits the rebase
-// carried over are not worker changes. null when the branch was not rebased onto a newer commit.
+// carried over are not worker changes. A target the branch itself created (a rebase of a suffix onto the worker's own
+// commit) is no leader state. null when the branch was not rebased onto a newer leader commit.
 const rebaseTargetBase = (branch, wtBase, branchTip, cwd, env, opts) => {
   const entries = branchReflogEntries(branch, cwd, env, opts);
   const entry = entries && entries.find(({ subject }) => /^rebase \(finish\)/.test(subject));
   const m = entry && / onto ([0-9a-f]{40})$/.exec(entry.subject);
   if (!m || m[1] === wtBase) return null;
+  const leader = currentBranchName(cwd, env, opts);
+  if (entries.some(({ sha, subject }) => sha === m[1] && isDirectWorkerReflogEntry(sha, subject, leader, branchTip, cwd, env, opts))) return null;
   return isAncestor(wtBase, m[1], cwd, env, opts) && isAncestor(m[1], branchTip, cwd, env, opts) ? m[1] : null;
 };
 const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
