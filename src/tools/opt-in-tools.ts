@@ -43,7 +43,7 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
  */
 export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
   return [
-    ...(isToolGroupEnabled(TOOL_CATEGORIES.MERMAID, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+    ...(groupOn(TOOL_CATEGORIES.MERMAID, env)
       ? tagCategory([createRenderMermaidTool()] as unknown as ToolDef[], TOOL_CATEGORIES.MERMAID)
       : []),
     ...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : []),
