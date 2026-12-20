@@ -423,6 +423,8 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('does not let function declaration bodies change cwd', () => {
     expect(verdictOf(bash(`f() { cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash(`function f { cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`f() { echo '{'; cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`f() { echo '}'; cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('deny');
   });
 
   it('applies env directory changes to the wrapped command only', () => {
@@ -442,6 +444,13 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`env -C ${homeDir} bash -c 'find ~+ -name needle'`, { cwd: projectDir }))).toBe('deny');
     expect(verdictOf(bash(`env -C ${projectDir} bash -c 'find ~+ -name needle'`, { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash(`env -C ${projectDir} bash -c 'cd src; find . -name needle'`, { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('forwards effective stdin into an explicitly launched shell', () => {
+    expect(verdictOf(bash("printf needle | bash -c 'rg needle'", { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash("printf needle | bash -c 'true; rg needle'", { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash("printf needle | bash -c 'rg needle < /dev/null'", { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash("printf needle | bash -c 'find . -name needle'", { cwd: homeDir }))).toBe('deny');
   });
 
   it('reads the command of a shell -c string, of a control word and of a loop body', () => {
@@ -473,6 +482,17 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('consumes find debug options before collecting starting paths', () => {
     expect(verdictOf(bash('find -D search / -name x'))).toBe('deny');
     expect(verdictOf(bash('find -D search src -name x'))).toBe('allow');
+  });
+
+  it('keeps find expressions separate from starting paths after --', () => {
+    expect(verdictOf(bash('find -- -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('find -- src -name needle', { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('consumes time options before locating its command', () => {
+    expect(verdictOf(bash('time -p find "$HOME" -name needle'))).toBe('deny');
+    expect(verdictOf(bash('time -p find src -name needle'))).toBe('allow');
+    expect(verdictOf(bash('time -p cd /; find . -name needle', { cwd: projectDir }))).toBe('deny');
   });
 
   it('excludes find execution-command arguments from depth-limit detection', () => {

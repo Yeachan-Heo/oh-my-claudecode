@@ -319,7 +319,7 @@ function stdinRedirection(tokens, ctx) {
 // the here-documents of this text, matched to their redirection tokens so unquoted body expansions run in the command's scope.
 // A conditional cd keeps the incoming working directory as a possible scope; subshells, pipelines, async lists and function
 // declaration bodies do not leak their directory changes to the parent.
-function bashList(tokens, src, ctx, heredocs = []) {
+function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
   let scopes = [ctx];
   let listScopes = scopes;
   let piped = false;
@@ -332,7 +332,7 @@ function bashList(tokens, src, ctx, heredocs = []) {
   const functionStack = [];
   const groupPipes = [];
   const braceStack = [];
-  const inheritedPipe = () => (groupPipes.length > 0 ? groupPipes[groupPipes.length - 1] : false);
+  const inheritedPipe = () => inheritedStdin || (groupPipes.length > 0 ? groupPipes[groupPipes.length - 1] : false);
   const sameScope = (a, b) => a.cwd === b.cwd && a.oldpwd === b.oldpwd;
   const addScope = (list, scope) => {
     if (!list.some((existing) => sameScope(existing, scope))) list.push(scope);
@@ -448,6 +448,8 @@ function bashList(tokens, src, ctx, heredocs = []) {
       }
     } else if (token.type === 'word') {
       const text = wordValue(token, src);
+      const raw = src.slice(token.start, token.end);
+      const syntacticBrace = raw === '{' || raw === '}';
       const atStart = commandTokens.every((part) => part.type === 'word' && CONTROL_WORDS.has(wordValue(part, src)));
       if (atStart) {
         if (text === 'function') pendingFunctionBody = true;
@@ -458,19 +460,20 @@ function bashList(tokens, src, ctx, heredocs = []) {
           if (
             tokens[a]?.type === 'op' && tokens[a].value === '(' &&
             tokens[b]?.type === 'op' && tokens[b].value === ')' &&
-            tokens[c]?.type === 'word' && wordValue(tokens[c], src) === '{'
+            tokens[c]?.type === 'word' && src.slice(tokens[c].start, tokens[c].end) === '{'
           ) {
             pendingFunctionBody = true;
           }
         }
       }
-      if (pendingFunctionBody && text === '{') {
+      if (pendingFunctionBody && raw === '{') {
         pendingFunctionBody = false;
         functionStack.push({ scopes, blockDepth, listScopes, braceDepth: 1 });
         listScopes = scopes;
-      } else if (functionStack.length > 0 && (text === '{' || text === '}')) {
+        commandTokens.push(token);
+      } else if (functionStack.length > 0 && syntacticBrace) {
         const top = functionStack[functionStack.length - 1];
-        if (text === '{') top.braceDepth += 1;
+        if (raw === '{') top.braceDepth += 1;
         else {
           top.braceDepth -= 1;
           if (top.braceDepth === 0) {
@@ -481,7 +484,7 @@ function bashList(tokens, src, ctx, heredocs = []) {
           }
         }
         commandTokens.push(token);
-      } else if (text === '{' && atStart) {
+      } else if (raw === '{' && atStart) {
         const stage = pipelineStage || piped;
         braceStack.push({ scopes, listScopes, blockDepth, stage });
         groupPipes.push(inheritedPipe() || piped);
@@ -490,7 +493,7 @@ function bashList(tokens, src, ctx, heredocs = []) {
           piped = false;
         }
         commandTokens.push(token);
-      } else if (text === '}' && atStart && braceStack.length > 0) {
+      } else if (raw === '}' && atStart && braceStack.length > 0) {
         const frame = braceStack.pop();
         groupPipes.pop();
         const next = skipNewlines(ti + 1);
@@ -553,8 +556,9 @@ function findOperands(args) {
         continue;
       }
       if (arg.text.startsWith('-D') && arg.text.length > 2) continue;
-      if (arg.text.startsWith('-') || arg.text === '(' || arg.text === '!') break;
     }
+    // -- ends find's own options, but expression operators are still not starting paths.
+    if (arg.text.startsWith('-') || arg.text === '(' || arg.text === '!') break;
     paths.push(arg);
   }
   return paths;
@@ -1070,6 +1074,12 @@ function commandTarget(words, src, ctx, stdinInput) {
       i += 1;
       continue;
     }
+    if (text === 'time') {
+      i += 1;
+      while (values[i] === '-p') i += 1;
+      if (values[i] === '--') i += 1;
+      continue;
+    }
     if (CONTROL_WORDS.has(text)) {
       i += 1;
       continue;
@@ -1098,7 +1108,7 @@ function commandTarget(words, src, ctx, stdinInput) {
       if (!runsScript || k >= values.length) return null;
       const nested = { ...ctx, cwd: processCwd(ctx) };
       delete nested.childCwd;
-      return bashTarget(values[k], nested);
+      return bashTarget(values[k], nested, stdinInput);
     }
     if (name === 'fd' || name === 'fdfind') {
       if (allowed) return null;
@@ -1143,6 +1153,12 @@ function afterCd(words, src, ctx) {
   let k = 0;
   while (k < words.length) {
     const text = wordValue(words[k], src);
+    if (text === 'time') {
+      k += 1;
+      while (k < words.length && wordValue(words[k], src) === '-p') k += 1;
+      if (k < words.length && wordValue(words[k], src) === '--') k += 1;
+      continue;
+    }
     if (CONTROL_WORDS.has(text) || ASSIGNMENT.test(text)) {
       k += 1;
       continue;
@@ -1224,10 +1240,10 @@ function afterCd(words, src, ctx) {
   return { ...ctx, oldpwd: ctx.cwd, cwd: target };
 }
 
-function bashTarget(command, ctx) {
+function bashTarget(command, ctx, inheritedStdin = false) {
   if (typeof command !== 'string') return null;
   const { tokens, heredocs } = tokenizeBash(command);
-  return bashList(tokens, command, ctx, heredocs);
+  return bashList(tokens, command, ctx, heredocs, inheritedStdin);
 }
 
 // The root a tool call reads, or null: { root, reason } when the call searches the filesystem root, the home directory or a directory
