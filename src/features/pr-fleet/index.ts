@@ -108,11 +108,19 @@ export function readFleetState(stateDir: string): FleetState {
   const path = statePath(stateDir);
   if (!existsSync(path)) return { version: 1, prs: {} };
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as FleetState;
-    if (parsed.version !== 1 || typeof parsed.prs !== 'object' || parsed.prs === null) {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+    if (
+      typeof parsed !== 'object' ||
+      parsed === null ||
+      Array.isArray(parsed) ||
+      (parsed as { version?: unknown }).version !== 1 ||
+      typeof (parsed as { prs?: unknown }).prs !== 'object' ||
+      (parsed as { prs?: unknown }).prs === null ||
+      Array.isArray((parsed as { prs?: unknown }).prs)
+    ) {
       throw new Error('unexpected shape');
     }
-    return parsed;
+    return parsed as FleetState;
   } catch (error) {
     throw new FleetError(`cannot read ${path} (fix or remove it; a reset would lose the round counts): ${(error as Error).message}`);
   }
@@ -127,13 +135,17 @@ function writeFleetState(stateDir: string, state: FleetState): void {
  * Read, change and write the registry under one lock, so a write from another `omc fleet` process is not lost. The
  * change must not wait on GitHub: callers do their gh calls outside it.
  */
+function withFleetStateLock<T>(ctx: FleetContext, fn: () => T): T {
+  return withFileLockSync(lockPathFor(statePath(ctx.stateDir)), fn, { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS });
+}
+
 function updateFleetState<T>(ctx: FleetContext, update: (state: FleetState) => T): T {
-  return withFileLockSync(lockPathFor(statePath(ctx.stateDir)), () => {
+  return withFleetStateLock(ctx, () => {
     const state = readFleetState(ctx.stateDir);
     const result = update(state);
     writeFleetState(ctx.stateDir, state);
     return result;
-  }, { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS });
+  });
 }
 
 function iso(ms: number): string {
@@ -276,6 +288,109 @@ interface GhFleetPr {
   statusCheckRollup?: Array<{ conclusion?: string; state?: string }>;
 }
 
+interface TakeoverPrNode {
+  number: number;
+  title?: string;
+  mergeable?: string;
+  mergeStateStatus?: string;
+  labels?: { nodes?: Array<{ name?: string }> } | null;
+  statusCheckRollup?: {
+    contexts?: { nodes?: Array<{ conclusion?: string | null; state?: string | null }> } | null;
+  } | null;
+}
+
+interface TakeoverPrsResponse {
+  data?: {
+    repository?: {
+      pullRequests?: {
+        pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
+        nodes?: TakeoverPrNode[];
+      };
+    };
+  };
+  errors?: Array<{ message?: string }>;
+}
+
+function takeoverPrsQuery(includeListFields: boolean): string {
+  const fields = includeListFields
+    ? `
+        number
+        title
+        mergeable
+        mergeStateStatus
+        labels(first: 100) { nodes { name } }
+        statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { conclusion } ... on StatusContext { state } } } }`
+    : `
+        number
+        labels(first: 100) { nodes { name } }`;
+  return `query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 100, after: $after, states: OPEN, labels: ["${FLEET_TAKEOVER_LABEL}"], orderBy: { field: CREATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes {${fields}
+      }
+    }
+  }
+}`;
+}
+
+const LIST_TAKEOVER_PRS_QUERY = takeoverPrsQuery(true);
+const SWEEP_TAKEOVER_PRS_QUERY = takeoverPrsQuery(false);
+
+function splitRepo(repo: string): { owner: string; name: string } {
+  const parts = repo.split('/');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new FleetError(`repo must be owner/name, got "${repo}"`);
+  }
+  return { owner: parts[0], name: parts[1] };
+}
+
+function toFleetPr(node: TakeoverPrNode): GhFleetPr {
+  const checks = node.statusCheckRollup?.contexts?.nodes ?? [];
+  return {
+    number: node.number,
+    title: node.title ?? '',
+    labels: (node.labels?.nodes ?? []).flatMap((label) => (label.name ? [{ name: label.name }] : [])),
+    mergeable: node.mergeable,
+    mergeStateStatus: node.mergeStateStatus,
+    statusCheckRollup: checks.flatMap((check) => {
+      const result: { conclusion?: string; state?: string } = {};
+      if (check.conclusion) result.conclusion = check.conclusion;
+      if (check.state) result.state = check.state;
+      return [result];
+    }),
+  };
+}
+
+/** All open PRs carrying omc:takeover, following GitHub's cursor pagination past any single-page cap. */
+function fetchTakeoverPrs(ctx: FleetContext, repo: string, includeListFields: boolean): GhFleetPr[] {
+  const { owner, name } = splitRepo(repo);
+  const query = includeListFields ? LIST_TAKEOVER_PRS_QUERY : SWEEP_TAKEOVER_PRS_QUERY;
+  const prs: GhFleetPr[] = [];
+  const seenCursors = new Set<string>();
+  let after: string | undefined;
+  for (;;) {
+    const args = ['api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `name=${name}`];
+    if (after) args.push('-f', `after=${after}`);
+    const response = parseJson<TakeoverPrsResponse>(run(ctx, args), `pr list ${repo}`);
+    if (response.errors?.length) {
+      throw new FleetError(`gh api graphql failed for pr list ${repo}: ${response.errors[0]?.message ?? 'unknown error'}`);
+    }
+    const connection = response.data?.repository?.pullRequests;
+    if (!connection) throw new FleetError(`cannot parse gh output for pr list ${repo}`);
+    for (const node of connection.nodes ?? []) {
+      if (typeof node.number === 'number') prs.push(toFleetPr(node));
+    }
+    if (!connection.pageInfo?.hasNextPage) break;
+    const next = connection.pageInfo.endCursor;
+    if (!next || seenCursors.has(next)) {
+      throw new FleetError(`pr list ${repo} pagination made no progress`);
+    }
+    seenCursors.add(next);
+    after = next;
+  }
+  return prs;
+}
 const FAILED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set(['FAILURE', 'TIMED_OUT', 'CANCELLED', 'STARTUP_FAILURE', 'ACTION_REQUIRED']);
 const FAILED_CHECK_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
 
@@ -306,10 +421,7 @@ export function resolveFleetRepo(ctx: FleetContext, repo?: string): string {
 /** Every open PR that carries omc:takeover, with its state. */
 export function listFleetPrs(ctx: FleetContext, repo: string): FleetListRow[] {
   const state = readFleetState(ctx.stateDir);
-  const prs = parseJson<GhFleetPr[]>(
-    run(ctx, ['pr', 'list', '--repo', repo, '--label', FLEET_TAKEOVER_LABEL, '--state', 'open', '--limit', '200', '--json', 'number,title,labels,mergeable,mergeStateStatus,statusCheckRollup']),
-    `pr list ${repo}`,
-  );
+  const prs = fetchTakeoverPrs(ctx, repo, true);
   return prs.map((pr) => ({
     repo,
     pr: pr.number,
@@ -329,27 +441,41 @@ function hasFleetLabels(labels: Array<{ name: string }>): boolean {
   return names.has(FLEET_TAKEOVER_LABEL) && names.has(FLEET_NEEDS_HUMAN_LABEL);
 }
 
+interface EscalationSnapshot {
+  armedAt: string;
+  needsHumanAt: string;
+}
+
+function sameEscalation(entry: FleetEntry | undefined, expected: EscalationSnapshot): entry is FleetEntry {
+  return entry !== undefined && entry.armedAt === expected.armedAt && entry.needsHumanAt === expected.needsHumanAt;
+}
+
+function releaseStillValid(entry: FleetEntry | undefined, expected: EscalationSnapshot): entry is FleetEntry {
+  return sameEscalation(entry, expected) && entry.takeover === true;
+}
+
 /**
  * Releases the takeover of PRs that have stayed stopped longer than
  * autoReleaseDays: removes omc:takeover, leaves omc:needs-human, and comments
  * once. Candidates are the open PRs carrying both labels whose escalation is
  * older than the limit; the oldest go first, at most AUTO_RELEASE_LIMIT per
- * run. Each candidate's labels are read again right before the change.
+ * run. Each candidate's labels and escalation record are read again right
+ * before the change, and the final write only lands while that escalation is
+ * still current, so a rearm during a slow sweep is never undone.
  */
 export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
   assertFleetEnabled(ctx);
+  const listed = fetchTakeoverPrs(ctx, repo, false);
   const state = readFleetState(ctx.stateDir);
-  const listed = parseJson<Array<{ number: number; labels: Array<{ name: string }> }>>(
-    run(ctx, ['pr', 'list', '--repo', repo, '--label', FLEET_TAKEOVER_LABEL, '--state', 'open', '--limit', '200', '--json', 'number,labels']),
-    `pr list ${repo}`,
-  );
   const cutoff = ctx.now - ctx.settings.autoReleaseDays * DAY_MS;
-  const candidates: Array<{ pr: number; stoppedAt: number }> = [];
+  const candidates: Array<{ pr: number; stoppedAt: number; expected: EscalationSnapshot }> = [];
   for (const pr of listed) {
     const entry = state.prs[prKey(repo, pr.number)];
     if (!hasFleetLabels(pr.labels) || !entry || entry.needsHumanAt === null) continue;
     const stoppedAt = Date.parse(entry.needsHumanAt);
-    if (stoppedAt < cutoff) candidates.push({ pr: pr.number, stoppedAt });
+    if (stoppedAt < cutoff) {
+      candidates.push({ pr: pr.number, stoppedAt, expected: { armedAt: entry.armedAt, needsHumanAt: entry.needsHumanAt } });
+    }
   }
   candidates.sort((a, b) => a.stoppedAt - b.stoppedAt);
 
@@ -366,6 +492,11 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
         outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'labels changed since the list; left alone' });
         continue;
       }
+      const key = prKey(repo, candidate.pr);
+      if (!releaseStillValid(readFleetState(ctx.stateDir).prs[key], candidate.expected)) {
+        outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed since the list; left alone' });
+        continue;
+      }
       // The comment goes first and the label second: if either gh call fails, the PR still carries omc:takeover, so a
       // later sweep lists it and retries. A duplicate comment on retry is harmless; a missing one is not.
       const body = [
@@ -374,12 +505,30 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
         `The takeover of this PR was released automatically: babysit has stayed stopped for more than ${ctx.settings.autoReleaseDays} days. \`${FLEET_NEEDS_HUMAN_LABEL}\` stays on it. Run \`omc fleet rearm\` to take the PR over again.`,
       ].join('\n');
       run(ctx, ['pr', 'comment', String(candidate.pr), '--repo', repo, '--body', body]);
+      if (!releaseStillValid(readFleetState(ctx.stateDir).prs[key], candidate.expected)) {
+        outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left armed' });
+        continue;
+      }
       editLabel(ctx, repo, candidate.pr, '--remove-label', FLEET_TAKEOVER_LABEL);
 
-      const key = prKey(repo, candidate.pr);
-      updateFleetState(ctx, (current) => {
-        current.prs[key] = { ...current.prs[key], takeover: false, releasedAt: iso(ctx.now) };
+      const committed = withFleetStateLock(ctx, () => {
+        const current = readFleetState(ctx.stateDir);
+        const entry = current.prs[key];
+        if (!releaseStillValid(entry, candidate.expected)) return { released: false, entry };
+        current.prs[key] = { ...entry, takeover: false, releasedAt: iso(ctx.now) };
+        writeFleetState(ctx.stateDir, current);
+        return { released: true, entry: current.prs[key] };
       });
+      if (!committed.released) {
+        if (committed.entry && !sameEscalation(committed.entry, candidate.expected)) {
+          // A rearm landed after this stale sweep passed its checks: restore the label it removed.
+          editLabel(ctx, repo, candidate.pr, '--add-label', FLEET_TAKEOVER_LABEL);
+          outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'escalation changed while releasing; left armed' });
+        } else {
+          outcomes.push({ pr: candidate.pr, action: 'skipped', reason: 'takeover already released' });
+        }
+        continue;
+      }
       released++;
       outcomes.push({ pr: candidate.pr, action: 'released', reason: 'stopped longer than the limit' });
     } catch (error) {
@@ -407,10 +556,10 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
   if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
     throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
   }
-  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
-
-  return updateFleetState(ctx, (state) => {
-    const rearmed: FleetEntry = {
+  // Reset the registry before restoring the takeover label: a stale sweep checks this record after its label edit, so
+  // writing it first makes the sweep see the rearm and put the takeover label back if its removal raced us.
+  const rearmed = updateFleetState(ctx, (state) => {
+    const next: FleetEntry = {
       ...(state.prs[key] ?? entry),
       rounds: 0,
       consecutiveFailures: 0,
@@ -419,7 +568,9 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
       needsHumanAt: null,
       releasedAt: null,
     };
-    state.prs[key] = rearmed;
-    return rearmed;
+    state.prs[key] = next;
+    return next;
   });
+  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  return rearmed;
 }
