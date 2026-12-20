@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -146,6 +146,108 @@ describe('channel stream progress draft over Telegram', () => {
   });
 });
 
+/** A Telegram stand-in that refuses one method with the given status and description, and answers the rest. */
+const refusing = (refused: string, status: number, description: string) => async (request: HttpRequest): Promise<HttpResponse> => {
+  const method = new URL(request.url).pathname.split('/').pop() ?? '';
+  if (method !== refused) return fakeHttp(request);
+  calls.push({ method, path: request.url, body: JSON.parse(request.body ?? '{}') as Record<string, unknown> });
+  return { status, body: JSON.stringify({ ok: false, description }) };
+};
+
+describe('channel stream failures, silence gaps and sessions over Telegram', () => {
+  const streamOver = (http: (request: HttpRequest) => Promise<HttpResponse>) => new ChannelStream({
+    flags: new Set(['progress']),
+    destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, http)],
+  });
+  const ls = (command: string) => ({ tool_name: 'Bash', tool_input: { command } });
+
+  it('retries a draft that Telegram refuses, about once per retry interval, and tick never throws', async () => {
+    const stream = streamOver(refusing('sendMessage', 429, 'Too Many Requests: retry after 30'));
+    await feed(stream, 'UserPromptSubmit', 'f1', 0);
+    await feed(stream, 'PostToolUse', 'f1', 500, ls('ls'));
+    for (let at = 1000; at <= 20000; at += 500) await stream.tick(at);
+    expect(count('sendMessage')).toBeGreaterThanOrEqual(1);
+    expect(count('sendMessage')).toBeLessThanOrEqual(5);
+  });
+
+  it('keeps editing at most once per edit interval when Telegram no longer finds the draft', async () => {
+    const stream = streamOver(refusing('editMessageText', 400, 'Bad Request: message to edit not found'));
+    await feed(stream, 'UserPromptSubmit', 'f2', 0);
+    await feed(stream, 'PostToolUse', 'f2', 500, ls('cmd 0'));
+    for (let i = 1; i <= 36; i += 1) await feed(stream, 'PostToolUse', 'f2', 500 + i * 500, ls(`cmd ${i}`));
+    expect(count('sendMessage')).toBe(1);
+    expect(count('editMessageText')).toBeGreaterThanOrEqual(1);
+    expect(count('editMessageText')).toBeLessThanOrEqual(10);
+  });
+
+  it('keeps the stream running when a network call throws', async () => {
+    let attempts = 0;
+    const offline = async (): Promise<HttpResponse> => {
+      attempts += 1;
+      throw new Error('getaddrinfo ENOTFOUND api.telegram.org');
+    };
+    const stream = streamOver(offline);
+    await feed(stream, 'UserPromptSubmit', 'f3', 0);
+    recordChannelStreamRow('PostToolUse', { session_id: 'f3', cwd: proj, ...ls('ls') }, proj);
+    for (let at = 500; at <= 20000; at += 500) await stream.tick(at);
+    expect(attempts).toBeGreaterThanOrEqual(1);
+    expect(attempts).toBeLessThanOrEqual(5);
+  });
+
+  it('removes the pointer at the end even when Telegram refuses to delete the draft', async () => {
+    const stream = streamOver(refusing('deleteMessage', 500, 'Internal Server Error'));
+    await feed(stream, 'UserPromptSubmit', 'f4', 0);
+    await feed(stream, 'PostToolUse', 'f4', 500, ls('ls 1'));
+    await feed(stream, 'PostToolUse', 'f4', 2000, ls('ls 2'));
+    await feed(stream, 'Stop', 'f4', 2500, { last_assistant_message: 'done' });
+    expect(count('deleteMessage')).toBe(1);
+    expect(existsSync(pointerPath('f4'))).toBe(false);
+  });
+
+  it('edits each session draft in its own message when two sessions share one stream', async () => {
+    const stream = makeStream();
+    await feed(stream, 'UserPromptSubmit', 'two-a', 0);
+    await feed(stream, 'UserPromptSubmit', 'two-b', 0);
+    await feed(stream, 'PostToolUse', 'two-a', 500, ls('a 1'));
+    await feed(stream, 'PostToolUse', 'two-b', 500, ls('b 1'));
+    await stream.tick(2000);
+    expect(count('sendMessage')).toBe(2);
+    await feed(stream, 'PostToolUse', 'two-b', 2500, ls('b 2'));
+    await feed(stream, 'PostToolUse', 'two-a', 4500, ls('a 2'));
+    const edits = calls.filter((call) => call.method === 'editMessageText');
+    expect(edits.find((call) => String(call.body.text).includes('a 2'))?.body).toMatchObject({ message_id: 101 });
+    expect(edits.find((call) => String(call.body.text).includes('b 2'))?.body).toMatchObject({ message_id: 102 });
+    await feed(stream, 'Stop', 'two-a', 5000, { last_assistant_message: 'done' });
+    expect(calls.filter((call) => call.method === 'deleteMessage').map((call) => call.body.message_id)).toEqual([101]);
+  });
+
+  it('a new stream picks up a turn an earlier stream left, and removes its pointer at the end', async () => {
+    const first = makeStream();
+    await feed(first, 'UserPromptSubmit', 'restart', 0);
+    await feed(first, 'PostToolUse', 'restart', 500, ls('ls 1'));
+    const second = makeStream();
+    await feed(second, 'PostToolUse', 'restart', 3000, ls('ls 2'));
+    expect(existsSync(pointerPath('restart'))).toBe(true);
+    await feed(second, 'Stop', 'restart', 4000, { last_assistant_message: 'done' });
+    expect(existsSync(pointerPath('restart'))).toBe(false);
+  });
+
+  it('sends a new draft when a tool row comes after the silence delete, in the same turn', async () => {
+    const stream = makeStream();
+    await feed(stream, 'UserPromptSubmit', 'gap', 0);
+    await feed(stream, 'PostToolUse', 'gap', 500, ls('build'));
+    await feed(stream, 'PostToolUse', 'gap', 2000, ls('test'));
+    expect(count('sendMessage')).toBe(1);
+    await stream.tick(22500);
+    expect(count('deleteMessage')).toBe(1);
+    await feed(stream, 'PostToolUse', 'gap', 30000, ls('lint'));
+    expect(count('sendMessage')).toBe(2);
+    expect(String(calls.filter((call) => call.method === 'sendMessage').at(-1)?.body.text)).toContain('Bash lint');
+    await feed(stream, 'Stop', 'gap', 31000, { last_assistant_message: 'done' });
+    expect(count('deleteMessage')).toBe(2);
+  });
+});
+
 describe('channel stream switch', () => {
   it('is not created without the progress, blocks or typing flag', () => {
     expect(createDaemonChannelStream({ telegramBotToken: '123:TOKEN', telegramChatId: '42' }, {})).toBeNull();
@@ -218,8 +320,21 @@ describe('channel stream typing indicator over Telegram', () => {
     await stream.tick(t0);
     for (let at = t0 + 4000; at < t0 + TYPING_SILENCE_MS; at += 4000) await stream.tick(at);
     const before = typingCalls().length;
+    expect(before).toBe(150);
     for (let at = t0 + TYPING_SILENCE_MS + 4000; at <= t0 + TYPING_SILENCE_MS + 20000; at += 4000) await stream.tick(at);
     expect(typingCalls()).toHaveLength(before);
+  });
+
+  it('brings the action back when a tool row arrives after the ten-minute stop', async () => {
+    const stream = typingStream();
+    const t0 = Date.now();
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 't7', cwd: proj }, proj);
+    await stream.tick(t0);
+    for (let at = t0 + 4000; at <= t0 + TYPING_SILENCE_MS + 4000; at += 4000) await stream.tick(at);
+    const stopped = typingCalls().length;
+    recordChannelStreamRow('PostToolUse', { session_id: 't7', cwd: proj, tool_name: 'Bash', tool_input: { command: 'make' } }, proj);
+    await stream.tick(t0 + TYPING_SILENCE_MS + 8000);
+    expect(typingCalls().length).toBeGreaterThan(stopped);
   });
 
   it('does not start the action for a turn whose progress file has been silent for ten minutes', async () => {
@@ -388,14 +503,16 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     expect(count('deleteMessage')).toBe(1);
   });
 
-  it('deletes the draft on an interrupt', async () => {
+  it('deletes the draft on an interrupt and sends the block the transcript holds', async () => {
     await playTurn('acc2', 'Interrupt');
     expect(count('deleteMessage')).toBe(1);
+    expect(sentMessages().filter((text) => text === blockText)).toHaveLength(1);
   });
 
-  it('keeps the draft on an error', async () => {
+  it('keeps the draft on an error and sends the block the transcript holds', async () => {
     await playTurn('acc3', 'StopFailure');
     expect(count('deleteMessage')).toBe(0);
+    expect(sentMessages().filter((text) => text === blockText)).toHaveLength(1);
   });
 
   it('does not send a turn that ended before the daemon first saw it, and clears its pointer', async () => {
@@ -442,5 +559,71 @@ describe('channel stream text blocks and the acceptance run over Telegram', () =
     for (const part of parts) {
       expect(part.split('\n').filter((line) => line.startsWith('```'))).toHaveLength(2);
     }
+  });
+
+  it('sends the draft silently and the text blocks with a notification', async () => {
+    const draftStream = makeStream();
+    await feed(draftStream, 'UserPromptSubmit', 'sil1', 0);
+    await feed(draftStream, 'PostToolUse', 'sil1', 500, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    await feed(draftStream, 'PostToolUse', 'sil1', 2000, { tool_name: 'Bash', tool_input: { command: 'ls' } });
+    expect(calls.find((call) => call.method === 'sendMessage')?.body.disable_notification).toBe(true);
+
+    const blockStream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    await feed(blockStream, 'UserPromptSubmit', 'sil2', 0);
+    await feed(blockStream, 'Stop', 'sil2', 1000, { last_assistant_message: 'final answer' });
+    const block = calls.find((call) => call.method === 'sendMessage' && call.body.text === 'final answer');
+    expect(block?.body.disable_notification).toBe(false);
+  });
+
+  it('reports the id of each text block with the pane of its turn, so a reply to it reaches the session', async () => {
+    const sent: Array<[string, string, string, string | null]> = [];
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+      onBlockSent: (platform, messageId, sessionId, tmuxPaneId) => {
+        sent.push([platform, messageId, sessionId, tmuxPaneId]);
+      },
+    });
+    await feed(stream, 'UserPromptSubmit', 'blk', 0);
+    await feed(stream, 'Stop', 'blk', 1000, { last_assistant_message: 'final answer' });
+    expect(sent).toEqual([['telegram', '101', 'blk', '%9']]);
+  });
+
+  it('sends each text block once when more are appended to the transcript during the turn', async () => {
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, fakeHttp)],
+    });
+    const transcript = join(base, 'append.jsonl');
+    const appendText = (uuid: string, text: string) => appendFileSync(transcript, `${JSON.stringify({
+      type: 'assistant',
+      uuid,
+      timestamp: new Date(Date.now() + 60_000).toISOString(),
+      isSidechain: false,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    })}\n`);
+    await feed(stream, 'UserPromptSubmit', 'app', 0, { transcript_path: transcript });
+    appendText('app-1', 'first block');
+    await stream.tick(1000);
+    appendText('app-2', 'second block');
+    await stream.tick(2100);
+    await feed(stream, 'Stop', 'app', 2600, { last_assistant_message: 'second block' });
+    expect(sentMessages().filter((text) => text === 'first block')).toHaveLength(1);
+    expect(sentMessages().filter((text) => text === 'second block')).toHaveLength(1);
+  });
+
+  it('logs how many characters of a text block were not sent when Telegram refuses it', async () => {
+    const logs: string[] = [];
+    const stream = new ChannelStream({
+      flags: new Set(['blocks']),
+      destinations: [telegramDestination({ botToken: '123:TOKEN', chatId: '42' }, refusing('sendMessage', 429, 'Too Many Requests: retry after 30'))],
+      log: (message) => logs.push(message),
+    });
+    await feed(stream, 'UserPromptSubmit', 'lg', 0);
+    await feed(stream, 'Stop', 'lg', 1000, { last_assistant_message: 'final answer' });
+    expect(logs.some((line) => /^channel block telegram: .+; 12 characters not sent$/.test(line))).toBe(true);
   });
 });
