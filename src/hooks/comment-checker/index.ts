@@ -285,6 +285,14 @@ export function createCommentCheckerHook(config?: CommentCheckerConfig) {
         tool: toolLower,
       });
 
+      // A newer call for the same session and file replaces older ones. An older call whose
+      // postToolUse never ran (failed or denied) must not be checked in place of the current edit.
+      for (const [staleCallId, staleCall] of pendingCalls) {
+        if (staleCall.sessionId === input.session_id && staleCall.filePath === filePath) {
+          pendingCalls.delete(staleCallId);
+        }
+      }
+
       pendingCalls.set(callId, {
         filePath,
         content,
