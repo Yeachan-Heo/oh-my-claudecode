@@ -15,6 +15,8 @@ const CONFIG_FILE_NAME = '.omc-config.json';
 
 export const DEFAULT_MAX_BYTES = 16 * MIB;
 export const DEFAULT_TIMEOUT_MS = 300_000;
+// One HTTP request (a start, a poll or a download) may take this long, so a stalled connection cannot hang the worker.
+const HTTP_REQUEST_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
 export const MUSIC_MIN_TIMEOUT_MS = 120_000;
 export const DEFAULT_FAL_BASE_URL = 'https://queue.fal.run';
 export const PROVIDER_NAMES = ['fal', 'command'];
@@ -135,6 +137,7 @@ async function falRequest(url, key, body) {
     method: body === undefined ? 'GET' : 'POST',
     headers: { authorization: `Key ${key}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body,
+    signal: AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`fal request failed (${response.status})`);
   try {
@@ -265,7 +268,7 @@ export async function saveDownload(download, destBase, maxBytes) {
     ext = extensionOf(undefined, download.file);
   } else {
     if (!isAllowedMediaUrl(download.url)) throw new Error('The output URL is not allowed.');
-    const response = await fetch(download.url);
+    const response = await fetch(download.url, { signal: AbortSignal.timeout(HTTP_REQUEST_TIMEOUT_MS) });
     if (!response.ok) throw new Error(`download failed (${response.status})`);
     if (Number(response.headers.get('content-length') ?? 0) > maxBytes) {
       await response.body?.cancel().catch(() => undefined);

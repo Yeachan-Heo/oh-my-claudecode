@@ -311,7 +311,8 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     });
     const spy = vi.spyOn(globalThis, 'fetch');
     try {
-      await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config: { falBaseUrl: falBase, models: { video: { fal: 'm' } } }, env: { FAL_KEY: 'k' } });
+      const config = readMediaConfig(configDirWith({ media: { falBaseUrl: falBase, models: { video: { fal: 'm' } } } }));
+      await ADAPTERS.fal.start({ kind: 'video', prompt: 'x', config, env: { FAL_KEY: 'k' } });
       expect(spy.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
       await saveDownload({ url: `${base}/clip.mp4` }, join(root, 'clip'), 1024);
       expect(spy.mock.calls[1]?.[1]?.signal).toBeInstanceOf(AbortSignal);
