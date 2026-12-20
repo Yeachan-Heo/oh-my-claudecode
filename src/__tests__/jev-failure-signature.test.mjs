@@ -167,6 +167,26 @@ describe('errorSeriesKey', () => {
     // Indentation and blank lines around command separators do not split a series.
     expect(exit('echo one\n  echo two')).toBe(exit('echo one\necho two'));
     expect(exit('echo one\n\necho two')).toBe(exit('echo one\necho two'));
+    // Terminal separator newlines (LF and CRLF) are not part of the command.
+    expect(exit('test -f /missing\n')).toBe(exit('test -f /missing'));
+    expect(exit('test -f /missing\r\n')).toBe(exit('test -f /missing'));
+    expect(exit('test -f /missing\n\n')).toBe(exit('test -f /missing'));
+  });
+
+  it('treats Bash backtick substitutions as their own shell context', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit('test -f "`pwd`"/missing')).toBe(exit('test -f "`pwd `"/missing'));
+    expect(exit('test -f `pwd`/missing')).toBe(exit('test -f `pwd `/missing'));
+    expect(exit('echo "`pwd`"')).toBe(exit('echo "`pwd `"'));
+  });
+
+  it('ignores shell comments when tracking quotes', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit("# the file doesn't exist\ntest -f /missing")).toBe(exit('test -f /missing'));
+    expect(exit("# the file doesn't exist\ntest -f /missing")).toBe(exit("# the file doesn't exist\ntest  -f /missing"));
+    expect(exit("test -f /missing # don't\n")).toBe(exit('test -f /missing'));
+    // A hash inside a word is not a comment.
+    expect(exit('echo foo#bar')).not.toBe(exit('echo foo'));
   });
 
   it('keeps heredoc bodies out of shell-whitespace normalization', () => {

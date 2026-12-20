@@ -103,6 +103,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         out += '$(';
         i++;
         stack.push({ quote: 'none', paren: true, depth: 0, start: out.length });
+      } else if (ch === '`' && escapeChar === '\\') {
+        out += ch;
+        stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
       } else {
         out += ch;
       }
@@ -112,6 +115,18 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       flushSpace();
       stack.push({ quote: ch === "'" ? 'single' : 'double', paren: false });
       out += ch;
+    } else if (ch === '`' && escapeChar === '\\') {
+      pendingSpace = false;
+      out += ch;
+      if (top.backtick) {
+        stack.pop();
+      } else {
+        stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
+      }
+    } else if (ch === '#' && escapeChar === '\\' && (i === 0 || /[\s;|&()<>]/.test(command[i - 1]))) {
+      pendingSpace = false; // a comment ends at the newline and has no effect on the command
+      const newline = command.indexOf('\n', i);
+      i = newline === -1 ? command.length : newline - 1;
     } else if (ch === '$' && command[i + 1] === '(') {
       flushSpace();
       out += '$(';
@@ -146,7 +161,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       out += ch;
     }
   }
-  return out;
+  const finalTop = stack[stack.length - 1];
+  return finalTop.quote === 'none' ? out.replace(/\n+$/, '') : out;
 };
 
 // The whole command with insignificant whitespace collapsed: `cd x && grep a` and `grep b`
