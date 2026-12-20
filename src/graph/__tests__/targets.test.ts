@@ -273,6 +273,38 @@ describe.skipIf(!POSIX)("graph execution targets", () => {
       expect(callsOf("docker")).toEqual([]);
       expect(existsSync(join(fx.runsRoot, RUN, "workspace"))).toBe(false);
     });
+
+    it("keeps a runs root inside the repo (default .omc/graph-runs) out of the dirty check", async () => {
+      const fx = fixture();
+      addGraphTarget(fx.registry, "box", { kind: "docker", image: "img:1" });
+      const runsRoot = join(fx.repo, ".omc", "graph-runs");
+      const prepareIn = (runId: string): ResolvedGraphTarget | undefined =>
+        prepareGraphTarget({
+          env: ENABLED,
+          targetName: "box",
+          runsRoot,
+          runId,
+          repoDir: fx.repo,
+          registryPath: fx.registry,
+        });
+      const runIn = (runId: string, resolved: ResolvedGraphTarget) =>
+        runGraph(commandDescriptor(runId, "echo hi"), {
+          runsRoot,
+          executors: [new CommandNodeExecutor(resolved)],
+          prompter: { prompt: async () => "approved" },
+        });
+
+      const first = prepareIn(RUN)!;
+      expect((await runIn(RUN, first)).terminal).toBe("succeeded");
+      expect(git(fx.repo, ["status", "--porcelain", "--untracked-files=normal"])).toContain("?? .omc/");
+
+      expect(prepareIn(RUN)!.workspace).toBe(first.workspace);
+      const second = prepareIn("run-second")!;
+      expect((await runIn("run-second", second)).terminal).toBe("succeeded");
+
+      writeFileSync(join(fx.repo, "hello.txt"), "edited\n");
+      expect(() => prepareIn("run-third")).toThrow(/uncommitted changes/);
+    });
   });
 
   describe("command nodes", () => {
