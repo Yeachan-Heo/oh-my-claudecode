@@ -59,12 +59,16 @@ describe('cleanupMissionState: session id matching', () => {
 
   beforeEach(() => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-session-end-mission-'));
+    // A non-git directory resolves its state under HOME: point HOME at tmpRoot so the file written below is the one read.
+    vi.stubEnv('HOME', tmpRoot);
+    vi.stubEnv('USERPROFILE', tmpRoot);
     fs.mkdirSync(path.join(tmpRoot, '.omc', 'state'), { recursive: true });
     missionFile = path.join(tmpRoot, '.omc', 'state', 'mission-state.json');
   });
 
   afterEach(() => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+    vi.unstubAllEnvs();
   });
 
   function missionIdsAfterCleanup(sessionId: string, ids: string[]): string[] {
