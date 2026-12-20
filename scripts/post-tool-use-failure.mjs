@@ -365,6 +365,20 @@ async function runAgentPool(data) {
 
 // A step past its cap can leave its handler holding timers or sockets, which would keep the process
 // alive until run.cjs kills it and drops its output. Once stdout is flushed, exit with the exit code.
+// A Bash tool failure reaches this hook for both a test command that ran and failed and a command that failed before
+// execution (for example a spawn EACCES). Only the former belongs to the test lifecycle.
+function isBashTestExecutionFailure(failure) {
+  const text = typeof failure === 'string' ? failure : failure && typeof failure === 'object' ? JSON.stringify(failure) : '';
+  if (!text.trim()) return false;
+  if (/\b(?:EACCES|EPERM|ENOENT|ENOEXEC|ENOTDIR|EISDIR|ETXTBSY)\b/i.test(text)
+    || /\b(?:command not found|permission denied|access denied|failed to spawn|cannot execute)\b/i.test(text)
+    || /^(?:Error: )?Exit code (?:126|127)\s*$/m.test(text)) return false;
+  return /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(text)
+    || /\bexit\s+(?:code|status)\s*[:=]?\s*[1-9]\d*\b/i.test(text)
+    || /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+failed\b/i.test(text)
+    || /^\s*(?:FAIL|FAILED)\b/m.test(text);
+}
+
 function exitAfterAgentPoolTimeout() {
   if (!agentPoolStepTimedOut) return;
   process.stdout.write('', () => process.exit(process.exitCode ?? 0));
@@ -437,7 +451,7 @@ async function main() {
     // TaskOutput result is recorded. A user interrupt is not a run.
     if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
-        const fields = toolName === 'Bash' ? tddFieldsOfBash(data.tool_input?.command, { failed: true }) : [];
+        const fields = toolName === 'Bash' && isBashTestExecutionFailure(error) ? tddFieldsOfBash(data.tool_input?.command, { failed: true }) : [];
         if (fields.length > 0) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           recordTddFields(writePath, fields);
@@ -448,7 +462,7 @@ async function main() {
           if (taskId && tddTaskOutputTerminal(status) && tddTaskOutputFailed(error, status)) {
             const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
             const taskFields = tddFieldsOfTaskOutput(writePath, taskId, { failed: true });
-            if (taskFields.length > 0) recordTddFields(writePath, taskFields);
+            if (taskFields.length > 0) recordTddFields(writePath, taskFields, { background: true });
           }
         }
       } catch { /* never breaks the hook */ }

@@ -282,12 +282,12 @@ export function recordTddBackgroundTest(path, taskId, command, outputPath = null
       const state = readTddState(path);
       const current = state[BACKGROUND_TESTS_FIELD];
       const tests = current && typeof current === 'object' && !Array.isArray(current) ? { ...current } : {};
-      // The latest test edit and test-run stamps at launch: a completion after a newer edit or run is stale.
+      // The test-edit stamp and foreground-run revision at launch: a foreground edit/run after launch makes the
+      // background result stale, while another background completion does not.
       tests[taskId] = {
         command,
         testRevision: isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null,
-        redRevision: isStamp(state.lastRedAt) ? state.lastRedAt : null,
-        greenRevision: isStamp(state.lastGreenAt) ? state.lastGreenAt : null,
+        foregroundRevision: foregroundRevisionOf(state),
         outputPath: typeof outputPath === 'string' && outputPath.trim() ? outputPath.trim() : null,
       };
       const keys = Object.keys(tests);
@@ -301,25 +301,26 @@ export function recordTddBackgroundTest(path, taskId, command, outputPath = null
   }
 }
 
+function foregroundRevisionOf(state) {
+  return Number.isSafeInteger(state.foregroundRevision) && state.foregroundRevision >= 0 ? state.foregroundRevision : 0;
+}
+
+const FOREGROUND_REVISION_FIELDS = new Set(['lastTestEditAt', 'lastRedAt', 'lastGreenAt']);
+
 function backgroundEntry(entry) {
-  if (typeof entry === 'string') return { command: entry, testRevision: null, redRevision: null, greenRevision: null, outputPath: null };
+  if (typeof entry === 'string') return { command: entry, testRevision: null, foregroundRevision: -1, outputPath: null };
   if (!entry || typeof entry !== 'object' || Array.isArray(entry) || typeof entry.command !== 'string') return null;
   return {
     command: entry.command,
     testRevision: isStamp(entry.testRevision) ? entry.testRevision : null,
-    redRevision: isStamp(entry.redRevision) ? entry.redRevision : null,
-    greenRevision: isStamp(entry.greenRevision) ? entry.greenRevision : null,
+    foregroundRevision: Number.isSafeInteger(entry.foregroundRevision) ? entry.foregroundRevision : -1,
     outputPath: typeof entry.outputPath === 'string' && entry.outputPath.trim() ? entry.outputPath.trim() : null,
   };
 }
 
 function backgroundEntryIsFresh(entry, state) {
   const currentTestRevision = isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null;
-  const currentRedRevision = isStamp(state.lastRedAt) ? state.lastRedAt : null;
-  const currentGreenRevision = isStamp(state.lastGreenAt) ? state.lastGreenAt : null;
-  return entry.testRevision === currentTestRevision
-    && entry.redRevision === currentRedRevision
-    && entry.greenRevision === currentGreenRevision;
+  return entry.testRevision === currentTestRevision && entry.foregroundRevision === foregroundRevisionOf(state);
 }
 
 /** The state fields of a terminal TaskOutput call for a mapped background test, and consumes the mapping. */
@@ -398,7 +399,7 @@ export function readTddState(path) {
 }
 
 /** Sets `fields` to one new stamp under the state lock. Returns true when the write happened. Never throws. */
-export function recordTddFields(path, fields) {
+export function recordTddFields(path, fields, { background = false } = {}) {
   if (fields.length === 0) return false;
   try {
     mkdirSync(dirname(path), { recursive: true });
@@ -407,6 +408,9 @@ export function recordTddFields(path, fields) {
       const floor = Math.max(0, ...TDD_FIELDS.map((key) => (isStamp(state[key]) ? state[key] : 0)));
       const stamp = Math.max(Date.now(), floor + 1);
       for (const key of fields) state[key] = stamp;
+      if (!background && fields.some((key) => FOREGROUND_REVISION_FIELDS.has(key))) {
+        state.foregroundRevision = foregroundRevisionOf(state) + 1;
+      }
       atomicWriteFileSync(path, JSON.stringify(state, null, 2));
     });
     return locked.acquired === true;

@@ -1548,6 +1548,7 @@ async function main() {
         const isTaskOutputTool = /^taskoutput$/i.test(toolName);
         const isReadTool = /^read$/i.test(toolName);
         let fields = [];
+        let backgroundFields = [];
         let backgroundLaunch = null;
         let backgroundResult = null;
         let backgroundRead = null;
@@ -1583,9 +1584,10 @@ async function main() {
         if (fields.length > 0 || backgroundLaunch || backgroundResult || backgroundRead) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command, backgroundLaunch.outputPath);
-          if (backgroundResult) fields = tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
-          if (backgroundRead) fields = tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory });
+          if (backgroundResult) backgroundFields = tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
+          if (backgroundRead) backgroundFields = tddFieldsOfBackgroundRead(writePath, backgroundRead.filePath, { failed: backgroundRead.failed, cwd: directory });
           if (fields.length > 0) recordTddFields(writePath, fields);
+          if (backgroundFields.length > 0) recordTddFields(writePath, backgroundFields, { background: true });
         }
       } catch { /* never breaks the hook */ }
     }

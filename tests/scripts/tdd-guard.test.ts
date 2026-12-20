@@ -389,6 +389,40 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the red run is newer than the test edit').toBe(false);
   });
 
+  it('preserves completion ordering across overlapping background runs: red then green', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-overlap-fail', STRICT);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-overlap-pass', STRICT);
+    READ_BACKGROUND_OUTPUT('bg-overlap-fail', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the first failed background run records red').toBe(false);
+    READ_BACKGROUND_OUTPUT('bg-overlap-pass', PASS, STRICT);
+    expect(preEditSource().denied, 'the later passing background run supersedes red').toBe(true);
+  });
+
+  it('preserves completion ordering across overlapping background runs: green then red', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-overlap-pass-first', STRICT);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-overlap-fail-second', STRICT);
+    READ_BACKGROUND_OUTPUT('bg-overlap-pass-first', PASS, STRICT);
+    expect(preEditSource().denied, 'the first passing background run records green').toBe(true);
+    READ_BACKGROUND_OUTPUT('bg-overlap-fail-second', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the later failed background run supersedes green').toBe(false);
+  });
+
+  it('does not record red for a Bash test command that failed before execution', () => {
+    editTest();
+    runHook('post-tool-use-failure.mjs', {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: 'npm test' },
+      error: 'Error: EACCES: permission denied, spawn npm',
+      is_interrupt: false,
+    }, STRICT);
+    expect(preEditSource().denied, 'a spawn failure is not a test run').toBe(true);
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preEditSource().denied, 'an actual Exit code 1 failure still records red').toBe(false);
+  });
+
   it('rejects a background failure superseded by a newer green run', () => {
     editTest();
     START_BACKGROUND_BASH('npx vitest run', 'bg-superseded', STRICT);
