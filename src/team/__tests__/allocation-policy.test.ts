@@ -133,6 +133,19 @@ describe('allocation-policy', () => {
         const results = allocateTasksToWorkers(tasks, workers);
         expect(results[0].workerName).toBe('w2');
       });
+
+      it('breaks an exact score tie in favour of the role match', () => {
+        // Both workers score exactly -0.2 in decimal arithmetic:
+        // w1 = 1.0 - 6 * 0.2, w2 = 0.0 - 1 * 0.2.
+        const tasks = [makeTask('t1', 'executor')];
+        const workers = [
+          makeWorker('w1', 'executor', 6),
+          makeWorker('w2', 'test-engineer', 1),
+        ];
+
+        const results = allocateTasksToWorkers(tasks, workers);
+        expect(results[0].workerName).toBe('w1');
+      });
     });
 
     it('includes reason string in all results', () => {
