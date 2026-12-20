@@ -157,6 +157,7 @@ const stripCode = (text) => {
   const active = [];
   const breakBlock = () => { if (active.length && active[active.length - 1] != '') active.push(''); };
   const defRe = /^ {0,3}\[(?!\s*\])(?:\\.|[^[\]\\])+\]: *(?:<[^>\n]*>|[^<\s][^\s]*)(?: +(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\)))? *$/;
+  const fenceSource = (line) => line.replace(/^(?: {0,3}(?:>|[*+-]|\d{1,9}[.)])[ \t]?)+/, '');
   let inParagraph = false;
   let inIndented = false;
   let fence = null;
@@ -197,6 +198,8 @@ const stripCode = (text) => {
         at += 2;
         continue;
       }
+      if (line.startsWith('<!-->', at)) { at += 5; continue; }
+      if (line.startsWith('<!--->', at)) { at += 6; continue; }
       if (line.startsWith('<!--', at)) {
         comment = true;
         at += 4;
@@ -215,14 +218,17 @@ const stripCode = (text) => {
     }
     return out;
   };
-  for (const line of lines) {
+  for (let line of lines) {
     if (rawTag) {
       if (new RegExp(`</${rawTag}\\s*>`, 'i').test(line)) rawTag = null;
       continue;
     }
     if (rawUntil) {
-      if (rawUntil.test(line)) rawUntil = null;
-      continue;
+      const end = rawUntil.exec(line);
+      if (!end) continue;
+      rawUntil = null;
+      line = line.slice(end.index + end[0].length);
+      if (!line) continue;
     }
     if (rawBlock) {
       if (/^[ \t]*$/.test(line)) rawBlock = false;
@@ -258,31 +264,35 @@ const stripCode = (text) => {
       const pi = !inParagraph && line.match(/^ {0,3}<\?/);
       if (pi) {
         inParagraph = false;
-        rawUntil = /\?>/;
-        if (/\?>/.test(line.slice(pi[0].length))) rawUntil = null;
         breakBlock();
-        continue;
+        const end = line.indexOf('?>', pi[0].length);
+        if (end < 0) { rawUntil = /\?>/; continue; }
+        line = line.slice(end + 2);
+        if (!line) continue;
       }
       const cdata = !inParagraph && line.match(/^ {0,3}<!\[CDATA\[/);
       if (cdata) {
         inParagraph = false;
-        rawUntil = /\]\]>/;
-        if (/\]\]>/.test(line.slice(cdata[0].length))) rawUntil = null;
         breakBlock();
-        continue;
+        const end = line.indexOf(']]>', cdata[0].length);
+        if (end < 0) { rawUntil = /\]\]>/; continue; }
+        line = line.slice(end + 3);
+        if (!line) continue;
       }
       const decl = !inParagraph && line.match(/^ {0,3}<![A-Z]/);
       if (decl) {
         inParagraph = false;
-        rawUntil = />/;
-        if (/>/.test(line.slice(decl[0].length))) rawUntil = null;
         breakBlock();
-        continue;
+        const end = line.indexOf('>', decl[0].length);
+        if (end < 0) { rawUntil = />/; continue; }
+        line = line.slice(end + 1);
+        if (!line) continue;
       }
       if (/^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line)) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
       if (!inParagraph && (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line))) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
-      const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
-      if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { inParagraph = false; fence = open[1]; breakBlock(); continue; }
+      const fenceLine = fenceSource(line);
+      const open = fenceLine.match(/^ {0,3}(`{3,}|~{3,})/);
+      if (open && (open[1][0] != '`' || !fenceLine.slice(open[0].length).includes('`'))) { inParagraph = false; fence = open[1]; breakBlock(); continue; }
     }
     const stripped = withoutComments(line);
     const blank = /^[ \t]*$/.test(stripped);
@@ -339,7 +349,7 @@ const stripCode = (text) => {
   const flushBlock = () => { if (block.length) { blocks.push(block.join('\n')); block = []; } };
   for (const line of active) {
     if (/^[ \t]*$/.test(line)) { flushBlock(); continue; }
-    if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line)) {
+    if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|=+) *$/.test(line)) {
       flushBlock();
       blocks.push(line);
       continue;

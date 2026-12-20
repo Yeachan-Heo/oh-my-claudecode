@@ -715,6 +715,20 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // Inline-code scanning resets at heading boundaries, so unrelated backticks cannot pair across blocks.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'paragraph `\n# Heading\n**Rules** @omc.md\n# Another ` heading\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // Thematic breaks and Setext underlines also split inline-code scanning.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), 'paragraph `\n***\n**Rules** @omc.md\n***\n` end\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A fence inside a list item is still a fence and its blank line cannot activate a comment opener.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- ```\n  code\n\n  <!--\n  ```\n\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // Prose after a raw-HTML terminator on the same line remains live.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<?xml\n?> **Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // Abruptly closed HTML comments do not hide later content.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-->\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!--->\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // An email address is not an import candidate when another paragraph only warns about inline markup.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'me@example.com\n\nExample: `cat @notes.md`.\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
