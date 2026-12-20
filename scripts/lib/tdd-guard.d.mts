@@ -7,6 +7,7 @@ export interface TddGuardDefaultFile {
 }
 
 /**
- * Writes the default rules.json and instructions.md under <project>/.omc/tdd-guard. A file that exists is kept as it is.
+ * Writes the default rules.json and instructions.md under <omcRoot>/tdd-guard, where omcRoot is the resolved state root of the project
+ * (resolveOmcStateRoot in scripts/lib/state-root.mjs, getOmcRoot in src/lib/worktree-paths.ts). A file that exists is kept as it is.
  */
-export function writeTddGuardDefaults(projectDir: string): TddGuardDefaultFile[];
+export function writeTddGuardDefaults(omcRoot: string): TddGuardDefaultFile[];

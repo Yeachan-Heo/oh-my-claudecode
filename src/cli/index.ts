@@ -1344,7 +1344,7 @@ tmpCmd
   });
 
 /**
- * TDD guard command: writes the defaults of its rules and instructions files under .omc/tdd-guard
+ * TDD guard command: writes the defaults of its rules and instructions files under the state root of the project (tdd-guard/)
  */
 const tddGuardCmd = program
   .command('tdd-guard')
@@ -1352,7 +1352,7 @@ const tddGuardCmd = program
 
 tddGuardCmd
   .command('init')
-  .description('Write the default rules.json and instructions.md under .omc/tdd-guard (existing files are kept)')
+  .description('Write the default rules.json and instructions.md under the state root tdd-guard/ (existing files are kept)')
   .addHelpText('after', `
 Examples:
   $ omc tdd-guard init

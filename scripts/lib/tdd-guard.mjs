@@ -117,18 +117,31 @@ export function absoluteWriteTargets(toolName, data, cwd) {
   return paths;
 }
 
+// True when `path` is `dir` or lies under it.
+const within = (path, dir) => {
+  const rel = relative(dir, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
+};
+
 /**
- * True for a path the hooks and omc tdd-guard alone change: a tdd-guard*.json file in the session state directory, or any file under
- * <project>/.omc/tdd-guard. `stateDir` is the directory of the session state file (absolute).
+ * True for a path the hooks and omc tdd-guard alone change, and for a path that would remove or move one of them: the rules directory
+ * <omcRoot>/tdd-guard and its files, every tdd-guard*.json under the state directory <omcRoot>/state (the session file and the legacy
+ * file), the session directories <omcRoot>/state/sessions and <omcRoot>/state/sessions/<id>, and every directory above these (the state
+ * root itself, the project above it). `omcRoot` is the resolved state root of the project (resolveOmcStateRoot), not the hook's directory.
  */
-export function isTddStatePath(absolutePath, { stateDir, projectDir }) {
-  if (typeof stateDir === 'string' && dirname(absolutePath) === stateDir && /^tdd-guard.*\.json$/.test(basename(absolutePath))) return true;
-  const rel = relative(join(projectDir, '.omc', 'tdd-guard'), absolutePath);
-  return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+export function isTddStatePath(absolutePath, { omcRoot }) {
+  const rulesDir = join(omcRoot, 'tdd-guard');
+  const stateDir = join(omcRoot, 'state');
+  const sessionsDir = join(stateDir, 'sessions');
+  return within(absolutePath, rulesDir)
+    || within(rulesDir, absolutePath)
+    || within(stateDir, absolutePath)
+    || (within(absolutePath, stateDir) && /^tdd-guard.*\.json$/.test(basename(absolutePath)))
+    || (within(absolutePath, sessionsDir) && relative(sessionsDir, absolutePath).split(sep).length <= 1);
 }
 
-// The rules of the guard: <project>/.omc/tdd-guard/rules.json, read by every decision. A field the file has replaces the default field of
-// the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
+// The rules of the guard: <omcRoot>/tdd-guard/rules.json (omcRoot: the resolved state root of the project), read by every decision. A field
+// the file has replaces the default field of the same name. testPaths, ignore: globs over the path relative to the project ('/' separated; `*` is one segment, `**` any number).
 // sourceExt: the extensions of the guarded source files.
 export const DEFAULT_TDD_RULES = Object.freeze({
   testPaths: ['**/*.test.*', '**/*.spec.*', '**/*_test.go', '**/test_*.py', '**/*_test.py', '**/test/**', '**/tests/**', '**/__tests__/**', '**/spec/**', '**/e2e/**', '**/__mocks__/**', '**/fixtures/**'],
@@ -152,8 +165,8 @@ function globToRegExp(glob) {
 }
 
 /** The rules of the project: the defaults with the fields of rules.json, and the reason when the file is not usable (defaults then). */
-export function readTddRules(projectDir) {
-  const path = join(projectDir, '.omc', 'tdd-guard', 'rules.json');
+export function readTddRules(omcRoot) {
+  const path = join(omcRoot, 'tdd-guard', 'rules.json');
   let text;
   try {
     text = readFileSync(path, 'utf8');
@@ -214,6 +227,15 @@ export function tddWriteRefusal(mode, state) {
 export function tddFieldsOfWrite(data, cwd, rules = DEFAULT_TDD_RULES) {
   const rel = relativeWritePath(data, cwd);
   return rel !== null && isTestPath(rel, rules) ? ['lastTestEditAt'] : [];
+}
+
+/**
+ * The state fields that a Bash command sets as a test edit: `lastTestEditAt` when one of its write targets is a test file, as a Write of
+ * that file sets it. The exit code is not read: a command that writes a test file and then fails (the test run in the same command) has
+ * still written it, and the refusal of the next source write would otherwise name a test that the model did write.
+ */
+export function tddFieldsOfBashWrite(command, cwd, rules = DEFAULT_TDD_RULES) {
+  return bashWriteRels(command, cwd).some((rel) => isTestPath(rel, rules)) ? ['lastTestEditAt'] : [];
 }
 
 const TEST_RUNNERS = new Set(['vitest', 'jest', 'pytest', 'phpunit', 'rspec']);
@@ -302,10 +324,10 @@ export const DEFAULT_TDD_INSTRUCTIONS = [
   '3. It adds more than one new test at once.',
 ].join('\n') + '\n';
 
-/** The rules of the model check from <project>/.omc/tdd-guard/instructions.md, or null when the file is absent or empty. */
-export function readTddInstructions(projectDir) {
+/** The rules of the model check from <omcRoot>/tdd-guard/instructions.md, or null when the file is absent or empty. */
+export function readTddInstructions(omcRoot) {
   try {
-    const text = readFileSync(join(projectDir, '.omc', 'tdd-guard', 'instructions.md'), 'utf8').trim();
+    const text = readFileSync(join(omcRoot, 'tdd-guard', 'instructions.md'), 'utf8').trim();
     return text === '' ? null : text;
   } catch {
     return null;
@@ -313,11 +335,11 @@ export function readTddInstructions(projectDir) {
 }
 
 /**
- * Writes the default rules.json and instructions.md under <project>/.omc/tdd-guard (`omc tdd-guard init`). A file that exists is
- * kept as it is. Returns one entry per file: { path, created }.
+ * Writes the default rules.json and instructions.md under <omcRoot>/tdd-guard (`omc tdd-guard init`). A file that exists is kept as it
+ * is. Returns one entry per file: { path, created }.
  */
-export function writeTddGuardDefaults(projectDir) {
-  const dir = join(projectDir, '.omc', 'tdd-guard');
+export function writeTddGuardDefaults(omcRoot) {
+  const dir = join(omcRoot, 'tdd-guard');
   mkdirSync(dir, { recursive: true });
   const files = [
     ['rules.json', `${JSON.stringify(DEFAULT_TDD_RULES, null, 2)}\n`],

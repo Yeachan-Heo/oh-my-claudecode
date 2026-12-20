@@ -3,7 +3,7 @@
  * through the production entries `node scripts/run.cjs scripts/<hook>` with the payload on stdin, in a sandbox HOME and a project
  * directory `ws` (a git repository, so its state root is <ws>/.omc).
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -179,6 +179,31 @@ describe('omc tdd-guard init', () => {
     expect(readFileSync(instructionsPath, 'utf8'), 'the existing instructions.md is kept').toBe('my own rules\n');
     const created = readdirSync(join(ws, '.omc', 'tdd-guard'));
     expect(created.sort()).toEqual(['instructions.md', 'rules.json']);
+  });
+
+  it('the registered command `omc tdd-guard init` writes the defaults under the project it runs in', async () => {
+    // The program is built, not parsed: the test runs the subcommand the way the CLI does, in the project directory ws.
+    const previous = process.env.OMC_CLI_SKIP_PARSE;
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    try {
+      const { buildProgram } = await import('../../src/cli/index.js');
+      const cwd = vi.spyOn(process, 'cwd').mockReturnValue(ws);
+      const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      try {
+        await buildProgram().parseAsync(['node', 'omc', 'tdd-guard', 'init'], { from: 'user' });
+        expect(exit).toHaveBeenCalledWith(0);
+        expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'rules.json'), 'utf8')).toContain('"testPaths"');
+        expect(readFileSync(join(ws, '.omc', 'tdd-guard', 'instructions.md'), 'utf8')).toContain('1. It implements');
+      } finally {
+        cwd.mockRestore();
+        exit.mockRestore();
+        log.mockRestore();
+      }
+    } finally {
+      if (previous === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
+      else process.env.OMC_CLI_SKIP_PARSE = previous;
+    }
   });
 
   it('the files the command writes are read by the hook with no decision-log row', async () => {
