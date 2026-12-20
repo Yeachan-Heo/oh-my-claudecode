@@ -493,9 +493,12 @@ describe("reply-listener", () => {
 
       // Confirmation/feedback code is inside "if (success)" blocks
       // The else blocks only increment error counters
-      const successBlocks = source.match(/if \(success\) \{[\s\S]*?messagesInjected/g);
+      // The brace limit stops a match at the first closing brace, so the injectReply log branch is not joined to the ingress counter
+      const successBlocks = source.match(/if \(success\) \{[^}]*?messagesInjected/g);
       expect(successBlocks).not.toBeNull();
-      expect(successBlocks!.length).toBe(4); // one for Discord, one for Telegram, one for Slack inline, one for processSlackSocketMessage
+      // one for Discord, one for Telegram, one for Slack inline, one for processSlackSocketMessage, and one for a
+      // routed chat message, which gets no confirmation message (see deliverRoutedMessages)
+      expect(successBlocks!.length).toBe(5);
     });
   });
 

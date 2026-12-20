@@ -24,6 +24,7 @@ import { SESSION_OWNER_PROBE_MS, claimSession, ownershipMode, resolveHostPid } f
 import { loadContextText, loadEnvelope } from './lib/context-text-loader.mjs';
 import { isTruthyProviderFlag } from './lib/provider-env-helpers.mjs';
 import { resolveInnerTimeoutMs } from './lib/hook-timeout.cjs';
+import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 import {
   markStarReminderShown,
   readStarReminderState,
@@ -32,7 +33,6 @@ import {
   STAR_REMINDER_MESSAGE,
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
-import { autoMemoryDir, projectMemoryRootOf, readSummary } from './lib/auto-memory-store.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';

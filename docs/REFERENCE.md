@@ -16,7 +16,7 @@ The plugin ships agents, skills, command files, and one configured MCP server. A
 - [Legacy MCP Team Runtime Tools (Deprecated)](#legacy-mcp-team-runtime-tools-deprecated-opt-in-only)
 - [Agents (19 Total)](#agents-19-total)
 - [Goal Workflow UX: `/goal`, Ralph, Team, Ultragoal](#goal-workflow-ux-goal-ralph-team-ultragoal)
-|- [Skills (102 Total)](#skills-102-total)
+|- [Skills (103 Total)](#skills-103-total)
 - [Slash Commands](#slash-commands)
 - [Shipyard Methodology](./shipyard.md) — governed delivery & shared harness map
 - [Claude Code `/goal` Adapter Design](#claude-code-goal-adapter-design)
@@ -523,6 +523,24 @@ Tag behavior:
 - Discord: supports `@here`, `@everyone`, numeric user IDs (`<@id>`), and role tags (`role:<id>` -> `<@&id>`)
 - `file` callbacks ignore tag options
 
+### Channel sources (`omc channel`)
+
+`omc channel launch` starts Claude Code with the `omc-channel` MCP server, which pushes events from channel sources into the session. It needs `OMC_CHANNEL=1` and an interactive session (Claude Code channels are a research preview; the organization must also allow them with `channelsEnabled`). The server is kept out of the shared MCP registry, so ordinary sessions do not run its sources.
+
+```bash
+OMC_CHANNEL=1 omc channel launch --sources inbox,email -- --model sonnet
+OMC_CHANNEL=1 omc channel print-config --sources inbox
+```
+
+Variables read by the server process:
+
+| Variable                      | Default | Description |
+| ----------------------------- | ------- | ----------- |
+| `OMC_CHANNEL_SOURCES`         | empty   | Comma-separated source names to start. With the default no source runs. `omc channel launch` sets it from `--sources` (default `inbox`, the AI comments that `omc watch comments --sink channel` writes). |
+| `OMC_CHANNEL_ALLOWED_SENDERS` | empty   | Comma-separated `<source>:<sender>` entries. An event with a sender reaches the session only when its entry is listed exactly; a bare sender name matches nothing. An event without a sender passes only from a trusted source. |
+
+A durable source keeps each event in `state/channel/<source>/pending.jsonl` until the model calls `channel_ack` with the event's `event_id`. Unacknowledged events are sent again on the next start with `redelivery` set to their count, up to three times, then they move to `dead.jsonl`. A singleton source runs in one session at a time; its lease is `state/channel/<source>.lease` and it is taken over when the holder's process is gone or the lease is not refreshed for 30 seconds. `state/` is the project's OMC state root. Channel content reaches the session framed as untrusted data.
+
 ---
 
 ## Runtime storage and goal artifacts
@@ -733,47 +751,6 @@ omc session friction report --project all --json
 - Highlights context-bloat and operator-friction indicators such as high estimated context usage, large JSONL entries, tool error rates, long idle gaps, failed agents, and hook noise
 - Supports `--limit`, `--session`, `--since`, `--project`, and `--json`
 
-### `omc session import`
-
-```bash
-omc session import <file> [--provider codex|claude|claude-ai] [--conversation <id>] [--next-session]
-omc session import --discover codex|claude
-```
-
-- Turns a Codex rollout, a Claude Code transcript or a claude.ai export into a redacted, bounded context document and prints `Document: <path>`. Read the document in ranges.
-- `--discover` lists the sessions of the current directory. Codex sessions match by session cwd. Claude transcripts come from this directory's own project directory only, not from the main repository or the worktree parent.
-- `--next-session` queues the document. The next fresh session start (a startup: resume, clear and compact do not show it; not a subagent, a team worker or a headless `claude -p` run) adds one line that points to it. The queue entry expires after 24 hours and is then removed without a message. With `--json` the one object carries `queued: true` instead of a line after it. Only the plugin's session-start hook reads the queue, and only in a directory with an OMC workspace; the standalone hook template installed by `omc install` does not read it. A pointer longer than 300 bytes is refused: the command exits 1 with a message, writes no queue marker, and the document is still written. The hook shows the pointer only when the document is still the file that was queued (same sha256, not a symlink).
-- A directory, or a file that cannot be read, exits 1 with a one-line message. With `--json` the message goes to stderr and stdout stays empty, as for every other import error.
-- A conversation longer than 5000 messages keeps its last 5000 messages.
-- Secrets are masked as `***`. The masking is the wide profile of the compaction masking (`maskSecrets`), so an identifier of 32 or more letters and digits in the conversation text (a UUID, a 32-character hash) is masked too. The session id in the provenance and the document name is kept as the source wrote it.
-
-### `omc aside`
-
-```bash
-omc aside [exec] <prompt>
-omc aside account|mcp|repl [args]
-```
-
-- A thin wrapper around the external Aside CLI, which must already be installed (`~/.local/bin/aside`, the macOS app path, or `PATH`). OMC does not download or install it.
-- `exec` (and a bare prompt) stops after 570 seconds: SIGTERM, then SIGKILL after 5 seconds, exit code 124.
-- `disableExternalLLM` refuses `exec`, prompts, `repl` and `mcp`.
-- `account`, `mcp`, `repl` and `help` are subcommands only when the words after them are flags or none. Other words make the whole argv a prompt (`omc aside help me refactor` is a prompt). For an argv that starts with one of those words, use `omc aside exec <args>`.
-
-### `omc capture-terminal`
-
-```bash
-omc capture-terminal --pane %3 --out evidence/run-1
-omc capture-terminal --from-file run.ans --cols 100 --rows 30 --out evidence/run-2
-```
-
-- Saves a terminal pane as review evidence: `terminal.txt` (plain text), `terminal-ansi.txt` (ANSI SGR kept), `terminal.html` (styles rendered for a browser), and `metadata.json` (`cols`, `rows`, `capturedAt`, `command`, `source`, `ansi`)
-- When masking changes the captured text, `terminal-ansi.txt` and `terminal.html` are written without colour and `ansi` is `false`, even for colour that is not part of a secret. The plain text file is the evidence in that case.
-- Masking runs per line. Only the line breaks tmux made are joined (`-J`); text the application wrapped itself (a line break and indentation the program writes, as a TUI does) is not joined, so a secret the program breaks across lines can leave its tail visible in all four files.
-- `--pane` takes a tmux pane (`%N`), a cmux surface, or a herdr pane (`wN:pM`); tmux gives true ANSI, cmux and herdr give plain text and `ansi: false`
-- `--from-file` reads ANSI text saved earlier; `--cols` and `--rows` record its size (default 80x24) and apply only to `--from-file`
-- Secrets in the captured text are masked by the same rules as the compaction masking (`maskSecrets`) in every file; `--no-mask` writes the text as captured
-- Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane` or `--from-file`)
-
 ### `omc memory directives`
 
 ```bash
@@ -815,6 +792,68 @@ With `OMC_AUTO_MEMORY=1`, a rebuild reads the earlier sessions of this project t
 - The store is `<omc state root>/auto-memory/<name>-<hash>/`, one directory per project directory (the hash is of its real path). Each store keeps the extracts (`raw/`), the registry of the sessions read (`jobs.json`), the summary (`memory_summary.md`) and the index (`MEMORY.md`).
 - The summary and the drafts are heuristic. Check them against the repository before relying on them.
 
+### `omc session import`
+
+```bash
+omc session import <file> [--provider codex|claude|claude-ai] [--conversation <id>] [--next-session]
+omc session import --discover codex|claude
+```
+
+- Turns a Codex rollout, a Claude Code transcript or a claude.ai export into a redacted, bounded context document and prints `Document: <path>`. Read the document in ranges.
+- `--discover` lists the sessions of the current directory. Codex sessions match by session cwd. Claude transcripts come from this directory's own project directory only, not from the main repository or the worktree parent.
+- `--next-session` queues the document. The next fresh session start (a startup: resume, clear and compact do not show it; not a subagent, a team worker or a headless `claude -p` run) adds one line that points to it. The queue entry expires after 24 hours and is then removed without a message. With `--json` the one object carries `queued: true` instead of a line after it. Only the plugin's session-start hook reads the queue, and only in a directory with an OMC workspace; the standalone hook template installed by `omc install` does not read it. A pointer longer than 300 bytes is refused: the command exits 1 with a message, writes no queue marker, and the document is still written. The hook shows the pointer only when the document is still the file that was queued (same sha256, not a symlink).
+- A directory, or a file that cannot be read, exits 1 with a one-line message. With `--json` the message goes to stderr and stdout stays empty, as for every other import error.
+- A conversation longer than 5000 messages keeps its last 5000 messages.
+- Secrets are masked as `***`. The masking is the wide profile of the compaction masking (`maskSecrets`), so an identifier of 32 or more letters and digits in the conversation text (a UUID, a 32-character hash) is masked too. The session id in the provenance and the document name is kept as the source wrote it.
+
+### `omc aside`
+
+```bash
+omc aside [exec] <prompt>
+omc aside account|mcp|repl [args]
+```
+
+- A thin wrapper around the external Aside CLI, which must already be installed (`~/.local/bin/aside`, the macOS app path, or `PATH`). OMC does not download or install it.
+- `exec` (and a bare prompt) stops after 570 seconds: SIGTERM, then SIGKILL after 5 seconds, exit code 124.
+- `disableExternalLLM` refuses `exec`, prompts, `repl` and `mcp`.
+- `account`, `mcp`, `repl` and `help` are subcommands only when the words after them are flags or none. Other words make the whole argv a prompt (`omc aside help me refactor` is a prompt). For an argv that starts with one of those words, use `omc aside exec <args>`.
+
+### `omc capture-terminal`
+
+```bash
+omc capture-terminal --pane %3 --out evidence/run-1
+omc capture-terminal --from-file run.ans --cols 100 --rows 30 --out evidence/run-2
+```
+
+- Saves a terminal pane as review evidence: `terminal.txt` (plain text), `terminal-ansi.txt` (ANSI SGR kept), `terminal.html` (styles rendered for a browser), and `metadata.json` (`cols`, `rows`, `capturedAt`, `command`, `source`, `ansi`)
+- When masking changes the captured text, `terminal-ansi.txt` and `terminal.html` are written without colour and `ansi` is `false`, even for colour that is not part of a secret. The plain text file is the evidence in that case.
+- Masking runs per line. Only the line breaks tmux made are joined (`-J`); text the application wrapped itself (a line break and indentation the program writes, as a TUI does) is not joined, so a secret the program breaks across lines can leave its tail visible in all four files.
+- `--pane` takes a tmux pane (`%N`), a cmux surface, or a herdr pane (`wN:pM`); tmux gives true ANSI, cmux and herdr give plain text and `ansi: false`
+- `--from-file` reads ANSI text saved earlier; `--cols` and `--rows` record its size (default 80x24) and apply only to `--from-file`
+- Secrets in the captured text are masked by the same rules as the compaction masking (`maskSecrets`) in every file; `--no-mask` writes the text as captured
+- Exit codes: 0 written, 1 capture or write failed, 2 usage error (give exactly one of `--pane` or `--from-file`)
+
+### `omc session archive | archived | restore | open | prune`
+
+```bash
+omc session archive --older-than 23d
+omc session archive <id> --move
+omc session archived --json
+omc session restore <id>
+omc session open <id>
+omc session prune --keep-days 90 --max-entries 500 --dry-run
+omc session search needle --include-archived
+```
+
+- Claude Code deletes transcripts after `cleanupPeriodDays` (default 30) without a message. `archive` keeps a gzip copy with metadata under the OMC state directory (`session-archive/<project>/`); the original stays unless `--move` is given
+- `archive` takes session ids, `--older-than <duration>` (`m`, `h`, `d`, `w`), or `--all-closed` (transcripts idle for at least one hour)
+- `archived` lists the archive newest first; `--query` filters by id, project, or first prompt
+- `restore` checks the SHA-256 of the archive before it writes anything, puts the original bytes back, and refuses to overwrite without `--force`; a mismatch exits with code 2
+- `open` unpacks a verified copy outside the Claude projects directory and prints the `claude --resume <path>` command
+- `prune` removes archives older than `--keep-days` and those beyond the newest `--max-entries`; it deletes only with `--yes` and previews with `--dry-run`
+- `search --include-archived` also searches the archive
+- Opt-in SessionStart hook: `OMC_SESSION_ARCHIVE=1` archives transcripts older than `cleanupPeriodDays` minus 7 days; it never changes or removes the originals
+
 ### `omc checkpoint`
 
 Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": the full working tree (tracked, modified, and untracked non-ignored files) is captured into `refs/omc/checkpoints/` without touching HEAD, the index, or the worktree.
@@ -822,13 +861,54 @@ Workspace snapshot/rollback for autonomous runs, built on git "shadow commits": 
 ```bash
 omc checkpoint create --label "before ralph run"
 omc checkpoint list
-omc checkpoint rollback <id> --force
+omc checkpoint diff <id>
+omc checkpoint rollback <id> --path src/app.ts
+omc checkpoint rollback --turn 3 --force
+omc checkpoint prune
 ```
 
 - `create` never touches HEAD or the working tree; restore points appear only under `refs/omc/checkpoints/`
+- `diff` lists the paths that differ between a checkpoint and the working tree
 - `rollback` restores the worktree and index and removes files created after the snapshot (`git clean -fd` keeps ignored paths such as `node_modules`)
-- `rollback` refuses to discard uncommitted changes unless `--force` is passed
-- Requires a git repository; no external storage is involved
+- `rollback --path <p>` restores only the given paths and keeps the rest of the working tree
+- `rollback --turn <n>` uses the first automatic checkpoint of turn `n`
+- `rollback` refuses to discard uncommitted changes unless `--force` is passed (whole-tree rollback); every rollback first writes a `pre-rollback <id>` checkpoint
+- Requires a git repository for `create`; no external storage is involved
+
+#### Automatic checkpoints (`OMC_AUTO_CHECKPOINT=1`, default off)
+
+With `OMC_AUTO_CHECKPOINT=1`, the UserPromptSubmit and PreToolUse hooks take one checkpoint per turn and agent (label `auto t<turn> <agent>: <prompt>`) before the first `Write`, `Edit`, `MultiEdit`, `NotebookEdit` or `Bash` call. Subagent calls are covered too. The first checkpoint of a turn writes no new ref when the tree is unchanged since the previous checkpoint; later agents of the same turn always get their own. A snapshot takes at most 8 seconds; a failed snapshot never blocks the tool.
+
+- `OMC_AUTO_CHECKPOINT_KEEP` (default `50`): newest automatic checkpoints kept; older ones are pruned after each snapshot. Other labels are never pruned automatically.
+- `OMC_AUTO_CHECKPOINT_DAYS` (default `7`): automatic checkpoints older than this many days are pruned.
+- Outside a git repository, automatic checkpoints go to a shadow git directory under the OMC state root (`<OMC_HOME>/state/checkpoints/<project>.git`); the directory itself gets no `.git`.
+- The `.omc/` state directory is never part of a snapshot and never removed by a rollback.
+
+#### Turn commits and `omc undo` (`OMC_AUTO_COMMIT=1`, default off)
+
+With `OMC_AUTO_COMMIT=1`, the first write of a turn saves the user's own dirty tracked files in a commit `chore(omc): save uncommitted changes`. At Stop (`scripts/auto-commit.mjs`) the files the turn changed are committed as `chore(omc): <prompt>` with `OMC-Session:` and `OMC-Turn:` trailers. Git hooks run on these commits. A refused commit leaves the files dirty and shows one notice per session.
+
+- `OMC_AUTO_COMMIT_DIRTY=off`: the user's dirty files are not saved apart; they stay out of the turn commit unless the turn changes them.
+- `omc undo [--yes]` removes the HEAD turn commit after a `pre-undo` checkpoint. It refuses a commit without the `OMC-Session:` trailer, a commit already in a remote branch, and a commit whose files have uncommitted changes. Without `--yes` it only shows the commit.
+
+### `omc finalize`
+
+Completion gate with receipts. The commands work without any switch; the Stop-hook gate and the ultragoal final-checkpoint check run only with `OMC_FINALIZE=1` (default off). The project lists its checks in the `finalize` section of `.claude/omc.jsonc` (`commands` with `name`, `run`, optional `lane` and `timeoutSec`; `requirePr` and `requireReview`, both default false). Only the project file is read; a `finalize` section in the user config is ignored.
+
+```bash
+omc finalize init            # propose commands from package.json
+omc finalize init --yes      # save the proposal (after you confirm it)
+omc finalize run             # run every command and write its receipt
+omc finalize check [--lanes unit,types-lint] [--json]
+omc finalize record-review --verdict APPROVE --evidence "what was reviewed"   # a review set by hand
+omc finalize require --session <id>
+```
+
+- A receipt is valid only for the commit it was produced on, and only while the working tree is clean outside the OMC state directory. A new commit makes every receipt stale. `omc finalize run` refuses a repository without a commit or with uncommitted changes, so commit the work (and the finalize section) first. Receipts and reviews are kept per repository, so repositories that share one state root do not overwrite each other.
+- A command without a `lane` is always required. A laned command is required when its lane is selected: by `--lanes`, or, in the ultragoal checkpoint, by the lanes of the changed paths (every command counts when no path changed or the base counts no commit).
+- `check` exits 0 only for `COMPLETE`. `NOT_CONFIGURED` (no section) and `OWNER_CONFIRMATION_REQUIRED` exit non-zero.
+- With `OMC_FINALIZE=1` the Stop hook blocks a completion claim while receipts for HEAD are missing, and only in a session armed with `omc finalize require --session <id>` (an ultragoal stop is always checked). It names the missing commands. It blocks at most 3 times per session and commit. A stop_hook_active re-entry never blocks: it releases the stop with a message. A message that ends with a question is not a claim.
+- `omc finalize init` rewrites `.claude/omc.jsonc` as plain JSON, so comments in that file are not kept.
 
 ### `omc lookout`
 
@@ -1173,7 +1253,7 @@ Autopilot continues to own cancel, resume, cleanup, state inspection, HUD, and S
 
 V1 deliberately defers `stageModels` and all model/provider/role routing, inline/no-spawn execution, dynamic commands/modes/state files, arbitrary stages/prompts/plugins and control-flow extensions, and the separate custom-skill inline-array frontmatter parser mismatch. See [ADR 03487](./adr/03487-named-autopilot-stage-profiles.md) for the decision record.
 
-## Skills (102 Total)
+## Skills (103 Total)
 
 Includes bundled workflow, utility, domain, and compatibility skills. Runtime truth comes from the builtin skill loader scanning `skills/*/SKILL.md` and expanding aliases declared in frontmatter.
 
@@ -1283,12 +1363,19 @@ Marketplace/plugin installs compact the native plugin `skills/*/SKILL.md` files 
 | `ultragoal`               | Durable multi-goal workflow with checkpointed artifacts                        | `/oh-my-claudecode:ultragoal`              |
 | `verify`                  | Verify that a change really works before claiming completion                    | `/oh-my-claudecode:verify`                 |
 | `visual-verdict`          | Structured visual QA verdict for screenshot/reference comparisons              | `/oh-my-claudecode:visual-verdict`        |
+| `webchat`                 | Copy code context to a web chat by the clipboard and apply its answer (needs OMC_WEBCHAT=1) | `/oh-my-claudecode:webchat` |
 | `what-did-i-get-done`     | Summarize authored commits over a period, grouped by theme                     | `/oh-my-claudecode:what-did-i-get-done`    |
 | `why`                     | Evidence-first investigation of why code is the way it is                      | `/oh-my-claudecode:why`                     |
 | `wiki`                    | Persistent markdown knowledge base that compounds across sessions              | `/oh-my-claudecode:wiki`                   |
 
 
 ---
+
+## Web Chat and AI Comment Watch
+
+`omc webchat copy|paste|run` moves code context to a web chat through the clipboard and applies its answer. It is off unless `OMC_WEBCHAT=1`. `OMC_WEBCHAT_COPY_CMD` and `OMC_WEBCHAT_PASTE_CMD` replace the clipboard commands (`OMC_WEBCHAT_PASTE_CMD` is read by `paste` and `run`). `OMC_WEBCHAT_MAP_BYTES` (default 8000) caps the tracked-file list that `--map` adds. A relative `--add` or `--read` path is read from the directory the command runs in.
+
+`omc watch comments --sink tmux|channel` sends the AI comments of the repository to a session. It is off unless `OMC_WATCH=1`, and the channel sink also needs `OMC_CHANNEL=1`. Every comment sent is printed in the terminal. Only comments on lines that differ from HEAD are sent; `--include-committed` also sends comments on lines that a commit brought in (pulled, checked out or merged), and the channel sink then marks them with `origin: committed` in the message meta (`origin: uncommitted` otherwise). The tmux sink needs `--pane %<id>`: without it the watcher refuses the pane it runs in (`TMUX_PANE`) and sends nothing. A pane that runs a shell is refused by the tmux sink.
 
 ## Slash Commands
 
@@ -1663,6 +1750,30 @@ omc team status <team-name>          # Inspect a running team job
 tail -20 .omc/state/agent-replay-*.jsonl
 ls .omc/sessions/*.json
 ```
+
+### Grade Sessions
+
+`omc session grade` stores a grade on a saved session. Graders judge its transcript; a CI job can store its own verdict instead.
+
+```bash
+omc session grade <id> --graders graders.json      # run a grader file (a JSON array) on the session
+omc session grade --all --since 24h --graders graders/   # every project session changed in the last 24 hours
+omc session grade <id> --grade pass --source ci --ref "$BUILD_URL"   # store a verdict from CI
+omc session grades <id> --json                     # read back the stored grades
+```
+
+A CI job can fix the session id before it starts Claude (`claude -p --session-id <uuid>`), run its own checks, and then store the verdict on that session:
+
+```bash
+SESSION=$(uuidgen)
+claude -p --session-id "$SESSION" "fix the failing test"
+# run the project's own checks, then:
+omc session grade "$SESSION" --grade pass --source ci --ref "$BUILD_URL"
+```
+
+A session whose transcript changed in the last 120 seconds is skipped (`skipped_active`), so grade after the session has ended (`--active-window <seconds>` changes the window). The same verdict again changes nothing (`unchanged`); another verdict replaces the stored one.
+
+Exit codes: with `--graders`, 0 when every grader passed and a session was graded or unchanged, 1 when a grader failed, 2 when nothing was graded or a transcript could not be read. With `--grade`, 0 when the verdict is stored or already stored, 2 when the session was skipped as active.
 
 ### HUD Presets
 

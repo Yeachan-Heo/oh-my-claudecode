@@ -1343,6 +1343,7 @@ export OMC_DISABLE_TOOLS="lsp,python-repl,project-memory"
 | `state` | all `state_*` tools |
 | `notepad` | all `notepad_*` tools |
 | `memory` or `project-memory` | all `project_memory_*` tools except `project_memory_remove_directive` (group `memory-directives`) |
+| `memory-directives` | `project_memory_remove_directive`, the opt-in group of [Enabling Tool Groups](#enabling-tool-groups) |
 | `trace` | `trace_timeline`, `trace_summary`, `session_search` |
 | `skills` | `load_omc_skills_local`, `load_omc_skills_global`, `list_omc_skills` |
 | `shared-memory` | all `shared_memory_*` tools |

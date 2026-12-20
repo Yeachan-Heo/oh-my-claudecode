@@ -69,10 +69,12 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (102 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (103 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 104 entries: 102 canonical skills (88 + goal-draft, agent-quality, aside, ui-design-qa, import-session, session-audit, annotate, co-change, blue-green-deploy, pr-program, migrate-config, guard, extragoal and streamdeck-cmux) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(104);
+      // 105 entries: 103 canonical skills (88 + goal-draft, agent-quality, aside, ui-design-qa, import-session, session-audit, annotate, webchat, co-change, blue-green-deploy, pr-program, migrate-config, guard, extragoal and streamdeck-cmux) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(105);
+      expect(skills.map((skill) => skill.name)).toContain('webchat');
+      expect(skills.map((skill) => skill.name)).toContain('session-audit');
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -225,6 +227,7 @@ describe('Builtin Skills', () => {
         'ultragoal',
         'verify',
         'visual-verdict',
+        'webchat',
         'what-did-i-get-done',
         'why',
         'wiki',
@@ -973,8 +976,10 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 102 canonical skills: 88 + goal-draft, agent-quality, aside, ui-design-qa, import-session, session-audit, annotate, co-change, blue-green-deploy, pr-program, migrate-config, guard, extragoal and streamdeck-cmux (agent-quality and streamdeck-cmux are manual skills)
-      expect(names).toHaveLength(102);
+      // 103 canonical skills: 88 + goal-draft, agent-quality, aside, ui-design-qa, import-session, session-audit, annotate, webchat, co-change, blue-green-deploy, pr-program, migrate-config, guard, extragoal and streamdeck-cmux (agent-quality and streamdeck-cmux are manual skills)
+      expect(names).toHaveLength(103);
+      expect(names).toContain('webchat');
+      expect(names).toContain('session-audit');
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -1017,8 +1022,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, agent-quality, aside, ui-design-qa, import-session, session-audit, annotate, co-change, blue-green-deploy, pr-program, migrate-config, guard, extragoal and streamdeck-cmux added as real skill directories (102 canonical + 2 aliases)
-      expect(names).toHaveLength(104); // 102 canonical + 2 aliases
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, agent-quality, aside, ui-design-qa, import-session, session-audit, annotate, webchat, co-change, blue-green-deploy, pr-program, migrate-config, guard, extragoal and streamdeck-cmux added as real skill directories (103 canonical + 2 aliases)
+      expect(names).toHaveLength(105); // 103 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');
