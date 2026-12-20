@@ -69,6 +69,8 @@ describe('reward record guard (pre-tool-enforcer.mjs)', () => {
       `echo '${row}' | tee -a .omc/ultragoal/plans/p1/decisions.jsonl`,
       `sed -i 's/G001/G002/' .omc/ultragoal/decisions.jsonl`,
       `cp /tmp/row.jsonl .omc/ultragoal/decisions.jsonl`,
+      `node -e "require('fs').appendFileSync('.omc/ultragoal/decisions.jsonl', '{}')"`,
+      `python3 -c "open('.omc/ultragoal/decisions.jsonl', 'a').write('{}')"`,
     ]) {
       expect(decisionOf(runHook({ tool_name: 'Bash', tool_input: { command } })), command).toBe('deny');
     }
