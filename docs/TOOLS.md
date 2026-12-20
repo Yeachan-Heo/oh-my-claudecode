@@ -867,13 +867,13 @@ codegraph(op="status")
 
 ## Stuck Report
 
-An agent that is blocked and cannot make progress on its own calls `report_stuck`. Registered only when `OMC_REPORT_STUCK=1` is set when the MCP server starts. Without it the tool does not exist.
+An agent that is blocked and cannot make progress on its own calls `report_stuck`. Registered only when `OMC_REPORT_STUCK=1` is set when the standalone MCP server starts (the one the plugin starts). The in-process server (`createOmcSession()`) does not register it. Without the switch the tool does not exist, and `OMC_DISABLE_TOOLS=stuck-report` hides it.
 
 Tool: `report_stuck`.
 
-Takes `category` (`looping`, `cannot_do_request`, `invalid_tool_or_credential`, `missing_context`, `repeated_tool_failure` or `task_failure`) and an optional `detail`: one factual sentence, cut to 300 characters at a word boundary. Answers `Recorded.` and appends one row to `<state root>/state/sessions/<session id>/stuck-reports.jsonl`. The session id comes from `OMC_SESSION_ID`; without it the row goes to `<state root>/state/stuck-reports.jsonl` and no owner notice is sent. The report never changes the work or a decision.
+Takes `category` (`looping`, `cannot_do_request`, `invalid_tool_or_credential`, `missing_context`, `repeated_tool_failure` or `task_failure`) and an optional `detail`: one factual sentence, cut to 300 characters at a word boundary. Answers `Recorded.` and appends one row to `<state root>/state/sessions/<session id>/stuck-reports.jsonl`. The session id comes from `OMC_SESSION_ID`; without it the row goes to `<state root>/state/stuck-reports.jsonl` with a `ppid` field (the process that started the server), and the owner notice names the session `unknown`. The report never changes the work or a decision.
 
-The owner is notified only when the `agent-stuck` event is enabled under `events` in the notification config (`{"events": {"agent-stuck": {"enabled": true}}}`); an enabled platform alone does not send it. The event is sent at every verbosity level, because it is explicit.
+The owner is notified only when the `agent-stuck` event is enabled under `events` in the notification config (`{"events": {"agent-stuck": {"enabled": true}}}`); an enabled platform alone does not send it. The event is sent at every verbosity level, because it is explicit. At most one notice is sent per session and category per server process; later reports in that category are still recorded. No OMC command reads either `stuck-reports.jsonl` file; the owner reads them directly.
 
 ```
 report_stuck(category="looping", detail="The same grep ran three times with no new result.")
