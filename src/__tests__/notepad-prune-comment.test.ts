@@ -66,4 +66,34 @@ describe('pruneOldEntries with a comment marker inside an old note', () => {
     expect(memory).toContain('closing --> marker in a new note');
     expect(memory).not.toContain('old note with');
   });
+
+  it('keeps recent text after a comment that spans an old heading', () => {
+    expect(initNotepad(testDir)).toBe(true);
+    const now = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    const notepad = [
+      '# Notepad',
+      '',
+      '## Priority Context',
+      '',
+      '## Working Memory',
+      '### 2020-01-01 00:00',
+      'old note with <!-- opening tag',
+      `### ${now}`,
+      'kept note with <!-- inline',
+      '### 2020-01-01 00:00',
+      'hidden in a comment of the new note',
+      '-->',
+      'keep this text',
+      '',
+      '## MANUAL',
+      '',
+    ].join('\n');
+    writeFileSync(getNotepadPath(testDir), notepad);
+
+    expect(pruneOldEntries(testDir, 7)).toEqual({ pruned: 1, remaining: 1 });
+    const memory = getWorkingMemory(testDir) ?? '';
+    expect(memory).toContain('kept note with');
+    expect(memory).toContain('keep this text');
+    expect(memory).not.toContain('old note with');
+  });
 });
