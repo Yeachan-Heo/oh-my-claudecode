@@ -125,6 +125,8 @@ describe('shipped skill frontmatter', () => {
       const quotedTarget = new RegExp(`['"\`]${skillName}['"\`]`);
       expect(quotedTarget.test(detector), `${skillName} is a keyword-detector target`).toBe(false);
     }
+  it('keeps aside manual-only, so its entry stays out of the always-on listing', () => {
+    expect(parseShippedSkillFrontmatter('aside')['disable-model-invocation']).toBe(true);
   });
 
   it('keeps diagram positive and skip criteria intact within the shim budget', () => {
