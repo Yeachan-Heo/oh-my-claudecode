@@ -242,6 +242,26 @@ describe('scripts/figma-skills.mjs', () => {
       expect(path.stdout.trim()).toBe(join(data, 'figma-skills', upstream.revision, 'figma-use', 'SKILL.md'));
     });
 
+    it('fetch and path fall back to the home plugin data directory without CLAUDE_PLUGIN_DATA', () => {
+      const upstream = makeUpstream(root, {
+        'skills/figma-use/SKILL.md': USE_TEXT,
+        'skills/figma-code-connect/SKILL.md': CONNECT_TEXT,
+      });
+      const lockFile = join(root, 'lock.json');
+      lockFor(upstream.revision, upstream.repo, lockFile);
+      const home = join(root, 'home');
+      mkdirSync(home);
+      const env = cleanEnv({ HOME: home, USERPROFILE: home });
+      delete env.CLAUDE_PLUGIN_DATA;
+      const fetched = run(['fetch', '--accept-figma-terms', '--lock', lockFile], env);
+      expect(fetched.code, fetched.output).toBe(0);
+      const installed = join(home, '.claude', 'plugins', 'data', 'oh-my-claudecode-omc', 'figma-skills', upstream.revision, 'figma-use', 'SKILL.md');
+      expect(readFileSync(installed, 'utf8')).toBe(USE_TEXT);
+      const path = run(['path', 'figma-use', '--lock', lockFile], env);
+      expect(path.code, path.output).toBe(0);
+      expect(path.stdout.trim()).toBe(installed);
+    });
+
     it('an empty --dest is a usage error', () => {
       const upstream = makeUpstream(root, {
         'skills/figma-use/SKILL.md': USE_TEXT,
