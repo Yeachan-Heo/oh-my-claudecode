@@ -24,6 +24,7 @@ const HOUR_MS = 60 * 60 * 1000;
 const FIXTURE = fileURLToPath(new URL('../fixtures/mcp-list-documented.txt', import.meta.url));
 const SESSION_START = fileURLToPath(new URL('../../../scripts/session-start.mjs', import.meta.url));
 const CLI_ENTRY = fileURLToPath(new URL('../../cli/index.ts', import.meta.url));
+const PROBE_SCRIPT = fileURLToPath(new URL('../../../scripts/probe-mcp-list.sh', import.meta.url));
 // The CLI runs from the repository root, where `tsx` resolves; `doctor mcp` checks the working directory it is given.
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 
@@ -165,6 +166,51 @@ describe('refreshMcpHealth', () => {
     mkdirSync(empty, { recursive: true });
     vi.stubEnv('PATH', empty);
     expect(refreshMcpHealth(project, NOW)).toBeNull();
+  });
+
+  it('stores nothing and returns null when the output has rows in a shape the parser does not read', () => {
+    const bin = fakeClaude(root, 'bin-unknown-shape', [
+      "printf '%s\\n' 'Checking MCP server health...' ''",
+      "printf '%s\\n' 'gh: npx -y gh-server - Linked to the vault' 'auth: https://example.invalid/mcp | Waiting'",
+      'exit 0',
+    ].join('\n'));
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+    expect(refreshMcpHealth(project, NOW)).toBeNull();
+    expect(existsSync(join(root, 'state', 'omc', 'mcp-health'))).toBe(false);
+  });
+
+  it('stores an empty record when the output is only the progress header', () => {
+    const bin = fakeClaude(root, 'bin-header-only', "printf '%s\\n' 'Checking MCP server health...'\nexit 0");
+    vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+    expect(refreshMcpHealth(project, NOW)?.servers).toEqual([]);
+  });
+});
+
+describe('scripts/probe-mcp-list.sh', () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'omc-mcp-probe-'));
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('saves a relative output path under the directory the script was run from, not under the project', () => {
+    const project = join(root, 'project');
+    const caller = join(root, 'caller');
+    mkdirSync(project, { recursive: true });
+    mkdirSync(caller, { recursive: true });
+    const bin = fakeClaude(root, 'bin-probe', `cat "${FIXTURE}"\nexit 0`);
+    const result = spawnSync('sh', [PROBE_SCRIPT, project, 'mcp-list.txt'], {
+      cwd: caller,
+      env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+      encoding: 'utf-8',
+    });
+    expect(result.status).toBe(0);
+    expect(readFileSync(join(caller, 'mcp-list.txt'), 'utf-8')).toBe(readFileSync(FIXTURE, 'utf-8'));
+    expect(existsSync(join(project, 'mcp-list.txt'))).toBe(false);
   });
 });
 
