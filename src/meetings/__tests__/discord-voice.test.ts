@@ -2,9 +2,11 @@ import { mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { DiscordGatewayAdapterLibraryMethods } from '@discordjs/voice';
+import type { EventEmitter } from 'events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   discordVoiceConfigFromEnv,
+  productionDeps,
   startDiscordVoice,
   type DiscordLibs,
   type DiscordRest,
@@ -16,6 +18,30 @@ import {
   type VoiceLib,
 } from '../discord-voice.js';
 import { readUtterances } from '../transcript.js';
+
+/** Receive streams made by the mocked voice library below, so a test can emit on them. */
+const receiveStreams = vi.hoisted(() => [] as EventEmitter[]);
+
+// Only productionDeps() reaches the real voice library; its receive stream is a bare EventEmitter.
+vi.mock('@discordjs/voice', async () => {
+  const { EventEmitter: Emitter } = await import('events');
+  return {
+    VoiceConnectionStatus: { Ready: 'ready' },
+    EndBehaviorType: { AfterSilence: 1 },
+    joinVoiceChannel: () => ({
+      receiver: {
+        speaking: new Emitter(),
+        subscribe: () => {
+          const stream = new Emitter();
+          receiveStreams.push(stream);
+          return stream;
+        },
+      },
+      destroy: () => undefined,
+    }),
+    entersState: async () => undefined,
+  };
+});
 
 const BOT = 'bot-1';
 const APP = 'app-1';
@@ -160,7 +186,11 @@ function libsFor(harness: Harness): DiscordLibs {
     createShard: () => harness.shard,
     createRest: () => harness.rest,
     voice: harness.voice,
-    createDecoder: () => (packet: Buffer) => packet,
+    createDecoder: () => (packet: Buffer) => {
+      // A packet starting with 0xff is one the decoder rejects.
+      if (packet[0] === 0xff) throw new Error('corrupt Opus packet');
+      return packet;
+    },
   };
 }
 
@@ -259,6 +289,18 @@ describe('Discord voice channel join', () => {
     await startWith({ ...CONFIG, autoJoin: true }, h);
     h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
     await vi.waitFor(() => expect(h.voice.joins).toEqual([{ guildId: GUILD, channelId: CHANNEL }]));
+  });
+
+  it('autoJoin does not rejoin when a followed user only mutes or turns the camera off in the channel', async () => {
+    const h = harness();
+    const session = await startWith({ ...CONFIG, autoJoin: true, allowedChannels: [CHANNEL, 'c2'] }, h);
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
+    await vi.waitFor(() => expect(session?.connections()).toEqual([{ guildId: GUILD, channelId: CHANNEL }]));
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: CHANNEL, user_id: ALICE, session_id: 's3' });
+    expect(h.voice.joins).toEqual([{ guildId: GUILD, channelId: CHANNEL }]);
+    h.shard.emit('VOICE_STATE_UPDATE', { guild_id: GUILD, channel_id: 'c2', user_id: ALICE, session_id: 's3' });
+    await vi.waitFor(() => expect(h.voice.joins).toHaveLength(2));
+    expect(h.voice.joins[1]).toEqual({ guildId: GUILD, channelId: 'c2' });
   });
 });
 
@@ -383,6 +425,20 @@ describe('Discord voice channel speech', () => {
     expect(h.wavsSeen).toEqual(['RIFF']);
   });
 
+  it('drops a packet the decoder rejects and still writes the utterance', async () => {
+    const h = harness();
+    const session = await startWith(CONFIG, h);
+    await session?.joinChannel(GUILD, CHANNEL);
+    const conn = h.voice.conns[0];
+    conn.speakingStart?.(ALICE);
+    const listener = conn.listeners.get(ALICE);
+    expect(() => listener?.onPacket(Buffer.from([0xff]))).not.toThrow();
+    listener?.onPacket(Buffer.from([1, 2, 3, 4]));
+    listener?.onEnd();
+    await vi.waitFor(() => expect(readUtterances('discord-c1')).toHaveLength(1));
+    expect(readUtterances('discord-c1')[0]).toMatchObject({ speaker: ALICE, text: 'hello' });
+  });
+
   it('does not listen to a speaker outside followUsers and writes no line', async () => {
     const h = harness();
     const session = await startWith(CONFIG, h);
@@ -392,5 +448,31 @@ describe('Discord voice channel speech', () => {
     expect(conn.listeners.has(BOB)).toBe(false);
     expect(readUtterances('discord-c1')).toEqual([]);
     expect(h.wavsSeen).toEqual([]);
+  });
+});
+
+describe('Discord voice channel receive errors', () => {
+  it('ends the receive stream once when it fails, and logs the error instead of crashing', async () => {
+    receiveStreams.length = 0;
+    const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const libs = await productionDeps().loadLibs();
+      const conn = await libs.voice.join({
+        guildId: GUILD,
+        channelId: CHANNEL,
+        adapterCreator: () => ({ sendPayload: () => true, destroy: () => undefined }),
+        readyTimeoutMs: 1_000,
+      });
+      const onEnd = vi.fn();
+      conn.listen(ALICE, () => undefined, onEnd);
+      const stream = receiveStreams[0];
+      expect(stream).toBeDefined();
+      stream?.emit('error', new Error('receive failed'));
+      stream?.emit('end');
+      expect(onEnd).toHaveBeenCalledTimes(1);
+      expect(write).toHaveBeenCalledWith(expect.stringContaining('receive failed'));
+    } finally {
+      write.mockRestore();
+    }
   });
 });

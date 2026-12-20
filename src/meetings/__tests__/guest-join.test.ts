@@ -4,6 +4,23 @@ import { FakePage } from './fake-page.js';
 
 const TEAMS = GUEST_SELECTORS.teams;
 const ZOOM = GUEST_SELECTORS.zoom;
+const LOBBY = 'Someone in the meeting should let you in soon.';
+
+/** Shows the pre-join text for the first three text reads after the click, then the lobby text, as a slow page does. */
+class LaggingLobbyPage extends FakePage {
+  private readsAfterClick = 0;
+
+  override async click(selector: string): Promise<void> {
+    await super.click(selector);
+    if (selector === TEAMS.join) delete this.elements[TEAMS.join];
+  }
+
+  override async text(): Promise<string> {
+    if (!this.clicks.includes(TEAMS.join)) return super.text();
+    this.readsAfterClick += 1;
+    return this.readsAfterClick <= 3 ? super.text() : LOBBY;
+  }
+}
 
 /** A pre-join form: name field, camera on, microphone on, join button. */
 function teamsForm(extra: Record<string, { pressed?: boolean; value?: string; onClick?: (p: FakePage) => void }> = {}) {
@@ -18,7 +35,17 @@ function teamsForm(extra: Record<string, { pressed?: boolean; value?: string; on
 
 describe('joinAsGuest (Teams)', () => {
   it('fills the name, turns the camera off, sets the microphone and clicks join', async () => {
-    const page = new FakePage(teamsForm({ [TEAMS.join]: { onClick: (p) => (p.bodyText = 'Meeting') } }), 'Join now');
+    const page = new FakePage(
+      teamsForm({
+        [TEAMS.join]: {
+          onClick: (p) => {
+            p.bodyText = 'Meeting';
+            delete p.elements[TEAMS.join];
+          },
+        },
+      }),
+      'Join now',
+    );
     const result = await joinAsGuest(page, 'teams', {
       url: 'https://teams.example/l/meet/1',
       name: 'Notatnik OMC',
@@ -87,6 +114,21 @@ describe('joinAsGuest (Teams)', () => {
     const page = new FakePage({}, 'Something else');
     await expect(joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' })).rejects.toThrow(/join form/);
   });
+
+  it('reads the page again after the click, so a lobby that shows a moment later is reported', async () => {
+    const page = new LaggingLobbyPage(teamsForm(), 'Join now');
+    expect(await joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' })).toEqual({
+      status: 'manual',
+      manualAction: 'admission-required',
+    });
+  });
+
+  it('throws when the join button stays after the click and no admission shows', async () => {
+    const page = new FakePage(teamsForm(), 'Join now');
+    await expect(
+      joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off', confirmTimeoutMs: 0 }),
+    ).rejects.toThrow(/not confirmed/);
+  });
 });
 
 describe('joinAsGuest (Zoom)', () => {
@@ -95,7 +137,11 @@ describe('joinAsGuest (Zoom)', () => {
       [ZOOM.name]: { value: '' },
       [ZOOM.camera.selector]: { pressed: false },
       [ZOOM.mic.selector]: { pressed: true },
-      [ZOOM.join]: {},
+      [ZOOM.join]: {
+        onClick: (p) => {
+          delete p.elements[ZOOM.join];
+        },
+      },
     });
     expect(await joinAsGuest(page, 'zoom', { url: 'https://zoom.example/wc/1/join', name: 'Bot', mic: 'off' })).toEqual({
       status: 'joined',
