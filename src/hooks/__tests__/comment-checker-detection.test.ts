@@ -33,4 +33,28 @@ describe('comment-checker comment detection', () => {
     expect(result.hasComments).toBe(true);
     expect(result.comments[0]?.text).toBe('--[[\nunnecessary multiline\ncomment\n]]');
   });
+
+  it('does not let a stray backtick hide a comment in HTML', () => {
+    const result = checkForComments(
+      'src/page.html',
+      '<p>Press ` to open</p>\n<!-- unnecessary comment -->\n<code>`x`</code>\n'
+    );
+    expect(result.hasComments).toBe(true);
+    expect(result.count).toBe(1);
+  });
+
+  it('flags a Rust comment after a lifetime when the comment has an apostrophe', () => {
+    const result = checkForComments(
+      'src/lib.rs',
+      "fn name<'a>(&self, k: &'a str) -> &'a str { // returns the key's name\n}\n"
+    );
+    expect(result.hasComments).toBe(true);
+    expect(result.count).toBe(1);
+  });
+
+  it('does not read a SQL optimizer hint as a comment', () => {
+    expect(
+      checkForComments('src/query.sql', 'SELECT /*+ INDEX(t idx) */ * FROM t;\n').hasComments
+    ).toBe(false);
+  });
 });
