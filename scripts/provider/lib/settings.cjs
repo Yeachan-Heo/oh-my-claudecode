@@ -11,7 +11,7 @@ const { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdi
 const { homedir } = require('node:os');
 const { basename, dirname, isAbsolute, join, resolve, win32: win32Path } = require('node:path');
 const { ProfileError, accountsOf, stateDirOf, WORKER_TOOLS, expandHome } = require('./profile.cjs');
-const { providerEnv } = require('./env.cjs');
+const { CREDENTIAL_ENV, isAnthropicUrl, providerEnv } = require('./env.cjs');
 const { canonicalPath, canonicalPattern, escapeGlob, parentOf, pathWithin, physicalPath } = require('./pathform.cjs');
 
 const DEFAULT_HELPER = join(__dirname, '..', 'provider-key-helper.cjs');
@@ -187,6 +187,22 @@ const SESSION_COPY_NAME = /^session-(\d+)\.json$/;
 
 // The env block of a settings object, or an empty object when it has none.
 const envOf = (settings) => (settings?.env && typeof settings.env === 'object' && !Array.isArray(settings.env) ? settings.env : {});
+
+// What in a settings object would take the subscription token away or send it elsewhere, for a process-transport child that loads the file: an apiKeyHelper
+// (it turns the login off), a credential variable in its env block (it takes precedence over the account token), or an ANTHROPIC_BASE_URL outside Anthropic in
+// that block (Claude Code applies the env block over the process environment, so the token would go to that address). Returns a short text that names the
+// setting and never its value, or null.
+function subscriptionRefusal(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  if (data.apiKeyHelper) return 'an apiKeyHelper';
+  const block = data.env && typeof data.env === 'object' && !Array.isArray(data.env) ? data.env : {};
+  const name = CREDENTIAL_ENV.find((variable) => Object.prototype.hasOwnProperty.call(block, variable));
+  if (name) return `${name} in its env block`;
+  if (typeof block.ANTHROPIC_BASE_URL === 'string' && block.ANTHROPIC_BASE_URL !== '' && !isAnthropicUrl(block.ANTHROPIC_BASE_URL)) {
+    return 'an ANTHROPIC_BASE_URL outside Anthropic in its env block';
+  }
+  return null;
+}
 
 // True when the settings hold a user ANTHROPIC_BASE_URL that an account session replaces. The address of an account copy (its pool marker is set) is not
 // a user value, and an address equal to the gateway address is not one either.
@@ -724,6 +740,7 @@ module.exports = {
   addProvider,
   addAccountsSession,
   replacesUserBaseUrl,
+  subscriptionRefusal,
   writeSettingsCopy,
   SESSION_COPY_NAME,
   removeAccountsSession,

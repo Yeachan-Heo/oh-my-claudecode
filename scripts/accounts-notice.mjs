@@ -20,7 +20,7 @@ import { changeText, changesOf, cursorAfter, readJournal, readState, sessionAcco
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./provider/lib/redact.cjs');
-const { loadProfile } = require('./provider/lib/profile.cjs');
+const { accountsOf, loadProfile } = require('./provider/lib/profile.cjs');
 const HERE = dirname(fileURLToPath(import.meta.url));
 const GATEWAY_START_MS = 25_000;
 // After a failed restart the hook does not start the gateway again for this long: each prompt would otherwise wait for GATEWAY_START_MS.
@@ -131,7 +131,10 @@ function writeNotice(accounts, accountsDir, env, session, now) {
   let next = null;
   if (profileName) {
     try {
-      const pick = accounts.next(loadProfile(env, { name: profileName }).profile, env, { session, avoid: account === null ? [] : [account], now });
+      const { profile } = loadProfile(env, { name: profileName });
+      // An account that left the profile is not avoided: the selection would refuse it as an unknown id and the free accounts would go unnamed.
+      const avoid = account !== null && accountsOf(profile).some((entry) => entry.id === account) ? [account] : [];
+      const pick = accounts.next(profile, env, { session, avoid, now });
       if (pick.ok) next = pick.account;
     } catch {
       // no usable pool for this profile: the notice names no account
@@ -155,14 +158,17 @@ function writeNotice(accounts, accountsDir, env, session, now) {
   return row;
 }
 
-// Benches the account of a rate limit notice for NOTICE_BENCH_MS, unless it is benched already (a longer bench of the account stays). Takes the
-// pool lock, so it runs after the terminal sequence is printed.
+// Benches the account of a rate limit notice for NOTICE_BENCH_MS, unless an account-wide bench that lasts as long already stands (a per-model bench does
+// not count: the account is offered for the other models). A bench that ends sooner is replaced. Takes the pool lock, so it runs after the terminal
+// sequence is printed.
 function benchLimited(accounts, env, notice, session, now) {
   const profileName = nonEmpty(env.OMC_ACCOUNTS_PROFILE);
   if (!profileName || notice.account === null) return;
   const { profile } = loadProfile(env, { name: profileName });
+  // An account that left the profile has no bench to write (markFailure refuses an unknown id).
+  if (!accountsOf(profile).some((entry) => entry.id === notice.account)) return;
   const found = accounts.status(profile, env, { now }).accounts.find((item) => item.id === notice.account);
-  if (found && found.benched.length > 0) return;
+  if (found && found.benched.some((bench) => bench.model === null && bench.reset >= now + NOTICE_BENCH_MS)) return;
   accounts.markFailure(profile, env, { session, account: notice.account, reason: ACCOUNT_REASONS.RATE_LIMIT, resetAt: now + NOTICE_BENCH_MS, now });
 }
 

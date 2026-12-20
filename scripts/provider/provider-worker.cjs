@@ -100,17 +100,12 @@ const startDirect = () => {
 // --settings goes at the end (before `--` when present): the last value of a repeated option wins, so our settings win over the caller's.
 const withSettings = (args, file) => { const k = args.indexOf('--'); return k < 0 ? [...args, '--settings', file] : [...args.slice(0, k), '--settings', file, ...args.slice(k)]; };
 const withFlag = (args, name, value) => { const k = args.indexOf('--'); return k < 0 ? [...args, name, value] : [...args.slice(0, k), name, value, ...args.slice(k)]; };
-// The credential of a settings file that takes precedence over the account token: an apiKeyHelper, or a credential variable in its env block (the
-// names the launcher refuses in its settings too). A missing file names none; an unreadable or unparsable one throws. Returns a short text or null.
+// What a settings file would do to the account token (settingsLib.subscriptionRefusal: an apiKeyHelper, a credential variable or a base URL outside
+// Anthropic in its env block; the same checks the launcher makes). A missing file names none; an unreadable or unparsable one throws. Returns a short text or null.
 const settingsCredential = (file) => {
   let text;
   try { text = readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
-  const data = JSON.parse(text);
-  if (!data || typeof data !== 'object') return null;
-  if (data.apiKeyHelper) return 'an apiKeyHelper';
-  const block = data.env && typeof data.env === 'object' ? data.env : {};
-  const name = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'].find((variable) => Object.prototype.hasOwnProperty.call(block, variable));
-  return name ? `${name} in its env block` : null;
+  return settingsLib.subscriptionRefusal(JSON.parse(text));
 };
 
 // Mode 1: a nested claude inside a provider process (env of the session inherited, including ANTHROPIC_AUTH_TOKEN with the provider key).
@@ -557,11 +552,12 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       const credential = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].find(filled);
       if (credential) refuse(`${credential} is set in the environment and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
       // The settings sources the child loads: the user settings of its config directory and the project settings of the worker directory (the child
-      // runs with the default setting sources). A credential there takes precedence over the account token too.
+      // runs with the default setting sources). A credential there takes precedence over the account token, and a base URL outside Anthropic there would
+      // receive it (Claude Code applies the env block over the process environment).
       for (const [label, file] of [['the user settings', join(configDir, 'settings.json')], ['the project settings', join(gitCwd, '.claude', 'settings.json')], ['the project local settings', join(gitCwd, '.claude', 'settings.local.json')]]) {
         let found;
         try { found = settingsCredential(file); } catch { refuse(`${label} cannot be read to check for a credential`, RESULT.ABORTED_BAD_CONFIG, 2); }
-        if (found) refuse(`${found} is set in ${label} and would take precedence over the account token of the process transport`, RESULT.ABORTED_BAD_CONFIG, 2);
+        if (found) refuse(`${label} has ${found}; the process transport would hand the account token to it`, RESULT.ABORTED_BAD_CONFIG, 2);
       }
     }
     const taken = takeAccount();

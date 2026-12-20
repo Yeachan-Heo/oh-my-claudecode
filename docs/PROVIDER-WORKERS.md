@@ -233,9 +233,9 @@ Values used in state files and output. Defined in `scripts/provider/lib/vocab.cj
 | Cause | `model`, `task_engine`, `environment`, `provider_429`, `quota`, `timeout`, `idle`, `no_access`, `needs_decision`, `check_failed`, `worker_dead`, `start_failed`, `empty_response`, `very_short_run` |
 | Failure class | `auth`, `quota`, `throttle`, `infra`, `advisor`, `other`, `integrity` |
 | Gate reason | `breaker`, `pool`, `auth`, `quota` |
-| Account response reason | `retry_after`, `body_pattern`, `unified_rejected`, `billing`, `forbidden`, `throttle_limit`, `auth_rejected` (`ACCOUNT_REASONS`; the class is a failure class) |
+| Account response reason | `retry_after`, `body_pattern`, `unified_rejected`, `billing`, `forbidden`, `throttle_limit`, `rate_limit`, `auth_rejected`, `fallback_profile` (`ACCOUNT_REASONS`; the class is a failure class) |
 | Quota level | `PAUSE`, `STOP`, `WORK` (below both thresholds; written to `QUOTA-STATE`) |
-| Worker event result | `aborted-no-key`, `aborted-quota`, `aborted-bad-config`, `aborted-no-role`, `aborted-no-slot`, `aborted-project-settings`, `end`, `integrity` |
+| Worker event result | `aborted-no-key`, `aborted-quota`, `aborted-bad-config`, `aborted-no-role`, `aborted-no-slot`, `aborted-no-account`, `aborted-project-settings`, `resumed_on`, `pool_exhausted`, `resume_limit`, `end`, `integrity` |
 | Advisor status | `ok`, `empty-answer-on-zero-exit`, `no-verdict`, `no-advice`, `stale`, `invalid-citations`, `stop`, `refused-limit`, `refused-task-limit`, `refused-missing-decision`, `refused-path`, `refused-env`, `refused-event`, `queue-timeout`, `timeout`, `error`, `aborted`, `empty-question`, `bad-model`, `input-error`, `start-error`, `no-binary`, `no-role`, `json-error`, `response-error`, `from-journal`, `limit-error` |
 | Advisor verdict | plan `LGTM`, `CONCERNS`; rescue `proceed`, `proceed-with-changes`, `reconsider`; final `GO`, `STOP` |
 | Advisor token | `ADVISOR: change`, `ADVISOR: confirm`, `ADVISOR: reject` |

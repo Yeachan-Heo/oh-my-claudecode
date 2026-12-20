@@ -272,6 +272,9 @@ function nearestReset(profile, state, model, now, only = null) {
 
 const compare = (a, b) => (a === b ? 0 : a < b ? -1 : 1);
 
+// The usage record of an account as it stands at `now`: a record whose reset has passed belongs to a window that ended, so it says nothing now (null).
+const usageAt = (stored, now) => (stored && !(stored.resetAt !== null && stored.resetAt !== undefined && stored.resetAt <= now) ? stored : null);
+
 // The free accounts of `order` (the pool's accounts, or a role's), in the order a new choice takes them, without `skip`. The
 // preference list comes first: priority, and an account over its own maxUsedPercent goes behind the others. Then the ranking
 // mode: balanced takes the lowest usage, earliest-reset takes the earliest reset and then the lowest usage. Then the account
@@ -284,8 +287,7 @@ function rankFree(profile, state, { order, model, now, skip, avoid }) {
     .map((id, index) => {
       const entry = entries.get(id);
       // A stored reading whose reset has passed says nothing about the account now (it is refreshed only by a request of the account): unknown.
-      const stored = own(state.usage, id);
-      const usage = stored && !(stored.resetAt !== null && stored.resetAt !== undefined && stored.resetAt <= now) ? stored : null;
+      const usage = usageAt(own(state.usage, id), now);
       const percent = usage && usage.percent !== null ? usage.percent : null;
       const over = percent !== null && entry.maxUsedPercent !== undefined && percent >= entry.maxUsedPercent;
       return {
@@ -614,7 +616,8 @@ function markSuccess(profile, env, { session = null, account, usedPercent, reset
     const counter = own(state.counters, account);
     if (counter) for (const field of COUNTER_FIELDS) counter[field] = 0;
     if (usedPercent !== undefined || resetAt !== undefined) {
-      const previous = own(state.usage, account);
+      // A record of an ended window is not inherited: the new reading starts a window of its own.
+      const previous = usageAt(own(state.usage, account), at);
       const next = {
         percent: usedPercent ?? (previous ? previous.percent ?? null : null),
         resetAt: resetAt ?? (previous ? previous.resetAt ?? null : null),
@@ -676,7 +679,7 @@ function status(profile, env, { now = Date.now() } = {}) {
     for (const [model, entry] of Object.entries(own(state.bench.models, id) ?? {})) {
       if (entry.until > now) benched.push({ model, reason: entry.reason, reset: entry.reset });
     }
-    const usage = own(state.usage, id);
+    const usage = usageAt(own(state.usage, id), now);
     const counter = own(state.counters, id);
     return {
       id,
