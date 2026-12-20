@@ -114,4 +114,59 @@ describe('team leader staleness with dead workers', () => {
     expect(staleness.stale).toBe(false);
     expect(staleness.reason).toBe('ok');
   });
+
+  it('reports stale when the alive workers are idle, a dead worker is still working, and all tasks are terminal', async () => {
+    const nowMs = Date.now();
+    const stateDir = seedTeam(
+      cwd,
+      [
+        { name: 'worker-1', alive: true, state: 'idle' },
+        { name: 'worker-2', alive: false, state: 'working' },
+      ],
+      ['completed', 'failed'],
+      nowMs,
+    );
+
+    const staleness = await checkLeaderStaleness({ stateDir, teamName: TEAM, nowMs });
+
+    expect(staleness.aliveWorkerCount).toBe(1);
+    expect(staleness.stale).toBe(true);
+    expect(staleness.reason).toMatch(/^all_workers_idle_with_terminal_tasks/);
+  });
+
+  it('does not report stale when every worker is dead and only completed tasks remain', async () => {
+    const nowMs = Date.now();
+    const stateDir = seedTeam(
+      cwd,
+      [
+        { name: 'worker-1', alive: false, state: 'working' },
+        { name: 'worker-2', alive: false, state: 'working' },
+      ],
+      ['completed', 'completed'],
+      nowMs,
+    );
+
+    const staleness = await checkLeaderStaleness({ stateDir, teamName: TEAM, nowMs });
+
+    expect(staleness.aliveWorkerCount).toBe(0);
+    expect(staleness.stale).toBe(false);
+    expect(staleness.reason).toBe('ok');
+  });
+
+  it('keeps the earlier reason when the only alive worker is idle with a stale heartbeat', async () => {
+    const nowMs = Date.now();
+    const stateDir = seedTeam(
+      cwd,
+      [{ name: 'worker-1', alive: true, state: 'idle' }],
+      ['pending'],
+      nowMs,
+    );
+
+    // Heartbeat is older than the default 2 minute threshold at this later time.
+    const staleness = await checkLeaderStaleness({ stateDir, teamName: TEAM, nowMs: nowMs + 10 * 60_000 });
+
+    expect(staleness.nonReportingWorkerCount).toBe(1);
+    expect(staleness.stale).toBe(true);
+    expect(staleness.reason).toMatch(/^all_workers_idle_with_active_tasks/);
+  });
 });
