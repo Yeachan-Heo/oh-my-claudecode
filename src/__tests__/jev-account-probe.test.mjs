@@ -229,3 +229,20 @@ describe('account probe', () => {
     expect(run(f).code).toBe(0);
   });
 });
+
+describe('account probe with empty state variables', () => {
+  it('empty OMC_JEV_BREAKER_DIR and OMC_JEV_LOG_DIR fall back to the default state directory, as the writers do', () => {
+    const home = join(root, 'home-empty-env');
+    const state = join(home, '.omc', 'state', 'jev', 'breaker');
+    const cwd = join(root, 'empty-cwd');
+    mkdirSync(cwd, { recursive: true });
+    writeJson(join(state, 'abcdef0123456789', 'breaker.json'), { until: NOW + 5 * MIN, reason: 'http-402', since: NOW - 20 * MIN, since_all: NOW - 20 * MIN });
+    const result = spawnSync(process.execPath, [PROBE, '--now', String(NOW)], {
+      cwd,
+      env: { ...process.env, HOME: home, OMC_JEV_BREAKER_DIR: '', OMC_JEV_LOG_DIR: '' },
+      encoding: 'utf8',
+    });
+    expect(result.status).toBe(3);
+    expect(existsSync(join(state, 'account-alarm.txt'))).toBe(true);
+  });
+});
