@@ -10,6 +10,7 @@ import { astTools } from './ast-tools.js';
 import { pythonReplTool } from './python-repl/index.js';
 import { taskListTool } from './task-list-tools.js';
 import { agentResultTool } from './agent-result-tools.js';
+import { repoMapTool } from './repo-map-tools.js';
 import { agentYieldTool } from './agent-yield-tools.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
 import { buildOptInTools } from './opt-in-tools.js';
@@ -28,6 +29,8 @@ export const allCustomTools = [
     ...(process.env.OMC_TASK_LIST === '1' ? [taskListTool] : []),
     // Opt-in, as the task-list tool above: the agent-result tool is part of this aggregate only when OMC_AGENT_RESULT=1 is set when the module loads.
     ...(process.env.OMC_AGENT_RESULT === '1' ? [agentResultTool] : []),
+    // Opt-in: repo_map is part of this aggregate only when OMC_REPO_MAP=1 is set when the module loads.
+    ...(process.env.OMC_REPO_MAP === '1' ? [repoMapTool] : []),
     // Opt-in, as the agent-result tool above: the agent_yield tool is part of this aggregate only when OMC_AGENT_YIELD=1 is set when the module loads.
     ...(process.env.OMC_AGENT_YIELD === '1' ? [agentYieldTool] : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named.
