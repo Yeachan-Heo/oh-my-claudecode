@@ -252,12 +252,17 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
         resolve();
       });
     });
+    server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
+    if (process.platform !== 'win32') fs.chmodSync(options.socketPath, 0o600);
   } catch (error) {
+    const wasListening = server.listening;
+    if (wasListening) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    if (wasListening && process.platform !== 'win32') fs.rmSync(options.socketPath, { force: true });
     if (ownsPidFile(options.pidPath)) fs.rmSync(options.pidPath, { force: true });
     throw error;
   }
-  server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
-  if (process.platform !== 'win32') fs.chmodSync(options.socketPath, 0o600);
 
   const close = (): Promise<void> => {
     if (!closePromise) {
