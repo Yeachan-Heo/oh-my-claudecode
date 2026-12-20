@@ -231,14 +231,14 @@ export async function transcriptStats(file) {
 }
 
 /**
- * Counts of the user records of one transcript by the host's origin kind and entrypoint: the probe that shows whether the host writes
- * `origin.kind` and `entrypoint` on the owner's prompts (`absent` where the field is missing).
+ * Counts of the user-role records of one transcript (kind 'user', and the isMeta records of kind 'meta') by the host's origin kind and
+ * entrypoint: the probe that shows whether the host writes `origin.kind` and `entrypoint` on the owner's prompts (`absent` where the field is missing).
  */
 export async function ownerStats(file) {
   const { entries, skipped } = await readTranscript(file);
   const stats = { file, skipped, users: 0, origin: {}, entrypoints: {}, isMeta: 0, isSidechain: 0 };
   for (const entry of entries) {
-    if (entry.kind !== 'user') continue;
+    if (entry.kind !== 'user' && !(entry.kind === 'meta' && entry.isMeta)) continue;
     stats.users += 1;
     const origin = entry.origin && typeof entry.origin.kind === 'string' ? entry.origin.kind : 'absent';
     stats.origin[origin] = (stats.origin[origin] ?? 0) + 1;
