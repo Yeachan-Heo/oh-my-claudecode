@@ -843,4 +843,28 @@ describe('provider advisor verifyPath path handling', () => {
     const key = verify('/work/.env');
     check(key.refusal && key.refusal.includes('key file'), js(key));
   });
+  it('(P4) Windows NTFS stream aliases: a stream suffix does not hide a key file name or a forbidden component', () => {
+    const base = 'C:\\Users\\worker\\worktree';
+    const win = (...parts) => win32Path.join(...parts);
+    const names = ['.env::$DATA', '.env:secret', '.ENV::$data', 'notes.pem::$DATA', 'sub/.omc::$INDEX_ALLOCATION/state.txt', 'notes.txt::$DATA'];
+    const paths = new Map([[base.toLowerCase(), base]]);
+    for (const name of names) {
+      const full = win(base, ...name.split('/'));
+      paths.set(full.toLowerCase(), full);
+    }
+    const realpathFn = (p) => {
+      const hit = paths.get(String(p).toLowerCase());
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    const verify = (raw) => inputLib.verifyPath(raw, base, { realpathFn, env: {}, platform: 'win32' });
+    for (const name of ['.env::$DATA', '.env:secret', '.ENV::$data', 'notes.pem::$DATA']) {
+      const r = verify(name);
+      check(r.refusal && r.refusal.includes('key file'), `${name}: ${js(r)}`);
+    }
+    const component = verify('sub/.omc::$INDEX_ALLOCATION/state.txt');
+    check(component.refusal && component.refusal.includes('component .git, .claude or .omc'), js(component));
+    const plain = verify('notes.txt::$DATA');
+    check(plain.real && !plain.refusal, js(plain));
+  });
 });
