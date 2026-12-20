@@ -148,7 +148,7 @@ export const LINE_COMMENT_PATTERNS: Record<string, RegExp> = {
   vue: /<!--[\s\S]*?-->|\/\/.*$|\/\*[\s\S]*?\*\//gm,
   svelte: /<!--[\s\S]*?-->|\/\/.*$|\/\*[\s\S]*?\*\//gm,
   // SQL-style: --
-  sql: /--.*$|\/\*[\s\S]*?\*\//gm,
+  sql: /--.*$/gm,
   // Lua-style: --; the block form must come first, or --.*$ takes the opener
   lua: /--\[\[[\s\S]*?\]\]|--.*$/gm,
 };
