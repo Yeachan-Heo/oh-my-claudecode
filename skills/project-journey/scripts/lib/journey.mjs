@@ -1,8 +1,9 @@
 // Shared helpers of the project-journey scripts: local day and time keys, ISO weeks, token estimates, one-line titles and the
 // reading of the owner's sessions. Session rules come from the owner-goals prompt rules and the transcript reader.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createReadStream, existsSync, readdirSync, readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { join, sep } from 'node:path';
 import { maskSecrets } from '../../../../scripts/lib/jev-mask.mjs';
 import { listTranscripts, readTranscript } from '../../../../scripts/lib/transcript-reader.mjs';
 import { isOwnerTyped } from '../../../owner-goals/scripts/lib/owner-prompts.mjs';
@@ -66,16 +67,50 @@ export function createRootOf() {
   };
 }
 
+// The first working directory written in a transcript, read line by line up to the first record that has one; null when there is none.
+// The rest of the file is not parsed, so a transcript of another project costs one short read.
+export async function firstCwd(file) {
+  const input = createReadStream(file, { encoding: 'utf-8' });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.includes('"cwd"')) continue;
+      try {
+        const { cwd } = JSON.parse(line);
+        if (typeof cwd === 'string' && cwd !== '') return cwd;
+      } catch {
+        // Not a record: the line is skipped, as the transcript reader skips it.
+      }
+    }
+    return null;
+  } finally {
+    lines.close();
+    input.destroy();
+  }
+}
+
 // The sessions of every Claude transcript modified since `since` (epoch ms), oldest first. A session has its root (the project root of
 // its working directory, or the directory itself outside git, or '' without a working directory), its owner prompts (the prompts the
-// owner typed), the last assistant text of the main thread and its usage rows.
-export async function readSessions({ since = 0 } = {}) {
+// owner typed), the last assistant text of the main thread and its usage rows. With `root`, only the transcripts of that project are
+// parsed. A transcript whose working directory is no longer a git checkout (a removed worktree, for example) cannot be placed in a
+// project: it is counted in `stats.unplaced_transcripts`, and it is parsed only without `root`. `stats.transcripts_read` counts the
+// transcripts parsed. Subagent transcripts (`subagents/*.jsonl`) have no owner prompts; their usage rows are sidechain rows.
+export async function readSessions({ since = 0, root = null, includeSubagents = false, stats = {} } = {}) {
   const rootOf = createRootOf();
   const sessions = [];
-  for (const { file } of await listTranscripts({ since, codexDir: null })) {
+  stats.transcripts_read = 0;
+  stats.unplaced_transcripts = 0;
+  for (const { file } of await listTranscripts({ since, codexDir: null, includeSubagents })) {
+    const cwd = await firstCwd(file);
+    const resolved = rootOf(cwd);
+    const unplaced = cwd !== null && resolved === null;
+    if (unplaced) stats.unplaced_transcripts += 1;
+    const sessionRoot = resolved ?? cwd ?? '';
+    if (root !== null && (unplaced || sessionRoot !== root)) continue;
+    stats.transcripts_read += 1;
+    const subagent = file.includes(`${sep}subagents${sep}`);
     const { entries } = await readTranscript(file, { dedupeUserPrompts: true });
-    const cwd = entries.find((entry) => entry.cwd)?.cwd ?? null;
-    const prompts = entries
+    const prompts = subagent ? [] : entries
       .filter((entry) => isOwnerTyped(entry))
       .map((entry) => ({ ms: Date.parse(entry.ts), text: entry.text ?? '' }))
       .filter((prompt) => Number.isFinite(prompt.ms))
@@ -84,11 +119,12 @@ export async function readSessions({ since = 0 } = {}) {
     const last = texts.length > 0 ? texts[texts.length - 1] : null;
     const usage = entries
       .filter((entry) => entry.usage && Number.isFinite(Date.parse(entry.ts)))
-      .map((entry) => ({ ms: Date.parse(entry.ts), messageId: entry.messageId, isSidechain: entry.isSidechain, usage: entry.usage }));
+      .map((entry) => ({ ms: Date.parse(entry.ts), messageId: entry.messageId, isSidechain: entry.isSidechain || subagent, usage: entry.usage }));
     sessions.push({
       file,
       cwd,
-      root: rootOf(cwd) ?? cwd ?? '',
+      root: sessionRoot,
+      unplaced,
       prompts,
       lastText: last ? { ms: Date.parse(last.ts), text: last.text ?? '' } : null,
       usage,
@@ -110,8 +146,11 @@ export function tsvFilesIn(dir, pattern) {
 }
 
 // Runs git with the arguments in `cwd`, returning the stdout lines; a failing command throws with its message.
+// Output of a long history (about 60 bytes a commit) must fit, so the buffer is large; an overflow is reported as itself.
+const GIT_OUTPUT_BYTES = 256 * 1024 * 1024;
 export function gitLines(cwd, args) {
-  const result = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf-8' });
+  const result = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf-8', maxBuffer: GIT_OUTPUT_BYTES });
+  if (result.error) throw new Error(`git ${args[0]}: ${result.error.message}`);
   if (result.status !== 0) throw new Error((result.stderr || `git ${args[0]} failed`).trim());
   return result.stdout.split('\n').filter((line) => line !== '');
 }

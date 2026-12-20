@@ -8,8 +8,11 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { projectRootOf } from '../../owner-goals/scripts/request-ledger.mjs';
 import { gitLines, localDay, localTime, oneLine, readSessions } from './lib/journey.mjs';
+
+hardenWindowsExeSearch();
 
 const TITLE_CHARACTERS = 200;
 const DAY_MS = 86_400_000;
@@ -56,13 +59,15 @@ export async function summarizeYear(year, { sessions }) {
       for (const key of Object.keys(usage)) if (typeof row.usage[key] === 'number') usage[key] += row.usage[key];
     }
   }
-  const roots = [...new Set(counted.map(({ session }) => session.root).filter(Boolean))];
+  // Sessions whose directory is no longer a checkout name no project; the roots that fail to read are reported, not skipped.
+  const roots = [...new Set(counted.filter(({ session }) => !session.unplaced).map(({ session }) => session.root).filter(Boolean))];
   const hashes = new Set();
+  const unreadRoots = [];
   for (const root of roots) {
     try {
       for (const hash of gitLines(root, ['log', '--branches', `--since=${year}-01-01`, `--until=${Number(year) + 1}-01-01`, '--format=%H'])) hashes.add(hash);
-    } catch {
-      // Not a git repository (or no branches): it adds no commits.
+    } catch (error) {
+      unreadRoots.push(`${basename(root)}: ${error.message}`);
     }
   }
   return {
@@ -75,6 +80,7 @@ export async function summarizeYear(year, { sessions }) {
     busiest_day: busiest,
     longest_streak_days: longest,
     commits: hashes.size,
+    unread_roots: unreadRoots,
     titles: counted.map(({ own }) => {
       const prompt = own[0];
       const text = oneLine(prompt.text || '(no text)');
@@ -93,7 +99,7 @@ export function renderHtml(summary, { withTitles }) {
     ['Projects', summary.projects.length],
     ['Busiest day', summary.busiest_day ? `${summary.busiest_day.day} (${summary.busiest_day.count} prompts)` : 'none'],
     ['Longest run of active days', summary.longest_streak_days],
-    ['Commits', summary.commits],
+    ['Commits in the repositories', summary.commits],
   ];
   const table = rows.map(([label, value]) => `<tr><th>${escapeHtml(label)}</th><td>${escapeHtml(value)}</td></tr>`).join('\n');
   const projects = summary.projects.map((name) => `<li>${escapeHtml(name)}</li>`).join('\n');
@@ -130,7 +136,8 @@ async function main(argv) {
   });
   const year = values.year ?? String(new Date().getFullYear());
   if (!/^\d{4}$/.test(year)) throw new Error(`not a year: ${year}`);
-  const summary = await summarizeYear(year, { sessions: await readSessions() });
+  const stats = {};
+  const summary = await summarizeYear(year, { sessions: await readSessions({ stats }) });
   if (summary.sessions === 0) {
     process.stdout.write(`brak danych: no sessions in ${year}\n`);
     return;
@@ -150,6 +157,9 @@ async function main(argv) {
     `busiest_day: ${busiest}`,
     `longest_streak_days: ${summary.longest_streak_days}`,
     `commits: ${summary.commits}`,
+    `unplaced_transcripts: ${stats.unplaced_transcripts}`,
+    `unread_roots: ${summary.unread_roots.length}`,
+    ...summary.unread_roots.map((line) => `unread_root: ${line}`),
     `file: ${file}`,
     '',
   ].join('\n'));

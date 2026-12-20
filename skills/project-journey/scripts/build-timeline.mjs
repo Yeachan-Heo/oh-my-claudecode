@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { projectRootOf } from '../../owner-goals/scripts/request-ledger.mjs';
 import {
   dayHeading,
@@ -20,6 +21,8 @@ import {
   tsvFilesIn,
   tsvRows,
 } from './lib/journey.mjs';
+
+hardenWindowsExeSearch();
 
 // Above this many estimated tokens the timeline needs the owner's consent before it is read by a subagent.
 export const CONSENT_TOKENS = 100_000;
@@ -136,7 +139,8 @@ export function renderUsage({ project, sessions }) {
 }
 
 export async function buildProject({ root, project, stateDir = join(root, '.omc', 'state') }) {
-  const sessions = (await readSessions()).filter((session) => session.root === root);
+  const stats = {};
+  const sessions = await readSessions({ root, includeSubagents: true, stats });
   const sources = { commits: 0, sessions: 0, decisions: 0, verifications: 0 };
   const commits = commitEvents(root);
   const sessionRows = sessionEvents(sessions);
@@ -149,7 +153,7 @@ export async function buildProject({ root, project, stateDir = join(root, '.omc'
     (a, b) => a.ms - b.ms || KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || (a.title < b.title ? -1 : a.title > b.title ? 1 : 0),
   );
   const timeline = renderTimeline({ project, events, sources });
-  return { ...timeline, events, sources, sessions };
+  return { ...timeline, events, sources, sessions, stats };
 }
 
 async function main(argv) {
@@ -175,6 +179,8 @@ async function main(argv) {
     tokens: built.tokens,
     needs_consent: built.needsConsent,
     sources: built.sources,
+    transcripts_read: built.stats.transcripts_read,
+    unplaced_transcripts: built.stats.unplaced_transcripts,
   })}\n`);
 }
 

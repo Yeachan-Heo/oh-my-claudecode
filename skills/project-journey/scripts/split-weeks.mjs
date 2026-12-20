@@ -9,7 +9,10 @@ import { readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync, existsSync
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { dayHeading, isoWeekOf } from './lib/journey.mjs';
+
+hardenWindowsExeSearch();
 
 export const CARRY_FORWARD_WORDS = 350;
 
