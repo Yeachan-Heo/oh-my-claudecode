@@ -2,10 +2,12 @@ import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -84,7 +86,11 @@ describe('classifyTempFile', () => {
     const inScratch = makeFile('test_s.py', scratch);
     expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
-    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
+    // The temp root exists and the file lies outside it. The control under the root shows the null comes from the scope rule.
+    const tmpRoot = join(root, 'tmp-root');
+    mkdirSync(tmpRoot, { recursive: true });
+    expect(classifyTempFile(makeFile('test_d.py', join(root, 'elsewhere')), { tmpRoot })).toBeNull();
+    expect(classifyTempFile(makeFile('test_e.py', join(tmpRoot, 'work')), { tmpRoot })?.category).toBe('test');
   });
 
   it('rejects a file in the project directory under the temp root, and a file below a .git directory', () => {
@@ -170,6 +176,76 @@ describe('sweepTempCleanup', () => {
 
     expect(existsSync(resumed)).toBe(true);
     expect(entriesOf('sA').map((entry) => entry.path)).toContain(realpathSync(resumed));
+  });
+
+  it('drops a row whose file is gone, without an error and without deleting anything', () => {
+    const file = makeFile('test_gone.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    rmSync(file);
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([]);
+    expect(entriesOf('sA')).toHaveLength(0);
+    expect(readFileSync(join(stateDir, TEMP_CLEANUP_LOG), 'utf8')).toMatch(/DROPPED .*test_gone\.py missing/);
+  });
+
+  it('drops a row whose tracked file became a symlink or a directory, and leaves the target and the directory alone', () => {
+    // The inode check alone already drops these rows; the test pins the outcome: nothing behind the path is removed.
+    const target = makeFile('test_target.py', join(root, 'user'));
+    const linked = makeFile('test_linked.py');
+    const replaced = makeFile('test_dir.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: linked });
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: replaced });
+    rmSync(linked);
+    symlinkSync(target, linked);
+    rmSync(replaced);
+    mkdirSync(replaced);
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([]);
+    expect(existsSync(target)).toBe(true);
+    expect(existsSync(replaced)).toBe(true);
+    expect(entriesOf('sA')).toHaveLength(0);
+  });
+
+  it('drops a row whose parent directory was swapped for a symlink, and keeps the file the symlink points to', () => {
+    const project = join(root, 'work', 'proj');
+    const file = makeFile('test_moved.py', project);
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    const moved = join(root, 'user-proj');
+    renameSync(project, moved);
+    symlinkSync(moved, project);
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([]);
+    expect(existsSync(join(moved, 'test_moved.py'))).toBe(true);
+    expect(entriesOf('sA')).toHaveLength(0);
+  });
+
+  it('drops a hand-written row whose file lies outside the temp root, and deletes nothing there', () => {
+    // The state file is read back without a check, so a row can name any file. Only the scope rule can refuse this one.
+    const tmpRoot = join(root, 'tmp-root');
+    mkdirSync(tmpRoot, { recursive: true });
+    const outside = makeFile('test_user.py', join(root, 'work'));
+    const inside = makeFile('test_inside.py', tmpRoot);
+    const row = (path: string) => ({
+      path: realpathSync(path),
+      inode: lstatSync(path).ino,
+      size: 1,
+      category: 'test',
+      trackedAt: new Date().toISOString(),
+      sessionId: 'sA',
+    });
+    writeTempTracked(sessionFile('sA'), { endedAt: null, entries: [row(outside), row(inside)] });
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA', tmpRoot });
+
+    expect(existsSync(outside)).toBe(true);
+    expect(result.deleted).toEqual([realpathSync(inside)]);
+    expect(entriesOf('sA')).toHaveLength(0);
   });
 
   it('keeps the test files of another session that is still running', () => {

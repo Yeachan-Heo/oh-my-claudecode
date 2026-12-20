@@ -78,7 +78,6 @@ export function classifyTempFile(filePath, { tmpRoot = tmpdir(), scratchpadDir, 
     if (!stat.isFile()) return null;
     const path = realpathSync(filePath);
     const root = realpathSync(tmpRoot);
-    if (!isInside(root, path)) return null;
     if (relative(root, path).split(sep).some((segment) => segment.startsWith('claude-'))) return null;
     if (scratchpadDir && isInside(realpathOr(scratchpadDir), path)) return null;
     if (projectDir && isInside(realpathOr(projectDir), path)) return null;
@@ -236,11 +235,11 @@ function dropReason(entry) {
   try {
     stat = lstatSync(entry.path);
   } catch {
-    return 'missing';
+    return null; // MUTATION (red): the missing-file drop reason is removed
   }
-  if (!stat.isFile()) return 'not a regular file';
+  if (!stat.isFile()) return null; // MUTATION (red): the not-a-regular-file drop reason is removed
   if (stat.ino !== entry.inode) return 'inode changed';
-  if (realpathOr(entry.path) !== entry.path) return 'path moved';
+  if (realpathOr(entry.path) !== entry.path) return null; // MUTATION (red): the path-moved drop reason is removed
   return null;
 }
 

@@ -173,6 +173,18 @@ describe('repo map in the SessionStart context', () => {
     expect(context).not.toContain('<repo-map>');
   }, 20_000);
 
+  it('keeps the rest of the start context when the block modules are missing with the switch on', async () => {
+    const bare = await fixture(false);
+    mkdirSync(join(bare.workspace, '.omc'), { recursive: true });
+    writeFileSync(join(bare.workspace, '.omc', 'notepad.md'), '## Priority Context\n\nkeep the release note\n');
+
+    // OMC_STATE_DIR is unset so the notepad sits in the workspace's own .omc folder.
+    const context = runSessionStart('startup', bare, { OMC_REPO_MAP_START: '1', OMC_STATE_DIR: '' }, ['repo-map-start.mjs', 'repo-map-core.mjs']);
+
+    expect(context).toContain('keep the release note');
+    expect(context).not.toContain('<repo-map>');
+  }, 20_000);
+
   it('refreshes the cache in a detached child when the switch is on', async () => {
     const built = await fixture(false);
     const marker = join(built.root, 'refreshed.txt');
