@@ -478,6 +478,17 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the failure inside stderr is recorded as red').toBe(false);
   });
 
+  it('treats an explicit zero exit code as authoritative over failure-like log text', () => {
+    editTest();
+    POST_BASH_STRUCTURED('npx vitest run', {
+      stdout: `${PASS}\nThe command log quoted an old line:\nError: Exit code 1`,
+      stderr: '',
+      exitCode: 0,
+      interrupted: false,
+    }, STRICT);
+    expect(preEditSource().denied, 'exitCode 0 records green, not red').toBe(true);
+  });
+
   it('rejects a background TaskOutput result that predates a newer test edit', () => {
     editTest();
     START_BACKGROUND_BASH('npx vitest run', 'bg-stale', STRICT);

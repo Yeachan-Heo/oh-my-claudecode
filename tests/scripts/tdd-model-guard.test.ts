@@ -191,6 +191,29 @@ describe('claude launcher (scripts/provider/lib/claude-child.cjs)', () => {
     expect(JSON.parse(result.stdout)).toEqual({ worker: null, role: null, cwd: null, path: realDir });
   });
 
+  it('skips non-executable and directory claude candidates on PATH', async () => {
+    const { runClaudeChild } = require('../../scripts/provider/lib/claude-child.cjs');
+    const nonExecDir = join(dir, 'nonexec-bin');
+    const directoryDir = join(dir, 'dir-bin');
+    const realDir = join(dir, 'real-bin');
+    mkdirSync(nonExecDir, { recursive: true });
+    mkdirSync(join(directoryDir, 'claude'), { recursive: true });
+    mkdirSync(realDir, { recursive: true });
+    writeFileSync(join(nonExecDir, 'claude'), '#!/bin/sh\nexit 9\n');
+    chmodSync(join(nonExecDir, 'claude'), 0o644);
+    const real = join(realDir, 'claude');
+    writeFileSync(real, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ ok: true }));\n`);
+    chmodSync(real, 0o755);
+    const result = await runClaudeChild({
+      prompt: '',
+      timeoutMs: 5000,
+      env: { PATH: `${nonExecDir}${delimiter}${directoryDir}${delimiter}${realDir}` },
+    });
+    expect(result.error).toBeNull();
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ ok: true });
+  });
+
   it('gives the child no ANTHROPIC_* variables and DISABLE_OMC=1', async () => {
     const { runClaudeChild } = require('../../scripts/provider/lib/claude-child.cjs');
     const echo = join(dir, 'echo-claude');

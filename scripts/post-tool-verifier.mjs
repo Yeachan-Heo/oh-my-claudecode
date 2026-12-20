@@ -510,18 +510,22 @@ function tddBashOutcome(rawResponse, fallbackText) {
   // Read tool output may prefix every line with its line number and an arrow; strip it only for failure matching.
   const failureText = text.replace(/^\s*\d+→/gm, '');
   if (!object) {
-    return { interrupted: false, failed: isNonZeroExitWithOutput(failureText) || CLAUDE_FAILED_EXIT_LINE.test(failureText), text };
+    return { interrupted: false, failed: isNonZeroExitWithOutput(failureText) || CLAUDE_FAILED_EXIT_LINE.test(failureText), text, authoritativeExit: false };
   }
-  if (object.interrupted === true || object.is_interrupt === true) return { interrupted: true, failed: false, text };
+  if (object.interrupted === true || object.is_interrupt === true) {
+    return { interrupted: true, failed: false, text, authoritativeExit: false };
+  }
   const rawCode = object.exitCode ?? object.exit_code ?? object.exit_status;
   const code = typeof rawCode === 'number' ? rawCode : typeof rawCode === 'string' && /^-?\d+$/.test(rawCode.trim()) ? Number(rawCode) : null;
-  const failed = (code !== null && code !== 0)
-    || object.is_error === true
-    || object.isError === true
-    || isNonZeroExitWithOutput(failureText)
-    || CLAUDE_FAILED_EXIT_LINE.test(failureText)
-    || /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(failureText);
-  return { interrupted: false, failed, text };
+  const authoritativeExit = code !== null;
+  const failed = authoritativeExit
+    ? code !== 0
+    : object.is_error === true
+      || object.isError === true
+      || isNonZeroExitWithOutput(failureText)
+      || CLAUDE_FAILED_EXIT_LINE.test(failureText)
+      || /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(failureText);
+  return { interrupted: false, failed, text, authoritativeExit };
 }
 
 // A Read of a background output file is only a completion when the content carries a terminal test result:
@@ -547,6 +551,7 @@ const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
 function tddBackgroundReadOutcome(rawResponse, fallbackText) {
   const outcome = tddBashOutcome(rawResponse, fallbackText);
   if (outcome.interrupted) return { ...outcome, failed: false, terminal: false };
+  if (outcome.authoritativeExit) return { ...outcome, terminal: true };
   const failureText = outcome.text.replace(/^\s*\d+→/gm, '');
   if (outcome.failed || TDD_BACKGROUND_READ_FAILURE_PATTERNS.some((pattern) => pattern.test(failureText))) {
     return { ...outcome, failed: true, terminal: true };

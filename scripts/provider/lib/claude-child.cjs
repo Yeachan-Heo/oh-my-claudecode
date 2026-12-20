@@ -12,7 +12,7 @@
 // Test seam: OMC_CLAUDE_CHILD_BIN names the binary instead of `claude` from PATH (the caller passes the environment);
 // a caller that passes `binary` to runClaudeChild uses that path instead.
 const { spawn } = require('node:child_process');
-const { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync } = require('node:fs');
+const { accessSync, closeSync, constants: fsConstants, mkdtempSync, openSync, readSync, rmSync, statSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { delimiter, join } = require('node:path');
 const { stripOverrides, stripProviderEnv } = require('./env.cjs');
@@ -59,13 +59,23 @@ function childEnv(env) {
   return clean;
 }
 
-// The claude binary: the test seam, otherwise the first `claude` on PATH that is not a generated provider shim.
+function isExecutableFile(file) {
+  try {
+    if (!statSync(file).isFile()) return false;
+    if (process.platform !== 'win32') accessSync(file, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// The claude binary: the test seam, otherwise the first executable, non-shim `claude` on PATH.
 function childBinary(env) {
   const explicit = String(env.OMC_CLAUDE_CHILD_BIN || '').trim();
   if (explicit) return explicit;
   for (const dir of childPath(env)) {
     const candidate = join(dir, 'claude');
-    if (existsSync(candidate)) return candidate;
+    if (isExecutableFile(candidate)) return candidate;
   }
   return 'claude';
 }
