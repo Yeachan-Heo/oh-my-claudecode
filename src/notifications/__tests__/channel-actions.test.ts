@@ -232,12 +232,16 @@ describe("runChannelAction: send, react and the target check", () => {
         return { platform: "fake-chat", success: true, messageId: "a1" };
       },
     });
+    process.env.OMC_FAKE_CHAT = "1";
+    try {
+      const result = await act({ action: "send", channel: "fake-chat", message: "hi" });
 
-    const result = await act({ action: "send", channel: "fake-chat", message: "hi" });
-
-    expect(result).toBe("sent a1");
-    expect(sent).toEqual(["hi"]);
-    expect(calls).toHaveLength(0);
+      expect(result).toBe("sent a1");
+      expect(sent).toEqual(["hi"]);
+      expect(calls).toHaveLength(0);
+    } finally {
+      delete process.env.OMC_FAKE_CHAT;
+    }
   });
 
   it("refuses react on a chat adapter, which only supports send", async () => {

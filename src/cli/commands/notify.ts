@@ -5,7 +5,8 @@ import { platformSwitchName } from '../../notifications/platforms/registry.js';
 import { getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
 import { dispatchNotifications } from '../../notifications/dispatcher.js';
 import { redactTokens } from '../../notifications/redact.js';
-import type { NotificationConfig, NotificationPayload } from '../../notifications/types.js';
+import { projectFile } from '../../notifications/channel-actions.js';
+import type { NotificationConfig, NotificationPayload, NotificationResult } from '../../notifications/types.js';
 
 const SEND_EVENT = 'script-message';
 
@@ -34,6 +35,8 @@ export interface NotifySendOptions {
 
 export interface NotifySendDeps {
   config: NotificationConfig | null;
+  /** Checks a --file path and returns the path to read; a refusal throws. Absent: the path is read as given. */
+  checkFile?(path: string): string;
   readFile(path: string): string;
   readStdin(): Promise<string>;
   stdinIsTTY: boolean;
@@ -79,7 +82,7 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
       body = options.message;
     } else if (options.file !== undefined) {
       if (options.file === '-' && deps.stdinIsTTY) return refuse('no message: stdin is a terminal and no text was given.');
-      body = options.file === '-' ? await deps.readStdin() : deps.readFile(options.file);
+      body = options.file === '-' ? await deps.readStdin() : deps.readFile(deps.checkFile ? deps.checkFile(options.file) : options.file);
     } else if (deps.stdinIsTTY) {
       return refuse('no message: pass a message, --file, or pipe the text on stdin.');
     } else {
@@ -99,25 +102,35 @@ export async function runNotifySend(options: NotifySendOptions, deps: NotifySend
     timestamp: new Date().toISOString(),
   };
   const dispatch = await dispatchNotifications(deps.config, SEND_EVENT, payload, undefined, targets);
+  // A target without a result was held by its handoff gate or did not run: it is reported as failed, never as sent.
+  const answered = new Set(dispatch.results.map((result) => result.platform));
+  const unanswered: NotificationResult[] = targets
+    .filter((target) => !answered.has(target))
+    .map((target) => ({
+      platform: target,
+      success: false,
+      error: 'no result: the handoff gate held the send or the platform did not run',
+    }));
+  const results = [...dispatch.results, ...unanswered];
 
   const stdout: string[] = [];
   const stderr: string[] = [];
-  for (const result of dispatch.results) {
+  for (const result of results) {
     if (result.success) {
       stdout.push(`${result.platform}: sent`);
     } else {
       stderr.push(`${result.platform}: ${redactTokens(result.error ?? 'unknown error')}`);
     }
   }
-  const sent = dispatch.results.length > 0 && dispatch.results.every((result) => result.success);
+  const sent = results.length > 0 && results.every((result) => result.success);
   if (options.json) {
-    const results = dispatch.results.map((result) => ({
+    const jsonResults = results.map((result) => ({
       platform: result.platform,
       success: result.success,
       ...(result.messageId !== undefined && { messageId: result.messageId }),
       ...(result.error !== undefined && { error: redactTokens(result.error) }),
     }));
-    return { code: sent ? 0 : 1, stdout: [JSON.stringify({ results })], stderr };
+    return { code: sent ? 0 : 1, stdout: [JSON.stringify({ results: jsonResults })], stderr };
   }
   return { code: sent ? 0 : 1, stdout: options.quiet ? [] : stdout, stderr };
 }
@@ -143,6 +156,7 @@ function sendCommand(): Command {
         { ...options, message },
         {
           config: getNotificationConfig(),
+          checkFile: (path) => projectFile(path).filePath,
           readFile: (path) => readFileSync(path, 'utf8'),
           readStdin: readAllStdin,
           stdinIsTTY: process.stdin.isTTY === true,

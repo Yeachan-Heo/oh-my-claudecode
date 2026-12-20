@@ -46,7 +46,7 @@ export function allowFilePath(platform: string): string {
   return getGlobalOmcStatePath("notify", `allow-${platform}.json`);
 }
 
-function readAllowFile(path: string): string[] {
+export function readAllowFile(path: string): string[] {
   if (!existsSync(path)) return [];
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
