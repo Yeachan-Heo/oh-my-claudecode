@@ -1599,4 +1599,131 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     runCase('worker tip fast-forward integrated by leader', 'integrated-ff');
     runCase('worker incorporates leader merge of its implementation', 'leader-merged-impl');
   });
+
+  it('(46) provenance reflog failure/empty/mismatch and history-probe failure fallbacks', () => {
+    const { taskRow } = logModule();
+    const makeRepo = (f) => {
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, 'git init');
+      writeFileSync(join(repo, 'a.txt'), 'base\n');
+      assert.equal(git('add', 'a.txt').status, 0, 'git add');
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, 'git commit base');
+      return { repo, git, baseSha: git('rev-parse', 'HEAD').stdout.trim(), main: git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim() };
+    };
+    const writeWrap = (f, body) => {
+      const wrapper = join(f.dir, 'git-wrap.cjs');
+      writeFileSync(wrapper, `#!${process.execPath}\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\n${body}\nconst r = spawnSync('git', args, { stdio: 'inherit' });\nprocess.exit(r.status === null ? 1 : r.status);\n`, { mode: 0o755 });
+      return wrapper;
+    };
+    const writeMeta = (f, repo, team, baseSha) => {
+      const metaDir = join(repo, '.omc', 'state', 'team', team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+    };
+    for (const mode of ['fail', 'empty', 'mismatch']) {
+      const f = fixture();
+      const { repo, git, baseSha, main } = makeRepo(f);
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      assert.equal(git('checkout', '-q', '-b', branch).status, 0, `${mode}: checkout branch`);
+      writeFileSync(join(repo, 'a.txt'), 'worker\n');
+      assert.equal(git('commit', '-q', '-am', 'worker').status, 0, `${mode}: worker commit`);
+      assert.equal(git('checkout', '-q', main).status, 0, `${mode}: back to main`);
+      assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${mode}: fast-forward merge`);
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      writeMeta(f, repo, z.team, baseSha);
+      const body = mode === 'fail' ? "if (args[0] === 'reflog') process.exit(1);" : mode === 'empty' ? "if (args[0] === 'reflog') process.exit(0);" : "if (args[0] === 'reflog') { console.log('0000000000000000000000000000000000000000\\u0000commit: wrong'); process.exit(0); }";
+      const w = taskRow(z.id, { env: { ...f.env, OMC_PROVIDER_TASK_GIT_BIN: writeWrap(f, body) } });
+      assert.equal(w.base_sha, baseSha.slice(0, 12), `${mode}: falls back to wtBase`);
+      assert.equal(w.files_changed, 1, `${mode}: change count`);
+      assert.ok(!w.warnings.includes('success_without_changes'), `${mode}: not downgraded`);
+    }
+    {
+      const f = fixture();
+      const { repo, git, baseSha, main } = makeRepo(f);
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      assert.equal(git('checkout', '-q', '-b', branch).status, 0, 'history-fail: checkout branch');
+      writeFileSync(join(repo, 'a.txt'), 'worker impl\n');
+      assert.equal(git('commit', '-q', '-am', 'impl').status, 0, 'history-fail: impl commit');
+      assert.equal(git('checkout', '-q', main).status, 0, 'history-fail: back to main');
+      assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status, 0, 'history-fail: merge impl');
+      const leaderMerge = git('rev-parse', 'HEAD').stdout.trim();
+      assert.equal(git('checkout', '-q', branch).status, 0, 'history-fail: back to branch');
+      assert.equal(git('merge', '-q', '--ff-only', leaderMerge).status, 0, 'history-fail: incorporate merge');
+      writeFileSync(join(repo, 'debug.txt'), 'debug\n');
+      assert.equal(git('add', 'debug.txt').status, 0, 'history-fail: add debug');
+      assert.equal(git('commit', '-q', '-m', 'add debug').status, 0, 'history-fail: commit add debug');
+      assert.equal(git('rm', '-q', 'debug.txt').status, 0, 'history-fail: rm debug');
+      assert.equal(git('commit', '-q', '-m', 'remove debug').status, 0, 'history-fail: commit remove debug');
+      assert.equal(git('checkout', '-q', main).status, 0, 'history-fail: back to main');
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      writeMeta(f, repo, z.team, baseSha);
+      const wrapper = writeWrap(f, "if (args[0] === 'reflog') process.exit(1);\nif (args[0] === 'rev-list' && args.includes('--parents')) process.exit(1);");
+      const w = taskRow(z.id, { env: { ...f.env, OMC_PROVIDER_TASK_GIT_BIN: wrapper } });
+      assert.equal(w.base_sha, leaderMerge.slice(0, 12), 'history-fail: boundary selected');
+      assert.equal(w.files_changed, 0, 'history-fail: cleanup suffix reads zero');
+      assert.ok(w.warnings.includes('success_without_changes'), 'history-fail: downgraded');
+    }
+  });
+
+  it('(47) worker fast-forwards to a leader merge of its impl, and unrelated leader merge is not worker provenance', () => {
+    const { taskRow } = logModule();
+    const runCase = (label, kind) => {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${label}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'old\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${label}: git add`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${label}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      let expectedBase;
+      if (kind === 'q2') {
+        assert.equal(git('checkout', '-q', '-b', branch).status, 0, `${label}: checkout branch`);
+        writeFileSync(join(repo, 'a.txt'), 'worker impl\n');
+        assert.equal(git('commit', '-q', '-am', 'impl').status, 0, `${label}: impl commit`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${label}: back to main`);
+        assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status, 0, `${label}: merge impl`);
+        const merged = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('checkout', '-q', branch).status, 0, `${label}: back to branch`);
+        assert.equal(git('merge', '-q', '--ff-only', merged).status, 0, `${label}: fast-forward to merge`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${label}: back to main`);
+        expectedBase = baseSha;
+      } else {
+        assert.equal(git('checkout', '-q', '-b', 'feature').status, 0, `${label}: feature branch`);
+        writeFileSync(join(repo, 'a.txt'), 'upstream\n');
+        assert.equal(git('commit', '-q', '-am', 'feature').status, 0, `${label}: feature commit`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${label}: back to main`);
+        assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge feature', 'feature').status, 0, `${label}: merge feature`);
+        const merged = git('rev-parse', 'HEAD').stdout.trim();
+        assert.equal(git('branch', branch, baseSha).status, 0, `${label}: branch at base`);
+        assert.equal(git('checkout', '-q', branch).status, 0, `${label}: checkout branch`);
+        assert.equal(git('merge', '-q', '--ff-only', main).status, 0, `${label}: incorporate leader feature`);
+        writeFileSync(join(repo, 'a.txt'), 'old\n');
+        assert.equal(git('commit', '-q', '-am', 'restore').status, 0, `${label}: worker restore commit`);
+        assert.equal(git('checkout', '-q', main).status, 0, `${label}: back to main`);
+        expectedBase = merged;
+      }
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      const metaDir = join(repo, '.omc', 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+      const w = taskRow(z.id, { env: f.env });
+      assert.equal(w.base_sha, expectedBase.slice(0, 12), `${label}: selected base`);
+      assert.equal(w.files_changed, 1, `${label}: change count`);
+      assert.equal(w.added, 1, `${label}: added`);
+      assert.equal(w.removed, 1, `${label}: removed`);
+      assert.ok(!w.warnings.includes('success_without_changes'), `${label}: not downgraded`);
+    };
+    runCase('worker fast-forwards to leader merge of its impl', 'q2');
+    runCase('unrelated leader feature merge is not worker provenance', 'q3');
+  });
 });

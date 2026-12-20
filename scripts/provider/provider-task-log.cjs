@@ -401,7 +401,19 @@ const firstParentBase = (branch, cwd, env, opts) => {
   if (parent.code !== 0 || !SHA_RE.test(parent.out)) return null;
   return isAncestor(parent.out, branch, cwd, env, opts) ? parent.out : null;
 };
+const branchReflogEntries = (branch, cwd, env, opts, limit = 200) => {
+  const r = git(['reflog', 'show', '--format=%H%x00%gs', '-n', String(limit), `refs/heads/${branch}`], cwd, env, opts);
+  if (r.code !== 0) return null;
+  return r.out.split('\n').filter(Boolean).map((line) => {
+    const [sha, subject = ''] = line.split('\u0000');
+    return { sha, subject };
+  });
+};
 const boundaryIncludesWorkerCommits = (boundary, branch, wtBase, cwd, env, opts) => {
+  const entries = branchReflogEntries(branch, cwd, env, opts);
+  if (entries) {
+    return entries.some(({ sha }) => SHA_RE.test(sha) && sha !== boundary && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
+  }
   const r = git(['rev-list', '--parents', '-n', '1', boundary], cwd, env, opts);
   if (r.code !== 0) return false;
   const parts = r.out.split(/\s+/).filter(Boolean);
@@ -411,11 +423,9 @@ const boundaryIncludesWorkerCommits = (boundary, branch, wtBase, cwd, env, opts)
   return false;
 };
 const branchTipInheritedFromLeader = (branch, branchTip, cwd, env, opts) => {
-  const r = git(['reflog', 'show', '--format=%H%x00%gs', '-n', '1', `refs/heads/${branch}`], cwd, env, opts);
-  if (r.code !== 0 || !r.out) return false;
-  const [sha, subject = ''] = r.out.split('\u0000');
-  if (sha !== branchTip) return false;
-  return /^(merge |reset:|branch:|pull |checkout: removing)/.test(subject);
+  const entries = branchReflogEntries(branch, cwd, env, opts, 1);
+  if (!entries || entries.length !== 1 || entries[0].sha !== branchTip) return false;
+  return /^(merge |reset:|branch:|pull |checkout: removing)/.test(entries[0].subject);
 };
 const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const out = { branch: null, base_sha: null, files_changed: null, added: null, removed: null, success_without_changes: false };
@@ -431,7 +441,7 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
     const boundary = firstParentBase(branch, cwd, env, opts);
     if (boundary && wtBase !== boundary) {
       if (boundary === branchTip) {
-        baseSha = branchTipInheritedFromLeader(branch, branchTip, cwd, env, opts) ? boundary : wtBase;
+        baseSha = !boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts) && branchTipInheritedFromLeader(branch, branchTip, cwd, env, opts) ? boundary : wtBase;
       } else if (isAncestor(wtBase, boundary, cwd, env, opts)) {
         baseSha = boundaryIncludesWorkerCommits(boundary, branch, wtBase, cwd, env, opts) ? wtBase : boundary;
       } else if (isAncestor(boundary, wtBase, cwd, env, opts)) baseSha = wtBase;
