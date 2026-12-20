@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 
@@ -169,5 +169,87 @@ describe('config migration apply and rollback', () => {
       expect(statSync(file).mode & 0o777).toBe(0o600);
     }
     expect(existsSync(join(stateDir, 'entries-before.json'))).toBe(true);
+  });
+
+  it('keeps the mode of a copied skill script through apply, and of .mcp.json through apply and rollback', () => {
+    const skillDir = join(projectDir, '.agents', 'skills', 'tool');
+    mkdirSync(join(skillDir, 'scripts'), { recursive: true });
+    writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: tool\ndescription: runs a script\n---\n# Tool\n');
+    writeFileSync(join(skillDir, 'scripts', 'run.sh'), '#!/bin/sh\necho ok\n');
+    chmodSync(join(skillDir, 'scripts', 'run.sh'), 0o755);
+    chmodSync(mcpPath, 0o640);
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+
+    const { id } = applyMigrationPlan(plan, { overwrite: false });
+
+    expect(statSync(join(projectDir, '.claude', 'skills', 'tool', 'scripts', 'run.sh')).mode & 0o777).toBe(0o755);
+    expect(statSync(mcpPath).mode & 0o777).toBe(0o640);
+
+    rollbackMigration(id, projectDir);
+
+    expect(statSync(mcpPath).mode & 0o777).toBe(0o640);
+    expect(existsSync(join(projectDir, '.claude', 'skills', 'tool', 'scripts', 'run.sh'))).toBe(false);
+  });
+
+  it('names the migration id when the manifest cannot be written after the servers were written', () => {
+    // The manifest goes under <project>/.omc; a file in its place makes its write fail after .mcp.json was written.
+    writeFileSync(join(projectDir, '.omc'), 'not a directory');
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+
+    expect(() => applyMigrationPlan(plan, { overwrite: false })).toThrow(/migration \S+ was applied, but its manifest could not be written/);
+    expect(readJson(mcpPath).mcpServers.alpha).toEqual({ command: 'alpha-bin' });
+  });
+
+  // Permission bits do not stop root from writing, so the write-failure cases do not run as root.
+  const itUnlessRoot = process.getuid?.() === 0 ? it.skip : it;
+  itUnlessRoot('a rollback that fails on a write keeps its records, so a retry rolls the imported servers back', () => {
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+    const { id } = applyMigrationPlan(plan, { overwrite: false });
+    // A key added after apply makes .mcp.json differ, so the servers are reverted one by one, and that rewrite fails.
+    const edited = readJson(mcpPath);
+    edited.userOwned = { command: 'mine' };
+    writeFileSync(mcpPath, JSON.stringify(edited, null, 2));
+    chmodSync(projectDir, 0o555);
+    try {
+      expect(() => rollbackMigration(id, projectDir)).toThrow();
+    } finally {
+      chmodSync(projectDir, 0o755);
+    }
+
+    const retry = rollbackMigration(id, projectDir);
+
+    expect(retry.removed.sort()).toEqual(['alpha', 'gamma']);
+    const doc = readJson(mcpPath);
+    expect(doc.mcpServers.alpha).toBeUndefined();
+    expect(doc.mcpServers.gamma).toBeUndefined();
+    expect(doc.mcpServers.beta).toEqual({ command: 'other-bin' });
+    expect(doc.userOwned).toEqual({ command: 'mine' });
+  });
+
+  it('refuses a user registry that became a JSON array between the preview and apply, and leaves it as it was', () => {
+    const registryPath = process.env.OMC_MCP_REGISTRY_PATH as string;
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, '{}');
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: projectDir });
+    writeFileSync(registryPath, '[]');
+
+    expect(() => applyMigrationPlan(plan, { overwrite: false })).toThrow(/Expected a JSON object/);
+    expect(readFileSync(registryPath, 'utf-8')).toBe('[]');
+  });
+
+  it('does not write a server whose Codex keys the import does not carry, even with overwrite', () => {
+    writeFileSync(join(codexDir, 'config.toml'), [
+      '[mcp_servers.remote]',
+      'url = "https://example.test/mcp"',
+      'bearer_token_env_var = "REMOTE_TOKEN"',
+      '',
+    ].join('\n'));
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'project', projectRoot: projectDir });
+
+    const { written, skipped } = applyMigrationPlan(plan, { overwrite: true });
+
+    expect(readJson(mcpPath).mcpServers.remote).toBeUndefined();
+    expect(written.map(item => item.name)).not.toContain('remote');
+    expect(skipped).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'remote', action: 'conflict' })]));
   });
 });

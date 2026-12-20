@@ -4,7 +4,8 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'fs';
+import { execFileSync } from 'child_process';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { fileURLToPath } from 'url';
@@ -25,6 +26,89 @@ import { buildAllTools } from '../mcp/tool-registry.js';
 
 const SESSION_SEARCH = `${TOOLPRUNE_MCP_PREFIX}session_search`;
 const NOW = 1_800_000_000;
+const POST_TOOL_VERIFIER = fileURLToPath(new URL('../../scripts/post-tool-verifier.mjs', import.meta.url));
+
+// A git repository with a subdirectory, both under a real path (the tmp directory may be a link).
+function repoWithSubdirectory() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'toolprune-root-')));
+  const repo = join(root, 'repo');
+  mkdirSync(join(repo, 'sub'), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: repo });
+  return { root, repo: realpathSync(repo), sub: join(realpathSync(repo), 'sub') };
+}
+
+describe('tool pruning: one project key and the state under the git root', () => {
+  const APPLY = { OMC_TOOLPRUNE: 'apply' };
+
+  it('SessionStart in a subdirectory reads the sessions of the repository and writes the state under its root', () => {
+    const { root, repo, sub } = repoWithSubdirectory();
+    try {
+      const statsFile = join(root, 'stats.json');
+      // Six quiet sessions of the repository (updated more than the quiet window ago), none of which used NotebookEdit.
+      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', SESSION_SEARCH]), 7200 + n));
+      writeFileSync(statsFile, JSON.stringify(statsOf(sessions)));
+
+      const notice = applyToolPruneAtSessionStart(sub, { env: APPLY, statsFile, nowSec: NOW });
+
+      expect(notice).not.toBeNull();
+      expect(existsSync(join(repo, '.omc', 'state', 'toolprune.json'))).toBe(true);
+      expect(existsSync(join(sub, '.omc'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toContain('NotebookEdit');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('the PostToolUse verifier records the repository root as the project of a session run from a subdirectory', () => {
+    const { root, repo, sub } = repoWithSubdirectory();
+    try {
+      const configDir = join(root, 'claude');
+      mkdirSync(configDir, { recursive: true });
+      execFileSync(process.execPath, [POST_TOOL_VERIFIER], {
+        input: JSON.stringify({
+          hook_event_name: 'PostToolUse',
+          cwd: sub,
+          session_id: 'project-key-session',
+          tool_name: 'Read',
+          tool_input: { file_path: join(sub, 'notes.txt') },
+          tool_response: {},
+        }),
+        env: {
+          ...process.env,
+          HOME: root,
+          CLAUDE_CONFIG_DIR: configDir,
+          OMC_TOOLPRUNE: 'propose',
+          OMC_QUIET: '1',
+          OMC_STATE_DIR: '',
+          CLAUDE_PLUGIN_ROOT: '',
+          DISABLE_OMC: '',
+          OMC_SKIP_HOOKS: '',
+        },
+        encoding: 'utf8',
+      });
+      const stats = JSON.parse(readFileSync(join(configDir, '.session-stats.json'), 'utf8'));
+      expect(stats.sessions['project-key-session'].project).toBe(repo);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('outside a git repository the state stays in the project directory', () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'toolprune-plain-')));
+    try {
+      const statsFile = join(dir, 'stats.json');
+      const project = join(dir, 'project');
+      mkdirSync(project, { recursive: true });
+      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(project, usageExcept(['NotebookEdit', SESSION_SEARCH]), 7200 + n));
+      writeFileSync(statsFile, JSON.stringify(statsOf(sessions)));
+
+      expect(applyToolPruneAtSessionStart(project, { env: APPLY, statsFile, nowSec: NOW })).not.toBeNull();
+      expect(existsSync(join(project, '.omc', 'state', 'toolprune.json'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'toolprune-test-'));
