@@ -407,6 +407,8 @@ export function sanitizeForKeywordDetection(text: string): string {
   result = result.replace(/<!--[\s\S]*?-->/g, '');
   // Keep optional closing-tag attributes on one line and stop at adjacent tags.
   result = result.replace(/<(\w[\w-]*)[\s>][\s\S]*?<\/\1(?:[ \t][^<>\r\n]*)?>/g, '');
+  // An opening system-reminder with no closing tag is truncated hook context: drop it to the end, as an unclosed role block was dropped before.
+  result = result.replace(/^[ \t]*<system-reminder\b[^>]*>[\s\S]*$/m, '');
   // Remove self-closing XML tags
   result = result.replace(/<\w[\w-]*(?:\s[^>]*)?\/>/g, '');
   // Remove URLs
