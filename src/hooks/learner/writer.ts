@@ -7,6 +7,7 @@
 import { writeFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { ensureSkillsDir, getSkillsDir } from './finder.js';
+import { loadAllSkills } from './loader.js';
 import { generateSkillFrontmatter } from './parser.js';
 import { validateExtractionRequest } from './validator.js';
 import { DEBUG_ENABLED } from './constants.js';
@@ -97,7 +98,8 @@ ${request.problem}
 ${request.solution}
 `;
 
-  const safeSkillName = sanitizeFilename(skillName);
+  // A name without ASCII letters or digits sanitizes to '', which would write '.md'.
+  const safeSkillName = sanitizeFilename(skillName) || metadata.id;
   const filename = `${safeSkillName}.md`;
   const skillsDir = getSkillsDir(request.targetScope, projectRoot || undefined);
   const filePath = join(skillsDir, filename);
@@ -140,8 +142,11 @@ export function checkDuplicateTriggers(
   triggers: string[],
   projectRoot: string | null
 ): { isDuplicate: boolean; existingSkillId?: string } {
-  // Import dynamically to avoid circular dependency
-  const { loadAllSkills } = require('./loader.js');
+  // With no triggers, the overlap test below would be 0 >= 0 and match any skill.
+  if (triggers.length === 0) {
+    return { isDuplicate: false };
+  }
+
   const skills = loadAllSkills(projectRoot);
 
   const normalizedTriggers = new Set(triggers.map(t => t.toLowerCase()));
