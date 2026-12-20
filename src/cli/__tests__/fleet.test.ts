@@ -128,7 +128,7 @@ describe('omc fleet', () => {
     vi.mocked(defaultGhRunner).mockImplementation((args: string[]) => ({
       status: 0,
       stdout: args[0] === 'api' && args[1] === 'graphql'
-        ? JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 5, title: 'Fix', labels: { nodes: [{ name: 'omc:takeover' }] }, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: { contexts: { nodes: [] } } }] } } } }])
+        ? JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 5, title: 'Fix', labels: { nodes: [{ name: 'omc:takeover' }] }, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [] } } } }] } }] } } } }])
         : '',
       stderr: '',
     }));
@@ -145,7 +145,7 @@ describe('omc fleet', () => {
       if (args[0] === 'repo') return { status: 0, stdout: '{"nameWithOwner":"o/r"}', stderr: '' };
       return {
         status: 0,
-        stdout: JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 5, title: 'Fix', labels: { nodes: [{ name: 'omc:takeover' }] }, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: { contexts: { nodes: [] } } }] } } } }]),
+        stdout: JSON.stringify([{ data: { repository: { pullRequests: { nodes: [{ number: 5, title: 'Fix', labels: { nodes: [{ name: 'omc:takeover' }] }, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [] } } } }] } }] } } } }]),
         stderr: '',
       };
     });

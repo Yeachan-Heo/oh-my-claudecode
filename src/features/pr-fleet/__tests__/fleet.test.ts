@@ -19,6 +19,7 @@ import {
   sweepFleetPrs,
   AUTO_RELEASE_MARKER,
   type FleetContext,
+  type FleetEntry,
   type FleetState,
 } from '../index.js';
 
@@ -275,6 +276,30 @@ describe('PR fleet rearm', () => {
     expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
+  it('keeps a rearm that lands while an escalation is calling gh, and does not restore its needs-human', () => {
+    const now = Date.now();
+    const fake = fakeGh(() => now);
+    const rearmGh = fakeGh(() => now + 1);
+    let rearmed = false;
+    const runner: GhRunner = (args) => {
+      // The escalation reads the PR's comments right before its registry write: rearm during that call.
+      if (!rearmed && args[0] === 'pr' && args[1] === 'view') {
+        rearmed = true;
+        rearmFleetPr({ stateDir, gh: rearmGh.runner, settings: SETTINGS, now: now + 1, enabled: true }, 'o/r', 12);
+      }
+      return fake.runner(args);
+    };
+
+    let entry: FleetEntry | undefined;
+    for (let round = 1; round <= 8; round++) {
+      entry = recordFleetRound(ctxWith(runner, now), { repo: 'o/r', pr: 12, round, verdict: 'progress' });
+    }
+
+    expect(rearmed).toBe(true);
+    expect(entry?.needsHumanAt).toBeNull();
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 0, needsHumanAt: null, takeover: true });
+  });
+
   it('refuses a PR with no fleet record', () => {
     expect(() => rearmFleetPr(ctxWith(fakeGh().runner), 'o/r', 99)).toThrow(/no fleet record for o\/r#99/);
   });
@@ -325,7 +350,7 @@ describe('PR fleet list', () => {
     labels: { nodes: [{ name: FLEET_TAKEOVER_LABEL }] },
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'CLEAN',
-    statusCheckRollup: { contexts: { nodes: [{ conclusion: 'SUCCESS' }] } },
+    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ conclusion: 'SUCCESS' }] } } } }] },
     ...extra,
   });
 
@@ -354,7 +379,7 @@ describe('PR fleet list', () => {
     const rows = listFleetPrs(ctxWith(listRunner([
       pr(1),
       pr(2, { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }),
-      pr(3, { statusCheckRollup: { contexts: { nodes: [{ conclusion: 'FAILURE' }] } } }),
+      pr(3, { commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ conclusion: 'FAILURE' }] } } } }] } }),
       pr(4, { labels: { nodes: [{ name: FLEET_TAKEOVER_LABEL }, { name: FLEET_NEEDS_HUMAN_LABEL }] } }),
     ])), 'o/r');
     expect(rows.map((r) => [r.pr, r.state])).toEqual([
@@ -385,6 +410,14 @@ describe('PR fleet list', () => {
     expect(query).toContain('--slurp');
     expect(query).toContain('owner=o');
     expect(query).toContain('name=r');
+  });
+
+  it('passes the repository name as a raw string, so a numeric name stays a string', () => {
+    const seen: string[][] = [];
+    listFleetPrs(ctxWith(pagedRunner([[]], seen)), 'o/123');
+    const args = seen.find((a) => a[0] === 'api' && a[1] === 'graphql') ?? [];
+    expect(args[args.indexOf('name=123') - 1]).toBe('-f');
+    expect(args).not.toContain('-F');
   });
 
   it('refuses a --repo that is not owner/name instead of querying gh', () => {

@@ -248,11 +248,16 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
 
   const stopped = entry.rounds >= ctx.settings.maxRounds || entry.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
   if (entry.needsHumanAt === null && stopped) {
-    entry = escalate(ctx, entry);
-    const escalated = entry;
-    updateFleetState(ctx, (state) => {
+    // The armedAt value names this takeover generation: a rearm during escalate's gh calls clears the escalation, and
+    // the write below must then leave the rearmed entry alone instead of restoring the old needsHumanAt.
+    const generation = entry.armedAt;
+    const escalated = escalate(ctx, entry);
+    entry = updateFleetState(ctx, (state) => {
+      const current = state.prs[key];
       // Merge into the stored entry: a round recorded while escalate's gh calls ran must survive this write.
-      state.prs[key] = { ...state.prs[key], needsHumanAt: escalated.needsHumanAt };
+      if (!current || current.armedAt !== generation) return current ?? escalated;
+      state.prs[key] = { ...current, needsHumanAt: escalated.needsHumanAt };
+      return state.prs[key];
     });
   }
   return entry;
@@ -288,7 +293,8 @@ interface GhFleetPrNode {
   labels?: { nodes?: Array<{ name: string }> };
   mergeable?: string;
   mergeStateStatus?: string;
-  statusCheckRollup?: { contexts?: { nodes?: GhCheckContext[] } };
+  // The rollup hangs off the head commit, as in gh's own `pr list` field of the same name.
+  commits?: { nodes?: Array<{ commit?: { statusCheckRollup?: { contexts?: { nodes?: GhCheckContext[] } } } }> };
 }
 
 interface GhFleetPrPage {
@@ -309,7 +315,7 @@ const FLEET_PR_QUERY = `query($owner: String!, $name: String!, $endCursor: Strin
         mergeable
         mergeStateStatus
         labels(first: 50) { nodes { name } }
-        statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { conclusion } ... on StatusContext { state } } } }
+        commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { conclusion } ... on StatusContext { state } } } } } } }
       }
     }
   }
@@ -354,7 +360,8 @@ export function resolveFleetRepo(ctx: FleetContext, repo?: string): string {
 function listTakeoverPrs(ctx: FleetContext, repo: string): GhFleetPr[] {
   const { owner, name } = splitRepo(repo);
   const pages = parseJson<GhFleetPrPage[]>(
-    run(ctx, ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${FLEET_PR_QUERY}`, '-F', `owner=${owner}`, '-F', `name=${name}`]),
+    // owner and name are raw strings: -F would turn a name like "123" or "true" into a JSON number or boolean.
+    run(ctx, ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${FLEET_PR_QUERY}`, '-f', `owner=${owner}`, '-f', `name=${name}`]),
     `pr list ${repo}`,
   );
   const nodes = pages.flatMap((page) => page.data?.repository?.pullRequests?.nodes ?? []);
@@ -364,7 +371,7 @@ function listTakeoverPrs(ctx: FleetContext, repo: string): GhFleetPr[] {
     labels: node.labels?.nodes ?? [],
     mergeable: node.mergeable,
     mergeStateStatus: node.mergeStateStatus,
-    statusCheckRollup: node.statusCheckRollup?.contexts?.nodes ?? [],
+    statusCheckRollup: node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [],
   }));
 }
 
