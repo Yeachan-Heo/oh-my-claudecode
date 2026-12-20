@@ -186,6 +186,8 @@ function replaceMarkdownLinks(text: string): string {
   let nextClose = -1;
   let checkedClose = -1;
   let checkedEnd = -1;
+  let scannedFrom = -1;
+  let scannedStop = -1;
   while (i < text.length) {
     const start = text.indexOf("[", i);
     if (start === -1) {
@@ -203,14 +205,25 @@ function replaceMarkdownLinks(text: string): string {
     }
     if (nextClose > start + 1 && text[nextClose + 1] === "(") {
       let end = -1;
+      const targetStart = nextClose + 2;
       if (checkedClose === nextClose) {
         end = checkedEnd;
       } else {
-        let endIndex = nextClose + 2;
-        while (endIndex < text.length && text[endIndex] !== ")" && !/\s/.test(text[endIndex])) {
-          endIndex++;
+        if (scannedFrom !== -1 && targetStart >= scannedFrom && targetStart <= scannedStop) {
+          end = -1;
+        } else {
+          let endIndex = targetStart;
+          while (endIndex < text.length && text[endIndex] !== ")" && !/\s/.test(text[endIndex])) {
+            endIndex++;
+          }
+          if (text[endIndex] === ")") {
+            end = endIndex;
+          } else {
+            end = -1;
+            scannedFrom = targetStart;
+            scannedStop = endIndex;
+          }
         }
-        end = text[endIndex] === ")" ? endIndex : -1;
         checkedClose = nextClose;
         checkedEnd = end;
       }
@@ -334,7 +347,10 @@ export function toSpeech(text: string, lang: string): string {
     const list = listMarker(content);
     if (list !== null) listIndents.push(list.contentIndent);
 
-    const fence = parseFenceOpen(list?.content ?? content);
+    const fenceSource = list?.content ?? content;
+    const fenceContainerIndent = list !== null ? 0 : (listIndents[listIndents.length - 1] ?? 0);
+    const fenceRelativeIndent = leadingIndentWidth(fenceSource) - fenceContainerIndent;
+    const fence = fenceRelativeIndent >= 0 && fenceRelativeIndent <= 3 ? parseFenceOpen(fenceSource) : null;
     if (fence) {
       const fenceMarker = fence.marker;
       const fenceQuoteDepth = quoted.depth;
@@ -364,10 +380,15 @@ export function toSpeech(text: string, lang: string): string {
       continue;
     }
 
-    const nextContent = i + 1 < lines.length ? quotePrefix(lines[i + 1]).content : "";
+    const nextQuote = i + 1 < lines.length ? quotePrefix(lines[i + 1]) : null;
+    const nextContent = nextQuote && nextQuote.depth === quoted.depth ? nextQuote.content : "";
     if (isTableBlockRow(content) && (isBoundedTableRow(content) || isTableSeparator(nextContent))) {
       let end = i;
-      while (end < lines.length && isTableBlockRow(quotePrefix(lines[end]).content)) end++;
+      while (end < lines.length) {
+        const rowQuote = quotePrefix(lines[end]);
+        if (rowQuote.depth !== quoted.depth || !isTableBlockRow(rowQuote.content)) break;
+        end++;
+      }
       const rows = lines.slice(i, end).map((line) => quotePrefix(line).content);
       const hasHeader = rows.length >= 2 && isTableSeparator(rows[1]);
       out.push(phrases.table(hasHeader ? rows.length - 2 : rows.length));

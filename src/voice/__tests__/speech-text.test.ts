@@ -122,6 +122,22 @@ describe("toSpeech", () => {
     expect(toSpeech("[".repeat(20_000), "en")).toBe("");
   });
 
+  it("keeps unterminated link-target scans linear", () => {
+    expect(toSpeech("[x](url", "en")).toBe("[x](url.");
+    expect(toSpeech("[x](url no-close", "en")).toBe("[x](url no-close.");
+    expect(toSpeech("[x](".repeat(16_000), "en")).not.toBe("");
+  });
+
+  it("does not treat an indented fence opener inside a paragraph as a fence", () => {
+    expect(toSpeech("Intro\n    ~~~\nKeep the logs.", "en")).toBe("Intro. Keep the logs.");
+  });
+
+  it("stops table collection at blockquote boundaries", () => {
+    expect(toSpeech("| a | b |\n|---|---|\n| 1 | 2 |\n> Run `a | b` next.", "en")).toBe(
+      "Table, 1 row. Run a | b next.",
+    );
+  });
+
   it("ends a quoted fenced block when the blockquote ends", () => {
     expect(toSpeech("> ~~~ts\n> const x = 1;\n\nDone.", "en")).toBe(
       "Code block, ts, 1 line. Done.",
