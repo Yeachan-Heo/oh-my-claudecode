@@ -120,7 +120,7 @@ function pathKey(value: string): string {
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
-function isConfinedPath(filePath: string, boundary: string): boolean {
+export function isConfinedPath(filePath: string, boundary: string): boolean {
   try {
     const rel = relative(boundary, realpathSync(filePath));
     return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
@@ -234,7 +234,7 @@ function buildWorkspaceTargets(projectRoot: string, transcriptProjectRoots: stri
   return targets;
 }
 
-function buildAllProjectTargets(): SessionTarget[] {
+export function buildAllProjectTargets(): SessionTarget[] {
   const claudeDir = getClaudeConfigDir();
   const targets: SessionTarget[] = [];
 
@@ -670,6 +670,7 @@ export async function searchSessionHistory(
 }
 
 export {
+  buildCurrentProjectTargets,
   encodeProjectPath,
   isWithinProject as __testingIsWithinProject,
   parseSinceSpec,

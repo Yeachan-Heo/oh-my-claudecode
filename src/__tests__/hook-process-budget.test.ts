@@ -23,6 +23,7 @@ interface RunnerExports {
   resolveWorkerTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveTrustedSessionEndTarget(resolution: Resolution, extraArgs: string[]): unknown;
   resolveGenericChildCommand(targetPath: string, extraArgs: string[], platform: NodeJS.Platform): string[];
+  grepContextPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
 }
 
 const runner: RunnerExports = require('../../scripts/run.cjs');
@@ -35,15 +36,17 @@ const HOOKS = JSON.parse(readFileSync(join(REPO_ROOT, 'hooks', 'hooks.json'), 'u
 // - Trusted Worker hooks and trusted SessionEnd hooks run as Worker threads inside run.cjs: 1 process.
 // - Any other hook: run.cjs spawns the script (Linux: 2 processes in total).
 //   On Windows run.cjs first spawns a supervisor (--generic-child-supervisor) that spawns the script: 3.
+// PreToolUse counts memory-write-guard.mjs (default off, a separate hook process) on top of its two Worker hooks: +2 on Linux, +3 on Windows.
+// PostToolUse counts post-tool-grep-context.mjs (OMC_GREP_CONTEXT=1, default off) on top of its three Worker hooks: +2 on Linux, +3 on Windows.
 // Counts are exact so that a change in hooks.json or in the runner's trusted lists shows up here.
 // The pins count hook processes started by run.cjs, not the detached children session-start.mjs forks itself
 // (deferLegacyToolFailureCleanup, deferToolFailureCleanupStabilization and refreshUpdateCacheInBackground spawn them).
 const EXPECTED_LINUX: Record<string, number> = {
   UserPromptSubmit: 2,
   SessionStart: 6,
-  PreToolUse: 2,
+  PreToolUse: 4,
   PermissionRequest: 1,
-  PostToolUse: 3,
+  PostToolUse: 5,
   PostToolUseFailure: 2,
   SubagentStart: 2,
   SubagentStop: 2,
@@ -56,9 +59,9 @@ const EXPECTED_LINUX: Record<string, number> = {
 const EXPECTED_WINDOWS: Record<string, number> = {
   UserPromptSubmit: 2,
   SessionStart: 9,
-  PreToolUse: 2,
+  PreToolUse: 5,
   PermissionRequest: 1,
-  PostToolUse: 3,
+  PostToolUse: 6,
   PostToolUseFailure: 3,
   SubagentStart: 3,
   SubagentStop: 3,
@@ -106,6 +109,14 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
   it('registers no PostCompact hook: it would start node on every compaction with the switch off', () => {
     expect(HOOKS.hooks).not.toHaveProperty('PostCompact');
+  });
+
+  it('starts no grep context child unless OMC_GREP_CONTEXT=1', () => {
+    const target = join(REPO_ROOT, 'scripts', 'post-tool-grep-context.mjs');
+    expect(runner.grepContextPreCheck(target, {})).toBe(0);
+    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '0' })).toBe(0);
+    expect(runner.grepContextPreCheck(target, { OMC_GREP_CONTEXT: '1' })).toBeNull();
+    expect(runner.grepContextPreCheck(join(REPO_ROOT, 'scripts', 'post-tool-verifier.mjs'), {})).toBeNull();
   });
 
   it('registers only the state-checkpoint script on PreCompact', () => {
