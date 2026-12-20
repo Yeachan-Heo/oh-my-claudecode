@@ -1386,4 +1386,45 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     assert.equal(w.files_changed, 1, 'change count');
     assert.ok(!w.warnings.includes('success_without_changes'), 'worker work is not downgraded');
   });
+
+  it('(41) failed first-parent history and parent probes fall back to the worktree baseCommit', () => {
+    const { taskRow } = logModule();
+    const runCase = (label, mode) => {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${label}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'base\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${label}: git add`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${label}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      writeFileSync(join(repo, 'm.txt'), 'lead\n');
+      assert.equal(git('add', 'm.txt').status, 0, `${label}: git add lead`);
+      assert.equal(git('commit', '-q', '-m', 'lead').status, 0, `${label}: git commit lead`);
+      assert.equal(git('checkout', '-q', '-b', branch, baseSha).status, 0, `${label}: checkout branch`);
+      writeFileSync(join(repo, 'w.txt'), 'worker\n');
+      assert.equal(git('add', 'w.txt').status, 0, `${label}: git add worker`);
+      assert.equal(git('commit', '-q', '-m', 'worker').status, 0, `${label}: git commit worker`);
+      assert.equal(git('checkout', '-q', main).status, 0, `${label}: back to main`);
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      const metaDir = join(repo, '.omc', 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+      const wrapper = join(f.dir, 'git-wrap.cjs');
+      writeFileSync(wrapper, `#!${process.execPath}\nconst { spawnSync } = require('node:child_process');\nconst args = process.argv.slice(2);\nif (process.env.WRAP_MODE === 'revlist' && args[0] === 'rev-list') process.exit(1);\nif (process.env.WRAP_MODE === 'parent' && args[0] === 'rev-parse' && args.some((a) => a.endsWith('^1'))) process.exit(1);\nconst r = spawnSync('git', args, { stdio: 'inherit' });\nprocess.exit(r.status === null ? 1 : r.status);\n`, { mode: 0o755 });
+      const w = taskRow(z.id, { env: { ...f.env, OMC_PROVIDER_TASK_GIT_BIN: wrapper, WRAP_MODE: mode } });
+      assert.equal(w.branch, branch, `${label}: branch`);
+      assert.equal(w.base_sha, baseSha.slice(0, 12), `${label}: falls back to the worktree baseCommit`);
+      assert.equal(w.files_changed, 1, `${label}: change count`);
+      assert.equal(w.added, 1, `${label}: added`);
+      assert.equal(w.removed, 0, `${label}: removed`);
+      assert.ok(!w.warnings.includes('success_without_changes'), `${label}: not downgraded`);
+    };
+    runCase('rev-list failure', 'revlist');
+    runCase('parent lookup failure', 'parent');
+  });
 });
