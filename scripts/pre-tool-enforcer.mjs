@@ -3407,10 +3407,10 @@ function evaluatePlanPhaseWriteGuard(toolName, data, directory, stateDir, sessio
 
 // Opt-in standing consents (OMC_STANDING_CONSENTS=1): the consent log is out of the model's reach. It sits in the Claude config
 // directory, which acceptEdits writes without a prompt, so a write there could grant a consent. The name is the one of
-// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash or PowerShell command that names it or runs
-// `consent grant` (through any entry point), is denied. These are name checks: a write that reaches the log without naming
-// it (a glob, a variable, a script the model writes and runs) is not caught. The log path is resolved as the kernel reaches
-// it (walkKernelPath).
+// src/lib/standing-consents.ts. A write to the log (or a link to it), or a Bash, PowerShell or Monitor command that names
+// it in any letter case or runs `consent grant` (through any entry point, and by design also as text of another command),
+// is denied. These are name checks: a write that reaches the log without naming it (a glob, a variable, a script the model
+// writes and runs) is not caught. The log path is resolved as the kernel reaches it (walkKernelPath).
 const CONSENT_LOG_NAME = 'consents.jsonl';
 function evaluateConsentLogGuard(toolName, data, directory) {
   if (process.env.OMC_STANDING_CONSENTS !== '1') return null;
@@ -3422,9 +3422,9 @@ function evaluateConsentLogGuard(toolName, data, directory) {
     if (PLAN_WRITE_TOOLS.has(toolName)) {
       const target = writeTargetPath(toolName, data, directory);
       hit = target !== null && walkKernelPath(target, cwd) === logPath;
-    } else if (toolName === 'Bash' || toolName === 'PowerShell') {
+    } else if (toolName === 'Bash' || toolName === 'PowerShell' || toolName === 'Monitor') {
       const command = (data.tool_input ?? data.toolInput)?.command;
-      hit = typeof command === 'string' && (command.includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/.test(command));
+      hit = typeof command === 'string' && (command.toLowerCase().includes(CONSENT_LOG_NAME) || /\bconsent\s+grant\b/i.test(command));
     }
     if (!hit) return null;
     return {
@@ -3585,7 +3585,7 @@ async function main() {
     contentRuleContext = contentDecision?.remind ?? null;
 
     // Opt-in public boundary (OMC_PUBLIC_BOUNDARY=1): private text must not leave the machine through gh, git push or a
-    // GitHub MCP write. Fail-open where git cannot answer within its time limit.
+    // GitHub MCP write. A push whose commits cannot be read is refused: the check is not skipped.
     if (process.env.OMC_PUBLIC_BOUNDARY === '1') {
       const { publicBoundaryDenial } = await import('./lib/public-boundary.mjs');
       const boundaryReason = publicBoundaryDenial({

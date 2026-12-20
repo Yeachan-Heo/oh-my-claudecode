@@ -70,7 +70,7 @@ describe('omc consent grant', () => {
 
       expect(code).toBe(2);
       expect(err.join('\n')).toContain('Claude Code');
-      expect(err.join('\n')).toContain('your own terminal');
+      expect(err.join('\n')).toContain('open a terminal yourself');
       expect(existsSync(consentsLogPath())).toBe(false);
     } finally {
       if (previous === undefined) delete process.env.CLAUDECODE;

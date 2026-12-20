@@ -15,7 +15,7 @@
  */
 
 import { createHash, randomUUID } from 'crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { getGitTopLevel } from './worktree-paths.js';
@@ -117,10 +117,27 @@ function readRecords(): ConsentRecord[] {
   return records;
 }
 
+// Whether the log ends with a newline (an empty or missing log does). A last line cut short by a crash has none.
+function endsInNewline(path: string): boolean {
+  if (!existsSync(path)) return true;
+  const size = statSync(path).size;
+  if (size === 0) return true;
+  const fd = openSync(path, 'r');
+  try {
+    const last = Buffer.alloc(1);
+    readSync(fd, last, 0, 1, size - 1);
+    return last[0] === 0x0a;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function appendRecord(record: ConsentRecord): void {
   const path = consentsLogPath();
   mkdirSync(dirname(path), { recursive: true });
-  appendFileSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  // A line break first when the last line is cut short, so the record is not glued to the fragment and lost with it.
+  const lead = endsInNewline(path) ? '' : '\n';
+  appendFileSync(path, `${lead}${JSON.stringify(record)}\n`, { mode: 0o600 });
 }
 
 interface ScopeResolution {
@@ -180,7 +197,9 @@ function statusOf(
   resolution: ScopeResolution | undefined,
   uses: number,
   now: Date,
+  lastGrantId?: string,
 ): ConsentStatus {
+  if (resolution?.winner === 'conflict' && lastGrantId !== undefined && lastGrantId !== grant.id) return 'superseded';
   if (!resolution || resolution.winner === 'conflict') return 'conflict';
   if (resolution.winner === 'revoke') return 'revoked';
   if (resolution.grant?.id !== grant.id) return 'superseded';
@@ -215,13 +234,26 @@ export function grantConsent(input: {
   return grant;
 }
 
-// True when a grant with this id exists and the revoke is recorded; false for an unknown id.
+// True when a grant with this id exists and the revoke is recorded; false for an unknown id. A revoke ends the scope of
+// the grant it names, so the other grants of that scope stop too (by design: the safer side). The revoke is stamped after
+// the latest record of its scope, so a clock that stepped back cannot leave the grant active.
 export function revokeConsent(id: string, now: Date): boolean {
   return withFileLockSync(
     lockPathFor(consentsLogPath()),
     () => {
-      if (!readRecords().some((record) => record.type === 'grant' && record.id === id)) return false;
-      appendRecord({ type: 'revoke', id, ts: now.toISOString() });
+      const records = readRecords();
+      const grant = records.find((record): record is ConsentGrant => record.type === 'grant' && record.id === id);
+      if (!grant) return false;
+      const scopeOfGrant = new Map<string, string>();
+      for (const record of records) {
+        if (record.type === 'grant') scopeOfGrant.set(record.id, record.scope_key);
+      }
+      let latest = Number.NEGATIVE_INFINITY;
+      for (const record of records) {
+        const scope = record.type === 'grant' ? record.scope_key : record.type === 'revoke' ? scopeOfGrant.get(record.id) : undefined;
+        if (scope === grant.scope_key) latest = Math.max(latest, Date.parse(record.ts));
+      }
+      appendRecord({ type: 'revoke', id, ts: new Date(Math.max(now.getTime(), latest + 1)).toISOString() });
       return true;
     },
     { timeoutMs: LOCK_TIMEOUT_MS },
@@ -232,11 +264,16 @@ export function listConsents(now: Date): ConsentListEntry[] {
   const records = readRecords();
   const resolved = resolveScopes(records);
   const uses = countUses(records);
+  // The last grant of each scope in log order: in a conflict, the older grants of the scope are superseded.
+  const lastGrantOf = new Map<string, string>();
+  for (const record of records) {
+    if (record.type === 'grant') lastGrantOf.set(record.scope_key, record.id);
+  }
   return records
     .filter((record): record is ConsentGrant => record.type === 'grant')
     .map((grant) => ({
       grant,
-      status: statusOf(grant, resolved.get(grant.scope_key), uses.get(grant.id) ?? 0, now),
+      status: statusOf(grant, resolved.get(grant.scope_key), uses.get(grant.id) ?? 0, now, lastGrantOf.get(grant.scope_key)),
       uses: uses.get(grant.id) ?? 0,
     }));
 }
