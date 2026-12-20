@@ -58,7 +58,8 @@ case "$cmd" in
     [ $# -eq 1 ] || usage
     [ -z "$(find_session)" ] || die "$name is already running; stop it first" 1
     session="$SOCKET-$name-$(date +%Y%m%d%H%M%S)"
-    tmx new-session -d -s "$session" -c "$PWD" "$1" || die "could not start $session" 1
+    # remain-on-exit is set in the same tmux call, so a command that exits at once keeps its screen for capture.
+    tmx new-session -d -s "$session" -c "$PWD" "$1" \; set-option -t "$session" remain-on-exit on || die "could not start $session" 1
     # If anything after the session exists fails, kill it so no debugger is left behind.
     trap 'tmx kill-session -t "$session" 2>/dev/null || true' ERR
     printf '%s\n' "$session"

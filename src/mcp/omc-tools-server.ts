@@ -30,11 +30,15 @@ const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
 
-// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The custom group and the extension
-// manager are left out: only the standalone server loads custom tools and runs the extension manager, which announces the list changes it makes.
+// The standalone registry's tools, with their categories and the OMC_TASK_LIST opt-in, come first. The custom group, the extension
+// manager and the skill MCP tools are left out: only the standalone server loads custom tools, runs the extension manager, which announces
+// the list changes it makes, and closes the skill MCP servers on shutdown.
 const allTools: ToolDef[] = [
   ...(registryTools as unknown as ToolDef[]).filter(
-    (tool) => tool.category !== TOOL_CATEGORIES.CUSTOM && tool.category !== TOOL_CATEGORIES.EXT,
+    (tool) =>
+      tool.category !== TOOL_CATEGORIES.CUSTOM &&
+      tool.category !== TOOL_CATEGORIES.EXT &&
+      tool.category !== TOOL_CATEGORIES.SKILL_MCP,
   ),
   ...interopTools,
 ];
