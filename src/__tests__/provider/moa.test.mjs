@@ -350,6 +350,29 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     expect(listed.json).toEqual({ data: [{ id: 'claude-x' }] });
   });
 
+  it('(26) a moa request whose last user message content is neither a string nor a list (an object, null, a number), or whose messages are not a list of objects, is refused with 400 before any reference call; the proxy does not fail', async () => {
+    // Reviewer input: [{role:user,content:"hello"},{role:assistant,content:"ok"},{role:user,content:{type:"text",text:"continue"}}] and [{role:user,content:"hello"},{role:user,content:null}]
+    // gave 502 "internal proxy error" after two reference calls and no aggregator call (TypeError: message.content is not iterable).
+    const c = await startMoa('m26');
+    const malformed = [
+      [user('hello'), { role: 'assistant', content: 'ok' }, { role: 'user', content: { type: 'text', text: 'continue' } }],
+      [user('hello'), { role: 'user', content: null }],
+      [user('hello'), { role: 'user', content: 42 }],
+      [user('hello'), null],
+      'hello',
+    ];
+    for (const messages of malformed) {
+      const res = await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', messages) });
+      expect(res.status, JSON.stringify(messages)).toBe(400);
+      expect(res.json.error.type).toBe('proxy_error');
+      expect(res.json.error.message).toContain('messages');
+    }
+    expect(c.fake.requests).toHaveLength(0);
+
+    const fine = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(fine.status).toBe(200);
+  });
+
   it('(9) the moa section is validated: a preset needs a reference and an aggregator, names are [a-z0-9-], references must name a defined profile, and a field the section does not know (default_preset) is refused; an unknown fanout means user_turn', () => {
     counter++;
     const load = (moa) => loadProfile(writeProfile(join(tmp.dir, `schema-${counter}-${Math.random().toString(36).slice(2)}`), { moa }).env).profile;
