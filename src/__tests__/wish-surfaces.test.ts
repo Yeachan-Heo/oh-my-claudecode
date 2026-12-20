@@ -86,9 +86,9 @@ describe('turn counter', () => {
   it('advances once per user prompt with OMC_WISHLIST=1 and leaves no file without it', () => {
     const home = join(root, 'home');
     mkdirSync(home, { recursive: true });
-    const run = (env: NodeJS.ProcessEnv) =>
+    const run = (env: NodeJS.ProcessEnv, cwd = repo) =>
       execFileSync(process.execPath, [KEYWORD_DETECTOR], {
-        input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'wish-turns', cwd: repo, prompt: 'hello there' }),
+        input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'wish-turns', cwd, prompt: 'hello there' }),
         encoding: 'utf-8',
         env,
         timeout: 15000,
@@ -102,6 +102,8 @@ describe('turn counter', () => {
     mkdirSync(otherRepo, { recursive: true });
     execFileSync('git', ['init', '-q', otherRepo]);
     run(baseEnv(home));
+    expect(readWishTurn(join(repo, '.omc')).turn).toBe(2);
+    run(baseEnv(home), otherRepo);
     expect(existsSync(join(otherRepo, '.omc', 'state', 'wishes-turn.json'))).toBe(false);
   }, 30_000);
 });
