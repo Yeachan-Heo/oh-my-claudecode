@@ -46,6 +46,7 @@ export const TOOL_CATEGORIES = {
   DOCUMENT: 'document',
   INFO: 'info',
   EXT: 'ext',
+  SKILL_MCP: 'skill-mcp',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
 

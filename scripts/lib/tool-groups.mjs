@@ -47,6 +47,7 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'document': 'document',
   'info': 'info',
   'ext': 'ext',
+  'skill-mcp': 'skill-mcp',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
