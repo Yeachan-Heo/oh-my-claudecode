@@ -84,6 +84,34 @@ describe("toSpeech", () => {
     );
   });
 
+  it("ends a table before pipe-containing headings and fences", () => {
+    expect(toSpeech("Results:\n| a | b |\n|---|---|\n| 1 | 2 |\n## Section | details\n\nAfter.", "en")).toBe(
+      "Results. Table, 1 row. Section | details. After.",
+    );
+    expect(
+      toSpeech("Results:\n| a | b |\n|---|---|\n| 1 | 2 |\n```bash | grep x\ncmd\n```\nDone.", "en"),
+    ).toBe("Results. Table, 1 row. Code block, bash, 1 line. Done.");
+  });
+
+  it("treats an indented block beginning with a list marker as code", () => {
+    expect(toSpeech("    - name: build\n      run: make", "en")).toBe("");
+    expect(toSpeech("Example:\n\n    - name: build\n      run: make\n\nDone.", "en")).toBe(
+      "Example. Code block, 2 lines. Done.",
+    );
+  });
+
+  it("ends a quoted fenced block when the blockquote ends", () => {
+    expect(toSpeech("> ~~~ts\n> const x = 1;\n\nDone.", "en")).toBe(
+      "Code block, ts, 1 line. Done.",
+    );
+  });
+
+  it("requires exact backtick runs when closing inline code", () => {
+    expect(toSpeech("An empty template is `const s = ``;`.", "en")).toBe(
+      "An empty template is const s = ``;.",
+    );
+  });
+
   it("summarizes fenced code inside a blockquote and keeps following prose", () => {
     expect(toSpeech("> ```ts\n> const x = 1;\n> ```\n\nDone.", "en")).toBe(
       "Code block, ts, 1 line. Done.",

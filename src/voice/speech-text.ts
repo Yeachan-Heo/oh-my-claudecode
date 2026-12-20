@@ -212,7 +212,7 @@ function speakLine(line: string, phrases: Phrases): string {
     .replace(/^#{1,6}\s+/, "")
     .replace(/^>\s?/, "")
     .replace(/^([-*+]|\d+[.)])\s+/, "")
-    .replace(/(`+)(.+?)\1/g, (_match, _ticks: string, code: string) => placeholder(codeSpans.push(spokenCode(code)) - 1))
+    .replace(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (_match, _ticks: string, code: string) => placeholder(codeSpans.push(spokenCode(code)) - 1))
     .replace(/\[([^\]]+)\]\([^)\s]*\)/g, "$1")
     .replace(URL, phrases.link)
     .replace(/\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~/g, (_match, a?: string, b?: string, c?: string) => a ?? b ?? c ?? "")
@@ -246,26 +246,9 @@ export function toSpeech(text: string, lang: string): string {
     while (listIndents.length > 0 && indent < listIndents[listIndents.length - 1]) {
       listIndents.pop();
     }
-    const list = listMarker(content);
-    if (list !== null) listIndents.push(list.contentIndent);
     const codeIndent = (listIndents[listIndents.length - 1] ?? 0) + 4;
-
-    const fence = parseFenceOpen(list?.content ?? content);
-    if (fence) {
-      const fenceMarker = fence.marker;
-      const fenceQuoteDepth = quoted.depth;
-      const body: string[] = [];
-      i++;
-      while (i < lines.length && !isFenceClose(stripQuoteDepth(lines[i], fenceQuoteDepth), fenceMarker)) {
-        body.push(lines[i]);
-        i++;
-      }
-      i++; // closing fence, or the end of the text when it is missing
-      out.push(phrases.code(fence.lang, body.length));
-      continue;
-    }
-
-    if (indent >= codeIndent && (i === 0 || quotePrefix(lines[i - 1]).content.trim() === "")) {
+    const previousBlank = i === 0 || quotePrefix(lines[i - 1]).content.trim() === "";
+    if (indent >= codeIndent && previousBlank) {
       const body: string[] = [];
       const blockQuoteDepth = quoted.depth;
       let end = i;
@@ -278,6 +261,28 @@ export function toSpeech(text: string, lang: string): string {
       while (body.length > 0 && body[body.length - 1].trim() === "") body.pop();
       out.push(phrases.code("", body.length));
       i = end;
+      continue;
+    }
+
+    const list = listMarker(content);
+    if (list !== null) listIndents.push(list.contentIndent);
+
+    const fence = parseFenceOpen(list?.content ?? content);
+    if (fence) {
+      const fenceMarker = fence.marker;
+      const fenceQuoteDepth = quoted.depth;
+      const body: string[] = [];
+      i++;
+      while (i < lines.length) {
+        if (fenceQuoteDepth > 0 && quotePrefix(lines[i]).depth < fenceQuoteDepth) break;
+        if (isFenceClose(stripQuoteDepth(lines[i], fenceQuoteDepth), fenceMarker)) {
+          i++; // closing fence
+          break;
+        }
+        body.push(lines[i]);
+        i++;
+      }
+      out.push(phrases.code(fence.lang, body.length));
       continue;
     }
 
