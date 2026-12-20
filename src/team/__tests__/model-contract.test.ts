@@ -621,6 +621,37 @@ describe('model-contract', () => {
       expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     });
 
+    it('passes the account session of the lead (the seven gateway keys) to a Claude worker and to no other worker', () => {
+      const session = {
+        OMC_ACCOUNT_POOL: 'anthropic',
+        OMC_ALLOW_LOOPBACK_PROXY_PORT: '41007',
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:41007',
+        ANTHROPIC_CUSTOM_HEADERS: 'x-omc-accounts-token: client-token-0123',
+        OMC_ACCOUNTS_STATE_DIR: '/state/accounts',
+        OMC_ACCOUNTS_PROFILE: 'acme',
+        OMC_ACCOUNTS_GUARD: '{}',
+      };
+      const claude = getWorkerEnv('my-team', 'worker-1', 'claude', session);
+      expect(claude).toMatchObject(session);
+      const codex = getWorkerEnv('my-team', 'worker-1', 'codex', session);
+      expect(codex.OMC_ACCOUNT_POOL).toBeUndefined();
+      expect(codex.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+    });
+
+    it('without the account pool marker, a Claude worker gets none of the gateway keys, even when the lead carries them (a corporate proxy header stays with the lead)', () => {
+      const lead = {
+        ANTHROPIC_BASE_URL: 'https://proxy.corp.example/anthropic',
+        ANTHROPIC_CUSTOM_HEADERS: 'Authorization-Proxy: secret',
+        OMC_ACCOUNTS_STATE_DIR: '/state/accounts',
+        OMC_ACCOUNTS_PROFILE: 'acme',
+      };
+      const claude = getWorkerEnv('my-team', 'worker-1', 'claude', lead);
+      expect(claude.ANTHROPIC_BASE_URL).toBe('https://proxy.corp.example/anthropic');
+      expect(claude.ANTHROPIC_CUSTOM_HEADERS).toBeUndefined();
+      expect(claude.OMC_ACCOUNTS_STATE_DIR).toBeUndefined();
+      expect(claude.OMC_ACCOUNTS_PROFILE).toBeUndefined();
+    });
+
     it('does not propagate Claude-only profile env vars to non-Claude workers', () => {
       const env = getWorkerEnv('my-team', 'worker-1', 'codex', {
         CLAUDE_CONFIG_DIR: '/home/tester/.claude-third-party',
