@@ -312,6 +312,34 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).toContain('files: 3, nodes: 4, edges: 5');
   });
 
+  it('shows pending sync counts only while the index is behind', async () => {
+    fakeCli({
+      stdout: JSON.stringify({
+        initialized: true,
+        projectPath: '/p',
+        fileCount: 3,
+        nodeCount: 4,
+        edgeCount: 5,
+        pendingChanges: { added: 1, modified: 2, removed: 3 },
+      }),
+    });
+    const behind = await run({ op: 'status' });
+    expect(behind.content[0].text).toContain('pending sync: +1 ~2 -3');
+
+    fakeCli({
+      stdout: JSON.stringify({
+        initialized: true,
+        projectPath: '/p',
+        fileCount: 3,
+        nodeCount: 4,
+        edgeCount: 5,
+        pendingChanges: { added: 0, modified: 0, removed: 0 },
+      }),
+    });
+    const current = await run({ op: 'status' });
+    expect(current.content[0].text).not.toContain('pending sync');
+  });
+
   it('caps the answer, frame included, to 24 KB', async () => {
     fakeCli({ stdout: 'x'.repeat(100 * 1024) });
     const result = await run({ op: 'explore', target: 'large' });
@@ -370,6 +398,22 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     writeFileSync(file, '#!/usr/bin/env node\nsetTimeout(() => {}, 10000);\n');
     chmodSync(file, 0o755);
     await expect(runCodegraphCli(file, [], dir, 200)).rejects.toThrow(/timed out/);
+  });
+
+  it('still settles the deadline when the CLI ignores SIGTERM, and kills it', async () => {
+    if (!POSIX) return;
+    const pidFile = join(dir, 'stubborn-cli.pid');
+    const file = join(dir, 'stubborn-cli');
+    writeFileSync(
+      file,
+      `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nprocess.on('SIGTERM', () => {});\nsetInterval(() => {}, 1000);\n`,
+    );
+    chmodSync(file, 0o755);
+    const started = Date.now();
+    await expect(runCodegraphCli(file, [], dir, 300)).rejects.toThrow(/timed out/);
+    expect(Date.now() - started).toBeLessThan(5000);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
   });
 
   it('resolves a signal termination as a diagnostic run, not as a raw error', async () => {

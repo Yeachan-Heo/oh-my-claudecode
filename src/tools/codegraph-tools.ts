@@ -89,7 +89,8 @@ function codegraphExecutable(): string {
 
 /**
  * Runs the CLI without a shell and resolves with its exit code and output. Rejects when it cannot be started (for
- * example ENOENT), when it runs past `timeoutMs`, or when its output is too large.
+ * example ENOENT), when the hard deadline `timeoutMs` passes (the CLI is killed with SIGKILL), or when its output is too
+ * large.
  */
 export function runCodegraphCli(
   file: string,
@@ -98,21 +99,21 @@ export function runCodegraphCli(
   timeoutMs = CODEGRAPH_TIMEOUT_MS,
 ): Promise<CodegraphRun> {
   return new Promise((resolve, reject) => {
-    execFile(
+    let settled = false;
+    const child = execFile(
       file,
       args,
-      { cwd, timeout: timeoutMs, maxBuffer: CLI_STDOUT_MAX_BYTES, encoding: 'utf8', windowsHide: true },
+      { cwd, maxBuffer: CLI_STDOUT_MAX_BYTES, encoding: 'utf8', windowsHide: true },
       (error, stdout, stderr) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
         if (!error) {
           resolve({ code: 0, stdout, stderr });
           return;
         }
         if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
           reject(new Error('codegraph output is too large.'));
-          return;
-        }
-        if (error.killed) {
-          reject(new Error(`codegraph timed out after ${Math.round(timeoutMs / 1000)} s.`));
           return;
         }
         if (typeof error.code === 'number') {
@@ -130,6 +131,14 @@ export function runCodegraphCli(
         reject(error);
       },
     );
+    // The deadline is enforced here, not by execFile's timeout: that timeout only sends a signal, so a CLI that ignores
+    // SIGTERM would keep the request and its child alive. SIGKILL cannot be ignored, and the promise settles on time.
+    const deadline = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      reject(new Error(`codegraph timed out after ${Math.round(timeoutMs / 1000)} s.`));
+    }, timeoutMs);
   });
 }
 
