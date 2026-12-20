@@ -271,6 +271,11 @@ describe('errorSeriesKey', () => {
     expect(exit(globContinuation)).toBe(exit('a=(@(ab)); test -f /__omc_missing__'));
     const globSingleContinuation = "a=(@('a" + bs + "\nb')); test -f /__omc_missing__";
     expect(exit(globSingleContinuation)).not.toBe(exit("a=(@('ab')); test -f /__omc_missing__"));
+    const globDirectBrace = 'a=(@("' + '${undefined:-a  b}' + '"))' + globTail;
+    expect(exit(globDirectBrace)).not.toBe(exit(globDirectBrace.replace('a  b', 'a b')));
+    expect(exit(globDirectBrace)).toBe(exit(globDirectBrace.replace('; test -f', ';   test   -f')));
+    const globEscapedHash = globWrap(String.raw`printf '%s' a\ #one`);
+    expect(exit(globEscapedHash)).not.toBe(exit(globEscapedHash.replace('a\\ #one', 'a\\ #two')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -440,6 +445,17 @@ describe('errorSeriesKey', () => {
     const regexChildSubshellNewline = 'echo banner; [[ x =~ "$(\n(true)\n)" ]] && echo matched; false';
     const regexChildSubshellSpace = 'echo banner; [[ x =~ "$( (true) )" ]] && echo matched; false';
     expect(exit(regexChildSubshellNewline)).not.toBe(exit(regexChildSubshellSpace));
+    const paramHashData = 'unset v; echo banner; [[ "a #one" =~ "${v:-a #one}" ]] && echo matched; false';
+    expect(exit(paramHashData)).not.toBe(exit(paramHashData.replace('v:-a #one}', 'v:-a #two}')));
+    const escapedHashArg = String.raw`echo banner; [[ "a #one" =~ "$(printf %s a\ #one)" ]] && echo matched; false`;
+    expect(exit(escapedHashArg)).not.toBe(exit(escapedHashArg.replace('a\\ #one', 'a\\ #two')));
+    const timeRegex = String.raw`echo banner; time -p [[ 'a  b' =~ (a  b) ]] && echo matched; false`;
+    expect(exit(timeRegex)).not.toBe(exit(timeRegex.replace('(a  b)', '(a b)')));
+    expect(exit(timeRegex)).toBe(exit(timeRegex.replace(']] && echo', ']]   &&   echo')));
+    const nonArrayGlob = 'echo banner; [[ abc == @("$(printf abc)") ]]; false';
+    expect(exit(nonArrayGlob)).toBe(exit(nonArrayGlob.replace('printf abc', 'printf  abc')));
+    const conditionalNewline = 'echo banner; [[\nabc =~ abc ]]; false';
+    expect(exit(conditionalNewline)).toBe(exit('echo banner; [[ abc =~ abc ]]; false'));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
