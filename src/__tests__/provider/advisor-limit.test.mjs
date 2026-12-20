@@ -405,4 +405,31 @@ console.log(JSON.stringify(lim.waitForTop({ path: ${js(sc)}, limits: ${js(L)}, w
     const r = lim.reserve({ path: sc, task: 'z', group: 't', limits: { task: 1, group: 1, topSlots: 1 } });
     check(r.ok, `the zombie slot was not recovered: ${js(r)}`);
   });
+  it('(L22) a host without a process table (no /proc, as on macOS and Windows): the identity is not recognised (null), so a live owner is alive; with a readable table a missing process is absent and dead', () => {
+    const noTable = join(TMP, 'no-table-l22'); // does not exist: no process table
+    const table = join(TMP, 'table-l22'); // a process table with self/stat only: the pid below is missing from it
+    mkdirSync(join(table, 'self'), { recursive: true });
+    writeFileSync(join(table, 'self', 'stat'), '1 (self) S 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 1 1 1\n');
+    check(lim.startIdentity(process.pid, noTable) === null, 'the identity without a process table is not null');
+    check(lim.ownerAlive(process.pid, null, noTable) === true, 'a live owner without a process table counted as dead');
+    check(lim.ownerAlive(process.pid, 'stale-start', noTable) === true, 'a live owner with a recorded start and no process table counted as dead');
+    check(lim.startIdentity(999999999, table)?.start === 'absent', 'a missing process under a readable table is not absent');
+    check(lim.ownerAlive(process.pid, null, table) === false, 'a live pid missing from a readable process table counted as alive');
+  });
+  it('(L23) reserve and closeSlots on a host without a process table: the slot recorded with no start identity survives the recovery of the next operation, and the commit counts (used 1, reserved 0)', () => {
+    const sc = join(TMP, 'l23.json');
+    const L = { task: 4, group: 4, topSlots: 2 };
+    const seam = process.env.OMC_PROVIDER_ADVISOR_PROC_ROOT;
+    process.env.OMC_PROVIDER_ADVISOR_PROC_ROOT = join(TMP, 'no-table-l23');
+    try {
+      const r = lim.reserve({ path: sc, task: 'z', group: 't', limits: L });
+      check(r.ok, js(r));
+      const c = lim.closeSlots({ path: sc, consultation: r.id, commit: true, limits: L });
+      check(c !== null, 'the slot was recovered before the commit');
+    } finally {
+      if (seam === undefined) delete process.env.OMC_PROVIDER_ADVISOR_PROC_ROOT; else process.env.OMC_PROVIDER_ADVISOR_PROC_ROOT = seam;
+    }
+    const st = JSON.parse(readFileSync(sc, 'utf8'));
+    check(st.tasks.z.used === 1 && st.tasks.z.reserved === 0 && st.groups.t.used === 1 && st.slots.length === 0, js(st));
+  });
 });
