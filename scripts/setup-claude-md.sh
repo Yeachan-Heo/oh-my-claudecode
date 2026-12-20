@@ -75,6 +75,10 @@ resolve_active_plugin_root() {
     done
   }
 
+  read_package_version() {
+    node -e 'try { process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1] + "/package.json", "utf8")).version || "")); } catch {}' "$1" 2>/dev/null || true
+  }
+
   local config_dir installed_plugins cache_base active_path latest newest
   config_dir="$(resolve_claude_config_dir)"
   # The doctor's CLAUDE.md fix names the plugin root its diagnostics read. A root outside
@@ -185,6 +189,25 @@ NODE
         printf '%s\n' "$active_path"
       fi
       return 0
+    fi
+  fi
+
+  # A doctor repair with no usable plugin-root variable and no registry pin is compared
+  # by the diagnostics with the current profile's cache, so a newer complete version there
+  # wins over the script's own package (for example an npm-global install).
+  if [ -n "${OMC_SETUP_DOCTOR_REPAIR:-}" ]; then
+    local profile_cache profile_latest script_version
+    profile_cache="${config_dir}/plugins/cache/omc/oh-my-claudecode"
+    profile_latest=$(list_cache_versions "$profile_cache" | while IFS= read -r version; do
+      is_valid_plugin_root "${profile_cache}/${version}" && [ "$(read_package_version "${profile_cache}/${version}")" = "$version" ] && printf '%s\n' "$version"
+    done | select_latest_semver)
+    script_version="$(read_package_version "$SCRIPT_PLUGIN_ROOT")"
+    if [ -n "$profile_latest" ] && [ "$script_version" != "$profile_latest" ]; then
+      newest=$(printf '%s\n%s\n' "$script_version" "$profile_latest" | select_latest_semver)
+      if [ "$newest" = "$profile_latest" ]; then
+        printf '%s\n' "${profile_cache}/${profile_latest}"
+        return 0
+      fi
     fi
   fi
 
