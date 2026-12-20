@@ -1044,9 +1044,9 @@ function startServer(opts, auth, clientToken, onReady) {
     return answers.length > 0 ? moa.adviceBlock(answers) : null;
   }
 
-  // The body to send for a claude-moa-<preset> request: the aggregator's body, or an error answer for the client.
-  // Requests for other models return null and go on unchanged.
-  async function prepareMoa(req, raw, signal) {
+  // The preset named by a claude-moa-<preset> model in a request body, or null when the model is not one.
+  // A preset request the proxy must refuse (the switch is off, or no enabled preset has that name) carries an error answer.
+  function moaRequestPreset(raw) {
     if (raw.indexOf('claude-moa-') === -1) return null;
     let parsed = null;
     try {
@@ -1056,9 +1056,19 @@ function startServer(opts, auth, clientToken, onReady) {
     }
     const name = moa.presetOfModel(parsed && parsed.model);
     if (name === null) return null;
-    if (!opts.moaEnabled) return { status: 400, message: 'claude-moa-* models need OMC_MOA=1 on the provider proxy' };
+    if (!opts.moaEnabled) return { error: { status: 400, message: 'claude-moa-* models need OMC_MOA=1 on the provider proxy' } };
     const preset = opts.profile && Object.hasOwn(opts.profile.moa.presets, name) ? opts.profile.moa.presets[name] : null;
-    if (preset === null || !preset.enabled) return { status: 400, message: `no enabled mixture-of-agents preset named ${name}` };
+    if (preset === null || !preset.enabled) return { error: { status: 400, message: `no enabled mixture-of-agents preset named ${name}` } };
+    return { parsed, name, preset };
+  }
+
+  // The body to send for a claude-moa-<preset> request: the aggregator's body, or an error answer for the client.
+  // Requests for other models return null and go on unchanged.
+  async function prepareMoa(req, raw, signal) {
+    const found = moaRequestPreset(raw);
+    if (found === null) return null;
+    if (found.error) return found.error;
+    const { parsed, name, preset } = found;
     const malformed = moa.malformedRequest(parsed);
     if (malformed !== null) return { status: 400, message: malformed };
     const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
@@ -1077,20 +1087,28 @@ function startServer(opts, auth, clientToken, onReady) {
     return { body: Buffer.from(JSON.stringify(moa.aggregatorBody(parsed, preset, entry.block))) };
   }
 
-  // The model list of the upstream. An empty list when the upstream fails, so the presets are still offered.
+  // The body to send for a claude-moa-<preset> count_tokens request: the aggregator model, without reference calls.
+  function prepareMoaCountTokens(raw) {
+    const found = moaRequestPreset(raw);
+    if (found === null) return null;
+    if (found.error) return found.error;
+    return { body: Buffer.from(JSON.stringify({ ...found.parsed, model: found.preset.aggregator.model })) };
+  }
+
+  // The model list document of the upstream, or null when the upstream fails, so the presets are still offered.
   async function upstreamModelList(ctx, headers, signal) {
     const result = await attemptOnce(ctx, headers, Buffer.alloc(0), signal);
-    if (!result.res) return [];
+    if (!result.res) return null;
     const read = await readHeld(result.res, opts.maxBufferedBodyBytes, opts.responseHeaderTimeoutMs);
     if (result.res.statusCode !== 200 || !read.complete) {
       result.res.destroy();
-      return [];
+      return null;
     }
     try {
       const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), result.res.headers['content-encoding']) ?? '');
-      return Array.isArray(json.data) ? json.data : [];
+      return json !== null && typeof json === 'object' && !Array.isArray(json) && Array.isArray(json.data) ? json : null;
     } catch {
-      return [];
+      return null;
     }
   }
 
@@ -1163,14 +1181,24 @@ function startServer(opts, auth, clientToken, onReady) {
       const session = accountsLib.sessionName(req.headers['x-claude-code-session-id']);
       if (opts.moaEnabled && opts.profile && req.method === 'GET' && requestPath === '/v1/models') {
         const outside = keyOutsidePool(req);
-        const listed = outside === null ? [] : await upstreamModelList(ctx, buildUpstreamHeaders(req.headers, opts.upstream.url.host, outside, 0, req.method), abort.signal);
+        const upstream = outside === null ? null : await upstreamModelList(ctx, buildUpstreamHeaders(req.headers, opts.upstream.url.host, outside, 0, req.method), abort.signal);
         status = 200;
-        sendJson(res, 200, { data: [...listed, ...moa.presetModels(opts.profile)] });
+        const presets = moa.presetModels(opts.profile);
+        sendJson(res, 200, upstream === null ? { data: presets } : { ...upstream, data: [...upstream.data, ...presets] });
         return;
       }
       let upstreamBody = body.body;
       if (req.method === 'POST' && requestPath === '/v1/messages') {
         const prepared = await prepareMoa(req, body.body, abort.signal);
+        if (prepared && prepared.status) {
+          status = prepared.status;
+          sendJson(res, prepared.status, errorBody(prepared.message));
+          return;
+        }
+        if (prepared) upstreamBody = prepared.body;
+      }
+      if (req.method === 'POST' && requestPath === '/v1/messages/count_tokens') {
+        const prepared = prepareMoaCountTokens(body.body);
         if (prepared && prepared.status) {
           status = prepared.status;
           sendJson(res, prepared.status, errorBody(prepared.message));

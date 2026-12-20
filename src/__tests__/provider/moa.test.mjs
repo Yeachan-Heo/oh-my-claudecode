@@ -133,7 +133,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
   // with { status, body, headers } instead.
   function makeFake() {
     const requests = [];
-    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], url: '', close: null, override: null };
+    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], listFields: {}, url: '', close: null, override: null };
     const server = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
@@ -147,7 +147,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
         };
         if (req.method === 'GET') {
           if (fake.list === 'fail') return reply(500, { type: 'error' });
-          return reply(200, { data: fake.list });
+          return reply(200, { data: fake.list, ...fake.listFields });
         }
         const override = fake.override ? fake.override(req, json) : null;
         if (override) return reply(override.status, override.body, override.headers);
@@ -325,10 +325,36 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     const upstreamQuery = c.fake.requests.filter((r) => r.method === 'GET').at(-1).url;
     expect(upstreamQuery).toBe('/v1/models?limit=1000');
 
+    c.fake.listFields = { has_more: true, first_id: 'claude-x', last_id: 'claude-x' };
+    const paged = await request(c, { method: 'GET', path: '/v1/models?limit=1000&after_id=claude-x' });
+    expect(paged.status).toBe(200);
+    expect(paged.json.has_more).toBe(true);
+    expect(paged.json.first_id).toBe('claude-x');
+    expect(paged.json.last_id).toBe('claude-x');
+    expect(paged.json.data.map((m) => m.id)).toEqual(['claude-x', 'claude-moa-duo', 'claude-moa-trio']);
+    c.fake.listFields = {};
+
     c.fake.list = 'fail';
     const degraded = await request(c, { method: 'GET', path: '/v1/models?limit=1000' });
     expect(degraded.status).toBe(200);
     expect(degraded.json.data.map((m) => m.id)).toEqual(['claude-moa-duo', 'claude-moa-trio']);
+  });
+
+  it('(27) /v1/messages/count_tokens maps a preset to its aggregator model without reference calls and refuses a disabled preset', async () => {
+    const c = await startMoa('m27');
+    c.fake.override = (req) => (req.url.startsWith('/v1/messages/count_tokens') ? { status: 200, body: { input_tokens: 7 } } : null);
+    const res = await request(c, { path: '/v1/messages/count_tokens', body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    expect(res.json).toEqual({ input_tokens: 7 });
+    const posts = c.fake.requests.filter((r) => r.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(posts[0].url).toBe('/v1/messages/count_tokens');
+    expect(posts[0].json.model).toBe('agg');
+    expect(posts[0].json.messages).toEqual([user('plan X')]);
+    const disabled = await request(c, { path: '/v1/messages/count_tokens', body: moaBody('claude-moa-quiet', [user('plan X')]) });
+    expect(disabled.status).toBe(400);
+    expect(disabled.json.error.message).toContain('no enabled mixture-of-agents preset');
+    expect(c.fake.requests.filter((r) => r.method === 'POST')).toHaveLength(1);
   });
 
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {

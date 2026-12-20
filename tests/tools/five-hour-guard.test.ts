@@ -120,17 +120,35 @@ const REWRITE_AT_WIRING_CHECK_DRIVER = [
 ].join('\n');
 // the guard runs in another working directory (a relative path of a settings entry is read from it)
 const CHDIR_DRIVER = ['import os, runpy, sys', 'os.chdir(sys.argv[1])', 'sys.argv = sys.argv[2:]', "runpy.run_path(sys.argv[0], run_name='__main__')"].join('\n');
-// the first reads of the usage cache from the given time on (argv: cache, time, count) see what a refresh of OMC shows in the middle: an empty file, then half a document
+// the stored pause ends `delay` seconds after this script starts (argv: state, delay), so a slow interpreter start cannot make the pause already over at start
+const RESUME_AFTER_START_DRIVER = [
+  'import json, runpy, sys, time',
+  'state, delay = sys.argv[1], float(sys.argv[2])',
+  'with open(state) as f:',
+  '    doc = json.load(f)',
+  'doc["resume_at"] = time.time() + delay',
+  'with open(state, "w") as f:',
+  '    json.dump(doc, f)',
+  'sys.argv = sys.argv[3:]',
+  "runpy.run_path(sys.argv[0], run_name='__main__')",
+].join('\n');
+// the first reads of the usage cache from the given time on (argv: cache, state, delay, count) see what a refresh of OMC shows in the middle: an empty file, then half a document; the pause ends `delay` seconds after this script starts
 const TORN_CACHE_DRIVER = [
-  'import builtins, io, runpy, sys, time',
-  'real, cache, since, torn = builtins.open, sys.argv[1], float(sys.argv[2]), [int(sys.argv[3])]',
+  'import builtins, io, json, runpy, sys, time',
+  'real, cache, state, torn = builtins.open, sys.argv[1], sys.argv[2], [int(sys.argv[4])]',
+  'since = time.time() + float(sys.argv[3])',
+  'with real(state) as f:',
+  '    doc = json.load(f)',
+  'doc["resume_at"] = since',
+  'with real(state, "w") as f:',
+  '    json.dump(doc, f)',
   'def spy(path, *args, **kw):',
   '    if str(path) == cache and time.time() >= since and torn[0] > 0:',
   '        torn[0] -= 1',
   '        return io.StringIO("" if torn[0] % 2 else \'{"timestamp": 17\')',
   '    return real(path, *args, **kw)',
   'builtins.open = spy',
-  'sys.argv = sys.argv[4:]',
+  'sys.argv = sys.argv[5:]',
   "runpy.run_path(sys.argv[0], run_name='__main__')",
 ].join('\n');
 // The guard runs with sys.stdout.write watched: at the moment a THRESHOLD line is printed, the pause file must already
@@ -950,7 +968,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
   it('a slip that takes a pause beyond the hook timeout is reported once with what it means, and the pause is still extended (a cap would open a gap for the calls that arrive later)', async () => {
     const f = fixture('slip-beyond-timeout', { cache: { pct: 97, resetMs: Date.now() + 3000 * 1000 } });
     writeFileSync(f.state, JSON.stringify({ paused: true, since: now() - 21000, resume_at: now() + 2 }), 'utf8');
-    const g = startGuard(f);
+    const g = spawnPyCode(RESUME_AFTER_START_DRIVER, [f.state, '2', GUARD, ...guardArgs(f)]);
     try {
       await waitFor(() => /reset slipped/.test(readText(f.log)), 20000, 'slip line');
       const log = readText(f.log);
@@ -962,7 +980,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
 
     const short = fixture('slip-within-timeout', { cache: { pct: 97, resetMs: Date.now() + 3000 * 1000 } });
     writeFileSync(short.state, JSON.stringify({ paused: true, since: now() - 1000, resume_at: now() + 2 }), 'utf8');
-    const g2 = startGuard(short);
+    const g2 = spawnPyCode(RESUME_AFTER_START_DRIVER, [short.state, '2', GUARD, ...guardArgs(short)]);
     try {
       await waitFor(() => /reset slipped/.test(readText(short.log)), 20000, 'slip line');
       expect(readText(short.log), 'a pause that stays within the timeout is not reported').not.toMatch(/minimum timeout/);
@@ -971,9 +989,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
 
   it('a read of the usage cache that catches a refresh in the middle (an empty or a half-written document) is repeated: the tick that ends a pause does not take it for stale data and release the calls', async () => {
     const f = fixture('torn-read', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
-    const resumeAt = now() + 2;
-    writeFileSync(f.state, JSON.stringify({ paused: true, since: now() - 60, resume_at: resumeAt }), 'utf8');
-    const g = spawnPyCode(TORN_CACHE_DRIVER, [f.cache, String(resumeAt), '3', GUARD, ...guardArgs(f)]);
+    writeFileSync(f.state, JSON.stringify({ paused: true, since: now() - 60, resume_at: now() + 2 }), 'utf8');
+    const g = spawnPyCode(TORN_CACHE_DRIVER, [f.cache, f.state, '2', '3', GUARD, ...guardArgs(f)]);
     try {
       await waitFor(() => /reset slipped|RESUMED/.test(readText(f.log)), 20000, 'the tick after the resume time');
       expect(readText(f.log), 'the pause is extended: the reading is still high with a later reset').toMatch(/reset slipped: 5h still 98\.0 %/);
@@ -983,9 +1000,8 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
 
     // a cache that stays unreadable is not waited for for ever: the reads stop and the entry is stale as before
     const bad = fixture('torn-read-permanent', { cache: { pct: 98, resetMs: Date.now() + HOUR_MS } });
-    const badResume = now() + 2;
-    writeFileSync(bad.state, JSON.stringify({ paused: true, since: now() - 60, resume_at: badResume }), 'utf8');
-    const gb = spawnPyCode(TORN_CACHE_DRIVER, [bad.cache, String(badResume), '1000', GUARD, ...guardArgs(bad)]);
+    writeFileSync(bad.state, JSON.stringify({ paused: true, since: now() - 60, resume_at: now() + 2 }), 'utf8');
+    const gb = spawnPyCode(TORN_CACHE_DRIVER, [bad.cache, bad.state, '2', '1000', GUARD, ...guardArgs(bad)]);
     try {
       await waitFor(() => /RESUMED \(reset time reached \(cache stale, fail-open\)\)/.test(readText(bad.log)), 30000, 'the release on an unreadable cache');
       expect(readText(bad.log)).toMatch(/WARNING \(cache-unreadable\)/);
