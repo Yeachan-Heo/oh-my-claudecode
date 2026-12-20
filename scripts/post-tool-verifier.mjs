@@ -31,7 +31,7 @@ import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } fr
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
-import { advisorEnabled, onMainToolCall, takeAdvisorNotes } from './lib/advisor.mjs';
+import { advisorEnabled, markAdvisorDelivered, onMainToolCall, peekAdvisorNotes } from './lib/advisor.mjs';
 
 const SKIP_HOOKS = (process.env.OMC_SKIP_HOOKS || '').split(',').map(s => s.trim());
 
@@ -1425,10 +1425,16 @@ async function main() {
         onMainToolCall({ stateDir: advisorStateDir, directory, transcriptPath: data.transcript_path, sessionId: advisorSessionId });
       } catch { /* the advisor never breaks the hook */ }
     }
+    // The notes are recorded as shown only after the output is written (see the end of main).
     let advisorNotes = null;
+    let advisorNoteKeys = [];
     if (advisorMainCall) {
       try {
-        advisorNotes = takeAdvisorNotes(advisorStateDir, advisorSessionId);
+        const pending = peekAdvisorNotes(advisorStateDir, advisorSessionId);
+        if (pending) {
+          advisorNotes = pending.text;
+          advisorNoteKeys = pending.keys;
+        }
       } catch { /* the advisor never breaks the hook */ }
     }
 
@@ -1532,6 +1538,11 @@ async function main() {
 
     // With the text cleaning switch on the message is cleaned and bounded where it is emitted, whatever branch composed it.
     console.log(JSON.stringify(contextText ? contextText.cleanHookOutput(response) : response, null, 2));
+    if (advisorNoteKeys.length > 0) {
+      try {
+        markAdvisorDelivered(advisorStateDir, advisorNoteKeys);
+      } catch { /* the advisor never breaks the hook */ }
+    }
   } catch (error) {
     // On error, always continue
     console.log(JSON.stringify({ continue: true }));
