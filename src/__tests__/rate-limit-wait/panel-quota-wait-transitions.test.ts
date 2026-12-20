@@ -55,6 +55,15 @@ describe('panel quota wait: state transitions and their effects', () => {
     expect(w.sent).toEqual(['%7']);
   });
 
+  // Row: waiting x delivered -> the resumed state is saved too, so a later pass does not read the pane as unconfirmed
+  it('a delivered resume is saved as resumed: the file does not keep the intent once the key has gone out', async () => {
+    const { w, state, disk } = await waitingAtResetWithDisk();
+    await runPanelQuotaPass(state, w.deps, ON);
+    expect(w.sent).toEqual(['%7']);
+    expect(disk.events).toEqual(['persist:resuming', 'send', 'persist:resumed']);
+    expect((JSON.parse(disk.saved as string) as PanelState).panes[KEY_A].state).toBe('resumed');
+  });
+
   // Row: waiting x the intent cannot be saved -> no key, still waiting
   it('an intent that cannot be saved sends no key: the pane waits and the next pass retries', async () => {
     const { w, state, disk } = await waitingAtResetWithDisk();
