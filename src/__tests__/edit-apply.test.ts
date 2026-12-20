@@ -192,6 +192,15 @@ describe('find operations', () => {
     expect(findEdit(file, '@@:open a\n@@:find\nfoo\n@@:repn\nbar')).toBe(`foo\u00e9\n\u03b1foo\nbar\n`);
   });
 
+  it('treats a Unicode identifier and a $ or _ identifier as a bare identifier', () => {
+    expect(findEdit('x = caf\u00e9 + 1\ncaf\u00e9x\n', '@@:open a\n@@:find\ncaf\u00e9\n@@:repn\nbar')).toBe(
+      'x = bar + 1\ncaf\u00e9x\n',
+    );
+    expect(findEdit('foo$bar\nfoo_bar\nfoo\n', '@@:open a\n@@:find\nfoo\n@@:repn\nbaz')).toBe(
+      'foo$bar\nfoo_bar\nbaz\n',
+    );
+  });
+
   it('refuses a bare-identifier repn with no replacement line or more than one', () => {
     expect(errorCode(() => findEdit('foo\n', '@@:open a\n@@:find\nfoo\n@@:repn'))).toBe('parse');
     expect(errorCode(() => findEdit('foo\n', '@@:open a\n@@:find\nfoo\n@@:repn\nx\ny'))).toBe('parse');

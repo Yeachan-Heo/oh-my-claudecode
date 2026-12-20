@@ -21,7 +21,7 @@ const CUT_BLOCK = /^CUT (\d+)\*$/;
 const MV = /^MV (.+)$/;
 const BODY_ROW = /^\+(.*)$/s;
 const ESCAPED_HEADER = /^\\+(?:@@:|\[)/;
-const BARE_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+const BARE_IDENTIFIER = /^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u;
 const FIND_ACTIONS = new Set(['@@:rep', '@@:repn', '@@:before', '@@:after']);
 
 /**
