@@ -139,11 +139,12 @@ Write `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md` through the coordinator script
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/config-dir.sh" || exit 1
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
-if ! node - "$C" "$C/CLAUDE.md" <<'NODE'
+if ! node - "$C" "$C/CLAUDE.md" "$S" <<'NODE'
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const [configDir, file] = process.argv.slice(2);
+const [configDir, file, scriptPath] = process.argv.slice(2);
+const instructions = require(path.join(path.dirname(scriptPath), 'provider', 'lib', 'instructions.cjs'));
 let configDirReal = path.resolve(configDir);
 try { configDirReal = fs.realpathSync(configDir); } catch {}
 const defaultCompanion = path.resolve(configDirReal, 'CLAUDE-omc.md');
@@ -163,9 +164,6 @@ const stripCode = (text) => {
   }
   return kept.join('\n').replace(/(`+)[\s\S]*?\1/g, '');
 };
-const resolveImport = (baseDir, target) => target.startsWith('~')
-  ? path.join(process.env.HOME || os.homedir(), target.slice(1))
-  : path.resolve(baseDir, target);
 const queue = [{ file: path.resolve(file), depth: 0 }];
 const seen = new Set();
 let rootReal = path.resolve(file);
@@ -191,18 +189,18 @@ while (queue.length) {
     process.exit(1);
   }
   if (item.depth >= 4) continue;
-  for (const m of prose.matchAll(/(?:^|[\s(])@(\S+)/gm)) {
-    let end = m[1].length;
-    while (end > 0 && `)[].,;:!?'"?`.includes(m[1][end - 1])) end -= 1;
-    const target = m[1].slice(0, end);
-    if (!target) continue;
-    const base = target.split(/[\\/]/).pop();
+  for (const importPath of instructions.instructionImports(text, baseDir, process.env.HOME || os.homedir())) {
+    const targetPath = path.resolve(importPath);
+    const base = targetPath.split(/[\\/]/).pop();
     if (/^CLAUDE-.*\.md$/i.test(base)) {
-      if (target === 'CLAUDE-omc.md' && path.resolve(baseDir, target) === defaultCompanion) continue;
+      if (targetPath === defaultCompanion && base === 'CLAUDE-omc.md') {
+        queue.push({ file: targetPath, depth: item.depth + 1 });
+        continue;
+      }
       process.exit(1);
     }
-    if (!/\.(?:md|markdown|txt)$/i.test(target)) continue;
-    queue.push({ file: resolveImport(baseDir, target), depth: item.depth + 1 });
+    if (!/\.(?:md|markdown|txt)$/i.test(targetPath)) continue;
+    queue.push({ file: targetPath, depth: item.depth + 1 });
   }
 }
 NODE
