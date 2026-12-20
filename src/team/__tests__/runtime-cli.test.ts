@@ -1493,7 +1493,7 @@ describe('detached persistent recovery owner', () => {
           lifecycle_state: 'stopped', runtime_owner_epoch: { ...owner, state_revision: 2 } })));
       });
       const monitor = vi.fn(async () => ({ workers: [{ liveness: 'alive', providerLiveness: 'dead' }],
-        tasks: { pending: 1, in_progress: 0 } } as never));
+        tasks: { pending: 1, blocked: 0, in_progress: 0 } } as never));
       await runPersistentRecoveryOwnerLoop({
         teamName, cwd, workerName: 'worker-1', requestId: 'request-1', instanceId: INSTANCE_ID,
       }, {
