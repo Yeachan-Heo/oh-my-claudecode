@@ -137,9 +137,17 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           }
           map[outLength] = toCommand(part.start + 1 + text.length);
           const childToCommand = (pos) => map[Math.min(Math.max(pos, 0), outLength)];
+          for (const heredoc of part.heredocs ?? []) {
+            if (heredoc.end > heredoc.start) {
+              literalSpans.set(childToCommand(heredoc.start), childToCommand(heredoc.end));
+            }
+          }
           scanList(part.tokens, childToCommand);
-        } else if (Array.isArray(part.tokens)) {
-          scanList(part.tokens, toCommand);
+        } else {
+          if (Array.isArray(part.tokens)) scanList(part.tokens, toCommand);
+          for (const heredoc of part.heredocs ?? []) {
+            if (heredoc.end > heredoc.start) literalSpans.set(toCommand(heredoc.start), toCommand(heredoc.end));
+          }
         }
         if (Array.isArray(part.parts)) for (const nested of part.parts) visitPart(nested, toCommand);
       };
@@ -159,11 +167,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     }
     afterListOperator = false;
   };
+  const isHorizontalBlank = (c) => c === ' ' || c === '\t' || (shell === 'PowerShell' && /\s/.test(c));
   for (let i = 0; i < command.length; i++) {
     const top = stack[stack.length - 1];
     const ch = command[i];
     const hadLeadingSpace = top.leadingSpace === true;
-    if (!(/\s/.test(ch) && !(ch === '\r' && shell !== 'PowerShell'))) top.leadingSpace = false;
+    if (!isHorizontalBlank(ch)) top.leadingSpace = false;
     if (literalSpans.has(i)) {
       const end = literalSpans.get(i);
       if (shell === 'PowerShell') {
@@ -284,14 +293,16 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       out += ch;
       wordStart = false;
     } else if (ch === '`' && escapeChar === '\\') {
-      out += ch;
       if (top.backtick) {
         pendingSpace = false;
+        out = out.replace(/\n+$/, '');
+        out += ch;
         stack.pop();
         wordStart = false;
         afterListOperator = false;
       } else {
         flushSpace();
+        out += ch;
         stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
         wordStart = true;
       }
@@ -348,12 +359,14 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         afterListOperator = false;
       } else if (top.depth > 0) {
         top.depth--;
+        out = out.replace(/\n+$/, '');
         out += ch;
         top.start = top.savedStarts.pop() ?? top.start;
         wordStart = false;
         afterListOperator = false;
       } else {
         stack.pop();
+        out = out.replace(/\n+$/, '');
         out += ch;
         wordStart = false;
         afterListOperator = false;
@@ -368,12 +381,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       pendingSpace = false;
       if (afterListOperator) {
         pendingSpace = true; // a newline after &&, ||, | or |& continues the command
-      } else {
-        if (out.length > 0 && !out.endsWith('\n')) out += '\n'; // a command separator, not a space
+      } else if (out.length > top.start) {
+        if (!out.endsWith('\n')) out += '\n'; // a command separator, not a space
         top.start = out.length;
       }
       wordStart = true;
-    } else if (/\s/.test(ch)) {
+    } else if (isHorizontalBlank(ch)) {
       pendingSpace = pendingSpace || out.length > top.start;
       if (top.paren && out.length <= top.start) top.leadingSpace = true;
       wordStart = true;

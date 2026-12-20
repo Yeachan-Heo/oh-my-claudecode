@@ -247,6 +247,9 @@ describe('errorSeriesKey', () => {
     expect(exit('test -f $(pwd)/missing')).toBe(exit('test -f $( pwd)/missing'));
     expect(exit('test -f $(pwd)/missing')).toBe(exit('test -f $(  pwd  )/missing'));
     expect(exit('echo $( pwd )')).toBe(exit('echo $(pwd)'));
+    // Padding newlines inside a substitution are not part of its command.
+    expect(exit('test -f "$(pwd)"/missing')).toBe(exit('test -f "$(\n pwd\n)"/missing'));
+    expect(exit('echo $(\n pwd\n)')).toBe(exit('echo $(pwd)'));
     // Whitespace between words inside the substitution still separates them.
     expect(exit('echo $(ls  -a)')).toBe(exit('echo $(ls -a)'));
     expect(exit('echo $(ls -a)')).not.toBe(exit('echo $(ls -la)'));
@@ -277,6 +280,10 @@ describe('errorSeriesKey', () => {
     // In Bash an unescaped CR before LF is data, not part of a line ending.
     expect(exit('x=foo\r\n')).not.toBe(exit('x=foo\n'));
     expect(exit('test -f /missing\r\n')).not.toBe(exit('test -f /missing'));
+    // Bash blanks are space and tab; NBSP, vertical tab and form feed stay word data.
+    expect(exit('test -f /__omc_missing__\u00a0')).not.toBe(exit('test -f /__omc_missing__'));
+    expect(exit('test -f /__omc_missing__\u000b')).not.toBe(exit('test -f /__omc_missing__'));
+    expect(exit('test -f /__omc_missing__\u000c')).not.toBe(exit('test -f /__omc_missing__'));
   });
 
   it('treats Bash backtick substitutions as their own shell context', () => {
@@ -294,6 +301,13 @@ describe('errorSeriesKey', () => {
     const backtickComment = 'echo `echo banner # comment`; test -f /__omc_missing_one__';
     expect(exit(backtickComment)).not.toBe(exit('echo `echo banner # comment`; test -f /__omc_missing_two__'));
     expect(exit(backtickComment)).toBe(exit('echo `echo banner # comment`;   test -f /__omc_missing_one__'));
+    // Escaped backticks and backslashes inside the comment still skip cleanly.
+    const escapedBacktickComment = 'echo `echo banner # comment \\` still comment`; test -f /__omc_missing_one__';
+    expect(exit(escapedBacktickComment)).not.toBe(exit('echo `echo banner # comment \\` still comment`; test -f /__omc_missing_two__'));
+    expect(exit(escapedBacktickComment)).toBe(exit('echo `echo banner # comment \\` still comment`;   test -f /__omc_missing_one__'));
+    const escapedSlashComment = 'echo `echo banner # comment \\\\`; test -f /__omc_missing_one__';
+    expect(exit(escapedSlashComment)).not.toBe(exit('echo `echo banner # comment \\\\`; test -f /__omc_missing_two__'));
+    expect(exit(escapedSlashComment)).toBe(exit('echo `echo banner # comment \\\\`;   test -f /__omc_missing_one__'));
     // Escapes before the case delimiter shift backtick-local offsets.
     const escaped = "test -f \"`echo \\\\ \\$x \"$(case x in x) echo 'a  b' ;; esac)\"`\"/missing";
     expect(exit(escaped)).toBe(exit(escaped.replace('x) echo', 'x)   echo')));
@@ -320,6 +334,10 @@ describe('errorSeriesKey', () => {
     expect(exit("python3 - <<'PY'\n    print('indented')\nPY")).not.toBe(exit("python3 - <<'PY'\nprint('indented')\nPY"));
     // Whitespace outside the heredoc is still collapsed.
     expect(exit("python3   -  <<'PY'\n    print('indented')\nPY")).toBe(exit("python3 - <<'PY'\n    print('indented')\nPY"));
+    // Heredocs inside backtick child tokenizers keep their bodies too.
+    const backtickKept = "echo `python3 - <<'PY'\nif False:\n    raise ValueError('first')\nraise ValueError('last')\nPY\n`";
+    const backtickDedented = "echo `python3 - <<'PY'\nif False:\nraise ValueError('first')\nraise ValueError('last')\nPY\n`";
+    expect(exit(backtickKept)).not.toBe(exit(backtickDedented));
   });
 
   it('keeps Bash ANSI-C string quoting distinct from ordinary single quotes', () => {
