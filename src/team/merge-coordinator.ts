@@ -93,6 +93,18 @@ export interface MergeResult {
 }
 
 /**
+ * Conflicting path in one `git merge-tree --write-tree` CONFLICT line. Each
+ * conflict kind words the path differently; content and add/add conflicts
+ * use "Merge conflict in <path>".
+ */
+const CONFLICT_PATH_RES = [
+  /^CONFLICT \([^)]*\): Merge conflict in (.+)$/,
+  /^CONFLICT \(modify\/delete\): (.+?) deleted in /,
+  /^CONFLICT \(file\/directory\): directory in the way of (.+?) from /,
+  /^CONFLICT \(rename\/delete\): (.+?) renamed to /,
+];
+
+/**
  * Check for merge conflicts between a worker branch and the base branch.
  * Does NOT actually merge — uses `git merge-tree --write-tree` (Git 2.38+)
  * for non-destructive three-way merge simulation.
@@ -122,7 +134,7 @@ export function checkMergeConflicts(
       const lines = error.stdout.split('\n');
       const conflicts: string[] = [];
       for (const line of lines) {
-        const match = line.match(/^CONFLICT\s.*?:\s+.*?\s+in\s+(.+)$/);
+        const match = CONFLICT_PATH_RES.map((re) => line.match(re)).find((m) => m);
         if (match) {
           conflicts.push(match[1].trim());
         }
@@ -166,7 +178,7 @@ interface PinnedMergeTarget {
 /**
  * Merge a worker's branch back to the base branch.
  * Uses --no-ff to preserve merge history.
- * On failure, always aborts to prevent leaving repo dirty.
+ * On failure, aborts the merge this call started to prevent leaving repo dirty.
  * A pinned merge returns undefined when it can no longer use the checked snapshot.
  */
 export function mergeWorkerBranch(workerBranch: string, baseBranch: string, repoRoot: string): MergeResult;
@@ -188,6 +200,7 @@ export function mergeWorkerBranch(
   validateBranchName(workerTip);
 
   const workerName = workerBranch.split('/').pop() || workerBranch;
+  let mergeStarted = false;
 
   try {
     // Abort if working tree has uncommitted changes to tracked files to prevent clobbering.
@@ -218,6 +231,7 @@ export function mergeWorkerBranch(
     }
 
     // Attempt merge
+    mergeStarted = true;
     execFileSync('git', ['merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
       cwd: repoRoot, stdio: 'pipe', windowsHide: true
     });
@@ -235,10 +249,12 @@ export function mergeWorkerBranch(
       mergeCommit,
     };
   } catch (_err) {
-    // Abort the failed merge
-    try {
-      execFileSync('git', ['merge', '--abort'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
-    } catch { /* may not be in merge state */ }
+    // Abort only a merge this call started; a refusal before it must not touch a merge the user has in progress
+    if (mergeStarted) {
+      try {
+        execFileSync('git', ['merge', '--abort'], { cwd: repoRoot, stdio: 'pipe', windowsHide: true });
+      } catch { /* may not be in merge state */ }
+    }
 
     // Try to detect conflicting files
     const conflicts = checkMergeConflicts(workerTip, target?.leaderSha ?? baseBranch, repoRoot);
