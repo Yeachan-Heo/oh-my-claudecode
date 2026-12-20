@@ -181,6 +181,39 @@ describe('LSP daemon server and client', () => {
     await expect(pending).rejects.toThrow('cancelled');
   });
 
+  it('an already-aborted signal rejects locally without running the tool or breaking the connection', async () => {
+    const paths = pathsIn('pre-aborted');
+    let calls = 0;
+    await serve(paths, [
+      {
+        name: 'lsp_hover',
+        handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
+          calls += 1;
+          return { content: [{ type: 'text', text: `hover ${String(args.file)}` }] };
+        },
+      },
+    ]);
+    const connection = await connect(paths);
+    const controller = new AbortController();
+    controller.abort();
+
+    const error = await connection
+      .call('lsp_hover', { file: 'a.ts' }, { cwd: '/work', signal: controller.signal })
+      .then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(LspDaemonUnavailableError);
+    expect((error as Error).message).toBe('LSP call lsp_hover cancelled');
+    expect(calls).toBe(0);
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+    expect(calls).toBe(1);
+  });
+
   it('a call past its timeout is cancelled with a timeout error', async () => {
     const paths = pathsIn('timeout');
     const hanging: LspDaemonTool = {
@@ -589,6 +622,37 @@ describe('LSP daemon server and client', () => {
     });
   });
 
+  it('locally rejects call arguments that serialize to a non-record without disrupting the connection', async () => {
+    const paths = pathsIn('non-record-args');
+    await serve(paths, [hoverTool()]);
+    const connection = await connect(paths);
+    const invalidArgs: Array<Record<string, unknown>> = [
+      { file: 'a.ts', toJSON: () => undefined },
+      { file: 'a.ts', toJSON: () => null },
+      { file: 'a.ts', toJSON: () => [1, 2] },
+    ];
+
+    const results = await Promise.allSettled([
+      ...invalidArgs.map((args) => connection.call('lsp_hover', args, { cwd: '/work' })),
+      connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' }),
+    ]);
+
+    for (const result of results.slice(0, invalidArgs.length)) {
+      expect(result.status).toBe('rejected');
+      if (result.status === 'rejected') {
+        expect((result.reason as Error).message).toContain('must serialize to an object');
+        expect(result.reason).not.toBeInstanceOf(LspDaemonUnavailableError);
+      }
+    }
+    expect(results.at(-1)).toEqual({
+      status: 'fulfilled',
+      value: { content: [{ type: 'text', text: 'hover /work/a.ts' }] },
+    });
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+  });
+
   it.each([
     ['invalid JSON', '{not json}\n'],
     ['invalid request envelope', `${JSON.stringify({ id: 'bad-call', method: 'call', tool: 'lsp_hover' })}\n`],
@@ -731,6 +795,24 @@ describe('LSP daemon start and attach failures', () => {
       await stop();
     }
   });
+
+  const unreachableEndpoints: Array<[string, (paths: LspDaemonPaths) => void]> = [
+    ['missing', () => undefined],
+    ['refused', (paths) => fs.writeFileSync(paths.socketPath, '')],
+  ];
+
+  it.each(unreachableEndpoints)(
+    'an attach to a %s endpoint is refused as unavailable and clears the attach deadline',
+    async (_name, prepare) => {
+      const paths = pathsIn('attach-unreachable');
+      prepare(paths);
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+      await expect(LspDaemonConnection.attach(paths.socketPath)).rejects.toBeInstanceOf(LspDaemonUnavailableError);
+
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 
   it('an attach response with another protocol version is refused as unavailable', async () => {
     const paths = pathsIn('protocol-version');

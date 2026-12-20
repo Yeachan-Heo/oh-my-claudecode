@@ -172,12 +172,17 @@ export class LspDaemonConnection {
       let payload: string;
       try {
         payload = JSON.stringify({ id, method: 'call', tool, args: resolvePathArguments(args, options.cwd) });
+        if (payload.length > LSP_DAEMON_MAX_LINE_LENGTH) {
+          reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));
+          return;
+        }
+        const serializedArgs = (JSON.parse(payload) as { args?: unknown }).args;
+        if (typeof serializedArgs !== 'object' || serializedArgs === null || Array.isArray(serializedArgs)) {
+          reject(new Error(`LSP call ${tool} arguments must serialize to an object`));
+          return;
+        }
       } catch (error) {
         reject(new Error(`LSP call ${tool} cannot be encoded: ${toError(error).message}`));
-        return;
-      }
-      if (payload.length > LSP_DAEMON_MAX_LINE_LENGTH) {
-        reject(new Error(`LSP call ${tool} exceeds ${LSP_DAEMON_MAX_LINE_LENGTH} characters`));
         return;
       }
       const settle: Settle = (outcome) => {
