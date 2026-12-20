@@ -222,6 +222,8 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('recognizes known stdin redirections before falling back to cwd', () => {
     expect(verdictOf(bash("rg needle <<< 'needle'", { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('rg needle < input.txt', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg needle < /dev/null', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg needle < /dev/zero', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash("rg -f - <<< 'needle'", { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('rg --files < input.txt', { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('rg needle > out.txt', { cwd: homeDir }))).toBe('deny');
@@ -245,6 +247,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("rg -e '--max-depth=1' /"))).toBe('deny');
     expect(verdictOf(bash("rg --regexp '--max-depth=1' /"))).toBe('deny');
     expect(verdictOf(bash("rg -e '-d' /"))).toBe('deny');
+  });
+
+  it('detects pattern flags only after consuming other option values', () => {
+    expect(verdictOf(bash('rg --replace -foo needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg --replace -foo needle /'))).toBe('deny');
+    expect(verdictOf(bash('rg --replace -foo needle src'))).toBe('allow');
   });
 
   it("does not treat du's display depth as a traversal limit", () => {
@@ -298,6 +306,13 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`(cd ${projectDir}); find . -name x`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash('(cd / && find . -name x)', { cwd: projectDir }))).toBe('deny');
     expect(verdictOf(bash(`cd ${projectDir} | cat; find . -name x`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`cd ${projectDir} && find . -name x`, { cwd: homeDir }))).toBe('allow');
+  });
+
+  it('keeps the incoming cwd possible when a conditional can skip a cd', () => {
+    expect(verdictOf(bash(`if false; then cd ${projectDir}; fi; find . -name x`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`false && cd ${projectDir}; find . -name x`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash(`true && cd /; find . -name x`, { cwd: projectDir }))).toBe('deny');
     expect(verdictOf(bash(`cd ${projectDir} && find . -name x`, { cwd: homeDir }))).toBe('allow');
   });
 

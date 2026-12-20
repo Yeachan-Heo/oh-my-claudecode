@@ -2,7 +2,7 @@
 // directory walks every file below it and can take hours to days. rootSearchTarget finds such searches in Grep, Glob and Bash calls.
 // The refusal text is ported from oh-my-pi (packages/coding-agent/src/prompts/tools/root-search-refused.md, MIT); the prefix
 // OMC_ALLOW_ROOT_SEARCH=1 of a Bash command replaces its -allow-root flag, which find and rg do not have.
-import { realpathSync } from 'fs';
+import { realpathSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { isAbsolute, parse, resolve } from 'path';
 import { isBroadDirectory } from './broad-directory.mjs';
@@ -17,6 +17,9 @@ const GLOB_CHARACTER = /[*?[\]{}]/;
 const SHALLOW_DEPTH = 3;
 // Words the shell reads before the command it runs (if, then, do...): the command after them is the one that runs.
 const CONTROL_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', 'time', '!', '{', '}']);
+// Compound commands whose bodies run conditionally (or repeatedly): a cd inside them may not happen, so the incoming cwd stays possible.
+const BLOCK_STARTS = new Set(['if', 'while', 'until', 'for', 'case']);
+const BLOCK_ENDS = new Set(['fi', 'done', 'esac']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 // These read standard input when they get no path, so a command fed by a pipe does not search the working directory.
 const STDIN_SEARCHERS = new Set(['rg', 'ag', 'ack']);
@@ -218,34 +221,57 @@ function partsTarget(parts, src, ctx, heredocs) {
   return null;
 }
 
+// Whether the command's effective stdin redirection supplies input to search. A here-string or here-document does; a file
+// redirection does unless its target is a non-regular file (such as /dev/null) or an empty regular file, where rg/ag/ack fall back
+// to searching the working directory.
+function stdinRedirection(tokens, ctx) {
+  let supplied = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.type !== 'redir') continue;
+    if (!(token.fd === null || token.fd === undefined || token.fd === '0')) continue;
+    if (token.value === '<<' || token.value === '<<-' || token.value === '<<<') {
+      supplied = true;
+      continue;
+    }
+    if (token.value !== '<' && token.value !== '<>') continue;
+    const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
+    const path = target ? bashOperand(target, ctx) : null;
+    if (typeof path !== 'string') {
+      supplied = false;
+      continue;
+    }
+    let stat;
+    try {
+      stat = statSync(path);
+    } catch {
+      // The shell redirection would fail, so the search never runs.
+      supplied = true;
+      continue;
+    }
+    supplied = stat.isFile() ? stat.size > 0 : stat.isFIFO() || stat.isSocket();
+  }
+  return supplied;
+}
+
 // The root a token list searches, following cd between simple commands and substitutions in the scope they run in. heredocs:
 // the here-documents of this text, matched to their redirection tokens so unquoted body expansions run in the command's scope.
+// A conditional cd keeps the incoming working directory as a possible scope.
 function bashList(tokens, src, ctx, heredocs = []) {
-  let scope = ctx;
+  let scopes = [ctx];
   let piped = false;
+  let conditionalNext = false;
+  let blockDepth = 0;
   let commandTokens = [];
   const scopeStack = [];
+  const sameScope = (a, b) => a.cwd === b.cwd && a.oldpwd === b.oldpwd;
+  const addScope = (list, scope) => {
+    if (!list.some((existing) => sameScope(existing, scope))) list.push(scope);
+  };
   const flush = (pipeNext = false) => {
     const tokensInCommand = commandTokens;
     commandTokens = [];
     if (tokensInCommand.length === 0) return null;
-    for (const token of tokensInCommand) {
-      if (token.type === 'word') {
-        const hit = partsTarget(token.parts, src, scope, heredocs);
-        if (hit) return hit;
-      } else if (token.type === 'redir') {
-        if (token.target) {
-          const hit = partsTarget(token.target.parts, src, scope, heredocs);
-          if (hit) return hit;
-        }
-        for (const doc of heredocs) {
-          if (doc.redirStart === token.start && doc.parts) {
-            const hit = partsTarget(doc.parts, src, scope, heredocs);
-            if (hit) return hit;
-          }
-        }
-      }
-    }
     const words = [];
     let skipTarget = false;
     for (const token of tokensInCommand) {
@@ -256,16 +282,53 @@ function bashList(tokens, src, ctx, heredocs = []) {
         else words.push(token);
       }
     }
-    const stdinRedirected = tokensInCommand.some(
-      (token) =>
-        token.type === 'redir' &&
-        (token.fd === null || token.fd === undefined || token.fd === '0') &&
-        ['<', '<<', '<<-', '<<<', '<>'].includes(token.value),
-    );
-    const hit = commandTarget(words, src, scope, piped || stdinRedirected);
-    if (hit) return hit;
+    const leading = [];
+    for (const word of words) {
+      const text = wordValue(word, src);
+      if (BLOCK_STARTS.has(text) || BLOCK_ENDS.has(text) || CONTROL_WORDS.has(text) || text === 'then' || text === 'else' || text === 'elif' || text === 'do' || text === 'in') {
+        leading.push(text);
+      } else {
+        break;
+      }
+    }
+    for (const text of leading) if (BLOCK_STARTS.has(text)) blockDepth += 1;
+    const conditional = conditionalNext || blockDepth > 0;
+    for (const scope of scopes) {
+      for (const token of tokensInCommand) {
+        if (token.type === 'word') {
+          const hit = partsTarget(token.parts, src, scope, heredocs);
+          if (hit) return hit;
+        } else if (token.type === 'redir') {
+          if (token.target) {
+            const hit = partsTarget(token.target.parts, src, scope, heredocs);
+            if (hit) return hit;
+          }
+          for (const doc of heredocs) {
+            if (doc.redirStart === token.start && doc.parts) {
+              const hit = partsTarget(doc.parts, src, scope, heredocs);
+              if (hit) return hit;
+            }
+          }
+        }
+      }
+      const stdinInput = piped || stdinRedirection(tokensInCommand, scope);
+      const hit = commandTarget(words, src, scope, stdinInput);
+      if (hit) return hit;
+    }
     // A pipeline runs each command in its own subshell: its cd does not change the directory of later commands.
-    if (!piped && !pipeNext) scope = afterCd(words, src, scope) ?? scope;
+    if (!piped && !pipeNext) {
+      const nextScopes = [];
+      for (const scope of scopes) {
+        const next = afterCd(words, src, scope);
+        if (next === undefined) addScope(nextScopes, scope);
+        else {
+          if (conditional) addScope(nextScopes, scope);
+          addScope(nextScopes, next);
+        }
+      }
+      scopes = nextScopes;
+    }
+    for (const text of leading) if (BLOCK_ENDS.has(text)) blockDepth = Math.max(0, blockDepth - 1);
     return null;
   };
   for (const token of tokens) {
@@ -273,17 +336,23 @@ function bashList(tokens, src, ctx, heredocs = []) {
       if (token.value === '(') {
         const hit = flush(false);
         if (hit) return hit;
-        scopeStack.push(scope);
+        scopeStack.push({ scopes, blockDepth });
       } else if (token.value === ')') {
         const hit = flush(false);
         if (hit) return hit;
-        scope = scopeStack.pop() ?? scope;
+        const saved = scopeStack.pop();
+        if (saved !== undefined) {
+          scopes = saved.scopes;
+          blockDepth = saved.blockDepth;
+        }
         piped = false;
+        conditionalNext = false;
       } else {
         const pipe = token.value === '|' || token.value === '|&';
         const hit = flush(pipe);
         if (hit) return hit;
         piped = pipe;
+        conditionalNext = token.value === '&&' || token.value === '||';
       }
     } else if (token.type === 'word' || token.type === 'redir') {
       commandTokens.push(token);
@@ -291,7 +360,6 @@ function bashList(tokens, src, ctx, heredocs = []) {
   }
   return flush(false);
 }
-
 // The arguments before the first --, where option parsing ends and every word is an operand.
 function optionArgs(args) {
   const end = args.findIndex((arg) => arg.text === '--');
@@ -353,15 +421,46 @@ function withoutOptionValues(args, valued) {
   return kept;
 }
 
+// Whether the actual options supply the pattern (-e/-f/--regexp/--file) or list files (--files). Values consumed by other
+// options are skipped, so a value such as --replace -foo is not read as -f.
+function patternMode(args, valued) {
+  let patternGiven = false;
+  let noPattern = false;
+  const options = optionArgs(args);
+  for (let i = 0; i < options.length; i += 1) {
+    const text = options[i].text;
+    if (text === '--files') {
+      noPattern = true;
+      continue;
+    }
+    if (/^--(regexp|file)(=|$)/.test(text)) {
+      patternGiven = true;
+      if (!text.includes('=')) i += 1;
+      continue;
+    }
+    if (text.startsWith('--')) {
+      if (!text.includes('=') && valued.long.includes(text)) i += 1;
+      continue;
+    }
+    if (isShortCluster(text)) {
+      for (let k = 1; k < text.length; k += 1) {
+        const letter = text[k];
+        if (letter === 'e' || letter === 'f') patternGiven = true;
+        if (valued.short.includes(letter)) {
+          if (k === text.length - 1) i += 1;
+          break;
+        }
+      }
+    }
+  }
+  return { patternGiven, noPattern };
+}
+
 // The operands of a pattern search (grep, rg, ag, ack): the first operand is the pattern, unless -e or -f gives one, or --files
 // lists files without a pattern.
 function patternOperands(args, valued) {
   const paths = positionals(withoutOptionValues(args, valued));
-  const options = optionArgs(args);
-  const patternGiven = options.some(
-    (arg) => /^--(regexp|file)(=|$)/.test(arg.text) || (isShortCluster(arg.text) && ['e', 'f'].includes(valueLetter(arg.text, valued))),
-  );
-  const noPattern = options.some((arg) => arg.text === '--files');
+  const { patternGiven, noPattern } = patternMode(args, valued);
   return patternGiven || noPattern ? paths : paths.slice(1);
 }
 
@@ -380,6 +479,10 @@ function stdinSearchesInput(name, args, valued) {
     }
     if (text.startsWith('--file=')) {
       if (text.slice('--file='.length) === '-') return false;
+      continue;
+    }
+    if (text.startsWith('--')) {
+      if (!text.includes('=') && valued.long.includes(text)) i += 1;
       continue;
     }
     if (isShortCluster(text)) {
