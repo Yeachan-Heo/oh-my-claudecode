@@ -361,6 +361,49 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     expect(calls()[0].prompt).toBe('why?');
   });
 
+  it.each([
+    ['unset', undefined],
+    ['unrecognised', '/bin/pwsh'],
+  ])('searches bash, zsh, then fish history when SHELL is %s', async (_label, shell) => {
+    vi.stubEnv('HISTFILE', undefined);
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('SHELL', shell);
+    vi.stubEnv('XDG_DATA_HOME', '');
+    mkdirSync(join(root, '.local', 'share', 'fish'), { recursive: true });
+    writeFileSync(join(root, '.bash_history'), 'echo from-bash\n');
+    writeFileSync(join(root, '.zsh_history'), ': 1:0;echo from-zsh\n');
+    writeFileSync(join(root, '.local', 'share', 'fish', 'fish_history'), '- cmd: echo from-fish\n  when: 1\n');
+    await omc('run', '--name', 'pref', '--include-history', '--', 'why?');
+    const prompt = calls()[0].prompt;
+    expect(prompt).toContain('echo from-bash');
+    expect(prompt).not.toContain('echo from-zsh');
+    expect(prompt).not.toContain('echo from-fish');
+  });
+
+  it('selects zsh and then fish history when earlier default candidates are absent', async () => {
+    vi.stubEnv('HISTFILE', undefined);
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('SHELL', undefined);
+    vi.stubEnv('XDG_DATA_HOME', '');
+    writeFileSync(join(root, '.zsh_history'), ': 1:0;echo from-zsh\n');
+    await omc('run', '--name', 'zhist', '--include-history', '--', 'why?');
+    expect(calls()[0].prompt).toContain('echo from-zsh');
+    rmSync(join(root, '.zsh_history'));
+    mkdirSync(join(root, '.local', 'share', 'fish'), { recursive: true });
+    writeFileSync(join(root, '.local', 'share', 'fish', 'fish_history'), '- cmd: echo from-fish\n  when: 1\n');
+    await omc('run', '--name', 'fhist', '--include-history', '--', 'why?');
+    expect(calls()[1].prompt).toContain('echo from-fish');
+  });
+
+  it('adds no history when no default history file exists', async () => {
+    vi.stubEnv('HISTFILE', undefined);
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('SHELL', undefined);
+    vi.stubEnv('XDG_DATA_HOME', '');
+    await omc('run', '--name', 'nohist', '--include-history', '--', 'why?');
+    expect(calls()[0].prompt).toBe('why?');
+  });
+
   it('records the directory of the first run and resumes the session in that directory', async () => {
     await omc('run', '--name', 'rev', '--', 'why?');
     expect(sessions().rev.cwd).toBe(process.cwd());
@@ -640,6 +683,44 @@ describe('omc term init', () => {
       expect(result.stdout).toContain('omc term run -- bye');
     });
   }
+
+  for (const shell of ['bash', 'zsh'] as const) {
+    it.skipIf(!hasShell(shell))(`${shell} omc_term_seg prints the segment and is silent when missing`, () => {
+      const spacedHome = join(root, "home with space's");
+      vi.stubEnv('OMC_HOME', spacedHome);
+      const segDir = join(spacedHome, 'state', 'term');
+      mkdirSync(segDir, { recursive: true });
+      writeFileSync(join(segDir, 'rev.seg'), '●○○○○ model');
+      const init = termInitScript(shell, { name: 'rev', default: false });
+      const present = runShellInit(shell, `${init}\nomc_term_seg\n`);
+      expect(present.status).toBe(0);
+      expect(present.stdout).toBe('●○○○○ model');
+      rmSync(join(segDir, 'rev.seg'));
+      const missing = runShellInit(shell, `${init}\nomc_term_seg\n`);
+      expect(missing.stdout).toBe('');
+    });
+  }
+
+  it.skipIf(!hasShell('fish'))('fish omc_term_seg prints the segment and is silent when missing', () => {
+    const fishPath = spawnSync('sh', ['-c', 'command -v fish'], { encoding: 'utf8' }).stdout.trim();
+    const spacedHome = join(root, "home with space's");
+    vi.stubEnv('OMC_HOME', spacedHome);
+    const segDir = join(spacedHome, 'state', 'term');
+    mkdirSync(segDir, { recursive: true });
+    writeFileSync(join(segDir, 'rev.seg'), '●○○○○ model');
+    const init = termInitScript('fish', { name: 'rev', default: false });
+    const run = () =>
+      spawnSync(fishPath, ['-c', `${init}\nomc_term_seg\n`], {
+        encoding: 'utf8',
+        timeout: 15_000,
+        env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, HOME: root },
+      });
+    const present = run();
+    expect(present.status).toBe(0);
+    expect(present.stdout).toBe('●○○○○ model');
+    rmSync(join(segDir, 'rev.seg'));
+    expect(run().stdout).toBe('');
+  });
 
   it('builds the claude invocation directly on POSIX and through cmd.exe on Windows', () => {
     expect(claudeInvocation(['-p', '--', 'x'], 'linux')).toEqual({
