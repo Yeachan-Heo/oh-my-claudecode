@@ -611,6 +611,8 @@ function lexShell(text) {
   };
   // The program events of a kind, from the lexed shell words of every context: a word that is a program of the kind, and (for the
   // password kind) a login phrase of adjacent words separated by blanks, so quoted words (`docker 'login'`, `'docker' login`) count too.
+  // The gap between two adjacent shell words: blanks only, with escaped newlines (line continuations) allowed in between.
+  const blankBetween = (from, to) => /^(?:[ \t]|\\\n)+$/.test(text.slice(from, to));
   const programEvents = (kind) => {
     const events = [];
     const word = PROGRAM_WORD[kind];
@@ -622,11 +624,11 @@ function lexShell(text) {
         // /opt/my\\ tools/curl) changes the separators around the program name; a quoted word is scanned from its region too
         if (word.test(value) || word.test(text.slice(from, to))) events.push(from);
         if (kind === 'password') {
-          const blank = prev !== null && prev.to <= from && /^[ \t]+$/.test(text.slice(prev.to, from));
+          const blank = prev !== null && prev.to <= from && blankBetween(prev.to, from);
           if (blank && LOGIN_WORD.test(value)) {
             if (LOGIN_TOOL_WORD.test(prev.value)) events.push(prev.from);
             else if (REGISTRY_WORD.test(prev.value) && prev2 !== null && prev2.to <= prev.from
-              && /^[ \t]+$/.test(text.slice(prev2.to, prev.from)) && HELM_WORD.test(prev2.value)) events.push(prev2.from);
+              && blankBetween(prev2.to, prev.from) && HELM_WORD.test(prev2.value)) events.push(prev2.from);
           }
           prev2 = prev;
           prev = { from, to, value };
@@ -678,7 +680,7 @@ function lexShell(text) {
       let j = start;
       while (j < limit) {
         const c = text[j];
-        if (WHITE.test(c)) break;
+        if (WHITE.test(c) || c === ';' || c === '&' || c === '|' || c === '\r' || c === ')') break;
         if (opaque) {
           // the text of an inner shell: its quotes and escapes are not read here, the word takes the rest of the text (fail closed)
           if (c === "'" || c === '"' || c === '\\' || c === '`' || (c === '$' && text[j + 1] === '(')) return limit;

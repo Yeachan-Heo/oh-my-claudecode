@@ -187,6 +187,14 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     [`/opt/my\\ tools/curl -U user:${SECRET}`, '/opt/my\\ tools/curl -U user:***'],
     [`/opt/my\\ tools/mysql -p ${SECRET} db`, '/opt/my\\ tools/mysql -p *** db'],
     [`/opt/my\\ tools/redis-cli -a ${SECRET} ping`, '/opt/my\\ tools/redis-cli -a *** ping'],
+    // a masked -p value ends at an unquoted command boundary, so the next program keeps its credential masked
+    [`docker login -p firstpw;redis-cli -a ${SECRET}`, 'docker login -p ***;redis-cli -a ***'],
+    [`docker login -p firstpw&&redis-cli -a ${SECRET}`, 'docker login -p ***&&redis-cli -a ***'],
+    [`docker login -p firstpw|redis-cli -a ${SECRET}`, 'docker login -p ***|redis-cli -a ***'],
+    [`mysql -p firstpw;redis-cli -a ${SECRET}`, 'mysql -p ***;redis-cli -a ***'],
+    // a line continuation between the login tool and its subcommand keeps them adjacent shell words
+    [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],
+    [`helm \\\n  registry \\\n  login -p ${SECRET}`, `helm \\\n  registry \\\n  login -p ***`],
     [`curl -u user:${SECRET}`, 'curl -u user:***'],
     [`curl -sSu user:${SECRET} https://h/`, 'curl -sSu user:*** https://h/'],
     [`curl -sSuuser:${SECRET} https://h/`, 'curl -sSuuser:*** https://h/'],
