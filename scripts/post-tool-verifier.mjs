@@ -31,7 +31,7 @@ import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
 import { compressToolOutput, compressedMarker, storeOriginal } from './lib/tool-output-compress.mjs';
-import { acceptedTokensOf, autoCompactPercent, fitToBudget, pressureBudgetChars, pressureStaticChars, readAcceptedTokens, recordAcceptedTokens } from './lib/pressure-output.mjs';
+import { acceptedTokensOf, autoCompactPercent, fitToBudget, pressureBudgetChars, pressureStaticChars, readAcceptedTokens, recordAcceptedTokens, withPressureLock } from './lib/pressure-output.mjs';
 import { appendSavingsRows, savingsLogPath } from './lib/compress-savings-log.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode } from './lib/toolprune.mjs';
@@ -1286,35 +1286,40 @@ function compressResult(composed, toolName, value, data, mode, stateRoot) {
 /**
  * The pressure stage (OMC_PRESSURE_OUTPUT=1, after the cut): a Bash result longer than the budget that the free share of the context
  * window leaves is cut to it. The full text goes to the store of the compression and the cut keeps the head with a marker that
- * names that file. Every result the stage passes adds to the accepted count of the session. Only Bash results are cut.
+ * names that file. Every result the stage passes adds to the accepted count of the session. Only Bash results are cut, and only
+ * their stdout: a stderr passes whole and is not counted. `maskedValue` is the masked result, the base when no earlier part changed
+ * it, so the stored original holds only masked text.
  */
-function pressureStage(composed, data, pressure, stateRoot) {
+function pressureStage(composed, data, pressure, stateRoot, maskedValue) {
   const session = data.session_id || data.sessionId || 'unknown';
-  const base = composed.updatedToolOutput !== undefined ? composed.updatedToolOutput : data.tool_response || data.toolOutput || '';
+  const base = composed.updatedToolOutput !== undefined ? composed.updatedToolOutput : maskedValue;
   const shape = resultText('Bash', base);
   if (!shape) return;
   const { totalInputTokens, windowTokens } = pressure;
-  const accepted = readAcceptedTokens(stateRoot, session, totalInputTokens);
-  const budget = pressureBudgetChars({ totalInputTokens, windowTokens, autoCompactPct: autoCompactPercent(), acceptedTokens: accepted });
-  let text = shape.text;
-  if (budget < pressureStaticChars() && text.length > budget) {
-    const { path } = storeOriginal(stateRoot, session, shape.text);
-    const before = Buffer.byteLength(shape.text, 'utf8');
-    text = fitToBudget(shape.text, budget, path);
-    composed.updatedToolOutput = shape.key === null ? text : { ...base, [shape.key]: text };
-    composed.savings.push({
-      ts: new Date().toISOString(),
-      session,
-      agent: data.agent_id || data.agentId || null,
-      tool: 'Bash',
-      kind: 'pressure',
-      rule: 'pressure',
-      before,
-      after: Buffer.byteLength(text, 'utf8'),
-      shadow: false,
-    });
-  }
-  recordAcceptedTokens(stateRoot, session, totalInputTokens, accepted + acceptedTokensOf(text));
+  // The count is read, used and written under the state lock; a result whose lock is not acquired passes as it was.
+  withPressureLock(stateRoot, session, () => {
+    const accepted = readAcceptedTokens(stateRoot, session, totalInputTokens);
+    const budget = pressureBudgetChars({ totalInputTokens, windowTokens, autoCompactPct: autoCompactPercent(), acceptedTokens: accepted });
+    let text = shape.text;
+    if (budget < pressureStaticChars() && text.length > budget) {
+      const { path } = storeOriginal(stateRoot, session, shape.text);
+      const before = Buffer.byteLength(shape.text, 'utf8');
+      text = fitToBudget(shape.text, budget, path);
+      composed.updatedToolOutput = shape.key === null ? text : { ...base, [shape.key]: text };
+      composed.savings.push({
+        ts: new Date().toISOString(),
+        session,
+        agent: data.agent_id || data.agentId || null,
+        tool: 'Bash',
+        kind: 'pressure',
+        rule: 'pressure',
+        before,
+        after: Buffer.byteLength(text, 'utf8'),
+        shadow: false,
+      });
+    }
+    recordAcceptedTokens(stateRoot, session, totalInputTokens, accepted + acceptedTokensOf(text));
+  });
 }
 
 /**
@@ -1373,7 +1378,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
 
   if (pressureOn && masked && !NO_REPLACE.has(toolName) && toolName === 'Bash') {
     try {
-      pressureStage(composed, data, pressure, stateRoot);
+      pressureStage(composed, data, pressure, stateRoot, masked.value);
     } catch {
       // fail-open: the result stays as it was
     }

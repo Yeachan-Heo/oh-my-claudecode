@@ -1142,7 +1142,7 @@ Strict stop boundary: explicit max-runtime ceiling.
 `;
   return {
     decision: "block",
-    reason: `${await deliveredStopText(directory, sessionId, "autoresearch", fixed)}Remaining runtime: ${remaining}
+    reason: `${fixed}Remaining runtime: ${remaining}
 
 </autoresearch-continuation>
 
@@ -1258,11 +1258,16 @@ function waitsOnBackgroundWork(data) {
 }
 
 // Opt-in delta delivery (OMC_CONTEXT_DELTA=1) of the fixed text of a Stop block: the full text or a reminder (lib/context-delivery.mjs).
-// Off, or without a valid session, the text goes out as it is.
+// Off, or without a valid session, the text goes out as it is. A failed delivery (an unwritable state root) sends the full text, so the
+// Stop is never broken by the switch.
 async function deliveredStopText(directory, sessionId, key, fixed) {
   if (process.env.OMC_CONTEXT_DELTA !== "1" || !sessionId) return fixed;
-  const { deliverContext } = await import(pathToFileURL(join(__dirname, "lib", "context-delivery.mjs")).href);
-  return deliverContext({ stateRoot: await resolveOmcStateRoot(directory), session: sessionId, key, fixed });
+  try {
+    const { deliverContext } = await import(pathToFileURL(join(__dirname, "lib", "context-delivery.mjs")).href);
+    return deliverContext({ stateRoot: await resolveOmcStateRoot(directory), session: sessionId, key, fixed });
+  } catch {
+    return fixed;
+  }
 }
 
 // The ultragoal Stop block output: reason by default, additionalContext with OMC_JEV_STOP_CONTEXT_OUTPUT=1.
@@ -2365,8 +2370,10 @@ async function main() {
           if (cadence) ralph.state.cadence = cadence;
           writeJsonFile(ralph.path, ralph.state);
 
-          const ralphFixed = "Work is NOT done. Continue working.\nWhen FULLY complete (after Architect verification), run /oh-my-claudecode:cancel to cleanly exit ralph mode and clean up all state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.";
-          let reason = `[RALPH LOOP - ITERATION ${iteration + 1}/${maxIter}] ${await deliveredStopText(directory, stateSessionId, "ralph", ralphFixed)}\n${ralph.state.prompt ? `Task: ${contextText ? contextText.cleanHostText(ralph.state.prompt, 500) : ralph.state.prompt}` : ""}`;
+          // The imperative line always goes out in full; only the exit sentence follows the delta (OMC_CONTEXT_DELTA).
+          const ralphImperative = "Work is NOT done. Continue working.";
+          const ralphFixed = "When FULLY complete (after Architect verification), run /oh-my-claudecode:cancel to cleanly exit ralph mode and clean up all state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.";
+          let reason = `[RALPH LOOP - ITERATION ${iteration + 1}/${maxIter}] ${ralphImperative}\n${await deliveredStopText(directory, stateSessionId, "ralph", ralphFixed)}\n${ralph.state.prompt ? `Task: ${contextText ? contextText.cleanHostText(ralph.state.prompt, 500) : ralph.state.prompt}` : ""}`;
           if (errorGuidance) {
             reason = errorGuidance + reason;
           }

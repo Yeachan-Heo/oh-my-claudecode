@@ -9,12 +9,12 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { compressSessionDir } from './tool-output-compress.mjs';
+import { withStateFileLockSync } from './state-lock.mjs';
 
 const PRESSURE_STATIC_CHARS_DEFAULT = 25000;
 // One token of text costs 1.25 tokens of the window; a token is taken as 4 characters. Idea from qwen-code (Apache-2.0).
 const TOKEN_RESERVE = 1.25;
 const CHARS_PER_TOKEN = 4;
-const POINTER_MAX_CHARS = 200;
 const POINTER_BELOW_CHARS = 400;
 const MARKER = 'Tool output truncated by OMC pressure budget';
 
@@ -40,13 +40,15 @@ export function pressureBudgetChars({ totalInputTokens, windowTokens, autoCompac
 }
 
 /**
- * Fits a text into `budget` characters, the marker included. Below 400 characters the text is replaced by a pointer line of at
- * most 200 characters that names the stored original; otherwise the head is kept and the marker names the kept and total counts.
+ * Fits a text into `budget` characters, the marker included. Below 400 characters the text is replaced by a pointer line that names
+ * the stored original; the path is never cut, and a pointer that would be longer than the text keeps the text as it is. Otherwise
+ * the head is kept and the marker names the kept and total counts.
  */
 export function fitToBudget(text, budget, path) {
   if (text.length <= budget) return text;
   if (budget < POINTER_BELOW_CHARS) {
-    return `Tool output omitted by OMC pressure budget (${text.length} chars), full output: ${path}`.slice(0, POINTER_MAX_CHARS);
+    const pointer = `Tool output omitted by OMC pressure budget (${text.length} chars), full output: ${path}`;
+    return pointer.length < text.length ? pointer : text;
   }
   const markerFor = (kept) => `\n${MARKER}: kept ${kept} of ${text.length} chars, full output: ${path}`;
   let kept = budget;
@@ -55,6 +57,15 @@ export function fitToBudget(text, budget, path) {
 }
 
 const pressureFile = (stateRoot, session) => join(compressSessionDir(stateRoot, session), 'pressure.json');
+
+/**
+ * Runs `callback` under the state lock of the session's accepted count, so parallel results of one session share the budget. When the
+ * lock is not acquired the callback does not run and the result stays as it was.
+ */
+export function withPressureLock(stateRoot, session, callback) {
+  mkdirSync(compressSessionDir(stateRoot, session), { recursive: true, mode: 0o700 });
+  return withStateFileLockSync(pressureFile(stateRoot, session), callback);
+}
 
 /** The tokens this session has accepted so far. A new input token count of the HUD starts the count again. */
 export function readAcceptedTokens(stateRoot, session, totalInputTokens) {
