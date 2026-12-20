@@ -18,6 +18,7 @@ import {
   denialStateFileName,
   denialWindowMs,
   keyHash,
+  lastAssistantMessageId,
   registerDenial,
   writeDenialRow,
 } from '../../scripts/lib/jev-denial-counter.mjs';
@@ -140,6 +141,20 @@ describe('denial counter: escalation and windows', () => {
     const ctx = setup();
     expect(existsSync(stateFile(ctx.stateDir))).toBe(false);
     expect(deny(ctx, T0)).toMatchObject({ n: 1, state: 'ok', degree: 0 });
+  });
+});
+
+describe('denial counter: last assistant id in a long transcript', () => {
+  it('reads the id of a last assistant record longer than the 256 KiB tail window', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'jev-denial-tail-'));
+    try {
+      const path = join(dir, 'transcript.jsonl');
+      const record = { type: 'assistant', message: { id: 'msg-long-unique', content: [{ type: 'text', text: 'x'.repeat(300_000) }] } };
+      writeFileSync(path, JSON.stringify(record) + '\n');
+      expect(lastAssistantMessageId(path)).toBe('msg-long-unique');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
