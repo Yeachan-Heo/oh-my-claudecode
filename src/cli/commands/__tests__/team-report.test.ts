@@ -23,7 +23,7 @@ function healthyGh(): IntakeRunner {
       COMMIT('alice', '2026-12-18T12:00:00Z'),
       COMMIT('bob', '2026-12-18T11:00:00Z'),
     ]),
-    'repos/acme/api/pulls': JSON.stringify([{ user: { login: 'alice' }, updated_at: '2026-12-18T09:00:00Z' }]),
+    'repos/acme/api/pulls': JSON.stringify([{ user: { login: 'alice' }, created_at: '2026-12-18T09:00:00Z', updated_at: '2026-12-18T09:00:00Z' }]),
     'repos/acme/api/issues': '[]',
   };
   return (cmd, args) => {

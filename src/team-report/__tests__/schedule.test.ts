@@ -49,7 +49,7 @@ describe('scheduleTeamReport', () => {
     expect(install?.input).toContain('# omc-cron:team-report-week');
 
     const script = readFileSync(join(cwd, '.omc', 'cron-scripts', 'team-report-week.sh'), 'utf8');
-    expect(script).toContain('"/usr/bin/node" "/opt/omc/cli.js" team-report generate --period week --org acme');
+    expect(script).toContain("'/usr/bin/node' '/opt/omc/cli.js' team-report generate --period week --org acme");
     expect(script).toContain('export OMC_TEAM_REPORT=1');
   });
 
@@ -58,13 +58,13 @@ describe('scheduleTeamReport', () => {
     scheduleTeamReport({ cwd, period: 'week', orgs: ['acme'], repos: [] }, env());
 
     const script = readFileSync(join(cwd, '.omc', 'cron-scripts', 'team-report-week.sh'), 'utf8');
-    expect(script).toContain('export PATH="/opt/gh/bin:/usr/bin:/bin"');
-    expect(script).toContain('"/usr/bin/node" "/opt/omc/cli.js" team-report generate');
+    expect(script).toContain("export PATH='/opt/gh/bin:/usr/bin:/bin'");
+    expect(script).toContain("'/usr/bin/node' '/opt/omc/cli.js' team-report generate");
     vi.unstubAllEnvs();
   });
 
-  it('refuses a node path with a shell character and writes neither script nor crontab entry', () => {
-    const result = scheduleTeamReport({ cwd, period: 'week', orgs: ['acme'], repos: [] }, { ...env(), execPath: '/opt/a"b/node' });
+  it('refuses a node path with a single quote and writes neither script nor crontab entry', () => {
+    const result = scheduleTeamReport({ cwd, period: 'week', orgs: ['acme'], repos: [] }, { ...env(), execPath: "/opt/a'b/node" });
 
     expect(result.exitCode).toBe(1);
     expect(result.message).toContain('cannot be written');
