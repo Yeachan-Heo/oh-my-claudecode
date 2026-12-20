@@ -121,6 +121,7 @@ const DAEMON_ENV_ALLOWLIST = [
   "XDG_RUNTIME_DIR",
   "XDG_DATA_HOME",
   "XDG_CONFIG_HOME",
+  "CLAUDE_CONFIG_DIR",
   "SHELL",
   "NODE_ENV",
   "NODE_EXTRA_CA_CERTS",
@@ -772,7 +773,7 @@ export function sendReplyInjectionSteps(
   try {
     for (const step of steps) {
       if (step.kind === "literal") {
-        tmuxExec(["send-keys", "-t", paneId, "-l", step.value], {
+        tmuxExec(["send-keys", "-t", paneId, "-l", "--", step.value], {
           stripTmux: true,
           timeout: 2000,
         });
@@ -1571,6 +1572,28 @@ async function handleFeishuMessage(
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
 /**
+ * Record this daemon's own start identity in its state and PID record. The parent
+ * records it asynchronously and may exit first, and the poll loop rewrites the state
+ * from its own copy on every tick, which would drop an identity written later.
+ * @internal Exported for testing only.
+ */
+export async function recordDaemonStartIdentity(
+  state: ReplyListenerState,
+): Promise<void> {
+  const record = readPidRecord();
+  const identity = await getProcessStartIdentity(process.pid);
+  if (!identity || record?.pid !== process.pid || !record.generation) return;
+  state.generation = record.generation;
+  state.processStartIdentity = identity;
+  writePidFile({
+    pid: process.pid,
+    generation: record.generation,
+    processStartIdentity: identity,
+  });
+  writeDaemonState(state);
+}
+
+/**
  * Main daemon polling loop
  */
 async function pollLoop(): Promise<void> {
@@ -1595,6 +1618,7 @@ async function pollLoop(): Promise<void> {
 
   state.isRunning = true;
   state.pid = process.pid;
+  await recordDaemonStartIdentity(state);
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
   let lastPruneAt = Date.now();
@@ -1863,13 +1887,17 @@ export function startReplyListener(
       const generation = randomUUID();
       writePidFile({ pid, generation });
 
+      // Carry the polling cursors over, so a restart does not replay or drop replies.
+      const previous = readDaemonState();
       const state: ReplyListenerState = {
         isRunning: true,
         pid,
         startedAt: new Date().toISOString(),
         lastPollAt: null,
-        telegramLastUpdateId: null,
-        discordLastMessageId: null,
+        telegramLastUpdateId: previous?.telegramLastUpdateId ?? null,
+        discordLastMessageId: previous?.discordLastMessageId ?? null,
+        feishuLastCreateTimeMs: previous?.feishuLastCreateTimeMs,
+        feishuLastMessageIds: previous?.feishuLastMessageIds,
         messagesInjected: 0,
         errors: 0,
         generation,
@@ -2111,12 +2139,14 @@ export async function processSlackSocketMessage(
     };
   }
 
-  // 4. Extract text from the validated message
+  // 4. Extract text and sender from the validated message
   let text: string;
+  let sender: string | undefined;
   try {
     const parsed = JSON.parse(rawMessage);
     const payload = parsed.payload;
     text = payload?.event?.text || payload?.text || "";
+    sender = payload?.event?.user;
   } catch {
     log(
       "REJECTED Slack message: failed to extract text from validated message",
@@ -2125,6 +2155,29 @@ export async function processSlackSocketMessage(
     return {
       injected: false,
       validation: { valid: false, reason: "Failed to extract message text" },
+    };
+  }
+
+  // Authorization: fail-closed, the same rule as the Slack callback in pollLoop
+  if (
+    !config.authorizedSlackUserIds ||
+    config.authorizedSlackUserIds.length === 0
+  ) {
+    log(
+      "WARN: No authorized Slack user IDs configured, rejecting all messages (fail-closed)",
+    );
+    state.errors++;
+    return {
+      injected: false,
+      validation: { valid: false, reason: "No authorized Slack user IDs" },
+    };
+  }
+  if (!sender || !config.authorizedSlackUserIds.includes(sender)) {
+    log(`REJECTED Slack message from unauthorized user ${sender ?? "unknown"}`);
+    state.errors++;
+    return {
+      injected: false,
+      validation: { valid: false, reason: "Unauthorized Slack user" },
     };
   }
 
