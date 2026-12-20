@@ -24,6 +24,8 @@ export interface ViewCredential {
   /** The highest-precedence token variable for the target host; the fetch subprocess is bound to this token. */
   variable: 'GH_TOKEN' | 'GH_ENTERPRISE_TOKEN';
   token: string;
+  /** The resolved target host, pinned as GH_HOST so an unqualified repository cannot drift to another host. */
+  host: string;
 }
 
 export interface ViewRequest {
@@ -296,7 +298,7 @@ async function resolveAuth(repo?: string): Promise<ResolvedAuth | undefined> {
   }
   const key = createHash('sha256').update(JSON.stringify(parts)).digest('hex');
   const variable = isPublicHost(host) ? 'GH_TOKEN' : 'GH_ENTERPRISE_TOKEN';
-  return { key, credential: { variable, token } };
+  return { key, credential: { variable, token, host } };
 }
 
 /**

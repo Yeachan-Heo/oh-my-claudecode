@@ -1,0 +1,183 @@
+/**
+ * github_view host resolution, gh credential discovery and machine-readable JSON failure tests.
+ */
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { delimiter, join } from 'path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  FAKE_GH,
+  IS_WINDOWS,
+  savedEnv,
+  T0,
+  type GithubTool,
+  type ToolResult,
+} from './github-tools-fixture.js';
+
+const SAVED_CWD = process.cwd();
+
+let root: string;
+let logPath: string;
+let cacheDir: string;
+let tool: GithubTool;
+
+const calls = (): string[][] =>
+  existsSync(logPath)
+    ? readFileSync(logPath, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as string[])
+    : [];
+const callsOf = (command: string): string[][] => calls().filter((args) => args[0] === command);
+const textOf = (result: ToolResult): string => result.content[0].text;
+const firstLine = (result: ToolResult): string => textOf(result).split('\n')[0];
+const cachedFiles = (): string[] => (existsSync(cacheDir) ? readdirSync(cacheDir) : []);
+
+async function loadTool(): Promise<GithubTool> {
+  vi.resetModules();
+  const { buildOptInTools } = await import('../opt-in-tools.js');
+  const found = buildOptInTools({ OMC_ENABLE_TOOLS: 'github' }).find((t) => t.name === 'github_view');
+  if (!found) throw new Error('github_view is not registered with OMC_ENABLE_TOOLS=github');
+  return found as unknown as GithubTool;
+}
+
+describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
+  beforeEach(async () => {
+    root = mkdtempSync(join(tmpdir(), 'omc-github-host-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'gh'), FAKE_GH, { mode: 0o755 });
+    logPath = join(root, 'gh-calls.log');
+    cacheDir = join(root, 'plugin-data', 'github-cache');
+    const ghConfig = join(root, 'gh-config');
+    mkdirSync(ghConfig);
+    writeFileSync(join(ghConfig, 'hosts.yml'), 'github.com:\n  user: tester\n');
+    const work = join(root, 'work');
+    mkdirSync(work);
+    writeFileSync(join(work, 'repo.txt'), 'a/b\n');
+    process.chdir(work);
+
+    process.env.PATH = `${bin}${delimiter}${savedEnv.get('PATH') ?? ''}`;
+    process.env.FAKE_GH_LOG = logPath;
+    process.env.CLAUDE_PLUGIN_DATA = join(root, 'plugin-data');
+    process.env.GH_CONFIG_DIR = ghConfig;
+    process.env.GH_TOKEN = 'token-one';
+    for (const name of [
+      'XDG_CONFIG_HOME',
+      'GH_HOST',
+      'GITHUB_TOKEN',
+      'GH_ENTERPRISE_TOKEN',
+      'GITHUB_ENTERPRISE_TOKEN',
+      'OMC_GITHUB_CACHE_SOFT_TTL_SEC',
+      'OMC_GITHUB_CACHE_HARD_TTL_SEC',
+      'OMC_HOME',
+      'AppData',
+      'APPDATA',
+      'FAKE_GH_FAIL',
+      'FAKE_GH_BODY_BYTES',
+      'FAKE_GH_TOKEN',
+      'FAKE_GH_GHE_TOKEN',
+      'FAKE_GH_AUTH_FAIL',
+      'FAKE_GH_ISSUE_BODY',
+      'FAKE_GH_ISSUE_DELAY_MS',
+      'FAKE_GH_REPO_HOST',
+      'FAKE_GH_COMMENT_BODY',
+      'FAKE_GH_HANG',
+      'FAKE_GH_PID_FILE',
+      'FAKE_GH_TOKEN_FILE',
+      'FAKE_GH_REPORT_TOKEN',
+      'FAKE_GH_REPO_BROKEN',
+      'FAKE_GH_API_BROKEN',
+      'CLICOLOR_FORCE',
+      'GH_FORCE_TTY',
+      'NO_COLOR',
+      'CLICOLOR',
+    ]) {
+      delete process.env[name];
+    }
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(T0);
+    tool = await loadTool();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    process.chdir(SAVED_CWD);
+    for (const [name, value] of savedEnv) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('binds the resolved host for an unqualified repository before fetching', async () => {
+    writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), 'ghe.example.com:\n  user: enterprise\n');
+    process.env.GH_TOKEN = 'public-token';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token';
+    process.env.FAKE_GH_REPORT_TOKEN = '1';
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    expect(firstLine(result)).toBe('Fetched live');
+    expect(textOf(result)).toContain('token=enterprise-token');
+    expect(textOf(result)).toContain('host=ghe.example.com');
+    expect(callsOf('issue')[0]).toEqual(['issue', 'view', '1', '--repo', 'a/b']);
+  });
+
+  it('uses XDG_CONFIG_HOME/gh/hosts.yml when GH_CONFIG_DIR is unset', async () => {
+    delete process.env.GH_CONFIG_DIR;
+    const xdg = join(root, 'xdg');
+    mkdirSync(join(xdg, 'gh'), { recursive: true });
+    writeFileSync(join(xdg, 'gh', 'hosts.yml'), 'ghe.example.com:\n  user: enterprise\n');
+    process.env.XDG_CONFIG_HOME = xdg;
+    process.env.GH_TOKEN = 'public-token-one';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
+    const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_TOKEN = 'public-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+  });
+
+  it('prefers GH_CONFIG_DIR over a conflicting XDG_CONFIG_HOME configuration', async () => {
+    const xdg = join(root, 'xdg');
+    mkdirSync(join(xdg, 'gh'), { recursive: true });
+    writeFileSync(join(xdg, 'gh', 'hosts.yml'), 'ghe.example.com:\n  user: enterprise\n');
+    process.env.XDG_CONFIG_HOME = xdg;
+    process.env.GH_TOKEN = 'public-token-one';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
+    const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_TOKEN = 'public-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+  });
+
+  it('rejects malformed and invalid repository JSON with a diagnostic and no cache publication', async () => {
+    const work = join(root, 'bad-repo');
+    mkdirSync(work);
+    writeFileSync(join(work, 'repo.txt'), 'a/b\n');
+    process.chdir(work);
+    process.env.FAKE_GH_REPO_BROKEN = 'malformed';
+    const malformed = await tool.handler({ kind: 'issue', number: 1 });
+    expect(malformed.isError).toBe(true);
+    expect(textOf(malformed)).toMatch(/invalid JSON/);
+    expect(cachedFiles()).toEqual([]);
+
+    process.env.FAKE_GH_REPO_BROKEN = 'object';
+    const invalid = await tool.handler({ kind: 'issue', number: 1 });
+    expect(invalid.isError).toBe(true);
+    expect(textOf(invalid)).toMatch(/gh repo view returned/);
+    expect(cachedFiles()).toEqual([]);
+    expect(callsOf('issue')).toHaveLength(0);
+  });
+
+  it('rejects a truncated inline-comment JSON array with a diagnostic and no cache publication', async () => {
+    process.env.FAKE_GH_API_BROKEN = 'truncated';
+    const result = await tool.handler({ kind: 'pr', number: 2, repo: 'a/b', comments: true });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/ends inside a JSON array/);
+    expect(cachedFiles()).toEqual([]);
+  });
+});

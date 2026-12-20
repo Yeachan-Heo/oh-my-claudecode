@@ -53,7 +53,10 @@ const fail = (text: string): ToolResult => ({ content: [{ type: 'text', text }],
 function ghEnv(credential: ViewCredential | undefined, machine: boolean): NodeJS.ProcessEnv | undefined {
   if (!credential && !machine) return undefined;
   const env: NodeJS.ProcessEnv = { ...process.env };
-  if (credential) env[credential.variable] = credential.token;
+  if (credential) {
+    env[credential.variable] = credential.token;
+    env.GH_HOST = credential.host;
+  }
   if (machine) {
     delete env.CLICOLOR_FORCE;
     delete env.GH_FORCE_TTY;
@@ -108,7 +111,14 @@ async function resolveRepo(): Promise<string> {
     throw new Error(`gh repo view returned invalid JSON: ${output.trim()}`);
   }
   const name = typeof nameWithOwner === 'string' ? nameWithOwner.trim() : '';
-  const rawHost = typeof url === 'string' ? new URL(url).host : '';
+  let rawHost = '';
+  if (typeof url === 'string') {
+    try {
+      rawHost = new URL(url).host;
+    } catch {
+      throw new Error(`gh repo view returned an invalid repository URL: ${url}`);
+    }
+  }
   if (!REPO_PATTERN.test(name) || !/^[\w.-]+(?::\d+)?$/.test(rawHost)) {
     throw new Error(`gh repo view returned "${String(nameWithOwner)}" at "${String(url)}"`);
   }
@@ -218,8 +228,10 @@ async function githubView(args: unknown): Promise<ToolResult> {
   let repo: string;
   try {
     repo = parsed.data.repo ? normalizeRepo(parsed.data.repo) : await resolveRepo();
-  } catch {
-    return fail('github_view: gh could not resolve the repository of this directory; pass repo as owner/name.');
+  } catch (error) {
+    return fail(
+      `github_view: gh could not resolve the repository of this directory; pass repo as owner/name. ${message(error)}`,
+    );
   }
   try {
     const view = await getGithubView({

@@ -6,129 +6,17 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  DAY_MS,
+  FAKE_GH,
+  IS_WINDOWS,
+  savedEnv,
+  T0,
+  type GithubTool,
+  type ToolResult,
+} from './github-tools-fixture.js';
 
-interface ToolResult {
-  content: Array<{ type: 'text'; text: string }>;
-  isError?: boolean;
-}
-
-interface GithubTool {
-  name: string;
-  annotations?: { openWorldHint?: boolean };
-  handler: (args: unknown) => Promise<ToolResult>;
-}
-
-const IS_WINDOWS = process.platform === 'win32';
-const T0 = Date.parse('2026-12-18T12:00:00Z');
-const DAY_MS = 24 * 60 * 60 * 1000;
 const SAVED_CWD = process.cwd();
-
-const TOUCHED_ENV = [
-  'PATH',
-  'CLAUDE_PLUGIN_DATA',
-  'GH_CONFIG_DIR',
-  'XDG_CONFIG_HOME',
-  'GH_HOST',
-  'GH_TOKEN',
-  'GITHUB_TOKEN',
-  'GH_ENTERPRISE_TOKEN',
-  'GITHUB_ENTERPRISE_TOKEN',
-  'OMC_GITHUB_CACHE_SOFT_TTL_SEC',
-  'OMC_GITHUB_CACHE_HARD_TTL_SEC',
-  'OMC_HOME',
-  'AppData',
-  'APPDATA',
-  'FAKE_GH_LOG',
-  'FAKE_GH_FAIL',
-  'FAKE_GH_BODY_BYTES',
-  'FAKE_GH_TOKEN',
-  'FAKE_GH_GHE_TOKEN',
-  'FAKE_GH_AUTH_FAIL',
-  'FAKE_GH_ISSUE_BODY',
-  'FAKE_GH_ISSUE_DELAY_MS',
-  'FAKE_GH_REPO_HOST',
-  'FAKE_GH_COMMENT_BODY',
-  'FAKE_GH_HANG',
-  'FAKE_GH_PID_FILE',
-  'FAKE_GH_TOKEN_FILE',
-  'FAKE_GH_REPORT_TOKEN',
-  'CLICOLOR_FORCE',
-  'GH_FORCE_TTY',
-  'NO_COLOR',
-  'CLICOLOR',
-] as const;
-const savedEnv = new Map<string, string | undefined>(TOUCHED_ENV.map((name) => [name, process.env[name]]));
-
-// The gh stand-in: it logs its arguments as one JSON line, then answers the calls that the tool makes.
-const FAKE_GH = `#!${process.execPath}
-const fs = require('fs');
-const args = process.argv.slice(2);
-const paint = (text) => {
-  const forced = (process.env.CLICOLOR_FORCE && process.env.CLICOLOR_FORCE !== '0') || process.env.GH_FORCE_TTY;
-  return forced && !process.env.NO_COLOR
-    ? String.fromCharCode(27) + '[36m' + text + String.fromCharCode(27) + '[0m'
-    : text;
-};
-fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
-const fail = (text) => { process.stderr.write(text + '\\n'); process.exit(1); };
-if (process.env.FAKE_GH_FAIL === '1' && args[0] !== 'repo') fail('gh: simulated failure');
-const mode = args[0] + (args[1] ? ' ' + args[1] : '');
-if (process.env.FAKE_GH_HANG === mode) {
-  fs.writeFileSync(process.env.FAKE_GH_PID_FILE, String(process.pid));
-  setInterval(() => {}, 1000);
-} else if (args[0] === 'auth' && args[1] === 'token') {
-  if (args.includes('--no-refresh')) fail('gh: unknown flag: --no-refresh');
-  if (args.length !== 4 || args[2] !== '--hostname') fail('gh: unexpected auth token arguments');
-  if (process.env.FAKE_GH_AUTH_FAIL === '1') fail('gh: no active token');
-  const fileToken = process.env.FAKE_GH_TOKEN_FILE && fs.existsSync(process.env.FAKE_GH_TOKEN_FILE)
-    ? fs.readFileSync(process.env.FAKE_GH_TOKEN_FILE, 'utf8').trim()
-    : '';
-  const token = fileToken || (args[3] === 'github.com'
-    ? (process.env.FAKE_GH_TOKEN || 'keyring-token-one')
-    : (process.env.FAKE_GH_GHE_TOKEN || 'ghe-keyring-one'));
-  process.stdout.write(token + '\\n');
-} else if (args[0] === 'repo' && args[1] === 'view') {
-  if (!fs.existsSync('repo.txt')) fail('gh: no default repository for this directory');
-  const nameWithOwner = fs.readFileSync('repo.txt', 'utf8').trim();
-  const host = process.env.FAKE_GH_REPO_HOST || 'github.com';
-  process.stdout.write(paint(JSON.stringify({ nameWithOwner, url: 'https://' + host + '/' + nameWithOwner }) + '\\n'));
-} else if (args[0] === 'issue' && args[1] === 'view') {
-  const size = Number(process.env.FAKE_GH_BODY_BYTES || 0);
-  const body = process.env.FAKE_GH_ISSUE_BODY || (size > 0 ? 'x'.repeat(size) : 'issue body');
-  const render = () => {
-    if (args.includes('--comments')) return 'issue comment\\n';
-    let content = body;
-    if (process.env.FAKE_GH_REPORT_TOKEN === '1') {
-      const repoArg = args[args.indexOf('--repo') + 1] || '';
-      const parts = repoArg.split('/');
-      const host = parts.length === 3 ? parts[0] : 'github.com';
-      const isPublicHost = host === 'github.com' || host.endsWith('.github.com') || host === 'github.localhost' || host.endsWith('.github.localhost') || host.endsWith('.ghe.com');
-      const envToken = isPublicHost
-        ? (process.env.GH_TOKEN || process.env.GITHUB_TOKEN)
-        : (process.env.GH_ENTERPRISE_TOKEN || process.env.GITHUB_ENTERPRISE_TOKEN);
-      const fileToken = process.env.FAKE_GH_TOKEN_FILE && fs.existsSync(process.env.FAKE_GH_TOKEN_FILE)
-        ? fs.readFileSync(process.env.FAKE_GH_TOKEN_FILE, 'utf8').trim()
-        : '';
-      content = 'token=' + (envToken || fileToken || 'none');
-    }
-    return 'Issue ' + args[2] + '\\n' + content + '\\n';
-  };
-  const delay = Number(process.env.FAKE_GH_ISSUE_DELAY_MS || 0);
-  if (delay > 0) setTimeout(() => process.stdout.write(render()), delay);
-  else process.stdout.write(render());
-} else if (args[0] === 'pr' && args[1] === 'view') {
-  process.stdout.write(args.includes('--comments') ? 'pr comment\\n' : ('PR ' + args[2] + '\\npr body\\n'));
-} else if (args[0] === 'pr' && args[1] === 'diff') {
-  process.stdout.write('diff --git a/f b/f\\n+added\\n');
-} else if (args[0] === 'api') {
-  // Two pages, each a JSON array, written one after the other as gh --paginate does.
-  const firstBody = process.env.FAKE_GH_COMMENT_BODY || 'a][b';
-  process.stdout.write(paint('[{"path":"f.ts","line":3,"user":{"login":"x"},"body":' + JSON.stringify(firstBody) + '}]'));
-  process.stdout.write(paint('[{"path":"g.ts","original_line":5,"user":{"login":"y"},"body":"c\\\\nd"}]'));
-} else {
-  fail('gh: unexpected call');
-}
-`;
 
 let root: string;
 let logPath: string;
