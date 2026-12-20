@@ -1371,6 +1371,136 @@ describe('leader ref prefix and merger reuse', () => {
       rmSync(repoRoot, { recursive: true, force: true });
     }
   });
+
+  it('rebases a worker onto the stripped name of a refs/heads/ leader', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), leaderBranch: 'refs/heads/feat/integration' };
+      defaultHappyPath(repoRoot, 'feat/integration');
+
+      const bobWtPath = omcPath(
+        repoRoot,
+        'team',
+        sanitizeName(cfg.teamName),
+        'worktrees',
+        sanitizeName('bob'),
+      );
+      const branchA = `omc-team/demo-team/${sanitizeName('alice')}`;
+      const branchB = `omc-team/demo-team/${sanitizeName('bob')}`;
+      let aCount = 0;
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchA}`,
+        () => {
+          aCount += 1;
+          return aCount === 1 ? `${leaderHeadSha}\n` : 'a-1\n';
+        },
+      );
+      on(
+        (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchB}`,
+        () => `${leaderHeadSha}\n`,
+      );
+      on((args) => args[0] === 'merge-tree', () => '');
+      on(
+        (args, cwd) => args[0] === 'rebase' && cwd === bobWtPath,
+        () => '',
+      );
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+      await handle.registerWorker('bob');
+
+      await new Promise((r) => setTimeout(r, 250));
+      await handle.drainAndStop();
+
+      expect(mocks.calls).toContainEqual(expect.objectContaining({
+        cmd: 'git',
+        args: ['rebase', 'feat/integration'],
+        cwd: bobWtPath,
+      }));
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('switches a reused merger that is on another branch back to the leader branch', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
+      mkdirSync(mergerPath, { recursive: true });
+      on(
+        (args) => args[0] === 'worktree' && args[1] === 'list',
+        () => `worktree ${mergerPath}\n`,
+      );
+      on(
+        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
+        () => 'refs/heads/other-branch\n',
+      );
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.drainAndStop();
+
+      expect(mocks.calls.some((c) =>
+        c.args[0] === 'checkout' && c.args.includes(cfg.leaderBranch) && c.cwd === mergerPath,
+      )).toBe(true);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves a reused merger alone when it is already on the leader branch', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
+      mkdirSync(mergerPath, { recursive: true });
+      on(
+        (args) => args[0] === 'worktree' && args[1] === 'list',
+        () => `worktree ${mergerPath}\n`,
+      );
+      on(
+        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
+        () => `refs/heads/${cfg.leaderBranch}\n`,
+      );
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.drainAndStop();
+
+      expect(mocks.calls.some((c) => c.args[0] === 'checkout' && c.cwd === mergerPath)).toBe(false);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reports the git error when a reused merger cannot be switched to the leader branch', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = defaultConfig(repoRoot);
+      const mergerPath = omcPath(repoRoot, 'team', sanitizeName(cfg.teamName), 'merger');
+      mkdirSync(mergerPath, { recursive: true });
+      on(
+        (args) => args[0] === 'worktree' && args[1] === 'list',
+        () => `worktree ${mergerPath}\n`,
+      );
+      on(
+        (args, cwd) => args[0] === 'symbolic-ref' && cwd === mergerPath,
+        () => 'refs/heads/other-branch\n',
+      );
+      on(
+        (args, cwd) => args[0] === 'checkout' && cwd === mergerPath,
+        () => ({ throwStatus: 128, stderr: 'fatal: Unable to create index.lock: File exists.' }),
+      );
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      await expect(startMergeOrchestrator(cfg)).rejects.toThrow(
+        /merger worktree.*feat\/integration.*index\.lock/,
+      );
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('rebase that git refuses to start', () => {
@@ -1427,7 +1557,11 @@ describe('rebase that git refuses to start', () => {
         .split('\n')
         .map((l) => JSON.parse(l) as { type: string; worker?: string });
       expect(events.some((e) => e.type === 'rebase_conflict')).toBe(false);
-      expect(events).toContainEqual(expect.objectContaining({ type: 'rebase_start_failed', worker: 'bob' }));
+      expect(events).toContainEqual(expect.objectContaining({
+        type: 'rebase_start_failed',
+        worker: 'bob',
+        reason: expect.stringContaining('unstaged changes'),
+      }));
     } finally {
       rmSync(repoRoot, { recursive: true, force: true });
     }
