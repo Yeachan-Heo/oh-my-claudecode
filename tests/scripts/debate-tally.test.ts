@@ -150,6 +150,7 @@ describe('debate-tally verdict script', () => {
 
   describe('--summary input from a debate run', () => {
     const base = { command: 'council run', run_id: 'council-1', status: 'complete', depth: 'standard' };
+    const seatOf = (seat: string, provider: string, answer: string | null = `rounds/r002_${seat}.md`) => ({ seat, provider, status: 'valid', answer });
 
     function summaryRun(summary: unknown, answers: Record<string, string>) {
       const runDir = mkdtempSync(join(dir, 'run-'));
@@ -167,7 +168,7 @@ describe('debate-tally verdict script', () => {
       };
     }
 
-    it('reads each verdict from the first VERDICT line of the seat answer and prints the tally', () => {
+    it('reads each verdict from the VERDICT line of the seat answer and prints the tally', () => {
       const run = summaryRun(
         {
           ...base,
@@ -250,8 +251,8 @@ describe('debate-tally verdict script', () => {
         },
         {
           'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n',
-          'rounds/r002_B.md': 'Unclear.\n**VERDICT: APPROVE**\n',
-          'rounds/r002_C.md': 'Unclear too.\nVERDICT: **APPROVE**\n',
+          'rounds/r002_B.md': 'Unclear.\n',
+          'rounds/r002_C.md': 'Unclear too.\n',
         },
       );
       expect(run.status).toBe(1);
@@ -259,6 +260,120 @@ describe('debate-tally verdict script', () => {
       expect(run.json.quorum.met).toBe(false);
       expect(run.json.status).toBe('no_quorum');
       expect(run.json.recommendation).toBe('inconclusive');
+    });
+
+    it('reads the last VERDICT line of an answer, so a quoted earlier line does not decide', () => {
+      const run = summaryRun(
+        { ...base, quorum: { met: true, valid: 2, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'gemini')] },
+        {
+          'rounds/r002_A.md': 'Seat B wrote:\nVERDICT: REJECT\nMy own view.\nVERDICT: APPROVE\n',
+          'rounds/r002_B.md': 'Ship it.\nVERDICT: APPROVE\n',
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.json.counts).toMatchObject({ APPROVE: 2, REJECT: 0 });
+      expect(run.json.recommendation).toBe('act');
+    });
+
+    it('reads a VERDICT line with markdown emphasis and warns about an answer with no VERDICT line', () => {
+      const run = summaryRun(
+        {
+          ...base,
+          quorum: { met: true, valid: 3, blind_seats: [] },
+          seats: [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')],
+        },
+        {
+          'rounds/r002_A.md': 'Ship it.\n**VERDICT: APPROVE**\n',
+          'rounds/r002_B.md': 'Drop it.\nVERDICT: **REJECT**\n',
+          'rounds/r002_C.md': 'No verdict line here.\n',
+        },
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.json.counts).toMatchObject({ APPROVE: 1, REJECT: 1, ABSTAIN: 1 });
+      expect(run.json.seats[2]).toMatchObject({ seat: 'C', verdict: 'ABSTAIN' });
+      expect(run.json.warnings.join(' ')).toContain('seat C');
+    });
+
+    it('exits 4 and recommends nothing when one of the two votes comes from an unknown family', () => {
+      const run = summaryRun(
+        { ...base, quorum: { met: true, valid: 2, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'muse')] },
+        { 'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n', 'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n' },
+      );
+      expect(run.status).toBe(4);
+      expect(run.json.status).toBe('unverified_panel');
+      expect(run.json.recommendation).toBe('inconclusive');
+    });
+
+    it('recommends nothing when both voters come from one family, even if the summary says quorum met', () => {
+      const run = summaryRun(
+        { ...base, quorum: { met: true, valid: 2, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'codex')] },
+        { 'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n', 'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n' },
+      );
+      expect(run.status).toBe(3);
+      expect(run.json.recommendation).toBe('inconclusive');
+    });
+
+    it('recommends nothing when the summary says quorum is not met', () => {
+      const run = summaryRun(
+        { ...base, quorum: { met: false, valid: 1, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')] },
+        { 'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n', 'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n', 'rounds/r002_C.md': 'Ship it as well.\nVERDICT: APPROVE\n' },
+      );
+      expect(run.status).toBe(1);
+      expect(run.json.status).toBe('no_quorum');
+      expect(run.json.recommendation).toBe('inconclusive');
+    });
+
+    it('counts a seat with a null or missing answer file as ABSTAIN', () => {
+      for (const answer of [null, 'rounds/missing.md']) {
+        const run = summaryRun(
+          { ...base, quorum: { met: true, valid: 2, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude', answer)] },
+          { 'rounds/r002_A.md': 'Ship it.\nVERDICT: APPROVE\n', 'rounds/r002_B.md': 'Ship it too.\nVERDICT: APPROVE\n' },
+        );
+        expect(run.status, run.stderr).toBe(0);
+        expect(run.json.counts).toMatchObject({ APPROVE: 2, ABSTAIN: 1 });
+        expect(run.json.recommendation).toBe('act');
+      }
+    });
+
+    it('recommends do-not-act on a reject majority and act on a unanimous approve', () => {
+      const seats = [seatOf('A', 'codex'), seatOf('B', 'gemini'), seatOf('C', 'claude')];
+      const rejected = summaryRun(
+        { ...base, quorum: { met: true, valid: 3, blind_seats: [] }, seats },
+        { 'rounds/r002_A.md': 'No.\nVERDICT: REJECT\n', 'rounds/r002_B.md': 'No too.\nVERDICT: REJECT\n', 'rounds/r002_C.md': 'Yes.\nVERDICT: APPROVE\n' },
+      );
+      expect(rejected.status, rejected.stderr).toBe(0);
+      expect(rejected.json.recommendation).toBe('do-not-act');
+      const approved = summaryRun(
+        { ...base, quorum: { met: true, valid: 3, blind_seats: [] }, seats },
+        { 'rounds/r002_A.md': 'Yes.\nVERDICT: APPROVE\n', 'rounds/r002_B.md': 'Yes too.\nVERDICT: APPROVE\n', 'rounds/r002_C.md': 'Yes as well.\nVERDICT: APPROVE\n' },
+      );
+      expect(approved.status, approved.stderr).toBe(0);
+      expect(approved.json.recommendation).toBe('act');
+    });
+
+    it('refuses an answer path that leaves the run directory with exit 2 and prints nothing', () => {
+      writeFileSync(join(dir, 'outside.md'), 'Outside the run.\nVERDICT: APPROVE\n');
+      for (const answer of ['../outside.md', join(dir, 'outside.md')]) {
+        const run = summaryRun(
+          { ...base, quorum: { met: true, valid: 2, blind_seats: [] }, seats: [seatOf('A', 'codex', answer), seatOf('B', 'gemini')] },
+          { 'rounds/r002_B.md': 'Ship it.\nVERDICT: APPROVE\n' },
+        );
+        expect(run.status).toBe(2);
+        expect(run.stdout).toBe('');
+      }
+    });
+
+    it('refuses an answer that is a symlink pointing outside the run directory with exit 2', () => {
+      const runDir = mkdtempSync(join(dir, 'run-'));
+      mkdirSync(join(runDir, 'rounds'), { recursive: true });
+      writeFileSync(join(dir, 'linked-target.md'), 'Outside the run.\nVERDICT: APPROVE\n');
+      symlinkSync(join(dir, 'linked-target.md'), join(runDir, 'rounds', 'r002_A.md'));
+      writeFileSync(join(runDir, 'rounds', 'r002_B.md'), 'Ship it.\nVERDICT: APPROVE\n');
+      const file = join(runDir, 'summary.json');
+      writeFileSync(file, JSON.stringify({ ...base, quorum: { met: true, valid: 2, blind_seats: [] }, seats: [seatOf('A', 'codex'), seatOf('B', 'gemini')] }));
+      const result = spawnSync(process.execPath, [script, '--summary', file], { encoding: 'utf8', timeout: 15000 });
+      expect(result.status).toBe(2);
+      expect(result.stdout).toBe('');
     });
   });
 });

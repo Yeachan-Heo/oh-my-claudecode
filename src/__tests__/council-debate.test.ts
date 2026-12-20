@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { delimiter, join } from 'path';
+import { delimiter, dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { clearSecurityConfigCache } from '../lib/security-config.js';
 import { startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
@@ -26,10 +26,14 @@ const STUB_SOURCE = [
   "  emit({ ev: 'start', prompt });",
   "  const elaborating = prompt.includes('Elaborate');",
   "  const short = name === process.env.COUNCIL_STUB_SHORT_BIN || (name === process.env.COUNCIL_STUB_SHORT_ONCE_BIN && !elaborating);",
+  "  const mid = name === process.env.COUNCIL_STUB_MID_BIN;",
   "  const vetoing = prompt.includes('Phase: ratify') && prompt.includes('Persona: verifier');",
   '  let text = Array(74).fill("argument").join(" ") + " Doradca 2 raises a point [1].\\nVERDICT: APPROVE";',
   "  if (short) text = 'Too short answer here.\\nVERDICT: APPROVE';",
+  "  if (mid) text = Array(74).fill('argument').join(' ') + ' See [1].\\nVERDICT: APPROVE';",
   "  if (vetoing) text = 'Unsupported claim in the chair synthesis.\\nVERDICT: REJECT';",
+  "  if (vetoing && process.env.COUNCIL_STUB_RATIFY_FAIL === '1') process.exit(1);",
+  "  if (vetoing && process.env.COUNCIL_STUB_QUOTE_VETO === '1') text = 'Must not write VERDICT: REJECT for a small risk.\\nVERDICT: APPROVE';",
   "  if (prompt.includes('You are the council chair')) text = 'Chair synthesis from the stub.\\nVERDICT: APPROVE';",
   '  setTimeout(() => {',
   "    emit({ ev: 'end', code: 0 });",
@@ -132,9 +136,33 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     );
     expect(codexRoundTwo.length).toBeGreaterThan(0);
     for (const event of codexRoundTwo) {
-      expect(event.prompt).toContain('Doradca 2');
+      expect(event.prompt).toContain('Doradca 2:\n');
       expect(event.prompt).not.toContain('gemini');
     }
+  });
+
+  it('labels the other seat with its provider name in round 2 of a cross debate', async () => {
+    const { runDir } = await runWith(debateEnv(), { mode: 'debate', rounds: 2, critique: 'cross' });
+    expect(runDir).toBeTruthy();
+    const codexRoundTwo = readJsonLines(stubLog).filter(
+      (event) => event.bin === 'codex' && event.ev === 'start' && String(event.prompt).includes('Round 2 of 2'),
+    );
+    expect(codexRoundTwo.length).toBeGreaterThan(0);
+    for (const event of codexRoundTwo) expect(event.prompt).toContain('Doradca 2 (gemini):\n');
+  });
+
+  it('accepts an answer that scores 50 to 74 and flags it in state.json', async () => {
+    const { runDir, summary } = await runWith(debateEnv({ COUNCIL_STUB_MID_BIN: 'gemini' }), {
+      mode: 'debate',
+      rounds: 1,
+      critique: 'cross',
+    });
+    expect(summary?.status).toBe('complete');
+    const state = JSON.parse(readFileSync(join(runDir, 'state.json'), 'utf8'));
+    expect(state.rounds[0].accepted).toEqual(['A', 'B']);
+    expect(state.rounds[0].flagged).toEqual(['B']);
+    const flagged = Object.fromEntries(summary?.seats.map((seat: Record<string, any>) => [seat.seat, seat.flagged]));
+    expect(flagged).toEqual({ A: false, B: true });
   });
 
   it('excludes a seat whose answer stays under 50 quality points and marks the round incomplete', async () => {
@@ -175,6 +203,9 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     const preflight = JSON.parse(readFileSync(join(start.runDir as string, 'preflight.json'), 'utf8'));
     expect(preflight.totalCalls).toBe(7);
     expect(preflight.exceeded).toBe(true);
+    // A worker started by mistake logs its first call within about 100 ms; wait past that before asserting.
+    expect((await waitCouncilRun({ runDir: start.runDir as string, timeoutSec: 1.5, pollMs: 100 })).exitCode).toBe(2);
+    expect(existsSync(join(start.runDir as string, 'summary.json'))).toBe(false);
     expect(readJsonLines(stubLog)).toEqual([]);
   });
 
@@ -206,6 +237,75 @@ describe('omc council debate mode, quality gate and panel preflight', () => {
     const usage = readJsonLines(join(runDir, 'usage.jsonl'));
     // Three advice, three critique, one chair and one ratification by the verifier.
     expect(usage).toHaveLength(8);
+    const preflight = JSON.parse(readFileSync(join(runDir, 'preflight.json'), 'utf8'));
+    expect(usage).toHaveLength(preflight.totalCalls);
+    expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'reject', chair: false, blind: false }]);
+  });
+
+  it('records a veto role whose ratification call fails as none, with no veto', async () => {
+    const { summary } = await runWith(councilEnv({ COUNCIL_STUB_RATIFY_FAIL: '1' }), {
+      depth: 'standard',
+      members: 3,
+      maxCalls: 20,
+      persona: ['verifier'],
+      goal: 'review',
+    });
+    expect(summary?.vetoes).toEqual([]);
+    expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'none', chair: false, blind: false }]);
+  });
+
+  it('reads the last VERDICT line of a ratification, so a quoted REJECT is not a veto', async () => {
+    const { summary } = await runWith(councilEnv({ COUNCIL_STUB_QUOTE_VETO: '1' }), {
+      depth: 'standard',
+      members: 3,
+      maxCalls: 20,
+      persona: ['verifier'],
+      goal: 'review',
+    });
+    expect(summary?.vetoes).toEqual([]);
+    expect(summary?.ratified).toEqual([{ seat: 'A', persona: 'verifier', verdict: 'approve', chair: false, blind: false }]);
+  });
+
+  it('refuses --providers that names a CLI which is not installed, before any call', async () => {
+    const onlyCodex = join(wd, 'only-codex');
+    mkdirSync(onlyCodex, { recursive: true });
+    writeFileSync(join(onlyCodex, 'codex'), STUB_SOURCE, 'utf8');
+    chmodSync(join(onlyCodex, 'codex'), 0o755);
+    const start = await startCouncilRun({
+      cwd: wd,
+      env: councilEnv({ PATH: `${onlyCodex}${delimiter}${dirname(process.execPath)}${delimiter}/usr/bin${delimiter}/bin` }),
+      task: 'Should the cache ship?',
+      contextFiles: [],
+      argv: ['council', 'run'],
+      flags: { depth: 'quick', providers: ['gemini'] },
+    } as Parameters<typeof startCouncilRun>[0]);
+    expect(start.exitCode).toBe(2);
+    expect(start.message).toContain('gemini');
+    expect(start.runDir).toBeUndefined();
+    expect(readJsonLines(stubLog)).toEqual([]);
+  });
+
+  it.each([
+    ['rounds above 10', { mode: 'debate', rounds: 11 }],
+    ['rounds below 1', { mode: 'debate', rounds: 0 }],
+    ['an unknown critique', { mode: 'debate', critique: 'x' }],
+    ['an unknown debate style', { mode: 'debate', style: 'bogus' }],
+    ['an unknown mode', { mode: 'bogus' }],
+    ['a panel flag with debate', { mode: 'debate', depth: 'quick' }],
+    ['--rounds without --mode debate', { rounds: 5 }],
+    ['--style without --mode debate or a panel', { style: 'quick' }],
+  ])('refuses %s with exit 2 before any call', async (_name, flags) => {
+    const start = await startCouncilRun({
+      cwd: wd,
+      env: debateEnv(),
+      task: 'Should the cache ship?',
+      contextFiles: [],
+      argv: ['council', 'run'],
+      flags,
+    } as Parameters<typeof startCouncilRun>[0]);
+    expect(start.exitCode).toBe(2);
+    expect(start.runDir).toBeUndefined();
+    expect(readJsonLines(stubLog)).toEqual([]);
   });
 
   it('rejects an unknown persona during preflight', async () => {
