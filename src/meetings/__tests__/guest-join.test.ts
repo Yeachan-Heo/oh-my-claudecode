@@ -22,6 +22,24 @@ class LaggingLobbyPage extends FakePage {
   }
 }
 
+/** Shows a transitional page (no button, no lobby text) for the first 4 seconds after the click, then the lobby text. */
+class SlowLobbyPage extends FakePage {
+  private clickedAt = 0;
+
+  override async click(selector: string): Promise<void> {
+    await super.click(selector);
+    if (selector === TEAMS.join) {
+      delete this.elements[TEAMS.join];
+      this.clickedAt = Date.now();
+    }
+  }
+
+  override async text(): Promise<string> {
+    if (this.clickedAt === 0) return super.text();
+    return Date.now() - this.clickedAt >= 4_000 ? LOBBY : 'Connecting...';
+  }
+}
+
 /** A pre-join form: name field, camera on, microphone on, join button. */
 function teamsForm(extra: Record<string, { pressed?: boolean; value?: string; onClick?: (p: FakePage) => void }> = {}) {
   return {
@@ -59,7 +77,7 @@ describe('joinAsGuest (Teams)', () => {
     // Microphone off: the mute button is pressed.
     expect(page.elements[TEAMS.mic.selector].pressed).toBe(true);
     expect(page.clicks).toEqual([TEAMS.camera.selector, TEAMS.mic.selector, TEAMS.join]);
-  });
+  }, 20_000);
 
   it('sets the microphone on when the mode asks for it', async () => {
     const page = new FakePage(
@@ -74,7 +92,7 @@ describe('joinAsGuest (Teams)', () => {
     );
     await joinAsGuest(page, 'teams', { url: 'https://teams.example/x', name: 'Bot', mic: 'on' });
     expect(page.elements[TEAMS.mic.selector].pressed).toBe(false);
-  });
+  }, 20_000);
 
   it('returns passcode-required without typing a name or clicking join', async () => {
     const page = new FakePage({
@@ -132,6 +150,14 @@ describe('joinAsGuest (Teams)', () => {
     });
   });
 
+  it('does not report joined while a transitional page shows, and reports the lobby that appears later', async () => {
+    const page = new SlowLobbyPage(teamsForm(), 'Join now');
+    expect(await joinAsGuest(page, 'teams', { url: 'u', name: 'Bot', mic: 'off' })).toEqual({
+      status: 'manual',
+      manualAction: 'admission-required',
+    });
+  }, 20_000);
+
   it('throws when the join button stays after the click and no admission shows', async () => {
     const page = new FakePage(teamsForm(), 'Join now');
     await expect(
@@ -163,5 +189,5 @@ describe('joinAsGuest (Zoom)', () => {
       manualAction: 'passcode-required',
     });
     expect(passcode.clicks).toEqual([]);
-  });
+  }, 20_000);
 });
