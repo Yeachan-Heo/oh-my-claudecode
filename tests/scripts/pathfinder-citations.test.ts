@@ -153,6 +153,15 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('accepts whitespace-free edges after ids ending in x or o and cited asymmetric nodes', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD\n  box["Start<br/>src/a.ts:3"]-->B>Next<br/>src/a.ts:10-10]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it('counts differently spelled paths to the same line as one duplication location', () => {
     writeArtifacts({
       duplication: '# Duplication\n\n### Config readers\n\n- `src/a.ts:1` reads the config\n- `./src/a.ts:1` reads the config again\n',
@@ -256,6 +265,14 @@ describe('pathfinder check-citations.mjs', () => {
       name: 'a labeled dotted Mermaid edge to an uncited node',
       overrides: {
         flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] -. parse(input) .-> B\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'an asymmetric Mermaid node without a citation',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> B>Uncited]\n```\n',
       },
       file: join('01-flowcharts', 'main.md'),
       kind: 'node-no-citation',

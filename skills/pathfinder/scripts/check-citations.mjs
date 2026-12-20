@@ -23,9 +23,9 @@ const FENCE = /^\s*```/;
 const HEADING = /^#{1,3}\s/;
 const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)\b/;
 // `ID["label"]`, `ID[label]`, `ID("label")`, `ID(label)`, `ID{label}` and quoted variants.
-const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\})/g;
+const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\}|>[^\]]*\])/g;
 const NODE_ID = /^[A-Za-z0-9_][\w-]*$/;
-const ARROW = /[<ox]?(?:--+|==+|-[.]-?)(?:>|o|x)?|~{3,}|&/g;
+const ARROW = /(?:<|(?<![\w-])[ox])?(?:--+|==+|-[.]-?)(?:>|o|x)?|~{3,}|&/g;
 
 function usage() {
   process.stderr.write('usage: check-citations.mjs <artifact-dir> [--root REPO]\n');

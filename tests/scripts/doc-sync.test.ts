@@ -73,6 +73,20 @@ function makeRepo(): string {
   return cwd;
 }
 
+function makeVersionFileRepo(before: string, after: string): string {
+  const cwd = tempDir();
+  git(cwd, ['init', '-q', '-b', 'main']);
+  write(cwd, 'README.md', '# Demo\n\nCurrent version v1.2.3.\n');
+  write(cwd, 'VERSION', before);
+  git(cwd, ['add', '-A']);
+  git(cwd, ['commit', '-q', '-m', 'base']);
+  git(cwd, ['checkout', '-q', '-b', 'feature']);
+  write(cwd, 'VERSION', after);
+  git(cwd, ['add', '-A']);
+  git(cwd, ['commit', '-q', '-m', 'bump']);
+  return cwd;
+}
+
 function run(cwd: string, args: string[]) {
   const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd, encoding: 'utf8' });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
@@ -335,6 +349,14 @@ describe('doc-sync scan', () => {
 
     const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
     expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+  });
+
+  it('reads a VERSION-file bump and treats a blank VERSION file as having no version finding', () => {
+    const bumped = scan(makeVersionFileRepo('1.2.3\n', '1.2.4\n')).docs.find((d) => d.path === 'README.md');
+    expect(bumped?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
+
+    const blank = scan(makeVersionFileRepo('1.2.3\n', '\n')).docs.find((d) => d.path === 'README.md');
+    expect(blank?.stale.filter((finding) => finding.kind === 'version')).toEqual([]);
   });
 
   it('adds a warning when the diff against the base is empty, because the base is HEAD', () => {
