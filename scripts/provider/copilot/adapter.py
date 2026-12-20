@@ -98,12 +98,12 @@ class Turn:
         self.done = asyncio.Event()
         self.messages: list[dict] = []
         self.usage: dict = {"input_tokens": 0, "output_tokens": 0}
+        self.usage_seen = False
         self.window: int | None = None
         self.error: CopilotError | None = None
         self.finish = ""
         self.refusal = False
         self.active = False
-        self.complete = False
 
     def event(self, event: Any) -> None:
         event = event if isinstance(event, dict) else event.to_dict()
@@ -131,11 +131,12 @@ class Turn:
             self.messages.append(data)
         elif kind == "assistant.usage":
             self.usage = {"input_tokens": data.get("inputTokens") or 0, "output_tokens": data.get("outputTokens") or 0}
+            self.usage_seen = True
             self.finish = data.get("finishReason") or ""
             self.refusal = bool(data.get("contentFilterTriggered")) or self.finish == "content_filter"
         elif kind == "session.error":
             # The one-turn SDK limit is the hand-off to the caller, not a failed model response.
-            if data.get("errorType") == "max_tool_turns" and self.complete:
+            if data.get("errorType") == "max_tool_turns" and self.messages:
                 return
             # Service exceptions can carry headers, URLs or tokens. Only a fixed explanation crosses the pipe.
             self.error = CopilotError("Copilot could not complete the request. Check the selected model, "
@@ -143,10 +144,10 @@ class Turn:
             self.done.set()
         elif kind == "session.idle":
             self.done.set()
-        if self.messages and self.usage is not None:
+        # The turn is complete when the last message chunk and the usage have both arrived; session.idle ends it otherwise.
+        if self.messages and self.usage_seen:
             last = self.messages[-1]
             if (last.get("chunkIndex") or 0) + 1 >= (last.get("chunkCount") or 1):
-                self.complete = True
                 self.done.set()
 
     def result(self) -> dict:
@@ -228,7 +229,8 @@ def storage_decision(request: dict) -> bool:
 async def login(client: Any, sdk: Any, internal: Any, emit: Callable[[dict], Any], allow_plaintext: bool) -> dict:
     # mode="empty" turns the runtime's keychain off, so a device login always ends by asking whether the sign-in may be
     # kept in a file. The session-scoped login API has no field for that answer; this server-scoped one does.
-    # `internal` is its entry point, which the SDK does not export: the pinned version is checked by a test.
+    # `internal` is its entry point, which the SDK does not export. The contract test checks the imported names and the
+    # client entry point, not the members of this flow: a pin change needs a real device sign-in to be verified.
     api = internal(await client._started_client()).account.device_code_login
     flow, answered = None, False
     try:

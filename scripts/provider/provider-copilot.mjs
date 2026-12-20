@@ -6,7 +6,7 @@
 // scripts/provider/copilot/adapter.py. The adapter is ported from src/freehand/copilot_bridge.py of FreeHand (MIT).
 //
 //   provider-copilot.mjs login [--allow-plaintext] [--port N] [--opus M] [--sonnet M] [--haiku M]
-//   provider-copilot.mjs logout | status | models
+//   provider-copilot.mjs logout | status | models | start | stop
 //
 // The whole gateway is off unless OMC_COPILOT_GATEWAY=1. OMC_COPILOT_PYTHON names the interpreter that has the SDK
 // (default python3). The adapter gets the GitHub token variables and nothing else from the environment, so the
@@ -14,7 +14,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -24,6 +24,9 @@ import { createInterface } from 'node:readline';
 const require = createRequire(import.meta.url);
 const { loadProfile, profilesFilePath, stateDirOf } = require('./lib/profile.cjs');
 const { writeProfile } = require('./provider-import.cjs');
+const { hardenWindowsExeSearch } = require('../lib/windows-search.cjs');
+
+hardenWindowsExeSearch();
 
 const SWITCH = 'OMC_COPILOT_GATEWAY';
 const LOGIN_URL = 'https://github.com/login/device';
@@ -34,9 +37,13 @@ const PROFILE_NAME = 'copilot';
 export const DEFAULT_PORT = 33178;
 const START_WAIT_MS = 10 * 1000;
 const CALL_TIMEOUT_MS = 10 * 60 * 1000;
+const UNAUTHORIZED_TEXT = 'the client token is missing or wrong';
 // Variables the adapter gets. Everything else is left out, which also removes the SDK's BYOK and endpoint overrides.
+// The proxy and CA variables stay in, so that a corporate network can still reach GitHub.
 const ADAPTER_ENV = [
-  'PATH', 'HOME', 'USERPROFILE', 'TMPDIR', 'TEMP', 'TMP', 'SYSTEMROOT', 'LANG', 'LC_ALL',
+  'PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TMPDIR', 'TEMP', 'TMP', 'SYSTEMROOT', 'LANG', 'LC_ALL',
+  'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy',
+  'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE',
   'GH_TOKEN', 'GITHUB_TOKEN', 'COPILOT_GITHUB_TOKEN',
 ];
 const EXIT = Object.freeze({ OK: 0, FAILURE: 1, CONFIG: 2 });
@@ -116,7 +123,7 @@ function adapterEnv(env, dir) {
 // Runs the adapter once: the request goes in as one line, then stdin closes. Progress lines reach onDelta and onLogin;
 // the answer is the result object, or a GatewayError with the adapter's fixed text. The adapter's stderr is dropped,
 // because SDK tracebacks may carry tokens.
-export function runAdapter({ env, dir, request, timeoutMs = CALL_TIMEOUT_MS, onDelta = () => {}, onLogin = () => {} }) {
+export function runAdapter({ env, dir, request, timeoutMs = CALL_TIMEOUT_MS, onDelta = () => {}, onLogin = () => {}, signal }) {
   const python = env.OMC_COPILOT_PYTHON || 'python3';
   return new Promise((done, fail) => {
     const child = spawn(python, [BRIDGE], { env: adapterEnv(env, dir), stdio: ['pipe', 'pipe', 'ignore'] });
@@ -128,9 +135,17 @@ export function runAdapter({ env, dir, request, timeoutMs = CALL_TIMEOUT_MS, onD
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       if (error) fail(error);
       else done(value);
     };
+    // A client that went away ends its turn here, so no answer is read and no premium request is spent on a reply nobody reads.
+    const onAbort = () => {
+      child.kill('SIGKILL');
+      finish(new GatewayError('the client went away before the answer', 499));
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
     const handle = (line) => {
       if (!line.trim()) return;
       let message;
@@ -195,18 +210,40 @@ function parseFlags(argv) {
   return flags;
 }
 
-function portOf(flags) {
-  const port = flags.port === undefined ? DEFAULT_PORT : Number(flags.port);
+function portOf(flags, fallback = DEFAULT_PORT) {
+  const port = flags.port === undefined ? fallback : Number(flags.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UsageError('--port needs a number from 1 to 65535');
   return port;
 }
 
-function tiersOf(flags) {
-  return { opus: flags.opus ?? 'auto', sonnet: flags.sonnet ?? 'auto', haiku: flags.haiku ?? 'auto' };
+// The copilot profile as the profiles file has it now, or null when there is none yet.
+function currentCopilotProfile(env) {
+  try {
+    return loadProfile(env, { name: PROFILE_NAME, onWarning: () => {} }).profile;
+  } catch {
+    return null;
+  }
+}
+
+// The port that the copilot profile already names, so that a command without --port keeps it.
+function savedPortOf(profile) {
+  if (!profile) return undefined;
+  try {
+    return Number(new URL(profile.baseUrl).port) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Tiers that the command line does not name keep the model ids of the profile they replace.
+function tiersOf(flags, previous) {
+  const kept = (tier) => previous?.models?.[tier]?.id ?? 'auto';
+  return { opus: flags.opus ?? kept('opus'), sonnet: flags.sonnet ?? kept('sonnet'), haiku: flags.haiku ?? kept('haiku') };
 }
 
 // The copilot profile: the gateway address, the client token file, and every tier on the Chat Completions wire.
-async function writeCopilotProfile(env, dir, port, tiers) {
+// A contextWindow that the profile sets by hand is kept, because the profile is replaced as a whole.
+async function writeCopilotProfile(env, dir, port, tiers, previous) {
   ensureClientToken(dir);
   const tier = (id) => ({ id, wireApi: 'chat-completions' });
   const plan = {
@@ -217,6 +254,7 @@ async function writeCopilotProfile(env, dir, port, tiers) {
       baseUrl: `http://127.0.0.1:${port}/v1`,
       apiKey: { file: join(dir, 'client-token') },
       models: { opus: tier(tiers.opus), sonnet: tier(tiers.sonnet), haiku: tier(tiers.haiku) },
+      ...(previous?.contextWindowExplicit ? { contextWindow: previous.contextWindow } : {}),
     },
   };
   try {
@@ -235,8 +273,9 @@ async function askYes(stdin, stdout, question) {
 
 async function commandLogin({ env, stdin, stdout, stderr, flags }) {
   const dir = gatewayDir(env);
-  const port = portOf(flags);
-  const tiers = tiersOf(flags);
+  const previous = currentCopilotProfile(env);
+  const port = portOf(flags, savedPortOf(previous));
+  const tiers = tiersOf(flags, previous);
   let allow = flags.allowPlaintext;
   if (!allow) {
     if (!stdin.isTTY) {
@@ -257,7 +296,7 @@ async function commandLogin({ env, stdin, stdout, stderr, flags }) {
   });
   if (answer.authenticated !== true) throw new GatewayError('the sign-in did not finish');
   writeStatus(dir, { ...readStatus(dir), authenticated: true, login: answer.login ?? '' });
-  await writeCopilotProfile(env, dir, port, tiers);
+  await writeCopilotProfile(env, dir, port, tiers, previous);
   stdout.write(`signed in as ${answer.login}; profile ${PROFILE_NAME} points at 127.0.0.1:${port}\n`);
   return EXIT.OK;
 }
@@ -319,6 +358,13 @@ function sameToken(given, expected) {
   const a = createHash('sha256').update(given).digest();
   const b = createHash('sha256').update(expected).digest();
   return timingSafeEqual(a, b);
+}
+
+// Aborted when the client closes the response, so that a turn nobody reads is stopped.
+function clientSignal(res) {
+  const controller = new AbortController();
+  res.once('close', () => controller.abort());
+  return controller.signal;
 }
 
 function readBody(req) {
@@ -411,8 +457,9 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
     const body = parseRequest(await readBody(req));
     const request = { operation: 'call', model: body.model, items: body.messages, tools: declarationsOf(body.tools) };
     const meta = { id: `chatcmpl-${randomBytes(12).toString('hex')}`, created: Math.floor(Date.now() / 1000), model: body.model };
-    if (body.stream === true) return streamTurn(res, request, meta);
-    const answer = await runAdapter({ env: adapterEnvironment, dir, request });
+    const signal = clientSignal(res);
+    if (body.stream === true) return streamTurn(res, request, meta, signal);
+    const answer = await runAdapter({ env: adapterEnvironment, dir, request, signal });
     recordCall(dir, answer, meta.model);
     sendJson(res, 200, {
       id: meta.id,
@@ -433,22 +480,35 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
   }
 
   // One turn as Chat Completions chunks: text deltas as the adapter prints them, then tool calls and usage, then [DONE].
-  async function streamTurn(res, request, meta) {
-    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+  // The 200 status and the role chunk wait for the first output, so a refusal before any output keeps its HTTP status.
+  async function streamTurn(res, request, meta, signal) {
+    let started = false;
     const chunk = (delta, finish = null, extra = {}) => {
       res.write(`data: ${JSON.stringify({ id: meta.id, object: 'chat.completion.chunk', created: meta.created, model: meta.model, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`);
     };
-    chunk({ role: 'assistant', content: '' });
+    const start = () => {
+      if (started) return;
+      started = true;
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      chunk({ role: 'assistant', content: '' });
+    };
+    const onDelta = (text) => {
+      start();
+      chunk({ content: text });
+    };
     let answer;
     try {
-      answer = await runAdapter({ env: adapterEnvironment, dir, request, onDelta: (text) => chunk({ content: text }) });
+      answer = await runAdapter({ env: adapterEnvironment, dir, request, signal, onDelta });
     } catch (error) {
+      if (!started) throw error;
       // The 200 status is already sent, so a failed turn ends the stream with an error event.
+      if (signal.aborted) return;
       const message = error instanceof GatewayError ? error.message : 'the gateway failed';
       res.write(`data: ${JSON.stringify(errorBody(message, 'api_error'))}\n\n`);
       res.end('data: [DONE]\n\n');
       return;
     }
+    start();
     recordCall(dir, answer, meta.model);
     if (answer.tool_calls?.length) chunk({ tool_calls: toolCallsOf(answer.tool_calls, true) });
     chunk({}, finishOf(answer), { usage: usageOf(answer.usage) });
@@ -463,7 +523,7 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
     }
     const authorization = String(req.headers.authorization ?? '');
     if (!authorization.startsWith('Bearer ') || !sameToken(authorization.slice(7).trim(), token)) {
-      throw new GatewayError('the client token is missing or wrong', 401);
+      throw new GatewayError(UNAUTHORIZED_TEXT, 401);
     }
     const path = (req.url ?? '/').split('?')[0];
     if (req.method === 'GET' && path === '/v1/models') return listModels(res);
@@ -494,10 +554,15 @@ export function startGateway({ dir, port = 0, env = process.env, python }) {
 
 function gatewayListening(port) {
   return new Promise((done) => {
-    // Any answer proves the listener is up: without a token the gateway answers 401 and runs no adapter.
+    // Without a token the gateway answers 401 with its own text and runs no adapter. Another HTTP service on the port is not this gateway.
     const req = http.get({ host: '127.0.0.1', port, path: '/v1/models', headers: { host: `127.0.0.1:${port}` }, timeout: 1000 }, (res) => {
-      res.resume();
-      done(true);
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        text += chunk;
+      });
+      res.on('end', () => done(res.statusCode === 401 && text.includes(UNAUTHORIZED_TEXT)));
+      res.on('error', () => done(false));
     });
     req.on('error', () => done(false));
     req.on('timeout', () => {
@@ -518,14 +583,14 @@ async function waitUntil(check, ms) {
 
 // Runs the gateway in the background unless it already listens, then starts the provider proxy on the copilot profile.
 async function commandStart({ env, stdout, stderr, flags }) {
-  const port = portOf(flags);
+  const port = portOf(flags, savedPortOf(currentCopilotProfile(env)));
   if (await gatewayListening(port)) {
     stdout.write(`gateway already running on 127.0.0.1:${port}\n`);
   } else {
     const child = spawn(process.execPath, [SELF, 'serve', '--port', String(port)], { detached: true, stdio: 'ignore', env });
     child.unref();
     if (!(await waitUntil(() => gatewayListening(port), START_WAIT_MS))) {
-      throw new GatewayError(`the gateway did not start on 127.0.0.1:${port}`, 500);
+      throw new GatewayError(`the gateway did not start on 127.0.0.1:${port}; see ${join(gatewayDir(env), 'gateway.log')}`, 500);
     }
     stdout.write(`gateway started on 127.0.0.1:${port}\n`);
   }
@@ -537,14 +602,50 @@ async function commandStart({ env, stdout, stderr, flags }) {
   return EXIT.OK;
 }
 
-// The gateway in the foreground, until SIGTERM or SIGINT. `start` runs it this way in the background.
+// The gateway in the foreground, until SIGTERM or SIGINT. `start` runs it this way in the background. Its pid goes to
+// gateway.pid for `stop`. Its start error goes to gateway.log, because the background process has no terminal.
 async function commandServe({ env, flags }) {
-  const gateway = await startGateway({ dir: gatewayDir(env), port: portOf(flags), env });
+  const dir = gatewayDir(env);
+  const port = portOf(flags);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let gateway;
+  try {
+    gateway = await startGateway({ dir, port, env });
+  } catch (error) {
+    appendFileSync(join(dir, 'gateway.log'), `${new Date().toISOString()} the gateway did not start on 127.0.0.1:${port}: ${error.message}\n`, { mode: 0o600 });
+    return EXIT.FAILURE;
+  }
+  const pidFile = join(dir, 'gateway.pid');
+  writeFileSync(pidFile, `${process.pid}\n`, { mode: 0o600 });
   await new Promise((done) => {
     process.once('SIGTERM', done);
     process.once('SIGINT', done);
   });
   await gateway.close();
+  rmSync(pidFile, { force: true });
+  return EXIT.OK;
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Stops the background gateway that serve recorded in gateway.pid. A stale pid file is removed.
+async function commandStop({ env, stdout }) {
+  const pidFile = join(gatewayDir(env), 'gateway.pid');
+  const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : 0;
+  rmSync(pidFile, { force: true });
+  if (!Number.isInteger(pid) || pid < 1 || !processAlive(pid)) {
+    stdout.write('gateway is not running\n');
+    return EXIT.OK;
+  }
+  process.kill(pid, 'SIGTERM');
+  stdout.write(`gateway stopped (pid ${pid})\n`);
   return EXIT.OK;
 }
 
@@ -554,6 +655,7 @@ const COMMANDS = {
   status: commandStatus,
   models: commandModels,
   start: commandStart,
+  stop: commandStop,
   serve: commandServe,
 };
 
@@ -564,7 +666,7 @@ export async function main(argv, { env = process.env, stdin = process.stdin, std
   }
   const [command, ...rest] = argv;
   if (!Object.hasOwn(COMMANDS, command)) {
-    stderr.write('usage: provider-copilot.mjs login|logout|status|models|start [--allow-plaintext] [--port N] [--opus M] [--sonnet M] [--haiku M]\n');
+    stderr.write('usage: provider-copilot.mjs login|logout|status|models|start|stop [--allow-plaintext] [--port N] [--opus M] [--sonnet M] [--haiku M]\n');
     return EXIT.CONFIG;
   }
   try {
