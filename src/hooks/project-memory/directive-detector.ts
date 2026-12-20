@@ -46,20 +46,31 @@ export function detectDirectivesFromMessage(message: string): UserDirective[] {
   const lines = message.split('\n');
 
   for (const line of lines) {
-    for (const pattern of DIRECTIVE_PATTERNS) {
+    // Keep the whole matched clause ("Never modify X"), not only its capture group
+    const clauses = DIRECTIVE_PATTERNS.flatMap(pattern => {
       const match = line.match(pattern);
-      if (match) {
-        const directive = match[1]?.trim() || match[0].trim();
+      return match ? [match[0].trim()] : [];
+    });
 
-        if (directive && directive.length > 5) {
-          directives.push({
-            timestamp: Date.now(),
-            directive: directive,
-            context: line.trim(),
-            source: 'explicit',
-            priority: isPriorityDirective(line) ? 'high' : 'normal',
-          });
-        }
+    // Overlapping patterns match the same clause ("scope: X" inside "Out of scope: X"):
+    // keep the longest clause, and the first one of equal text
+    const kept = clauses.filter((clause, i) =>
+      !clauses.some((other, j) =>
+        j !== i &&
+        other.toLowerCase().includes(clause.toLowerCase()) &&
+        (other.length > clause.length || (other.length === clause.length && j < i))
+      )
+    );
+
+    for (const directive of kept) {
+      if (directive.length > 5) {
+        directives.push({
+          timestamp: Date.now(),
+          directive: directive,
+          context: line.trim(),
+          source: 'explicit',
+          priority: isPriorityDirective(line) ? 'high' : 'normal',
+        });
       }
     }
   }
