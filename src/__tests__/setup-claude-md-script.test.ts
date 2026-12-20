@@ -2334,6 +2334,24 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
       return { result, installed: existsSync(claudeMd) ? readFileSync(claudeMd, 'utf-8') : '' };
     }
 
+    function diagnosedCacheVersion(fixture: ReturnType<typeof createIssue3743Fixture>) {
+      const result = spawnSync('node', [join(REPO_ROOT, 'scripts', 'omc-doctor.mjs'), 'claude-md-version'], {
+        cwd: fixture.projectRoot,
+        env: {
+          ...process.env,
+          HOME: fixture.homeRoot,
+          CLAUDE_CONFIG_DIR: join(fixture.homeRoot, '.claude'),
+          CLAUDE_PLUGIN_ROOT: '',
+          OMC_PLUGIN_ROOT: '',
+        },
+        encoding: 'utf-8',
+        timeout: 10_000,
+      });
+      expect(result.status).toBe(0);
+      const line = result.stdout.split(/\r?\n/).find((entry) => entry.startsWith('Latest cached plugin version: '));
+      return line?.slice('Latest cached plugin version: '.length);
+    }
+
     it('repairs from a newer complete profile cache version than the script package when no registry exists', () => {
       const fixture = createIssue3743Fixture();
       writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '9.9.9' }));
@@ -2538,6 +2556,35 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
       expect(installed).toContain('5.22.0');
       expect(installed).not.toContain('5.21.0');
     });
+
+    const marketplaceOrderingCases: Array<[string, string[], string, string]> = [
+      ['legacy marketplace after omc', ['oh-my-claudecode@omc', 'oh-my-claudecode@oh-my-claudecode'], '5.22.0', '5.21.0'],
+      ['omc after legacy marketplace', ['oh-my-claudecode@oh-my-claudecode', 'oh-my-claudecode@omc'], '5.21.0', '5.22.0'],
+      ['repeated omc namespace after legacy', ['oh-my-claudecode@omc', 'oh-my-claudecode@oh-my-claudecode', 'oh-my-claudecode'], '5.21.0', '5.22.0'],
+    ];
+    for (const [label, order, expected, other] of marketplaceOrderingCases) {
+      it(`matches claude-md-version marketplace ordering: ${label}`, () => {
+        const fixture = createIssue3743Fixture();
+        const configDir = join(fixture.homeRoot, '.claude');
+        writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '5.20.0' }));
+        const omcRoot = createCacheVersion(fixture, '5.21.0', 'omc');
+        const legacyRoot = createCacheVersion(fixture, '5.22.0', 'oh-my-claudecode');
+        const plugins: Record<string, Array<{ installPath: string; version: string }>> = {};
+        for (const key of order) {
+          const legacy = key.endsWith('@oh-my-claudecode');
+          plugins[key] = [{ installPath: legacy ? legacyRoot : omcRoot, version: legacy ? '5.22.0' : '5.21.0' }];
+        }
+        mkdirSync(join(configDir, 'plugins'), { recursive: true });
+        writeFileSync(join(configDir, 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins }));
+
+        expect(diagnosedCacheVersion(fixture)).toBe(expected);
+        const { result, installed } = runRepair(fixture, true);
+
+        expect(result.status).toBe(0);
+        expect(installed).toContain(`<!-- OMC:VERSION:${expected} -->`);
+        expect(installed).not.toContain(`<!-- OMC:VERSION:${other} -->`);
+      });
+    }
 
     it('falls back to the script package for a rootless repair when the profile cache has no version', () => {
       const fixture = createIssue3743Fixture();

@@ -139,7 +139,25 @@ Write `${CLAUDE_CONFIG_DIR:-~/.claude}/CLAUDE.md` through the coordinator script
 ```bash
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/config-dir.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/config-dir.sh" || exit 1
 for H in "${CLAUDE_SKILL_DIR}" "${CLAUDE_PLUGIN_ROOT}/skills/omc-doctor" "${OMC_PLUGIN_ROOT:-}/skills/omc-doctor"; do [ -f "$H/locate.sh" ] && break; H=; done; [ -n "$H" ] || { N=$(node -p '(require("child_process").spawnSync("npm root -g",{encoding:"utf8",timeout:5000,shell:true}).stdout||"").trim()' 2>/dev/null); [ -n "$N" ] || exit 1; H="$N/oh-my-claude-sisyphus/skills/omc-doctor"; }; . "$H/locate.sh" "${CLAUDE_PLUGIN_ROOT}" || exit 1
-if [ -f "$C/CLAUDE.md" ] && grep -oiE '[^[:space:]()]*CLAUDE-[^[:space:]()]*\.md([[:space:]()]|$)' "$C/CLAUDE.md" 2>/dev/null | grep -qvE '^@?CLAUDE-omc\.md[[:space:]()]?$'; then echo "Refusing CLAUDE.md: it imports a CLAUDE-*.md companion other than the direct CLAUDE-omc.md of this directory, which this repair cannot migrate; an inline OMC block would load beside that companion. Move the import to CLAUDE-omc.md or remove it, then retry." >&2; exit 1; fi
+if ! node - "$C/CLAUDE.md" <<'NODE'
+const fs = require('node:fs');
+const file = process.argv[2];
+let text = '';
+try {
+  if (!fs.statSync(file).isFile()) process.exit(0);
+  text = fs.readFileSync(file, 'utf8');
+} catch { process.exit(0); }
+const prose = text
+  .replace(/^[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?^[ \t]*(?:```|~~~)[ \t]*$/gm, '')
+  .replace(/(`+)[\s\S]*?\1/g, '');
+for (const raw of prose.match(/[^\s()]+/g) || []) {
+  const token = raw.replace(/[\]).,;:!?'"?]+$/, '');
+  if (!/CLAUDE-.*\.md$/i.test(token)) continue;
+  if (token === 'CLAUDE-omc.md' || token === '@CLAUDE-omc.md') continue;
+  process.exit(1);
+}
+NODE
+then echo "Refusing CLAUDE.md: it imports a CLAUDE-*.md companion other than the direct CLAUDE-omc.md of this directory, which this repair cannot migrate; an inline OMC block would load beside that companion. Move the import to CLAUDE-omc.md or remove it, then retry." >&2; exit 1; fi
 STYLE=overwrite; if [ -e "$C/CLAUDE-omc.md" ] || [ -L "$C/CLAUDE-omc.md" ]; then STYLE=preserve; fi
 if [ -f "$C/CLAUDE-omc.md" ] && [ ! -L "$C/CLAUDE-omc.md" ] && ! awk '{ sub(/\r$/, ""); if ($0 ~ /^<!-- OMC:START -->$/) { if (inblock || seen) bad = 1; inblock = 1; seen = 1; next } if ($0 ~ /^<!-- OMC:END -->$/) { if (!inblock) bad = 1; inblock = 0; next } if (!inblock && $0 !~ /^[[:space:]]*$/) bad = 1 } END { if (inblock) bad = 1; exit bad ? 1 : 0 }' "$C/CLAUDE-omc.md"; then echo "Refusing CLAUDE-omc.md: it has content outside its OMC block (or no single managed block), so preserve mode would replace it; merge that content into CLAUDE.md or remove it, then retry." >&2; exit 1; fi
 export OMC_SETUP_DOCTOR_REPAIR=1
