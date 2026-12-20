@@ -235,6 +235,50 @@ describe("runNotifySend", () => {
     }
   });
 
+  it("reports a target that the handoff gate held, names it on stderr and exits 1", async () => {
+    process.env.OMC_NTFY = "1";
+    process.env.OMC_NTFY_TOPIC = "omc-topic";
+    process.env.OMC_NTFY_HANDOFF_IDLE_SECONDS = "60";
+    process.env.OMC_NTFY_HANDOFF_PRESENCE_CMD = "false";
+    const fetchMock = vi.fn(async () => new Response("ok", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const outcome = await runNotifySend({ to: "ntfy", message: "hello" }, deps());
+
+      expect(outcome.code).toBe(1);
+      expect(outcome.stdout).toEqual([]);
+      expect(outcome.stderr.join("\n")).toContain("ntfy: no result");
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      delete process.env.OMC_NTFY;
+      delete process.env.OMC_NTFY_TOPIC;
+      delete process.env.OMC_NTFY_HANDOFF_IDLE_SECONDS;
+      delete process.env.OMC_NTFY_HANDOFF_PRESENCE_CMD;
+    }
+  });
+
+  it("refuses a --file that the file check rejects, and reads nothing", async () => {
+    let read = false;
+    const outcome = await runNotifySend(
+      { to: "telegram", file: "~/.ssh/id_rsa" },
+      deps({
+        checkFile: () => {
+          throw new Error("File refused: a key file");
+        },
+        readFile: () => {
+          read = true;
+          return "secret";
+        },
+      }),
+    );
+
+    expect(outcome.code).toBe(2);
+    expect(outcome.stderr.join("\n")).toContain("a key file");
+    expect(read).toBe(false);
+    expect(telegram.requests).toHaveLength(0);
+  });
+
   it("prints the per-platform results as JSON with --json", async () => {
     const outcome = await runNotifySend({ to: "telegram", message: "hello", json: true }, deps());
 

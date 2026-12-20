@@ -52,7 +52,7 @@ vi.mock("https", async () => {
   };
 });
 
-import { rememberEmittedChat, runChannelAction, type ChannelActionRequest } from "../channel-actions.js";
+import { runChannelAction, type ChannelActionRequest } from "../channel-actions.js";
 import { registerPlatform } from "../platforms/registry.js";
 import { messageChannelTool } from "../../mcp/channel-message-tool.js";
 
@@ -168,19 +168,26 @@ describe("runChannelAction: send, react and the target check", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("refuses a chat_id that the session did not emit, without a network call", async () => {
+  it("refuses chat_id, which has no reply path in this build, without a network call", async () => {
     await expect(
       act({ action: "send", channel: "email", chat_id: "nieznany", message: "x" }),
-    ).rejects.toThrow(/not emitted/);
+    ).rejects.toThrow(/no reply path/);
     expect(calls).toHaveLength(0);
   });
 
-  it("refuses a reply to an emitted chat when the channel has no reply path in this build", async () => {
-    rememberEmittedChat("email", "42");
+  it("refuses a Discord messageId that is not digits, without a network call", async () => {
+    await expect(
+      act({ action: "react", channel: "discord-bot", target: "C1", messageId: "../../C2/messages/1", emoji: "x" }),
+    ).rejects.toThrow(/digits only/);
+    expect(calls).toHaveLength(0);
+  });
 
-    await expect(act({ action: "send", channel: "email", chat_id: "42", message: "x" })).rejects.toThrow(
-      /no reply path/,
-    );
+  it("refuses a send to a chat adapter that is not switched on, without a send", async () => {
+    const send = vi.fn(async () => ({ platform: "fake-chat" as const, success: true }));
+    registerPlatform({ id: "fake-chat", send });
+
+    await expect(act({ action: "send", channel: "fake-chat", message: "x" })).rejects.toThrow(/fake-chat is not enabled/);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("requires exactly one of chat_id and target", async () => {
@@ -361,8 +368,26 @@ describe("messageChannelTool", () => {
     expect(tool.name).toBe("message_channel");
     expect(tool.inputSchema.required).toEqual(["action", "channel"]);
     expect(Object.keys(tool.inputSchema.properties)).toEqual(
-      expect.arrayContaining(["action", "channel", "chat_id", "target", "message", "replyTo", "messageId", "emoji"]),
+      expect.arrayContaining(["action", "channel", "target", "message", "replyTo", "messageId", "emoji"]),
     );
+  });
+
+  it("refuses a message id sent as a number above 2^53, instead of rounding it", async () => {
+    const tool = messageChannelTool({ config: () => config, http });
+
+    await expect(
+      tool.handler({ action: "react", channel: "discord-bot", target: "C1", messageId: 1234567890123456789, emoji: "x" }),
+    ).rejects.toThrow(/messageId must be a string/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a remove value that is not a boolean", async () => {
+    const tool = messageChannelTool({ config: () => config, http });
+
+    await expect(
+      tool.handler({ action: "react", channel: "discord-bot", target: "C1", messageId: "5", emoji: "x", remove: "true" }),
+    ).rejects.toThrow(/remove must be a boolean/);
+    expect(calls).toHaveLength(0);
   });
 
   it("runs the action with the configured platforms", async () => {

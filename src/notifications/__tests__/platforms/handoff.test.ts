@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { handoffAllows, handoffSettings, type PresenceSensor } from "../../platforms/handoff.js";
+import { cachedPresenceSensor, handoffAllows, handoffSettings, type PresenceSensor } from "../../platforms/handoff.js";
 import { presenceCommandOk } from "../../../lib/presence.js";
 
 const IDLE_ENV = { OMC_FAKE_CHAT_HANDOFF_IDLE_SECONDS: "60" };
@@ -67,5 +67,28 @@ describe("handoff gate", () => {
   it("runs the presence command through the shell and reads its status", () => {
     expect(presenceCommandOk("exit 0")).toBe(true);
     expect(presenceCommandOk("exit 3")).toBe(false);
+  });
+});
+
+describe("cachedPresenceSensor", () => {
+  it("answers probes inside the reuse window from one call", () => {
+    let locks = 0;
+    let clock = 0;
+    const base: PresenceSensor = {
+      isScreenLocked: () => {
+        locks += 1;
+        return true;
+      },
+      presenceCommandOk: () => false,
+    };
+    const sensor = cachedPresenceSensor(base, () => clock);
+
+    expect(sensor.isScreenLocked()).toBe(true);
+    expect(sensor.isScreenLocked()).toBe(true);
+    expect(locks).toBe(1);
+
+    clock = 5000;
+    sensor.isScreenLocked();
+    expect(locks).toBe(2);
   });
 });
