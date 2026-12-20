@@ -101,13 +101,13 @@ describe('omc toolprune', () => {
 
     expect(await run(['apply'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', SESSION_SEARCH]);
-    const state = JSON.parse(readFileSync(pruneRecordFile(project), 'utf8'));
-    expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
+    const state = JSON.parse(readFileSync(join(project, '.omc', 'state', 'toolprune-record.json'), 'utf8'));
+    expect(state.files).toEqual([{ settings: join('.claude', 'settings.local.json'), tools: ['NotebookEdit', SESSION_SEARCH] }]);
 
     // restore needs no switch: it only undoes what apply added.
     expect(await run(['restore'], {})).toBe(0);
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch']);
-    expect(existsSync(pruneRecordFile(project))).toBe(false);
+    expect(existsSync(join(project, '.omc', 'state', 'toolprune-record.json'))).toBe(false);
   });
 
   it('restores the rules SessionStart applied from a shell that has no OMC_STATE_DIR', async () => {
@@ -126,6 +126,20 @@ describe('omc toolprune', () => {
 
     expect(toolpruneCommand(['restore'], { env: { OMC_STATE_DIR: join(sandbox, 'shell-state') }, cwd: project, statsFile })).toBe(0);
     expect(logs.join('\n')).toContain('Removed 2 deny rule(s)');
+  });
+
+  it('apply from a subdirectory writes the rules there, and restore from the project root removes them', async () => {
+    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 7200)));
+    mkdirSync(join(project, '.git'));
+    const sub = join(project, 'src');
+    mkdirSync(sub, { recursive: true });
+    expect(toolpruneCommand(['apply'], { env: { OMC_TOOLPRUNE: 'apply' }, cwd: sub, statsFile })).toBe(0);
+    const subSettings = join(sub, '.claude', 'settings.local.json');
+    expect(JSON.parse(readFileSync(subSettings, 'utf8')).permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
+    expect(existsSync(join(project, '.claude'))).toBe(false);
+
+    expect(toolpruneCommand(['restore'], { env: {}, cwd: project, statsFile })).toBe(0);
+    expect(JSON.parse(readFileSync(subSettings, 'utf8')).permissions.deny).toEqual([]);
   });
 
   it('restore under mode apply says the next quiet start writes the rules again', async () => {

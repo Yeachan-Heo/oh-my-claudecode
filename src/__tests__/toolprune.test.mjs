@@ -28,6 +28,9 @@ import { buildAllTools } from '../mcp/tool-registry.js';
 const SESSION_SEARCH = `${TOOLPRUNE_MCP_PREFIX}session_search`;
 const NOW = 1_800_000_000;
 
+// The record of the deny rules apply added: the state directory of the project root, whatever OMC_STATE_DIR is.
+const recordOf = (root) => join(root, '.omc', 'state', 'toolprune-record.json');
+
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'toolprune-test-'));
   try {
@@ -242,6 +245,22 @@ describe('applyToolPruneAtSessionStart', () => {
     });
   });
 
+  it('writes the rules to the settings of the directory the session started in, and the record to the project root', () => {
+    withTempDir((sandbox) => {
+      const repo = join(sandbox, 'repo');
+      const src = join(repo, 'src');
+      mkdirSync(src, { recursive: true });
+      mkdirSync(join(repo, '.git'));
+      const statsFile = join(sandbox, 'stats.json');
+      writeFileSync(statsFile, JSON.stringify(quietStats(repo)));
+      expect(applyToolPruneAtSessionStart(src, { env: APPLY, statsFile, nowSec: NOW })).toContain('removed 2 unused tool(s)');
+      expect(JSON.parse(readFileSync(join(src, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
+      expect(JSON.parse(readFileSync(recordOf(repo), 'utf8')).files).toEqual([{ settings: join('src', '.claude', 'settings.local.json'), tools: ['NotebookEdit', SESSION_SEARCH] }]);
+      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', SESSION_SEARCH] });
+    });
+  });
+
   it('writes the proposal in mode apply after the quiet window and returns a one-line notice', () => {
     withTempDir((repo) => {
       const statsFile = join(repo, 'stats.json');
@@ -285,14 +304,14 @@ describe('applyTools and restoreTools', () => {
       const afterApply = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterApply.model).toBe('opus');
       expect(afterApply.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch', 'NotebookEdit', SESSION_SEARCH]);
-      const state = JSON.parse(readFileSync(pruneRecordFile(repo), 'utf8'));
-      expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
+      const state = JSON.parse(readFileSync(recordOf(repo), 'utf8'));
+      expect(state.files).toEqual([{ settings: join('.claude', 'settings.local.json'), tools: ['NotebookEdit', SESSION_SEARCH] }]);
 
       expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit', SESSION_SEARCH] });
       const afterRestore = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(afterRestore.permissions.deny).toEqual(['Bash(rm -rf *)', 'WebFetch']);
       expect(afterRestore.model).toBe('opus');
-      expect(existsSync(pruneRecordFile(repo))).toBe(false);
+      expect(existsSync(recordOf(repo))).toBe(false);
     });
   });
 
@@ -314,30 +333,32 @@ describe('applyTools and restoreTools', () => {
       expect(result.ok).toBe(false);
       expect(result.message).toContain('settings.local.json');
       expect(readFileSync(settingsPath, 'utf8')).toBe(broken);
-      expect(existsSync(pruneRecordFile(repo))).toBe(false);
+      expect(existsSync(recordOf(repo))).toBe(false);
     });
   });
 
-  it('keeps the record and the settings at the project root, and restores from a subdirectory', () => {
+  it('writes the rules to the directory the session started in, the record to the project root, and restores from anywhere in the project', () => {
     withTempDir((sandbox) => {
       const repo = join(sandbox, 'repo');
       const src = join(repo, 'src');
       mkdirSync(src, { recursive: true });
       mkdirSync(join(repo, '.git'));
       expect(applyTools(src, ['NotebookEdit'])).toMatchObject({ ok: true, added: ['NotebookEdit'] });
-      expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
-      expect(JSON.parse(readFileSync(join(repo, '.claude', 'toolprune-record.json'), 'utf8')).tools).toEqual(['NotebookEdit']);
-      expect(existsSync(join(src, '.claude'))).toBe(false);
-      expect(restoreTools(src)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      expect(JSON.parse(readFileSync(join(src, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
+      expect(JSON.parse(readFileSync(recordOf(repo), 'utf8')).files).toEqual([{ settings: join('src', '.claude', 'settings.local.json'), tools: ['NotebookEdit'] }]);
+      expect(restoreTools(repo)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+      expect(JSON.parse(readFileSync(join(src, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
+      expect(existsSync(recordOf(repo))).toBe(false);
     });
   });
 
   it('refuses when the record cannot be written, and writes no settings', () => {
     withTempDir((repo) => {
-      // A file where the record's directory belongs: the record cannot be written.
-      writeFileSync(join(repo, '.claude'), 'a file where the directory belongs');
+      // A file where the record's state directory belongs: the record cannot be written.
+      writeFileSync(join(repo, '.omc'), 'a file where the state directory belongs');
       expect(applyTools(repo, ['NotebookEdit']).ok).toBe(false);
-      expect(readFileSync(join(repo, '.claude'), 'utf8')).toBe('a file where the directory belongs');
+      expect(existsSync(join(repo, '.claude'))).toBe(false);
     });
   });
 

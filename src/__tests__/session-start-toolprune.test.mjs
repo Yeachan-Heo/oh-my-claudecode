@@ -21,7 +21,8 @@ const USAGE = Object.fromEntries([
 ]);
 
 // Runs the hook once in a fresh project with statistics of six sessions that used every candidate but NotebookEdit and session_search.
-function runSessionStart(env, { sessionUpdatedAgo = 7200 } = {}) {
+// The hook runs in launchDir (relative to the project): the session cwd, which is where the deny rules go.
+function runSessionStart(env, { sessionUpdatedAgo = 7200, launchDir = '' } = {}) {
   const sandbox = mkdtempSync(join(tmpdir(), 'session-start-toolprune-'));
   try {
     const projectDir = join(sandbox, 'project');
@@ -29,6 +30,8 @@ function runSessionStart(env, { sessionUpdatedAgo = 7200 } = {}) {
     mkdirSync(projectDir, { recursive: true });
     mkdirSync(claudeDir, { recursive: true });
     execFileSync('git', ['init', '-q'], { cwd: projectDir, stdio: 'ignore' });
+    const launchedIn = join(projectDir, launchDir);
+    mkdirSync(launchedIn, { recursive: true });
 
     const now = Math.floor(Date.now() / 1000);
     const sessions = {};
@@ -54,17 +57,19 @@ function runSessionStart(env, { sessionUpdatedAgo = 7200 } = {}) {
       ...env,
     });
     const result = spawnSync(process.execPath, [SCRIPT_PATH], {
-      cwd: projectDir,
-      input: JSON.stringify({ cwd: projectDir, session_id: 'sess-toolprune', hook_event_name: 'SessionStart' }),
+      cwd: launchedIn,
+      input: JSON.stringify({ cwd: launchedIn, session_id: 'sess-toolprune', hook_event_name: 'SessionStart' }),
       encoding: 'utf8',
       env: childEnv,
       timeout: 55000,
     });
     expect(result.status, `stderr: ${result.stderr}`).toBe(0);
-    const settingsPath = join(projectDir, '.claude', 'settings.local.json');
+    const settingsPath = join(launchedIn, '.claude', 'settings.local.json');
     return {
       context: String(JSON.parse(result.stdout.trim()).hookSpecificOutput?.additionalContext ?? ''),
       settings: existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, 'utf8')) : null,
+      rootSettingsExists: existsSync(join(projectDir, '.claude', 'settings.local.json')),
+      recordExists: existsSync(join(projectDir, '.omc', 'state', 'toolprune-record.json')),
     };
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
@@ -77,6 +82,14 @@ describe('session-start tool pruning (OMC_TOOLPRUNE)', () => {
     expect(context).toContain('Tool pruning removed 2 unused tool(s)');
     expect(context).toContain('omc toolprune restore');
     expect(settings.permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
+  }, 120000);
+
+  it('launched from a subdirectory, the rules go to that subdirectory and the record to the project root', () => {
+    const { context, settings, rootSettingsExists, recordExists } = runSessionStart({ OMC_TOOLPRUNE: 'apply' }, { launchDir: join('packages', 'app') });
+    expect(context).toContain('Tool pruning removed 2 unused tool(s)');
+    expect(settings.permissions.deny).toEqual(['NotebookEdit', SESSION_SEARCH]);
+    expect(rootSettingsExists).toBe(false);
+    expect(recordExists).toBe(true);
   }, 120000);
 
   it('writes nothing and adds no line in mode propose or when the switch is unset', () => {
