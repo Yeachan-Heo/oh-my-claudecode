@@ -546,7 +546,7 @@ provider's receipt only; argument payloads are never written, and a terminal rec
 ### API
 
 ```ts
-import { beginEffect, transitionEffect, readEffectRecord, findEffectRecordsByKey, effectRecordPath } from './features/effect-journal/journal.js';
+import { beginEffect, transitionEffect, readEffectRecord, findEffectRecordsByKey, effectRecordPath } from './features/effect-journal/index.js';
 
 beginEffect({ stateDir, scope, key, bindingSha256 }): BeginResult;
 transitionEffect({ stateDir, scope, key, bindingSha256?, to, receipt? }): TransitionResult;
@@ -569,7 +569,8 @@ no_change`. `intent` is written only by `beginEffect`. A terminal transition nee
 state, and a non-terminal state takes no receipt; `accepted`, `rejected` and `no_change` never change again, so a replay
 returns the stored decision and receipt.
 
-A scope matches `[A-Za-z0-9._-]+` and is not `.` or `..`. A key is a string without unpaired UTF-16 surrogates: a lone
+A scope is canonical lower case and matches `[a-z0-9][a-z0-9_-]*` (no dots, which Windows would strip), so two scopes
+cannot share a directory on a case-insensitive filesystem. A key is a string without unpaired UTF-16 surrogates: a lone
 surrogate would encode as U+FFFD and alias another key's record, so it is refused.
 
 ### Usage example

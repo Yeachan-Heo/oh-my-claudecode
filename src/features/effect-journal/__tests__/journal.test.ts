@@ -15,12 +15,12 @@ import {
   readEffectRecord,
   sha256Hex,
   transitionEffect,
-} from '../journal.js';
+} from '../index.js';
 
 const BINDING_A = sha256Hex('binding-a');
 const BINDING_B = sha256Hex('binding-b');
 const RECEIPT = { receipt_id: 'r-1', decision: 'accepted' as const, projection: { tag: 'v1' }, source: 'provider' as const };
-const JOURNAL_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'journal.ts')).href;
+const JOURNAL_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'index.ts')).href;
 // One process: wait until START_AT, then begin the key once and print the status.
 const RACE_CHILD = `
 const { beginEffect } = await import(process.env.JOURNAL_URL);
@@ -162,6 +162,19 @@ describe('effect journal records', () => {
     expect(readEffectRecord(stateDir, 'release', replacement)).toMatchObject({ key: replacement, state: 'intent' });
   });
 
+  it('refuses a standalone low surrogate in every key-based API', () => {
+    const replacement = `low-${String.fromCodePoint(0xfffd)}`;
+    const lone = `low-${String.fromCharCode(0xdc00)}`;
+    expect(sha256Hex(lone)).toBe(sha256Hex(replacement));
+
+    expect(beginEffect({ stateDir, scope: 'release', key: replacement, bindingSha256: BINDING_A }).status).toBe('created');
+    expect(() => beginEffect({ stateDir, scope: 'release', key: lone, bindingSha256: BINDING_A })).toThrow('invalid effect key');
+    expect(() => readEffectRecord(stateDir, 'release', lone)).toThrow('invalid effect key');
+    expect(() => findEffectRecordsByKey(stateDir, lone)).toThrow('invalid effect key');
+    expect(() => transitionEffect({ stateDir, scope: 'release', key: lone, to: 'dispatched' })).toThrow('invalid effect key');
+    expect(readEffectRecord(stateDir, 'release', replacement)).toMatchObject({ key: replacement, state: 'intent' });
+  });
+
   it('accepts a key with a well-formed surrogate pair', () => {
     const key = 'pair-😀';
     expect(beginEffect({ stateDir, scope: 'release', key, bindingSha256: BINDING_A }).status).toBe('created');
@@ -271,7 +284,7 @@ describe('effect journal records', () => {
     expect(resolved.record.state).toBe('accepted');
   });
 
-  it.each(['../../x', '..', '.', '', 'a/b'])('refuses the scope %j and writes nothing', (scope) => {
+  it.each(['../../x', '..', '.', '', 'a/b', 'Release', 'release.'])('refuses the scope %j and writes nothing', (scope) => {
     expect(() => beginEffect({ stateDir, scope, key: 'scope-1', bindingSha256: BINDING_A })).toThrow('invalid effect scope');
     expect(existsSync(join(stateDir, '..', 'x'))).toBe(false);
   });
