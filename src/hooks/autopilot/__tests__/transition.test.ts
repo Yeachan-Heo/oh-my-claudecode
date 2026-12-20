@@ -11,6 +11,7 @@ import {
   transitionUltraQAToValidation,
   getTransitionPrompt
 } from '../state.js';
+import { getExpectedSignalForPhase } from '../enforcement.js';
 
 describe('Phase Transitions', () => {
   let testDir: string;
@@ -100,6 +101,7 @@ describe('Phase Transitions', () => {
       initAutopilot(testDir, 'test');
       const state = readAutopilotState(testDir)!;
       writeAutopilotState(testDir, { ...state, phase_durations: undefined } as unknown as typeof state);
+      expect(readAutopilotState(testDir)).not.toHaveProperty('phase_durations');
 
       const next = transitionPhase(testDir, 'planning');
       expect(next?.phase).toBe('planning');
@@ -122,6 +124,10 @@ describe('Phase Transitions', () => {
       const prompt = getTransitionPrompt('qa', 'validation');
       expect(prompt).toContain('Signal: VALIDATION_COMPLETE');
       expect(prompt).not.toContain('AUTOPILOT_COMPLETE');
+    });
+
+    it('should instruct the signal the validation phase waits for', () => {
+      expect(getTransitionPrompt('qa', 'validation')).toContain(`Signal: ${getExpectedSignalForPhase('validation')}`);
     });
   });
 });

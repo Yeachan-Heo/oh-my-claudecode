@@ -10,6 +10,7 @@ import {
   initAutopilot,
   transitionPhase,
   updateAutopilotStateIfCurrent,
+  updateAutopilotStateIfExact,
   updateExpansion,
   updateExecution,
   writeAutopilotState,
@@ -206,5 +207,45 @@ describe('workflow profile state contract (#3487)', () => {
 
     expect(clearAutopilotState(testDir, sessionId, observed)).toBe(true);
     expect(readAutopilotState(testDir, sessionId)).toBeNull();
+  });
+
+  const persistNamedRun = (sessionId: string) => {
+    const state = initAutopilot(testDir, 'ship it', sessionId)!;
+    const identity = { device: 1, inode: 1, size: 0, mtimeNs: '0', ctimeNs: '0', contentSha256: createHash('sha256').update('').digest('hex') };
+    Object.assign(state, {
+      phase: 'ralplan',
+      prompt: 'ship it',
+      workflow: createWorkflowDescriptor('release-flow', { version: 1, stages: ['ralplan', 'execution'] })!,
+      workflowRunId: '33333333-3333-4333-8333-333333333333',
+      pipelineTracking: {
+        stages: [{ id: 'ralplan', status: 'active', iterations: 0, startedAt: new Date().toISOString() }, { id: 'execution', status: 'pending', iterations: 0 }],
+        currentStageIndex: 0,
+        trackingRevision: 0,
+        activationBoundary: { transcriptPath: join(testDir, `${sessionId}.jsonl`), transcriptRoot: testDir, transcriptBasename: `${sessionId}.jsonl`, sessionId, byteOffset: 0, fileIdentity: identity },
+        completionObservations: [],
+      },
+    });
+    writeAutopilotState(testDir, state, sessionId);
+    return readAutopilotState(testDir, sessionId)!;
+  };
+
+  it('updates the current copy without flock when the observed copy has an own undefined key that JSON drops on disk', () => {
+    const sessionId = 'portable-named-undefined-key-current';
+    const persisted = persistNamedRun(sessionId);
+    const observed = { ...persisted, pipeline: undefined } as typeof persisted;
+    process.env.OMC_TEST_FLOCK_AVAILABLE = '0';
+
+    expect(updateAutopilotStateIfCurrent(testDir, observed, { phase: 'execution' }, sessionId)).not.toBeNull();
+    expect(readAutopilotState(testDir, sessionId)?.phase).toBe('execution');
+  });
+
+  it('updates the exact copy without flock when the observed copy has an own undefined key that JSON drops on disk', () => {
+    const sessionId = 'portable-named-undefined-key-exact';
+    const persisted = persistNamedRun(sessionId);
+    const observed = { ...persisted, pipeline: undefined } as typeof persisted;
+    process.env.OMC_TEST_FLOCK_AVAILABLE = '0';
+
+    expect(updateAutopilotStateIfExact(testDir, observed, { phase: 'execution' }, sessionId, () => true)).not.toBeNull();
+    expect(readAutopilotState(testDir, sessionId)?.phase).toBe('execution');
   });
 });
