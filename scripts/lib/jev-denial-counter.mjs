@@ -96,6 +96,7 @@ export function denialKey(guard, reason) {
  * The id of the last assistant message near the end of the transcript.
  * The read starts with the last 256 KiB and widens (up to TRANSCRIPT_SCAN_MAX_BYTES)
  * while no complete assistant record was found, so a record longer than the first window is still read.
+ * A newest assistant record longer than 4,000,000 characters gives null: an older id would key this denial to an older response.
  */
 export function lastAssistantMessageId(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== 'string') return null;
@@ -113,7 +114,8 @@ export function lastAssistantMessageId(transcriptPath) {
         const first = length < st.size ? 1 : 0;
         for (let i = lines.length - 1; i >= first; i--) {
           const line = lines[i].replace(/\r$/, '');
-          if (!line.includes('"type":"assistant"') || line.length > 4_000_000) continue;
+          if (!line.includes('"type":"assistant"')) continue;
+          if (line.length > 4_000_000) return null; // the newest assistant record is too long to read: no older record is used for it
           let parsed = null;
           try { parsed = JSON.parse(line); } catch { continue; }
           const id = parsed?.message?.id;
