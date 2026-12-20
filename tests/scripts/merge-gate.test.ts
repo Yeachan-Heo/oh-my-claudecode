@@ -2,6 +2,9 @@
  * The merge gate decides whether a pull request may be merged. GitHub, git and the verification ledger are
  * stubs: `run` answers from a table keyed by the command line, and the ledger is an array of rows.
  */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // @ts-expect-error the merge gate is a standalone script module, not part of the typed src tree
 import { decide, main } from '../../skills/merge-gate/scripts/merge-gate.mjs';
@@ -133,6 +136,58 @@ describe('merge gate decide', () => {
     });
     expect(moved.reasons).toContain('base_moved');
   });
+
+  it('holds when no review is attached to the head, or when only the gate itself reviewed it', () => {
+    const none = decide({ run: world({ reviews: [] }), ledger: [VERIFIED], config: {}, args: { pr: '12' } });
+    expect(none.reasons).toContain('no_review_on_head');
+
+    const gateOnly = decide({
+      run: world({ reviews: [{ commit_id: SHA, state: 'COMMENTED', body: 'omc-merge-gate decision' }] }),
+      ledger: [VERIFIED],
+      config: {},
+      args: { pr: '12' },
+    });
+    expect(gateOnly.reasons).toContain('no_review_on_head');
+  });
+
+  it('holds a pull request that is not open', () => {
+    const run = world({ table: { 'gh pr view': ok(pullRequest({ state: 'CLOSED' })) } });
+    expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('not_open');
+  });
+
+  it('holds when a reviewer has requested changes', () => {
+    const run = world({ table: { 'gh pr view': ok(pullRequest({ reviewDecision: 'CHANGES_REQUESTED' })) } });
+    expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('changes_requested');
+  });
+
+  it('holds when the review threads continue past the first page', () => {
+    const run = world({
+      table: {
+        'gh api graphql': ok({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: true }, nodes: [] } } } } }),
+      },
+    });
+    expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('unresolved_threads');
+  });
+
+  it('applies the built-in protected surface when the config sets no protectedPaths', () => {
+    const run = world({ table: { 'gh pr view': ok(pullRequest({ files: [{ path: 'packages/app/package.json' }] })) } });
+    expect(decide({ run, ledger: [VERIFIED], config: {}, args: { pr: '12' } }).reasons).toContain('protected_surface');
+  });
+
+  it('matches protectedPaths globs: * stays in one segment, ** crosses segments, ? is one character, dots are literal', () => {
+    const held = (protectedPaths: string[], path: string) => {
+      const run = world({ table: { 'gh pr view': ok(pullRequest({ files: [{ path }] })) } });
+      return decide({ run, ledger: [VERIFIED], config: { protectedPaths }, args: { pr: '12' } }).reasons.includes('protected_surface');
+    };
+    expect(held(['docs/*.md'], 'docs/a.md')).toBe(true);
+    expect(held(['docs/*.md'], 'docs/a/b.md')).toBe(false);
+    expect(held(['src/**'], 'src/a/b.ts')).toBe(true);
+    expect(held(['**/secret.env'], 'secret.env')).toBe(true);
+    expect(held(['**/secret.env'], 'config/a/secret.env')).toBe(true);
+    expect(held(['a?b'], 'axb')).toBe(true);
+    expect(held(['a?b'], 'a/b')).toBe(false);
+    expect(held(['a.md'], 'axmd')).toBe(false);
+  });
 });
 
 describe('merge gate main', () => {
@@ -215,6 +270,21 @@ describe('merge gate main', () => {
 
   it('exits 2 on an argument it does not know', async () => {
     expect(await main(['12', '--squash'], { run: world(), env: {}, config: {}, ledger: [VERIFIED] })).toBe(2);
+  });
+
+  it('refuses a .omc/merge-gate.json with an unknown merge method before any merge', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'merge-gate-config-'));
+    mkdirSync(join(dir, '.omc'));
+    writeFileSync(join(dir, '.omc', 'merge-gate.json'), JSON.stringify({ mergeMethod: 'fast-forward' }));
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      const { run, calls } = recorded(world({ table: mergeTable }));
+      expect(await main(['12', '--execute'], { run, env: { OMC_PR_MERGE: '1' }, ledger: [VERIFIED] })).toBe(2);
+      expect(mergeCalls(calls)).toHaveLength(0);
+    } finally {
+      cwd.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
