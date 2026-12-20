@@ -73,6 +73,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       const scanList = (list, toCommand) => {
         const cases = [];
         let conditionalDepth = 0;
+        let functionHeader = false;
         let atCommandStart = true;
         let prevEnd = -1;
         for (const token of list) {
@@ -104,6 +105,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             } else if (atCommandStart && lit === 'esac') {
               cases.pop();
               atCommandStart = false;
+            } else if (atCommandStart && lit === 'function') {
+              functionHeader = true;
+              atCommandStart = false;
+            } else if (functionHeader && lit === '{') {
+              functionHeader = false;
+              atCommandStart = true; // the function body starts a fresh command
             } else if (atCommandStart && lit === '[[') {
               conditionalDepth++;
               atCommandStart = false;
@@ -273,7 +280,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       continue;
     }
     if (top.quote === 'regex') {
-      const regexBoundary = !top.regexQuote && (
+      const regexBoundary = !top.regexQuote && !top.regexBracket && (
         (ch === ']' && command[i + 1] === ']')
         || (ch === '&' && command[i + 1] === '&')
         || (ch === '|' && command[i + 1] === '|')
@@ -289,6 +296,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         } else {
           i--; // process the conditional operator in the enclosing context
         }
+      } else if (top.regexQuote === 'ansi') {
+        top.buf += ch;
+        if (ch === '\\' && i + 1 < command.length) {
+          top.buf += command[++i];
+        } else if (ch === "'") {
+          top.regexQuote = null;
+        }
       } else if (top.regexQuote === 'single') {
         top.buf += ch;
         if (ch === "'") top.regexQuote = null;
@@ -301,6 +315,16 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         }
       } else if (ch === '\\' && i + 1 < command.length) {
         top.buf += ch + command[++i];
+      } else if (ch === '$' && command[i + 1] === "'") {
+        top.regexQuote = 'ansi';
+        top.buf += "$'";
+        i++;
+      } else if (ch === '[') {
+        top.regexBracket = (top.regexBracket ?? 0) + 1;
+        top.buf += ch;
+      } else if (ch === ']') {
+        if ((top.regexBracket ?? 0) > 0) top.regexBracket--;
+        top.buf += ch;
       } else if (ch === "'") {
         top.regexQuote = 'single';
         top.buf += ch;
@@ -601,7 +625,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       flushSpace();
       out += '=~';
       i++;
-      stack.push({ quote: 'regex', buf: '', regexQuote: null });
+      stack.push({ quote: 'regex', buf: '', regexQuote: null, regexBracket: 0 });
       wordStart = false;
       afterListOperator = false;
     } else if (ch === '\n' || (shell === 'PowerShell' && ch === '\r' && command[i + 1] === '\n')) {

@@ -240,6 +240,18 @@ describe('errorSeriesKey', () => {
     expect(exit(conditionalAnd)).toBe(exit(conditionalAnd.replace('&& -f', '&&   -f')));
     const conditionalOr = '[[ abc =~ a || -f /__omc_missing__ ]]';
     expect(exit(conditionalOr)).toBe(exit(conditionalOr.replace('|| -f', '||   -f')));
+    // A bracket-expression closer is regex data, not the conditional terminator.
+    const bracketClassRegex = String.raw`echo banner; [[ 'a  b' =~ ([[:alpha:]]  b) ]] && echo matched; false`;
+    expect(exit(bracketClassRegex)).not.toBe(exit(bracketClassRegex.replace(']]  b', ']] b')));
+    expect(exit(bracketClassRegex)).toBe(exit(bracketClassRegex.replace(']] && echo', ']]   &&   echo')));
+    // ANSI-C quoting in a regex operand keeps escaped apostrophes inside the word.
+    const ansiRegex = String.raw`echo banner; [[ "can't" =~ $'can\'t' ]]; test -f /__omc_missing_one__`;
+    expect(exit(ansiRegex)).not.toBe(exit(ansiRegex.replace('__omc_missing_one__', '__omc_missing_two__')));
+    expect(exit(ansiRegex)).toBe(exit(ansiRegex.replace('; test -f', ';   test   -f')));
+    // Function bodies start a fresh command for locating conditional regex operators.
+    const functionBodyRegex = "function f { [[ 'a  b' =~ (a  b) ]] && echo matched; }; echo banner; f; false";
+    expect(exit(functionBodyRegex)).not.toBe(exit(functionBodyRegex.replace('(a  b)', '(a b)')));
+    expect(exit(functionBodyRegex)).toBe(exit(functionBodyRegex.replace(']] && echo', ']]   &&   echo')));
   });
 
   it('handles case pattern alternatives and newlines after in', () => {
@@ -321,6 +333,9 @@ describe('errorSeriesKey', () => {
     expect(exit(bareBraceParamBacktick)).toBe(exit(bareBraceParamBacktick.replace('; test', ';   test')));
     expect(exit("echo ${v:-'a  b'}")).not.toBe(exit("echo ${v:-'a b'}"));
     expect(exit('echo ${v:-"a  b"}')).not.toBe(exit('echo ${v:-"a b"}'));
+    const escapedQuotedParam = 'x=${v:-"a\\"q\\\\  b"}; test -f "$x"';
+    expect(exit(escapedQuotedParam)).not.toBe(exit(escapedQuotedParam.replace('  b', ' b')));
+    expect(exit(escapedQuotedParam)).toBe(exit(escapedQuotedParam.replace('; test', ';   test')));
     // Escaped quotes and braces inside the operand are retained, including at EOF.
     expect(exit("echo ${v:-\\'}; test -f /missing")).toBe(exit("echo ${v:-\\'}; test  -f /missing"));
     expect(exit('echo ${v:-\\}}; test -f /missing')).toBe(exit('echo ${v:-\\}}; test  -f /missing'));
