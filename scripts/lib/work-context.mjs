@@ -274,7 +274,7 @@ export function suggestStageSkill({ prompt = '', context } = {}) {
 function readShownSkills(path) {
   let raw;
   try {
-    raw = readFileSync(path, 'utf8');
+    raw = readRegularFile(path);
   } catch (error) {
     if (error?.code === 'ENOENT') return [];
     throw error;
