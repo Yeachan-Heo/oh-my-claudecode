@@ -69,10 +69,10 @@ describe('Builtin Skills', () => {
   });
 
   describe('createBuiltinSkills()', () => {
-    it('should return correct number of skills (94 canonical + 2 aliases)', () => {
+    it('should return correct number of skills (99 canonical + 2 aliases)', () => {
       const skills = createBuiltinSkills();
-      // 96 entries: 94 canonical skills (88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality + extragoal) + 2 aliases (cancel-ralph, psm)
-      expect(skills).toHaveLength(96);
+      // 101 entries: 99 canonical skills (88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality + extragoal + aside + ui-design-qa + import-session + migrate-config + guard) + 2 aliases (cancel-ralph, psm)
+      expect(skills).toHaveLength(101);
     });
 
     it('should return an array of BuiltinSkill objects', () => {
@@ -132,6 +132,7 @@ describe('Builtin Skills', () => {
         'architecture-survey',
         'arena',
         'ask',
+        'aside',
         'ask-navigator',
         'autopilot',
         'autoresearch',
@@ -161,12 +162,14 @@ describe('Builtin Skills', () => {
         'get-pr-comments',
         'goal-draft',
         'graph',
+        'guard',
         'handoff',
         'harbor',
         'hillclimb',
         'how',
         'hud',
         'in-your-own-words',
+        'import-session',
         'intent',
         'interrogate',
         'ketchup',
@@ -178,6 +181,7 @@ describe('Builtin Skills', () => {
         'map',
         'minimal-code-discipline',
         'minimal-prose-discipline',
+        'migrate-config',
         'models',
         'omc-doctor',
         'omc-plan',
@@ -214,6 +218,7 @@ describe('Builtin Skills', () => {
         'technical-writing',
         'trace',
         'typescript-best-practices',
+        'ui-design-qa',
         'ultragoal',
         'verify',
         'visual-verdict',
@@ -965,8 +970,8 @@ describe('Builtin Skills', () => {
     it('should return canonical skill names by default', () => {
       const names = listBuiltinSkillNames();
 
-      // 94 canonical skills: 88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality (manual skill, disable-model-invocation) + extragoal
-      expect(names).toHaveLength(94);
+      // 99 canonical skills: 88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality (manual skill, disable-model-invocation) + extragoal + aside + ui-design-qa + import-session + migrate-config + guard
+      expect(names).toHaveLength(99);
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('minimal-code-discipline');
       expect(names).toContain('launch');
@@ -975,6 +980,7 @@ describe('Builtin Skills', () => {
       expect(names).toContain('drydock');
       expect(names).toContain('ask');
       expect(names).toContain('ask-navigator');
+      expect(names).toContain('aside');
       expect(names).toContain('autopilot');
       expect(names).toContain('autoresearch');
       expect(names).toContain('cancel');
@@ -1007,8 +1013,8 @@ describe('Builtin Skills', () => {
     it('should include aliases when explicitly requested', () => {
       const names = listBuiltinSkillNames({ includeAliases: true });
 
-      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, agent-quality and extragoal added as real skill directories (94 canonical + 2 aliases)
-      expect(names).toHaveLength(96); // 94 canonical + 2 aliases
+      // swarm alias removed in #1131; learner retired in 5.0.0; cancel-ralph and psm remain; sdd added in #4703; goal-draft, co-change, blue-green-deploy, pr-program, agent-quality, extragoal, aside, ui-design-qa, import-session, migrate-config and guard added as real skill directories (99 canonical + 2 aliases)
+      expect(names).toHaveLength(101); // 99 canonical + 2 aliases
       expect(names).toContain('ai-slop-cleaner');
       expect(names).toContain('autoresearch');
       expect(names).toContain('self-improve');

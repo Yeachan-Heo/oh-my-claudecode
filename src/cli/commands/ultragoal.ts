@@ -26,6 +26,7 @@ import {
   ULTRAGOAL_DONE_LINE,
   UltragoalError,
 } from '../../ultragoal/artifacts.js';
+import { buildValidationPlan, type ValidationLevel } from '../../ultragoal/validation-policy.js';
 
 export const ULTRAGOAL_HELP = `omc ultragoal - Durable repo-native multi-goal workflow with Claude Code /goal handoff
 
@@ -41,6 +42,7 @@ Usage:
   omc ultragoal steer --kind <add_subgoal|split_subgoal|reorder_pending|revise_pending_wording|mark_blocked_superseded|unblock_goal|annotate_ledger> --evidence <text> --rationale <text>
                       [--goal-id <id>] [--title <title> --objective <text>] [--child <title::objective>]... [--order <id,id,...>] [--plan-id <id>] [--json]
   omc ultragoal checkpoint --goal-id <id> --status <complete|failed|blocked> [--evidence <text>] [--claude-goal-json <json-or-path>] [--quality-gate-json <json-or-path>] [--strict] [--plan-id <id>] [--json]
+  omc ultragoal validation-plan [--base <ref>] [--risk <low|medium|high>] [--json]
   omc ultragoal status [--claude-goal-json <json-or-path>] [--plan-id <id>] [--json]
   omc ultragoal list-plans [--json]
 
@@ -384,6 +386,36 @@ export async function ultragoalCommand(args: string[]): Promise<void> {
       const instruction = buildClaudeGoalInstruction(result.goal, result.plan);
       if (json) printJson({ ok: true, resumed: result.resumed, goal: result.goal, instruction });
       else console.log(instruction);
+      return;
+    }
+
+    if (command === 'validation-plan') {
+      const risk = readValue(rest, '--risk');
+      if (risk !== undefined && !['low', 'medium', 'high'].includes(risk)) {
+        throw new UltragoalError(`Unknown --risk "${risk}"; use low, medium or high.`);
+      }
+      // A flag with no value, or one followed by another flag, is an error: `--base --json` must not make "--json" the base.
+      for (const flag of ['--base', '--risk']) {
+        const index = rest.indexOf(flag);
+        if (index >= 0 && (rest[index + 1] === undefined || rest[index + 1].startsWith('--'))) {
+          throw new UltragoalError(`Missing value for ${flag}.`);
+        }
+      }
+      let plan: ReturnType<typeof buildValidationPlan>;
+      try {
+        plan = buildValidationPlan(cwd, { base: readValue(rest, '--base'), risk: risk as ValidationLevel | undefined });
+      } catch (error) {
+        // A bad base or a directory outside git: a message for the user, not a stack trace.
+        throw new UltragoalError(error instanceof Error ? error.message : String(error));
+      }
+      if (json) printJson({ ok: true, ...plan });
+      else {
+        console.log(`validation level: ${plan.level}`);
+        console.log(`lanes: ${plan.lanes.join(', ')}`);
+        console.log(`base: ${plan.base}`);
+        if (plan.note) console.log(`note: ${plan.note}`);
+        for (const path of plan.paths) console.log(`path: ${path}`);
+      }
       return;
     }
 
