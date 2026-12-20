@@ -1895,14 +1895,51 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     output_paths = [path for _label, path in written_files() if path]
     cwd_dirs = list(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
 
+    assigned = {}
+    for name, values in (env or {}).items():
+        if not isinstance(name, str):
+            continue
+        items = [v for v in values if isinstance(v, str)] if isinstance(values, (list, tuple)) else ([values] if isinstance(values, str) else [])
+        if items:
+            assigned[name] = [own_value(name, v) for v in items]
+
+    def token_literal_candidates(text):
+        matches = list(PARAMETER.finditer(text))
+        if not matches:
+            return [text]
+        resolved = [text]
+        for m in matches:
+            if m.group(3) is not None or m.group(5) is not None:
+                return [text]
+            name = m.group(1) or m.group(2)
+            values = assigned.get(name)
+            if values is None and name in os.environ:
+                try:
+                    values = [own_value(name, os.environ[name])]
+                except Exception:
+                    values = [os.environ[name]]
+            if not values:
+                return [text]
+            token = m.group(0)
+            grown = []
+            for base in resolved:
+                for value in values:
+                    if len(grown) >= 32:
+                        break
+                    grown.append(base.replace(token, value, 1))
+            resolved = grown
+        return resolved
+
     def is_output_candidate(token):
         text = token.strip('\'"')
         if not text:
             return False
-        candidates = [text]
-        if os.path.dirname(text):
-            for directory in cwd_dirs:
-                candidates.append(os.path.join(directory, text))
+        candidates = []
+        for resolved in token_literal_candidates(text):
+            candidates.append(resolved)
+            if os.path.dirname(resolved):
+                for directory in cwd_dirs:
+                    candidates.append(os.path.join(directory, resolved))
         for candidate in candidates:
             for path in output_paths:
                 try:
@@ -1967,14 +2004,6 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             selected = limited_indices(kept, min(len(kept), budget - len(words)))
             if all(index in expanded or not is_nested(kept[index]) for index in selected):
                 return [kept[index] for index in selected] + words
-
-    assigned = {}
-    for name, values in (env or {}).items():
-        if not isinstance(name, str):
-            continue
-        items = [v for v in values if isinstance(v, str)] if isinstance(values, (list, tuple)) else ([values] if isinstance(values, str) else [])
-        if items:
-            assigned[name] = [own_value(name, v) for v in items]
 
     def source_candidates(text, depth, known=None):
         """The files of the guard that a `source` or `.` operand may run, with the hook cwd unknown as in source_hits."""
@@ -2124,14 +2153,26 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         return 2
 
     def param_output_priority(piece, snapshot):
-        """Whether a plain parameter substitution (no shell operator) resolves to a configured output, without spending the expansion budget."""
+        """Whether a parameter substitution resolves to a configured output, without spending the shared variant budget."""
         matches = list(PARAMETER.finditer(piece))
         if not matches:
             return 1
+        if any(m.group(3) is not None or m.group(5) is not None for m in matches):
+            if not expand_operators:
+                return 1
+            try:
+                variants = literal_parameter_variants(piece, snapshot, expand_operators)
+            except ScanIncomplete:
+                return 1
+            for variant in variants:
+                if is_output_candidate(variant):
+                    return 0
+                for word in variant.split():
+                    if is_output_candidate(word):
+                        return 0
+            return 1
         candidates = [piece]
         for m in matches:
-            if m.group(3) is not None or m.group(5) is not None:
-                return 1
             values = snapshot.get(m.group(1) or m.group(2), [])
             if not values:
                 return 1
