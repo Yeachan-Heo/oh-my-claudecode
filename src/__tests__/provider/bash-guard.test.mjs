@@ -1039,6 +1039,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       'echo "$(echo "${x:-")"}"; cp src .git/config)"', 'echo "$(case x in y) esac-ignored ;; x) cp src .git/config;; esac)"',
       ">&1foo bash -c 'echo changed > .git/config'", "cat <<$'EO\\EF'\nEO\u001bF\ncp src .git/config", "cat <<$\\\n'EOF'\nEOF\ncp src .git/config",
       'eval '.repeat(8) + 'find . -maxdepth 0 -exec bash -c "echo changed > .git/config" \\;',
+      "bash <<'EOF'\ncp src .git/config\nEOF", "sudo sh <<EOF\ncp src .git/config\nEOF", "bash <<'EOF'\nclaude -p x\nEOF",
+      "bash -c 2>/dev/null 'echo changed > .git/config'", "bash -c 2>/dev/null 'claude -p x'",
+      'echo "$(echo ${x:-$(echo })}; cp src .git/config)"', "cat <<\\\n-'EOF'\nEOF\ncp src .git/config", 'echo "$(case esac in "esac") cp src .git/config;; esac)"',
     ])).toEqual([]);
     expect(passedOf([
       'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
@@ -1047,6 +1050,7 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       'find . -name x -exec ls {} \\;', 'find . -maxdepth 1 -type f -exec wc -l {} +', 'find . -exec echo {} \\;', 'echo "$\\\n(date)"', "cat <<$'EOF'\nhi\nEOF", "echo $'a\\qb'",
       'dd if=src of=notes.txt', 'dd if=.git/config of=out.txt', "echo \"$(echo $'a\\'b'; echo hi)\"", 'echo "$(echo ${x:-)})"', 'echo `echo "\\`date\\`"`',
       'echo "$(echo "${x:-}" )"', 'echo "$(case x in y) esac ;; x) ls;; esac)"', '>&2 ls', 'find . -maxdepth 0 -exec echo hi \\;', "cat <<$'EOF'\nhi\nEOF", 'echo "$(echo ${x:-"-"} )"',
+      "cat <<'EOF'\ncp src .git/config\nEOF", "git commit -F - <<'EOF'\nmessage\nEOF", "bash -c 'ls' 2>/dev/null", 'echo "$(echo ${x:-$(echo hi)})"', "cat <<-'EOF'\n\thi\n\tEOF", 'case x in x) ls;; esac',
     ])).toEqual([]);
   });
 });

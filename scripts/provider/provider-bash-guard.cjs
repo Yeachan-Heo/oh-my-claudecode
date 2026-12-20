@@ -392,6 +392,8 @@ function parameterExpansionEnd(source, openBrace) {
   for (let k = openBrace; k < source.length; k++) {
     const e = source[k];
     if (e === '\\') { k++; continue; }
+    if (e === '$' && source[k + 1] === '(') { k = commandSubEnd(source, k + 1); continue; } // a nested command holds its own } and )
+    if (e === '$' && source[k + 1] === '{') { k = parameterExpansionEnd(source, k + 1); continue; }
     if (e === "'") { let m = k + 1; while (m < source.length && source[m] !== "'") m++; k = m; continue; }
     if (e === '"') { let m = k + 1; while (m < source.length) { if (source[m] === '\\') { m += 2; continue; } if (source[m] === '"') break; m++; } k = m; continue; }
     if (e === '{') brackets++;
@@ -414,9 +416,14 @@ function commandSubEnd(source, open) {
     const target = redirectTarget;
     redirectTarget = false;
     if (target) { word = ''; cmdPos = false; return; }
-    if (word === 'case' && cmdPos) cases.push({ phase: 'subject' });
-    else if (c && c.phase === 'subject' && word === 'in') c.phase = 'pattern';
-    else if (c && word === 'esac' && cmdPos) cases.pop();
+    if (word === 'case' && cmdPos) { cases.push({ phase: 'subject' }); cmdPos = true; word = ''; return; }
+    if (c && c.phase === 'subject') { // the subject of the case is consumed before any keyword test: case esac in ... has the subject esac
+      if (word === 'in') c.phase = 'pattern';
+      else cmdPos = false;
+      word = '';
+      return;
+    }
+    if (c && word === 'esac' && cmdPos) cases.pop();
     cmdPos = cmdPos && CASE_KEYWORDS.has(word);
     word = '';
   };
@@ -529,7 +536,9 @@ function scanHeredoc(source, bodyStart, h) {
 function readHeredocWord(source, start) {
   let j = start;
   let stripTabs = false;
+  while (source[j] === '\\' && source[j + 1] === '\n') j += 2; // the operator itself may be split by a continuation: <<<newline>- reads <<-
   if (source[j] === '-') { stripTabs = true; j++; }
+  while (source[j] === '\\' && source[j + 1] === '\n') j += 2;
   while (j < source.length && (source[j] === ' ' || source[j] === '\t')) j++;
   const wordStart = j; // the end of the word: an empty quoted delimiter (`<<''`) is a delimiter, a missing word is none
   let delim = '';
@@ -803,6 +812,7 @@ function reason(command, config = guardConfig(), depth = 0) {
   if (depth > 4) return 'command nesting deeper than the analysis limit of the guard (five nested command bodies); simplify the invocation'; // fail-closed
   const channel = depth === 0 && (TEAM_API_CHANNEL.test(raw.trim()) || plainTmuxCall(raw, config)); // the worker channel and one plain read-only tmux call are exempt from the text rules
   if (depth === 0 && !channel) { const t = tmuxRuleDenial(raw, config); if (t) return t; }
+  if (!channel) { for (const body of shellHeredocBodies(raw)) { const w = reason(body, config, depth + 1); if (w) return w; } } // a heredoc fed to a shell is a script
   const joined = raw.replace(/\\\n/g, ''); // a backslash before a newline is removed with the newline (kill \<newline>-9 -1 runs kill -9 -1)
   const plain = decodeAnsiC(joined).replace(/["'\\]/g, ''); // cla""ude, \claude, 'claude': the words the programs receive
   const plainWin = decodeAnsiC(joined).replace(/["']/g, ''); // the same words with the backslashes kept: in a Windows path (C:\Windows\System32\taskkill.exe) the program name stays whole
@@ -870,7 +880,7 @@ function reason(command, config = guardConfig(), depth = 0) {
     const args = t.slice(1);
     if (name === 'find') { for (const action of findActionCommands(t)) { const actionReason = reason(action, config, depth + 1); if (actionReason) return actionReason; } }
     if (PACKAGE_RUNNERS.has(name) && args.some((x) => /claude-code|anthropic-ai\/claude/.test(x))) return 'starting claude and its wrappers (claude-code through a package manager)';
-    if (SHELLS.has(name)) { const k = t.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x)); if (k >= 0 && t[k + 1]) { const w = reason(t.slice(k + 1).join(' '), config, depth + 1); if (w) return w; } }
+    if (SHELLS.has(name)) { const words = withoutRedirects(t); const k = words.findIndex((x) => /^-[a-z]*c[a-z]*$/.test(x)); if (k >= 0 && words[k + 1]) { const w = reason(words.slice(k + 1).join(' '), config, depth + 1); if (w) return w; } }
     for (const x of args) if (!READERS.has(name) && isClaudeBinary(x, config)) return 'starting claude and its wrappers (a binary path in the command)'; // arguments of a file reader are not checked for a binary
   }
   return null;
@@ -905,6 +915,45 @@ const findActionCommands = (words) => {
   }
   return out;
 };
+
+// The argument list without its redirections, their descriptors and their targets: a redirection of the shell call itself is no operand, so the script behind -c is
+// still the next argument (bash -c 2>/dev/null 'script').
+const withoutRedirects = (words) => {
+  const out = [];
+  for (let i = 0; i < words.length; i++) {
+    if (/^\d+$/.test(words[i]) && words[i + 1] !== undefined && REDIRECT_WORD.test(words[i + 1])) continue;
+    if (REDIRECT_WORD.test(words[i])) { if (!redirectTargetAttached(words[i])) i++; continue; }
+    out.push(words[i]);
+  }
+  return out;
+};
+// The program word of a statement, after its assignments, shell words, wrappers and options.
+const programWord = (words) => {
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || SHELL_WORDS.has(w) || WRAPPERS.has(base(w)) || /^-/.test(w)) continue;
+    return base(w);
+  }
+  return '';
+};
+// A heredoc written for a shell is a script: `bash <<'EOF' ... EOF` runs the body, so the body is scanned as a command of its own. The heredocs are found with the reader
+// of the text scanner, and the statement before the operator is read to its program word to know whether a shell receives the body (cat <<EOF prints it, no script).
+function shellHeredocBodies(command) {
+  const source = String(command);
+  const bodies = [];
+  for (let i = 0; i < source.length; i++) {
+    if (source[i] !== '<' || source[i + 1] !== '<' || source[i + 2] === '<') continue;
+    const wordInfo = readHeredocWord(source, i + 2);
+    if (!wordInfo.present) continue;
+    const newline = source.indexOf('\n', wordInfo.end);
+    if (newline < 0) break;
+    const scan = scanHeredoc(source, newline + 1, { delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
+    const statement = withoutRedirects(source.slice(0, i).split(/[\n;&|]/).pop().trim().split(/\s+/).filter(Boolean));
+    if (SHELLS.has(programWord(statement)) && !statement.some((w) => /^-[a-z]*c[a-z]*$/.test(w))) bodies.push(source.slice(newline + 1, scan.bodyEnd));
+    i = scan.found ? scan.lineEnd : source.length;
+  }
+  return bodies;
+}
 
 // Protected supervision configuration of the worker: host settings (<config dir>/settings*.json), hooks (<config dir>/hooks/), plugins
 // (<config dir>/plugins, includes the OMC plugin directory) and the OMC jev state. A process stopped by the guard could switch the supervision off
@@ -1367,6 +1416,11 @@ function shellCommandString(args) {
 function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
   let text;
   try { text = writeCheckText(command); } catch { return 'shell command nesting deeper than the analysis limit of the guard'; }
+  const shellBodies = shellHeredocBodies(command); // a heredoc fed to a shell is a script, not text
+  if (shellBodies.length) {
+    if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
+    for (const body of shellBodies) { const nested = bashWritesSupervision(body, config, depth + 1); if (nested) return nested; }
+  }
   const segments = normalizeRedirects(text).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {
@@ -1417,7 +1471,7 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
     if (writes && pathArgs.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
     if (writes && pathArgs.some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
     if (SHELLS.has(name)) {
-      const script = shellCommandString(args);
+      const script = shellCommandString(withoutRedirects(args));
       if (script) {
         if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
         const nested = bashWritesSupervision(script, config, depth + 1);
