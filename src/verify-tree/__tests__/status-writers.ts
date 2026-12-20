@@ -4,8 +4,10 @@ import ts from 'typescript';
 
 /**
  * Finds every write to the status of an UltragoalItem in the production sources, with the TypeScript
- * type checker: assignments `x.status = ...` where x is an UltragoalItem, and object literals typed
- * UltragoalItem that set `status`. Used by the drift guard; it is not part of the CLI.
+ * type checker: assignments `x.status = ...` and `x['status'] = ...` where x is an UltragoalItem,
+ * destructuring assignments `({ status: x.status } = ...)`, `Object.assign(x, ...)` with a source that
+ * has a status, and object literals that set `status` and are typed UltragoalItem or spread one.
+ * Used by the drift guard; it is not part of the CLI.
  */
 
 export interface StatusWriter {
@@ -60,13 +62,51 @@ function propertyNameText(name: ts.PropertyName): string | undefined {
   return ts.isIdentifier(name) || ts.isStringLiteral(name) ? name.text : undefined;
 }
 
+/** The repo's own compiler options (target, lib, module resolution) as the build uses them; only emit is off. */
+function repoCompilerOptions(cwd: string): ts.CompilerOptions {
+  const config = ts.readConfigFile(join(cwd, 'tsconfig.json'), ts.sys.readFile);
+  if (config.error) throw new Error(ts.flattenDiagnosticMessageText(config.error.messageText, '\n'));
+  const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, cwd);
+  return { ...parsed.options, noEmit: true };
+}
+
+/** The receiver and the name node of `x.status` or `x['status']`. */
+interface StatusAccess {
+  receiver: ts.Expression;
+  name: ts.Node;
+}
+
+function statusAccess(node: ts.Node): StatusAccess | undefined {
+  if (ts.isPropertyAccessExpression(node) && node.name.text === 'status') {
+    return { receiver: node.expression, name: node.name };
+  }
+  if (ts.isElementAccessExpression(node)
+    && ts.isStringLiteralLike(node.argumentExpression)
+    && node.argumentExpression.text === 'status') {
+    return { receiver: node.expression, name: node.argumentExpression };
+  }
+  return undefined;
+}
+
+function isObjectAssign(node: ts.Expression): boolean {
+  return ts.isPropertyAccessExpression(node)
+    && ts.isIdentifier(node.expression)
+    && node.expression.text === 'Object'
+    && node.name.text === 'assign';
+}
+
+function statusProperty(literal: ts.ObjectLiteralExpression): ts.PropertyAssignment | undefined {
+  return literal.properties.find((property): property is ts.PropertyAssignment =>
+    ts.isPropertyAssignment(property) && propertyNameText(property.name) === 'status');
+}
+
 export function findUltragoalStatusWriters(options: FindStatusWritersOptions): StatusWriter[] {
   const cwd = resolve(options.cwd);
   const overlay = new Map<string, string>(
     Object.entries(options.overlay ?? {}).map(([file, text]): [string, string] => [toPosix(join(cwd, file)), text]),
   );
   const rootNames = options.files.map((file) => toPosix(join(cwd, file)));
-  const compilerOptions: ts.CompilerOptions = { noEmit: true, skipLibCheck: true, types: [], allowJs: false };
+  const compilerOptions = repoCompilerOptions(cwd);
 
   const host = ts.createCompilerHost(compilerOptions);
   const readFile = host.readFile.bind(host);
@@ -87,19 +127,31 @@ export function findUltragoalStatusWriters(options: FindStatusWritersOptions): S
       writers.push({ file, line, fn: enclosingFunctionName(name) });
     };
     const visit = (node: ts.Node): void => {
-      if (ts.isBinaryExpression(node)
-        && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
-        && ts.isPropertyAccessExpression(node.left)
-        && node.left.name.text === 'status'
-        && isUltragoalItem(checker, checker.getTypeAtLocation(node.left.expression))) {
-        record(node.left.name);
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        const access = statusAccess(node.left);
+        if (access && isUltragoalItem(checker, checker.getTypeAtLocation(access.receiver))) record(access.name);
+        if (ts.isObjectLiteralExpression(node.left)) {
+          for (const property of node.left.properties) {
+            const target = ts.isPropertyAssignment(property) ? statusAccess(property.initializer) : undefined;
+            if (target && isUltragoalItem(checker, checker.getTypeAtLocation(target.receiver))) record(target.name);
+          }
+        }
+      }
+      if (ts.isCallExpression(node) && isObjectAssign(node.expression)) {
+        const [target, ...sources] = node.arguments;
+        if (target
+          && isUltragoalItem(checker, checker.getTypeAtLocation(target))
+          && sources.some((source) => checker.getTypeAtLocation(source).getProperty('status') !== undefined)) {
+          record(node);
+        }
       }
       if (ts.isObjectLiteralExpression(node)) {
-        const status = node.properties.find((property): property is ts.PropertyAssignment =>
-          ts.isPropertyAssignment(property) && propertyNameText(property.name) === 'status');
+        const status = statusProperty(node);
         if (status) {
           const contextual = checker.getContextualType(node) ?? checker.getTypeAtLocation(node);
-          if (isUltragoalItem(checker, contextual)) record(status.name);
+          const spreadsItem = node.properties.some((property) =>
+            ts.isSpreadAssignment(property) && isUltragoalItem(checker, checker.getTypeAtLocation(property.expression)));
+          if (isUltragoalItem(checker, contextual) || spreadsItem) record(status.name);
         }
       }
       ts.forEachChild(node, visit);
