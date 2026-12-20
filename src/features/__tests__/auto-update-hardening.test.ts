@@ -208,7 +208,9 @@ describe("auto-update hardening", () => {
         "/d",
         "/s",
         "/c",
-        '"C:\\Program Files\\nodejs\\omc.cmd" update-reconcile',
+        // cmd /s strips the first and the last quote of the whole line, so the
+        // whole line must be wrapped in one more pair of quotes.
+        '""C:\\Program Files\\nodejs\\omc.cmd" update-reconcile"',
       ]);
       expect(options).not.toHaveProperty("shell");
     });
