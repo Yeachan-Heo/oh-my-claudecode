@@ -90,8 +90,14 @@ describe('panel quota wait: state transitions and their effects', () => {
     await runPanelQuotaPass(state, w.deps, ON);
     w.clock.now = BASE_MS + 2 * H;
     const persist = w.deps.persist;
+    let failedOnce = false;
     w.deps.persist = (saved) => {
-      if (saved.panes[KEY_A]?.state === 'resumed') throw new Error('disk full');
+      // Only the resumed save of the first pane fails: the state object still reads 'resumed' for the first pane
+      // in every later save of the pass, and those saves must work for the second pane's intent.
+      if (!failedOnce && saved.panes[KEY_A]?.state === 'resumed') {
+        failedOnce = true;
+        throw new Error('disk full');
+      }
       persist?.(saved);
     };
     await runPanelQuotaPass(state, w.deps, ON);
