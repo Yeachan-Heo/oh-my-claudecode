@@ -9,6 +9,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -211,6 +212,55 @@ describe('standup skill: worktrees and prs', () => {
     expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
   });
 
+  posixIt('--since measures a modified symlink own mtime instead of its old target mtime', () => {
+    const { repo, wtA } = makeWorktreeRepo();
+    const link = join(wtA, 'link');
+    symlinkSync('old-placeholder', link);
+    git(wtA, ['add', 'link']);
+    commitAt(wtA, 'add symlink', Math.floor(Date.now() / 1000) - 7_200);
+    rmSync(link);
+    symlinkSync('old-target.txt', link);
+    const target = join(wtA, 'old-target.txt');
+    writeFileSync(target, 'old\n');
+    const old = new Date(Date.now() - 7_200_000);
+    utimesSync(target, old, old);
+
+    const result = standup(repo, ['worktrees', '--since', '30m', '--json']);
+
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout) as Array<{ branch: string }>;
+    expect(rows.map((row) => row.branch)).toEqual(['feat-a']);
+  });
+
+  posixIt('filters open PRs by --since, sorts newest first, and shows all without a window', () => {
+    const { repo } = makeWorktreeRepo();
+    const bin = join(tempRoot(), 'bin');
+    mkdirSync(bin);
+    const now = Date.now();
+    const prs = [
+      { number: 1, title: 'old', headRefName: 'old', updatedAt: new Date(now - 3 * 3600_000).toISOString(), author: { login: 'x' }, isDraft: false },
+      { number: 2, title: 'recent', headRefName: 'recent', updatedAt: new Date(now - 30 * 60_000).toISOString(), author: { login: 'x' }, isDraft: false },
+      { number: 3, title: 'newest', headRefName: 'newest', updatedAt: new Date(now - 5 * 60_000).toISOString(), author: { login: 'x' }, isDraft: false },
+    ];
+    const fakeGh = join(bin, 'gh');
+    writeFileSync(fakeGh, `#!/bin/sh\ncat <<'EOF'\n${JSON.stringify(prs)}\nEOF\n`);
+    chmodSync(fakeGh, 0o755);
+    const path = `${bin}:${process.env.PATH ?? ''}`;
+    const numbers = (result: RunResult): number[] => (JSON.parse(result.stdout) as Array<{ number: number }>).map((p) => p.number);
+
+    const windowed = standup(repo, ['prs', '--since', '1h', '--json'], {}, path);
+    expect(windowed.status, windowed.stderr).toBe(0);
+    expect(numbers(windowed)).toEqual([3, 2]);
+
+    const unfiltered = standup(repo, ['prs', '--json'], {}, path);
+    expect(unfiltered.status, unfiltered.stderr).toBe(0);
+    expect(numbers(unfiltered)).toEqual([3, 2, 1]);
+
+    const allWindow = standup(repo, ['prs', '--since', 'all', '--json'], {}, path);
+    expect(allWindow.status, allWindow.stderr).toBe(0);
+    expect(numbers(allWindow)).toEqual([3, 2, 1]);
+  });
+
   posixIt('returns open PRs from gh in PATH, and an empty list with a warning without gh', () => {
     const { repo } = makeWorktreeRepo();
     const bin = join(tempRoot(), 'bin');
@@ -312,31 +362,25 @@ describe('standup skill: room protocol', () => {
     expect(existsSync(lock)).toBe(false);
   }, 30_000);
 
-  it('waits for an in-progress stale-lock takeover before acquiring the room lock', async () => {
+  it('reclaims an aged lock with an owner token and keeps every racing post', async () => {
     const { repo } = makeWorktreeRepo();
     openRoom(repo);
     const lock = `${roomPath(repo)}.lock`;
-    const takeover = `${lock}.takeover`;
-    mkdirSync(takeover);
-    const child = spawn(process.execPath, [STANDUP, 'post', '--agent', 'waiting', '--message', 'written after takeover'], {
-      cwd: repo,
-      env: childEnv({}),
-      stdio: 'ignore',
-    });
-    const closed = new Promise<number>((resolve, reject) => {
-      child.on('error', reject);
-      child.on('close', (code) => resolve(code ?? -1));
-    });
-    const early = await Promise.race([
-      closed.then((code) => `exit ${code}`),
-      new Promise<string>((resolve) => setTimeout(() => resolve('running'), 1000)),
-    ]);
-    expect(early).toBe('running');
+    mkdirSync(lock);
+    writeFileSync(join(lock, 'owner-stale'), 'stale');
+    const sixtySecondsAgo = new Date(Date.now() - 60_000);
+    utimesSync(lock, sixtySecondsAgo, sixtySecondsAgo);
+
+    const codes = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => standupAsync(repo, ['post', '--agent', `token-racer-${i}`, '--message', `token racer ${i}`])),
+    );
+
+    expect(codes).toEqual(Array(8).fill(0));
+    const doc = readFileSync(roomPath(repo), 'utf8');
+    expect(doc.match(/^### /gm)).toHaveLength(8);
+    for (let i = 0; i < 8; i++) expect(doc).toContain(`token racer ${i}`);
     expect(existsSync(lock)).toBe(false);
-    rmSync(takeover, { recursive: true, force: true });
-    expect(await closed).toBe(0);
-    expect(readFileSync(roomPath(repo), 'utf8')).toContain('written after takeover');
-  }, 15_000);
+  }, 30_000);
 
   it('reads the transcript in order and filters it with --since and --tail across interleaved agents', () => {
     const { repo } = makeWorktreeRepo();

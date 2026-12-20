@@ -10,9 +10,9 @@
  *     worktree of one repository and outside the working tree; OMC_STANDUP_FILE
  *     overrides it.
  *   - a lock directory is taken over only when its mtime is older than
- *     OMC_STANDUP_LOCK_STALE_MS (default 30000); reclamation and normal acquisition
- *     coordinate through a takeover directory and a per-holder owner token so a
- *     fresh lock is never removed.
+ *     OMC_STANDUP_LOCK_STALE_MS (default 30000); each holder writes a uniquely named
+ *     token file and releases only that token, so stale reclamation never deletes a
+ *     fresh holder.
  *   - prs prints a warning and an empty list when gh is unavailable.
  *   - the watch command is removed; agents are brought in per round instead.
  *   - summation sets status: agreed, and later post, join, agree and summation
@@ -24,8 +24,8 @@
  * 3 room lock held by another writer past the wait time.
  */
 
-import { mkdir, readFile, writeFile, rmdir, rename, stat, unlink } from "node:fs/promises";
-import { statSync } from "node:fs";
+import { mkdir, readdir, readFile, writeFile, rmdir, rename, stat, unlink } from "node:fs/promises";
+import { lstatSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
@@ -144,52 +144,35 @@ function sleep(ms) {
 }
 
 // ---------------------------------------------------------------------- lock
-// mkdir is the atomic primitive. A lock directory holds an owner token so a release or
-// backoff removes only its own lock. A lock older than LOCK_STALE_MS is removed by the
-// one process that holds the takeover directory (see takeOverStaleLock); ordinary
-// acquisition waits for takeovers and verifies ownership after mkdir.
-const LOCK_OWNER = "owner";
+// mkdir is the atomic primitive. Each holder writes a uniquely named token file inside
+// the lock directory and releases only that exact path. A stale reaper removes only the
+// entry names it observed before checking age, so a release or reclamation that races
+// with a replacement lock can never unlink the replacement holder's token.
+const LOCK_OWNER_PREFIX = "owner-";
 
-function lockOwnerPath(lock) {
-  return join(lock, LOCK_OWNER);
+function lockOwnerPath(lock, token) {
+  return join(lock, `${LOCK_OWNER_PREFIX}${token}`);
 }
 
 function newLockToken() {
   return `${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}`;
 }
 
-// Removes the lock directory only when its owner record is ours, so a stale reclamation
-// that already replaced it can never make this process delete another writer's lock.
+// Unlinks only our token path. A delayed release after a stale takeover sees ENOENT and
+// leaves the replacement holder's token untouched.
 async function releaseLock(lock, token) {
   try {
-    if ((await readFile(lockOwnerPath(lock), "utf8")) !== token) return;
-    await unlink(lockOwnerPath(lock));
+    await unlink(lockOwnerPath(lock, token));
   } catch {
     return;
   }
   await rmdir(lock).catch(() => {});
 }
 
-// True while another process is taking a stale lock over. A takeover directory older than
-// the stale threshold belongs to a process that died inside it: clear it and retry.
-async function takeoverInProgress(lock) {
-  const takeover = `${lock}.takeover`;
-  const ageMs = await ageOf(takeover);
-  if (ageMs === null) return false;
-  if (ageMs < LOCK_STALE_MS) return true;
-  await rmdir(takeover).catch(() => {});
-  return (await ageOf(takeover)) !== null;
-}
-
 async function acquireLock(lock) {
   const deadline = Date.now() + LOCK_WAIT_MS;
   const token = newLockToken();
   for (;;) {
-    if (await takeoverInProgress(lock)) {
-      if (Date.now() >= deadline) return null;
-      await sleep(LOCK_RETRY_MS);
-      continue;
-    }
     let created = false;
     try {
       await mkdir(lock);
@@ -199,28 +182,14 @@ async function acquireLock(lock) {
     }
     if (created) {
       try {
-        await writeFile(lockOwnerPath(lock), token, { flag: "wx" });
+        await writeFile(lockOwnerPath(lock, token), "", { flag: "wx" });
+        return token;
       } catch {
+        // A delayed stale reaper may remove this still-empty directory before we write our token.
         if (Date.now() >= deadline) return null;
         await sleep(LOCK_RETRY_MS);
         continue;
       }
-      // The takeover check before mkdir is not atomic with it: a reaper may start in between
-      // and reclaim this lock. Wait for it and confirm we still own the directory before entering.
-      if (await takeoverInProgress(lock)) {
-        await releaseLock(lock, token);
-        if (Date.now() >= deadline) return null;
-        await sleep(LOCK_RETRY_MS);
-        continue;
-      }
-      const owner = await readFile(lockOwnerPath(lock), "utf8").catch(() => null);
-      if (owner !== token) {
-        await releaseLock(lock, token);
-        if (Date.now() >= deadline) return null;
-        await sleep(LOCK_RETRY_MS);
-        continue;
-      }
-      return token;
     }
     if (!(await takeOverStaleLock(lock))) {
       if (Date.now() >= deadline) return null;
@@ -238,36 +207,27 @@ async function ageOf(path) {
   }
 }
 
-// Returns true when the lock vanished or was removed, so acquisition may retry at once. Returns false when the lock is fresh,
-// or another process is taking a stale lock over, and must be waited for.
-// The takeover runs under a second directory, `<lock>.takeover`, which only one process can create at a time. The holder of
-// it checks the lock's age itself and removes the lock only while it is still stale, and ordinary acquisition backs off
-// while a takeover exists, so a fresh lock is never removed and two processes never take the same stale lock.
+// Returns true when the lock vanished or was removed, so acquisition may retry at once. Returns false when the lock is fresh
+// and must be waited for. Reads entries before checking age: if the lock is replaced in between, the old entry names cannot
+// match the replacement holder's token, and the replacement directory's fresh mtime keeps it intact.
 async function takeOverStaleLock(lock) {
-  const takeover = `${lock}.takeover`;
+  let entries;
   try {
-    await mkdir(takeover);
+    entries = await readdir(lock);
   } catch (err) {
-    if (err.code !== "EEXIST") throw err;
-    // A takeover older than the stale threshold belongs to a process that died inside it: clear it and try again.
-    const takeoverAge = await ageOf(takeover);
-    if (takeoverAge !== null && takeoverAge >= LOCK_STALE_MS) await rmdir(takeover).catch(() => {});
-    return false;
+    if (err.code === "ENOENT") return true;
+    throw err;
   }
+  const ageMs = await ageOf(lock);
+  if (ageMs === null) return true;
+  if (ageMs < LOCK_STALE_MS) return false;
   try {
-    const ageMs = await ageOf(lock);
-    if (ageMs === null) return true;
-    if (ageMs < LOCK_STALE_MS) return false;
-    await unlink(lockOwnerPath(lock)).catch((err) => {
-      if (err.code !== "ENOENT") throw err;
-    });
+    for (const entry of entries) await unlink(join(lock, entry));
     await rmdir(lock);
     return true;
   } catch (err) {
-    // Gone meanwhile: retry at once. Refused because a live writer added files meanwhile: wait.
+    // Gone meanwhile: retry at once. A live acquirer added a fresh token meanwhile: wait.
     return err.code === "ENOENT";
-  } finally {
-    await rmdir(takeover).catch(() => {});
   }
 }
 
@@ -448,7 +408,8 @@ function worktreeActivityMs(path) {
     if (xy.includes("R") || xy.includes("C")) i++;
     const full = join(path, p);
     try {
-      const mt = statSync(full).mtimeMs;
+      // lstat measures a modified symlink itself instead of the target it points at.
+      const mt = lstatSync(full).mtimeMs;
       if (mt > last) last = mt;
     } catch {
       try {
