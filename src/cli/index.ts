@@ -92,6 +92,7 @@ import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
+import { channelCommand } from './commands/channel.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -1932,6 +1933,7 @@ program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
+program.addCommand(channelCommand());
 
 /**
  * Returns the fully-configured commander program.

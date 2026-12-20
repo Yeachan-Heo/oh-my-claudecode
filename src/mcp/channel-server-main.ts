@@ -2,14 +2,37 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { channelInboxDir } from '../features/ai-comments/channel-inbox.js';
 import { getGitTopLevel, getOmcRoot } from '../lib/worktree-paths.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
-import { createChannelServer, runChannelServer } from './channel-server.js';
+import { parseAllowedSenders } from './channel-gate.js';
+import { type ChannelRuntime, planChannelSources, sourceInstructions, startChannelSources } from './channel-runtime.js';
+import { parseChannelSourceList, registerChannelSource } from './channel-sources.js';
+import { createChannelServer, pollChannelInbox, runChannelServer } from './channel-server.js';
 
 hardenWindowsExeSearch();
 
+// The inbox is the file queue that `omc watch comments --sink channel` writes. It runs only when listed in OMC_CHANNEL_SOURCES.
+registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
+
 async function main(): Promise<void> {
-  const server = createChannelServer();
-  const inbox = channelInboxDir(getOmcRoot(getGitTopLevel() ?? process.cwd()));
-  await runChannelServer({ server, transport: new StdioServerTransport(), inboxDir: inbox });
+  const plan = planChannelSources(parseChannelSourceList(process.env.OMC_CHANNEL_SOURCES), {
+    omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()),
+  });
+  for (const name of plan.unknown) {
+    console.error(`[omc-channel] unknown channel source: ${name}`);
+  }
+
+  const server = createChannelServer(sourceInstructions(plan));
+  let runtime: ChannelRuntime | undefined;
+  await runChannelServer({
+    server,
+    transport: new StdioServerTransport(),
+    // The sources start once the server is connected: their events are sent as they come.
+    onConnected: () => {
+      runtime = startChannelSources(server, plan, {
+        allowedSenders: parseAllowedSenders(process.env.OMC_CHANNEL_ALLOWED_SENDERS),
+      });
+    },
+    onShutdown: () => runtime?.close(),
+  });
   process.exit(0);
 }
 
