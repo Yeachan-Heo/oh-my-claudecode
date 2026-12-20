@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -253,6 +253,41 @@ describe("review records written by SubagentStop", () => {
     const record = readReviewRecords(subdir).find((entry) => entry.agent_id === "ag-subdir-review");
     expect(record).toMatchObject({ valid: true, invalidReason: null });
     expect(readReviewRecords(repo).some((entry) => entry.agent_id === "ag-subdir-review")).toBe(true);
+  });
+
+  it("reads legacy subdirectory tracking state when stopping a resumed reviewer", () => {
+    const subdir = join(repo, "packages", "app");
+    mkdirSync(subdir, { recursive: true });
+    processSubagentStart({
+      session_id: SESSION,
+      transcript_path: "",
+      cwd: subdir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStart",
+      agent_id: "ag-legacy-resume",
+      agent_type: ARCHITECT,
+      prompt: "review the change",
+    });
+    flushPendingWrites();
+    const rootTracking = join(repo, ".omc", "state", "sessions", SESSION, "subagent-tracking-state.json");
+    const legacyTracking = join(subdir, ".omc", "state", "sessions", SESSION, "subagent-tracking-state.json");
+    mkdirSync(join(subdir, ".omc", "state", "sessions", SESSION), { recursive: true });
+    writeFileSync(legacyTracking, readFileSync(rootTracking, "utf8"));
+    rmSync(rootTracking, { force: true });
+
+    processSubagentStop({
+      session_id: SESSION,
+      transcript_path: "",
+      cwd: subdir,
+      permission_mode: "default",
+      hook_event_name: "SubagentStop",
+      agent_id: "ag-legacy-resume",
+      agent_type: ARCHITECT,
+      last_assistant_message: ARCHITECT_BLOCK,
+    });
+
+    const record = readReviewRecords(repo).find((entry) => entry.agent_id === "ag-legacy-resume");
+    expect(record).toMatchObject({ valid: true, invalidReason: null });
   });
 
   it("takes the agent type from the tracked state when the stop carries none", () => {

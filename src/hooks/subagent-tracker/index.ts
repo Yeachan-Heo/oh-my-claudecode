@@ -23,7 +23,7 @@ import {
   unlinkSync,
   readdirSync,
 } from "fs";
-import { dirname, join } from "path";
+import { dirname, join, resolve } from "path";
 import { findWorkspaceRoot, getGitTopLevel, getOmcRoot, getWorktreeRoot, isSensitiveStateLocation, resolveSessionStatePaths } from '../../lib/worktree-paths.js';
 import { resolveSessionId } from '../../lib/session-id.js';
 import { withFileLockSync, lockPathFor } from '../../lib/file-lock.js';
@@ -285,8 +285,17 @@ function resolveWritePath(directory: string, sessionId?: string): string {
  * optional session ID (probes session-scoped first, then legacy fallback).
  */
 function resolveReadPath(directory: string, sessionId?: string): string {
-  const paths = resolveSessionStatePaths(STATE_NAME, sessionId, resolveStateDirectory(directory));
-  return paths.effectiveRead as string;
+  const normalized = resolveStateDirectory(directory);
+  const paths = resolveSessionStatePaths(STATE_NAME, sessionId, normalized);
+  const primary = paths.effectiveRead as string;
+  if (existsSync(primary)) return primary;
+  const rawDirectory = resolve(directory);
+  if (rawDirectory !== normalized) {
+    const legacy = resolveSessionStatePaths(STATE_NAME, sessionId, rawDirectory);
+    const legacyPath = legacy.effectiveRead as string;
+    if (existsSync(legacyPath)) return legacyPath;
+  }
+  return primary;
 }
 
 /**
@@ -412,8 +421,17 @@ export function readDiskState(directory: string, sessionId?: string): SubagentTr
     // Legacy fallback would leak agents/counters from the pre-session file into a
     // fresh session on its first read — see executeFlush which calls this before
     // merging a delta into disk state.
-    const paths = resolveSessionStatePaths(STATE_NAME, sessionId, resolveStateDirectory(directory));
-    return readFile(paths.sessionScoped) ?? empty();
+    const normalized = resolveStateDirectory(directory);
+    const paths = resolveSessionStatePaths(STATE_NAME, sessionId, normalized);
+    const direct = readFile(paths.sessionScoped);
+    if (direct) return direct;
+    const rawDirectory = resolve(directory);
+    if (rawDirectory !== normalized) {
+      const legacyPaths = resolveSessionStatePaths(STATE_NAME, sessionId, rawDirectory);
+      const legacy = readFile(legacyPaths.sessionScoped);
+      if (legacy) return legacy;
+    }
+    return empty();
   }
 
   // Legacy read: try the legacy path first
@@ -576,7 +594,7 @@ export function writeTrackingState(
   sessionId?: string,
 ): void {
   const writePath = resolveWritePath(directory, sessionId);
-  const normalizedDir = resolveStateDirectory(directory); // normalize separators
+  const normalizedDir = join(directory); // keep the original cwd for legacy read/migration fallback
   const existing = pendingWrites.get(writePath);
   if (existing) {
     clearTimeout(existing.timeout);
@@ -732,7 +750,7 @@ export function getStaleAgents(state: SubagentTrackingState): SubagentInfo[] {
 export function processSubagentStart(input: SubagentStartInput): HookOutput {
   const sessionId = resolveSessionId({ context: 'hook', hookPayload: input });
   const directory = resolveStateDirectory(input.cwd);
-  const writePath = resolveWritePath(directory, sessionId);
+  const writePath = resolveWritePath(input.cwd, sessionId);
   ensureParentDir(writePath);
   const lockPath = lockPathFor(writePath);
   // The tree a reviewer starts on: the stop compares it with the tree it ends on. Read outside the lock.
@@ -742,8 +760,8 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
 
   try {
     return withFileLockSync(lockPath, () => {
-      const state = readTrackingState(directory, sessionId);
-      const parentMode = detectParentMode(directory);
+      const state = readTrackingState(input.cwd, sessionId);
+      const parentMode = detectParentMode(input.cwd);
       const startedAt = new Date().toISOString();
       const taskDescription = input.prompt?.substring(0, 200); // Truncate for storage
       // Agent-tool name/description (may be absent for legacy hook payloads).
@@ -802,7 +820,7 @@ export function processSubagentStart(input: SubagentStartInput): HookOutput {
       }
 
       // Write updated state (debounced; outside lock scope intentionally — flush is fine)
-      writeTrackingState(directory, state, sessionId);
+      writeTrackingState(input.cwd, state, sessionId);
 
       if (!isDuplicateRunningStart) {
         // Record to session replay JSONL for /trace
@@ -1047,7 +1065,7 @@ export function processSubagentStop(
   const preLockDeadline = now() + SUBAGENT_STOP_PRE_LOCK_BUDGET_MS;
   const sessionId = resolveSessionId({ context: 'hook', hookPayload: input });
   const directory = resolveStateDirectory(input.cwd);
-  const writePath = resolveWritePath(directory, sessionId);
+  const writePath = resolveWritePath(input.cwd, sessionId);
   ensureParentDir(writePath);
   const lockPath = lockPathFor(writePath);
 
@@ -1088,7 +1106,7 @@ export function processSubagentStop(
 
   try {
     return withFileLockSync(lockPath, () => {
-      const state = readTrackingState(directory, sessionId);
+      const state = readTrackingState(input.cwd, sessionId);
 
       // B2 (#3663): lifecycle success derives consistently from the abnormal
       // classification — never from the unreliable SDK `success` field (which
@@ -1132,7 +1150,7 @@ export function processSubagentStop(
         });
         if (verdict.decision === "remind") {
           gated.stop_gate_attempts = attempts + 1;
-          writeTrackingStateLocked(directory, state, sessionId);
+          writeTrackingStateLocked(input.cwd, state, sessionId);
           return { continue: true, decision: "block", reason: verdict.reason };
         }
         // The stop completes with jobs still running (the reminder limit, or a role the gate does not hold):
@@ -1178,7 +1196,7 @@ export function processSubagentStop(
           agent_id: input.agent_id,
           agent_type: input.agent_type || UNTRACKED_NATIVE_FORK_AGENT_TYPE,
           started_at: nowIso,
-          parent_mode: detectParentMode(directory),
+          parent_mode: detectParentMode(input.cwd),
           status: succeeded ? "completed" : "failed",
           completed_at: nowIso,
           output_summary: input.output ? input.output.substring(0, 500) : undefined,
@@ -1260,7 +1278,7 @@ export function processSubagentStop(
       // writeTrackingStateLocked does the identical disk re-read + merge +
       // atomic write under the lock this frame already holds, so the state is
       // durable and merged with no reacquisition and no fallback path.
-      writeTrackingStateLocked(directory, state, sessionId);
+      writeTrackingStateLocked(input.cwd, state, sessionId);
 
       // Review record for the strict final gate, written after the durable state and only for a stop that
       // was not held back. A record without a tree binding is kept and marked invalid.

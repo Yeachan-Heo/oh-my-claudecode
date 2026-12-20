@@ -680,7 +680,7 @@ function mutatePrd<T>(directory: string, sessionId: string | undefined, mutate: 
   const prdPath = sessionId ? getSessionPrdPath(directory, sessionId) : findPrdPath(directory);
   if (!prdPath) return undefined;
   const result = withStateFileMutationLock(prdPath, () => {
-    const sourcePath = existsSync(prdPath) ? prdPath : findPrdPath(directory);
+    const sourcePath = existsSync(prdPath) ? prdPath : findPrdPath(directory, sessionId);
     const prd = sourcePath ? readPrdFromPath(sourcePath).prd : undefined;
     if (!prd) return undefined;
     const value = mutate(prd);

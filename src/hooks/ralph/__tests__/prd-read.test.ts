@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ensurePrdForStartup, findPrdPath, getPrdPath, getSessionPrdPath, readPrd, readPrdFromPath } from '../prd.js';
+import { ensurePrdForStartup, findPrdPath, getPrdPath, getSessionPrdPath, markStoryComplete, readPrd, readPrdFromPath } from '../prd.js';
 
 const PRD = {
   project: 'demo',
@@ -72,6 +72,24 @@ describe('legacy subdirectory PRD locations', () => {
       expect(startup).toMatchObject({ ok: true, created: false });
       expect(startup.prd?.userStories[0]?.title).toBe('story one');
       expect(startup.path).toBe(join(repo, '.omc', 'state', 'sessions', 'sess', 'prd.json'));
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates legacy session PRD mutations to the normalized session path', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'omc-prd-legacy-mutate-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+      const subdir = join(repo, 'packages', 'app');
+      const legacySessionDir = join(subdir, '.omc', 'state', 'sessions', 'legacy-sess');
+      mkdirSync(legacySessionDir, { recursive: true });
+      writeFileSync(join(legacySessionDir, 'prd.json'), JSON.stringify(PRD));
+
+      expect(markStoryComplete(subdir, 'S1', 'done', 'legacy-sess')).toBe(true);
+      const migrated = readPrd(subdir, 'legacy-sess');
+      expect(migrated?.userStories[0]).toMatchObject({ passes: true, notes: 'done' });
+      expect(existsSync(join(repo, '.omc', 'state', 'sessions', 'legacy-sess', 'prd.json'))).toBe(true);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
