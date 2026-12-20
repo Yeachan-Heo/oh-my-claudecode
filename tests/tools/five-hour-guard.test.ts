@@ -3421,6 +3421,28 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('retains a sourced-file candidate after a command-wrapped assignment builtin', () => {
+    const f = fixture('command-export-source-stream-recovery');
+    const command = 'echo 12:30; command export SCRIPT=audit.sh; PATH=. . "$SCRIPT"';
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.sh")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.sh") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('recovers a cwd-relative script after an earlier stream refusal through an expanded wrapper -C directory', () => {
     const f = fixture('stream-param-wrapper-c-recovery');
     const hooks = join(f.dir, 'hooks');
@@ -3450,6 +3472,29 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
+  });
+
+  it('recovers a nested cwd candidate after a generic Windows /tmp interruption', () => {
+    const f = fixture('generic-nested-cwd-recovery');
+    const command = 'echo /tmp; C:/Git/bash.exe -c "cd C:/hooks && C:/Python/python.exe ./audit.py"';
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'real_isdir = os.path.isdir',
+      'os.path.isdir = lambda p: ntpath.normcase(ntpath.normpath(p)) == ntpath.normcase(ntpath.normpath("C:/hooks")) or real_isdir(p)',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
   });
 
   it('recovers a cwd-relative script through a wrapper -C after an inline assignment inside a nested command', () => {

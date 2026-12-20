@@ -1563,8 +1563,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             for word in words:
                 moves.extend(nested_cwd_moves(word, depth + 1, current))
             plain_words = [w for w in words if not is_operator(w)]
-            if plain_words and plain_words[0] in ASSIGNMENT_BUILTINS:
-                assignment_words = plain_words[1:]
+            if run is not None and words[run] in ASSIGNMENT_BUILTINS:
+                assignment_words = [w for w in words[run + 1:] if not is_operator(w)]
             elif plain_words and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in plain_words):
                 assignment_words = plain_words
             else:
@@ -1663,6 +1663,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     for spelled in dict.fromkeys([directory, os.path.normpath(directory)]):   # (as written, and with its `..` cut lexically: bash does that for a cd, the system does not)
                         if spelled not in named and os.path.isdir(spelled):
                             named.append(spelled)
+    for dirs in moved_dirs:
+        for directory in dirs:
+            if directory not in named:
+                named.append(directory)
     for k, (words, here, shell) in enumerate(zip(simple, moved_at, entered)):
         run = command_word(words)
         prog = run   # the word that runs, but the argument of `-C DIR` of a wrapper (`env -C DIR PATH=x prog`) is no program: the program is the word after it that is no assignment
@@ -1883,8 +1887,9 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
                     hits.extend(source_candidates(token, depth + 1, current))
             plain_words = [w for w in words if not is_operator(w)]
-            if plain_words and plain_words[0] in ASSIGNMENT_BUILTINS:
-                assignment_words = plain_words[1:]
+            run = command_word(words)
+            if run is not None and words[run] in ASSIGNMENT_BUILTINS:
+                assignment_words = [w for w in words[run + 1:] if not is_operator(w)]
             elif plain_words and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in plain_words):
                 assignment_words = plain_words
             else:
