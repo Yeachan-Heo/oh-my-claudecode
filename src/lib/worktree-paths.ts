@@ -1354,9 +1354,10 @@ export function getOmcRoot(
 /**
  * Project-local `.omc` directory of `dir`, exactly `<dir>/.omc`.
  *
- * For data that belongs to the project directory itself, such as the debug adapter file the user
- * writes into the project. Unlike getOmcRoot(), it never follows OMC_STATE_DIR, never climbs to a
- * git toplevel or workspace marker, and never falls back to the home directory for a non-git project.
+ * For data that belongs to the project directory itself, such as cron scripts
+ * the user writes into the project. Unlike getOmcRoot(), it never follows
+ * OMC_STATE_DIR, never climbs to a git toplevel or workspace marker, and never
+ * falls back to the home directory for a non-git project.
  */
 export function getProjectOmcDir(dir: string): string {
   return join(dir, OmcPaths.ROOT);
