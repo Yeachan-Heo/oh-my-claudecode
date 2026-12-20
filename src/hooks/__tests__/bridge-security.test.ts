@@ -543,6 +543,16 @@ describe('Input Normalization Security', () => {
     expect((camel as Record<string, unknown>).hookEventName).toBe('PreToolUse');
   });
 
+  it('does not add a hookEventName key when the raw input has none', () => {
+    for (const hookType of ['pre-tool-use', 'session-end']) {
+      const snake = normalizeHookInput({ session_id: 'test', cwd: '/tmp', tool_name: 'Bash' }, hookType);
+      expect(Object.keys(snake)).not.toContain('hookEventName');
+
+      const camel = normalizeHookInput({ sessionId: 'test', directory: '/tmp', toolName: 'Bash' }, hookType);
+      expect(Object.keys(camel)).not.toContain('hookEventName');
+    }
+  });
+
   it('should not throw when transcript_path is a non-string inside a worktree cwd', () => {
     const raw = {
       session_id: 's1',
