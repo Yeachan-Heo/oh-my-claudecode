@@ -8,7 +8,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { atomicWriteFileSync } from "../../lib/atomic-write.js";
 import {
@@ -276,7 +276,14 @@ export function prepareGraphTarget(options: PrepareGraphTargetOptions): Resolved
     );
   }
 
-  if (gitOutput(repoDir, ["status", "--porcelain", "--untracked-files=normal"]).trim() !== "") {
+  // The run directories of this repo's own runs (default .omc/graph-runs) are runtime state, not user changes.
+  // A runs root outside the repo, or the repo root itself, is not excluded, so the check stays as strict as before.
+  const runsRelative = relative(repoDir, runsRoot);
+  const excludeRuns =
+    runsRelative !== "" && runsRelative !== ".." && !runsRelative.startsWith(`..${sep}`) && !isAbsolute(runsRelative);
+  const statusArgs = ["status", "--porcelain", "--untracked-files=normal"];
+  if (excludeRuns) statusArgs.push("--", `:(exclude,literal)${runsRelative}`);
+  if (gitOutput(repoDir, statusArgs).trim() !== "") {
     throw new GraphTargetError("working tree has uncommitted changes: commit them or use the local target");
   }
   if (stored !== undefined) {
