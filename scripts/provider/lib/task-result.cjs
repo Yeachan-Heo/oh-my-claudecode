@@ -80,11 +80,21 @@ const readStarttime = (pid) => {
   } catch { return null; }
 };
 
-// A live start: the pid exists and, when the recorded start time is not null, the start time from /proc
-// matches (protection against pid reuse); with a null start time a live pid is enough.
+// The state letter of a process from /proc/<pid>/stat ('Z' is a zombie), null when unreadable.
+const procState = (pid) => {
+  try {
+    const t = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return t.slice(t.lastIndexOf(')') + 2).charAt(0);
+  } catch { return null; }
+};
+
+// A live start: the pid exists (EPERM too: the process belongs to another user), it is not a zombie (an exited
+// _start that nobody reaped never launches the team), and when the recorded start time is not null, the start time
+// from /proc matches (protection against pid reuse); with a null start time a live pid is enough.
 const isStartAliveDefault = (pid, starttime) => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); } catch { return false; }
+  try { process.kill(pid, 0); } catch (e) { if (!(e && e.code === 'EPERM')) return false; }
+  if (procState(pid) === 'Z') return false;
   if (starttime == null) return true;
   return readStarttime(pid) === starttime;
 };
@@ -107,6 +117,9 @@ const ANNOUNCEMENT_PATTERNS = [
   /\bi(?:'ll|\s+will)\s+(?:do|proceed|fix|add)\b[^.\n]*\b(?:in\s+a\s+moment|right\s+away|shortly)\b/i,
   /\bi\s+(?:just\s+)?still\s+(?:need\s+to|have\s+to|must|will\s+(?:fix|do|add))\b/i,
 ];
+
+// The last non-empty line of a result (the end of the worker's message); '' for an empty result.
+const lastLine = (text) => text.split('\n').map((line) => line.trim()).filter(Boolean).pop() ?? '';
 
 // Heuristic for an announcement or a permission question; returns a description of the match or null.
 function matchedPattern(text) {
@@ -226,8 +239,10 @@ function evaluateCompleted(evaluation, task, facts, warnings) {
   validateValues(fields, errors);
   evaluation.errors.push(...errors);
   // The announcement heuristic runs on the whole result, also when the document is invalid (the status is
-  // unknown anyway; the entry refines the cause).
+  // unknown anyway; the entry refines the cause). A valid document is judged on its last line only: the end of the
+  // worker's message, not a promise inside a finished summary.
   const pattern = matchedPattern(result);
+  const tailPattern = matchedPattern(lastLine(result));
   if (errors.length > 0) {
     evaluation.status = vocab.STATUSES.UNKNOWN; // an invalid document goes to review
     evaluation.handoff = true;
@@ -261,9 +276,9 @@ function evaluateCompleted(evaluation, task, facts, warnings) {
     evaluation.errors.push('success_without_changes: Status success with no changes and no execution (journal warning or files_changed 0)');
   }
   // An announcement instead of execution or a permission question is an unfinished task, not success.
-  if (pattern && evaluation.status === vocab.STATUSES.SUCCESS) {
+  if (tailPattern && evaluation.status === vocab.STATUSES.SUCCESS) {
     evaluation.status = vocab.STATUSES.UNKNOWN;
-    evaluation.errors.push(`the result ends with a promise or a question: ${pattern}`);
+    evaluation.errors.push(`the result ends with a promise or a question: ${tailPattern}`);
   }
 
   // Cause from the failure-class map (facts.class from the journal) when the payload gave none and the result is not success.
