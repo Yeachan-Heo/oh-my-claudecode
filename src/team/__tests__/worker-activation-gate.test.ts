@@ -340,17 +340,17 @@ describe('worker recovery activation gate', () => {
       `fs.writeFileSync(${JSON.stringify(childPidPath)},String(child.pid))`,
     ].join(';');
 
-    await runWorkerActivationGate({
+    const result = await runWorkerActivationGate({
       recoveryId: 'recovery-contained-child', workerName: 'worker-1', replacementGeneration: 12, paneAttemptId: 'attempt-contained-child',
       readyPath, activatePath, runPath, providerArgv: [process.execPath, '-e', script],
       launchAttempt, cwd, timeoutMs: 1_000, pollIntervalMs: 5,
     });
     const childPid = Number(readFileSync(childPidPath, 'utf8'));
     try {
-      // Only the provider process group is reachable from the gate under containment, so the
-      // background child survives the gate and no cleanup proof may be published for it.
-      expect(isProcessAlive(childPid)).toBe(true);
-      expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8')).cleanup_verified).not.toBe(true);
+      // Under containment the gate can only signal launch.sh by pid, so it must report unverified cleanup
+      // and publish cleanup_verified false with the matching terminal outcome.
+      expect(result.outcome).toBe('provider_cleanup_unverified');
+      expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8'))).toMatchObject({ outcome: 'cleanup_unverified', cleanup_verified: false });
     } finally {
       try { process.kill(childPid, 'SIGKILL'); } catch { /* already gone */ }
     }
