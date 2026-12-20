@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { writePage } from '../hooks/wiki/storage.js';
+import { serializePage } from '../hooks/wiki/storage.js';
 
 // Every command in hooks/hooks.json is run twice in fresh, hermetic sandboxes:
 // once through scripts/run.cjs (as Claude Code invokes it) and once with node
@@ -83,9 +83,10 @@ const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
       structure: { isMonorepo: false, workspaces: [], mainDirectories: ['src'], gitBranches: null },
       customNotes: [], directoryMap: {}, hotPaths: [], userDirectives: [],
     })),
-  // One approved wiki page about the deploy day, for the recall hook.
-  'wiki-deploy': (_home, proj) => {
-    writePage(proj, {
+  // One approved wiki page about the deploy day, for the recall hook. It is written to the sandbox's own .omc/wiki:
+  // writePage called from the test process stored the page where the sandboxed scripts never read it.
+  'wiki-deploy': (_home, proj) =>
+    write(join(proj, '.omc', 'wiki', 'deploy.md'), serializePage({
       filename: 'deploy.md',
       content: 'Deploy notes.',
       frontmatter: {
@@ -93,8 +94,7 @@ const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
         sources: [], links: [], category: 'decision', confidence: 'high', schemaVersion: 1,
         recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00',
       },
-    });
-  },
+    })),
   // The project memory of project-memory, with one high-priority directive for the top-of-mind block.
   'project-directive': (home, proj) => {
     SEEDS['project-memory'](home, proj);
