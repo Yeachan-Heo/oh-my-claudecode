@@ -9,7 +9,7 @@ import { randomBytes } from "crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
 import { listCheckpoints } from "../checkpoint/index.js";
-import { checkRollbackPacketData, type PacketFinding } from "./check.js";
+import { checkRollbackPacketData, type PacketFinding, type PublicTextOptions, TEXT_FINDING_CODES } from "./check.js";
 import {
   CHECKPOINT_REF_PREFIX,
   ROLLBACK_PACKET_SCHEMA_VERSION,
@@ -138,7 +138,7 @@ const VALIDATION_STEP: PlanStep = {
  * from `omc checkpoint list`, and an unknown commit. A packet without a commit is written with a warning that names
  * the link command.
  */
-export function createRollbackPacket(cwd: string, input: CreatePacketInput): CreatePacketResult {
+export function createRollbackPacket(cwd: string, input: CreatePacketInput, publicText?: PublicTextOptions): CreatePacketResult {
   const goalId = input.goalId.trim();
   if (goalId === "") throw new RollbackPacketError("goal id must not be empty");
   if (input.summary.trim() === "") throw new RollbackPacketError("summary must not be empty");
@@ -217,6 +217,13 @@ export function createRollbackPacket(cwd: string, input: CreatePacketInput): Cre
   };
   rollbackPacketSchema.parse(packet);
 
+  // The text is checked before anything is written. A refused packet names the finding codes only, never the matched text.
+  const textCodes = [...new Set(checkRollbackPacketData(packet, { goalLinked: false, publicText }).map((finding) => finding.code))]
+    .filter((code) => TEXT_FINDING_CODES.has(code));
+  if (textCodes.length > 0) {
+    throw new RollbackPacketError(`packet text holds private-looking content (${textCodes.join(", ")}); nothing is written`);
+  }
+
   const warnings: string[] = [];
   if (commitRefs.length === 0) {
     warnings.push(`packet links no commit; once the commit exists run: omc rollback-packet link --commit <sha> --goal-id ${goalId}`);
@@ -232,10 +239,16 @@ export function createRollbackPacket(cwd: string, input: CreatePacketInput): Cre
 function readLinkage(cwd: string): LinkRow[] {
   const file = join(packetsDir(cwd), LINKAGE_FILE);
   if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as LinkRow);
+  const rows: LinkRow[] = [];
+  readFileSync(file, "utf8").split("\n").forEach((line, index) => {
+    if (line.trim() === "") return;
+    try {
+      rows.push(JSON.parse(line) as LinkRow);
+    } catch {
+      throw new RollbackPacketError(`${LINKAGE_FILE} line ${index + 1} is not valid JSON`);
+    }
+  });
+  return rows;
 }
 
 /** Records that a commit compensates, supersedes or validates a goal (appends to `linkage.jsonl`). */
@@ -266,7 +279,7 @@ function packetFile(cwd: string, ref: string): string {
 }
 
 /** Checks a packet by path or packet id. An empty array means the packet passes. */
-export function checkRollbackPacket(cwd: string, ref: string): PacketFinding[] {
+export function checkRollbackPacket(cwd: string, ref: string, publicText?: PublicTextOptions): PacketFinding[] {
   const file = packetFile(cwd, ref);
   if (!existsSync(file)) throw new RollbackPacketError(`no packet file ${ref}`);
   let raw: unknown;
@@ -277,5 +290,5 @@ export function checkRollbackPacket(cwd: string, ref: string): PacketFinding[] {
   }
   const goalId = typeof raw === "object" && raw !== null ? (raw as { goal_id?: unknown }).goal_id : undefined;
   const goalLinked = typeof goalId === "string" && readLinkage(cwd).some((row) => row.goal_id === goalId);
-  return checkRollbackPacketData(raw, { goalLinked });
+  return checkRollbackPacketData(raw, { goalLinked, publicText });
 }

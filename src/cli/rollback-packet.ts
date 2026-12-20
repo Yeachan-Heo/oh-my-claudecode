@@ -6,7 +6,11 @@
 
 import { Command } from "commander";
 import chalk from "chalk";
+import { join } from "path";
+import { readPublicBoundarySettings } from "../../scripts/lib/public-boundary.mjs";
 import { TRIGGER_KINDS } from "../features/rollback-packet/schema.js";
+import type { PublicTextOptions } from "../features/rollback-packet/check.js";
+import { getClaudeConfigDir } from "../utils/config-dir.js";
 import {
   checkRollbackPacket,
   createRollbackPacket,
@@ -19,6 +23,12 @@ import {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The organization markers and allowed URLs of the public boundary configuration (the user config only). */
+function publicTextSettings(): PublicTextOptions {
+  const settings = readPublicBoundarySettings(join(getClaudeConfigDir(), ".omc-config.json"));
+  return { orgMarkers: settings.orgMarkers, allowedUrls: settings.allowPrivateDocUrls };
 }
 
 function fail(error: unknown): void {
@@ -56,7 +66,7 @@ export function rollbackPacketCommand(): Command {
           commit: options.commit,
           kind: options.kind,
           checkpoint: options.checkpoint,
-        });
+        }, publicTextSettings());
         console.log(`Packet ${chalk.bold(packet.packet_id)} written to ${file}.`);
         for (const warning of warnings) console.log(chalk.yellow(`Warning: ${warning}`));
       } catch (error) {
@@ -69,7 +79,7 @@ export function rollbackPacketCommand(): Command {
     .description("Check a packet by packet id or path; exits 1 with one line per finding")
     .action((packet: string) => {
       try {
-        const findings = checkRollbackPacket(process.cwd(), packet);
+        const findings = checkRollbackPacket(process.cwd(), packet, publicTextSettings());
         if (findings.length === 0) {
           console.log(`ok ${packet}`);
           return;
