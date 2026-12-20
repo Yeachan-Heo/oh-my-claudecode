@@ -291,6 +291,40 @@ describe('hook integrity baseline and verification', () => {
     expect(run.stdout).toContain('hook-integrity');
   });
 
+  // The state root is <home>/.omc here. A tilde is the home directory, a wildcard names the paths it matches, and a variable the scanner
+  // cannot place is refused when the command names .omc or hook-integrity (the state root is not a home directory in every install).
+  const bashGuard = (command: string, env: Record<string, string>) => spawnSync(process.execPath, [PRE_TOOL_ENFORCER], {
+    cwd: plugin,
+    encoding: 'utf8',
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: plugin, session_id: 'sess-1' }),
+    timeout: 20000,
+    env: { PATH: process.env.PATH, HOME: join(root, 'home'), USERPROFILE: join(root, 'home'), ...env },
+  });
+
+  it.each([
+    'rm -rf ~/.omc',
+    'rm -rf $HOME/.omc',
+    'rm -rf ${HOME}/.omc',
+    'rm -rf ~/.omc/*',
+    'rm -rf ~/.o?c',
+    'echo x > ~/.omc/hook-integrity/x.json',
+    'cd ~ && rm -rf .omc',
+    'cd ~/.omc && rm -rf hook-integrity',
+    'cd ~/.omc && rm -rf *',
+  ])('pre-tool-enforcer refuses a Bash write that reaches the baseline or its parent: %s', (command) => {
+    const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
+    expect(run.stdout).toContain('"permissionDecision":"deny"');
+    expect(run.stdout).toContain('hook-integrity');
+  });
+
+  it.each([
+    'rm -rf ~/unrelated-dir',
+    'cat ~/.omc/hook-integrity/x.json',
+  ])('pre-tool-enforcer lets a Bash command that does not write the baseline or its parent: %s', (command) => {
+    const run = bashGuard(command, { OMC_HOOK_INTEGRITY: 'enforce', OMC_STATE_DIR: join(root, 'home', '.omc') });
+    expect(run.stdout).not.toContain('"permissionDecision":"deny"');
+  });
+
   it('pre-tool-enforcer lets a Bash command read the baseline directory', async () => {
     const sr = await resolveOmcStateRoot(REPO_ROOT);
     const command = `cat ${join(sr, 'hook-integrity', 'x.json')}`;
