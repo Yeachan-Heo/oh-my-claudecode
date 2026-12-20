@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -271,6 +271,18 @@ describe('stack base (OMC_TEAM_STACK_BASE)', () => {
       const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
       expect(claimed).toMatchObject({ ok: true });
       expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+      expect(readFileSync(join(dependent.path, 'AGENTS.md'), 'utf-8')).toBe('# managed overlay\n');
+    });
+
+    it('keeps the overlay when the base commit changes a root AGENTS.md that the worker tracks', async () => {
+      commitFile(repo, 'AGENTS.md', '# project agents\n', 'Project AGENTS');
+      const { base, dependent } = await completedBaseWithDependent();
+      installWorktreeRootAgents(teamName, 'worker-2', repo, dependent.path, '# managed overlay\n');
+      const baseCommit = commitFile(base.path, 'AGENTS.md', '# base agents\n', 'Base AGENTS');
+      const claimed = await teamClaimTask(teamName, '2', 'worker-2', null, repo);
+      expect(claimed).toMatchObject({ ok: true });
+      expect(git(dependent.path, ['rev-parse', 'HEAD'])).toBe(baseCommit);
+      expect(readFileSync(join(dependent.path, 'AGENTS.md'), 'utf-8')).toBe('# managed overlay\n');
     });
   });
 

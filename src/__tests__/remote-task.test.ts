@@ -15,6 +15,24 @@ import { remoteTools } from '../tools/remote-tools.js';
 import { remoteCommand } from '../cli/commands/remote.js';
 import { acquireSlot, releaseSlot } from '../../scripts/lib/remote-runs.mjs';
 
+// The takeover lock is checked with statSync. A test sets afterLockStat to act between that check and the next step,
+// which is how another taker's move is reproduced in one process. The hook runs once.
+const lockHooks = vi.hoisted(() => ({ afterLockStat: undefined as undefined | (() => void) }));
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  const statSync = (path: string, ...rest: unknown[]): unknown => {
+    const stat = (actual.statSync as (...args: unknown[]) => unknown)(path, ...rest);
+    const hook = lockHooks.afterLockStat;
+    if (hook !== undefined && String(path).endsWith('takeover.lock')) {
+      lockHooks.afterLockStat = undefined;
+      hook();
+    }
+    return stat;
+  };
+  return { ...actual, statSync };
+});
+
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
 type RemoteTool = { name: string; annotations?: Record<string, boolean>; handler: (args: unknown) => Promise<ToolResult> };
 type ClaudeRun = { grant: string; argv: string[] };
@@ -555,6 +573,43 @@ describe.skipIf(!posix)('run slots', () => {
     const slot = acquireSlot('stale', { pid: process.pid, id: 'new', started: new Date().toISOString(), workspace: ws }) as string;
     expect(slot).toBe(dead);
     expect(existsSync(lock)).toBe(false);
+  });
+
+  it('keeps a takeover lock that another taker replaced after it was seen as stale', () => {
+    fillGrant('replaced');
+    const dead = writeSlot('replaced', 0, { pid: 999_999_999, id: 'dead', started: new Date().toISOString(), workspace: ws });
+    const lock = join(home, 'remote-runs', 'replaced', 'takeover.lock');
+    writeFileSync(lock, 'left by a crashed taker');
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, old, old);
+    lockHooks.afterLockStat = () => {
+      rmSync(lock);
+      writeFileSync(lock, 'held by another taker');
+    };
+    const slot = acquireSlot('replaced', { pid: process.pid, id: 'new', started: new Date().toISOString(), workspace: ws });
+    expect(slot).toBeUndefined();
+    expect(readFileSync(lock, 'utf8')).toBe('held by another taker');
+    expect(JSON.parse(readFileSync(dead, 'utf8')).id).toBe('dead');
+  });
+
+  it('takes over a dead slot once a contended takeover lock is released within the wait', () => {
+    fillGrant('released');
+    const dead = writeSlot('released', 0, { pid: 999_999_999, id: 'dead', started: new Date().toISOString(), workspace: ws });
+    const lock = join(home, 'remote-runs', 'released', 'takeover.lock');
+    writeFileSync(lock, 'held by another taker');
+    lockHooks.afterLockStat = () => rmSync(lock);
+    const slot = acquireSlot('released', { pid: process.pid, id: 'new', started: new Date().toISOString(), workspace: ws });
+    expect(slot).toBe(dead);
+    expect(JSON.parse(readFileSync(dead, 'utf8')).id).toBe('new');
+  });
+
+  it('returns no slot when the only dead slot stays behind a fresh takeover lock', () => {
+    fillGrant('locked');
+    const dead = writeSlot('locked', 0, { pid: 999_999_999, id: 'dead', started: new Date().toISOString(), workspace: ws });
+    writeFileSync(join(home, 'remote-runs', 'locked', 'takeover.lock'), 'held by another taker');
+    const slot = acquireSlot('locked', { pid: process.pid, id: 'new', started: new Date().toISOString(), workspace: ws });
+    expect(slot).toBeUndefined();
+    expect(JSON.parse(readFileSync(dead, 'utf8')).id).toBe('dead');
   });
 });
 
