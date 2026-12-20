@@ -1637,8 +1637,17 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             src_dir = msys_drive(words[operands[0]]) if counted and known and os.path.isabs(msys_drive(words[operands[0]])) and not re.search(r'[$`~{}*?[\]]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
             if chain and src_dir:
                 cmd_moves.append(src_dir)
-            if counted and len(operands) == 1 and is_directory(words[operands[0]], assigned) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:])):
-                for variant in parameter_variants(words[operands[0]], assigned):
+            redir = redirect_words(words)
+            rec_after = run + 1
+            while rec_after < len(words) and (rec_after in redir or re.fullmatch(r'-[LP]+', words[rec_after])):
+                rec_after += 1
+            if rec_after < len(words) and rec_after not in redir and words[rec_after] == '--':
+                rec_after += 1
+            rec_bad = rec_after < len(words) and rec_after not in redir and words[rec_after].startswith('-') and len(words[rec_after]) > 1
+            rec_operands = [i for i in range(rec_after, len(words)) if i not in redir and not is_operator(words[i])]
+            pushd_n = words[run] == 'pushd' and any(words[i].startswith('-') and not words[i].startswith('--') and 'n' in words[i] for i in range(run + 1, len(words)) if i not in redir)
+            if not rec_bad and len(rec_operands) == 1 and not pushd_n and is_directory(words[rec_operands[0]], assigned):
+                for variant in parameter_variants(words[rec_operands[0]], assigned):
                     target = msys_drive(variant)
                     if os.path.isabs(target) and not re.search(r'[$`~{}*?[\]]', target) and target not in cmd_moves:
                         cmd_moves.append(target)
@@ -1734,8 +1743,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 try:
                     found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises) if t not in found]
                 except ScanIncomplete as e:
-                    if type(e) in (ScanIncomplete, UnknownProgram) and not e.cwd:
-                        e.cwd = list(named)
+                    if type(e) in (ScanIncomplete, UnknownProgram):
+                        e.cwd = list(dict.fromkeys([*e.cwd, *named]))
                     raise
             names = set()   # the names that this word can have as the program: the program word (every name of it, see program_names); a word after it that may be a program too: on a known PATH every word with no directory part and no option (an operand of a wrapper, or any argument: a stated over-approximation), and on a PATH that is not known or none, the words after a wrapper of OPERAND_RUNNERS (`{env,x} audit`); a redirection and its file are no name
             known = path_known(path_values, path_unknown, settled_at[k][index])
@@ -2128,7 +2137,17 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         if key in outputs:
             return [outputs[key]]
         if expand_globs and any(c in key for c in '*?['):
-            return [out for out_key, out in outputs.items() if fnmatch.fnmatchcase(out_key, key)]
+            matches = [out for out_key, out in outputs.items() if fnmatch.fnmatchcase(out_key, key)]
+            if existing_outputs and path and os.path.isabs(path):
+                try:
+                    for candidate in itertools.islice(glob.iglob(path), MAX_COMMAND_PROGRAMS + 1):
+                        for probe_path in dict.fromkeys((candidate, candidate.replace('\\', '/'))):
+                            for out in existing_outputs:
+                                if out not in matches and same_file(probe_path, out):
+                                    matches.append(out)
+                except (OSError, ValueError):
+                    pass
+            return matches
         if existing_outputs and path and os.path.isabs(path) and not any(c in path for c in '*?['):
             try:
                 if os.path.exists(path):

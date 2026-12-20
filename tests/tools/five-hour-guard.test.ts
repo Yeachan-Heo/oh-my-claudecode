@@ -3989,6 +3989,80 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('retains a redirected cd target for recovery without weakening strict chain tracking', () => {
+    const f = fixture('redirected-cd-recovery');
+    const command = 'echo 12:30; cd C:/hooks >/dev/null; C:/Python/python.exe audit.py';
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH: 'C:/Python' }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.path.isdir = lambda p: ntpath.normcase(ntpath.normpath(p)) == ntpath.normcase(ntpath.normpath("C:/hooks"))',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('merges inherited cwd into nonempty nested recovery candidates', () => {
+    const f = fixture('nested-inherited-cwd-merge');
+    const command = "env -C C:/hooks C:/Git/bash.exe -c 'echo \"$PKG:message\"; env -C C:/other C:/Python/python.exe -V; C:/Python/python.exe ./audit.py'";
+    writeFileSync(f.settings, JSON.stringify({ env: { PKG: '12' }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.path.isdir = lambda p: ntpath.normcase(ntpath.normpath(p)) in (ntpath.normcase(ntpath.normpath("C:/hooks")), ntpath.normcase(ntpath.normpath("C:/other")))',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('checks glob-expanded output aliases by file identity before alternate absolute spellings exhaust recovery', () => {
+    const f = fixture('glob-output-alias-cap');
+    const log = join(f.dir, 'audit.py');
+    const alias = join(f.dir, 'alias.py');
+    writeFileSync(log, '', 'utf8');
+    linkSync(log, alias);
+    const pattern = alias.replace(/\\/g, '/').replace(/alias\.py$/, 'ali*.py');
+    const operands = Array.from({ length: 2050 }, (_, i) => `/c/x${i}`).join(' ');
+    const command = `echo 12:30 ${operands} ; C:/Python/python.exe "${pattern}"`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'real_isabs = ntpath.isabs',
+      'ntpath.isabs = lambda p: bool(ntpath.splitdrive(str(p))[0]) or str(p).startswith(("/", "\\\\")) or real_isabs(p)',
+      'os.path.isdir = lambda p: False',
+      `scan.__globals__["written_files"] = lambda: [("log_file", ${JSON.stringify(log)})]`,
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      `assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath(${JSON.stringify(log)}) for role, p in files), files`,
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('recurses into a nested Windows command reclaimed from the trailing token budget', () => {
     const f = fixture('nested-reclaimed-budget');
     const args = Array.from({ length: 3900 }, (_, i) => `arg${i}`).join(' ');
