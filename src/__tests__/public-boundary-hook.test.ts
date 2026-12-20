@@ -7,7 +7,7 @@ import { execFileSync, spawnSync } from 'child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 vi.unmock('child_process');
 vi.unmock('node:child_process');
@@ -153,5 +153,24 @@ describe('public boundary guard: git push', () => {
     git(['remote', 'set-url', 'origin', 'https://github.com/pub/r']);
     expect(reasonOf(bash(`git push origin ${branch}`))).toContain('local_path');
     git(['remote', 'set-url', 'origin', 'git@example.org:priv/x']);
+  });
+});
+
+describe('public boundary guard: an invalid publicBoundary section', () => {
+  afterEach(() => writeConfig({}));
+
+  it('denies a gh write, with a reason that says the configuration cannot be read, when an orgMarkers expression does not compile', () => {
+    writeConfig({ orgMarkers: ['acme('] });
+    expect(reasonOf(bash('gh issue create --title t --body "see docs"'))).toContain('the configuration cannot be read');
+  });
+
+  it('denies the same write when an orgMarkers entry is an empty string', () => {
+    writeConfig({ orgMarkers: [''] });
+    expect(reasonOf(bash('gh issue create --title t --body "see docs"'))).toContain('the configuration cannot be read');
+  });
+
+  it('denies the same write when an allowPrivateDocUrls expression does not compile', () => {
+    writeConfig({ allowPrivateDocUrls: ['[a-'] });
+    expect(reasonOf(bash('gh issue create --title t --body "see docs"'))).toContain('the configuration cannot be read');
   });
 });

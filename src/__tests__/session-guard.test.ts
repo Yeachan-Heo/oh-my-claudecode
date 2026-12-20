@@ -267,14 +267,25 @@ describe('standing consents: the consent log is out of the model reach', () => {
     expect(decisionOf(callTool('Write', { file_path: link, content: '{}' }, { env: ON }))).toBe('deny');
   });
 
-  it('denies a Bash command that names the log or runs omc consent grant', () => {
+  it('denies a Bash command that names the log or runs consent grant', () => {
     const commands = [
       `printf '{}' >> ${consentLog()}`,
       'cat consents.jsonl',
       'omc consent grant --bash "git push origin dev"',
+      'node dist/cli/index.js consent grant --bash "git push origin dev"',
     ];
     for (const command of commands) {
       expect(decisionOf(callTool('Bash', { command }, { env: ON })), command).toBe('deny');
+    }
+  });
+
+  it('denies a PowerShell command that names the log or runs consent grant', () => {
+    const commands = [
+      `Add-Content -Path '${consentLog()}' -Value '{}'`,
+      'node dist/cli/index.js consent grant --bash "git push origin dev"',
+    ];
+    for (const command of commands) {
+      expect(decisionOf(callTool('PowerShell', { command }, { env: ON })), command).toBe('deny');
     }
   });
 

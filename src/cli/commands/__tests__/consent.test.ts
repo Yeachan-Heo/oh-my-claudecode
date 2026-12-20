@@ -53,6 +53,23 @@ describe('omc consent grant', () => {
     expect(existsSync(consentsLogPath())).toBe(false);
   });
 
+  it('refuses inside a Claude Code session (CLAUDECODE set) and records nothing', async () => {
+    const previous = process.env.CLAUDECODE;
+    process.env.CLAUDECODE = '1';
+    try {
+      const { io, err } = makeIo();
+
+      const code = await consentGrantCommand({ bash: COMMAND }, io);
+
+      expect(code).toBe(2);
+      expect(err.join('\n')).toContain('Claude Code');
+      expect(existsSync(consentsLogPath())).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDECODE;
+      else process.env.CLAUDECODE = previous;
+    }
+  });
+
   it('records a grant after the user types yes', async () => {
     const { io, out } = makeIo();
 
