@@ -18,9 +18,10 @@ hardenWindowsExeSearch();
 registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
 
 async function main(): Promise<void> {
-  const plan = planChannelSourcesFromEnv(process.env, {
-    omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()),
-  });
+  const plan = planChannelSourcesFromEnv(
+    { OMC_CHANNEL_SOURCES: process.env.OMC_CHANNEL_SOURCES },
+    { omcRoot: getOmcRoot(getGitTopLevel() ?? process.cwd()) },
+  );
   for (const name of plan.unknown) {
     console.error(`[omc-channel] unknown channel source: ${name}`);
   }
