@@ -344,15 +344,93 @@ describe('AskUserQuestion tolerates null question and option entries', () => {
     expect(prompts[0]?.options).toEqual([{ label: 'A' }]);
   });
 
-  it('does not log an error for a pre-tool AskUserQuestion with a null question', async () => {
-    const result = await processHook('pre-tool-use', {
-      toolName: 'AskUserQuestion',
-      toolInput: { questions: [null] },
-      sessionId: 'askuser-session',
+  it('does not throw inside a pre-tool AskUserQuestion with a null question', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const result = await processHook('pre-tool-use', {
+        toolName: 'AskUserQuestion',
+        toolInput: { questions: [null] },
+        sessionId: 'askuser-session',
+        directory: tempDir,
+      });
+
+      expect(result.continue).toBe(true);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+describe('Skill calls from other plugin namespaces leave OMC mode state alone', () => {
+  const originalEnv = process.env;
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'bridge-review-skill-ns-'));
+    execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
+    process.env = { ...originalEnv };
+    delete process.env.OMC_TEAM_WORKER;
+    delete process.env.OMX_TEAM_WORKER;
+  });
+
+  afterEach(() => {
+    process.env = originalEnv;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const readActiveSkills = (sessionId: string): Record<string, unknown> => {
+    const slotPath = join(tempDir, '.omc', 'state', 'sessions', sessionId, 'skill-active-state.json');
+    if (!existsSync(slotPath)) return {};
+    const slot = JSON.parse(readFileSync(slotPath, 'utf-8')) as { active_skills?: Record<string, unknown> };
+    return slot.active_skills ?? {};
+  };
+
+  it('does not seed the autopilot workflow slot for my-plugin:autopilot', async () => {
+    const sessionId = 'foreign-slot-session';
+    await processHook('pre-tool-use', {
+      toolName: 'Skill',
+      toolInput: { skill: 'my-plugin:autopilot' },
+      sessionId,
       directory: tempDir,
     });
 
-    expect(result.continue).toBe(true);
-    expect(result.logs ?? []).toEqual([]);
+    expect(readActiveSkills(sessionId).autopilot).toBeUndefined();
+  });
+
+  it('still seeds the autopilot workflow slot for oh-my-claudecode:autopilot', async () => {
+    const sessionId = 'omc-slot-control-session';
+    await processHook('pre-tool-use', {
+      toolName: 'Skill',
+      toolInput: { skill: 'oh-my-claudecode:autopilot' },
+      sessionId,
+      directory: tempDir,
+    });
+
+    expect(readActiveSkills(sessionId).autopilot).toBeDefined();
+  });
+
+  it('does not start a ralph loop for my-plugin:ralph', async () => {
+    const sessionId = 'foreign-ralph-session';
+    await processHook('post-tool-use', {
+      toolName: 'Skill',
+      toolInput: { skill: 'my-plugin:ralph' },
+      sessionId,
+      directory: tempDir,
+    });
+
+    expect(existsSync(join(tempDir, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'))).toBe(false);
+  });
+
+  it('starts a ralph loop for oh-my-claudecode:ralph', async () => {
+    const sessionId = 'omc-ralph-control-session';
+    await processHook('post-tool-use', {
+      toolName: 'Skill',
+      toolInput: { skill: 'oh-my-claudecode:ralph' },
+      sessionId,
+      directory: tempDir,
+    });
+
+    expect(existsSync(join(tempDir, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json'))).toBe(true);
   });
 });
