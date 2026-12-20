@@ -486,6 +486,131 @@ describe.skipIf(IS_WINDOWS)('gitlab_write', () => {
     expect(textOf(after)).toContain('Fix login, now ready');
   });
 
+  it('updates a merge request through glab with the flags it was given and the description only on stdin', async () => {
+    setRoutes([{ re: '^mr update', out: '' }]);
+    const result = await tool.handler({
+      op: 'mr_update',
+      project: 'g/s/p',
+      iid: 5,
+      title: 'New title',
+      target_branch: 'dev',
+      draft: false,
+      body: 'secret-update-text',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('merge request 5 updated');
+    const [call] = glabCalls();
+    expect(call.args.slice(0, 6)).toEqual(['mr', 'update', '5', '--yes', '--repo', 'g/s/p']);
+    expect(call.args).toEqual(expect.arrayContaining(['--title', 'New title', '--target-branch', 'dev', '--ready', '--description-file', '-']));
+    expect(call.args).not.toContain('--draft');
+    expect(call.args.join(' ')).not.toContain('secret-update-text');
+    expect(call.stdin).toBe('secret-update-text');
+  });
+
+  it('marks a merge request as a draft on mr_update with draft true, and refuses mr_update without iid', async () => {
+    setRoutes([{ re: '^mr update', out: '' }]);
+    await tool.handler({ op: 'mr_update', project: 'g/s/p', iid: 5, draft: true });
+    expect(glabArgs()[0]).toContain('--draft');
+    expect(glabArgs()[0]).not.toContain('--ready');
+    const missing = await tool.handler({ op: 'mr_update', project: 'g/s/p', title: 'x' });
+    expect(missing.isError).toBe(true);
+    expect(textOf(missing)).toContain('iid is required for mr_update');
+    expect(glabArgs()).toHaveLength(1);
+  });
+
+  const discussionRoutes = (ids: string[]): Route[] => [
+    ...baseRoutes(),
+    { re: `^projects/${PROJECT}/merge_requests/5/discussions\\?`, out: json(ids.map((id) => ({ id }))) },
+    { re: `^projects/${PROJECT}/merge_requests/5/discussions/abcdef0123456789$`, method: 'PUT', out: json({ id: 'abcdef0123456789' }) },
+  ];
+  const putCalls = (): GlabCall[] => glabCalls().filter((call) => call.args.includes('PUT'));
+
+  it('resolves a discussion found by the prefix of its id, with resolved true in the JSON body', async () => {
+    setRoutes(discussionRoutes(['abcdef0123456789', 'ffff000011112222']));
+    const result = await tool.handler({ op: 'mr_discussion_resolve', project: 'g/s/p', iid: 5, discussion_id: 'abcdef01' });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('discussion abcdef01 resolved');
+    const [put] = putCalls();
+    expect(put.args[1]).toBe(`projects/${PROJECT}/merge_requests/5/discussions/abcdef0123456789`);
+    expect(JSON.parse(put.stdin)).toEqual({ resolved: true });
+  });
+
+  it('reopens a discussion when resolved is false', async () => {
+    setRoutes(discussionRoutes(['abcdef0123456789']));
+    const result = await tool.handler({ op: 'mr_discussion_resolve', project: 'g/s/p', iid: 5, discussion_id: 'abcdef01', resolved: false });
+    expect(textOf(result)).toContain('discussion abcdef01 reopened');
+    expect(JSON.parse(putCalls()[0].stdin)).toEqual({ resolved: false });
+  });
+
+  it('refuses a discussion prefix that matches two discussions, and changes nothing', async () => {
+    setRoutes(discussionRoutes(['abcdef0123456789', 'abcdef01ffffffff']));
+    const resolve = await tool.handler({ op: 'mr_discussion_resolve', project: 'g/s/p', iid: 5, discussion_id: 'abcdef01' });
+    expect(resolve.isError).toBe(true);
+    expect(textOf(resolve)).toContain('more than one discussion starts with abcdef01');
+    const reply = await tool.handler({ op: 'mr_note', project: 'g/s/p', iid: 5, discussion_id: 'abcdef01', body: 'done' });
+    expect(reply.isError).toBe(true);
+    expect(textOf(reply)).toContain('more than one discussion starts with abcdef01');
+    expect(glabCalls().filter((call) => call.args.includes('PUT') || call.args.includes('POST'))).toEqual([]);
+  });
+
+  it('refuses a discussion prefix that is too short before glab runs, and one that matches nothing', async () => {
+    setRoutes(discussionRoutes(['abcdef0123456789']));
+    const short = await tool.handler({ op: 'mr_discussion_resolve', project: 'g/s/p', iid: 5, discussion_id: 'abcdef0' });
+    expect(short.isError).toBe(true);
+    expect(textOf(short)).toContain('at least 8 characters');
+    expect(glabArgs()).toEqual([]);
+    const none = await tool.handler({ op: 'mr_discussion_resolve', project: 'g/s/p', iid: 5, discussion_id: '99999999' });
+    expect(none.isError).toBe(true);
+    expect(textOf(none)).toContain('no discussion of merge request 5 starts with 99999999');
+    expect(putCalls()).toEqual([]);
+  });
+
+  it('retries a job with a POST to its retry endpoint and names the new state', async () => {
+    setRoutes([{ re: `^projects/${PROJECT}/jobs/9/retry$`, method: 'POST', out: json({ name: 'build', status: 'pending' }) }]);
+    const result = await tool.handler({ op: 'job_retry', project: 'g/s/p', job_id: 9 });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('job 9 build is pending');
+    const [call] = glabCalls();
+    expect(call.args).toEqual(expect.arrayContaining(['--method', 'POST']));
+    expect(call.args[1]).toBe(`projects/${PROJECT}/jobs/9/retry`);
+  });
+
+  it('refuses job_retry without job_id before glab runs', async () => {
+    const result = await tool.handler({ op: 'job_retry', project: 'g/s/p' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('job_id is required for job_retry');
+    expect(glabArgs()).toEqual([]);
+  });
+
+  it('lints a CI configuration with the text as JSON on stdin, and reports its errors and warnings', async () => {
+    setRoutes([
+      {
+        re: `^projects/${PROJECT}/ci/lint$`,
+        method: 'POST',
+        out: json({ valid: false, errors: ['jobs:build config contains unknown keys'], warnings: ['old syntax'] }),
+      },
+    ]);
+    const result = await tool.handler({ op: 'ci_lint', project: 'g/s/p', body: 'build:\n  scrip: x' });
+    expect(result.isError).toBeFalsy();
+    expect(textOf(result)).toContain('valid: false');
+    expect(textOf(result)).toContain('jobs:build config contains unknown keys');
+    expect(textOf(result)).toContain('warning: old syntax');
+    const [call] = glabCalls();
+    expect(call.args.join(' ')).not.toContain('scrip');
+    expect(JSON.parse(call.stdin)).toEqual({ content: 'build:\n  scrip: x' });
+  });
+
+  it('reports a valid CI configuration, and refuses ci_lint without a body before glab runs', async () => {
+    setRoutes([{ re: `^projects/${PROJECT}/ci/lint$`, method: 'POST', out: json({ valid: true }) }]);
+    const valid = await tool.handler({ op: 'ci_lint', project: 'g/s/p', body: 'build:\n  script: x' });
+    expect(textOf(valid)).toContain('valid: true');
+    const before = glabArgs().length;
+    const missing = await tool.handler({ op: 'ci_lint', project: 'g/s/p' });
+    expect(missing.isError).toBe(true);
+    expect(textOf(missing)).toContain('body is required for ci_lint');
+    expect(glabArgs()).toHaveLength(before);
+  });
+
   it('refuses to check out a merge request when origin is not its project, before any fetch', async () => {
     process.env.FAKE_GIT_REMOTE = 'git@gitlab.com:other/repo.git';
     const result = await tool.handler({ op: 'mr_checkout', project: 'g/s/p', iid: 5 });

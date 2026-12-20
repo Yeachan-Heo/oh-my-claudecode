@@ -304,21 +304,41 @@ describe('media understanding hook: the switch', () => {
 });
 
 describe('media understanding hook: .omc root', () => {
-  it('keeps the cache and the contact sheet in the repository .omc when the prompt runs in a subdirectory', () => {
+  // A failure names where the cache went, so a wrong root shows its value and not a bare boolean.
+  const cacheDirs = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true, recursive: true })
+      .filter((entry) => entry.isDirectory() && entry.name === 'media-cache')
+      .map((entry) => join(entry.parentPath ?? entry.path, entry.name));
+
+  function repositorySubdirectoryAudio(): { sub: string; audio: string } {
     spawnSync('git', ['init', '-q', paths.project]);
     fakeRecognizer('whisper', 'ala ma kota');
     const sub = join(paths.project, 'sub');
     mkdirSync(sub);
     const audio = join(sub, 'b.mp3');
     writeFileSync(audio, Buffer.alloc(4096, 'x'));
+    return { sub, audio };
+  }
+
+  // The hook environment of this file has no git on PATH (the fakes directory and the node directory only). The repository
+  // is then known from its .git entry alone, and the canonical resolver, which asks git, would send the cache to the home
+  // directory.
+  it('keeps the cache and the contact sheet in the repository .omc when the prompt runs in a subdirectory and git is not on PATH', () => {
+    const { sub, audio } = repositorySubdirectoryAudio();
     const result = runHook(`przeczytaj ${audio}`, {}, sub);
     expect(contextOf(result.stdout)).toContain('ala ma kota');
-    // A failure names where the cache went, so a wrong root shows its value and not a bare boolean.
-    const cacheDirs = (dir: string): string[] =>
-      readdirSync(dir, { withFileTypes: true, recursive: true })
-        .filter((entry) => entry.isDirectory() && entry.name === 'media-cache')
-        .map((entry) => join(entry.parentPath ?? entry.path, entry.name));
-    expect(cacheDirs(paths.project)).toEqual([join(paths.project, '.omc', 'state', 'media-cache')]);
+    expect(cacheDirs(paths.dir)).toEqual([join(paths.project, '.omc', 'state', 'media-cache')]);
+  });
+
+  it('keeps the cache in the repository .omc when the prompt runs in a subdirectory and git is on PATH', () => {
+    const { sub, audio } = repositorySubdirectoryAudio();
+    const result = runHook(
+      `przeczytaj ${audio}`,
+      { PATH: `${paths.bin}:${dirname(process.execPath)}:${process.env.PATH ?? ''}` },
+      sub,
+    );
+    expect(contextOf(result.stdout)).toContain('ala ma kota');
+    expect(cacheDirs(paths.dir)).toEqual([join(paths.project, '.omc', 'state', 'media-cache')]);
   });
 
   it('outside git, keeps the cache in the project .omc and never in the home directory', () => {
