@@ -112,6 +112,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
   { id: 'pte-task', script: 'pre-tool-enforcer.mjs', payload: pre('Task', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
+  // A subagent call under OMC_AGENT_MAX_STEPS stays within the limit, so the hook prints nothing and writes its per-agent step counter into the state directory.
+  { id: 'bg-agent-steps', script: 'budget-gate.mjs', env: { OMC_AGENT_MAX_STEPS: '1' }, payload: { ...pre('Bash', { command: 'ls -la', description: 'list' }), agent_id: 'agent-abc123' } },
   { id: 'gg-forcepush', script: 'git-guardrails.mjs', env: { OMC_GIT_GUARDRAILS: '1' }, payload: pre('Bash', { command: 'git push --force origin main' }) },
   { id: 'gg-status', script: 'git-guardrails.mjs', env: { OMC_GIT_GUARDRAILS: '1' }, payload: pre('Bash', { command: 'git status' }) },
   { id: 'perm-gitstatus', script: 'permission-handler.mjs', payload: { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'git status' } } },
