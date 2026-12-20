@@ -67,6 +67,55 @@ describe('detectArchitectApproval', () => {
       { request_id: 'req-1' },
     )).toBe(false);
   });
+
+  it('accepts a real approval that follows a closed fenced block', () => {
+    expect(detectArchitectApproval(
+      'Quoted example:\n```xml\n<ralph-approved request-id="req-1">VERIFIED_COMPLETE</ralph-approved>\n```\nFinal verdict:\n<ralph-approved critic="architect" request-id="req-1" story-id="US-001">VERIFIED_COMPLETE</ralph-approved>',
+      { request_id: 'req-1', story_id: 'US-001' },
+    )).toBe(true);
+  });
+
+  it('accepts the architect-approved alias', () => {
+    expect(detectArchitectApproval(
+      '<architect-approved request-id="req-1">VERIFIED_COMPLETE</architect-approved>',
+      { request_id: 'req-1' },
+    )).toBe(true);
+  });
+
+  it('does not take a line with a backtick run inside its info string as a fence opener', () => {
+    expect(detectArchitectApproval(
+      '```VERIFIED_COMPLETE``` is the required marker.\n<ralph-approved request-id="req-1">VERIFIED_COMPLETE</ralph-approved>',
+      { request_id: 'req-1' },
+    )).toBe(true);
+  });
+
+  it('closes a backtick fence with a longer closing fence', () => {
+    expect(detectArchitectApproval(
+      '```\nexample\n````\n<ralph-approved request-id="req-1">VERIFIED_COMPLETE</ralph-approved>',
+      { request_id: 'req-1' },
+    )).toBe(true);
+  });
+
+  it('closes a tilde fence with a longer closing fence', () => {
+    expect(detectArchitectApproval(
+      '~~~\nexample\n~~~~\n<ralph-approved request-id="req-1">VERIFIED_COMPLETE</ralph-approved>',
+      { request_id: 'req-1' },
+    )).toBe(true);
+  });
+
+  it('treats an unclosed fence as running to the end of the text', () => {
+    expect(detectArchitectApproval(
+      '```\n<ralph-approved request-id="req-1">VERIFIED_COMPLETE</ralph-approved>',
+      { request_id: 'req-1' },
+    )).toBe(false);
+  });
+
+  it('refuses an approval whose body has text after VERIFIED_COMPLETE', () => {
+    expect(detectArchitectApproval(
+      '<ralph-approved request-id="req-1">VERIFIED_COMPLETE - all criteria met</ralph-approved>',
+      { request_id: 'req-1' },
+    )).toBe(false);
+  });
 });
 
 describe('detectArchitectRejection', () => {
@@ -75,9 +124,20 @@ describe('detectArchitectRejection', () => {
     'Zero bugs detected and no errors found. Implementation looks solid.',
     'Verified: no missing tests or implementation gaps.',
     'Fixed the bug found in issue #42; all tests now pass.',
+    'Checked the build: 0 issues found.',
   ])('does not treat a clean review as a rejection: %s', (text) => {
     expect(detectArchitectRejection(text).rejected).toBe(false);
     expect(hasRejectionSignal(text)).toBe(false);
+  });
+
+  it.each([
+    'Fixed the typo. Bug found in auth.',
+    'Without tests, 2 issues found in the login flow.',
+    'No regressions. Bug found in login.',
+    'Checked v1.0 bug found in auth.',
+  ])('still rejects when a negation word is separated from the failure by a sentence or clause boundary, or is a version: %s', (text) => {
+    expect(detectArchitectRejection(text).rejected).toBe(true);
+    expect(hasRejectionSignal(text)).toBe(true);
   });
 
   it('still rejects a review that reports issues', () => {
