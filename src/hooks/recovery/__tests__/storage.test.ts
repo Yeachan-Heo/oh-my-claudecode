@@ -126,6 +126,10 @@ describe('recovery storage input safety', () => {
     expect(storage.prependThinkingPart('session-1', '../../../outside-new')).toBe(false);
     expect(storage.getMessageDir('')).toBe('');
     expect(storage.getMessageDir('../../..')).toBe('');
+    expect(storage.readParts('../../../outside')).toEqual([]);
+    expect(storage.readParts('')).toEqual([]);
+    expect(storage.readMessages('../../..')).toEqual([]);
+    expect(storage.messageHasContent('../../../outside')).toBe(false);
 
     expect(readFileSync(victimPath, 'utf-8')).toBe(victim);
     expect(readFileSync(emptyPath, 'utf-8')).toBe(emptyText);
