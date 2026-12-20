@@ -593,7 +593,7 @@ describe("errors from tmux send-keys in the log: every layer around the typed re
     return { logged: loggedFailure(), sent };
   };
   const expected = (message: (args: string[]) => string, masked: string, includePrefix: boolean): string =>
-    `ERROR: Failed to send reply injection steps to pane %5: ${message(["send-keys", "-t", "%5", "-l", "--", (includePrefix ? PREFIX : "") + masked])}`;
+    `ERROR: Failed to send reply injection steps to pane %5: ${message(["send-keys", "-t", "%5", "-l", (includePrefix ? PREFIX : "") + masked])}`;
 
   describe("switch on", () => {
     beforeEach(() => {
@@ -613,7 +613,7 @@ describe("errors from tmux send-keys in the log: every layer around the typed re
       expect(sent[sent.length - 1]).toBe('PASSWORD="start\\\\"sensitive-suffix"'); // typed with the doubled backslash
       expect(cmdWrapperLine(sent)).toContain('"PASSWORD=""start\\\\""sensitive-suffix"""'); // the doubled quotes
       expect(logged).toBe(
-        'ERROR: Failed to send reply injection steps to pane %5: Command failed: C:\\Windows\\System32\\cmd.exe /d /s /c "C:\\Program Files\\psmux\\tmux.cmd" send-keys -t "%%5" -l -- "PASSWORD=""****"""',
+        'ERROR: Failed to send reply injection steps to pane %5: Command failed: C:\\Windows\\System32\\cmd.exe /d /s /c "C:\\Program Files\\psmux\\tmux.cmd" send-keys -t "%%5" -l "PASSWORD=""****"""',
       );
     });
 
@@ -643,7 +643,7 @@ describe("errors from tmux send-keys in the log: every layer around the typed re
       expect(sendReplyInjectionSteps("%5", steps)).toBe(false);
       const logged = loggedFailure();
       expect(logged.split("\n")[0]).toBe(
-        `ERROR: Failed to send reply injection steps to pane %5: Command failed: ${process.execPath} /d /s /c "C:\\Program Files\\psmux\\tmux.cmd" send-keys -t "%%5" -l -- "PASSWORD=""****"""`,
+        `ERROR: Failed to send reply injection steps to pane %5: Command failed: ${process.execPath} /d /s /c "C:\\Program Files\\psmux\\tmux.cmd" send-keys -t "%%5" -l "PASSWORD=""****"""`,
       );
       expect(logged).not.toContain("sensitive-suffix");
     });
@@ -651,7 +651,7 @@ describe("errors from tmux send-keys in the log: every layer around the typed re
     it("a reply that quoteForCmd refuses (a NUL character) does not stop the log line", () => {
       const steps = [{ kind: "literal", value: "PASSWORD=a\u0000b" }] as const;
       const { logged } = failThrough((args) => `Command failed: tmux -u ${args.join(" ")}`, "", false, "", [...steps]);
-      expect(logged).toBe("ERROR: Failed to send reply injection steps to pane %5: Command failed: tmux -u send-keys -t %5 -l -- PASSWORD=****");
+      expect(logged).toBe("ERROR: Failed to send reply injection steps to pane %5: Command failed: tmux -u send-keys -t %5 -l PASSWORD=****");
     });
 
     it("the Herdr path (no quoting layer): a failed prompt, with every form of a secret, in the command line and in an echo in stderr", async () => {
@@ -682,10 +682,10 @@ describe("errors from tmux send-keys in the log: every layer around the typed re
 
     it("a message that holds the reply in a form that is not known is masked as it was before: nothing is lost", () => {
       const { logged } = failThrough(
-        (args) => `Command failed: wrapper-that-is-not-known ${args.slice(0, 5).join(" ")} (${args[5].replace(/ /g, "+")}) PASSWORD=bare-secret`,
+        (args) => `Command failed: wrapper-that-is-not-known ${args.slice(0, 4).join(" ")} (${args[4].replace(/ /g, "+")}) PASSWORD=bare-secret`,
         "TOKEN=canary one",
       );
-      expect(logged).toBe("ERROR: Failed to send reply injection steps to pane %5: Command failed: wrapper-that-is-not-known send-keys -t %5 -l -- (TOKEN=****) PASSWORD=****");
+      expect(logged).toBe("ERROR: Failed to send reply injection steps to pane %5: Command failed: wrapper-that-is-not-known send-keys -t %5 -l (TOKEN=****) PASSWORD=****");
     });
   });
 

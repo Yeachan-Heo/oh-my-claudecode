@@ -77,7 +77,7 @@ afterAll(() => {
 });
 
 describe("a failed send-keys through a tmux that is a .cmd wrapper on native Windows", () => {
-  const COMMAND_LINE = (typed: string): string => `"C:\\Program Files\\psmux\\tmux.cmd" send-keys -t "%%5" -l -- ${typed}`;
+  const COMMAND_LINE = (typed: string): string => `"C:\\Program Files\\psmux\\tmux.cmd" send-keys -t "%%5" -l ${typed}`;
 
   it("switch on: the quotes that quoteForCmd doubled do not end the value, the suffix is not logged", () => {
     vi.stubEnv(SWITCH, "1");
