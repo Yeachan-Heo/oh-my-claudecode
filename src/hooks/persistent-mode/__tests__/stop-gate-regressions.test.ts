@@ -187,6 +187,44 @@ describe('Stop gate regressions', () => {
       expect(result.shouldBlock).toBe(true);
       expect(result.mode).toBe('ralph');
     });
+
+    it('does not attribute a codex critic run that follows a cd in a compound command', async () => {
+      const sessionId = 'codex-cd-compound';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command: 'cd repo && omc ask codex --agent-prompt critic "verify the task"' },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
+
+    it.each([
+      ['pipe', 'omc ask codex --agent-prompt critic "verify the task" | tail -50'],
+      ['background', 'omc ask codex --agent-prompt critic "verify the task" &'],
+      ['newline', 'omc ask codex --agent-prompt critic "verify the task"\necho done'],
+      ['here-document', "omc ask codex --agent-prompt critic <<'EOF'\nverify the task\nEOF"],
+      ['timeout with a signal flag', 'timeout -s KILL 600 omc ask codex --agent-prompt critic "verify the task"'],
+    ])('does not attribute a codex critic run in a %s form', async (_form, command) => {
+      const sessionId = 'codex-unattributed-form';
+      writeActiveRalph(sessionId);
+      writePendingVerification(sessionId, 'codex', 'req-codex-1');
+      const transcriptPath = writeTranscript(sessionId, reviewerTurn(
+        'Bash',
+        { command },
+        codexApproval,
+      ));
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
   });
 
   describe('reviewer attribution through proxy tool names', () => {
@@ -232,18 +270,61 @@ describe('Stop gate regressions', () => {
       expect(result.mode).toBe('ralph');
     });
 
-    it('counts cache read tokens toward the context percentage', async () => {
-      const sessionId = 'context-cache';
+    it.each(['cache_read_input_tokens', 'cache_creation_input_tokens'])(
+      'does not count %s toward the context percentage',
+      async (field) => {
+        const sessionId = `context-cache-${field}`;
+        writeActiveRalph(sessionId);
+        const transcriptPath = writeTranscript(sessionId, [{
+          type: 'assistant',
+          timestamp: nowIso(),
+          message: {
+            role: 'assistant',
+            usage: { context_window: 200000, input_tokens: 500, [field]: 195500 },
+            content: [{ type: 'tool_use', id: 'tu-x', name: 'Read', input: {} }],
+          },
+        }]);
+
+        const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+        expect(result.shouldBlock).toBe(true);
+        expect(result.mode).toBe('ralph');
+      },
+    );
+
+    it('releases a critical context stop when one usage record carries both the window and the input count', async () => {
+      const sessionId = 'context-same-record';
       writeActiveRalph(sessionId);
       const transcriptPath = writeTranscript(sessionId, [{
         type: 'assistant',
         timestamp: nowIso(),
         message: {
           role: 'assistant',
-          usage: { context_window: 200000, input_tokens: 500, cache_read_input_tokens: 195500 },
-          content: [{ type: 'tool_use', id: 'tu-x', name: 'Read', input: {} }],
+          usage: { context_window: 200000, input_tokens: 190000 },
+          content: [{ type: 'text', text: 'Continuing.' }],
         },
       }]);
+
+      const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(result.shouldBlock).toBe(false);
+    });
+
+    it('releases a critical context stop when the window and the input count sit on separate records', async () => {
+      const sessionId = 'context-split-records';
+      writeActiveRalph(sessionId);
+      const transcriptPath = writeTranscript(sessionId, [
+        {
+          type: 'assistant',
+          timestamp: nowIso(),
+          message: { role: 'assistant', usage: { context_window: 200000 }, content: [{ type: 'text', text: 'Earlier.' }] },
+        },
+        {
+          type: 'assistant',
+          timestamp: nowIso(),
+          message: { role: 'assistant', usage: { input_tokens: 190000 }, content: [{ type: 'text', text: 'Continuing.' }] },
+        },
+      ]);
 
       const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
 
@@ -265,6 +346,17 @@ describe('Stop gate regressions', () => {
       const sessionId = 'wakeup-off';
       writeActiveRalph(sessionId);
       writeWakeup(sessionId, false, false);
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('ralph');
+    });
+
+    it('does not treat a non-pending wakeup with a future due time as pending work', async () => {
+      const sessionId = 'wakeup-not-pending';
+      writeActiveRalph(sessionId);
+      writeWakeup(sessionId, true, false);
 
       const result = await checkPersistentModes(sessionId, testDir);
 
@@ -315,6 +407,39 @@ describe('Stop gate regressions', () => {
       expect(result.mode).toBe('team');
     });
 
+    it('still blocks for an active skill when autoresearch is terminal', async () => {
+      const sessionId = 'autoresearch-terminal-skill';
+      writeState(sessionId, 'autoresearch-state.json', {
+        active: true,
+        current_phase: 'completed',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+      writeState(sessionId, 'skill-active-state.json', { ...skillActive, session_id: sessionId });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('skill-active');
+    });
+
+    it('keeps the terminal ralplan result when no lower-priority mode blocks', async () => {
+      const sessionId = 'ralplan-terminal-only';
+      writeState(sessionId, 'ralplan-state.json', {
+        active: true,
+        current_phase: 'complete',
+        session_id: sessionId,
+        started_at: nowIso(),
+        updated_at: nowIso(),
+      });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(false);
+      expect(result.mode).toBe('ralplan');
+    });
+
     it('still blocks for an active team pipeline when ralplan is terminal', async () => {
       const sessionId = 'ralplan-terminal-team';
       writeState(sessionId, 'ralplan-state.json', {
@@ -363,7 +488,7 @@ describe('Stop gate regressions', () => {
   });
 
   describe('thinking-only streak on a truncated transcript tail', () => {
-    it('keeps blocking when the 32 KB tail cuts off the start of the turn', async () => {
+    it('keeps blocking when a 40 KB tool_result sits before the thinking-only turn', async () => {
       const sessionId = 'truncated-tail';
       writeActiveRalph(sessionId);
       const now = nowIso();
@@ -391,9 +516,65 @@ describe('Stop gate regressions', () => {
             role: 'assistant',
             content: [
               { type: 'thinking', thinking: 'Reviewing the file.' },
-              { type: 'text', text: 'Reviewed big.ts.' },
             ],
           },
+        },
+      ]);
+
+      for (let stop = 1; stop <= 3; stop += 1) {
+        const result = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+        expect(result.shouldBlock).toBe(true);
+      }
+    });
+
+    it('releases the stop on the third thinking-only turn when a transcript over 32 KB has no user record', async () => {
+      const sessionId = 'heavy-thinking-no-user';
+      writeActiveRalph(sessionId);
+      const thinkingOnlyTurn = (text: string) => ({
+        type: 'assistant',
+        timestamp: nowIso(),
+        message: { role: 'assistant', content: [{ type: 'thinking', thinking: text }] },
+      });
+      const transcriptPath = writeTranscript(sessionId, [
+        thinkingOnlyTurn('a'.repeat(14_000)),
+        thinkingOnlyTurn('b'.repeat(14_000)),
+        thinkingOnlyTurn('c'.repeat(14_000)),
+      ]);
+
+      const first = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      const second = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+      const third = await checkPersistentModes(sessionId, testDir, ctx(transcriptPath));
+
+      expect(first.shouldBlock).toBe(true);
+      expect(second.shouldBlock).toBe(true);
+      expect(third.shouldBlock).toBe(false);
+    });
+
+    it('keeps blocking when a tool_result over 1 MiB cuts off the start of the turn', async () => {
+      const sessionId = 'huge-tool-result';
+      writeActiveRalph(sessionId);
+      const now = nowIso();
+      const transcriptPath = writeTranscript(sessionId, [
+        {
+          type: 'assistant',
+          timestamp: now,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'tu-big', name: 'Read', input: { file_path: 'huge.log' } }],
+          },
+        },
+        {
+          type: 'user',
+          timestamp: now,
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'tu-big', content: 'x'.repeat(1_100_000) }],
+          },
+        },
+        {
+          type: 'assistant',
+          timestamp: now,
+          message: { role: 'assistant', content: [{ type: 'thinking', thinking: 'Reading the log.' }] },
         },
       ]);
 
@@ -426,7 +607,7 @@ describe('Stop gate regressions', () => {
   });
 
   describe('team pipeline staleness and autoresearch terminal phases', () => {
-    it('does not block on team state that has not been updated for hours', async () => {
+    it('still blocks on team state that has not been updated for hours', async () => {
       const sessionId = 'team-stale';
       writeState(sessionId, 'team-state.json', {
         active: true,
@@ -438,10 +619,25 @@ describe('Stop gate regressions', () => {
 
       const result = await checkPersistentModes(sessionId, testDir);
 
-      expect(result.shouldBlock).toBe(false);
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('team');
     });
 
-    it('still blocks on fresh team state', async () => {
+    it('still blocks on team state without timestamps', async () => {
+      const sessionId = 'team-no-timestamps';
+      writeState(sessionId, 'team-state.json', {
+        active: true,
+        phase: 'team-exec',
+        session_id: sessionId,
+      });
+
+      const result = await checkPersistentModes(sessionId, testDir);
+
+      expect(result.shouldBlock).toBe(true);
+      expect(result.mode).toBe('team');
+    });
+
+    it('still blocks on fresh team state, async () => {
       const sessionId = 'team-fresh';
       writeState(sessionId, 'team-state.json', {
         active: true,

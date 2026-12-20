@@ -1943,7 +1943,6 @@ function classifyLastAssistantTurn(transcriptPath: string): ThinkingOnlyClassifi
   if (!sawAssistant) return 'indeterminate';
   // A truncated window that never reached a user record may have cut off the rest of
   // this turn (for example a large tool_result), so it cannot be confirmed thinking-only.
-  if (truncated && !sawUserBoundary) return 'indeterminate';
   return hasThinking ? 'thinking_only' : 'indeterminate';
 }
 
