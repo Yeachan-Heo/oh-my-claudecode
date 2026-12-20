@@ -220,6 +220,11 @@ export async function installPostToolUseHook(
   worktreePath: string,
   workerName: string,
 ): Promise<void> {
+  return serializeCadence(worktreePath, () => writePostToolUseHook(worktreePath, workerName));
+}
+
+/** Unqueued body of installPostToolUseHook. Callers must already hold the worktree's cadence queue. */
+async function writePostToolUseHook(worktreePath: string, workerName: string): Promise<void> {
   // Validate up-front so callers cannot pass an injectable name that would
   // later land in the shell hook body. Throws synchronously on bad input.
   assertSafeWorkerName(workerName);
@@ -370,7 +375,8 @@ export async function installCommitCadence(
     }
 
     if (ctx.agentType === 'claude') {
-      await installPostToolUseHook(ctx.worktreePath, ctx.workerName);
+      // Already queued here: the unqueued body, or the call would wait behind this very task.
+      await writePostToolUseHook(ctx.worktreePath, ctx.workerName);
       return { method: 'hook' };
     }
 
