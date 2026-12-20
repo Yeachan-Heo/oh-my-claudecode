@@ -1833,8 +1833,9 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         if items:
             assigned[name] = [own_value(name, v) for v in items]
 
-    def source_candidates(text, depth):
+    def source_candidates(text, depth, known=None):
         """The files of the guard that a `source` or `.` operand may run, with the hook cwd unknown as in source_hits."""
+        current = {name: list(values) for name, values in (assigned if known is None else known).items()}
         try:
             try:
                 found = command_tokens(text, depth > 0)
@@ -1854,12 +1855,24 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         for words in simple:
             index = source_operand_index(words, command_word(words), redirect_words(words))
             if index is not None:
-                for variant in literal_parameter_variants(words[index], assigned):
+                for variant in literal_parameter_variants(words[index], current):
                     for candidate in variant.split():
                         hits.extend(source_hits(candidate, None))
             for token in words:
                 if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
-                    hits.extend(source_candidates(token, depth + 1))
+                    hits.extend(source_candidates(token, depth + 1, current))
+            assignments = [w for w in words if not is_operator(w)]
+            if assignments and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in assignments):
+                for w in assignments:
+                    name, equals, value = w.partition('=')
+                    if equals:
+                        try:
+                            values = current.setdefault(name, [])
+                            own = own_value(name, value)
+                            if own not in values:
+                                values.append(own)
+                        except Exception:
+                            pass
         return list(dict.fromkeys(hits))
 
     tokens = collect(command, 0, MAX_COMMAND_WORDS)
