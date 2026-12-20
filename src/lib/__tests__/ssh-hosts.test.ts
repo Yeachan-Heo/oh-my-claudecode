@@ -9,6 +9,30 @@ import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import { loadSshHosts, sshTargetArgs, validateSshHostEntry } from '../ssh-hosts.js';
 
+const fsTestHooks = vi.hoisted(() => ({
+  readSync: null as null | ((fd: number, length: number) => 'default' | Error | number),
+  closedFds: [] as number[],
+}));
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    readSync: (fd: number, buffer: Buffer, offset: number, length: number, position: number | null): number => {
+      const action = fsTestHooks.readSync?.(fd, length) ?? 'default';
+      if (action instanceof Error) throw action;
+      if (typeof action === 'number') {
+        return actual.readSync(fd, buffer, offset, Math.min(length, action), position);
+      }
+      return actual.readSync(fd, buffer, offset, length, position);
+    },
+    closeSync: (fd: number): void => {
+      fsTestHooks.closedFds.push(fd);
+      actual.closeSync(fd);
+    },
+  };
+});
+
 const FIXED_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes'];
 
 let root: string;
@@ -82,12 +106,15 @@ describe('validateSshHostEntry', () => {
     expect(result).toEqual({ ok: true, entry: { name: 'prod', host: 'example.com' } });
   });
 
-  it('rejects a key path containing OpenSSH % expansion syntax', () => {
-    const percentKey = join(root, 'id%foo');
-    writeFileSync(percentKey, 'key');
-    const result = validateSshHostEntry({ name: 'prod', host: 'example.com', key: percentKey });
-    expect(result).toEqual({ ok: false, reason: 'key path must not contain "%"' });
-  });
+  it.each(['id%foo', 'id${OMC_REVIEW_KEY}', 'id$OMC_REVIEW_KEY'])(
+    'rejects a key path containing OpenSSH expansion syntax: %s',
+    (filename) => {
+      const keyPath = join(root, filename);
+      writeFileSync(keyPath, 'key');
+      const result = validateSshHostEntry({ name: 'prod', host: 'example.com', key: keyPath });
+      expect(result).toEqual({ ok: false, reason: 'key path must not contain "$" or "%"' });
+    },
+  );
 });
 
 describe('loadSshHosts', () => {
@@ -248,6 +275,57 @@ describe('loadSshHosts', () => {
     expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain('ssh host registry (project) skipped:');
+  });
+
+  it('retries an interrupted project read, resumes a partial read, and closes the descriptor', () => {
+    writeProjectHosts([{ name: 'staging', host: 'staging.example.com' }]);
+    const requestedLengths: number[] = [];
+    let calls = 0;
+    let projectFd: number | undefined;
+    fsTestHooks.closedFds.length = 0;
+    fsTestHooks.readSync = (fd, length) => {
+      calls += 1;
+      projectFd ??= fd;
+      requestedLengths.push(length);
+      if (calls === 1) return Object.assign(new Error('interrupted'), { code: 'EINTR' });
+      if (calls === 2) return 7;
+      return 'default';
+    };
+    try {
+      expect(loadSshHosts()).toEqual([{ name: 'staging', host: 'staging.example.com', scope: 'project' }]);
+      expect(calls).toBeGreaterThanOrEqual(4);
+      expect(requestedLengths.every((length) => length <= 64 * 1024 + 1)).toBe(true);
+      expect(projectFd).toBeDefined();
+      expect(fsTestHooks.closedFds).toContain(projectFd);
+    } finally {
+      fsTestHooks.readSync = null;
+    }
+  });
+
+  it('closes the project descriptor and keeps user hosts when a read fails', () => {
+    writeUserHosts([{ name: 'home', host: 'home.example.com' }]);
+    writeProjectHosts([{ name: 'staging', host: 'staging.example.com' }]);
+    const requestedLengths: number[] = [];
+    let calls = 0;
+    let failedFd: number | undefined;
+    fsTestHooks.closedFds.length = 0;
+    fsTestHooks.readSync = (fd, length) => {
+      calls += 1;
+      requestedLengths.push(length);
+      if (calls <= 2) return 'default';
+      failedFd ??= fd;
+      return Object.assign(new Error('simulated read failure'), { code: 'EIO' });
+    };
+    try {
+      expect(loadSshHosts()).toEqual([{ name: 'home', host: 'home.example.com', scope: 'user' }]);
+      expect(warnings).toEqual(['ssh host registry (project) is ignored: simulated read failure']);
+      expect(requestedLengths.every((length) => length <= 64 * 1024 + 1)).toBe(true);
+      expect(failedFd).toBeDefined();
+      expect(fsTestHooks.closedFds).toContain(failedFd);
+      expect(fsTestHooks.closedFds).toHaveLength(2);
+    } finally {
+      fsTestHooks.readSync = null;
+    }
   });
 
   it('refuses a registry file larger than 64 KiB without reading its content', () => {
