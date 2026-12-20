@@ -1,10 +1,12 @@
 import { execFileSync } from 'child_process';
+import { createHash } from 'crypto';
 import { createReadStream } from 'fs';
 import { basename, dirname, join, normalize, relative, resolve, sep } from 'path';
 import { createInterface } from 'readline';
 import { resolveToWorktreeRoot, validateSessionId, validateWorkingDirectory } from '../../lib/worktree-paths.js';
 import { listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { getSessionFile, uniqueSortedTargets, type SessionFile } from '../session-targets.js';
+import { redactImportedText } from '../session-import/redact.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath, isTruncatedProjectDirectory } from '../../utils/encode-project-path.js';
 import { CLAUDE_DEFAULT_CONTEXT_LIMIT } from '../../hooks/preemptive-compaction/constants.js';
@@ -21,6 +23,8 @@ const IMMATERIAL_RESULT_CHARS = 16;
 const ACTION_TARGET_CHARS = 60;
 const REPEATED_ACTION_MIN = 3;
 const REPEATED_ACTION_LIMIT = 5;
+// Edits are the work itself; only the repetition of a command or a search is a friction signal.
+const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
 
 interface MutableHygiene {
   records: number;
@@ -29,10 +33,10 @@ interface MutableHygiene {
   hookBytes: number;
   toolResults: number;
   immaterialResults: number;
-  toolUses: number;
   toolUseIds: Set<string>;
+  toolUsesWithoutId: number;
   toolResultIds: Set<string>;
-  actionCounts: Map<string, number>;
+  actionCounts: Map<string, { label: string; count: number }>;
 }
 
 interface MutableSessionStats {
@@ -285,8 +289,8 @@ function newHygiene(): MutableHygiene {
     hookBytes: 0,
     toolResults: 0,
     immaterialResults: 0,
-    toolUses: 0,
     toolUseIds: new Set(),
+    toolUsesWithoutId: 0,
     toolResultIds: new Set(),
     actionCounts: new Map(),
   };
@@ -298,12 +302,18 @@ function isHookAttachment(record: Record<string, unknown>): boolean {
   return typeof type === 'string' && HOOK_ATTACHMENT_TYPES.has(type);
 }
 
-function actionLabel(block: Record<string, unknown>): string | undefined {
+// The repetition key is the hash of the full target and its scope, so long commands with a common prefix stay apart. The label
+// is the target as it is printed: redacted first (a token in a command must not reach the report), then cut.
+function actionOf(block: Record<string, unknown>): { key: string; label: string } | undefined {
   const input = block.input;
-  if (typeof block.name !== 'string' || !input || typeof input !== 'object') return undefined;
+  if (typeof block.name !== 'string' || EDIT_TOOLS.has(block.name) || !input || typeof input !== 'object') return undefined;
   const fields = input as Record<string, unknown>;
   const target = [fields.command, fields.file_path, fields.pattern].find((value): value is string => typeof value === 'string');
-  return target === undefined ? undefined : `${block.name}:${target.slice(0, ACTION_TARGET_CHARS)}`;
+  if (target === undefined) return undefined;
+  const scope = typeof fields.path === 'string' ? fields.path : '';
+  const key = createHash('sha256').update(JSON.stringify([block.name, target, scope])).digest('hex');
+  const shown = redactImportedText(scope === '' ? target : `${target} in ${scope}`).value.slice(0, ACTION_TARGET_CHARS);
+  return { key, label: `${block.name}:${shown}` };
 }
 
 function toolResultText(block: Record<string, unknown>): string {
@@ -321,19 +331,23 @@ function toolResultText(block: Record<string, unknown>): string {
 function countHygieneBlocks(record: Record<string, unknown>, counters: MutableHygiene): void {
   const content = getMessageContent(record);
   if (!Array.isArray(content)) return;
-  const errored = isErrorResult(record);
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
     const entry = block as Record<string, unknown>;
     if (entry.type === 'tool_use') {
-      counters.toolUses += 1;
       if (typeof entry.id === 'string') counters.toolUseIds.add(entry.id);
-      const label = actionLabel(entry);
-      if (label !== undefined) counters.actionCounts.set(label, (counters.actionCounts.get(label) ?? 0) + 1);
+      else counters.toolUsesWithoutId += 1;
+      const action = actionOf(entry);
+      if (action === undefined) continue;
+      const seen = counters.actionCounts.get(action.key);
+      if (seen) seen.count += 1;
+      else counters.actionCounts.set(action.key, { label: action.label, count: 1 });
     } else if (entry.type === 'tool_result') {
       counters.toolResults += 1;
       if (typeof entry.tool_use_id === 'string') counters.toolResultIds.add(entry.tool_use_id);
-      if (!errored && toolResultText(entry).trim().length <= IMMATERIAL_RESULT_CHARS) counters.immaterialResults += 1;
+      // Each result is judged by its own flag: a failed sibling in the same record does not make this one material.
+      const failed = entry.is_error === true || entry.isError === true;
+      if (!failed && toolResultText(entry).trim().length <= IMMATERIAL_RESULT_CHARS) counters.immaterialResults += 1;
     }
   }
 }
@@ -359,7 +373,7 @@ function computeHygiene(counters: MutableHygiene): SessionFrictionHygiene {
   for (const id of counters.toolUseIds) {
     if (counters.toolResultIds.has(id)) toolUsesWithResult += 1;
   }
-  const repeatedActionLabels = Array.from(counters.actionCounts, ([label, count]) => ({ label, count }))
+  const repeatedActionLabels = Array.from(counters.actionCounts.values(), ({ label, count }) => ({ label, count }))
     .filter((entry) => entry.count >= REPEATED_ACTION_MIN)
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
     .slice(0, REPEATED_ACTION_LIMIT);
@@ -374,9 +388,10 @@ function computeHygiene(counters: MutableHygiene): SessionFrictionHygiene {
     immaterialResults: counters.immaterialResults,
     immaterialDensity: ratio(counters.immaterialResults, counters.toolResults),
     repeatedActionLabels,
-    toolUses: counters.toolUses,
+    toolUses: counters.toolUseIds.size,
+    toolUsesWithoutId: counters.toolUsesWithoutId,
     toolUsesWithResult,
-    attributionCoverage: ratio(toolUsesWithResult, counters.toolUses),
+    attributionCoverage: ratio(toolUsesWithResult, counters.toolUseIds.size),
   };
 }
 

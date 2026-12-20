@@ -26,6 +26,7 @@ export interface SessionFrictionHygiene {
   immaterialDensity: number | null;
   repeatedActionLabels: Array<{ label: string; count: number }>;
   toolUses: number;
+  toolUsesWithoutId: number;
   toolUsesWithResult: number;
   attributionCoverage: number | null;
 }

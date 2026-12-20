@@ -2060,7 +2060,9 @@ async function main() {
     if (process.env.OMC_PUBLIC_BOUNDARY_LOCK === '1') {
       try {
         const { snapshotPublicBoundaryRules } = await import(pathToFileURL(join(__dirname, 'lib', 'public-boundary.mjs')).href);
-        await snapshotPublicBoundaryRules({ directory, sessionId, configPath: join(getClaudeConfigDir(), '.omc-config.json') });
+        // A compact or resume start of the same session keeps the snapshot it already has: a rules change does not get in that way.
+        const keepExisting = data.source === 'compact' || data.source === 'resume';
+        await snapshotPublicBoundaryRules({ directory, sessionId, configPath: join(getClaudeConfigDir(), '.omc-config.json'), keepExisting });
       } catch { /* non-fatal: the guard refuses sends until a snapshot exists */ }
     }
     if (process.env.CLAUDE_PLUGIN_ROOT) {

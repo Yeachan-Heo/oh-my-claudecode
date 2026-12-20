@@ -448,12 +448,15 @@ function readSnapshot(path) {
 /**
  * SessionStart with the lock on: takes the rules of the session into its snapshot. Does nothing while the lock is off.
  *
- * @param {{ directory: string, sessionId: string | undefined, configPath: string, env?: NodeJS.ProcessEnv }} call
+ * keepExisting (a compact or resume start) keeps a snapshot the session already has; a startup or clear takes the rules as they are.
+ *
+ * @param {{ directory: string, sessionId: string | undefined, configPath: string, env?: NodeJS.ProcessEnv, keepExisting?: boolean }} call
  */
-export async function snapshotPublicBoundaryRules({ directory, sessionId, configPath, env = process.env }) {
+export async function snapshotPublicBoundaryRules({ directory, sessionId, configPath, env = process.env, keepExisting = false }) {
   if (!lockOn(env)) return;
   const path = await publicBoundarySnapshotPath(directory, sessionId);
   if (path === null) return;
+  if (keepExisting && existsSync(path)) return;
   writeSnapshot(path, rulesFingerprint({ configPath, env }));
 }
 
