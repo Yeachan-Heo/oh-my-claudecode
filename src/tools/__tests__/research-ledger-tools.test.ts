@@ -64,6 +64,20 @@ describe('research_ledger claim and evidence', () => {
     expect(existsSync(researchLedgerPath('run-1'))).toBe(false);
   });
 
+  it.each(['evidenceNeeded', 'sourceConflictPolicy', 'dropCondition', 'verifierChecks'])(
+    'refuses a claim without %s and leaves the ledger unchanged',
+    async (field) => {
+      await call(claimArgs('run-1', 'first'));
+      const before = readFileSync(researchLedgerPath('run-1'), 'utf-8');
+      const args = claimArgs('run-1', 'second');
+      delete args[field];
+      const result = await call(args);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain(field);
+      expect(readFileSync(researchLedgerPath('run-1'), 'utf-8')).toBe(before);
+    },
+  );
+
   it('refuses evidence for an unknown claimId', async () => {
     const result = await call(evidenceArgs('run-1', 'c9', 'a', 'support'));
     expect(result.isError).toBe(true);

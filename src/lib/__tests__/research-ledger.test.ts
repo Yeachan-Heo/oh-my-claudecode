@@ -102,6 +102,17 @@ describe('validateResearchPlanItem', () => {
     const result = validateResearchPlanItem(item({ confidence: 'certain' as ResearchPlanItem['confidence'] }));
     expect(result.errors).toContain('confidence must be one of: low, medium, high');
   });
+
+  it.each(['evidenceNeeded', 'sourceConflictPolicy', 'dropCondition', 'verifierChecks'])(
+    'rejects an item without %s',
+    (field) => {
+      const incomplete = { ...item() } as Record<string, unknown>;
+      delete incomplete[field];
+      const result = validateResearchPlanItem(incomplete as Partial<ResearchPlanItem>);
+      expect(result.valid).toBe(false);
+      expect(result.errors.some((error) => error.includes(field))).toBe(true);
+    },
+  );
 });
 
 describe('validateResearchEvidenceEntry', () => {
