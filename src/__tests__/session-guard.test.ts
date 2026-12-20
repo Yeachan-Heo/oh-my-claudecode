@@ -3,7 +3,7 @@
  * Every hook run gets its own temporary home, state and log directories; the state is written by the library the hook reads.
  */
 
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -307,5 +307,48 @@ describe('session guard CLI', () => {
     const result = runCli(['guard', 'src'], null);
     expect(result.status).toBe(2);
     expect(readGuardState(guardStateDir, '')).toBeNull();
+  });
+});
+
+describe('guard skill resolves the CLI', () => {
+  const SKILL_PATH = join(process.cwd(), 'skills', 'guard', 'SKILL.md');
+
+  // The first bash block of the skill resolves $cli; its node line runs the CLI and is left out here.
+  function resolverScript(): string {
+    const block = /```bash\n([\s\S]*?)```/.exec(readFileSync(SKILL_PATH, 'utf8'))?.[1] ?? '';
+    return block.split('\n').filter((line) => !line.startsWith('node ')).join('\n');
+  }
+
+  // Runs the resolver with the given environment and returns the path it sets (empty when it sets none).
+  function resolveCli(env: Record<string, string>): string {
+    const result = spawnSync('bash', ['-c', `${resolverScript()}\nprintf '%s' "$cli"`], {
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...env },
+      encoding: 'utf8',
+    });
+    expect(result.status, result.stderr).toBe(0);
+    return result.stdout;
+  }
+
+  it('finds the CLI through the omc binary when neither plugin variable is set', () => {
+    // A standalone install: the omc binary sits in <package>/bin and the CLI in <package>/scripts.
+    const pkg = join(tmp, 'standalone', 'pkg');
+    mkdirSync(join(pkg, 'bin'), { recursive: true });
+    mkdirSync(join(pkg, 'scripts'), { recursive: true });
+    writeFileSync(join(pkg, 'scripts', 'session-guard-cli.mjs'), '');
+    writeFileSync(join(pkg, 'bin', 'omc'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(pkg, 'bin', 'omc'), 0o755);
+
+    const resolved = resolveCli({ PATH: `${join(pkg, 'bin')}:${process.env.PATH ?? ''}`, CLAUDE_PLUGIN_ROOT: '', OMC_PLUGIN_ROOT: '' });
+
+    expect(resolved).not.toBe('');
+    expect(realpathSync(resolved)).toBe(realpathSync(join(pkg, 'scripts', 'session-guard-cli.mjs')));
+  });
+
+  it('uses CLAUDE_PLUGIN_ROOT when it is set', () => {
+    const plugin = join(tmp, 'plugin');
+    mkdirSync(join(plugin, 'scripts'), { recursive: true });
+    writeFileSync(join(plugin, 'scripts', 'session-guard-cli.mjs'), '');
+
+    expect(resolveCli({ CLAUDE_PLUGIN_ROOT: plugin, OMC_PLUGIN_ROOT: '' })).toBe(join(plugin, 'scripts', 'session-guard-cli.mjs'));
   });
 });
