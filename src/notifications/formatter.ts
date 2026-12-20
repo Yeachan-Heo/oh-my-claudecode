@@ -207,8 +207,11 @@ const PERMISSION_DENIED_SCAN_LINE_RE =
   /^(?:find|grep|rg): .*permission denied$/i;
 const CLEAN_DIAGNOSTIC_QUERY_RE =
   /^(?:[$❯>#]\s*)?(?:rg|ripgrep|grep)\b.*\b(?:severity\s*[:=]\s*["']?error["']?|diagnostic(?:s)?|lsp_diagnostics(?:_directory)?)\b/i;
+// A line opening with "[" is a log tag (e.g. "[ERROR] ...") when "[" is followed by a bracketed
+// token with no JSON punctuation; every other "{" or "[" opening, including a wrapped fragment
+// with no closing bracket, is treated as JSON.
 const JSONISH_LINE_RE =
-  /^(?:\{\s*(?:"|\})|\[\s*(?:[{"[\]])|"(?:[^"\\]|\\.)+"\s*:|'(?:[^'\\]|\\.)+'\s*:)/;
+  /^(?:\{|\[(?![^\]"'{}\[,]+\])|"(?:[^"\\]|\\.)+"\s*:|'(?:[^'\\]|\\.)+'\s*:)/;
 const REQUEST_RESPONSE_LITERAL_RE =
   /^(?:payload|request|response|input|output|args|params|body|mcp)\s*[:=]\s*[{[]/i;
 const CODE_LITERAL_PREFIX_RE =
@@ -264,7 +267,7 @@ function trimReviewSeedPrefix(lines: string[]): string[] {
 function looksLikeStructuredAlertLiteral(line: string): boolean {
   const trimmed = line.trim();
   if (!STRUCTURED_ALERT_KEYWORD_RE.test(trimmed)) return false;
-  if (/^(?:\{.*\}|\[.*\])$/.test(trimmed) && /["'{\[\]}:,]/.test(trimmed)) return true;
+  if (/^(?:\{.*\}|\[.*\])$/.test(trimmed) && JSONISH_LINE_RE.test(trimmed) && /["'{\[\]}:,]/.test(trimmed)) return true;
   if (JSONISH_LINE_RE.test(trimmed)) return true;
   if (CODE_LITERAL_PREFIX_RE.test(trimmed) && /["'`{}[\]()=>]/.test(trimmed)) return true;
   return false;
