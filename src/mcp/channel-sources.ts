@@ -75,6 +75,7 @@ export function parseChannelSourceList(value: string | undefined): string[] {
     .filter((name) => name.length > 0);
 }
 
+/** The source names the server starts. Unset means the inbox, as the server ran it before sources existed; an empty value starts none. */
 export function channelSourceNames(value: string | undefined): string[] {
-  return parseChannelSourceList(value);
+  return value === undefined ? ['inbox'] : parseChannelSourceList(value);
 }

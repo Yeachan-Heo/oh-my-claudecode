@@ -508,8 +508,10 @@ Variables read by the server process:
 
 | Variable                      | Default | Description |
 | ----------------------------- | ------- | ----------- |
-| `OMC_CHANNEL_SOURCES`         | empty   | Comma-separated source names to start. With the default no source runs. `omc channel launch` sets it from `--sources` (default `inbox`, the AI comments that `omc watch comments --sink channel` writes). |
+| `OMC_CHANNEL_SOURCES`         | `inbox` | Comma-separated source names to start. Unset starts the inbox, the AI comments that `omc watch comments --sink channel` writes; an empty value starts no source. `omc channel launch` sets it from `--sources` (default `inbox`). |
 | `OMC_CHANNEL_ALLOWED_SENDERS` | empty   | Comma-separated `<source>:<sender>` entries. An event with a sender reaches the session only when its entry is listed exactly; a bare sender name matches nothing. An event without a sender passes only from a trusted source. |
+
+Only the inbox source ships in this release. The inbox is delivered directly from its queue and does not pass the sender gate, which applies to events a source sends through its context. The durable and singleton options are a framework for later sources: no source here uses them, so `channel_ack`, the lease and redelivery run only with sources registered in tests.
 
 A durable source keeps each event in `state/channel/<source>/pending.jsonl` until the model calls `channel_ack` with the event's `event_id`. Unacknowledged events are sent again on the next start with `redelivery` set to their count, up to three times, then they move to `dead.jsonl`. A singleton source runs in one session at a time; its lease is `state/channel/<source>.lease` and it is taken over when the holder's process is gone or the lease is not refreshed for 30 seconds. `state/` is the project's OMC state root. Channel content reaches the session framed as untrusted data.
 

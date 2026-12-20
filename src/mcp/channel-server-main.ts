@@ -9,7 +9,7 @@ import { createChannelServer, pollChannelInbox, runChannelServer } from './chann
 
 hardenWindowsExeSearch();
 
-// The inbox is the file queue that `omc watch comments --sink channel` writes. It runs only when listed in OMC_CHANNEL_SOURCES.
+// The inbox is the file queue that `omc watch comments --sink channel` writes. It starts unless OMC_CHANNEL_SOURCES is set without it. It is delivered directly, not through emit, so the sender gate does not see its events.
 registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));
 
 async function main(): Promise<void> {
