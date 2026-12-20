@@ -524,6 +524,43 @@ describe('Input Normalization Security', () => {
     expect(normalized.toolName).toBe('SnakeTool');
     expect(normalized.directory).toBe('/snake/dir');
   });
+
+  it('should keep hook_event_name and hookEventName on the normalized input', () => {
+    const snake = normalizeHookInput({
+      session_id: 'test',
+      cwd: '/tmp',
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+    }, 'pre-tool-use');
+    expect((snake as Record<string, unknown>).hookEventName).toBe('PreToolUse');
+
+    const camel = normalizeHookInput({
+      sessionId: 'test',
+      directory: '/tmp',
+      hookEventName: 'PreToolUse',
+      toolName: 'Bash',
+    }, 'pre-tool-use');
+    expect((camel as Record<string, unknown>).hookEventName).toBe('PreToolUse');
+  });
+
+  it('should not throw when transcript_path is a non-string inside a worktree cwd', () => {
+    const raw = {
+      session_id: 's1',
+      cwd: '/work/app/.claude/worktrees/wt1',
+      transcript_path: 123,
+    };
+    expect(() => normalizeHookInput(raw, 'session-end')).not.toThrow();
+    expect((normalizeHookInput(raw, 'session-end') as Record<string, unknown>).transcript_path).toBe(123);
+  });
+
+  it('should not throw when cwd is a non-string and transcript_path is a string', () => {
+    const raw = {
+      session_id: 's1',
+      cwd: 123,
+      transcript_path: '/nonexistent/dir/transcript.jsonl',
+    };
+    expect(() => normalizeHookInput(raw, 'pre-tool-use')).not.toThrow();
+  });
 });
 
 // ============================================================================
