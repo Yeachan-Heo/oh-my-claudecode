@@ -49,7 +49,7 @@ export const WARNED_EXTENSIONS = [
 ];
 
 /** Tools that perform file modifications */
-export const WRITE_EDIT_TOOLS = ['Write', 'Edit', 'write', 'edit'];
+export const WRITE_EDIT_TOOLS = ['Write', 'Edit', 'write', 'edit', 'NotebookEdit', 'MultiEdit'];
 
 /** Reminder when orchestrator performs direct file work */
 export const DIRECT_WORK_REMINDER = `
