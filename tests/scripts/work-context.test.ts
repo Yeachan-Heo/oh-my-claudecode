@@ -176,22 +176,39 @@ describe('workContextNoteFor', () => {
 
   it('does not repeat the note after a low-confidence prompt between two knowledge prompts', async () => {
     const root = fixtureProject();
-    expect(await workContextNoteFor(root, 'session-a', knowledge())).toContain(NOTE_START);
-    expect(await workContextNoteFor(root, 'session-a', lowConfidence())).toBe('');
-    expect(await workContextNoteFor(root, 'session-a', knowledge())).toBe('');
+    const first = await workContextNoteFor(root, 'session-a', knowledge());
+    expect(first.text).toContain(NOTE_START);
+    first.commit();
+    const low = await workContextNoteFor(root, 'session-a', lowConfidence());
+    expect(low.text).toBe('');
+    low.commit();
+    const second = await workContextNoteFor(root, 'session-a', knowledge());
+    expect(second.text).toBe('');
+    second.commit();
   });
 
   it('gives the note again after a confident dev reading in the same session', async () => {
     const root = fixtureProject();
-    expect(await workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
-    expect(await workContextNoteFor(root, 'session-b', devHigh())).toBe('');
-    expect(await workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
+    const first = await workContextNoteFor(root, 'session-b', knowledge());
+    expect(first.text).toContain(NOTE_START);
+    first.commit();
+    const dev = await workContextNoteFor(root, 'session-b', devHigh());
+    expect(dev.text).toBe('');
+    dev.commit();
+    const second = await workContextNoteFor(root, 'session-b', knowledge());
+    expect(second.text).toContain(NOTE_START);
+    second.commit();
   });
 
-  it('records the state at the canonical session path', async () => {
+  it('records the state at the canonical session path only when committed', async () => {
     const root = fixtureProject();
-    expect(await workContextNoteFor(root, 'session-c', knowledge())).toContain(NOTE_START);
     const record = join(root, '.omc', 'state', 'sessions', 'session-c', 'work-context-seen.json');
+    const first = await workContextNoteFor(root, 'session-c', knowledge());
+    expect(first.text).toContain(NOTE_START);
+    expect(existsSync(record)).toBe(false);
+    const retry = await workContextNoteFor(root, 'session-c', knowledge());
+    expect(retry.text).toContain(NOTE_START);
+    retry.commit();
     expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({ context: 'knowledge' });
   });
 
@@ -216,11 +233,15 @@ describe('workContextNoteFor', () => {
     process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
     try {
       writeFileSync(readFile, JSON.stringify({ context: 'knowledge' }));
-      expect(await workContextNoteFor(root, 'session-d', knowledge())).toBe('');
+      const seen = await workContextNoteFor(root, 'session-d', knowledge());
+      expect(seen.text).toBe('');
+      seen.commit();
       expect(existsSync(writeFile)).toBe(false);
 
       rmSync(readFile);
-      expect(await workContextNoteFor(root, 'session-e', knowledge())).toContain(NOTE_START);
+      const fresh = await workContextNoteFor(root, 'session-e', knowledge());
+      expect(fresh.text).toContain(NOTE_START);
+      fresh.commit();
       expect(JSON.parse(readFileSync(writeFile, 'utf8'))).toEqual({ context: 'knowledge' });
       const resolver = (await import(pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href)) as {
         calls: unknown[];
@@ -238,8 +259,12 @@ describe('workContextNoteFor', () => {
 
   it('gives the note on every due prompt without a valid session id, and records nothing', async () => {
     const root = fixtureProject();
-    expect(await workContextNoteFor(root, '', knowledge())).toContain(NOTE_START);
-    expect(await workContextNoteFor(root, '../escape', knowledge())).toContain(NOTE_START);
+    const empty = await workContextNoteFor(root, '', knowledge());
+    expect(empty.text).toContain(NOTE_START);
+    empty.commit();
+    const escape = await workContextNoteFor(root, '../escape', knowledge());
+    expect(escape.text).toContain(NOTE_START);
+    escape.commit();
     expect(existsSync(join(root, '.omc', 'state'))).toBe(false);
   });
 });
@@ -336,6 +361,14 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
   it('gives no note for a document project while the switch is off', () => {
     const cwd = projectWith({ 'notes/a.md': '', 'notes/b.docx': '' });
     expect(runKeywordHook(cwd, 'hello there', 'session-docs-off')).not.toContain(NOTE_START);
+  });
+
+  it('does not record the note when an early return drops it', () => {
+    const cwd = fixtureProject();
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+    expect(runKeywordHook(cwd, 'stopomc', 'session-cancel', ON)).not.toContain(NOTE_START);
+    expect(existsSync(join(cwd, '.omc', 'state', 'sessions', 'session-cancel', 'work-context-seen.json'))).toBe(false);
+    expect(runKeywordHook(cwd, 'hello there', 'session-cancel', ON)).toContain(NOTE_START);
   });
 });
 

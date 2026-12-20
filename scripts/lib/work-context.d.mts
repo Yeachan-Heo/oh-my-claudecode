@@ -71,14 +71,21 @@ export const KNOWLEDGE_WORK_NOTE: string;
  */
 export function scanProjectFiles(directory: string, limit?: number): string[];
 
+/** The pending work context note: text is empty when none is due; commit() writes the seen record after the hook prints the note. */
+export interface WorkContextNote {
+  text: string;
+  commit(): void;
+}
+
 /**
  * The hook note with its trailing blank line, or '' when none is due: the result is knowledge with high or medium
- * confidence, and the session has not had the note since the context last changed. Records the last confident result
- * (knowledge, or other for a dev reading) in the session state file work-context-seen.json, resolved through the
- * canonical session path helper, when the session id is valid. A low-confidence result leaves the record unchanged.
+ * confidence, and the session has not had the note since the context last changed. The last confident result
+ * (knowledge, or other for a dev reading) is recorded in the session state file work-context-seen.json, resolved through
+ * the canonical session path helper, when the session id is valid and commit() is called. A low-confidence result leaves
+ * the record unchanged.
  */
 export function workContextNoteFor(
   directory: string,
   sessionId: string | undefined,
   result: WorkContextResult,
-): Promise<string>;
+): Promise<WorkContextNote>;

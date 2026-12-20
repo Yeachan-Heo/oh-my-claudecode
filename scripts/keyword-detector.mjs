@@ -2509,6 +2509,8 @@ async function main() {
     const taskSizeNotes = [];
 
     // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    // Its seen record is committed only when the note is included in the hook output.
+    let commitWorkContextNote = () => {};
     if (process.env.OMC_KNOWLEDGE_MODE === '1') {
       const workContext = detectWorkContext({
         prompt: cleanPrompt,
@@ -2516,7 +2518,8 @@ async function main() {
         state: readWorkContextMode(omcRoot),
       });
       const workContextNote = await workContextNoteFor(directory, sessionId, workContext);
-      if (workContextNote) taskSizeNotes.push(workContextNote);
+      commitWorkContextNote = workContextNote.commit;
+      if (workContextNote.text) taskSizeNotes.push(workContextNote.text);
     }
 
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
@@ -2779,6 +2782,7 @@ async function main() {
     if (resolved.length === 0) {
       const notes = [listNotes.text, ...taskSizeNotes].filter(Boolean);
       if (listNotes.text) listNotes.commit();
+      commitWorkContextNote();
       console.log(JSON.stringify(notes.length > 0
         ? createHookOutput(notes.join(''))
         : { continue: true, suppressOutput: true }));
@@ -2821,6 +2825,7 @@ async function main() {
         return;
       }
       if (activationError) {
+        commitWorkContextNote();
         console.log(JSON.stringify(createHookOutput(
           taskSizeNotes.join('') + `[OMC STATE ERROR] ${activationError} No ${mode.name} state was activated.`,
         )));
@@ -2846,6 +2851,7 @@ async function main() {
 
     if (resolved.length === 0 && additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
+      commitWorkContextNote();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       return;
     }
@@ -2856,6 +2862,7 @@ async function main() {
 
     if (additionalContextParts.length > 0) {
       if (listNotes.text) listNotes.commit();
+      commitWorkContextNote();
       console.log(JSON.stringify(createHookOutput(additionalContextParts.join(''))));
       return;
     }

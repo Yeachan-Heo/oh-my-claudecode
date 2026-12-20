@@ -147,32 +147,39 @@ function readSeen(path) {
  * the record as it is, so an unclear prompt between two knowledge prompts does not repeat the note.
  * The session record is resolved through the canonical session path helper with the custom file name
  * work-context-seen.json, so reads use its effective read path and writes its session-scoped write path. Without a valid
- * session id nothing is recorded, and the note is given on every due prompt.
+ * session id nothing is recorded, and the note is given on every due prompt. The record is written only when the caller
+ * calls commit(), after the note is included in the hook output.
  */
 export async function workContextNoteFor(directory, sessionId, result) {
   const due = result.context === 'knowledge' && result.confidence !== 'low';
   const note = `${KNOWLEDGE_WORK_NOTE}\n\n`;
-  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return due ? note : '';
+  const none = { text: '', commit() {} };
+  if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) {
+    return due ? { text: note, commit() {} } : none;
+  }
   let paths;
   try {
     paths = await resolveSessionStatePathsForHook(directory, 'work-context', sessionId, {
       fileName: 'work-context-seen.json',
     });
   } catch {
-    return due ? note : '';
+    return due ? { text: note, commit() {} } : none;
   }
   const previous = readSeen(paths.readPath);
   let recorded = previous;
   if (due) recorded = 'knowledge';
   else if (result.context === 'dev' && result.confidence !== 'low') recorded = 'other';
-  if (recorded !== previous) {
-    try {
-      atomicWriteFileSync(paths.writePath, `${JSON.stringify({ context: recorded })}\n`);
-    } catch {
-      // The hook fails open: without a record the note can repeat, which is bounded by the block size.
-    }
-  }
-  return due && previous !== 'knowledge' ? note : '';
+  return {
+    text: due && previous !== 'knowledge' ? note : '',
+    commit() {
+      if (recorded === previous) return;
+      try {
+        atomicWriteFileSync(paths.writePath, `${JSON.stringify({ context: recorded })}\n`);
+      } catch {
+        // The hook fails open: without a record the note can repeat, which is bounded by the block size.
+      }
+    },
+  };
 }
 
 function confidenceFor(lead) {
