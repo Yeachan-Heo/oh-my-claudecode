@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import * as esbuild from 'esbuild';
@@ -27,6 +27,14 @@ function artifactOf(text: string): string {
   const match = /^Saved artifact: (.+)$/.exec(text.split('\n').at(-1) ?? '');
   if (!match) throw new Error(`no artifact line in result: ${text}`);
   return match[1];
+}
+
+function filesIn(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    return entry.isDirectory() ? filesIn(path) : [path];
+  });
 }
 
 beforeAll(() => {
@@ -224,6 +232,52 @@ describe('render_mermaid without a built worker bundle', () => {
       expect(result?.isError).toBeFalsy();
       expect(result?.content[0].text).toContain('A');
       artifactOf(result?.content[0].text ?? '');
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+
+  it('reports a missing module resolver without writing an artifact', async () => {
+    vi.resetModules();
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      toolWorkerScriptPath: () => {
+        throw new Error('Tool worker script not found');
+      },
+    }));
+    const before = filesIn(stateRoot);
+    try {
+      const { createRenderMermaidTool } = await import('../mermaid-tools.js');
+      const result = await createRenderMermaidTool(1000, null).handler({ mermaid: FLOW });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Mermaid renderer is not available; run `npm run build`');
+      expect(result.content[0].text).toContain('module resolution is unavailable');
+      expect(filesIn(stateRoot)).toEqual(before);
+    } finally {
+      vi.doUnmock('../run-in-worker.js');
+      vi.resetModules();
+    }
+  });
+
+  it('reports a failed renderer resolution without writing an artifact', async () => {
+    vi.resetModules();
+    vi.doMock('../run-in-worker.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../run-in-worker.js')>()),
+      toolWorkerScriptPath: () => {
+        throw new Error('Tool worker script not found');
+      },
+    }));
+    const before = filesIn(stateRoot);
+    try {
+      const { createRenderMermaidTool } = await import('../mermaid-tools.js');
+      const result = await createRenderMermaidTool(1000, () => {
+        throw new Error('cannot resolve beautiful-mermaid');
+      }).handler({ mermaid: FLOW });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('Mermaid renderer is not available; run `npm run build`');
+      expect(result.content[0].text).toContain('cannot resolve beautiful-mermaid');
+      expect(filesIn(stateRoot)).toEqual(before);
     } finally {
       vi.doUnmock('../run-in-worker.js');
       vi.resetModules();

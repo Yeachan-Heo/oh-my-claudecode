@@ -57,12 +57,25 @@ const FALLBACK_WORKER_SOURCE = `
 })();
 `;
 
+type RendererResolver = (specifier: string) => string;
+
+/** Resolves a renderer package specifier, or null when the module has no resolver (the CJS bridge bundle). */
+function moduleRendererResolver(): RendererResolver | null {
+  const resolve = (import.meta as unknown as { resolve?: RendererResolver }).resolve;
+  return typeof resolve === 'function' ? resolve : null;
+}
+
 /**
  * Renders in the tool worker. Without a worker bundle, or with a bundle built before the mermaid task existed (the
  * sources run without a build), the renderer runs in a fallback worker under the same time limit. The package name is
  * joined at run time, so esbuild does not bundle it into bridge/mcp-server.cjs.
  */
-async function renderDiagram(mermaid: string, options: RenderOptions, timeoutMs: number): Promise<string> {
+async function renderDiagram(
+  mermaid: string,
+  options: RenderOptions,
+  timeoutMs: number,
+  resolveRenderer: RendererResolver | null,
+): Promise<string> {
   let workerBuilt = true;
   try {
     toolWorkerScriptPath();
@@ -77,14 +90,13 @@ async function renderDiagram(mermaid: string, options: RenderOptions, timeoutMs:
       if (!(error instanceof Error) || error.message !== 'Unknown tool task: mermaid') throw error;
     }
   }
-  const name = 'beautiful-' + 'mermaid';
-  const resolve = (import.meta as unknown as { resolve?: (specifier: string) => string }).resolve;
-  if (typeof resolve !== 'function') {
+  if (!resolveRenderer) {
     throw new Error('Mermaid renderer is not available; run \`npm run build\` (module resolution is unavailable)');
   }
+  const name = 'beautiful-' + 'mermaid';
   let rendererUrl: string;
   try {
-    rendererUrl = resolve(name);
+    rendererUrl = resolveRenderer(name);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`Mermaid renderer is not available; run \`npm run build\` (${reason})`);
@@ -102,7 +114,10 @@ function saveArtifact(text: string, mermaid: string, options: RenderOptions): st
 }
 
 /** The render_mermaid tool with the given time limit. buildOptInTools registers it with the default limit. */
-export function createRenderMermaidTool(timeoutMs: number = MERMAID_RENDER_TIMEOUT_MS): ToolDefinition<typeof renderMermaidShape> {
+export function createRenderMermaidTool(
+  timeoutMs: number = MERMAID_RENDER_TIMEOUT_MS,
+  resolveRenderer: RendererResolver | null = moduleRendererResolver(),
+): ToolDefinition<typeof renderMermaidShape> {
   return {
     name: 'render_mermaid',
     description:
@@ -126,7 +141,7 @@ export function createRenderMermaidTool(timeoutMs: number = MERMAID_RENDER_TIMEO
           boxBorderPadding: args.config?.boxBorderPadding,
           colorMode: 'none',
         };
-        const diagram = await renderDiagram(args.mermaid, options, timeoutMs);
+        const diagram = await renderDiagram(args.mermaid, options, timeoutMs, resolveRenderer);
         // The render has succeeded: a file that cannot be saved must not take the diagram with it.
         let footer: string;
         try {
