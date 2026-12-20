@@ -269,6 +269,51 @@ describe("escalate: stale re-escalation", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("an inbox-only stale raise succeeds without outbound requests and shows its raised level in the inbox view", async () => {
+    writeConfig({ routes: { high: ["inbox"] } });
+    const { esc } = await load();
+    const file = esc.escalationStorePath();
+    const raisedAt = new Date(Date.now() - 5 * HOUR_MS);
+    writeStore(file, [
+      {
+        id: "esc-inbox",
+        severity: "MEDIUM",
+        original_severity: "MEDIUM",
+        source: "test",
+        message: "inbox only",
+        created_at: raisedAt.toISOString(),
+        last_escalated_at: raisedAt.toISOString(),
+        acked_at: null,
+        reescalation_count: 0,
+        closed_at: null,
+      },
+    ]);
+    const now = new Date(raisedAt.getTime() + 6 * HOUR_MS);
+
+    const changes = await esc.reescalateStale(file, { now });
+
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ from: "MEDIUM", to: "HIGH", delivered: true });
+    expect(readStore(file)[0]).toMatchObject({
+      severity: "HIGH",
+      reescalation_count: 1,
+      last_escalated_at: now.toISOString(),
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const viewUrl = new URL("../../../scripts/lib/escalation-start.mjs", import.meta.url).href;
+    const view = (await import(viewUrl)) as {
+      escalationBlock(file: string, severities?: string[]): string | null;
+      inboxSeveritiesOf(config: unknown): string[];
+    };
+    const config = JSON.parse(readFileSync(join(dir, "claude", ".omc-config.json"), "utf8")) as unknown;
+    const block = view.escalationBlock(file, view.inboxSeveritiesOf(config));
+    expect(block).toContain("[ESCALATIONS]");
+    expect(block).toContain("HIGH");
+    expect(block).toContain("esc-inbox");
+    expect(block).not.toContain("MEDIUM");
+  });
+
   it("a stale raise that reaches no platform is undone: the entry keeps its severity and count, and a later run raises it again", async () => {
     delete process.env.OMC_WEBHOOK;
     writeConfig({ routes: { high: ["inbox", "webhook"] } });
