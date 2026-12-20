@@ -11,6 +11,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 // script is located through the plugin root. When no candidate has it, the lookup exits 1 instead
 // of printing a path without a directory.
 const SKILLS = [
+  { name: 'data-analysis', file: 'scripts/quick_query.py' },
+  { name: 'repo-health', file: 'scripts/collect-metrics.mjs' },
   { name: 'standup', file: 'scripts/standup.mjs' },
   { name: 'video-pipeline', file: 'scripts/check-requirements.mjs' },
 ];

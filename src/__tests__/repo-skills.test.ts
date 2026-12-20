@@ -1,6 +1,6 @@
 import { spawnSync } from 'child_process';
 import { createHash } from 'crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { basename, delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
@@ -46,9 +46,10 @@ describe('repo-health skill', () => {
     expect(readSkill('repo-health')).toContain('gemini-cli/tools/gemini-cli-bot/.gemini/skills/metrics/SKILL.md');
   });
 
-  it('runs the collector through the host-substituted, quoted skill directory', () => {
+  it('runs the collector through the skill-directory fallback lookup', () => {
     const body = readSkill('repo-health');
-    expect(body).toContain('node "${CLAUDE_SKILL_DIR}/scripts/collect-metrics.mjs"');
+    expect(body).toContain('"${CLAUDE_SKILL_DIR}"');
+    expect(body).toContain('node "$H/scripts/collect-metrics.mjs" --date YYYY-MM-DD');
     expect(body).not.toContain('{skill_dir}');
   });
 
@@ -266,6 +267,72 @@ describe.skipIf(process.platform === 'win32')('repo-health collect-metrics.mjs',
     expect(readRows(join(repo, '.omc', 'repo-health', repositoryId(repo), 'metrics-timeseries.csv')))
       .toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
     expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('runs from a standalone install layout with helpers under hooks/lib', () => {
+    const standalone = join(root, 'standalone');
+    cpSync(join(SKILLS_DIR, 'repo-health'), join(standalone, 'skills', 'repo-health'), { recursive: true });
+    mkdirSync(join(standalone, 'hooks', 'lib'), { recursive: true });
+    for (const helper of ['state-root.mjs', 'windows-search.mjs']) {
+      cpSync(join(REPO_ROOT, 'scripts', 'lib', helper), join(standalone, 'hooks', 'lib', helper));
+    }
+    const out = join(root, 'standalone.csv');
+    const result = spawnSync(
+      process.execPath,
+      [join(standalone, 'skills', 'repo-health', 'scripts', 'collect-metrics.mjs'), '--out', out, '--date', '2026-12-16'],
+      {
+        cwd: standalone,
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}` },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(readRows(out)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+  });
+
+  it('keeps remote-backed checkouts and their linked worktrees on one series and other repositories separate', () => {
+    const workspace = join(root, 'worktree-workspace');
+    const central = join(root, 'worktree-state');
+    const repoA = join(workspace, 'alpha');
+    const repoB = join(workspace, 'beta');
+    const worktree = join(workspace, 'alpha-worktree');
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), JSON.stringify({ id: 'ws-wt' }));
+    expect(spawnSync('git', ['init', '-q', repoA]).status).toBe(0);
+    expect(spawnSync('git', ['init', '-q', repoB]).status).toBe(0);
+    expect(spawnSync('git', ['-C', repoA, 'remote', 'add', 'origin', 'https://github.com/example/alpha.git']).status).toBe(0);
+    expect(spawnSync('git', ['-C', repoB, 'remote', 'add', 'origin', 'https://github.com/example/beta.git']).status).toBe(0);
+    writeFileSync(join(repoA, 'README.md'), 'alpha\n');
+    expect(spawnSync('git', ['-C', repoA, 'add', 'README.md']).status).toBe(0);
+    expect(spawnSync('git', ['-C', repoA, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'init']).status).toBe(0);
+    expect(spawnSync('git', ['-C', repoA, 'worktree', 'add', '-q', '-b', 'wt', worktree]).status).toBe(0);
+    const run = (repo: string, date: string) => spawnSync(process.execPath, [COLLECTOR, '--date', date], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        OMC_STATE_DIR: central,
+        OMC_DISABLE_MULTIREPO: '',
+        PATH: `${okDir}${delimiter}${process.env.PATH ?? ''}`,
+      },
+    });
+    const checkout = run(repoA, '2026-12-16');
+    const linked = run(worktree, '2026-12-17');
+    const other = run(repoB, '2026-12-16');
+    expect(checkout.status, checkout.stderr).toBe(0);
+    expect(linked.status, linked.stderr).toBe(0);
+    expect(other.status, other.stderr).toBe(0);
+    const workspaceId = `ws-wt-${createHash('sha256').update('ws-wt').digest('hex').slice(0, 16)}`;
+    const seriesA = join(central, workspaceId, 'repo-health', repositoryId(repoA), 'metrics-timeseries.csv');
+    const seriesB = join(central, workspaceId, 'repo-health', repositoryId(repoB), 'metrics-timeseries.csv');
+    expect(readRows(seriesA)).toEqual([
+      CSV_HEADER,
+      '2026-12-16,4,3,0,,2',
+      '2026-12-17,4,3,0,,2',
+    ]);
+    expect(readRows(seriesB)).toEqual([CSV_HEADER, '2026-12-16,4,3,0,,2']);
+    expect(seriesB).not.toBe(seriesA);
   });
 
   it('keeps sibling repositories separate in a shared workspace state root', () => {

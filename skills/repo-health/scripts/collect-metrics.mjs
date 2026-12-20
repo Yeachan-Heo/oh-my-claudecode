@@ -15,8 +15,23 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
-import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+
+async function loadHelper(name) {
+  for (const directory of [
+    join(SCRIPT_DIR, '..', '..', '..', 'scripts', 'lib'),
+    join(SCRIPT_DIR, '..', '..', '..', 'hooks', 'lib'),
+  ]) {
+    const path = join(directory, name);
+    if (existsSync(path)) return import(pathToFileURL(path).href);
+  }
+  throw new Error(`missing helper: ${name}`);
+}
+
+const { resolveOmcStateRoot } = await loadHelper('state-root.mjs');
+const { hardenWindowsExeSearch } = await loadHelper('windows-search.mjs');
 
 hardenWindowsExeSearch();
 
