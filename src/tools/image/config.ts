@@ -49,10 +49,10 @@ export function loadImageConfig(): ImageConfig {
   const keyVariable = PROVIDER_KEY_VARIABLE[provider];
   const apiKey = process.env.OMC_IMAGE_API_KEY?.trim() || process.env[keyVariable]?.trim();
   if (!apiKey) {
-    // The default alibaba host is the Token Plan host. Its keys are not interchangeable with other DashScope keys.
+    // The default alibaba host is the pay-as-you-go DashScope international host. Token Plan keys are not interchangeable with it.
     const hint =
       provider === 'alibaba'
-        ? '; the default base URL is the Alibaba Token Plan host, so set OMC_IMAGE_BASE_URL for a key of another plan'
+        ? '; the default base URL is the DashScope international host for pay-as-you-go keys, so set OMC_IMAGE_BASE_URL to the API host of a Token Plan key'
         : '';
     throw new Error(`No API key for ${provider}: set OMC_IMAGE_API_KEY or ${keyVariable}${hint}`);
   }
