@@ -406,6 +406,43 @@ describe('ip_lookup download, cache and refresh', () => {
     expect(readFileSync(onlyCachedFile()).equals(plain)).toBe(true);
   });
 
+  it('refuses a download that declares a size over the cap, before it reads the body', async () => {
+    const declared = new Response('', { headers: { 'content-length': String(600 * 1024 * 1024) } });
+    const result = await tool({ fetchImpl: fetchStub(() => declared) }).handler({ ips: ['203.0.113.7'] });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('larger');
+  });
+
+  it('refuses a body that grows past the cap, without buffering the rest of it', async () => {
+    // Nine 64 MiB chunks: 576 MiB, more than the 512 MiB cap. The same chunk is queued each time to keep the test light.
+    const chunk = new Uint8Array(64 * 1024 * 1024);
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < 9; i++) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    const result = await tool({ fetchImpl: fetchStub(() => new Response(body)) }).handler({ ips: ['203.0.113.7'] });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('larger');
+  });
+
+  it('refuses a redirect to a loopback address and never requests that address', async () => {
+    const probe = 'http://127.0.0.1/latest/meta-data/probe';
+    const requested: string[] = [];
+    // Like the runtime fetch, a request that leaves redirect at its default follows the Location by itself.
+    const fetchImpl = vi.fn<FetchLike>(async (url, init) => {
+      requested.push(url);
+      if (init.redirect === 'manual') return new Response(null, { status: 302, headers: { location: probe } });
+      requested.push(probe);
+      return new Response(GZIPPED_FIXTURE);
+    });
+    const result = await tool({ fetchImpl }).handler({ ips: ['203.0.113.7'] });
+    expect(requested).toEqual([expect.stringContaining('2026-12')]);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('refused');
+  });
+
   it('says the download failed, with the HTTP status, when the first download answers 500', async () => {
     const result = await tool({ fetchImpl: fetchStub(() => new Response('', { status: 500 })) }).handler({
       ips: ['203.0.113.7'],
