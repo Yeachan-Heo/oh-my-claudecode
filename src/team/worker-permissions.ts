@@ -200,6 +200,9 @@ function probeClaudeSettings(request: WorkerPermissionRequest): ProbeOutcome {
   }
 }
 
+/** A TOML table header such as `[profiles.review]` or `[[mcp]]`, with an optional comment. */
+const TOML_TABLE_HEADER = /^\[\[?[^[\]]+\]\]?\s*(#.*)?$/;
+
 /**
  * Reads the top-level keys of `$CODEX_HOME/config.toml`. Tables are skipped, so an approval key in a profile table does
  * not count, but a top-level `profile` selects one of those tables, so it counts as configured. A line that is neither
@@ -220,6 +223,8 @@ function probeCodexConfig(env: NodeJS.ProcessEnv): ProbeOutcome {
     const line = raw.trim();
     if (line === '' || line.startsWith('#')) continue;
     if (line.startsWith('[')) {
+      // Any other line that starts with `[` is an item of a multi-line array; it is not read past, so a key after it is not missed.
+      if (!TOML_TABLE_HEADER.test(line)) return { status: 'unreadable', reason: 'codex config.toml has a line outside the key form' };
       topLevel = false;
       continue;
     }
