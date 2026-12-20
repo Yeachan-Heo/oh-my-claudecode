@@ -33,6 +33,13 @@ describe('computerDoctorCommand', () => {
     expect(result.stdout).toContain('DISPLAY=:0');
   });
 
+  it('says that the X server is not probed: the check only reads the DISPLAY variable', () => {
+    const result = computerDoctorCommand({ platform: 'linux', processEnv: { ...ON, DISPLAY: ':99' } });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('DISPLAY=:99 is set');
+    expect(result.stdout).toContain('the X server is not probed');
+  });
+
   it('skips the X11 check on win32', () => {
     const result = computerDoctorCommand({ platform: 'win32', processEnv: { ...ON } });
     expect(result.code).toBe(0);

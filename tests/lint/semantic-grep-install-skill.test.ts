@@ -29,10 +29,19 @@ describe("semantic-grep-install skill", () => {
     );
   });
 
-  it("asks with AskUserQuestion before the first zg install --target", () => {
-    expect(indexOfRequired("AskUserQuestion")).toBeLessThan(
-      indexOfRequired("zg install --target"),
-    );
+  it("asks with AskUserQuestion between zg install --help and zg install --target", () => {
+    const help = indexOfRequired("zg install --help");
+    const target = indexOfRequired("zg install --target");
+    const ask = body.indexOf("AskUserQuestion", help);
+    expect(ask, "a second AskUserQuestion after zg install --help").toBeGreaterThanOrEqual(0);
+    expect(ask).toBeLessThan(target);
+  });
+
+  it("offers the Connect zg option between zg install --help and zg install --target", () => {
+    const help = indexOfRequired("zg install --help");
+    const connect = body.indexOf("`Connect zg`", help);
+    expect(connect, "option `Connect zg` after zg install --help").toBeGreaterThanOrEqual(0);
+    expect(connect).toBeLessThan(indexOfRequired("zg install --target"));
   });
 
   it("lists the Install zg option before the Cancel option", () => {

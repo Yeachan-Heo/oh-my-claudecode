@@ -1,10 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { classifyProcess } from '../classify.js';
-import { collectProcessEvidence, type SessionRunner } from '../collect.js';
+import { collectProcessEvidence, listSessions, type SessionRunner } from '../collect.js';
 import { sessionStuckCommand } from '../../../cli/commands/session-stuck.js';
 
 const CLK_TCK = 100;
@@ -80,6 +80,17 @@ function fakeRunner(replies: Record<string, { status: number | null; stdout: str
 
 const LISTING_EMPTY = { claude: { status: 0, stdout: '[]' }, ss: { status: 0, stdout: '' } };
 
+/** `claude agents --json` lists one session; `ss` reports no sockets. */
+function listingWith(pid: number, sessionId: string) {
+  return { claude: { status: 0, stdout: JSON.stringify([{ pid, sessionId }]) }, ss: { status: 0, stdout: '' } };
+}
+
+/** Writes the debug log of a session under the fake home directory, as Claude Code does. */
+function writeDebugLog(home: string, sessionId: string, text: string) {
+  mkdirSync(join(home, '.claude', 'debug'), { recursive: true });
+  writeFileSync(join(home, '.claude', 'debug', `${sessionId}.txt`), text);
+}
+
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -112,6 +123,16 @@ describe('session stuck: classification', () => {
     fx.cleanup();
   });
 
+  it('classifies a process stopped by a debugger (state t in every sample) as stopped', async () => {
+    const fx = makeProcRoot([{ pid: 103, state: 't' }]);
+    const { runner } = fakeRunner(LISTING_EMPTY);
+
+    const evidence = await collectProcessEvidence(103, { procRoot: fx.root, runner, sleep: fx.sleep, sampleMs: SAMPLE_MS });
+
+    expect(classifyProcess(evidence!).classes).toContain('stopped');
+    fx.cleanup();
+  });
+
   it('flags RSS of 5000000 KB as high-rss and does not flag 4000 KB', async () => {
     const fx = makeProcRoot([
       { pid: 200, state: 'S', rssKb: 5_000_000 },
@@ -127,18 +148,71 @@ describe('session stuck: classification', () => {
     fx.cleanup();
   });
 
-  it('flags S at 0% CPU as network-wait-suspect and R at 99% CPU as cpu-loop', async () => {
+  it('flags S at 0% CPU with open sockets as network-wait-suspect, and R at 99% CPU as cpu-loop', async () => {
     const fx = makeProcRoot([
       { pid: 300, state: 'S', cpuPercent: 0 },
       { pid: 301, state: 'R', cpuPercent: 99 },
     ]);
-    const { runner } = fakeRunner(LISTING_EMPTY);
+    const { runner } = fakeRunner({
+      ...LISTING_EMPTY,
+      ss: { status: 0, stdout: 'ESTAB 0 0 10.0.0.1:1 10.0.0.2:443 users:(("claude",pid=300,fd=7))\n' },
+    });
 
     const idle = await collectProcessEvidence(300, { procRoot: fx.root, runner, sleep: fx.sleep, sampleMs: SAMPLE_MS });
     const busy = await collectProcessEvidence(301, { procRoot: fx.root, runner, sleep: fx.sleep, sampleMs: SAMPLE_MS });
 
     expect(classifyProcess(idle!).classes).toContain('network-wait-suspect');
     expect(classifyProcess(busy!).classes).toContain('cpu-loop');
+    fx.cleanup();
+  });
+
+  it('does not flag an idle S process with no open sockets as network-wait-suspect', async () => {
+    const fx = makeProcRoot([{ pid: 310, state: 'S', cpuPercent: 0 }]);
+    const { runner } = fakeRunner(LISTING_EMPTY);
+
+    const evidence = await collectProcessEvidence(310, { procRoot: fx.root, runner, sleep: fx.sleep, sampleMs: SAMPLE_MS });
+
+    expect(evidence!.connections).toBe(0);
+    expect(classifyProcess(evidence!).classes).not.toContain('network-wait-suspect');
+    fx.cleanup();
+  });
+
+  it('reads sockets only for a process that is idle in both samples', async () => {
+    const fx = makeProcRoot([{ pid: 500, state: 'R', cpuPercent: 50 }]);
+    const { runner, calls } = fakeRunner({
+      ...LISTING_EMPTY,
+      ss: { status: 0, stdout: 'ESTAB 0 0 10.0.0.1:1 10.0.0.2:443 users:(("claude",pid=500,fd=3))\n' },
+    });
+
+    const evidence = await collectProcessEvidence(500, { procRoot: fx.root, runner, sleep: fx.sleep, sampleMs: SAMPLE_MS });
+
+    expect(evidence!.connections).toBeNull();
+    expect(calls.map((call) => call.cmd)).not.toContain('ss');
+    fx.cleanup();
+  });
+
+  it('counts only the socket lines that carry the exact pid of the process', async () => {
+    const fx = makeProcRoot([
+      { pid: 12, state: 'S', cpuPercent: 0 },
+      { pid: 1234, state: 'S', cpuPercent: 0 },
+    ]);
+    const { runner } = fakeRunner({
+      ...LISTING_EMPTY,
+      ss: {
+        status: 0,
+        stdout: [
+          'ESTAB 0 0 10.0.0.1:1 10.0.0.2:443 users:(("claude",pid=1234,fd=7))',
+          'ESTAB 0 0 10.0.0.1:2 10.0.0.2:443 users:(("claude",pid=1234,fd=8))',
+          'ESTAB 0 0 10.0.0.1:3 10.0.0.2:443 users:(("node",pid=12,fd=5))',
+        ].join('\n'),
+      },
+    });
+
+    const small = await collectProcessEvidence(12, { procRoot: fx.root, runner, sleep: fx.sleep, sampleMs: SAMPLE_MS });
+    const big = await collectProcessEvidence(1234, { procRoot: fx.root, runner, sleep: fx.sleep, sampleMs: SAMPLE_MS });
+
+    expect(small!.connections).toBe(1);
+    expect(big!.connections).toBe(2);
     fx.cleanup();
   });
 
@@ -195,6 +269,91 @@ describe('session stuck: command', () => {
     fx.cleanup();
   });
 
+  it('masks a secret in a child command line and never prints the token', async () => {
+    const fx = makeProcRoot(
+      [
+        { pid: 4242, state: 'S', cpuPercent: 0, ppid: 1 },
+        { pid: 4243, state: 'S', ppid: 4242, startTicks: 0, cmdline: ['node', 'server.js', '--api-key', 'sk-ant-childsecret123456'] },
+      ],
+      100_000,
+    );
+    const { code, out } = await runCommand('4242', fx);
+    expect(code).toBe(0);
+    expect(out).toContain('pid 4243, age 100000 s');
+    expect(out).toContain('***');
+    expect(out).not.toContain('childsecret123456');
+    fx.cleanup();
+  });
+
+  it('masks a token in the debug log tail and prints the log lines', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    writeDebugLog(fx.root, 'sess1', 'INFO start\nAuthorization: Bearer abcdef0123456789XYZ\nINFO end\n');
+    const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
+    expect(code).toBe(0);
+    expect(out).toContain('debug log, last 3 lines');
+    expect(out).toContain('INFO end');
+    expect(out).not.toContain('abcdef0123456789');
+    expect(out).toContain('***');
+    fx.cleanup();
+  });
+
+  it('masks a secret whose value is on the next line of the debug log, and a PEM block', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    writeDebugLog(
+      fx.root,
+      'sess1',
+      'API_TOKEN:\nzq8Lw2Pn7Rt4\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----\n',
+    );
+    const { code, out } = await runCommand('4242', fx, listingWith(4242, 'sess1'));
+    expect(code).toBe(0);
+    expect(out).not.toContain('zq8Lw2Pn7Rt4');
+    expect(out).not.toContain('MIIEvQIBADANBgkqhkiG9w0BAQEF');
+    fx.cleanup();
+  });
+
+  it('never reads a debug log for a session id that is not a plain id', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    // The id `../x` would name <home>/.claude/x.txt, outside the debug directory.
+    mkdirSync(join(fx.root, '.claude'), { recursive: true });
+    writeFileSync(join(fx.root, '.claude', 'x.txt'), 'Authorization: Bearer abcdef0123456789XYZ\n');
+    const { code, out } = await runCommand('4242', fx, listingWith(4242, '../x'));
+    expect(code).toBe(0);
+    expect(out).not.toContain('debug log');
+    expect(out).not.toContain('abcdef0123456789');
+    fx.cleanup();
+  });
+
+  it('drops the partial first line when the debug log is larger than 256 KB', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    writeDebugLog(fx.root, 'sess1', `${'a'.repeat(300 * 1024)}\nLAST LINE\n`);
+    const evidence = await collectProcessEvidence(4242, {
+      procRoot: fx.root,
+      runner: fakeRunner(LISTING_EMPTY).runner,
+      sleep: fx.sleep,
+      sampleMs: SAMPLE_MS,
+      homeDir: fx.root,
+      sessionId: 'sess1',
+    });
+    expect(evidence!.logTail).toEqual(['LAST LINE']);
+    fx.cleanup();
+  });
+
+  it('returns no log tail for a session id that is not a plain id, even when the file exists', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    mkdirSync(join(fx.root, '.claude'), { recursive: true });
+    writeFileSync(join(fx.root, '.claude', 'x.txt'), 'secret line\n');
+    const evidence = await collectProcessEvidence(4242, {
+      procRoot: fx.root,
+      runner: fakeRunner(LISTING_EMPTY).runner,
+      sleep: fx.sleep,
+      sampleMs: SAMPLE_MS,
+      homeDir: fx.root,
+      sessionId: '../x',
+    });
+    expect(evidence!.logTail).toBeNull();
+    fx.cleanup();
+  });
+
   it('reads a non-numeric argument as a symptom and never passes it to a command', async () => {
     const fx = makeProcRoot([]);
     const { code, calls } = await runCommand('foo; rm -rf /', fx);
@@ -204,6 +363,19 @@ describe('session stuck: command', () => {
     fx.cleanup();
   });
 
+  it('sends no signal to the process it diagnoses', async () => {
+    const fx = makeProcRoot([{ pid: 4242, state: 'S', cpuPercent: 0 }]);
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    try {
+      const { code } = await runCommand('4242', fx);
+      expect(code).toBe(0);
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      kill.mockRestore();
+      fx.cleanup();
+    }
+  });
+
   it('refuses platforms without Linux /proc with exit 2', async () => {
     for (const platform of ['win32', 'darwin'] as const) {
       const lines: string[] = [];
@@ -211,5 +383,29 @@ describe('session stuck: command', () => {
       expect(code).toBe(2);
       expect(lines.join('\n')).toContain('unsupported platform');
     }
+  });
+});
+
+describe('session stuck: session listing', () => {
+  const listing = (stdout: string, status = 0) => listSessions(fakeRunner({ claude: { status, stdout } }).runner);
+
+  it('reads the three output shapes: a bare array, an agents array and a sessions array', () => {
+    expect(listing('[{"pid":1,"sessionId":"a1"}]')).toEqual({ sessions: [{ pid: 1, sessionId: 'a1' }] });
+    expect(listing('{"agents":[{"pid":2}]}')).toEqual({ sessions: [{ pid: 2 }] });
+    expect(listing('{"sessions":[{"pid":3,"sessionId":"c3"}]}')).toEqual({ sessions: [{ pid: 3, sessionId: 'c3' }] });
+  });
+
+  it('drops a session id that is not a plain id and keeps the pid', () => {
+    expect(listing('[{"pid":4,"sessionId":"../../x"}]')).toEqual({ sessions: [{ pid: 4 }] });
+  });
+
+  it('skips an entry without a usable pid', () => {
+    expect(listing('[{"pid":0},{"pid":-1},{"pid":1.5},{"pid":"7"},{"sessionId":"a"},{"pid":9}]')).toEqual({ sessions: [{ pid: 9 }] });
+  });
+
+  it('reports a failed, unreadable or unknown listing as an error', () => {
+    expect(listing('', 1)).toEqual({ error: 'exit 1' });
+    expect(listing('not json')).toEqual({ error: 'not JSON' });
+    expect(listing('{"other":1}')).toEqual({ error: 'unknown output format' });
   });
 });

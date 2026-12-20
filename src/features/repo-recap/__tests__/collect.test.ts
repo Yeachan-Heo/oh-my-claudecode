@@ -203,6 +203,52 @@ describe('collectRepoRecap', () => {
     if (!result.ok) expect(result.reason).toMatch(/rate limited/);
   });
 
+  it('marks a list that reaches its gh limit as truncated', () => {
+    const fiftyIssues = JSON.stringify(
+      Array.from({ length: 50 }, (_, i) => ({
+        number: i + 1,
+        title: 'Issue',
+        author: { login: 'bob' },
+        createdAt: '2026-12-02T00:00:00Z',
+        url: `https://github.com/o/r/issues/${i + 1}`,
+        labels: [],
+        assignees: [],
+      })),
+    );
+    const { runner } = fakeGh(fullRoutes().map(([p, r]): [string, GhExecResult] => (p === 'issue list --state open' ? [p, ok(fiftyIssues)] : [p, r])));
+    const result = collectRepoRecap({ cwd: '/tmp' }, runner);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.truncated).toEqual({ openPullRequests: false, openIssues: true });
+  });
+
+  it('marks the open PR list as truncated when it reaches its gh limit', () => {
+    const fiftyPrs = JSON.stringify(Array.from({ length: 50 }, (_, i) => rawPr(i + 1, 'alice', 10, 1, ['a'])));
+    const { runner } = fakeGh(fullRoutes().map(([p, r]): [string, GhExecResult] => (p === 'pr list --state open' ? [p, ok(fiftyPrs)] : [p, r])));
+    const result = collectRepoRecap({ cwd: '/tmp' }, runner);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.truncated).toEqual({ openPullRequests: true, openIssues: false });
+  });
+
+  it('does not count an empty login from a deleted account as an own author or a PR author', () => {
+    const deletedMerged = ok(JSON.stringify([{ number: 90, title: 'Old', author: null, mergedAt: '2026-11-30T00:00:00Z', url: 'https://github.com/o/r/pull/90' }]));
+    const deletedOpen = ok(JSON.stringify([
+      { number: 1, title: 'Ghost', author: null, createdAt: '2026-12-01T00:00:00Z', url: 'https://github.com/o/r/pull/1', additions: 20, changedFiles: 1, reviewDecision: '', isDraft: false, files: [{ path: 'a.ts' }] },
+    ]));
+    const { runner } = fakeGh(fullRoutes().map(([p, r]): [string, GhExecResult] => {
+      if (p === 'pr list --state merged') return [p, deletedMerged];
+      if (p === 'pr list --state open') return [p, deletedOpen];
+      if (p === 'api repos/o/r/collaborators') return [p, fail('HTTP 403: Must have push access')];
+      return [p, r];
+    }));
+    const result = collectRepoRecap({ cwd: '/tmp' }, runner);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.data.ownAuthors).toMatchObject({ source: 'merged-authors', logins: [] });
+    expect(result.data.pullRequests.prs[0].category).not.toBe('own');
+  });
+
   it('rejects malformed JSON from gh instead of guessing', () => {
     const { runner } = fakeGh(fullRoutes().map(([p, r]): [string, GhExecResult] => (p === 'pr list --state open' ? [p, ok('not json')] : [p, r])));
     const result = collectRepoRecap({ cwd: '/tmp' }, runner);
@@ -220,10 +266,31 @@ describe('formatRepoRecapSummary', () => {
       releases: [],
       mergedPullRequests: [],
       ownAuthors: { source: 'collaborators', logins: ['bob'] },
+      truncated: { openPullRequests: false, openIssues: false },
     });
     expect(text).toContain('o/r');
     expect(text).toContain('open PRs: 2 (own 1, reviewable 0, problematic 1)');
     expect(text).toContain('own PRs from: collaborators');
+  });
+
+  it('prints a count of a list that reached its gh limit with a plus sign', () => {
+    const text = formatRepoRecapSummary({
+      repo: { nameWithOwner: 'o/r', url: 'https://github.com/o/r' },
+      pullRequests: classifyPrs([pr(1, 'alice', 20, 1, ['a']), pr(2, 'bob', 20, 1, ['b'])], new Set(['bob'])),
+      issues: [],
+      releases: [],
+      mergedPullRequests: [],
+      ownAuthors: { source: 'collaborators', logins: ['bob'] },
+      truncated: { openPullRequests: true, openIssues: true },
+    });
+    expect(text).toContain('open PRs: 2+ (own 1, reviewable 1, problematic 0)');
+    expect(text).toContain('open issues: 0+');
+  });
+
+  it('groups PRs by a non-empty author only, so empty logins form no cluster', () => {
+    const { prs, clusters } = classifyPrs([pr(1, '', 20, 1, ['a']), pr(2, '', 30, 1, ['b']), pr(3, '', 40, 1, ['c'])], new Set(['']));
+    expect(clusters).toEqual([]);
+    expect(prs.map((p) => p.category)).toEqual(['reviewable', 'reviewable', 'reviewable']);
   });
 });
 
@@ -233,6 +300,10 @@ describe('repo-recap skill document', () => {
   it('is manual-only and declares the three language values', () => {
     expect(skill).toMatch(/^disable-model-invocation: true$/m);
     expect(skill).toMatch(/^argument-hint: .*--lang en\|fr\|pl/m);
+  });
+
+  it('tells the reader when a list is cut at the gh limit', () => {
+    expect(skill).toContain('truncated');
   });
 
   it('runs the collector and never a write command against the tracker', () => {
