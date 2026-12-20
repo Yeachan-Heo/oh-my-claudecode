@@ -73,10 +73,15 @@ export async function hubCommand(subcommand: string | undefined, args: string[] 
     return 1;
   }
   const server = createHubServer({ env, secret, publicUrl: parsed.publicUrl });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(parsed.port, parsed.host, () => resolve());
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(parsed.port, parsed.host, () => resolve());
+    });
+  } catch (error) {
+    console.error(`omc hub serve: cannot listen on ${parsed.host}:${parsed.port} (${(error as NodeJS.ErrnoException).code ?? 'error'})`);
+    return 1;
+  }
   console.error(`omc hub listening on ${parsed.host}:${parsed.port}`);
   return 0;
 }

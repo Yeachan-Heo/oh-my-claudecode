@@ -64,6 +64,7 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
   var source = null;
   var lastSessions = [];
   var chosen = {};
+  var lastQuestions = '';
 
   function $(id) { return document.getElementById(id); }
   function el(tag, text, className) {
@@ -109,6 +110,10 @@ pre { white-space: pre-wrap; background: #f4f4f4; padding: 8px; max-height: 40vh
 
   function renderQuestions(data) {
     var box = $('questions');
+    // The refresh runs every 3 s: an unchanged list is left alone, so an open dropdown and the focus survive it.
+    var content = JSON.stringify(data.questions || []);
+    if (content === lastQuestions) return;
+    lastQuestions = content;
     var before = chosen;
     chosen = {};
     box.textContent = '';

@@ -27,6 +27,8 @@ export const COOKIE_NAME = 'omc_hub';
 
 const BODY_LIMIT_BYTES = 64 * 1024;
 const WATCH_TIMEOUT_MS = 25_000;
+/** How many coordinator calls one open-items read runs at the same time. */
+const SESSION_CALLS_AT_ONCE = 4;
 const LOOPBACK_HOSTNAMES = ['localhost', '127.0.0.1', '[::1]'];
 
 /** Loopback addresses in the forms a host argument and a Host header use. */
@@ -124,6 +126,8 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   if (!(headerText(req, 'content-type') ?? '').toLowerCase().startsWith('application/json')) {
     throw new HubError(415, 'content_type_required', 'send the body as application/json');
   }
+  // A declared size over the limit is refused before any byte is read: a read stopped mid-body would reset the connection.
+  if (Number(headerText(req, 'content-length')) > BODY_LIMIT_BYTES) throw new HubError(413, 'body_too_large', 'the body is larger than 64 KiB');
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -201,42 +205,53 @@ export function createHubServer(options: HubServerOptions): Server {
 
   /** Streams the session's event rows as server-sent events until the client goes away. */
   async function streamEvents(res: ServerResponse, req: IncomingMessage, session: string, url: URL): Promise<void> {
+    let after = afterSeqOf(req, url);
+    // The first check does not wait, so a refusal (an unknown session) is answered with its status before any stream starts.
+    let result = await call('watch_events', { session, after_seq: after, timeout_ms: 0 });
+    if (!result.ok) return sendResult(res, result);
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Content-Type-Options': 'nosniff' });
+    res.flushHeaders();
+    res.write(': ok\n\n');
     let open = true;
     res.on('close', () => {
       open = false;
     });
-    let after = afterSeqOf(req, url);
     while (open) {
-      const result = await call('watch_events', { session, after_seq: after, timeout_ms: WATCH_TIMEOUT_MS });
-      if (!open) break;
       if (!result.ok) {
         res.write(`event: error\ndata: ${JSON.stringify(result.error)}\n\n`);
         break;
       }
-      for (const event of (result.data as { events: Array<{ seq: number }> }).events) {
+      const { events } = result.data as { events: Array<{ seq: number }> };
+      for (const event of events) {
         res.write(`id: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`);
         after = event.seq;
       }
+      // A quiet wait sends a comment, so the connection is not idle for a proxy and the browser sees the stream alive.
+      if (events.length === 0) res.write(': keep-alive\n\n');
+      result = await call('watch_events', { session, after_seq: after, timeout_ms: WATCH_TIMEOUT_MS });
+      if (!open) break;
     }
     res.end();
   }
 
-  /** The open items of one kind across the sessions the host reports; a session that refuses is listed in errors. */
+  /** The open items of one kind across the registered sessions the host reports; a session that refuses is listed in errors. */
   async function openItems(listTool: string, field: string): Promise<Record<string, unknown>> {
     const listed = await call('list_sessions', {});
     if (!listed.ok) return { [field]: [], errors: [listed.error] };
-    const rows = (listed.data as { sessions: Array<{ id?: unknown }> }).sessions;
+    const rows = (listed.data as { sessions: Array<{ id?: unknown; registered?: unknown }> }).sessions;
+    const ids = rows.filter((row) => row.registered === true && typeof row.id === 'string').map((row) => row.id as string);
     const items: unknown[] = [];
     const errors: Array<{ session: string; code: string }> = [];
-    for (const row of rows) {
-      if (typeof row.id !== 'string') continue;
-      const result = await call(listTool, { session: row.id });
-      if (!result.ok) {
-        errors.push({ session: row.id, code: result.error.code });
-        continue;
+    for (let start = 0; start < ids.length; start += SESSION_CALLS_AT_ONCE) {
+      const batch = ids.slice(start, start + SESSION_CALLS_AT_ONCE);
+      const answers = await Promise.all(batch.map(async (id) => ({ id, result: await call(listTool, { session: id }) })));
+      for (const { id, result } of answers) {
+        if (!result.ok) {
+          errors.push({ session: id, code: result.error.code });
+          continue;
+        }
+        for (const item of (result.data as Record<string, unknown[]>)[field] ?? []) items.push({ ...(item as object), session: id });
       }
-      for (const item of (result.data as Record<string, unknown[]>)[field] ?? []) items.push({ ...(item as object), session: row.id });
     }
     return { [field]: items, errors };
   }
