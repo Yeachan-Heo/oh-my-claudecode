@@ -184,6 +184,59 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(textOf(disabled)).not.toContain('ghForceTty=80');
   });
 
+  it('reports a missing gh executable with an actionable diagnostic and no cache publication', async () => {
+    const empty = join(root, 'empty-bin');
+    mkdirSync(empty);
+    process.env.PATH = empty;
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toMatch(/gh executable could not be started \(ENOENT\)/);
+    expect(cachedFiles()).toEqual([]);
+  });
+
+  it.each([
+    ['block', 'tenant.ghe.com:\n  user: a\napi.tenant.ghe.com:\n  user: b\n'],
+    ['JSON', '{"tenant.ghe.com":{"user":"a"},"api.tenant.ghe.com":{"user":"b"}}'],
+  ])('counts raw hosts.yml entries before collapsing aliases (%s)', async (_label, hostsYml) => {
+    writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), hostsYml);
+    process.env.GH_TOKEN = 'public-token-one';
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
+    process.env.FAKE_GH_REPORT_TOKEN = '1';
+    const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;
+    const first = await tool.handler(unqualified);
+    expect(firstLine(first)).toBe('Fetched live');
+    expect(textOf(first)).toContain('host=github.com');
+    expect(textOf(first)).toContain('token=public-token-one');
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Cached: 0s ago');
+    process.env.GH_TOKEN = 'public-token-two';
+    expect(firstLine(await tool.handler(unqualified))).toBe('Fetched live');
+  });
+
+  it('does not let an older background refresh overwrite a newer publication from another process', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    vi.setSystemTime(T0 + 301_000);
+    process.env.FAKE_GH_ISSUE_BODY = 'background old';
+    process.env.FAKE_GH_ISSUE_DELAY_MS = '500';
+    const stale = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    expect(firstLine(stale)).toBe('Cached: 5m ago (refreshing in background)');
+    await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(2));
+
+    vi.setSystemTime(T0 + 301_500);
+    writeFileSync(
+      path,
+      JSON.stringify({ fetchedAt: T0 + 301_500, fetchStartedAt: T0 + 301_500, text: 'newer from other process' }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
+    expect(stored.text).toContain('newer from other process');
+    expect(stored.text).not.toContain('background old');
+  });
+
   it('rejects stdout and stderr overflows without publishing cache', async () => {
     process.env.FAKE_GH_BODY_BYTES = String(33 * 1024 * 1024);
     const stdoutOverflow = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });

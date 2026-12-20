@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runGhProcess, terminateActiveGhProcesses } from '../gh-process.js';
+import { activeGhProcessCount, runGhProcess, terminateActiveGhProcesses } from '../gh-process.js';
 
 const FAKE_GH = `#!${process.execPath}
 const fs = require('fs');
@@ -63,6 +63,19 @@ describe.skipIf(process.platform === 'win32')('gh process helper', () => {
     ).rejects.toThrow(/output exceeded/);
     await expectDead(env.TEST_LEADER_PID_FILE as string);
     await expectDead(env.TEST_CHILD_PID_FILE as string);
+  });
+
+  it('rejects gh launch failures and clears active child tracking', async () => {
+    const empty = join(root, 'empty');
+    mkdirSync(empty);
+    await expect(
+      runGhProcess(['issue', 'view'], {
+        timeoutMs: 1_000,
+        maxBufferBytes: 1024,
+        env: { ...process.env, PATH: empty },
+      }),
+    ).rejects.toThrow(/ENOENT/);
+    expect(activeGhProcessCount()).toBe(0);
   });
 
   it('preserves multibyte UTF-8 split across stream chunks', async () => {

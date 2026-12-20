@@ -76,7 +76,14 @@ async function runGh(args: string[], credential?: ViewCredential, machine = fals
     });
   } catch (error) {
     const stderr = (error as { stderr?: unknown }).stderr;
-    const detail = typeof stderr === 'string' && stderr.trim() ? stderr.trim() : message(error);
+    const raw = message(error);
+    const launch = /spawn gh (ENOENT|EACCES)/.exec(raw);
+    const detail =
+      typeof stderr === 'string' && stderr.trim()
+        ? stderr.trim()
+        : launch
+          ? `gh executable could not be started (${launch[1]}): ${raw}`
+          : raw;
     throw new Error(`gh ${args[0]} ${args[1]} failed: ${detail}`);
   }
 }

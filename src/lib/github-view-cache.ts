@@ -46,6 +46,7 @@ export interface ViewResult {
 
 interface StoredView {
   fetchedAt: number;
+  fetchStartedAt?: number;
   text: string;
 }
 
@@ -214,7 +215,7 @@ function configuredHosts(hosts: string): string[] | undefined {
     try {
       const parsed: unknown = JSON.parse(flowText);
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return [...new Set(Object.keys(parsed).map(normalizeGhHost))];
+        return Object.keys(parsed).map(normalizeGhHost);
       }
     } catch {
       // unsupported flow-style YAML: fall through to disable reuse
@@ -255,7 +256,7 @@ function configuredHosts(hosts: string): string[] | undefined {
     if (key === undefined) return undefined;
     names.push(normalizeGhHost(key));
   }
-  return [...new Set(names)];
+  return names;
 }
 
 /** gh's default host: GH_HOST, else the only configured host in hosts.yml, else github.com. */
@@ -341,7 +342,13 @@ export function viewFileName(
 
 function isStoredView(value: unknown): value is StoredView {
   const view = value as Partial<StoredView> | null;
-  return typeof view === 'object' && view !== null && typeof view.fetchedAt === 'number' && typeof view.text === 'string';
+  return (
+    typeof view === 'object' &&
+    view !== null &&
+    typeof view.fetchedAt === 'number' &&
+    (view.fetchStartedAt === undefined || typeof view.fetchStartedAt === 'number') &&
+    typeof view.text === 'string'
+  );
 }
 
 function readStoredView(dir: string, file: string): StoredView | undefined {
@@ -389,35 +396,48 @@ function sweepIfDue(dir: string, hardMs: number, now: number): void {
   }
 }
 
-function claimFetch(file: string): number {
+interface FetchClaim {
+  seq: number;
+  startedAt: number;
+}
+
+function claimFetch(file: string): FetchClaim {
   const seq = ++nextFetchSeq;
+  const startedAt = Date.now();
   latestFetch.set(file, seq);
-  return seq;
+  return { seq, startedAt };
 }
 
 function releaseFetch(file: string, seq: number): void {
   if (latestFetch.get(file) === seq) latestFetch.delete(file);
 }
 
-function publishIfLatest(dir: string, file: string, seq: number, text: string): boolean {
-  if (latestFetch.get(file) !== seq) return false;
-  writeStoredView(dir, file, { fetchedAt: Date.now(), text });
-  releaseFetch(file, seq);
+function publishIfLatest(dir: string, file: string, claim: FetchClaim, text: string): boolean {
+  if (latestFetch.get(file) !== claim.seq) return false;
+  // Another process may have published a later-started fetch while this one was running; never roll it back.
+  const existing = readStoredView(dir, file);
+  const existingStarted = existing?.fetchStartedAt ?? existing?.fetchedAt;
+  if (existingStarted !== undefined && existingStarted > claim.startedAt) {
+    releaseFetch(file, claim.seq);
+    return false;
+  }
+  writeStoredView(dir, file, { fetchedAt: Date.now(), fetchStartedAt: claim.startedAt, text });
+  releaseFetch(file, claim.seq);
   return true;
 }
 
 function scheduleRefresh(dir: string, file: string, fetchView: () => Promise<string>): void {
   if (refreshing.has(file)) return;
-  const seq = claimFetch(file);
+  const claim = claimFetch(file);
   const job = fetchView()
     .then((text) => {
-      publishIfLatest(dir, file, seq, text);
+      publishIfLatest(dir, file, claim, text);
     })
     .catch((error: unknown) => {
       console.error(`github_view: background refresh failed: ${message(error)}`);
     })
     .finally(() => {
-      releaseFetch(file, seq);
+      releaseFetch(file, claim.seq);
       refreshing.delete(file);
     });
   refreshing.set(file, job);
@@ -461,15 +481,15 @@ export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
       return { text: stored.text, status: 'stale', fetchedAt: stored.fetchedAt };
     }
   }
-  const seq = claimFetch(file);
+  const claim = claimFetch(file);
   let text: string;
   try {
     text = await fetchView();
   } catch (error) {
-    releaseFetch(file, seq);
+    releaseFetch(file, claim.seq);
     throw error;
   }
   const fetchedAt = Date.now();
-  publishIfLatest(dir, file, seq, text);
+  publishIfLatest(dir, file, claim, text);
   return { text, status: 'miss', fetchedAt };
 }

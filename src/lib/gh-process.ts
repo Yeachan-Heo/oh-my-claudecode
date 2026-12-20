@@ -53,6 +53,11 @@ export function terminateActiveGhProcesses(): void {
   for (const child of activeChildren) terminateTree(child, 'SIGKILL');
 }
 
+/** Number of tracked gh child processes; used by regressions to assert cleanup. */
+export function activeGhProcessCount(): number {
+  return activeChildren.size;
+}
+
 export function runGhProcess(args: string[], options: GhProcessOptions): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn('gh', args, {
