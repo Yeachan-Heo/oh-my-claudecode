@@ -693,7 +693,7 @@ describe('media tools: actions (08.4)', { timeout: 20_000 }, () => {
 
   it('status marks a queued job that no worker has updated within its budget as failed with worker_lost', async () => {
     useConfig({});
-    const job = createJob(omcRoot, { kind: 'video', prompt: 'stale', candidates: ['fal'] }, 1_000);
+    const job = createJob(getOmcRoot(projectRoot), { kind: 'video', prompt: 'stale', candidates: ['fal'] }, 1_000);
 
     const result = await videoGenerateTool.handler({ action: 'status', job_id: job.id });
 
