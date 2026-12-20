@@ -330,7 +330,7 @@ describe('graphCommand run subcommand', () => {
     createHumanAskPrompter({ runsRoot, runId: 'run-cli-list', projectRoot: workDir }).open(askRequest('run-cli-list'), Date.now());
     const printed = await printedBy(() => parseCli(['approvals', 'list', '--runs-root', runsRoot]));
     expect(printed).toContain(
-      '  answer: omc graph approvals answer run-cli-list ask-act0 --input answer.json',
+      `  answer: omc graph approvals answer run-cli-list ask-act0 --runs-root ${runsRoot} --input answer.json`,
     );
   });
 

@@ -292,7 +292,8 @@ describe('config migration apply and rollback', () => {
     expect(readFileSync(mcpPath, 'utf-8')).toBe(before);
   });
 
-  it('writes a server named __proto__ as an own key of .mcp.json instead of setting the prototype', () => {
+  it('refuses to write a server named __proto__, so no entry is set on the prototype', () => {
+    const before = readFileSync(mcpPath, 'utf-8');
     const plan: MigrationPlan = {
       from: 'codex',
       scope: 'project',
@@ -301,9 +302,29 @@ describe('config migration apply and rollback', () => {
       items: [{ kind: 'mcp', action: 'add', origin: 'codex', scope: 'project', name: '__proto__', source: 'codex', entry: { command: 'proto-bin' } }],
     };
 
-    applyMigrationPlan(plan, { overwrite: false });
+    const { written, skipped } = applyMigrationPlan(plan, { overwrite: false });
 
-    expect(Object.keys(readJson(mcpPath).mcpServers)).toContain('__proto__');
+    expect(written).toEqual([]);
+    expect(skipped).toEqual([expect.objectContaining({ name: '__proto__', reason: expect.stringContaining('__proto__') })]);
+    expect(readFileSync(mcpPath, 'utf-8')).toBe(before);
+  });
+
+  it('does not overwrite an existing server named __proto__ in .mcp.json, so its original entry stays', () => {
+    writeFileSync(mcpPath, '{"mcpServers":{"__proto__":{"command":"old-bin"}}}');
+    const before = readFileSync(mcpPath, 'utf-8');
+    const plan: MigrationPlan = {
+      from: 'codex',
+      scope: 'project',
+      projectRoot: projectDir,
+      sideEffects: [],
+      items: [{ kind: 'mcp', action: 'conflict', reason: 'already exists', origin: 'codex', scope: 'project', name: '__proto__', source: 'codex', entry: { command: 'proto-bin' } }],
+    };
+
+    const { written, skipped } = applyMigrationPlan(plan, { overwrite: true });
+
+    expect(written).toEqual([]);
+    expect(skipped).toEqual([expect.objectContaining({ name: '__proto__', reason: expect.stringContaining('__proto__') })]);
+    expect(readFileSync(mcpPath, 'utf-8')).toBe(before);
   });
 
   it('keeps the .mcp.json record when a rollback fails on that file, so a retry restores the file', () => {
