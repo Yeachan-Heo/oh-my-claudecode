@@ -262,7 +262,8 @@ async function readLockFile(lockPath: string): Promise<LockInfo | null> {
       !lockInfo.lockId ||
       !isValidPid(lockInfo.pid) ||
       !lockInfo.hostname ||
-      !lockInfo.acquiredAt
+      !lockInfo.acquiredAt ||
+      !Number.isFinite(Date.parse(lockInfo.acquiredAt))
     ) {
       return null;
     }
@@ -271,6 +272,23 @@ async function readLockFile(lockPath: string): Promise<LockInfo | null> {
   } catch {
     // ENOENT = doesn't exist, ELOOP = symlink rejected, or parse error
     return null;
+  }
+}
+
+/**
+ * Check whether a lock file that readLockFile could not use (empty, truncated or
+ * invalid) was abandoned: it is a non-symlink file older than STALE_LOCK_AGE_MS.
+ * A fresh one may still be mid-write by another process, so it is not broken.
+ */
+async function isAbandonedUnusableLock(lockPath: string): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(lockPath);
+    if (stat.isSymbolicLink()) {
+      return false;
+    }
+    return Date.now() - stat.mtimeMs >= STALE_LOCK_AGE_MS;
+  } catch {
+    return false; // Missing file: nothing to break
   }
 }
 
@@ -377,6 +395,7 @@ export class SessionLock {
   async tryAcquire(): Promise<LockResult> {
     try {
       const existingLock = await readLockFile(this.lockPath);
+      let brokeStaleLock = false;
 
       if (existingLock) {
         // Check if we can break the stale lock
@@ -386,6 +405,7 @@ export class SessionLock {
           } catch {
             // Lock might have been removed by another process
           }
+          brokeStaleLock = true;
           // Fall through to acquire
         } else {
           return {
@@ -394,6 +414,15 @@ export class SessionLock {
             holder: existingLock,
           };
         }
+      } else if (await isAbandonedUnusableLock(this.lockPath)) {
+        // Empty or corrupt lock left by a crashed writer; the O_EXCL create below
+        // would otherwise fail with EEXIST on every attempt
+        try {
+          await fs.unlink(this.lockPath);
+        } catch {
+          // Lock might have been removed by another process
+        }
+        brokeStaleLock = true;
       }
 
       // Create new lock info
@@ -439,7 +468,7 @@ export class SessionLock {
 
       return {
         acquired: true,
-        reason: existingLock ? 'stale_broken' : 'success',
+        reason: brokeStaleLock ? 'stale_broken' : 'success',
       };
     } catch (_err: any) {
       return {
