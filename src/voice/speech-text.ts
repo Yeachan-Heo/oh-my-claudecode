@@ -109,9 +109,15 @@ function leadingIndentWidth(line: string): number {
   return width;
 }
 
-function listMarkerContentIndent(line: string): number | null {
-  const marker = /^(?:[-*+]|\d{1,9}[.)])\s+/.exec(line.trimStart());
-  return marker ? leadingIndentWidth(line) + marker[0].length : null;
+function listMarker(line: string): { contentIndent: number; content: string } | null {
+  const rest = line.trimStart();
+  if (HORIZONTAL_RULE.test(rest)) return null;
+  const marker = /^(?:[-*+]|\d{1,9}[.)])\s+/.exec(rest);
+  if (!marker) return null;
+  return {
+    contentIndent: leadingIndentWidth(line) + marker[0].length,
+    content: rest.slice(marker[0].length),
+  };
 }
 
 /** Adds the sentence end a line needs before it is joined with the next one. */
@@ -122,21 +128,32 @@ function sentence(text: string): string {
 }
 
 /** Inline code: a path is spoken as its file name, other code as written. */
-function spokenCode(code: string): string {
-  const withoutTrailingSlash = code.replace(/[\\/]+$/, "");
-  const lastSeparator = Math.max(
-    withoutTrailingSlash.lastIndexOf("/"),
-    withoutTrailingSlash.lastIndexOf("\\"),
-  );
-  if (lastSeparator >= 0 && !/\s/.test(withoutTrailingSlash)) {
-    // A lone leading backslash is an escape (such as \d+), not a Windows path.
-    if (lastSeparator === 0 && withoutTrailingSlash[0] === "\\" && !withoutTrailingSlash.startsWith("\\\\")) {
-      return code;
-    }
-    const name = withoutTrailingSlash.slice(lastSeparator + 1);
-    if (name) return name;
+function isPathLike(candidate: string, name: string): boolean {
+  if (/^[A-Za-z]:[\\/]/.test(candidate) || candidate.startsWith("\\\\")) return true;
+  const hasExtension = name.includes(".") && name !== "." && name !== "..";
+  if (candidate.includes("\\")) {
+    const backslashes = candidate.match(/\\/g)?.length ?? 0;
+    return hasExtension || (backslashes >= 2 && !candidate.startsWith("\\"));
   }
-  return code;
+  if (!candidate.includes("/")) return false;
+  if (/^\.{1,2}\//.test(candidate) || candidate.startsWith("~/")) return true;
+  if (hasExtension) return true;
+  const slashes = candidate.match(/\//g)?.length ?? 0;
+  if (slashes < 2) return false;
+  if (candidate.startsWith("/")) return slashes >= 3;
+  return !/^\d+$/.test(candidate.slice(0, candidate.indexOf("/")));
+}
+
+function spokenCode(code: string): string {
+  const candidate = code.replace(/[\\/]+$/, "");
+  if (!candidate || /\s/.test(candidate)) return code;
+  const lastSeparator = Math.max(candidate.lastIndexOf("/"), candidate.lastIndexOf("\\"));
+  if (lastSeparator < 0) return code;
+  // A lone leading backslash is an escape (such as \d+), not a Windows path.
+  if (lastSeparator === 0 && candidate[0] === "\\" && !candidate.startsWith("\\\\")) return code;
+  const name = candidate.slice(lastSeparator + 1);
+  if (!name || !isPathLike(candidate, name)) return code;
+  return name;
 }
 
 function speakLine(line: string, phrases: Phrases): string {
@@ -150,9 +167,9 @@ function speakLine(line: string, phrases: Phrases): string {
     .replace(/^#{1,6}\s+/, "")
     .replace(/^>\s?/, "")
     .replace(/^([-*+]|\d+[.)])\s+/, "")
+    .replace(/`([^`]+)`/g, (_match, code: string) => placeholder(codeSpans.push(spokenCode(code)) - 1))
     .replace(/\[([^\]]+)\]\([^)\s]*\)/g, "$1")
     .replace(URL, phrases.link)
-    .replace(/`([^`]+)`/g, (_match, code: string) => placeholder(codeSpans.push(spokenCode(code)) - 1))
     .replace(/\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~/g, (_match, a?: string, b?: string, c?: string) => a ?? b ?? c ?? "")
     .replace(/\*([^*\s][^*]*)\*/g, "$1")
     .replace(new RegExp(`${token}(\\d+)${token}`, "g"), (_match, index: string) => codeSpans[Number(index)])
@@ -182,11 +199,11 @@ export function toSpeech(text: string, lang: string): string {
     while (listIndents.length > 0 && indent < listIndents[listIndents.length - 1]) {
       listIndents.pop();
     }
-    const markerIndent = listMarkerContentIndent(lines[i]);
-    if (markerIndent !== null) listIndents.push(markerIndent);
+    const marker = listMarker(lines[i]);
+    if (marker !== null) listIndents.push(marker.contentIndent);
     const codeIndent = (listIndents[listIndents.length - 1] ?? 0) + 4;
 
-    const fence = FENCE_OPEN.exec(lines[i]);
+    const fence = FENCE_OPEN.exec(marker?.content ?? lines[i]);
     if (fence) {
       const marker = fence[1];
       const body: string[] = [];

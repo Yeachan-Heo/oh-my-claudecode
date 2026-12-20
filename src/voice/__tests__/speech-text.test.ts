@@ -47,6 +47,17 @@ describe("toSpeech", () => {
     expect(toSpeech("```ts\nx\n```", "en")).toBe("");
   });
 
+  it("returns an empty string for markup-only replies", () => {
+    expect(toSpeech("---", "en")).toBe("");
+    expect(toSpeech("**", "en")).toBe("");
+  });
+
+  it("summarizes a fence opened on a list item line and keeps following prose", () => {
+    expect(toSpeech("- ```ts\n  const x = 1;\n  ```\nDone.", "en")).toBe(
+      "Code block, ts, 1 line. Done.",
+    );
+  });
+
   it("describes a table by its data rows and drops the header and separator", () => {
     expect(toSpeech("Results:\n| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |", "en")).toBe(
       "Results. Table, 2 rows.",
@@ -110,6 +121,15 @@ describe("toSpeech", () => {
   it("does not apply emphasis replacements to inline code", () => {
     expect(toSpeech("Compute `2**3**2` and edit `src/pkg/__init__.py`", "en")).toBe(
       "Compute 2**3**2 and edit __init__.py.",
+    );
+  });
+
+  it("keeps expressions, regexes and link-like inline code intact", () => {
+    expect(toSpeech("Compute `6/2`, `a/b` and `/foo/i`", "en")).toBe(
+      "Compute 6/2, a/b and /foo/i.",
+    );
+    expect(toSpeech("Call `handlers[i](event)` next", "en")).toBe(
+      "Call handlers[i](event) next.",
     );
   });
 });
