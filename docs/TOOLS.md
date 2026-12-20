@@ -23,6 +23,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Research Ledger](#research-ledger) — Claim and evidence ledger for research runs (opt-in with `OMC_ENABLE_TOOLS=research`)
 - [Skills](#skills) — Internal skill management tools
 - [Deepinit Manifest](#deepinit-manifest) — Incremental AGENTS.md regeneration manifest
+- [Mermaid](#mermaid) — Renders Mermaid diagrams to text (opt-in with `OMC_ENABLE_TOOLS=mermaid`)
 - [Disabling Tool Groups](#disabling-tool-groups) — Hide tool groups with `OMC_DISABLE_TOOLS`
 
 ---
@@ -914,6 +915,18 @@ One tool with an `op` field:
 Verdict rules: a claim without evidence is `uncertain`. A claim that only counterexamples contradict is `rejected`. A support and a contradiction together are `rejected`. A `dropCondition` that names a counterexample, a conflict, or an unresolved item rejects the claim when a matching entry exists. Otherwise an `uncertain` entry leaves the claim `uncertain`, and a claim with a supporting entry is `accepted`.
 
 Limits: 200 claims, 2000 evidence entries, 2000 characters per text field, 20 items per list. The `evaluate` output is shown in full up to 2 KB; a longer one is replaced by a count summary and the path of the ledger file.
+
+---
+
+## Mermaid
+
+Renders a Mermaid diagram to plain text for the terminal. Opt-in: registered only when `mermaid` is named in `OMC_ENABLE_TOOLS`.
+
+### Tool
+
+#### `render_mermaid`
+
+Renders Mermaid source with beautiful-mermaid. Takes `mermaid` (up to 20000 characters) and an optional `config` (`useAscii`, `paddingX`, `paddingY`, `boxBorderPadding`; the spacing values are 0 to 20). The renderer runs in the tool worker with a 15 second limit. The arguments are checked before the render: a diagram over the limit or a spacing value out of range returns an error. The result is capped at 16 KB; the full text is saved to `.omc/artifacts/mermaid/<hash>.txt`, and the last line of the result gives that path. The header line of the diagram must stand alone: `graph LR; A --> B` is rejected, `graph LR` followed by a newline is accepted.
 
 ---
 

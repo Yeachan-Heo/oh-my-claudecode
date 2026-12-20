@@ -1490,6 +1490,14 @@ stopomc
 
 > **Note**: `research_ledger` is registered only when the opt-in `research` group is enabled with `OMC_ENABLE_TOOLS=research` when the MCP server starts. See [MCP Tools](./TOOLS.md#research-ledger) for the operations, verdict rules, limits and ledger path; `OMC_DISABLE_TOOLS=research` hides the tool again.
 
+### Mermaid Tool (opt-in)
+
+| Tool             | Status                          | Description                                                                                         |
+| ---------------- | ------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `render_mermaid` | ✅ Implemented (off by default) | Renders Mermaid source to plain text with beautiful-mermaid and saves the full text as an artifact. |
+
+> **Note**: `render_mermaid` is registered only when `mermaid` is named in `OMC_ENABLE_TOOLS` (default off). The result is capped at 16 KB and each successful render writes `.omc/artifacts/mermaid/<hash>.txt`. See [MCP Tools — Mermaid](./TOOLS.md#mermaid) for arguments, limits and the artifact footer.
+
 ---
 
 ## Performance Monitoring
