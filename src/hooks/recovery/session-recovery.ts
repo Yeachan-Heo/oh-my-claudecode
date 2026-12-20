@@ -84,9 +84,20 @@ function getErrorMessage(error: unknown): string {
       }
     }
   }
+  // Read only the provider's error.message from a JSON body: the raw body
+  // would add its key names ("message") to the match. A body that is not
+  // JSON is ignored, as it was before responseBody was read.
   const responseBody = data?.responseBody;
   if (typeof responseBody === 'string') {
-    texts.push(responseBody);
+    try {
+      const parsed = JSON.parse(responseBody) as { error?: { message?: unknown } } | null;
+      const providerMessage = parsed?.error?.message;
+      if (typeof providerMessage === 'string' && providerMessage.length > 0) {
+        texts.push(providerMessage);
+      }
+    } catch {
+      // Not JSON: nothing to add.
+    }
   }
 
   if (texts.length > 0) {
