@@ -5,7 +5,7 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import type { LspToolResult } from '../protocol.js';
+import { encodeMessage, LineReader, type LspToolResult } from '../protocol.js';
 import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
 import { LSP_DAEMON_IDLE_MS, startLspDaemonServer, type LspDaemonServer, type LspDaemonTool } from '../server.js';
 import {
@@ -270,6 +270,32 @@ describe('LSP daemon start and attach failures', () => {
     }
   });
 
+  it('a call lost after it was sent is not reported as an unavailable daemon, so the caller does not run it again', async () => {
+    const paths = pathsIn('lost-in-flight');
+    // Answers the attach, then drops the connection on the first call, as a daemon that dies while it runs a rename would.
+    const stop = await listenWith(paths.socketPath, (socket) => {
+      const lines = new LineReader();
+      socket.on('data', (chunk: Buffer) => {
+        for (const line of lines.push(chunk)) {
+          const request = JSON.parse(line) as { id: string; method: string };
+          if (request.method === 'attach') socket.write(encodeMessage({ id: request.id, result: { pid: 1 } }));
+          else socket.destroy();
+        }
+      });
+    });
+    try {
+      const connection = await connect(paths);
+      const failure = await connection.call('lsp_rename', { file: 'a.ts' }, { cwd: '/work' }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure).not.toBeInstanceOf(LspDaemonUnavailableError);
+    } finally {
+      await stop();
+    }
+  });
+
   it('a directory this user cannot use is reported as unavailable, so the caller falls back', async () => {
     const paths = pathsIn('blocked');
     const notADirectory = path.join(paths.dir, 'file');
@@ -466,13 +492,16 @@ describe('LSP tools switch', () => {
     delete process.env.OMC_LSP_DAEMON;
   });
 
-  it('with the switch on, a daemon call that times out or is cancelled answers with an isError text result, not a throw', async () => {
+  it.each([
+    ['times out', 'LSP call lsp_servers timed out after 120000 ms'],
+    ['is cancelled', 'LSP call lsp_servers cancelled'],
+  ])('with the switch on, a daemon call that %s answers with an isError text result, not a throw', async (_case, message) => {
     process.env.OMC_LSP_DAEMON = '1';
     vi.resetModules();
     vi.doMock('../ensure.js', async (importOriginal) => ({
       ...(await importOriginal<typeof import('../ensure.js')>()),
-      callLspDaemon: async (tool: string) => {
-        throw new Error(`LSP call ${tool} timed out after 120000 ms`);
+      callLspDaemon: async () => {
+        throw new Error(message);
       },
     }));
     const lsp = await import('../../../lsp-tools.js');
@@ -483,7 +512,7 @@ describe('LSP tools switch', () => {
     const result = await wrapped!.handler({});
 
     expect(result.isError).toBe(true);
-    expect(result.content).toEqual([{ type: 'text', text: 'Error in lsp_servers: LSP call lsp_servers timed out after 120000 ms' }]);
+    expect(result.content).toEqual([{ type: 'text', text: `Error in lsp_servers: ${message}` }]);
     delete process.env.OMC_LSP_DAEMON;
   });
 });

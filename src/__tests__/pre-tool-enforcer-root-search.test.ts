@@ -185,6 +185,34 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     }
   });
 
+  it('does not carry a cd out of a subshell, a pipeline or a background list', () => {
+    for (const command of ['(cd / && ls); rg foo', '(cd / && ls) && find . -name x', '(cd / ; ls) ; find . -name x', 'cd / | ls; find . -name x', 'cd / & find . -name x']) {
+      expect(verdictOf(bash(command)), command).toBe('allow');
+    }
+    for (const command of ['cd / && (ls) && find . -name x', 'cd / ; (ls) ; find . -name x']) {
+      expect(verdictOf(bash(command)), command).toBe('deny');
+    }
+  });
+
+  it('follows popd, so a search after pushd and popd judges the directory the shell is in', () => {
+    expect(verdictOf(bash('pushd / >/dev/null; popd >/dev/null; find . -name x'))).toBe('allow');
+    expect(verdictOf(bash('pushd / && popd && find . -name x'))).toBe('allow');
+    expect(verdictOf(bash('cd / && pushd /tmp >/dev/null && popd >/dev/null && find . -name x'))).toBe('deny');
+  });
+
+  it('judges a search inside a substitution by the directory the command runs in', () => {
+    expect(verdictOf(bash('cd / && echo $(find . -name x)'))).toBe('deny');
+    expect(verdictOf(bash('cd / && echo `find . -name x`'))).toBe('deny');
+    expect(verdictOf(bash('cd src && echo $(find . -name x)'))).toBe('allow');
+  });
+
+  it('judges a bare cd by the home directory, and leaves a search after cd - or an unknown cd target allowed', () => {
+    expect(verdictOf(bash('cd && rg foo'))).toBe('deny');
+    // The directory is unknown here, so the guard does not judge the search; this is the kept default, pinned on purpose.
+    expect(verdictOf(bash('cd - && rg foo'))).toBe('allow');
+    expect(verdictOf(bash('cd "$TARGET" && find . -name x'))).toBe('allow');
+  });
+
   it('reads the recursive forms of grep and ls: -d recurse, --directories=recurse and ls --recursive', () => {
     for (const command of ['grep -d recurse foo /', 'grep --directories=recurse foo /', 'grep --directories recurse foo /', 'ls --recursive /']) {
       expect(verdictOf(bash(command)), command).toBe('deny');
