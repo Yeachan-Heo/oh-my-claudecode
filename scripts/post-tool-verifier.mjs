@@ -1411,6 +1411,13 @@ async function main() {
       } catch { /* never breaks the hook */ }
     }
 
+    // Channel stream (OMC_CHANNEL_STREAM): one tool row for the reply daemon's progress draft.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import(new URL('./lib/progress-draft.mjs', import.meta.url).href)).recordChannelStreamRow('PostToolUse', data, directory);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Update session statistics. The project path is kept only for the tool pruning proposal (OMC_TOOLPRUNE=propose|apply).
     const toolCount = updateStats(toolName, sessionId, toolPruneMode() === 'off' ? undefined : directory);
 
