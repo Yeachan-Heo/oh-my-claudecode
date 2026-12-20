@@ -74,7 +74,7 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
 
   for (const directive of activeDirectives(memory.userDirectives, now)) {
     if (directive.provisional) continue;
-    const statements = userStatementsAfter(projectRoot, directive.timestamp);
+    const statements = userStatementsAfter(projectRoot, directive.checkedAt ?? directive.timestamp);
     if (statements.length === 0) continue;
 
     const call = await askTunerModel({
@@ -91,6 +91,9 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
       continue;
     }
     report.calls += 1;
+    await updateDirective(projectRoot, directiveId(directive), (target) => {
+      target.checkedAt = now;
+    });
 
     const proposal = parseCorrection(call.text);
     if (!proposal || !proposal.correction) {
@@ -99,6 +102,10 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
     }
     if (proposal.correction.length > MAX_CORRECTION_CHARS || proposal.correction === directive.directive.trim()) {
       report.lines.push(`${directive.directive}: correction refused (length or unchanged)`);
+      continue;
+    }
+    if (directive.rejected?.includes(proposal.correction)) {
+      report.lines.push(`${directive.directive}: correction refused (rejected before)`);
       continue;
     }
     if (!proposal.evidence || !statements.some((message) => message.text.includes(proposal.evidence))) {
@@ -118,13 +125,20 @@ export async function tunePreferences({ directory, now = Date.now() }: { directo
   return report;
 }
 
-async function saveProvisional(projectRoot: string, key: string, provisional: DirectiveProvisional): Promise<void> {
+// Changes the directive with the id `key` under the project memory lock. Does nothing when the directive is gone.
+async function updateDirective(projectRoot: string, key: string, change: (directive: UserDirective) => void): Promise<void> {
   await withProjectMemoryLock(projectRoot, async () => {
     const memory = await loadProjectMemory(projectRoot);
     const target = memory?.userDirectives.find((directive) => directiveId(directive) === key);
-    if (!memory || !target || target.provisional) return;
-    target.provisional = provisional;
+    if (!memory || !target) return;
+    change(target);
     await saveProjectMemory(projectRoot, memory);
+  });
+}
+
+async function saveProvisional(projectRoot: string, key: string, provisional: DirectiveProvisional): Promise<void> {
+  await updateDirective(projectRoot, key, (target) => {
+    if (!target.provisional) target.provisional = provisional;
   });
 }
 
@@ -174,9 +188,10 @@ export function confirmCorrection({ directory, id }: { directory: string; id: st
   });
 }
 
-/** The proposal is dropped; the directive keeps its text. */
+/** The proposal is dropped; the directive keeps its text, and the tuner does not propose the same text again. */
 export function rejectCorrection({ directory, id }: { directory: string; id: string }): Promise<void> {
   return changeProvisional(directory, id, (directive) => {
+    if (directive.provisional) directive.rejected = [...(directive.rejected ?? []), directive.provisional.text];
     delete directive.provisional;
   });
 }

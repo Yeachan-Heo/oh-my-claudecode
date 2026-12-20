@@ -127,6 +127,10 @@ export interface UserDirective {
   expiresAt?: number;
   /** Correction waiting for review. Used in the start context only while the offline tuner is on. */
   provisional?: DirectiveProvisional;
+  /** Epoch ms of the last offline tuner check; only user messages after it are checked again. */
+  checkedAt?: number;
+  /** Corrections the user rejected. The offline tuner does not propose them again. */
+  rejected?: string[];
 }
 
 export interface ProjectMemoryContext {
