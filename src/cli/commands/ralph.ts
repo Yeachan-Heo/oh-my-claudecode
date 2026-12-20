@@ -45,7 +45,7 @@ import { findPrdPath, getPrdGoverningCriteriaRevision, getPrdStatus, readPrd, re
 import { closeoutPath, isCloseoutSatisfied, isDeslopStatus, readCloseout, writeCloseout } from '../../hooks/ralph/closeout.js';
 import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderActionOutcomes, renderMapPlan } from '../../factory/map-ingest.js';
 import { composeMapPrd, criteriaItems, finalizeMapRun, launchGate, mapRunTaskPrompt, readMapRunSidecar } from '../../factory/map-run.js';
-import { defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
+import { AFK_INCLUDE_USER_SETTINGS_ENV, defaultSpawnFn, factoryLinkArgv } from '../../hooks/session-end/spawn-next.js';
 import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN } from '../../hooks/session-end/routing.js';
 
 /** Read-only git commands ralph's stale-PRD detection and gitGrep checks need. */
@@ -146,6 +146,13 @@ Examples:
   (.claude/skills/ralph) first — add it to .gitignore if the repo does not
   already ignore .claude/.`)
     .action((task: string, options: { verify: string[] }) => {
+      // The hard budget gate is a PreToolUse hook. A headless session loads hooks from user-level settings only
+      // when they are opted in, so a hard budget without that opt-in would not run: refuse to start instead.
+      if (process.env.OMC_BUDGET_ENFORCE === 'hard' && process.env[AFK_INCLUDE_USER_SETTINGS_ENV] !== '1') {
+        console.error(`ralph afk refused: OMC_BUDGET_ENFORCE=hard needs the budget hooks in the headless session, which load only with ${AFK_INCLUDE_USER_SETTINGS_ENV}=1 (user-level settings are then loaded).`);
+        process.exitCode = 1;
+        return;
+      }
       if ((options.verify ?? []).length > MAX_VERIFY_COMMANDS) {
         console.error(`ralph afk refused: at most ${MAX_VERIFY_COMMANDS} --verify commands are allowed (got ${options.verify.length})`);
         process.exitCode = 1;

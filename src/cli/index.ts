@@ -48,6 +48,7 @@ import {
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
+import { budgetCommand } from './commands/budget.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorProvidersCommand } from './commands/doctor-providers.js';
@@ -1623,6 +1624,7 @@ planCmd
 
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
+budgetCommand(program);
 
 /**
  * Setup command - Official CLI entry point for omc-setup
