@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { spawn } from 'child_process';
 import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { getProcessStartIdentitySync } from '../platform/index.js';
+import * as platform from '../platform/index.js';
 import {
   acquireFileLockSync,
   releaseFileLockSync,
@@ -162,6 +163,22 @@ describe('file-lock', () => {
       writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: null }));
 
       expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+    });
+
+    it('should fall back to PID liveness when the reader cannot probe the child start identity', () => {
+      const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue(null);
+      try {
+        const lockPath = join(testDir, 'test.lock');
+        const childPidFile = join(testDir, 'test.lock.child');
+        const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+        writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+        writeFileSync(childPidFile, JSON.stringify({ pid: process.pid, start: 'recorded-start' }));
+
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+        expect(spy).toHaveBeenCalledWith(process.pid);
+      } finally {
+        spy.mockRestore();
+      }
     });
 
     it('should honor fresh and expired pending child markers', () => {
