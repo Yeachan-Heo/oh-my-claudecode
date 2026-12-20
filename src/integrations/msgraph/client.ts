@@ -16,6 +16,11 @@ export const SUBSCRIPTION_LIFETIME_MS = 70 * HOUR_MS;
 export const RENEW_WITHIN_MS = 24 * HOUR_MS;
 /** A token is renewed this long before it expires. */
 const TOKEN_MARGIN_MS = 60_000;
+/** The timeout of one Graph call; the download of a recording gets the longer one. */
+const JSON_TIMEOUT_MS = 30_000;
+const RECORDING_TIMEOUT_MS = 10 * 60_000;
+/** A recording above this size is refused: the speech-to-text path reads the whole file into memory. */
+const MAX_RECORDING_BYTES = 1024 ** 3;
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -96,6 +101,7 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
     const response = await fetchFn(`${LOGIN_BASE_URL}/${credentials.tenantId}/oauth2/v2.0/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
       body: new URLSearchParams({
         client_id: credentials.clientId,
         client_secret: credentials.clientSecret,
@@ -111,12 +117,17 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
     return token;
   }
 
-  async function request(method: string, url: string, body?: unknown, accept?: string): Promise<Response> {
+  async function request(method: string, url: string, body?: unknown, accept?: string, timeoutMs = JSON_TIMEOUT_MS): Promise<Response> {
     const { value } = await accessToken();
     const headers: Record<string, string> = { Authorization: `Bearer ${value}` };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (accept !== undefined) headers.Accept = accept;
-    return fetchFn(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    return fetchFn(url, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
   }
 
   return {
@@ -182,9 +193,15 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
       const response = await request(
         'GET',
         `${GRAPH_BASE_URL}/communications/onlineMeetings/${encodeURIComponent(meetingId)}/recordings/${encodeURIComponent(recordingId)}/content`,
+        undefined,
+        undefined,
+        RECORDING_TIMEOUT_MS,
       );
       await expectOk(response, 'recording content');
-      return new Uint8Array(await response.arrayBuffer());
+      if (Number(response.headers.get('content-length') ?? 0) > MAX_RECORDING_BYTES) throw recordingTooLarge();
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.byteLength > MAX_RECORDING_BYTES) throw recordingTooLarge();
+      return bytes;
     },
 
     async postChatMessage(chatId, text) {
@@ -199,19 +216,44 @@ export function createGraphClient(options: GraphClientOptions): GraphClient {
   };
 }
 
+export interface RenewalResult {
+  renewed: GraphSubscription[];
+  /** Each failed renewal; the other subscriptions are still tried. */
+  failed: { id: string; error: string }[];
+}
+
 /**
- * Renews the subscriptions that expire within RENEW_WITHIN_MS of `nowMs`, to SUBSCRIPTION_LIFETIME_MS from it.
- * Returns the renewed subscriptions. Nothing is scheduled here: the caller runs it from cron or a timer.
+ * Renews the subscriptions that expire within RENEW_WITHIN_MS of `nowMs`, to SUBSCRIPTION_LIFETIME_MS from it. With
+ * `acceptedResources`, only subscriptions on those resources are renewed (an entry ending in `*` matches by prefix).
+ * Nothing is scheduled here: the caller runs it from cron or a timer.
  */
-export async function renewDueSubscriptions(client: GraphClient, nowMs: number): Promise<GraphSubscription[]> {
+export async function renewDueSubscriptions(
+  client: GraphClient,
+  nowMs: number,
+  acceptedResources?: readonly string[],
+): Promise<RenewalResult> {
   const newExpiry = new Date(nowMs + SUBSCRIPTION_LIFETIME_MS).toISOString();
-  const renewed: GraphSubscription[] = [];
+  const result: RenewalResult = { renewed: [], failed: [] };
   for (const subscription of await client.listSubscriptions()) {
     const expires = Date.parse(subscription.expirationDateTime);
     if (!Number.isFinite(expires) || expires - nowMs > RENEW_WITHIN_MS) continue;
-    renewed.push(await client.updateSubscriptionExpiration(subscription.id, newExpiry));
+    if (acceptedResources !== undefined && !matchesAny(subscription.resource, acceptedResources)) continue;
+    try {
+      result.renewed.push(await client.updateSubscriptionExpiration(subscription.id, newExpiry));
+    } catch (error) {
+      result.failed.push({ id: subscription.id, error: error instanceof Error ? error.message : String(error) });
+    }
   }
-  return renewed;
+  return result;
+}
+
+function matchesAny(resource: string | undefined, accepted: readonly string[]): boolean {
+  if (resource === undefined) return false;
+  return accepted.some((entry) => (entry.endsWith('*') ? resource.startsWith(entry.slice(0, -1)) : resource === entry));
+}
+
+function recordingTooLarge(): GraphError {
+  return new GraphError('recording is too large for speech-to-text (over 1 GiB)', 413);
 }
 
 /** Addresses that a Graph notification URL must not use: loopback, private, link-local, and unique-local ranges. */

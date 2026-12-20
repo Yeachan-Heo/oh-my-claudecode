@@ -82,7 +82,10 @@ interface ConfiguredChat {
 
 /** Runs one action. Errors are thrown with a message that carries no token. */
 export async function runChannelAction(request: ChannelActionRequest, deps: ChannelActionDeps): Promise<string> {
-  if (request.channel === 'homeassistant') return homeassistantNotify(request, deps.http);
+  if (request.channel === 'homeassistant') {
+    if (request.chat_id !== undefined || request.target !== undefined) throw new Error('homeassistant takes no chat_id or target');
+    return homeassistantNotify(request, deps.http);
+  }
   if (request.chat_id !== undefined) {
     if (request.target !== undefined) throw new Error(EXACTLY_ONE);
     return replyToSourceChat(request);
@@ -125,8 +128,19 @@ export async function runChannelAction(request: ChannelActionRequest, deps: Chan
 }
 
 /** Home Assistant has no chat: a reply is a persistent notification titled OMC. */
+/** The Home Assistant channel is on with the tool group switch, or with the source named in the channel source list. */
+function homeassistantSwitchOn(env: NodeJS.ProcessEnv): boolean {
+  const named = (value: string | undefined): string[] => (value ?? '').split(',').map((entry) => entry.trim());
+  return (
+    env.OMC_HOMEASSISTANT === '1' || named(env.OMC_ENABLE_TOOLS).includes('homeassistant') || named(env.OMC_CHANNEL_SOURCES).includes('homeassistant')
+  );
+}
+
 async function homeassistantNotify(request: ChannelActionRequest, http: HttpClient): Promise<string> {
   if (request.action !== 'send') throw new Error('homeassistant supports only send');
+  if (!homeassistantSwitchOn(process.env)) {
+    throw new Error('homeassistant is off: set OMC_HOMEASSISTANT=1, or name homeassistant in OMC_ENABLE_TOOLS or OMC_CHANNEL_SOURCES');
+  }
   const conn = haConnection(process.env);
   if (!conn) throw new Error('homeassistant is not configured: set HASS_TOKEN and HASS_URL');
   const message = requireText(request.message, Number.POSITIVE_INFINITY);

@@ -42,6 +42,13 @@ interface EmailThread {
 const threads = new Map<string, EmailThread>();
 let ownAddress: string | undefined;
 
+/** A himalaya read of one message that failed. The poll stops there and keeps the cursor, so the next poll reads it again. */
+class ReadFailed extends Error {}
+
+/** Failed reads per envelope id in this session. After MAX_READ_FAILURES the mail is given up, so one mail cannot hold back the rest. */
+const readFailures = new Map<number, number>();
+const MAX_READ_FAILURES = 3;
+
 export interface EmailConfig {
   /** The agent's own address, lowercase. Mail from it is never sent to the session. */
   address: string;
@@ -95,6 +102,8 @@ export function runHimalaya(args: readonly string[], stdin?: string): Promise<st
         resolve(stdout);
       },
     );
+    // A helper that exits before it reads stdin must not raise an uncaught EPIPE; its exit status reaches the callback.
+    child.stdin?.on('error', () => undefined);
     child.stdin?.end(stdin ?? '');
   });
 }
@@ -115,8 +124,9 @@ interface EmailState {
 }
 
 /**
- * One poll. A message that fails is logged and skipped, so one bad message does not stop the mailbox. The cursor
- * moves past each handled envelope; a failed list leaves it where it was, so the next poll retries.
+ * One poll. A message that cannot be read stops the poll and keeps the cursor; after MAX_READ_FAILURES reads it is given
+ * up. Any other failure of one message is logged and skipped. The cursor moves past each envelope that is handled or
+ * given up; a failed list leaves it where it was, so the next poll retries.
  */
 export async function pollMailbox(poll: MailboxPoll): Promise<void> {
   const statePath = join(poll.omcRoot, 'email', 'state.json');
@@ -132,8 +142,19 @@ export async function pollMailbox(poll: MailboxPoll): Promise<void> {
   for (const envelope of fresh) {
     try {
       await handleEnvelope(envelope, poll);
+      readFailures.delete(envelope.id);
     } catch (error) {
-      poll.log(`email ${envelope.id} failed: ${errorMessage(error)}`);
+      if (!(error instanceof ReadFailed)) {
+        poll.log(`email ${envelope.id} failed: ${errorMessage(error)}`);
+      } else {
+        const failures = (readFailures.get(envelope.id) ?? 0) + 1;
+        if (failures < MAX_READ_FAILURES) {
+          readFailures.set(envelope.id, failures);
+          throw error;
+        }
+        readFailures.delete(envelope.id);
+        poll.log(`email ${envelope.id} given up after ${failures} failed reads: ${errorMessage(error)}`);
+      }
     }
     writeState(statePath, { lastId: envelope.id });
   }
@@ -145,7 +166,7 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
     log(`email ${envelope.id} dropped: sent by the agent itself`);
     return;
   }
-  const raw = await poll.run(['message', 'export', String(envelope.id), '--full']);
+  const raw = await readMessage(poll, envelope.id);
   const message = parseMessage(raw);
   const sender = senderAddress(message.headers);
   const reason = dropReason(message.headers, config.address);
@@ -189,6 +210,14 @@ async function handleEnvelope(envelope: EmailEnvelope, poll: MailboxPoll): Promi
   };
   threads.set(chatId, { to: sender, subject, messageId, references: headerValue(message.headers, 'references') ?? '' });
   if (!(await poll.emit(event))) threads.delete(chatId);
+}
+
+async function readMessage(poll: MailboxPoll, id: number): Promise<string> {
+  try {
+    return await poll.run(['message', 'export', String(id), '--full']);
+  } catch (error) {
+    throw new ReadFailed(errorMessage(error));
+  }
 }
 
 /** Sends a reply in the thread of an emitted mail. The recipient is the sender of that mail, never the model's choice. */
@@ -245,6 +274,11 @@ function emailSource(ctx: ChannelSourceContext): void {
   tick();
   const timer = setInterval(tick, config.pollMs);
   ctx.signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+}
+
+/** True when OMC_EMAIL=1 asks for the mailbox source. The server registers it only then. */
+export function emailSourceEnabled(env: NodeJS.ProcessEnv): boolean {
+  return env.OMC_EMAIL === '1';
 }
 
 /** Registers the source. Called by the server only when OMC_EMAIL=1. */

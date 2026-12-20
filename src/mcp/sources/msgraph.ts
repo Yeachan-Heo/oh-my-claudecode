@@ -9,7 +9,11 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { type AddressInfo, BlockList, isIP } from 'node:net';
 import { createGraphClient, readGraphCredentials } from '../../integrations/msgraph/client.js';
-import { handleTranscriptNotification, parseTranscriptResource } from '../../integrations/msgraph/transcript.js';
+import {
+  handleTranscriptNotification,
+  parseTranscriptResource,
+  TRANSCRIPT_RETRY_DELAYS_MS,
+} from '../../integrations/msgraph/transcript.js';
 import { type ChannelSourceContext, type ChannelSourceFactory, registerChannelSource } from '../channel-sources.js';
 
 export interface MsgraphReceiverConfig {
@@ -33,7 +37,8 @@ export interface GraphNotification {
 
 export interface MsgraphReceiverOptions {
   config: MsgraphReceiverConfig;
-  onNotification: (notification: GraphNotification) => void;
+  /** Takes one notification. A rejection makes the receiver answer 5xx, so Graph sends the batch again. */
+  onNotification: (notification: GraphNotification) => void | Promise<void>;
 }
 
 export interface MsgraphReceiver {
@@ -129,7 +134,13 @@ export function startReceiver(options: MsgraphReceiverOptions): Promise<MsgraphR
         continue;
       }
       counters.accepted += 1;
-      onNotification(notification);
+      try {
+        await onNotification(notification);
+      } catch {
+        // Not taken: the id is forgotten, so the redelivery is taken, and Graph gets a 5xx for this batch.
+        seen.forget(notification.id);
+        return reject(res, 500);
+      }
     }
     res.writeHead(202);
     res.end();
@@ -166,31 +177,38 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
   return async (ctx: ChannelSourceContext) => {
     const config = readReceiverConfig(env);
     const graph = createGraphClient({ credentials: readGraphCredentials(env) });
-    const dispatch = async (notification: GraphNotification): Promise<void> => {
+    const retryDelaysMs = env.OMC_MSGRAPH_TRANSCRIPT_RETRY === '1' ? TRANSCRIPT_RETRY_DELAYS_MS : [];
+    const runTranscript = async (notification: GraphNotification): Promise<void> => {
       if (parseTranscriptResource(notification.resource)) {
         const outcome = await handleTranscriptNotification(notification, {
           omcRoot: ctx.omcRoot,
           graph,
           env,
+          retryDelaysMs,
+          signal: ctx.signal,
           emit: (eventId, event) => ctx.emit({ eventId, content: event.content, meta: event.meta }),
         });
         if (outcome === 'failed') {
           console.error(`[omc-channel] msgraph transcript of notification ${notification.id} failed; see msgraph/jobs.json`);
         }
-        return;
-      }
-      await ctx.emit({
-        eventId: notification.id,
-        content: `Microsoft Graph ${notification.changeType} notification for ${notification.resource}`,
-        meta: { change_type: notification.changeType },
-      });
-    };
+      };
     const receiver = await startReceiver({
       config,
-      onNotification: (notification) => {
-        dispatch(notification).catch((error: unknown) => {
-          console.error(`[omc-channel] msgraph notification failed: ${error instanceof Error ? error.message : String(error)}`);
+      onNotification: async (notification) => {
+        if (parseTranscriptResource(notification.resource)) {
+          // A transcript job can wait minutes between retries, so it runs on its own and does not hold Graph's answer.
+          runTranscript(notification).catch((error: unknown) => {
+            console.error(`[omc-channel] msgraph notification failed: ${error instanceof Error ? error.message : String(error)}`);
+          });
+          return;
+        }
+        // A plain notification gets 202 only once the channel has taken it; otherwise Graph sends it again.
+        const delivered = await ctx.emit({
+          eventId: notification.id,
+          content: `Microsoft Graph ${notification.changeType} notification for ${notification.resource}`,
+          meta: { change_type: notification.changeType },
         });
+        if (!delivered) throw new Error(`the channel did not take notification ${notification.id}`);
       },
     });
     if (ctx.signal.aborted) await receiver.close();
@@ -281,9 +299,9 @@ function parseCidrs(value: string | undefined): string[] {
   for (const entry of entries) {
     const [address, prefixText] = entry.split('/');
     const type = isIP(address ?? '');
-    const prefix = Number(prefixText);
     const maxPrefix = type === 4 ? 32 : 128;
-    if (type === 0 || !Number.isInteger(prefix) || prefix < 0 || prefix > maxPrefix || prefixText === undefined) {
+    // An empty prefix ('addr/') is refused: Number('') is 0, which would match every address.
+    if (type === 0 || prefixText === undefined || !/^\d{1,3}$/.test(prefixText) || Number(prefixText) > maxPrefix) {
       throw new Error(`OMC_MSGRAPH_ALLOWED_CIDRS entry is not an address with a prefix: ${entry}`);
     }
   }
@@ -314,6 +332,10 @@ class IdSet {
   private readonly ids = new Set<string>();
 
   constructor(private readonly capacity: number) {}
+
+  forget(id: string): void {
+    this.ids.delete(id);
+  }
 
   /** Returns false when the id is already in the set. */
   add(id: string): boolean {

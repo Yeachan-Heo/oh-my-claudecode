@@ -12,7 +12,19 @@ import { redactTokens } from '../notifications/redact.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
 const RESULT_CAP_BYTES = 16384;
-const BLOCKED_DOMAINS = new Set(['shell_command', 'command_line', 'python_script', 'pyscript', 'hassio', 'rest_command']);
+const BLOCKED_DOMAINS = new Set([
+  'shell_command',
+  'command_line',
+  'python_script',
+  'pyscript',
+  'hassio',
+  'rest_command',
+  'script',
+  'automation',
+  'homeassistant',
+]);
+/** Keys that name a target. A target goes in the entity_id argument, where it is checked, and not in data. */
+const TARGET_KEYS = ['entity_id', 'device_id', 'area_id'];
 const ENTITY_ID = /^[a-z_]+\.[a-z0-9_]+$/;
 const NAME = /^[a-z_0-9]+$/;
 const NOT_CONFIGURED = 'Home Assistant is not configured: set HASS_TOKEN (a long-lived access token) and HASS_URL.';
@@ -127,6 +139,9 @@ async function handleCallService(args: unknown): Promise<Reply> {
   const { domain, service, entity_id, data } = parsed.data;
   if (!NAME.test(domain) || !NAME.test(service)) return invalid('ha_call_service', 'domain and service are names');
   if (BLOCKED_DOMAINS.has(domain)) return reply('ha_call_service', `Service domain ${domain} is blocked.`, true);
+  if (data !== undefined && TARGET_KEYS.some((key) => key in data)) {
+    return invalid('ha_call_service', 'the target goes in entity_id, not in data');
+  }
   if (entity_id !== undefined && !ENTITY_ID.test(entity_id)) return invalid('ha_call_service', 'entity_id is malformed');
   return withConnection('ha_call_service', async (conn) => {
     const body = { ...(data ?? {}), ...(entity_id !== undefined ? { entity_id } : {}) };
@@ -160,7 +175,7 @@ export const homeassistantTools: ToolDef[] = [
   {
     name: 'ha_call_service',
     description:
-      'Call a Home Assistant service, e.g. light.turn_on on one entity. Code-running domains (shell_command, pyscript, hassio and others) are refused.',
+      'Call a Home Assistant service, e.g. light.turn_on on one entity. Code-running domains (shell_command, pyscript, hassio and others) and the script, automation and homeassistant domains are refused.',
     annotations: { openWorldHint: true },
     schema: callServiceSchema,
     handler: handleCallService,

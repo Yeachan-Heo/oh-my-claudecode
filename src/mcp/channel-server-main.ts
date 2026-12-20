@@ -12,12 +12,12 @@ import { createChannelServer, pollChannelInbox, registerChannelTool, runChannelS
 import './sources/homeassistant.js';
 // Registers the msgraph source; it starts only when OMC_CHANNEL_SOURCES names it.
 import './sources/msgraph.js';
-import { registerEmailSource } from './sources/email.js';
+import { emailSourceEnabled, registerEmailSource } from './sources/email.js';
 
 hardenWindowsExeSearch();
 
 // The mailbox source is registered only with OMC_EMAIL=1; without the switch, `email` in OMC_CHANNEL_SOURCES is unknown.
-if (process.env.OMC_EMAIL === '1') registerEmailSource();
+if (emailSourceEnabled(process.env)) registerEmailSource();
 
 // The inbox is the file queue that `omc watch comments --sink channel` writes. It runs only when listed in OMC_CHANNEL_SOURCES.
 registerChannelSource('inbox', (ctx) => pollChannelInbox(ctx.server, channelInboxDir(ctx.omcRoot), ctx.signal));

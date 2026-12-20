@@ -135,7 +135,7 @@ describe('Graph client', () => {
       return json({ id: 'soon', expirationDateTime: new Date(NOW + SUBSCRIPTION_LIFETIME_MS).toISOString() });
     });
     const client = createGraphClient({ credentials: CREDS, fetch, now: () => NOW });
-    const renewed = await renewDueSubscriptions(client, NOW);
+    const { renewed } = await renewDueSubscriptions(client, NOW);
     expect(renewed.map((s) => s.id)).toEqual(['soon']);
     const patch = seen.find((s) => s.method === 'PATCH');
     expect(patch?.url).toBe('https://graph.microsoft.com/v1.0/subscriptions/soon');
@@ -146,7 +146,7 @@ describe('Graph client', () => {
     const later = new Date(NOW + 60 * HOUR).toISOString();
     const { fetch, seen } = fakeFetch(() => json({ value: [{ id: 'later', expirationDateTime: later }] }));
     const client = createGraphClient({ credentials: CREDS, fetch, now: () => NOW });
-    expect(await renewDueSubscriptions(client, NOW)).toEqual([]);
+    expect((await renewDueSubscriptions(client, NOW)).renewed).toEqual([]);
     expect(seen.some((s) => s.method === 'PATCH')).toBe(false);
   });
 

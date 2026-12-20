@@ -197,6 +197,8 @@ export interface ReplyInput {
 
 /** The MIME message that `himalaya template send` reads. Header values come from the thread, never from the body. */
 export function replyMessage(input: ReplyInput): string {
+  // himalaya compiles MML on 'template send': a directive in the body would attach a local file. Refused, not escaped.
+  if (input.body.includes('<#')) throw new Error('reply body contains an MML directive (<#), which is refused');
   const headers = [`From: ${input.from}`, `To: ${input.to}`, `Subject: ${input.subject}`];
   if (input.inReplyTo !== undefined) headers.push(`In-Reply-To: ${input.inReplyTo}`);
   if (input.references !== '') headers.push(`References: ${input.references}`);

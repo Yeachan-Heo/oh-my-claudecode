@@ -63,7 +63,7 @@ describe('transcript job', () => {
     expect(await handleTranscriptNotification({ id: 'n-1', resource: RESOURCE }, deps)).toBe('delivered');
 
     expect(graph.transcriptContent).toHaveBeenCalledWith('MEET-1', 'TR-1');
-    const path = join(omcRoot, 'msgraph', 'MEET-1', 'transcript.vtt');
+    const path = join(omcRoot, 'msgraph', 'MEET-1', 'TR-1', 'transcript.vtt');
     expect(readFileSync(path, 'utf8')).toBe(VTT);
     expect(emit).toHaveBeenCalledTimes(1);
     const [eventId, event] = emit.mock.calls[0];

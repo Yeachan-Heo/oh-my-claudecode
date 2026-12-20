@@ -2,7 +2,8 @@
  * Home Assistant event source for the channel server: state_changed events from the WebSocket API, filtered and
  * cooled down, sent to the session. Singleton and trusted: only one session runs it, and its events carry no sender.
  * It uses the global WebSocket, so it needs Node 22 or newer; on older Node the start fails with a readable error.
- * Enabled by listing `homeassistant` in OMC_CHANNEL_SOURCES.
+ * Enabled by listing `homeassistant` in OMC_CHANNEL_SOURCES. The cooldown drops a change inside its window and does not
+ * send it later, so the session can keep the last sent state of an entity until the next change.
  */
 
 import { registerChannelSource, type ChannelSourceContext } from '../channel-sources.js';
@@ -74,12 +75,17 @@ export class CooldownGate {
   }
 }
 
+/** One line, at most 120 characters: names and states can come from third parties, so line breaks are dropped. */
+function clean(value: string): string {
+  return value.replace(/[\r\n]+/g, ' ').slice(0, 120);
+}
+
 /** One readable line per change, in the wording of the Home Assistant gateway. */
 export function formatChange(oldState: HaState | null, newState: HaState): string {
   const domain = newState.entity_id.split('.')[0];
-  const name = typeof newState.attributes.friendly_name === 'string' ? newState.attributes.friendly_name : newState.entity_id;
-  const from = oldState?.state ?? 'unknown';
-  const to = newState.state;
+  const name = clean(typeof newState.attributes.friendly_name === 'string' ? newState.attributes.friendly_name : newState.entity_id);
+  const from = clean(oldState?.state ?? 'unknown');
+  const to = clean(newState.state);
   const attrs = newState.attributes;
   let phrase: string;
   switch (domain) {
@@ -147,7 +153,8 @@ export async function runHomeassistantSource(ctx: ChannelSourceContext, env: Nod
   const gate = new CooldownGate(filters.cooldownMs);
   let attempt = 0;
   while (!ctx.signal.aborted) {
-    const { authenticated } = await runConnection(url, token, ctx, filters, gate);
+    const { authenticated, rejected } = await runConnection(url, token, ctx, filters, gate);
+    if (rejected) throw new Error('the access token was rejected: fix HASS_TOKEN and start the source again');
     if (ctx.signal.aborted) return;
     if (authenticated) attempt = 0;
     const delay = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
@@ -170,10 +177,11 @@ function runConnection(
   ctx: ChannelSourceContext,
   filters: HaFilters,
   gate: CooldownGate,
-): Promise<{ authenticated: boolean }> {
+): Promise<{ authenticated: boolean; rejected: boolean }> {
   return new Promise((resolve) => {
     const ws = new WebSocket(url);
     let authenticated = false;
+    let rejected = false;
     let nextId = 1;
     let subscribeId = -1;
     let lastPong = Date.now();
@@ -185,7 +193,16 @@ function runConnection(
       clearInterval(heartbeat);
       ctx.signal.removeEventListener('abort', finish);
       ws.close();
-      resolve({ authenticated });
+      resolve({ authenticated, rejected });
+    };
+
+    // A frame that cannot be sent means the socket is gone: the connection ends and the source reconnects.
+    const send = (payload: unknown): void => {
+      try {
+        ws.send(JSON.stringify(payload));
+      } catch {
+        finish();
+      }
     };
 
     const onStateChanged = (data: unknown): void => {
@@ -194,25 +211,34 @@ function runConnection(
       if (!change || !newState) return;
       const entityId = newState.entity_id;
       if (!shouldWatch(entityId, filters) || !gate.admit(entityId, Date.now())) return;
-      void ctx.emit({
+      ctx.emit({
         content: formatChange(change.old_state, newState),
         meta: { entity_id: entityId, domain: entityId.split('.')[0], state: newState.state },
+      }).catch((error: unknown) => {
+        console.error(`[omc-channel] homeassistant: an event was not sent: ${error instanceof Error ? error.message : String(error)}`);
       });
     };
 
     ws.addEventListener('message', (event) => {
-      const message = JSON.parse(String(event.data)) as HaMessage;
+      let message: HaMessage;
+      try {
+        message = JSON.parse(String(event.data)) as HaMessage;
+      } catch {
+        // A frame that is not JSON is ignored; it must not end the channel server.
+        return;
+      }
       switch (message.type) {
         case 'auth_required':
-          ws.send(JSON.stringify({ type: 'auth', access_token: token }));
+          send({ type: 'auth', access_token: token });
           break;
         case 'auth_ok':
           authenticated = true;
           lastPong = Date.now();
           subscribeId = nextId++;
-          ws.send(JSON.stringify({ id: subscribeId, type: 'subscribe_events', event_type: 'state_changed' }));
+          send({ id: subscribeId, type: 'subscribe_events', event_type: 'state_changed' });
           break;
         case 'auth_invalid':
+          rejected = true;
           console.error('[omc-channel] homeassistant: the access token was rejected');
           finish();
           break;
@@ -234,11 +260,11 @@ function runConnection(
 
     const heartbeat = setInterval(() => {
       // No pong for a full interval after the last one: the connection is dead, so drop it and reconnect.
-      if (Date.now() - lastPong > 2 * HEARTBEAT_MS) {
+      if (ws.readyState !== WebSocket.OPEN || Date.now() - lastPong > 2 * HEARTBEAT_MS) {
         finish();
         return;
       }
-      ws.send(JSON.stringify({ id: nextId++, type: 'ping' }));
+      send({ id: nextId++, type: 'ping' });
     }, HEARTBEAT_MS);
   });
 }

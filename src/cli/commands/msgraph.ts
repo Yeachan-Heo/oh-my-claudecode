@@ -81,8 +81,16 @@ export function msgraphCommand(): Command {
     .description('Renew the subscriptions that expire within 24 hours')
     .action(() =>
       run(async () => {
-        const renewed = await renewDueSubscriptions(graphClient(), Date.now());
-        print({ renewed: renewed.map((item) => ({ id: item.id, expirationDateTime: item.expirationDateTime })) });
+        const accepted = (process.env.OMC_MSGRAPH_ACCEPTED_RESOURCES ?? '')
+          .split(',')
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0);
+        const result = await renewDueSubscriptions(graphClient(), Date.now(), accepted.length > 0 ? accepted : undefined);
+        print({
+          renewed: result.renewed.map((item) => ({ id: item.id, expirationDateTime: item.expirationDateTime })),
+          failed: result.failed,
+        });
+        if (result.failed.length > 0) process.exitCode = 1;
       }),
     );
 
