@@ -181,9 +181,11 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   if (pastOK && !strong) {
     const freeFound = await freeHits(input.root, query);
     if (judge || !rerank) {
-      const judged = await judgeFreeHits(state, judge, judgeOpen, query, freeFound, now);
-      freeItems = judged.items;
-      verdicts = judged.verdicts;
+      if (freeFound.length > 0) {
+        const judged = await judgeFreeHits(state, judge, judgeOpen, query, freeFound, now);
+        freeItems = judged.items;
+        verdicts = judged.verdicts;
+      }
       if (!judge && approvedItems.length === 0 && freeFound.length > 0) {
         pointers = freeFound.map(hit => ({ id: hit.id, title: hit.title }));
       }
