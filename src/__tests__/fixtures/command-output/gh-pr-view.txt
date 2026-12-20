@@ -1,0 +1,19 @@
+feat: add the command filter registry
+
+#42  OPEN  feat: add the command filter registry  feature/filters -> main
+
+-----------------------------------------------------------------------
+-----------------------------------------------------------------------
+-----------------------------------------------------------------------
+
+The registry chooses one filter per command text.
+
+
+
+Compound and piped commands get none, so their output reaches the model
+unchanged. Each filter is pinned by fixtures and must cut at least 20%.
+=======================================================================
+=======================================================================
+=======================================================================
+
+View this pull request on GitHub: https://github.com/maciejdrazkowski/oh-my-claudecode/pull/42

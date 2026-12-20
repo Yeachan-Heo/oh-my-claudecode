@@ -1,0 +1,253 @@
+/**
+ * The rules file of the tool-result compression (scripts/lib/compress-rules.mjs): the user file and the project file, the trust
+ * gate of the project file by its sha256, the method chain, the CLI (`omc compress rules validate|explain`, `omc compress trust`)
+ * and the PostToolUse path (composeToolOutput with OMC_COMPRESS_OUTPUT=1), where a trusted rule cuts a result before the
+ * generic compressor.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import process from 'node:process';
+
+import {
+  applyCompressRules,
+  claimCompressNotice,
+  loadCompressRules,
+  readRulesFile,
+  ruleFilePaths,
+  trustRuleFile,
+} from '../../scripts/lib/compress-rules.mjs';
+// @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
+import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
+import { compressRulesExplainCommand, compressRulesValidateCommand, compressTrustCommand } from '../cli/commands/compress.js';
+
+const MAKE_RULE = { match: { tool: 'Bash', command: '^make ' }, chain: ['ansi', 'dedup', { cap: { head: 5, tail: 5 } }] };
+// 300 distinct lines of about 3.5 KB: below the 4 KiB floor of the generic compressor, so only a rule can cut them.
+const makeTest = () => Array.from({ length: 300 }, (_, i) => `test ${i} ok`).join('\n');
+const ELIDED = '[… 290 lines elided …]';
+
+let root = '';
+let home = '';
+let project = '';
+let stateRoot = '';
+const saved: Record<string, string | undefined> = {
+  HOME: process.env.HOME,
+  XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+  OMC_COMPRESS_OUTPUT: process.env.OMC_COMPRESS_OUTPUT,
+};
+
+const projectFile = () => join(project, '.omc', 'compress-rules.json');
+const userFile = () => join(home, '.config', 'claude-omc', 'compress-rules.json');
+const trustFile = () => join(home, '.omc', 'state', 'compress-trust.json');
+const writeRules = (file: string, rules: unknown[]) => {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ rules }));
+};
+const trustProject = () => trustRuleFile(projectFile(), trustFile());
+const load = () => loadCompressRules(ruleFilePaths({ projectDir: project }));
+// The applied rule; a test fails at this line when no rule applied.
+const applied = (result: ReturnType<typeof applyCompressRules>) => {
+  if (result === null) throw new Error('no rule applied');
+  return result;
+};
+const bashData = (session: string, stdout: string) => ({
+  tool_name: 'Bash',
+  session_id: session,
+  cwd: project,
+  tool_input: { command: 'make test' },
+  tool_response: { stdout, stderr: '', interrupted: false, isImage: false },
+});
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'omc-compress-rules-'));
+  home = join(root, 'home');
+  project = join(root, 'project');
+  stateRoot = join(root, 'omc');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(project, { recursive: true });
+  process.env.HOME = home;
+  delete process.env.XDG_CONFIG_HOME;
+  delete process.env.OMC_COMPRESS_OUTPUT;
+});
+
+afterEach(() => {
+  for (const [key, value] of Object.entries(saved)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  vi.restoreAllMocks();
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe('compress rules: trust gate of the project file', () => {
+  it('ignores an untrusted project file and reports one notice', () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    const { rules, notices } = load();
+    expect(rules).toHaveLength(0);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toContain('omc compress trust');
+    expect(applyCompressRules(rules, { tool: 'Bash', command: 'make test', text: makeTest() })).toBeNull();
+  });
+
+  it('cuts make test to 10 lines and one elided marker once the project file is trusted', () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    trustProject();
+    const { rules, notices } = load();
+    expect(notices).toEqual([]);
+    const result = applied(applyCompressRules(rules, { tool: 'Bash', command: 'make test', text: makeTest() }));
+    expect(result.id).toBe('project#1');
+    const lines = result.text.split('\n');
+    expect(lines).toHaveLength(11);
+    expect(lines.slice(0, 5)).toEqual(['test 0 ok', 'test 1 ok', 'test 2 ok', 'test 3 ok', 'test 4 ok']);
+    expect(lines[5]).toBe(ELIDED);
+    expect(lines[10]).toBe('test 299 ok');
+  });
+
+  it('treats the project file as untrusted again after one changed byte', () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    trustProject();
+    writeFileSync(projectFile(), `${readFileSync(projectFile(), 'utf8')} `);
+    const { rules, notices } = load();
+    expect(rules).toHaveLength(0);
+    expect(notices).toHaveLength(1);
+  });
+
+  it('trusting the same bytes twice keeps the rule applied', () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    trustProject();
+    trustProject();
+    expect(load().rules).toHaveLength(1);
+  });
+});
+
+describe('compress rules: order and passthrough', () => {
+  it('runs user rules before project rules and the first match wins', () => {
+    writeRules(userFile(), [{ match: { tool: 'Bash' }, chain: [{ cap: { head: 2, tail: 2 } }] }]);
+    writeRules(projectFile(), [MAKE_RULE]);
+    trustProject();
+    const { rules } = load();
+    expect(rules.map((rule: { id: string }) => rule.id)).toEqual(['user#1', 'project#1']);
+    const result = applied(applyCompressRules(rules, { tool: 'Bash', command: 'make test', text: makeTest() }));
+    expect(result.id).toBe('user#1');
+    expect(result.text.split('\n')).toHaveLength(5);
+  });
+
+  it('passthrough keeps the text unchanged and stops the later rules', () => {
+    writeRules(userFile(), [{ match: { tool: 'Bash', command: '^make ' }, passthrough: true }]);
+    writeRules(projectFile(), [MAKE_RULE]);
+    trustProject();
+    const { rules } = load();
+    const result = applyCompressRules(rules, { tool: 'Bash', command: 'make test', text: makeTest() });
+    expect(result).toEqual({ id: 'user#1', passthrough: true, text: makeTest() });
+  });
+
+  it('applies no rule to a tool that the match does not name', () => {
+    writeRules(userFile(), [MAKE_RULE]);
+    const { rules } = load();
+    expect(applyCompressRules(rules, { tool: 'Grep', command: null, text: makeTest() })).toBeNull();
+  });
+});
+
+describe('compress rules: methods', () => {
+  it('errors-only keeps the matching lines and leaves a result without a match unchanged', () => {
+    writeRules(userFile(), [{ match: { tool: 'Bash' }, chain: [{ 'errors-only': 'ERROR' }] }]);
+    const { rules } = load();
+    const text = 'build step\nERROR one\nok\nERROR two\nok';
+    expect(applied(applyCompressRules(rules, { tool: 'Bash', command: 'make', text })).text).toBe('ERROR one\nERROR two');
+    expect(applyCompressRules(rules, { tool: 'Bash', command: 'make', text: 'ok\nok' })).toBeNull();
+  });
+
+  it('grep-group writes a repeated path once and keeps every line number', () => {
+    writeRules(userFile(), [{ match: { tool: 'Grep' }, chain: ['grep-group'] }]);
+    const { rules } = load();
+    const text = 'src/a.ts:1:foo\nsrc/a.ts:2:bar\nsrc/a.ts:9:baz\nREADME: note';
+    expect(applied(applyCompressRules(rules, { tool: 'Grep', command: null, text })).text).toBe(
+      'src/a.ts\n  1:foo\n  2:bar\n  9:baz\nREADME: note',
+    );
+  });
+
+  it('rejects a method argument of the wrong shape with the rule number and the chain position', () => {
+    const path = userFile();
+    writeRules(path, [MAKE_RULE, { match: { tool: 'Bash' }, chain: ['ansi', { cap: { head: -1, tail: 2 } }] }]);
+    expect(() => readRulesFile(path, 'user')).toThrow(/rule 2.*chain item 2.*cap/);
+  });
+});
+
+describe('compress rules: validate, explain and trust commands', () => {
+  it('validate names the unknown method and the rule number', () => {
+    writeRules(projectFile(), [MAKE_RULE, { match: { tool: 'Bash' }, chain: ['cutt'] }]);
+    expect(() => readRulesFile(projectFile(), 'project')).toThrow(/rule 2.*unknown method "cutt"/);
+  });
+
+  it('the validate command prints the error and returns 1', () => {
+    writeRules(projectFile(), [MAKE_RULE, { match: { tool: 'Bash' }, chain: ['cutt'] }]);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(compressRulesValidateCommand({ cwd: project })).toBe(1);
+    expect(errors.mock.calls.map((call) => String(call[0])).join('\n')).toMatch(/rule 2.*unknown method "cutt"/);
+  });
+
+  it('the validate command returns 0 when no rule file exists', () => {
+    expect(compressRulesValidateCommand({ cwd: project })).toBe(0);
+  });
+
+  it('explain prints the number of the rule that the command matches', () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    trustProject();
+    const lines = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(compressRulesExplainCommand('make test', { cwd: project })).toBe(0);
+    expect(lines.mock.calls.map((call) => String(call[0])).join('\n')).toContain('project#1');
+  });
+
+  it('explain reports that no rule matches an unmatched command', () => {
+    writeRules(projectFile(), [MAKE_RULE]);
+    trustProject();
+    const lines = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(compressRulesExplainCommand('ls -la', { cwd: project })).toBe(0);
+    expect(lines.mock.calls.map((call) => String(call[0])).join('\n')).toContain('no rule matches');
+  });
+
+  it('trust refuses an invalid project file and writes no trust entry', () => {
+    writeRules(projectFile(), [{ match: { tool: 'Bash' }, chain: ['cutt'] }]);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(compressTrustCommand({ cwd: project })).toBe(1);
+    expect(existsSync(trustFile())).toBe(false);
+  });
+
+  it('trust returns 1 when the project has no rule file', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(compressTrustCommand({ cwd: project })).toBe(1);
+  });
+});
+
+describe('compress rules: notice once per session', () => {
+  it('claims the notice of a session only once', () => {
+    expect(claimCompressNotice(stateRoot, 's1')).toBe(true);
+    expect(claimCompressNotice(stateRoot, 's1')).toBe(false);
+    expect(claimCompressNotice(stateRoot, 's2')).toBe(true);
+  });
+});
+
+describe('compress rules: PostToolUse path', () => {
+  it('cuts a trusted make test result with its rule and records the rule in the saving', () => {
+    process.env.OMC_COMPRESS_OUTPUT = '1';
+    writeRules(projectFile(), [MAKE_RULE]);
+    trustProject();
+    const composed = composeToolOutput(bashData('s-trusted', makeTest()), '', { stateRoot });
+    expect(composed.updatedToolOutput.stdout).toContain(ELIDED);
+    expect(composed.updatedToolOutput.stdout).toContain('[omc-compressed: ');
+    expect(composed.savings[0]).toMatchObject({ kind: 'rule', rule: 'project#1', shadow: false });
+  });
+
+  it('leaves an untrusted result unchanged and adds the notice once per session', () => {
+    process.env.OMC_COMPRESS_OUTPUT = '1';
+    writeRules(projectFile(), [MAKE_RULE]);
+    const first = composeToolOutput(bashData('s-untrusted', makeTest()), '', { stateRoot });
+    expect(first.updatedToolOutput).toBeUndefined();
+    expect(first.message).toContain('omc compress trust');
+    const second = composeToolOutput(bashData('s-untrusted', makeTest()), '', { stateRoot });
+    expect(second.message).toBe('');
+  });
+});
+
