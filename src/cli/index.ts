@@ -68,6 +68,7 @@ import { sessionUsageCommand } from './commands/session-usage.js';
 import { sessionCompareCommand } from './commands/session-compare.js';
 import { sessionExportCommand } from './commands/session-export.js';
 import { runAutoMemoryCommand } from './commands/memory-auto.js';
+import { instructionsCommand } from './commands/instructions.js';
 import { qualityGatesListCommand } from './commands/quality-gates.js';
 import { teamCommand } from './commands/team.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
@@ -95,6 +96,9 @@ import { intakeCommand } from './commands/intake.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
+import { sshCommand } from './commands/ssh.js';
+import { egressTunnelCommand } from './commands/egress-tunnel.js';
+import { mcpCommand } from './commands/mcp-registry.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -2026,6 +2030,10 @@ if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+program.addCommand(sshCommand());
+program.addCommand(egressTunnelCommand());
+program.addCommand(mcpCommand());
+program.addCommand(instructionsCommand());
 
 /**
  * Returns the fully-configured commander program.
