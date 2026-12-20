@@ -140,6 +140,22 @@ describe('preserveDirtyWorktree', () => {
     expect(readFileSync(join(result.path, 'untracked', 'ignored.log'), 'utf8')).toBe('ignored\n');
   });
 
+  it('copies untracked files whose names git quotes in clean output, and completes the snapshot', () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, 'plain.txt'), 'keep me\n');
+    const quoted = ['a"b.txt', 'nl\nname.txt', 'tab\tname.txt', 'zażółć.txt'];
+    for (const name of quoted) writeFileSync(join(repo, name), `${name}\n`);
+
+    const result = preserveDirtyWorktree(repo, { commonDirOf: repo, cleanArgs: ['-fd'] });
+
+    expect(result.dirty).toBe(true);
+    expect(result.snapshotComplete).toBe(true);
+    expect(readFileSync(join(result.path, 'untracked', 'plain.txt'), 'utf8')).toBe('keep me\n');
+    for (const name of quoted) {
+      expect(readFileSync(join(result.path, 'untracked', name), 'utf8')).toBe(`${name}\n`);
+    }
+  });
+
   it('treats a tree with only ignored files as dirty when a clean would remove them', () => {
     const repo = makeRepo();
     writeFileSync(join(repo, '.gitignore'), 'ignored.log\n');
