@@ -164,6 +164,22 @@ describe('file-lock', () => {
       expect(acquireFileLockSync(lockPath, opts)).toBeNull();
     });
 
+    it('should honor fresh and expired pending child markers', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      writeFileSync(childPidFile, 'pending');
+
+      expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+
+      const oldTime = new Date(Date.now() - 5000);
+      utimesSync(childPidFile, oldTime, oldTime);
+      const handle = acquireFileLockSync(lockPath, opts);
+      expect(handle).not.toBeNull();
+      releaseFileLockSync(handle!);
+    });
+
     it.skipIf(process.platform !== 'linux')('should treat a zombie related child PID as dead', async () => {
       const lockPath = join(testDir, 'test.lock');
       const childPidFile = join(testDir, 'test.lock.child');

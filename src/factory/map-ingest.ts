@@ -29,6 +29,51 @@ export interface GhRunner {
   (args: string[], options?: GhRunnerOptions): { status: number | null; stdout: string; stderr: string };
 }
 
+const TRACKED_IDENTITY_SCRIPT = [
+  "const fs = require('fs');",
+  "const { spawnSync } = require('child_process');",
+  "const [pidArg, pidFile] = process.argv.slice(1);",
+  "const pid = Number(pidArg);",
+  "function startIdentity() {",
+  "  try {",
+  "    if (process.platform === 'linux') {",
+  "      const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');",
+  "      const closeParen = stat.lastIndexOf(')');",
+  "      if (closeParen === -1) return null;",
+  "      const startTime = parseInt(stat.substring(closeParen + 2).split(' ')[19] || '', 10);",
+  "      return Number.isNaN(startTime) ? null : String(startTime);",
+  "    }",
+  "    if (process.platform === 'darwin') {",
+  "      const r = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } });",
+  "      if (r.status !== 0 || !r.stdout) return null;",
+  "      const time = new Date(r.stdout.trim()).getTime();",
+  "      return Number.isNaN(time) ? null : String(time);",
+  "    }",
+  "    if (process.platform === 'win32') {",
+  "      const cmd = '$p = Get-Process -Id ' + pid + ' -ErrorAction Stop; if ($p -and $p.StartTime) { $p.StartTime.ToUniversalTime().Ticks }';",
+  "      const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', cmd], { encoding: 'utf8', timeout: 3000, windowsHide: true });",
+  "      if (r.status !== 0 || !r.stdout) return null;",
+  "      const m = r.stdout.trim().match(/^(\\d+)$/);",
+  "      return m ? 'ticks:' + m[1] : null;",
+  "    }",
+  "  } catch {}",
+  "  return null;",
+  "}",
+  "const tmp = pidFile + '.' + pid + '.tmp';",
+  "fs.writeFileSync(tmp, JSON.stringify({ pid, start: startIdentity() }));",
+  "fs.renameSync(tmp, pidFile);",
+].join('\n');
+
+// POSIX: publish the shell's identity, then exec gh in place so the tracked PID is the real gh process.
+const POSIX_TRACKED_GH_SCRIPT = [
+  'pid_file="$1"',
+  'node_bin="$2"',
+  'helper="$3"',
+  'shift 3',
+  '"$node_bin" -e "$helper" "$$" "$pid_file"',
+  'exec gh "$@"',
+].join('\n');
+
 const TRACKED_GH_SCRIPT = [
   "const fs = require('fs');",
   "const { spawnSync } = require('child_process');",
@@ -73,15 +118,30 @@ export const defaultGhRunner: GhRunner = (args, options) => {
   const timeoutMs = options?.timeoutMs ?? 60_000;
   const pidFile = process.env.OMC_FLEET_GH_PID_FILE;
   if (pidFile) {
-    // Publish an in-flight marker before spawning the wrapper, which replaces it atomically with its own PID.
+    // Publish an in-flight marker before spawning the wrapper, which replaces it atomically with the real gh PID.
     writeFileSync(pidFile, 'pending');
-    // The wrapper enforces the deadline itself so it never exits before its gh child is killed.
-    const result = spawnSync(process.execPath, ['-e', TRACKED_GH_SCRIPT, pidFile, String(timeoutMs), ...args], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: timeoutMs + 10_000,
-      maxBuffer: 32 * 1024 * 1024,
-    });
+    if (process.platform === 'win32') {
+      // On Windows a Node wrapper tracks its gh child and enforces the deadline itself.
+      const result = spawnSync(process.execPath, ['-e', TRACKED_GH_SCRIPT, pidFile, String(timeoutMs), ...args], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: timeoutMs + 10_000,
+        maxBuffer: 32 * 1024 * 1024,
+      });
+      return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+    }
+    // On POSIX the shell publishes its own identity and then execs gh, so no gh child can outlive it.
+    const result = spawnSync(
+      'sh',
+      ['-c', POSIX_TRACKED_GH_SCRIPT, 'omc-gh', pidFile, process.execPath, TRACKED_IDENTITY_SCRIPT, ...args],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: timeoutMs,
+        killSignal: 'SIGKILL',
+        maxBuffer: 32 * 1024 * 1024,
+      },
+    );
     return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
   }
   const result = spawnSync('gh', args, {

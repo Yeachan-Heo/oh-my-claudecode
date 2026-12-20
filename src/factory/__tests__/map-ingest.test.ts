@@ -99,7 +99,7 @@ describe('defaultGhRunner tracking', () => {
       const started = Date.now();
       const result = defaultGhRunner(['--version'], { timeoutMs: 1000 });
       expect(Date.now() - started).toBeLessThan(5000);
-      expect(result.status).toBe(1);
+      expect(result.status).not.toBe(0);
       const childPid = Number(readFileSync(childPidFile, 'utf8').trim());
       expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
       expect(isProcessAlive(childPid)).toBe(false);
