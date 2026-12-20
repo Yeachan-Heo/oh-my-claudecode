@@ -124,7 +124,6 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     let retained = 0;
     let stop: GhCommandResult['stop'];
     let settled = false;
-    let forceKill: ReturnType<typeof setTimeout> | undefined;
     function settle(code: number, error?: unknown): void {
       if (settled) return;
       settled = true;
@@ -137,14 +136,15 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     }
     // One stop path for timeout, cancellation, and output overflow. It requests
     // tree-aware termination, then force-kills and settles after a grace period
-    // even when descendants keep the inherited pipes open.
+    // even when descendants keep the inherited pipes open or the leader closes
+    // first while remaining descendants ignore SIGTERM.
     function finish(reason: NonNullable<GhCommandResult['stop']>): void {
       if (stop !== undefined || settled) return;
       stop = reason;
       terminateTree(child, 'SIGTERM');
-      forceKill = setTimeout(() => {
+      setTimeout(() => {
         terminateTree(child, 'SIGKILL');
-        settle(EXIT_STOP[reason]);
+        if (!settled) settle(EXIT_STOP[reason]);
       }, killGraceMs);
     }
     function append(chunk: string, stream: 'stdout' | 'stderr'): void {
@@ -161,7 +161,6 @@ export function createGhProcessExecutor(limits: GhProcessLimits = {}): GhExecuto
     signal?.addEventListener('abort', onAbort, { once: true });
     const cleanup = () => {
       clearTimeout(timer);
-      if (forceKill) clearTimeout(forceKill);
       signal?.removeEventListener('abort', onAbort);
     };
     child.stdout.setEncoding('utf8');

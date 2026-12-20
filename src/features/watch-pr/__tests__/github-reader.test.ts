@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -481,6 +481,36 @@ describe('live GitHub watch reader', () => {
       expect(result).toMatchObject({ code: 124, stop: 'timeout' });
       expect(Date.now() - started).toBeLessThan(1000);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('escalates to SIGKILL for descendants that ignore SIGTERM after the wrapper closes', async () => {
+    const { createGhProcessExecutor } = await import('../github-reader.js');
+    const dir = mkdtempSync(join(tmpdir(), 'omc-gh-desc-kill-'));
+    let descendantPid = 0;
+    try {
+      const wrapper = join(dir, 'wrapper.mjs');
+      const pidFile = join(dir, 'descendant.pid');
+      writeFileSync(wrapper, [
+        'import { spawn } from "node:child_process";',
+        'import { writeFileSync } from "node:fs";',
+        String.raw`const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore' });`,
+        'writeFileSync(process.argv[2], String(child.pid));',
+        'setInterval(() => {}, 1000);',
+      ].join('\n'));
+      const result = await createGhProcessExecutor({ ghBinary: process.execPath, timeoutMs: 100, killGraceMs: 100 })([wrapper, pidFile]);
+      expect(result).toMatchObject({ code: 124, stop: 'timeout' });
+      descendantPid = Number(readFileSync(pidFile, 'utf8'));
+      expect(descendantPid).toBeGreaterThan(0);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      let alive = true;
+      try { process.kill(descendantPid, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false;
+      }
+      expect(alive).toBe(false);
+    } finally {
+      if (descendantPid > 0) try { process.kill(descendantPid, 'SIGKILL'); } catch { /* already gone */ }
       rmSync(dir, { recursive: true, force: true });
     }
   });
