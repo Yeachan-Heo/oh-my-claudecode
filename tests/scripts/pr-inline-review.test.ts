@@ -162,6 +162,34 @@ function track(harness: Harness): Harness {
   return harness;
 }
 
+// Replaces the PR diff of a harness; every other gh call is answered as before.
+function withPatch(harness: Harness, patch: string): Harness {
+  const base = harness.gh;
+  harness.gh = (args: Call): string => (args[0] === 'pr' && args[1] === 'diff' ? patch : base(args));
+  return harness;
+}
+
+// Commentable new lines are 3, 4, 19, 20 and 21. Line 5 is not (old5 was deleted), nor is line 22 (past the last hunk).
+// The middle hunk deletes one line and adds none.
+const DELETIONS = [
+  'diff --git a/src/b.ts b/src/b.ts',
+  'index 1111111..2222222 100644',
+  '--- a/src/b.ts',
+  '+++ b/src/b.ts',
+  '@@ -3,4 +3,2 @@ x',
+  ' k3',
+  '-old4',
+  '-old5',
+  ' k6',
+  '@@ -12,1 +10,0 @@',
+  '-old12',
+  '@@ -20,2 +19,3 @@ y',
+  ' k20',
+  '+new21',
+  ' k21',
+  '',
+].join('\n');
+
 function writes(harness: Harness): Call[] {
   return harness.calls.filter((call) => call.includes('--method'));
 }
@@ -205,6 +233,107 @@ describe('pr-inline-review: payload in trial mode', () => {
     expect(report.payload.comments).toEqual([]);
     expect(report.payload.body).toContain('src/a.ts:18');
     expect(report.payload.body).toContain('outside the diff');
+  });
+
+  it('a range fully in the diff is an inline comment with start_line and start_side; a range past the edge goes to the summary', async () => {
+    const harness = track(
+      setup({
+        findings: [
+          { ...BLOCKER, location: 'src/a.ts:10-14' },
+          { ...OFF_DIFF, location: 'src/a.ts:15-19' },
+        ],
+      }),
+    );
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout) as { payload: { comments: Record<string, unknown>[]; body: string } };
+    expect(report.payload.comments).toEqual([
+      expect.objectContaining({ path: 'src/a.ts', start_line: 10, start_side: 'RIGHT', line: 14, side: 'RIGHT' }),
+    ]);
+    expect(report.payload.body).toContain('src/a.ts:15-19, outside the diff');
+  });
+
+  it('a hunk with deletions and a second hunk: only added and context lines of the new side are commentable', async () => {
+    const harness = withPatch(
+      track(
+        setup({
+          findings: [
+            { severity: 'minor', claim: 'Context line', location: 'src/b.ts:4' },
+            { severity: 'minor', claim: 'Deleted neighbour', location: 'src/b.ts:5' },
+            { severity: 'minor', claim: 'Added line of the second hunk', location: 'src/b.ts:20' },
+            { severity: 'minor', claim: 'Past the last hunk', location: 'src/b.ts:22' },
+          ],
+        }),
+      ),
+      DELETIONS,
+    );
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout) as { payload: { comments: Record<string, unknown>[]; body: string } };
+    expect(report.payload.comments.map((comment) => comment.line)).toEqual([4, 20]);
+    expect(report.payload.body).toContain('src/b.ts:5, outside the diff');
+    expect(report.payload.body).toContain('src/b.ts:22, outside the diff');
+  });
+
+  it('a finding that repeats an earlier one in the same run (same path and claim) is counted as a duplicate, not sent twice', async () => {
+    const harness = track(setup({ findings: [BLOCKER, { ...BLOCKER, location: 'src/a.ts:14' }] }));
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout) as { new: number; duplicates: number; payload: { comments: unknown[] } };
+    expect(report).toMatchObject({ new: 1, duplicates: 1 });
+    expect(report.payload.comments).toHaveLength(1);
+  });
+
+  it('an absolute location under the working tree is made repo-relative; the local root never reaches the payload', async () => {
+    const harness = track(setup({ findings: [] }));
+    const root = harness.dir;
+    writeFileSync(
+      join(root, 'findings.json'),
+      JSON.stringify({
+        verdict: 'block',
+        findings: [
+          { ...BLOCKER, location: `${root}/src/a.ts:12` },
+          { ...OFF_DIFF, location: `${root}/src/a.ts:40` },
+        ],
+      }),
+    );
+    const result = await run(harness, []);
+    expect(result.code, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout) as { payload: { comments: Record<string, unknown>[]; body: string } };
+    expect(report.payload.comments).toEqual([expect.objectContaining({ path: 'src/a.ts', line: 12 })]);
+    expect(report.payload.body).toContain('src/a.ts:40, outside the diff');
+    expect(JSON.stringify(report.payload)).not.toContain(root);
+  });
+
+  it('a Skip section that covers every finding is reported on stderr, and the run still exits 0', async () => {
+    const harness = track(setup({ findings: [BLOCKER, OFF_DIFF] }));
+    writeFileSync(join(harness.dir, 'REVIEW.md'), '# Review\n\n## Skip\n\n- *\n');
+    const result = await run(harness, []);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain('warning');
+    expect(JSON.parse(result.stdout)).toMatchObject({ new: 0, omitted: 2 });
+  });
+
+  it('without --repo the calls use the {owner}/{repo} placeholder', async () => {
+    const harness = track(setup({ findings: [BLOCKER] }));
+    const out: string[] = [];
+    const code = await runInlineReview([join(harness.dir, 'findings.json'), '--pr', '7'], {
+      cwd: harness.dir,
+      env: {},
+      gh: harness.gh,
+      scanText: () => [],
+      loadConfig: () => ({ orgMarkers: [], allowPrivateDocUrls: [], privatePaths: [] }),
+      out: (text: string) => out.push(text),
+      err: () => {},
+    });
+    expect(code).toBe(0);
+    expect(harness.calls.some((call) => call.includes('-R'))).toBe(false);
+    expect(harness.calls.filter((call) => call[0] === 'api').map((call) => call[1])).toEqual([
+      'repos/{owner}/{repo}/pulls/7/comments',
+      'repos/{owner}/{repo}/pulls/7/reviews',
+    ]);
+    const report = JSON.parse(out.join('')) as { payload: { comments: unknown[] } };
+    expect(report.payload.comments).toHaveLength(1);
   });
 
   it('a gate hit stops the trial with exit 1 and prints no payload', async () => {
@@ -353,5 +482,12 @@ describe('pr-inline-review: helpers', () => {
     expect(base).toMatch(/^[0-9a-f]{16}$/);
     expect(fingerprint('src/a.ts', '  crash   ON empty\ninput ')).toBe(base);
     expect(fingerprint('src/b.ts', 'Crash on empty input')).not.toBe(base);
+  });
+
+  it('a skip glob with many stars is decided quickly, and a plain match still holds', () => {
+    const started = Date.now();
+    expect(globMatches(`${'*a'.repeat(10)}b`, 'a'.repeat(40))).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(globMatches('*a*b', 'xaxb')).toBe(true);
   });
 });
