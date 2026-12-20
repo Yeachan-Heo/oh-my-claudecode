@@ -95,7 +95,7 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     return finalize({ outcome: 'already_running', committed: true, oldPaneId: null, newPaneId: input.originalPaneId, requeuedTaskIds: [], continuationSequenceByTask: {}, stateRevision: 0, activation: 'active', manifestSync: 'synced', servicesSync: 'synced', warnings: [], requestId: input.requestId, recoveryId: input.recoveryId, teamName: input.teamName, workerName: input.workerName, updatedAt: new Date().toISOString() }, 'none', 'not_started', 'synced');
   }
   if (!input.originalPaneId?.trim()) return finalize(failure(input, 'worker_liveness_unknown'), 'none', 'not_started');
-  const refusal = await deps.refuseBeforeReservation?.(input);
+  let refusal = await deps.refuseBeforeReservation?.(input);
   if (refusal && refusal !== 'refused_resources_held') {
     if (refusal === 'worker_binary_attestation_failed') {
       try {
@@ -108,7 +108,23 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     return finalize(failure(input, refusal), 'none', 'not_started');
   }
 
-  const tasks = await deps.listOwnedInProgressTasks(input.teamName, input.workerName);
+  let tasks = await deps.listOwnedInProgressTasks(input.teamName, input.workerName);
+  if (!refusal) {
+    const lateRefusal = await deps.refuseBeforeReservation?.(input);
+    if (lateRefusal === 'refused_resources_held') {
+      refusal = lateRefusal;
+      tasks = await deps.listOwnedInProgressTasks(input.teamName, input.workerName);
+    } else if (lateRefusal) {
+      if (lateRefusal === 'worker_binary_attestation_failed') {
+        try {
+          persistPhase('reserved', 'none', 'not_started');
+        } catch (error) {
+          return finalize(failure(input, 'invalid_persisted_state', error instanceof Error ? error.message : String(error)), 'none', 'not_started');
+        }
+      }
+      return finalize(failure(input, lateRefusal), 'none', 'not_started');
+    }
+  }
   if (refusal === 'refused_resources_held') {
     // Settle a known refusal without letting checkpoint validity defer or strand its pane and claims.
     const pane = await deps.spawnGatedPane(input, { cleanupOnly: true });

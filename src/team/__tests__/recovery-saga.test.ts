@@ -217,6 +217,64 @@ describe('recovery saga ordering and rollback contract', () => {
     });
   });
 
+  it('routes a refusal discovered during inventory into cleanup-only settlement before checkpoint validation', async () => {
+    let refusalChecks = 0;
+    let cleanupOnly = false;
+    let released = 0;
+    let validated = 0;
+    const result = await runRecoverySaga(input, dependencies([], {
+      refuseBeforeReservation: async () => (++refusalChecks === 1 ? null : 'refused_resources_held'),
+      listOwnedInProgressTasks: async () => [task],
+      validateCheckpoint: async () => { validated += 1; return { ok: false, error: 'recovery_checkpoint_missing' }; },
+      spawnGatedPane: async (_input, options) => {
+        cleanupOnly = options?.cleanupOnly === true;
+        return { ok: false, error: 'worker_binary_attestation_failed' };
+      },
+      releaseReservation: async () => { released += 1; return true; },
+    }));
+    expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+    expect(refusalChecks).toBe(2);
+    expect(cleanupOnly).toBe(true);
+    expect(validated).toBe(0);
+    expect(released).toBeGreaterThan(0);
+  });
+
+  it('keeps recovery transient when claim signatures churn through every settlement pass, then settles on retry', async () => {
+    let claimed: TeamTask = { ...task, id: '1', version: 3, status: 'in_progress', owner: 'worker-1', claim: { owner: 'worker-1', token: 'token-0', leased_until: '2099-01-01T00:00:00.000Z' } } as TeamTask;
+    let churn = true;
+    let releases = 0;
+    const deps = dependencies([], {
+      listOwnedInProgressTasks: async () => claimed.status === 'in_progress' ? [claimed] : [],
+      validateCheckpoint: async () => ({ ok: true, sequence: 4 }),
+      requeue: async () => ({ ok: true, sequence: 4 }),
+      spawnGatedPane: async () => ({ ok: false, error: 'worker_binary_attestation_failed' }),
+      releaseReservation: async () => {
+        releases += 1;
+        if (churn) {
+          claimed = { ...claimed, version: (claimed.version ?? 1) + 1, claim: { ...claimed.claim!, token: `token-${releases}` } } as TeamTask;
+        } else {
+          claimed = { ...claimed, status: 'pending', owner: undefined, claim: undefined, version: (claimed.version ?? 1) + 1 } as TeamTask;
+        }
+        return true;
+      },
+    });
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({
+      outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete',
+    });
+    expect(releases).toBe(3);
+    expect(claimed.status).toBe('in_progress');
+    expect(readRecoveryOutcome(cwd, input.requestId)).toMatchObject({
+      kind: 'phase', phase: 'requeued', continuation: 'reserved',
+    });
+
+    churn = false;
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({
+      outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed',
+    });
+    expect(releases).toBe(4);
+    expect(claimed.status).toBe('pending');
+  });
+
   it('re-releases a same-id claim reacquired after the first release before finalizing refusal', async () => {
     let claimed: TeamTask = { ...task, id: '1', version: 3, status: 'in_progress', owner: 'worker-1', claim: { owner: 'worker-1', token: 'first-token', leased_until: '2099-01-01T00:00:00.000Z' } } as TeamTask;
     let releases = 0;
