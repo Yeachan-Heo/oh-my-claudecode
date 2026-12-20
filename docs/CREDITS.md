@@ -55,6 +55,8 @@ are summarized once per upstream source here rather than file-by-file.
 | `fix-ci` skill | idea | pstack fix-ci | real/flaky/environmental CI failure classification |
 | `fix-merge-conflicts` skill | idea | pstack fix-merge-conflicts | both-intent-preserving non-interactive resolution |
 | `get-pr-comments` skill | idea | pstack get-pr-comments | review-thread dedupe and fix/dismiss/ask triage |
+| `standup` skill | text | [claude-mem](https://github.com/thedotmack/claude-mem) standup (Apache-2.0) | ported `standup.mjs` shared-file room, locking, worktree and PR listing; room location, lock takeover and watch removal differ from the source |
+| `video-pipeline` skill | text | [hermes-agent](https://github.com/NousResearch/hermes-agent) `optional-skills/creative/kanban-video-orchestrator` (MIT, Copyright (c) 2025 Nous Research) | role library, intake questions and monitoring text adapted; the tracker, profiles and tool names replaced with `omc team`, its task API and Claude Code tools |
 | `ai-slop-cleaner` branch-delta focus | idea | pstack deslop | cleanup surface defaults to the slop the branch itself introduced |
 | `src/features/watch-pr/policy.ts` | mechanism | pstack watch-pr | gate ordering, mergeability-unknown wait, no-checks confirmation window; pure reimplementation |
 | `src/features/verification-ledger/ledger.ts` | mechanism | pstack orch ledger | verdict vocabulary, append-only TSV shape, formula-cell guard |
