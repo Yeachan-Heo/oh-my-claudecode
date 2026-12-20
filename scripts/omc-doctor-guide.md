@@ -143,9 +143,20 @@ if [ -f "$C/CLAUDE.md" ] && grep -oE '[^[:space:]()]*CLAUDE-[^[:space:]()]*\.md(
 STYLE=overwrite; if [ -e "$C/CLAUDE-omc.md" ] || [ -L "$C/CLAUDE-omc.md" ]; then STYLE=preserve; fi
 if [ -f "$C/CLAUDE-omc.md" ] && [ ! -L "$C/CLAUDE-omc.md" ] && ! awk '{ sub(/\r$/, ""); if ($0 ~ /^<!-- OMC:START -->$/) { if (inblock || seen) bad = 1; inblock = 1; seen = 1; next } if ($0 ~ /^<!-- OMC:END -->$/) { if (!inblock) bad = 1; inblock = 0; next } if (!inblock && $0 !~ /^[[:space:]]*$/) bad = 1 } END { if (inblock) bad = 1; exit bad ? 1 : 0 }' "$C/CLAUDE-omc.md"; then echo "Refusing CLAUDE-omc.md: it has content outside its OMC block (or no single managed block), so preserve mode would replace it; merge that content into CLAUDE.md or remove it, then retry." >&2; exit 1; fi
 export OMC_SETUP_DOCTOR_REPAIR=1
-CLAUDE_ROOT_MANAGED=0; case "${CLAUDE_PLUGIN_ROOT:-}/" in "${C}/plugins/cache/omc/oh-my-claudecode/"*) CLAUDE_ROOT_MANAGED=1;; esac
-if printf '%s\n' "$(printf '%s' "${CLAUDE_PLUGIN_ROOT:-}" | tr '\\' '/')" | grep -Eq '/plugins/cache/omc/oh-my-claudecode/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then CLAUDE_ROOT_MANAGED=1; fi
-if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] && { [ -d "$CLAUDE_PLUGIN_ROOT" ] || [ "$CLAUDE_ROOT_MANAGED" = 1 ]; }; then export OMC_SETUP_DOCTOR_ROOT="$CLAUDE_PLUGIN_ROOT"; elif [ -n "${OMC_PLUGIN_ROOT:-}" ] && [ -d "$OMC_PLUGIN_ROOT" ]; then export OMC_SETUP_DOCTOR_ROOT="$OMC_PLUGIN_ROOT"; else unset OMC_SETUP_DOCTOR_ROOT; fi
+CLAUDE_ROOT_MANAGED=0; CLAUDE_ROOT_SELECTED=
+if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+  CLAUDE_ROOT_SELECTED=$(printf '%s' "$CLAUDE_PLUGIN_ROOT" | sed 's|[\\/][\\/]*$||')
+  CLAUDE_ROOT_MANAGED=$(node - "$C/plugins/cache/omc/oh-my-claudecode" "$CLAUDE_ROOT_SELECTED" <<'NODE'
+const path = require('node:path');
+const [cacheDir, root] = process.argv.slice(2);
+const text = root.replace(/[\\/]+$/, '');
+const inside = path.relative(path.resolve(cacheDir), path.resolve(text));
+const managed = inside === '' || (inside && !inside.startsWith('..') && !path.isAbsolute(inside)) || /\/plugins\/cache\/omc\/oh-my-claudecode\/\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(text.replace(/\\/g, '/'));
+process.stdout.write(managed ? '1' : '0');
+NODE
+)
+fi
+if [ -n "$CLAUDE_ROOT_SELECTED" ] && { [ -d "$CLAUDE_ROOT_SELECTED" ] || [ "$CLAUDE_ROOT_MANAGED" = 1 ]; }; then export OMC_SETUP_DOCTOR_ROOT="$CLAUDE_ROOT_SELECTED"; elif [ -n "${OMC_PLUGIN_ROOT:-}" ] && [ -d "$OMC_PLUGIN_ROOT" ]; then export OMC_SETUP_DOCTOR_ROOT="$OMC_PLUGIN_ROOT"; else unset OMC_SETUP_DOCTOR_ROOT; fi
 CLAUDE_CONFIG_DIR="$C" bash "$(dirname "$(dirname "$S")")/scripts/setup-claude-md.sh" global "$STYLE"
 ```
 Report the script's output as it is: its `Coordinator backup:` lines name the backups. If it exits with 1, do not retry it and do not copy or write CLAUDE.md by hand; its `Coordinator rollback path:` lines say what it restored.

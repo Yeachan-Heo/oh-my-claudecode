@@ -2303,15 +2303,16 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
   });
 
   describe('doctor repair without a doctor root or a registry', () => {
-    function createCacheVersion(fixture: ReturnType<typeof createIssue3743Fixture>, version: string) {
+    function createCacheVersion(fixture: ReturnType<typeof createIssue3743Fixture>, version: string, market: string = 'omc') {
       const configDir = join(fixture.homeRoot, '.claude');
-      const root = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', version);
+      const root = join(configDir, 'plugins', 'cache', market, 'oh-my-claudecode', version);
       const canonical = `<!-- OMC:START -->\n<!-- OMC:VERSION:${version} -->\n# Profile cache\n<!-- OMC:END -->\n`;
       mkdirSync(join(root, 'docs'), { recursive: true });
       installSetupSurface(root);
       writeFileSync(join(root, 'docs', 'CLAUDE.md'), canonical);
       writeFileSync(join(root, 'package.json'), JSON.stringify({ version }));
       buildCoordinatorFixture(root, canonical, version);
+      return root;
     }
 
     function runRepair(fixture: ReturnType<typeof createIssue3743Fixture>, repair: boolean) {
@@ -2345,7 +2346,7 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
       expect(installed).not.toContain('9.9.9');
     });
 
-    it('keeps the script package when it is newer than the profile cache during a doctor repair', () => {
+    it('uses the diagnosed profile cache when the script package is newer during a doctor repair', () => {
       const fixture = createIssue3743Fixture();
       writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '9.9.11' }));
       buildCoordinatorFixture(fixture.checkoutRoot, readFileSync(join(fixture.checkoutRoot, 'docs', 'CLAUDE.md'), 'utf-8'), '9.9.11');
@@ -2354,8 +2355,9 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
       const { result, installed } = runRepair(fixture, true);
 
       expect(result.status).toBe(0);
-      expect(installed).toContain('Issue 3743 fixture');
-      expect(installed).not.toContain('Profile cache');
+      expect(installed).toContain('Profile cache');
+      expect(installed).toContain('9.9.10');
+      expect(installed).not.toContain('9.9.11');
     });
 
     it('does not consult the profile cache outside a doctor repair', () => {
@@ -2517,6 +2519,43 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
       expect(result.status).toBe(0);
       expect(installed).toContain('5.21.0');
       expect(installed).not.toContain('5.22.0+build');
+    });
+
+    it('selects the registered legacy marketplace cache during a rootless doctor repair', () => {
+      const fixture = createIssue3743Fixture();
+      const configDir = join(fixture.homeRoot, '.claude');
+      writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '5.20.0' }));
+      createCacheVersion(fixture, '5.21.0', 'omc');
+      const legacyRoot = createCacheVersion(fixture, '5.22.0', 'oh-my-claudecode');
+      mkdirSync(join(configDir, 'plugins'), { recursive: true });
+      writeFileSync(join(configDir, 'plugins', 'installed_plugins.json'), JSON.stringify({
+        plugins: { 'oh-my-claudecode@oh-my-claudecode': [{ installPath: legacyRoot, version: '5.22.0' }] },
+      }));
+
+      const { result, installed } = runRepair(fixture, true);
+
+      expect(result.status).toBe(0);
+      expect(installed).toContain('5.22.0');
+      expect(installed).not.toContain('5.21.0');
+    });
+
+    it('falls back to the script package for a rootless repair when the profile cache has no version', () => {
+      const fixture = createIssue3743Fixture();
+      const configDir = join(fixture.homeRoot, '.claude');
+      writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '9.9.9' }));
+      rmSync(join(configDir, 'plugins', 'cache'), { recursive: true, force: true });
+      const skillPath = join(configDir, 'skills', 'wiki', 'SKILL.md');
+      mkdirSync(join(configDir, 'skills', 'wiki'), { recursive: true });
+      writeFileSync(skillPath, '# User-managed wiki skill\n');
+      writeFileSync(join(configDir, 'CLAUDE.md'), 'keep user prose\n');
+
+      const { result, installed } = runRepair(fixture, true);
+
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(0);
+      expect(installed).toContain('keep user prose');
+      expect(installed).toContain('9.9.9');
+      expect(readFileSync(skillPath, 'utf-8')).toBe('# User-managed wiki skill\n');
     });
   });
 

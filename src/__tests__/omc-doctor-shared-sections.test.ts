@@ -583,7 +583,7 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
       const block = bashBlocks(fix).find((candidate) => candidate.includes('setup-claude-md.sh')) ?? '';
       expect(block).not.toBe('');
       expect(block).toContain('export OMC_SETUP_DOCTOR_REPAIR=1');
-      expect(block).toContain('export OMC_SETUP_DOCTOR_ROOT="$CLAUDE_PLUGIN_ROOT"');
+      expect(block).toContain('export OMC_SETUP_DOCTOR_ROOT="$CLAUDE_ROOT_SELECTED"');
       expect(block).toContain('unset OMC_SETUP_DOCTOR_ROOT');
       const dir = mkdtempSync(path.join(tmpdir(), 'omc-doctor-claude-md-'));
       const configDir = path.join(dir, 'profile');
@@ -636,8 +636,10 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         }
         // A missing external CLAUDE_PLUGIN_ROOT falls back to OMC_PLUGIN_ROOT, while a missing managed root is retained.
         expect(doctorRootOf({ CLAUDE_PLUGIN_ROOT: path.join(dir, 'deleted-install') }).out).toBe(ROOT);
+        expect(doctorRootOf({ CLAUDE_PLUGIN_ROOT: `${path.join(dir, 'deleted-install')}/` }).out).toBe(ROOT);
         const missingManaged = path.join(dir, 'old', '.claude', 'plugins', 'cache', 'omc', 'oh-my-claudecode', '5.20.0');
         expect(doctorRootOf({ CLAUDE_PLUGIN_ROOT: missingManaged }).out).toBe(missingManaged);
+        expect(doctorRootOf({ CLAUDE_PLUGIN_ROOT: `${missingManaged}/` }).out).toBe(missingManaged);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

@@ -75,10 +75,6 @@ resolve_active_plugin_root() {
     done
   }
 
-  read_package_version() {
-    node -e 'const fs = require("fs"); try { const file = process.argv[1] + "/package.json"; if (!fs.statSync(file).isFile()) process.exit(0); process.stdout.write(String(JSON.parse(fs.readFileSync(file, "utf8")).version || "")); } catch {}' "$1" 2>/dev/null || true
-  }
-
   runtime_cache_choice() {
     local cache_dir="$1" loaded_root="$2" allow_empty="${3:-0}"
     node - "$cache_dir" "$loaded_root" "$allow_empty" <<'NODE'
@@ -131,6 +127,73 @@ else process.exitCode = 1;
 NODE
   }
 
+  rootless_cache_choice() {
+    local cache_config_dir="$1"
+    node - "$cache_config_dir" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const [configDir] = process.argv.slice(2);
+const OMC_IDS = ['oh-my-claudecode@omc', 'oh-my-claudecode', 'oh-my-claudecode@oh-my-claudecode'];
+const marketplaceOf = (id) => {
+  const lower = id.toLowerCase();
+  return lower.includes('@') ? lower.slice(lower.indexOf('@') + 1) : 'omc';
+};
+const parse = (value) => {
+  if (typeof value !== 'string') return null;
+  const match = value.trim().match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+  if (!match) return null;
+  return { core: match.slice(1, 4).map(Number), pre: match[4] ? match[4].split('.') : [] };
+};
+const compare = (a, b) => {
+  const pa = parse(a); const pb = parse(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i += 1) if (pa.core[i] !== pb.core[i]) return pa.core[i] - pb.core[i];
+  if (!pa.pre.length || !pb.pre.length) return pb.pre.length - pa.pre.length;
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i += 1) {
+    const x = pa.pre[i]; const y = pb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xn = /^\d+$/.test(x); const yn = /^\d+$/.test(y);
+    if (xn && yn) return Number(x) - Number(y);
+    if (xn !== yn) return xn ? -1 : 1;
+    return x.localeCompare(y);
+  }
+  return 0;
+};
+const readJson = (file) => {
+  if (!fs.statSync(file).isFile()) throw 0;
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+};
+let markets = ['omc'];
+try {
+  const json = readJson(path.join(configDir, 'plugins', 'installed_plugins.json'));
+  const plugins = json ? json.plugins ?? json : 0;
+  const names = Object.keys(plugins && typeof plugins === 'object' && !Array.isArray(plugins) ? plugins : {})
+    .filter((key) => OMC_IDS.includes(key.toLowerCase()))
+    .map(marketplaceOf);
+  if (names.length) markets = names.filter((name, i) => names.lastIndexOf(name) === i);
+} catch {}
+const highest = (cacheDir) => {
+  try {
+    const names = fs.readdirSync(cacheDir)
+      .filter((name) => /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(name))
+      .filter((name) => {
+        try { return readJson(path.join(cacheDir, name, 'package.json')).version === name; } catch { return false; }
+      })
+      .sort(compare);
+    return names.length ? path.join(cacheDir, names[names.length - 1]) : '';
+  } catch { return ''; }
+};
+let choice = '';
+for (const market of markets) {
+  const latest = highest(path.join(configDir, 'plugins', 'cache', market, 'oh-my-claudecode'));
+  if (latest) choice = latest;
+}
+if (choice) process.stdout.write(choice);
+NODE
+  }
+
   local config_dir installed_plugins cache_base active_path latest newest
   config_dir="$(resolve_claude_config_dir)"
   # The doctor's CLAUDE.md fix names the plugin root its diagnostics read. A root outside
@@ -180,10 +243,9 @@ NODE
   # diagnostics against the current profile's cache highest version, even when
   # a registry installPath exists, so resolve and validate that candidate first.
   if [ -n "${OMC_SETUP_DOCTOR_REPAIR:-}" ]; then
-    local profile_cache profile_choice
-    profile_cache="${config_dir}/plugins/cache/omc/oh-my-claudecode"
-    if ! profile_choice=$(runtime_cache_choice "$profile_cache" "$SCRIPT_PLUGIN_ROOT" 1); then
-      echo "ERROR: Doctor plugin root has no complete OMC version: ${SCRIPT_PLUGIN_ROOT}; refusing setup." >&2
+    local profile_choice
+    if ! profile_choice=$(rootless_cache_choice "$config_dir"); then
+      echo "ERROR: Rootless doctor repair cache selection failed; refusing setup." >&2
       return 1
     fi
     if [ -n "$profile_choice" ]; then
