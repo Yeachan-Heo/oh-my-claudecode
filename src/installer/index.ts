@@ -808,6 +808,9 @@ function configureInstallerSettings(
   if (mcpSync.result.bootstrappedFromClaude) {
     context.log(`  Bootstrapped unified MCP registry: ${mcpSync.result.registryPath}`);
   }
+  for (const unreadablePath of mcpSync.result.unreadablePaths) {
+    context.log(`  Skipped MCP sync, unreadable JSON (left untouched): ${unreadablePath}`);
+  }
   if (mcpSync.result.claudeChanged) {
     context.log(`  Synced ${mcpSync.result.serverNames.length} MCP server(s) into Claude MCP config: ${mcpSync.result.claudeConfigPath}`);
   }

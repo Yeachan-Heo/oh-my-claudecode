@@ -32,6 +32,7 @@ export interface UnifiedMcpRegistrySyncResult {
   serverNames: string[];
   claudeChanged: boolean;
   codexChanged: boolean;
+  unreadablePaths: string[];
 }
 
 export interface UnifiedMcpRegistryStatus {
@@ -1235,7 +1236,12 @@ export function syncUnifiedMcpRegistryTargets(
   const existingRegistryPath = findExistingUnifiedMcpRegistryPath();
   // A registry or Claude config that exists but is not valid JSON must stay untouched: read as {}, it would delete managed servers.
   const registryReadable = !existingRegistryPath || isReadableJsonFile(existingRegistryPath);
-  const claudeWritable = registryReadable && (!existsSync(claudeConfigPath) || isReadableJsonFile(claudeConfigPath));
+  const claudeConfigReadable = !existsSync(claudeConfigPath) || isReadableJsonFile(claudeConfigPath);
+  const claudeWritable = registryReadable && claudeConfigReadable;
+  const unreadablePaths = [
+    ...(!registryReadable && existingRegistryPath ? [existingRegistryPath] : []),
+    ...(claudeConfigReadable ? [] : [claudeConfigPath]),
+  ];
   const currentClaudeConfig = readJsonObject(claudeConfigPath);
   const currentClaudeServerNames = Object.keys(extractClaudeMcpRegistry(currentClaudeConfig));
   const managedServerState = readManagedServerState(claudeConfigPath, currentClaudeServerNames);
@@ -1248,7 +1254,10 @@ export function syncUnifiedMcpRegistryTargets(
   const registry = registryState.registry;
   const serverNames = Object.keys(registry);
 
-  const cleanedSettings = applyRegistryToClaudeSettings(settings);
+  // Legacy settings.mcpServers leave settings.json only once they are merged into .claude.json.
+  const cleanedSettings = claudeWritable
+    ? applyRegistryToClaudeSettings(settings)
+    : { settings, changed: false };
   const claude = syncClaudeMcpConfig(currentClaudeConfig, registry, managedServerNames, legacyClaudeRegistry);
 
   const claudeNeedsWrite = claudeWritable && claude.changed;
@@ -1289,6 +1298,7 @@ export function syncUnifiedMcpRegistryTargets(
       serverNames,
       claudeChanged: cleanedSettings.changed || claudeNeedsWrite,
       codexChanged,
+      unreadablePaths,
     },
   };
 }
