@@ -392,5 +392,32 @@ describe('dispatch queue store integrity', () => {
       await expect(transitionDispatchRequest(teamName, 'delivered-1', 'pending', 'delivered', {}, cwd)).resolves.toBeNull();
       await expect(readFile(storePath, 'utf8')).resolves.toBe(before);
     });
+
+    it('a transition refuses a foreign-team or unknown-status row and leaves it as stored', async () => {
+      const foreignRow: Record<string, unknown> = { ...pending({ request_id: 'foreign-1' }), team_name: 'foreign-team' };
+      const unknownStatusRow: Record<string, unknown> = { ...pending({ request_id: 'status-1' }), status: 'delivered_v2' };
+      await writeFile(storePath, JSON.stringify([foreignRow, unknownStatusRow, pending()]), 'utf8');
+
+      await expect(transitionDispatchRequest(teamName, 'foreign-1', 'pending', 'notified', {}, cwd)).resolves.toBeNull();
+      await expect(transitionDispatchRequest(teamName, 'status-1', 'pending', 'notified', {}, cwd)).resolves.toBeNull();
+
+      const rows = await storedRows();
+      expect(rows[0]).toEqual(foreignRow);
+      expect(rows[1]).toEqual(unknownStatusRow);
+      await expect(transitionDispatchRequest(teamName, 'request-1', 'pending', 'notified', {}, cwd))
+        .resolves.toMatchObject({ request_id: 'request-1', status: 'notified' });
+    });
+
+    it('a stored row without request_id gets a stable id once a write persists the store', async () => {
+      const legacyRow = { kind: 'nudge', team_name: teamName, to_worker: 'worker-1', trigger_message: 'Legacy work.' };
+      await writeFile(storePath, JSON.stringify([legacyRow]), 'utf8');
+
+      await enqueueDispatchRequest(teamName, { kind: 'nudge', to_worker: 'worker-2', trigger_message: 'ping' }, cwd);
+
+      const rows = await storedRows();
+      expect(typeof rows[0].request_id).toBe('string');
+      expect(rows[0].request_id).not.toBe('');
+      await expect(readDispatchRequestStrict(teamName, rows[0].request_id as string, cwd)).resolves.toMatchObject({ kind: 'valid' });
+    });
   });
 });
