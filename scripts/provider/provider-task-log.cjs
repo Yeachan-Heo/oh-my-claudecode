@@ -404,15 +404,16 @@ const firstParentBase = (branch, cwd, env, opts) => {
 const branchReflogEntries = (branch, cwd, env, opts, limit = 200) => {
   const r = git(['reflog', 'show', '--format=%H%x00%gs', '-n', String(limit), `refs/heads/${branch}`], cwd, env, opts);
   if (r.code !== 0) return null;
-  return r.out.split('\n').filter(Boolean).map((line) => {
+  const entries = r.out.split('\n').filter(Boolean).map((line) => {
     const [sha, subject = ''] = line.split('\u0000');
     return { sha, subject };
   });
+  return entries.length > 0 ? entries : null;
 };
 const boundaryIncludesWorkerCommits = (boundary, branch, wtBase, cwd, env, opts) => {
   const entries = branchReflogEntries(branch, cwd, env, opts);
   if (entries) {
-    return entries.some(({ sha }) => SHA_RE.test(sha) && sha !== boundary && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
+    return entries.some(({ sha, subject }) => /^(commit|cherry-pick)/.test(subject) && SHA_RE.test(sha) && sha !== boundary && isAncestor(sha, boundary, cwd, env, opts) && !isAncestor(sha, wtBase, cwd, env, opts));
   }
   const r = git(['rev-list', '--parents', '-n', '1', boundary], cwd, env, opts);
   if (r.code !== 0) return false;
