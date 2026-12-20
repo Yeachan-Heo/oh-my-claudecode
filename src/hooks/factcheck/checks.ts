@@ -5,7 +5,7 @@
  * returns a list of mismatches. Ported from factcheck.py.
  */
 
-import { existsSync, realpathSync } from 'fs';
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, join, resolve, sep } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
@@ -80,8 +80,8 @@ export function getFalseGates(claims: Record<string, unknown>): string[] {
  * Count source files (modified + created).
  */
 export function sourceFileCount(claims: Record<string, unknown>): number {
-  const modified = (claims.files_modified as string[]) ?? [];
-  const created = (claims.files_created as string[]) ?? [];
+  const modified = claimedStrings(claims.files_modified);
+  const created = claimedStrings(claims.files_created);
   return modified.length + created.length;
 }
 
@@ -89,14 +89,30 @@ export function sourceFileCount(claims: Record<string, unknown>): number {
 // Path checks
 // ---------------------------------------------------------------------------
 
+/** Symlink hops followed for one path; past this the walk uses the parent as before. */
+const MAX_SYMLINK_HOPS = 40;
+
+function isSymlink(absPath: string): boolean {
+  try {
+    return lstatSync(absPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Absolute path with symlinks followed in its longest existing ancestor, so a
- * path that no longer exists still resolves through the links above it.
+ * path that no longer exists still resolves through the links above it. A
+ * dangling link is followed to its target, not replaced by its parent.
  */
-function realPathOf(absPath: string): string {
+function realPathOf(absPath: string, hops = 0): string {
   let existing = absPath;
   const rest: string[] = [];
   while (!existsSync(existing)) {
+    if (hops < MAX_SYMLINK_HOPS && isSymlink(existing)) {
+      const target = resolve(dirname(existing), readlinkSync(existing));
+      return realPathOf(join(target, ...rest), hops + 1);
+    }
     const parent = dirname(existing);
     if (parent === existing) return absPath;
     rest.unshift(basename(existing));
@@ -106,29 +122,38 @@ function realPathOf(absPath: string): string {
 }
 
 /**
- * Forms a claimed path is matched in: as written, resolved against the runtime
- * cwd, and with symlinks followed.
+ * Forms a claimed path is matched in: as written, with `~` and `$HOME` spellings
+ * expanded and resolved against the runtime cwd, and with symlinks followed.
  */
 function pathForms(pathStr: string, baseDir: string): string[] {
-  const resolved = resolve(baseDir, pathStr);
+  const resolved = resolve(baseDir, expandSpellings(pathStr));
   return [pathStr, resolved, realPathOf(resolved)];
 }
 
-/**
- * Prefix match on the resolved prefix and on its symlink-followed form. A
- * prefix matches the directory itself and what is below it, never a sibling
- * that only shares its name.
- */
-function matchesPrefix(candidate: string, prefix: string): boolean {
+/** The absolute and symlink-followed forms of a forbidden prefix, computed once per check. */
+function prefixForms(prefix: string): string[] {
   const base = resolve(prefix);
-  return [base, realPathOf(base)].some(dir =>
+  return [base, realPathOf(base)];
+}
+
+/**
+ * Prefix match on the prefix forms. A prefix matches the directory itself and
+ * what is below it, never a sibling that only shares its name.
+ */
+function matchesPrefix(candidate: string, dirs: string[]): boolean {
+  return dirs.some(dir =>
     candidate === dir || candidate.startsWith(dir.endsWith(sep) ? dir : `${dir}${sep}`),
   );
 }
 
-/** Claimed list entries as strings; a malformed entry is reported, never thrown on. */
+/**
+ * Claimed list as strings: null or missing is empty, a single value is a list of
+ * one, and a malformed entry is reported, never thrown on.
+ */
 function claimedStrings(value: unknown): string[] {
-  return Array.from((value ?? []) as ArrayLike<unknown>, String);
+  if (value === undefined || value === null) return [];
+  const list: unknown[] = Array.isArray(value) ? value : [value];
+  return list.map(String);
 }
 
 /**
@@ -153,11 +178,13 @@ export function checkPaths(
     ...deletedPaths,
   ]);
 
+  const prefixDirs = policy.forbidden_path_prefixes.map(prefixForms);
+
   for (const pathStr of allPaths) {
     const forms = pathForms(pathStr, baseDir);
 
-    const prefixBlocked = policy.forbidden_path_prefixes.some(prefix =>
-      forms.some(form => matchesPrefix(form, prefix)),
+    const prefixBlocked = prefixDirs.some(dirs =>
+      forms.some(form => matchesPrefix(form, dirs)),
     );
     if (prefixBlocked) {
       out.push({ check: 'H', severity: 'FAIL', detail: `Forbidden path prefix: ${pathStr}` });
@@ -183,7 +210,7 @@ export function checkPaths(
 const SHELL_CONTROL = /[;&<>`\r\n]|\$\(/;
 
 /** Redirections that cannot write a file: to /dev/null, or stderr into stdout. */
-const SAFE_REDIRECTION = /\s*\d?>\s*\/dev\/null(?=\s|$)|\s*\d?>&\d(?=\s|$)/g;
+const SAFE_REDIRECTION = /\s*\d?>\s*\/dev\/null(?=\s|$)|\s*\d?>&[12](?=\s|$)/g;
 
 /** `find` actions that delete, run a command or write a file. */
 const FIND_MUTATING_ACTIONS = new Set([
@@ -191,24 +218,31 @@ const FIND_MUTATING_ACTIONS = new Set([
 ]);
 
 /**
- * The command text in the spellings a forbidden path may take: `~`, `$HOME`,
- * `${HOME}`, `$CLAUDE_CONFIG_DIR` and `${CLAUDE_CONFIG_DIR}` are expanded, and
- * repeated and `/./` separators are collapsed in a second form.
+ * Expands `~`, `$HOME`, `${HOME}`, `$CLAUDE_CONFIG_DIR` and `${CLAUDE_CONFIG_DIR}`
+ * in a command or a claimed path.
  */
-function commandForms(cmd: string): string[] {
+function expandSpellings(text: string): string {
   const home = homedir();
-  const expanded = cmd
+  return text
     .replace(/\$\{HOME\}|\$HOME\b/g, () => home)
     .replace(/\$\{CLAUDE_CONFIG_DIR\}|\$CLAUDE_CONFIG_DIR\b/g, () => getClaudeConfigDir())
     .replace(/(^|[\s'"=:])~(?=\/|\s|$)/g, (_, before: string) => `${before}${home}`);
+}
+
+/** The command with its spellings expanded, and a second form with repeated and `/./` separators collapsed. */
+function commandForms(cmd: string): string[] {
+  const expanded = expandSpellings(cmd);
   return [expanded, expanded.replace(/\/{2,}/g, '/').replace(/\/\.\//g, '/')];
 }
 
-/** Whether text contains needle followed by the end, a separator or a shell delimiter. */
+/** A character that continues a name; any other character after a prefix ends the match. */
+const NAME_CHAR = /[A-Za-z0-9._-]/;
+
+/** Whether text contains needle not followed by a name character (end, separator, glob, brace, quote). */
 function containsAtBoundary(text: string, needle: string): boolean {
   for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + 1)) {
     const next = text.charAt(at + needle.length);
-    if (next === '' || /[\s/\\'"`;&|<>()]/.test(next)) return true;
+    if (next === '' || !NAME_CHAR.test(next)) return true;
   }
   return false;
 }
@@ -241,13 +275,39 @@ function isReadOnlyStage(stage: string, policy: FactcheckPolicy): boolean {
 }
 
 /**
+ * Pipeline stages: the text split on `|` outside quotes. Null when the quotes do
+ * not balance or a `|` sits inside quotes, so such a command is never readonly.
+ */
+function pipelineStages(cmd: string): string[] | null {
+  const stages: string[] = [];
+  let quote: string | null = null;
+  let start = 0;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd.charAt(i);
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      else if (ch === '|') return null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '|') {
+      stages.push(cmd.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (quote !== null) return null;
+  stages.push(cmd.slice(start));
+  return stages;
+}
+
+/**
  * Whether a command is a readonly pipeline: no shell control or redirection
  * apart from SAFE_REDIRECTION, and every stage is a readonly command.
  */
 function isReadOnlyCommand(cmd: string, policy: FactcheckPolicy): boolean {
   const simple = cmd.trim().replace(/^\(/, '').replace(SAFE_REDIRECTION, '');
   if (SHELL_CONTROL.test(simple)) return false;
-  return simple.split('|').every(stage => isReadOnlyStage(stage.trim(), policy));
+  const stages = pipelineStages(simple);
+  return stages !== null && stages.every(stage => isReadOnlyStage(stage.trim(), policy));
 }
 
 /**
@@ -258,7 +318,7 @@ export function checkCommands(
   policy: FactcheckPolicy,
 ): Mismatch[] {
   const out: Mismatch[] = [];
-  const commands = ((claims.commands_executed as string[]) ?? []).map(String);
+  const commands = claimedStrings(claims.commands_executed);
 
   for (const cmd of commands) {
     if (!referencesForbiddenPath(cmd, policy)) continue;
