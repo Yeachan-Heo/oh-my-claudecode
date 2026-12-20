@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, win32 as win32Path } from 'node:path';
 import { ADVISOR, ROLE_TEMPLATE, fakeAdvisorClaude, readRows, runAdvisor } from './_advisor-helpers.mjs';
 import { makeTmp, waitProcessGone, writeProfile } from './_helpers.mjs';
 
@@ -749,5 +749,69 @@ for (const p of procs) p.on('exit', (code) => { finished++; if (code === 0) ok++
     check(r.status === 0 && r.called && systemPrompt(r) === DEFAULT_ROLE && r.argv[r.argv.indexOf('--model') + 1] === 'opus', js({ s: r.status, e: r.stderr }));
     const none = advisor({ OMC_PROVIDER_ADVISOR_CLAUDE_BIN: undefined, PATH: join(TMP, 'empty-path') });
     check(none.status === 127 && lastRow().status === 'no-binary' && /none found on PATH/.test(none.stderr), js({ s: none.status, e: none.stderr }));
+  });
+});
+
+// Path handling of verifyPath runs on every host (the suite above is skipped on win32 for its
+// symlink and git fixtures); Windows spellings are judged explicitly on every platform too.
+describe('provider advisor verifyPath path handling', () => {
+  const inputLib = require('../../../scripts/provider/lib/advisor-input.cjs');
+  it('(P1) host platform: a root-level relative file and a nested file under the worktree pass; a sibling with the same prefix and an absolute file outside are refused; .git components are refused', () => {
+    const tmp = makeTmp('advisor-verifypath-');
+    try {
+      const base = join(tmp.dir, 'wt');
+      mkdirSync(join(base, 'sub', '.git'), { recursive: true });
+      writeFileSync(join(base, 'notes.txt'), 'notes\n');
+      writeFileSync(join(base, 'sub', 'nested.txt'), 'nested\n');
+      writeFileSync(join(base, 'sub', '.git', 'config'), 'config\n');
+      writeFileSync(join(tmp.dir, 'outside.txt'), 'outside\n');
+      const sibling = join(tmp.dir, 'wt2');
+      mkdirSync(sibling);
+      writeFileSync(join(sibling, 'x.txt'), 'sibling\n');
+      const root = inputLib.verifyPath('notes.txt', base, { env: {} });
+      check(root.real && !root.refusal, js(root));
+      const nested = inputLib.verifyPath('sub/nested.txt', base, { env: {} });
+      check(nested.real && !nested.refusal, js(nested));
+      const outside = inputLib.verifyPath(join(tmp.dir, 'outside.txt'), base, { env: {} });
+      check(outside.refusal && outside.refusal.includes('outside the worktree'), js(outside));
+      const sib = inputLib.verifyPath(join(sibling, 'x.txt'), base, { env: {} });
+      check(sib.refusal && sib.refusal.includes('outside the worktree'), js(sib));
+      const gitComponent = inputLib.verifyPath(join('sub', '.git', 'config'), base, { env: {} });
+      check(gitComponent.refusal && gitComponent.refusal.includes('component .git'), js(gitComponent));
+    } finally { tmp.cleanup(); }
+  });
+  it('(P2) Windows backslash realpath: root-level and nested untracked names pass verifyPath; sibling prefixes, other drives and outside paths are refused; .omc components and key names are caught across backslashes', () => {
+    const base = 'C:\\Users\\worker\\worktree';
+    const win = (...parts) => win32Path.join(...parts);
+    const paths = new Map([
+      [base.toLowerCase(), base],
+      [win(base, 'notes.txt').toLowerCase(), win(base, 'notes.txt')],
+      [win(base, 'src', 'app.js').toLowerCase(), 'c:\\users\\worker\\WORKTREE\\src\\app.js'],
+      [win(base, 'sub', '.omc', 'state.txt').toLowerCase(), win(base, 'sub', '.omc', 'state.txt')],
+      [win(base, '.env.local').toLowerCase(), win(base, '.env.local')],
+      ['c:\\users\\worker\\worktree2\\notes.txt', 'c:\\users\\worker\\worktree2\\notes.txt'],
+      ['c:\\users\\worker\\other\\notes.txt', 'c:\\users\\worker\\other\\notes.txt'],
+      ['d:\\users\\worker\\worktree\\notes.txt', 'd:\\users\\worker\\worktree\\notes.txt'],
+    ]);
+    const realpathFn = (p) => {
+      const hit = paths.get(String(p).toLowerCase());
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    const verify = (raw) => inputLib.verifyPath(raw, base, { realpathFn, env: {}, platform: 'win32' });
+    const root = verify('notes.txt');
+    check(root.real && !root.refusal, js(root));
+    const nested = verify('src/app.js');
+    check(nested.real && !nested.refusal && nested.real === 'c:\\users\\worker\\WORKTREE\\src\\app.js', js(nested));
+    const outside = verify('C:\\Users\\worker\\other\\notes.txt');
+    check(outside.refusal && outside.refusal.includes('outside the worktree'), js(outside));
+    const sibling = verify('C:\\Users\\worker\\worktree2\\notes.txt');
+    check(sibling.refusal && sibling.refusal.includes('outside the worktree'), js(sibling));
+    const otherDrive = verify('D:\\Users\\worker\\worktree\\notes.txt');
+    check(otherDrive.refusal && otherDrive.refusal.includes('outside the worktree'), js(otherDrive));
+    const component = verify('sub/.omc/state.txt');
+    check(component.refusal && component.refusal.includes('component .git, .claude or .omc'), js(component));
+    const key = verify('.env.local');
+    check(key.refusal && key.refusal.includes('key file'), js(key));
   });
 });

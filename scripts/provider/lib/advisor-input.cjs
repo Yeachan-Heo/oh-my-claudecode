@@ -22,8 +22,9 @@
 const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
-const { basename, isAbsolute, join, relative } = require('node:path');
+const { join, posix: posixPath, relative, win32: win32Path } = require('node:path');
 const { guardConfig } = require('../provider-bash-guard.cjs');
+const { pathWithin } = require('./pathform.cjs');
 const { ADVISOR_STATUSES } = require('./vocab.cjs');
 
 // Optional control token (the token parameter of buildInput): appended to the input as the line `INPUT TOKEN: <token>`
@@ -52,7 +53,6 @@ const credentialPatterns = (env = process.env) => guardConfig(env).fileCredentia
 // certificates and PEM keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name).
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
 const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
-const UNDER_DIRECTORY = (path, directory) => { const s = String(path).replace(/\/+$/, ''); const k = String(directory).replace(/\/+$/, ''); return s === k || s.startsWith(`${k}/`); };
 // A reserve for the trimming marker, so a result with the marker added does not exceed the cap.
 const MARKER_RESERVE = 64;
 
@@ -60,17 +60,19 @@ const MARKER_RESERVE = 64;
 // which must lie under realpath(the base directory); the components .git/.claude/.omc under the base are refused.
 // Fail-closed: a path that cannot be resolved, is inaccessible or is outside the base is a refusal. Returns { real } or
 // { refusal: reason }.
-function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env } = {}) {
+function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env, platform = process.platform } = {}) {
+  const pathApi = platform === 'win32' ? win32Path : posixPath;
   if (credentialPatterns(env).some((re) => re.test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
-  const absolute = isAbsolute(raw) ? raw : join(base, raw);
+  const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
   let real;
   try { real = realpathFn(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
   let baseReal;
   try { baseReal = realpathFn(base); } catch { return { refusal: 'base directory inaccessible' }; }
-  if (!UNDER_DIRECTORY(real, baseReal)) return { refusal: `outside the worktree (${base})` };
-  const rel = relative(baseReal, real);
-  if (rel.split('/').some((x) => FORBIDDEN_COMPONENTS.has(x))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
-  if (KEY_NAME_PATTERN.test(basename(rel))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
+  // Containment is separator- and case-aware the way the platform names paths (native Windows realpath returns backslashes).
+  if (!pathWithin(real, baseReal, platform)) return { refusal: `outside the worktree (${base})` };
+  const rel = pathApi.relative(baseReal, real);
+  if (rel.split(platform === 'win32' ? /[\\/]/ : '/').some((x) => FORBIDDEN_COMPONENTS.has(x))) return { refusal: 'component .git, .claude or .omc (shared repository state and session configuration)' };
+  if (KEY_NAME_PATTERN.test(pathApi.basename(rel))) return { refusal: 'key file (.env*, *.pem, id_rsa*)' };
   return { real };
 }
 
