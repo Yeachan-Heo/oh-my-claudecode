@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   detectWorkContext,
@@ -145,44 +145,102 @@ describe('scanProjectFiles', () => {
     );
     expect(files.sort()).toEqual(['a/b/shallow.md', 'top.md']);
   });
+
+  it('caps scheduled directories as well as directory reads', () => {
+    const root = tree({});
+    for (let index = 0; index < 260; index += 1) mkdirSync(join(root, `dir-${index}`));
+    const originalPush = Array.prototype.push;
+    let scheduled = 0;
+    // Count queue entries { dir, prefix, depth } pushed by the scan; the files array only receives strings.
+    Array.prototype.push = function push(this: unknown[], ...items: unknown[]): number {
+      for (const item of items) {
+        if (item && typeof item === 'object' && 'depth' in item && 'prefix' in item && 'dir' in item) scheduled += 1;
+      }
+      return originalPush.apply(this, items);
+    } as typeof Array.prototype.push;
+    try {
+      scanProjectFiles(root);
+    } finally {
+      Array.prototype.push = originalPush;
+    }
+    expect(scheduled).toBeLessThanOrEqual(199);
+  });
 });
 
 describe('workContextNoteFor', () => {
-  const noteRoots: string[] = [];
-  const omcRoot = (): string => {
-    const root = mkdtempSync(join(tmpdir(), 'work-context-note-'));
-    noteRoots.push(root);
-    return root;
-  };
-  afterAll(() => {
-    for (const root of noteRoots) rmSync(root, { recursive: true, force: true });
-  });
-
   const knowledge = (): ReturnType<typeof detectWorkContext> =>
     detectWorkContext({ prompt: 'summarize the interviews', files: [], state: 'auto' });
   const devHigh = (): ReturnType<typeof detectWorkContext> =>
     detectWorkContext({ prompt: 'fix the failing test in the api endpoint', files: [], state: 'auto' });
   const lowConfidence = (): ReturnType<typeof detectWorkContext> => detectWorkContext({ files: [], state: 'auto' });
 
-  it('does not repeat the note after a low-confidence prompt between two knowledge prompts', () => {
-    const root = omcRoot();
-    expect(workContextNoteFor(root, 'session-a', knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(root, 'session-a', lowConfidence())).toBe('');
-    expect(workContextNoteFor(root, 'session-a', knowledge())).toBe('');
+  it('does not repeat the note after a low-confidence prompt between two knowledge prompts', async () => {
+    const root = fixtureProject();
+    expect(await workContextNoteFor(root, 'session-a', knowledge())).toContain(NOTE_START);
+    expect(await workContextNoteFor(root, 'session-a', lowConfidence())).toBe('');
+    expect(await workContextNoteFor(root, 'session-a', knowledge())).toBe('');
   });
 
-  it('gives the note again after a confident dev reading in the same session', () => {
-    const root = omcRoot();
-    expect(workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(root, 'session-b', devHigh())).toBe('');
-    expect(workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
+  it('gives the note again after a confident dev reading in the same session', async () => {
+    const root = fixtureProject();
+    expect(await workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
+    expect(await workContextNoteFor(root, 'session-b', devHigh())).toBe('');
+    expect(await workContextNoteFor(root, 'session-b', knowledge())).toContain(NOTE_START);
   });
 
-  it('gives the note on every due prompt without a valid session id, and records nothing', () => {
-    const root = omcRoot();
-    expect(workContextNoteFor(root, '', knowledge())).toContain(NOTE_START);
-    expect(workContextNoteFor(root, '../escape', knowledge())).toContain(NOTE_START);
-    expect(existsSync(join(root, 'state'))).toBe(false);
+  it('records the state at the canonical session path', async () => {
+    const root = fixtureProject();
+    expect(await workContextNoteFor(root, 'session-c', knowledge())).toContain(NOTE_START);
+    const record = join(root, '.omc', 'state', 'sessions', 'session-c', 'work-context-seen.json');
+    expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({ context: 'knowledge' });
+  });
+
+  it('reads and writes the paths returned by the canonical session path resolver', async () => {
+    const root = fixtureProject();
+    const pluginRoot = mkdtempSync(join(tmpdir(), 'work-context-plugin-'));
+    const readFile = join(root, 'resolver-read.json');
+    const writeFile = join(root, 'resolver-write.json');
+    mkdirSync(join(pluginRoot, 'dist', 'lib'), { recursive: true });
+    writeFileSync(join(pluginRoot, 'package.json'), '{"type":"module"}');
+    writeFileSync(
+      join(pluginRoot, 'dist', 'lib', 'worktree-paths.js'),
+      [
+        'export const calls = [];',
+        'export function resolveSessionStatePaths(stateName, sessionId, directory, options) {',
+        '  calls.push({ stateName, sessionId, directory, options });',
+        `  return { sessionScoped: ${JSON.stringify(writeFile)}, legacy: ${JSON.stringify(readFile)}, effectiveRead: ${JSON.stringify(readFile)}, effectiveWrite: ${JSON.stringify(writeFile)} };`,
+        '}',
+      ].join('\n'),
+    );
+    const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    process.env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+    try {
+      writeFileSync(readFile, JSON.stringify({ context: 'knowledge' }));
+      expect(await workContextNoteFor(root, 'session-d', knowledge())).toBe('');
+      expect(existsSync(writeFile)).toBe(false);
+
+      rmSync(readFile);
+      expect(await workContextNoteFor(root, 'session-e', knowledge())).toContain(NOTE_START);
+      expect(JSON.parse(readFileSync(writeFile, 'utf8'))).toEqual({ context: 'knowledge' });
+      const resolver = (await import(pathToFileURL(join(pluginRoot, 'dist', 'lib', 'worktree-paths.js')).href)) as {
+        calls: unknown[];
+      };
+      expect(resolver.calls).toEqual([
+        { stateName: 'work-context', sessionId: 'session-d', directory: root, options: { fileName: 'work-context-seen.json' } },
+        { stateName: 'work-context', sessionId: 'session-e', directory: root, options: { fileName: 'work-context-seen.json' } },
+      ]);
+    } finally {
+      if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
+      rmSync(pluginRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('gives the note on every due prompt without a valid session id, and records nothing', async () => {
+    const root = fixtureProject();
+    expect(await workContextNoteFor(root, '', knowledge())).toContain(NOTE_START);
+    expect(await workContextNoteFor(root, '../escape', knowledge())).toContain(NOTE_START);
+    expect(existsSync(join(root, '.omc', 'state'))).toBe(false);
   });
 });
 

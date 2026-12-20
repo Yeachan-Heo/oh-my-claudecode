@@ -12,6 +12,7 @@ import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { readRegularFile } from './regular-file.mjs';
+import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
 const MODES = new Set(['dev', 'knowledge', 'auto']);
 const SESSION_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
@@ -101,8 +102,8 @@ export function writeWorkContextMode(omcRoot, mode) {
 
 /**
  * Project file paths relative to the project root, with forward slashes. The scan is breadth first, so the root's files
- * are listed before any subdirectory's, and it stops at `limit` files or at SCAN_DIRECTORY_LIMIT directories read.
- * It goes two directory levels down; dot directories and node_modules are skipped.
+ * are listed before any subdirectory's, and it stops at `limit` files or at SCAN_DIRECTORY_LIMIT directories read and
+ * scheduled. It goes two directory levels down; dot directories and node_modules are skipped.
  */
 export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
   const files = [];
@@ -121,16 +122,12 @@ export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
       if (entry.isFile()) {
         if (files.length >= limit) return files;
         files.push(path);
-      } else if (entry.isDirectory() && depth < SCAN_DEPTH) {
+      } else if (entry.isDirectory() && depth < SCAN_DEPTH && queue.length < SCAN_DIRECTORY_LIMIT) {
         queue.push({ dir: join(dir, entry.name), prefix: path, depth: depth + 1 });
       }
     }
   }
   return files;
-}
-
-function seenPath(omcRoot, sessionId) {
-  return join(omcRoot, 'state', 'sessions', sessionId, 'work-context-seen.json');
 }
 
 function readSeen(path) {
@@ -148,20 +145,29 @@ function readSeen(path) {
  * context last changed. The session file records the last confident result: knowledge, or other for a dev reading with
  * high or medium confidence. A dev reading in between therefore gives the note again. A low-confidence reading leaves
  * the record as it is, so an unclear prompt between two knowledge prompts does not repeat the note.
- * Without a valid session id nothing is recorded, and the note is given on every due prompt.
+ * The session record is resolved through the canonical session path helper with the custom file name
+ * work-context-seen.json, so reads use its effective read path and writes its session-scoped write path. Without a valid
+ * session id nothing is recorded, and the note is given on every due prompt.
  */
-export function workContextNoteFor(omcRoot, sessionId, result) {
+export async function workContextNoteFor(directory, sessionId, result) {
   const due = result.context === 'knowledge' && result.confidence !== 'low';
   const note = `${KNOWLEDGE_WORK_NOTE}\n\n`;
   if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return due ? note : '';
-  const path = seenPath(omcRoot, sessionId);
-  const previous = readSeen(path);
+  let paths;
+  try {
+    paths = await resolveSessionStatePathsForHook(directory, 'work-context', sessionId, {
+      fileName: 'work-context-seen.json',
+    });
+  } catch {
+    return due ? note : '';
+  }
+  const previous = readSeen(paths.readPath);
   let recorded = previous;
   if (due) recorded = 'knowledge';
   else if (result.context === 'dev' && result.confidence !== 'low') recorded = 'other';
   if (recorded !== previous) {
     try {
-      atomicWriteFileSync(path, `${JSON.stringify({ context: recorded })}\n`);
+      atomicWriteFileSync(paths.writePath, `${JSON.stringify({ context: recorded })}\n`);
     } catch {
       // The hook fails open: without a record the note can repeat, which is bounded by the block size.
     }

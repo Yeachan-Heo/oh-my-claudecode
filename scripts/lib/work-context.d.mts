@@ -66,15 +66,19 @@ export const KNOWLEDGE_WORK_NOTE: string;
 
 /**
  * Project file paths relative to the project root, with forward slashes. Breadth first, so root files come first; two
- * directory levels at most; at most `limit` files and 200 directories read. Dot directories and node_modules are skipped.
- * A directory that cannot be read contributes nothing.
+ * directory levels at most; at most `limit` files and 200 directories read and scheduled. Dot directories and node_modules
+ * are skipped. A directory that cannot be read contributes nothing.
  */
 export function scanProjectFiles(directory: string, limit?: number): string[];
 
 /**
  * The hook note with its trailing blank line, or '' when none is due: the result is knowledge with high or medium
  * confidence, and the session has not had the note since the context last changed. Records the last confident result
- * (knowledge, or other for a dev reading) in <omcRoot>/state/sessions/<sessionId>/work-context-seen.json when the session
- * id is valid. A low-confidence result leaves the record unchanged.
+ * (knowledge, or other for a dev reading) in the session state file work-context-seen.json, resolved through the
+ * canonical session path helper, when the session id is valid. A low-confidence result leaves the record unchanged.
  */
-export function workContextNoteFor(omcRoot: string, sessionId: string | undefined, result: WorkContextResult): string;
+export function workContextNoteFor(
+  directory: string,
+  sessionId: string | undefined,
+  result: WorkContextResult,
+): Promise<string>;

@@ -2512,7 +2512,7 @@ async function main() {
         files: () => scanProjectFiles(directory),
         state: readWorkContextMode(omcRoot),
       });
-      const workContextNote = workContextNoteFor(omcRoot, sessionId, workContext);
+      const workContextNote = await workContextNoteFor(directory, sessionId, workContext);
       if (workContextNote) taskSizeNotes.push(workContextNote);
     }
 
