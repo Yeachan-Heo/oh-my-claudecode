@@ -1,19 +1,21 @@
-import { lstatSync, realpathSync, statSync, type BigIntStats } from 'fs';
-import { dirname, resolve, sep } from 'path';
+import { lstatSync, readlinkSync, statSync, type BigIntStats } from 'fs';
+import { dirname, isAbsolute, resolve, sep } from 'path';
 
 /**
  * Identity attestation for a resolved worker CLI binary.
  *
  * Path checks in model-contract.ts only prove where a binary was found. This
- * module records what the file is (dev:ino, size, mtime) and who can change
- * the directories that hold it, then re-checks that identity before each
- * worker spawn. Gated by OMC_WORKER_BINARY_ATTEST=1.
+ * module records what the file is (dev:ino, size, mtime), which directories and
+ * links the launch path passes through, and who can change each of them, then
+ * re-checks that identity before each worker spawn. Gated by
+ * OMC_WORKER_BINARY_ATTEST=1.
  */
 
 export type BinaryAttestationRefusal =
   | 'owner_untrusted'
   | 'file_writable_by_others'
-  | 'ancestor_writable';
+  | 'ancestor_writable'
+  | 'symlink_limit';
 
 export type BinaryAttestationCode =
   | BinaryAttestationRefusal
@@ -76,49 +78,20 @@ export function isWritableAncestor(stat: Pick<BigIntStats, 'mode' | 'gid'>, uid:
   return (stat.mode & 0o020n) !== 0n && !isUserPrivateGroup(stat.gid, uid);
 }
 
-function ancestorsOf(file: string): string[] {
-  const dirs: string[] = [];
-  for (let dir = dirname(file); ; dir = dirname(dir)) {
-    dirs.unshift(dir);
-    if (dirname(dir) === dir) return dirs;
-  }
-}
+/** The kernel's own limit (Linux MAXSYMLINKS); a longer chain is refused instead of followed. */
+const SYMLINK_HOP_LIMIT = 40;
 
 /**
- * Every directory from the root down to `file`'s parent, by the path as written. `lstatSync` of these reports a
- * symlink instead of following it, so the directory that holds a link stays visible.
+ * Resolve `launchPath` one component at a time and check everything the resolution passes through. A real directory
+ * must be owned by root or the current user, and unless it is sticky it must not be writable by others, nor by its
+ * group unless that group is the user's private group (see isUserPrivateGroup). A symlink must be owned by root or the
+ * current user: its owner can replace it even in a sticky directory. Each directory and link is recorded in the chain,
+ * so verification sees a replaced one. A chain longer than SYMLINK_HOP_LIMIT is refused.
  */
-function writtenAncestorsOf(file: string): string[] {
-  const parts = resolve(file).split(sep);
-  const dirs: string[] = [];
-  for (let end = 1; end < parts.length; end += 1) {
-    dirs.push(parts.slice(0, end).join(sep) || sep);
-  }
-  return dirs;
-}
-
-/**
- * Attest the binary at `binaryPath`. The target is `realpathSync` of the path
- * (a symlink to an npm package is allowed). The binary itself must not be
- * writable by group or others. Every directory from the root down to the
- * target's parent must be a real directory owned by root or the current user.
- * Unless it has the sticky bit, such a directory must not be writable by others,
- * and must not be writable by its group unless that group is the user's private
- * group (see isUserPrivateGroup). The chain also covers every directory of the
- * path as written, so the directory that holds a link of that path is checked
- * too: a writer of that directory could retarget the link after the check and
- * the spawn would start an unchecked executable. Throws
- * BinaryAttestationRefusedError with the refusal code.
- */
-export function attestBinary(binaryPath: string): WorkerBinaryAttestation {
-  if (process.platform === 'win32') return { status: 'skipped_platform' };
-
-  const launchPath = resolve(binaryPath);
-  const realpath = realpathSync(launchPath);
-  const file = statSync(realpath, { bigint: true });
-  assertTrustedOwner(file.uid);
-  if ((file.mode & 0o022n) !== 0n) refuse('file_writable_by_others');
-
+function resolveAttestedPath(launchPath: string): {
+  realpath: string;
+  chain: BinaryAttestationChainEntry[];
+} {
   const chain: BinaryAttestationChainEntry[] = [];
   const recorded = new Set<string>();
   const record = (path: string, stat: BigIntStats): void => {
@@ -126,25 +99,55 @@ export function attestBinary(binaryPath: string): WorkerBinaryAttestation {
     recorded.add(path);
     chain.push({ path, dev: stat.dev.toString(), ino: stat.ino.toString() });
   };
+  const uid = process.getuid?.();
+  const absolute = isAbsolute(launchPath) ? launchPath : resolve(launchPath);
+  const queue = absolute.split(sep).filter((part) => part !== '' && part !== '.');
+  let current: string = sep;
+  let hops = 0;
 
-  // The path as written, up to the link that names the target. A link is allowed, but the directory that holds it
-  // must be one that only the user or root can write, because writing it replaces the link.
-  for (const dir of writtenAncestorsOf(launchPath)) {
-    const stat = lstatSync(dir, { bigint: true });
-    if (!stat.isSymbolicLink()) {
-      assertTrustedOwner(stat.uid);
-      if (isWritableAncestor(stat, process.getuid?.())) refuse('ancestor_writable');
+  while (queue.length > 0) {
+    const part = queue.shift()!;
+    if (part === '..') {
+      current = dirname(current);
+      continue;
     }
-    record(dir, stat);
+    const next = current === sep ? `${sep}${part}` : `${current}${sep}${part}`;
+    const stat = lstatSync(next, { bigint: true });
+    if (stat.isSymbolicLink()) {
+      assertTrustedOwner(stat.uid);
+      record(next, stat);
+      hops += 1;
+      if (hops > SYMLINK_HOP_LIMIT) refuse('symlink_limit');
+      const target = readlinkSync(next);
+      if (isAbsolute(target)) current = sep;
+      queue.unshift(...target.split(sep).filter((segment) => segment !== '' && segment !== '.'));
+      continue;
+    }
+    // The last component is the binary itself: its own identity is checked by the caller.
+    if (queue.length > 0) {
+      assertTrustedOwner(stat.uid);
+      if (isWritableAncestor(stat, uid)) refuse('ancestor_writable');
+      record(next, stat);
+    }
+    current = next;
   }
 
-  // The target, reached through every link of the path: these are real directories.
-  for (const dir of ancestorsOf(realpath)) {
-    const stat = lstatSync(dir, { bigint: true });
-    assertTrustedOwner(stat.uid);
-    if (isWritableAncestor(stat, process.getuid?.())) refuse('ancestor_writable');
-    record(dir, stat);
-  }
+  return { realpath: current, chain };
+}
+
+/**
+ * Attest the binary at `binaryPath`. A symlink to an npm package is allowed. The binary itself must not be writable by
+ * group or others, and every directory and symlink of the launch path must pass the checks of resolveAttestedPath: a
+ * writer of a directory that holds a link, or a foreign owner of the link, could retarget it after the check and the
+ * spawn would start an unchecked executable. Throws BinaryAttestationRefusedError with the refusal code.
+ */
+export function attestBinary(binaryPath: string): WorkerBinaryAttestation {
+  if (process.platform === 'win32') return { status: 'skipped_platform' };
+
+  const { realpath, chain } = resolveAttestedPath(binaryPath);
+  const file = statSync(realpath, { bigint: true });
+  assertTrustedOwner(file.uid);
+  if ((file.mode & 0o022n) !== 0n) refuse('file_writable_by_others');
 
   return {
     status: 'attested',

@@ -19,7 +19,7 @@ const ownUid = process.getuid?.();
 // A group the user belongs to that is not the user's private group, when there is one.
 const canChownToSharedGroup = (process.getgroups?.() ?? []).find((gid) => gid !== ownUid);
 
-function fixture(): { dir: string; binary: string } {
+function fixture(): { root: string; dir: string; binary: string } {
   const root = mkdtempSync(join(tmpdir(), 'omc-binary-attest-'));
   roots.push(root);
   const dir = join(root, 'bin');
@@ -29,7 +29,7 @@ function fixture(): { dir: string; binary: string } {
   chmodSync(binary, 0o755);
   chmodSync(dir, 0o755);
   chmodSync(root, 0o755);
-  return { dir, binary };
+  return { root, dir, binary };
 }
 
 function refusalCode(run: () => unknown): string | undefined {
@@ -88,6 +88,22 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     if (attestation.status !== 'attested') return;
     expect(attestation.chain.some((entry) => entry.path === openDir)).toBe(true);
     expect(verifyAttestation(attestation)).toBeUndefined();
+  });
+
+  it('refuses a directory reached at an intermediate link that another user can write', () => {
+    const { root, binary } = fixture();
+    const shared = mkdtempSync(join(tmpdir(), 'omc-binary-attest-shared-'));
+    roots.push(shared);
+    const hop = join(shared, 'hop');
+    symlinkSync(binary, hop);
+    const linkDir = join(root, 'links');
+    mkdirSync(linkDir);
+    chmodSync(linkDir, 0o755);
+    const link = join(linkDir, 'codex');
+    // link -> shared/hop -> binary: `shared` is neither the written path's parent nor the target's ancestor.
+    symlinkSync(hop, link);
+    chmodSync(shared, 0o777);
+    expect(refusalCode(() => attestBinary(link))).toBe('ancestor_writable');
   });
 
   it('reports binary_replaced when only an ancestor directory is replaced', () => {

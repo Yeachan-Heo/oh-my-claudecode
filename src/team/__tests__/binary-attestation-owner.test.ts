@@ -83,6 +83,19 @@ describe.skipIf(process.platform === 'win32')('attestBinary owner refusals', () 
     expect(refusalCode(() => attestBinary(link))).toBe('owner_untrusted');
   });
 
+  it('refuses a link owned by another user even in a sticky directory', () => {
+    const { binary } = fixture();
+    const stickyDir = mkdtempSync(join(tmpdir(), 'omc-binary-attest-sticky-owner-'));
+    roots.push(stickyDir);
+    chmodSync(stickyDir, 0o1777);
+    const link = join(stickyDir, 'codex');
+    symlinkSync(binary, link);
+    // The sticky bit keeps other users from removing the entry, but its owner can still replace it.
+    ownerOverride.path = link;
+    ownerOverride.uid = otherUid;
+    expect(refusalCode(() => attestBinary(link))).toBe('owner_untrusted');
+  });
+
   it('attests the same fixture when no owner is overridden', () => {
     const { binary } = fixture();
     const attestation = attestBinary(binary);
