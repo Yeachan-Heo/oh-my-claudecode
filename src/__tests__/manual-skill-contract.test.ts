@@ -1,4 +1,3 @@
-
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -17,6 +16,7 @@ export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
   { name: 'data-analysis', maxBytes: 4500 },
   { name: 'eval-integrity', maxBytes: 5000 },
   { name: 'goal-draft', maxBytes: 9500 },
+  { name: 'manager', maxBytes: 8192 },
   { name: 'moonshot', maxBytes: 3000 },
   { name: 'one-three-one', maxBytes: 3000 },
   { name: 'pr-program', maxBytes: 8192 },
