@@ -7,6 +7,7 @@ import type {
   WebhookNotificationConfig,
   NotificationPayload,
   NotificationConfig,
+  NotificationPlatform,
 } from "../types.js";
 
 // Mock https.request for Telegram tests
@@ -1320,6 +1321,32 @@ describe("dispatchNotifications", () => {
     // The finally block should call clearTimeout
     expect(clearTimeoutSpy).toHaveBeenCalled();
     clearTimeoutSpy.mockRestore();
+  });
+
+  it("sends only to the platforms in activePlatforms when it is given", async () => {
+    const config: NotificationConfig = {
+      enabled: true,
+      slack: {
+        enabled: true,
+        webhookUrl: "https://hooks.slack.com/services/T00/B00/xxx",
+      },
+      discord: {
+        enabled: true,
+        webhookUrl: "https://discord.com/api/webhooks/123/abc",
+      },
+    };
+    const result = await dispatchNotifications(
+      config,
+      "session-end",
+      basePayload,
+      undefined,
+      new Set<NotificationPlatform>(["slack"]),
+    );
+    expect(result.results.map((r) => r.platform)).toEqual(["slack"]);
+    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(fetch).mock.calls[0][0]).toBe(
+      "https://hooks.slack.com/services/T00/B00/xxx",
+    );
   });
 });
 
