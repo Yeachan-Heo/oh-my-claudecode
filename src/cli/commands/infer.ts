@@ -529,8 +529,12 @@ function imageStatus(): { available: boolean; provider: string | null; error?: s
   }
 }
 
+/** The speech providers `tts providers` lists: the chain's providers, plus the local voice engine, which the chain does not name. */
+const SPEECH_PROVIDERS = [...TTS_PROVIDERS, 'local'] as const;
+type SpeechProvider = (typeof SPEECH_PROVIDERS)[number];
+
 /** True when the speech candidate can be called: its settings are present, or the local engine exists. */
-function speechReady(name: TtsProviderName): boolean {
+function speechReady(name: SpeechProvider): boolean {
   if (name === 'local') return !describeEngine().startsWith('none');
   try {
     if (name === 'openai') openAiSpeechConfig();
@@ -548,7 +552,7 @@ function speechCandidates(): TtsProviderName[] {
 function ttsStatus(): { available: boolean; providers: Array<{ name: string; inChain: boolean; ready: boolean }>; error?: string } {
   try {
     const chain = ttsChain();
-    const providers = TTS_PROVIDERS.map((name) => ({ name, inChain: chain.includes(name), ready: speechReady(name) }));
+    const providers = SPEECH_PROVIDERS.map((name) => ({ name, inChain: (chain as readonly string[]).includes(name), ready: speechReady(name) }));
     return { available: speechCandidates().length > 0, providers };
   } catch (error) {
     return { available: false, providers: [], error: messageOf(error) };
