@@ -24,10 +24,16 @@ export const REVIEW_CONFIDENCES = ['HIGH', 'LOW'] as const;
 export const REVIEW_OUTCOMES = ['fixed', 'skipped', 'no_change_needed'] as const;
 export const REVIEW_SOURCES = ['review', 'build', 'test', 'probe', 'lint'] as const;
 export const REVIEW_LEVELS = ['low', 'medium', 'high'] as const;
+/** The direction axis: certifies-falsely reports a success that is not true; fails-closed refuses or stops where it should go on. */
+export const REVIEW_DIRECTIONS = ['certifies-falsely', 'fails-closed'] as const;
+/** The baseline axis: regression breaks behavior that worked before; new-surface adds behavior that had no prior version. */
+export const REVIEW_BASELINES = ['regression', 'new-surface'] as const;
 
 export type ReviewSeverity = (typeof REVIEW_SEVERITIES)[number];
 export type ReviewConfidence = (typeof REVIEW_CONFIDENCES)[number];
 export type ReviewOutcome = (typeof REVIEW_OUTCOMES)[number];
+export type ReviewDirection = (typeof REVIEW_DIRECTIONS)[number];
+export type ReviewBaseline = (typeof REVIEW_BASELINES)[number];
 
 const findingSchema = z.object({
   id: z.string().max(64).optional(),
@@ -36,6 +42,8 @@ const findingSchema = z.object({
     .enum(REVIEW_CONFIDENCES)
     .optional()
     .describe('Required for CRITICAL and HIGH. HIGH: verified; LOW: needs confirmation.'),
+  direction: z.enum(REVIEW_DIRECTIONS).optional().describe('Optional axis for CRITICAL and HIGH, only when the evidence settles it.'),
+  baseline: z.enum(REVIEW_BASELINES).optional().describe('Optional axis for CRITICAL and HIGH, only when the evidence settles it.'),
   source: z.enum(REVIEW_SOURCES).optional(),
   file: z.string().max(4096).describe('Repo-relative path of the finding.'),
   line: z.number().int().min(1).optional(),
@@ -62,6 +70,8 @@ export interface StoredFinding {
   id?: string;
   severity: ReviewSeverity;
   confidence?: ReviewConfidence;
+  direction?: ReviewDirection;
+  baseline?: ReviewBaseline;
   source?: (typeof REVIEW_SOURCES)[number];
   file: string;
   line?: number;
@@ -91,6 +101,8 @@ const storedFindingSchema = z.object({
   id: z.string().optional(),
   severity: z.enum(REVIEW_SEVERITIES),
   confidence: z.enum(REVIEW_CONFIDENCES).optional(),
+  direction: z.enum(REVIEW_DIRECTIONS).optional(),
+  baseline: z.enum(REVIEW_BASELINES).optional(),
   source: z.enum(REVIEW_SOURCES).optional(),
   file: z.string(),
   line: z.number().int().optional(),
@@ -214,6 +226,8 @@ function storeFinding(finding: FindingInput): StoredFinding {
     ...(id ? { id } : {}),
     severity: finding.severity,
     ...(finding.confidence ? { confidence: finding.confidence } : {}),
+    ...(finding.direction ? { direction: finding.direction } : {}),
+    ...(finding.baseline ? { baseline: finding.baseline } : {}),
     ...(finding.source ? { source: finding.source } : {}),
     file: finding.file.trim(),
     ...(finding.line !== undefined ? { line: finding.line } : {}),
@@ -228,12 +242,16 @@ function storeFinding(finding: FindingInput): StoredFinding {
 
 const isSevere = (finding: StoredFinding): boolean => finding.severity === 'CRITICAL' || finding.severity === 'HIGH';
 
+/** A CRITICAL or HIGH finding at HIGH confidence that is not fixed: it gates the verdict. */
+export const isBlockingFinding = (finding: StoredFinding): boolean =>
+  isSevere(finding) && finding.confidence === 'HIGH' && finding.outcome !== 'fixed';
+
 /**
- * The verdict of a review. REQUEST CHANGES: a CRITICAL or HIGH finding at HIGH confidence that is not fixed. COMMENT: no such
- * finding, but at least one MEDIUM or LOW finding. APPROVE: neither. A CRITICAL or HIGH finding at LOW confidence does not gate.
+ * The verdict of a review. REQUEST CHANGES: a blocking finding. COMMENT: no blocking finding, but at least one MEDIUM or LOW
+ * finding. APPROVE: neither. A CRITICAL or HIGH finding at LOW confidence does not gate.
  */
 export function reviewVerdict(findings: readonly StoredFinding[]): ReviewVerdict {
-  if (findings.some((f) => isSevere(f) && f.confidence === 'HIGH' && f.outcome !== 'fixed')) return 'REQUEST CHANGES';
+  if (findings.some(isBlockingFinding)) return 'REQUEST CHANGES';
   if (findings.some((f) => f.severity === 'MEDIUM' || f.severity === 'LOW')) return 'COMMENT';
   return 'APPROVE';
 }
