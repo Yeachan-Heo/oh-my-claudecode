@@ -1,7 +1,7 @@
 // Authority-surface precheck for a pull request from outside the maintainers. Pure assessment; the gh reads are in runPrSafetyPrecheck.
 // Ported from qwen-code .github/scripts/pr-safety-precheck.mjs (Apache-2.0): assessPullRequestSafety, the secret, environment-dump,
 // cloud-metadata and prompt-injection patterns, and the git diff path reading. Changed for OMC: the protected paths are the OMC
-// authority surface (.github, .claude, .omc, hooks, scripts, skills, agents, templates, and the context and manifest file names at any
+// authority surface (.github, .claude, .claude-plugin, .husky, .omc, hooks, scripts, skills, agents, templates, and the context and manifest file names at any
 // depth), and the qwen release-text exceptions and the qwen bot command are left out. The codes are signals for a person, not proof of safety.
 
 import { spawn } from 'node:child_process';
@@ -32,6 +32,8 @@ const SENSITIVE_DIFF_PATTERNS = [
 const PROTECTED_DIR_PREFIXES = [
   '.github/',
   '.claude/',
+  '.claude-plugin/',
+  '.husky/',
   '.omc/',
   'hooks/',
   'scripts/',
