@@ -24,10 +24,16 @@ export function resolveAssetsTarget(env: NodeJS.ProcessEnv = process.env): Asset
 
 const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
 
-/** Terminal output as a collapsed block of plain text. */
+const SAFE_PNG_NAME = /^[A-Za-z0-9._-]+\.png$/;
+const SUMMARY_ESCAPES: Record<string, string> = { '<': '&lt;', '>': '&gt;', '&': '&amp;', '@': '&#64;' };
+
+/** Terminal output as a collapsed block of plain text. The fence is longer than any backtick run in the output. */
 export function renderTerminalDetails(name: string, output: string): string {
   const text = output.replace(ANSI, '').replace(/\n+$/, '');
-  return `<details>\n<summary>${name}</summary>\n\n\`\`\`text\n${text}\n\`\`\`\n</details>\n`;
+  const longestRun = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = '`'.repeat(Math.max(3, longestRun + 1));
+  const summary = name.replace(/[<>&@]/g, (char) => SUMMARY_ESCAPES[char]);
+  return `<details>\n<summary>${summary}</summary>\n\n${fence}text\n${text}\n${fence}\n</details>\n`;
 }
 
 function pngFiles(roundDir: string): string[] {
@@ -50,9 +56,13 @@ function uploadPng(roundDir: string, pr: number, name: string, target: AssetsTar
 
 /** Markdown for the round's PNG evidence: linked images with a target, file names without one. */
 export function renderEvidence(options: { roundDir: string; pr: number; target: AssetsTarget | undefined }): string {
-  const names = pngFiles(options.roundDir);
-  if (names.length === 0) return '';
-  if (!options.target) return `Evidence files (not uploaded, no assets repository): ${names.join(', ')}\n`;
+  const found = pngFiles(options.roundDir);
+  // The name reaches the markdown and the upload path, so a name outside the safe set is left out, and the count says so.
+  const names = found.filter((name) => SAFE_PNG_NAME.test(name));
+  const skipped = found.length - names.length;
+  const note = skipped > 0 ? `${skipped} evidence file(s) skipped: name outside [A-Za-z0-9._-]\n` : '';
+  if (names.length === 0) return note;
+  if (!options.target) return `Evidence files (not uploaded, no assets repository): ${names.join(', ')}\n${note}`;
   const lines = names.map((name) => `![${name}](${uploadPng(options.roundDir, options.pr, name, options.target as AssetsTarget)})`);
-  return `${lines.join('\n')}\n`;
+  return `${lines.join('\n')}\n${note}`;
 }

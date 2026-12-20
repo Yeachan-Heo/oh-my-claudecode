@@ -14,6 +14,11 @@ import { runGh } from './gh.js';
 
 export const WATCH_INTERVAL_MS = 120_000;
 export const OWNER_EXIT_CODE = 3;
+/** Consecutive failed polls (gh errors) the gate tolerates before it exits with WATCH_FAILED_EXIT_CODE. */
+export const WATCH_MAX_FAILURES = 5;
+export const WATCH_FAILED_EXIT_CODE = 4;
+/** Time a state update waits for a lock held by another process before it fails. */
+const STATE_LOCK_TIMEOUT_MS = 2000;
 
 export interface WatchState {
   pr: number;
@@ -75,7 +80,7 @@ function updateWatchState(stateDir: string, pr: number, change: (state: WatchSta
     const next = assertWatchState(change(current), pr);
     atomicWriteJsonSync(path, next);
     return next;
-  });
+  }, { timeoutMs: STATE_LOCK_TIMEOUT_MS });
 }
 
 /** The state for a PR, created on first use. */
@@ -143,6 +148,8 @@ export function fetchPrFacts(pr: number, repo: string): PrFacts {
 /**
  * The gate loop. Holds the owner lock for its lifetime; a second gate for the same PR gets null from
  * acquireFileLockSync and the caller exits with OWNER_EXIT_CODE. `once` polls a single time (for tests and the skill).
+ * A failed poll is reported on stderr and the loop goes on; WATCH_MAX_FAILURES in a row, or a failed `once` poll, exit
+ * with WATCH_FAILED_EXIT_CODE.
  */
 export async function runWatchGate(options: {
   stateDir: string;
@@ -157,11 +164,20 @@ export async function runWatchGate(options: {
   const owner: FileLockHandle | null = acquireFileLockSync(join(options.stateDir, `${options.pr}.owner.json`));
   if (!owner) return OWNER_EXIT_CODE;
   const readFacts = options.readFacts ?? fetchPrFacts;
+  let failures = 0;
   try {
     for (;;) {
-      const line = pollWatchGate(options.stateDir, options.pr, readFacts(options.pr, options.repo));
-      if (line) options.print(line);
-      if (options.once || line?.startsWith('stop ')) return 0;
+      try {
+        const line = pollWatchGate(options.stateDir, options.pr, readFacts(options.pr, options.repo));
+        failures = 0;
+        if (line) options.print(line);
+        if (options.once || line?.startsWith('stop ')) return 0;
+      } catch (error) {
+        failures += 1;
+        const message = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`watch poll failed (${failures} of ${WATCH_MAX_FAILURES}): ${message}\n`);
+        if (options.once || failures >= WATCH_MAX_FAILURES) return WATCH_FAILED_EXIT_CODE;
+      }
       await new Promise((resolve) => setTimeout(resolve, options.intervalMs ?? WATCH_INTERVAL_MS));
     }
   } finally {

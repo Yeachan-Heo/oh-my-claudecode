@@ -61,6 +61,8 @@ export interface PrepareContext {
   headSha: string;
   baseSha: string;
   registrationNonce: string;
+  /** Non-merge commits of base..head, listed before any PR code runs; null when git cannot list them. */
+  productionCommits: string[] | null;
   executionApproval: Approval;
 }
 
@@ -126,6 +128,16 @@ function cloneRound(cacheDir: string, clone: string, pr: number, head: string): 
   git(['-C', clone, 'checkout', '-q', '--detach', head]);
 }
 
+/** Lists base..head of the fresh clone now, so the checker never reads the clone once the PR code can write to it. */
+function productionCommits(clone: string, baseSha: string, headSha: string): string[] | null {
+  try {
+    return git(['--no-replace-objects', '-C', clone, 'log', '--no-merges', '--format=%H', `${baseSha}..${headSha}`])
+      .split('\n').filter(Boolean).sort();
+  } catch {
+    return null;
+  }
+}
+
 /** Ids of every issue comment on the PR, in API order. */
 export function commentIds(repo: string, pr: number): number[] {
   return runGh(['api', `repos/${repo}/issues/${pr}/comments`, '--paginate', '--jq', '.[].id'])
@@ -169,7 +181,8 @@ export function prepareRound(options: PrepareOptions): PrepareResult {
   mkdirSync(roundDir, { recursive: true });
   mkdirSync(options.cacheRoot, { recursive: true });
   ensureCache(cloneUrl, cacheDir, options.pr);
-  cloneRound(cacheDir, join(roundDir, 'clone'), options.pr, pr.headRefOid);
+  const clone = join(roundDir, 'clone');
+  cloneRound(cacheDir, clone, options.pr, pr.headRefOid);
   writeFileSync(join(roundDir, 'comments-before.json'), `${JSON.stringify({ ids: commentIds(repo, options.pr) })}\n`);
   const context: PrepareContext = {
     schema: 1,
@@ -180,6 +193,7 @@ export function prepareRound(options: PrepareOptions): PrepareResult {
     headSha: pr.headRefOid,
     baseSha: pr.baseRefOid,
     registrationNonce: state?.registrationNonce ?? 'none',
+    productionCommits: productionCommits(clone, pr.baseRefOid, pr.headRefOid),
     executionApproval: approval,
   };
   const contextText = `${JSON.stringify(context, null, 2)}\n`;

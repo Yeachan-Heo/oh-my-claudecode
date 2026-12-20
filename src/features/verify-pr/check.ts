@@ -13,7 +13,6 @@
  * - a per-commit coverage claim lists exactly the non-merge commits of base..head.
  */
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -168,16 +167,12 @@ function checkCommitCoverage(roundDir: string, context: Record<string, unknown>,
   if (!existsSync(path)) return;
   const mutations = readJson(path) as { coverageClaim?: string; productionCommits?: unknown; rows?: Array<{ commit?: string }> };
   if (mutations.coverageClaim !== 'per-commit') return;
-  const clone = join(roundDir, 'clone');
-  if (!existsSync(clone)) {
-    errors.push('per-commit coverage needs the round clone');
+  // The list is the one prepare took before any PR code ran. The round clone is PR-writable and is never read here.
+  if (!Array.isArray(context.productionCommits)) {
+    errors.push('per-commit coverage needs the commit list that prepare recorded in the context');
     return;
   }
-  const expected = execFileSync(
-    'git',
-    ['-C', clone, 'log', '--no-merges', '--format=%H', `${String(context.baseSha)}..${String(context.headSha)}`],
-    { encoding: 'utf8' },
-  ).split('\n').filter(Boolean).sort();
+  const expected = [...(context.productionCommits as string[])].sort();
   const claimed = Array.isArray(mutations.productionCommits) ? [...mutations.productionCommits].sort() : undefined;
   if (!claimed || canonical(claimed) !== canonical(expected)) {
     errors.push('productionCommits does not match git log --no-merges base..head');
