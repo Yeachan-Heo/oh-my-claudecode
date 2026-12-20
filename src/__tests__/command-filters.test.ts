@@ -168,6 +168,27 @@ describe('git status keeps staged and unstaged changes apart', () => {
     expect(out).toContain('unstaged modified (1):\nunstaged/: c.ts');
   });
 
+  it('gives every unmerged code its own label, and the long Unmerged paths block too', () => {
+    const short = ['UU src/c.ts', 'AA src/d.ts', 'DD src/e.ts', 'AU src/f.ts', 'UD src/g.ts', 'UA src/h.ts', 'DU src/i.ts', '!! build/', ''].join('\n');
+    const shortOut = filterFor('git status --short').apply(short);
+
+    expect(shortOut).toContain('unmerged (7):');
+    expect(shortOut).toContain('!! (1):');
+    expect(shortOut).not.toContain('staged');
+    expect(shortOut).not.toContain('unstaged');
+
+    const long = [
+      'On branch main',
+      'You have unmerged paths.',
+      '',
+      'Unmerged paths:',
+      '  (use "git add <file>..." to mark resolution)',
+      '\tboth modified:   src/c.ts',
+      '',
+    ].join('\n');
+    expect(filterFor('git status').apply(long)).toContain('unmerged (1):\nsrc/: c.ts');
+  });
+
   it('keeps both halves of a short-format code (AM, MM) and the untracked label', () => {
     const text = [' M unstaged/a.ts', 'M  staged/b.ts', 'AM both/c.ts', 'MM both/d.ts', '?? new/e.ts', ''].join('\n');
     const out = filterFor('git status --short').apply(text);
@@ -276,6 +297,38 @@ describe('git log keeps the diff, the stat and the names that were asked for', (
     expect(out).toContain(' 1 file changed');
   });
 
+  it('cuts the message of a second commit that follows a patch', () => {
+    const second = [
+      'commit 2222222222222222222222222222222222222222',
+      'Author: Bob Example <bob@example.com>',
+      'Date:   Fri Dec 18 09:00:00 2026 +0100',
+      '',
+      '    chore: second change',
+      '',
+      '    Second body line.',
+      '',
+    ];
+    const text = [
+      ...header,
+      'diff --git a/src/a.ts b/src/a.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1 +1 @@',
+      '-old value',
+      '+new value',
+      '',
+      ...second,
+    ].join('\n');
+    const out = filterFor('git log -p -2').apply(text);
+
+    expect(out).toContain('1111111 Ada Example: fix: keep the value');
+    expect(out).toContain('+new value');
+    expect(out).toContain('2222222 Bob Example: chore: second change');
+    expect(out).not.toContain('Author: Bob');
+    expect(out).not.toContain('Second body line.');
+  });
+
   it('keeps the file names of git log --name-only', () => {
     const text = [...header, 'src/a.ts', 'src/b.ts', ''].join('\n');
     expect(filterFor('git log --name-only -1').apply(text)).toContain('src/a.ts\nsrc/b.ts');
@@ -323,7 +376,53 @@ describe('cargo test with 400 lines and 2 failures', () => {
   });
 });
 
+describe('git show of two commits keeps each message', () => {
+  it('does not treat the second commit message as context of the first diff', () => {
+    const text = [
+      'commit 1111111111111111111111111111111111111111',
+      'Author: Ada Example <ada@example.com>',
+      'Date:   Thu Dec 17 18:02:11 2026 +0100',
+      '',
+      '    first message',
+      '',
+      'diff --git a/src/a.ts b/src/a.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,3 +1,3 @@',
+      ' keep one',
+      '-old value',
+      '+new value',
+      ' keep two',
+      'commit 2222222222222222222222222222222222222222',
+      'Author: Bob Example <bob@example.com>',
+      'Date:   Fri Dec 18 09:00:00 2026 +0100',
+      '',
+      '    second message',
+      '',
+      '    second body line',
+      '',
+    ].join('\n');
+    const out = filterFor('git show abc1234 def5678').apply(text);
+
+    expect(out).toContain('    second message');
+    expect(out).toContain('    second body line');
+    expect(out).not.toContain('context lines omitted');
+  });
+});
+
 describe('runCommandFilter: the runtime gate', () => {
+  it('returns null when a filter leaves nothing, so the model still sees the raw output', () => {
+    const passing = `${Array.from({ length: 60 }, (_, i) => `ok      example.com/pkg${i}    0.0${i % 10}s`).join('\n')}\n`;
+    expect(runCommandFilter('go test ./...', passing)).toBeNull();
+  });
+
+  it('does not filter a result over 4 MiB', () => {
+    const big = `${'ok  \tpkg\t0.1s\n'.repeat(350000)}FAIL\tpkg\n`;
+    expect(bytes(big)).toBeGreaterThan(4 * 1024 * 1024);
+    expect(runCommandFilter('go test ./...', big)).toBeNull();
+  });
+
   it('returns null when the command has no filter', () => {
     expect(runCommandFilter('cat notes.txt', 'x'.repeat(5000))).toBeNull();
   });

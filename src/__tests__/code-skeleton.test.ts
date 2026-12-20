@@ -92,11 +92,52 @@ describe('code skeleton of a large source file (OMC_READ_SKELETON)', () => {
     expect(skeleton.startsWith('# skeleton of run.py; line numbers in markers refer to the original\n')).toBe(true);
     expect(skeleton).toContain('@decorator');
     expect(skeleton).toContain('def run(a, b):');
-    expect(skeleton).toContain('    ...  # lines 5-11');
+    expect(skeleton).toContain('    ...  # lines 5-11; Read offset=5 limit=7');
     expect(skeleton).toContain('class Box:');
     expect(skeleton).toContain('    def size(self):');
     expect(skeleton).toContain('        ...  # lines 15-21');
     expect(errorCount('Python', skeleton)).toBe(0);
+  });
+
+  it('leaves the second of two callback bodies on one line in full, and never repeats that line', () => {
+    const steps = (n: number) =>
+      Array.from({ length: 6 }, (_, i) => `      results.push(transform(item${i}, options${n}, { strict: true, label: 'step ${n}.${i}' }));`);
+    const original = [
+      'const pending = Promise.resolve(1)',
+      '  .then((v) => {',
+      ...steps(1),
+      '  }).catch((e) => {',
+      ...steps(2),
+      '  });',
+      '',
+    ].join('\n');
+
+    const skeleton: string = codeSkeleton('/work/shared.ts', original, 'shared.ts');
+    expect(skeleton).not.toBeNull();
+    expect(skeleton.split('}).catch((e) => {')).toHaveLength(2);
+    expect(skeleton).toContain("      results.push(transform(item5, options2, { strict: true, label: 'step 2.5' }));");
+  });
+
+  it('returns null when the markers do not shorten the file', () => {
+    const flat = Array.from(
+      { length: 30 },
+      (_, i) =>
+        `export function fn${i}(a: number, b: number, c: string, d: string, e: string, f: string): Promise<number> {\n` +
+        '  x();\n  x();\n  x();\n  x();\n  return 1;\n}\n',
+    ).join('');
+    expect(codeSkeleton('/work/flat.ts', flat, 'flat.ts')).toBeNull();
+  });
+
+  it('skips a source over 1,000,000 characters', () => {
+    const huge = tsSource(400, 72);
+    expect(huge.length).toBeGreaterThan(1_000_000);
+    expect(codeSkeleton('/work/huge.ts', huge, 'huge.ts')).toBeNull();
+  });
+
+  it('does not overflow the stack on a flat array of 200,000 elements', () => {
+    const data = `const data = [${Array.from({ length: 200_000 }, () => '0').join(',')}];\n`;
+    const source = `${data}function run(a: number) {\n  a += 1;\n  a += 2;\n  a += 3;\n  a += 4;\n  a += 5;\n  return a;\n}\n`;
+    expect(() => codeSkeleton('/work/data.js', source, 'data.js')).not.toThrow();
   });
 
   it('returns null for a file without an elidable body and for an unsupported extension', () => {

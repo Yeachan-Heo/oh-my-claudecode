@@ -96,6 +96,19 @@ describe('omc compress stats', () => {
     expect(JSON.parse(result.out)).toMatchObject({ rows: 3, before: 85000, after: 29000, saved: 56000, pct: 65.9 });
   });
 
+  it('counts shadow rows apart and leaves them out of the saved totals', () => {
+    writeLog([
+      row({ before: 60000, after: 6000 }),
+      row({ before: 40000, after: 1000, shadow: true }),
+    ]);
+
+    const result = capture(() => compressStatsCommand({ json: true }, project, NOW));
+
+    expect(JSON.parse(result.out)).toMatchObject({ rows: 1, before: 60000, after: 6000, saved: 54000, shadow: 1 });
+    const text = capture(() => compressStatsCommand({}, project, NOW));
+    expect(text.out).toContain('shadow calls (not replaced, left out of the totals): 1');
+  });
+
   it('drops rows older than the retention when the log is next written', () => {
     writeLog([rowAgedDays(40, { before: 40000, after: 1000 }), row({ before: 6000, after: 1000 })]);
 
@@ -140,6 +153,36 @@ describe('omc compress stats', () => {
     expect(window.err).toContain('--since');
     expect(group.code).toBe(1);
     expect(group.err).toContain('--by');
+  });
+
+  it('takes the window edges 1d and 30d and rejects 0d, 31d, a bare number and an empty value', () => {
+    for (const since of ['1d', '30d']) {
+      expect(capture(() => compressStatsCommand({ since }, project, NOW)).code).toBe(0);
+    }
+    for (const since of ['0d', '31d', '7', 'd', '']) {
+      const result = capture(() => compressStatsCommand({ since }, project, NOW));
+      expect(result.code).toBe(1);
+      expect(result.err).toContain('--since');
+    }
+  });
+
+  it('skips a broken line and a row without numeric sizes, and counts the good rows only', () => {
+    mkdirSync(dirname(logPath()), { recursive: true });
+    writeFileSync(
+      logPath(),
+      [
+        JSON.stringify(row({ before: 6000, after: 1000 })),
+        '{"ts": "2026-12-18T09:00:00Z", "before": ',
+        JSON.stringify(row({ before: 'many', after: 1 })),
+        JSON.stringify(row({ before: 2000, after: 500 })),
+        '',
+      ].join('\n'),
+    );
+
+    const result = capture(() => compressStatsCommand({ json: true }, project, NOW));
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.out)).toMatchObject({ rows: 2, before: 8000, after: 1500, saved: 6500 });
   });
 
   it('reads a missing log as no calls and a zero percentage', () => {

@@ -12,7 +12,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { add, fetch, openStore, pruneFtsStores, search } from '../../scripts/lib/fts-store.mjs';
+import { add, closeStore, fetch, openStore as openStoreFile, pruneFtsStores, search } from '../../scripts/lib/fts-store.mjs';
+
+// Every store opened by a test is closed before its state root is removed (Windows keeps open files locked).
+type OpenOptions = Parameters<typeof openStoreFile>[1];
+const openedStores: Array<NonNullable<ReturnType<typeof openStoreFile>>> = [];
+const openStore = (name: string, options: OpenOptions) => {
+  const store = openStoreFile(name, options);
+  if (store) openedStores.push(store);
+  return store;
+};
 
 const MODULE_URL = pathToFileURL(fileURLToPath(new URL('../../scripts/lib/fts-store.mjs', import.meta.url))).href;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -27,7 +36,8 @@ const indexFile = (stateRoot: string, name: string) => join(stateRoot, 'state', 
 
 afterEach(() => {
   vi.useRealTimers();
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const store of openedStores.splice(0)) if (store.db.open) closeStore(store);
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 });
 
 const LOG_TEXT = [
@@ -157,6 +167,16 @@ describe('fts-store: output index', () => {
     expect(() => add(store!, { sourceKey: 'bad', kind: 'other:x', text: 'x' })).toThrow(TypeError);
   });
 
+  it('a single line longer than a chunk is split, and a term in its tail is still found', () => {
+    const stateRoot = makeStateRoot();
+    const store = openStore('output', { stateRoot, retentionDays: null })!;
+    const added = add(store, { sourceKey: 'minified', kind: 'doc:bundle', text: `${'longword '.repeat(10000)}needle-777` });
+    const hits = search(store, 'needle');
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.sha).toBe(added?.sha);
+    expect(hits[0]?.text.length).toBeLessThan(4096);
+  });
+
   it('a long text is split into chunks and a term in its last part is still found', () => {
     const stateRoot = makeStateRoot();
     const store = openStore('output', { stateRoot, retentionDays: null })!;
@@ -211,6 +231,16 @@ describe('fts-store: damaged index and concurrent writers', () => {
 });
 
 describe('fts-store: retention', () => {
+  it('a reopen without retentionDays keeps the stored retention', () => {
+    const stateRoot = makeStateRoot();
+    openStore('output', { stateRoot, retentionDays: 7 });
+    expect(openStore('output', { stateRoot })).not.toBeNull();
+
+    const db = new Database(indexFile(stateRoot, 'output'), { readonly: true });
+    expect(db.prepare("SELECT value FROM meta WHERE key = 'retention_days'").get()).toEqual({ value: '7' });
+    db.close();
+  });
+
   it('pruning drops the expired sources of a 7-day index and keeps those of an index without retention', () => {
     const stateRoot = makeStateRoot();
     const output = openStore('output', { stateRoot, retentionDays: 7 })!;
