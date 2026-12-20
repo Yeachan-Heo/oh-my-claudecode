@@ -38,10 +38,12 @@ function homeOf(home) {
 }
 
 // The absolute path a text names, or null when it names the home directory and there is none. A leading ~ means the home directory
-// when tilde is true (a Bash word that starts with an unquoted ~, and the path fields of the tools).
+// when tilde is true (a Bash word that starts with an unquoted ~, and the path fields of the tools). A relative text is null when the
+// working directory is not known (ctx.cwd null, after a cd to a place that cannot be read).
 function absolutePath(text, ctx, tilde) {
   if (tilde && (text === '~' || text.startsWith('~/'))) return ctx.home === null ? null : resolve(ctx.home, text.slice(2));
-  return isAbsolute(text) ? text : resolve(ctx.cwd, text);
+  if (isAbsolute(text)) return text;
+  return ctx.cwd === null ? null : resolve(ctx.cwd, text);
 }
 
 function refusalText(root, home) {
@@ -96,6 +98,12 @@ function bashOperand(word, src, ctx) {
   const first = word.parts[0];
   const tilde = first?.kind === 'lit' && first.text.startsWith('~');
   return absolutePath(wordValue(word, src), ctx, tilde);
+}
+
+// The path an operand item names: a literal text (the value of --search-path=DIR, env -C DIR) or a Bash word; null when unknown.
+function pathOf(item, src, ctx) {
+  if (item.literal) return absolutePath(item.text, ctx, false);
+  return item.word === undefined ? null : bashOperand(item.word, src, ctx);
 }
 
 // The simple commands of a token list, each as its word tokens. A redirection leaves out its target word, a here-document has none.
@@ -153,27 +161,71 @@ function patternOperands(args) {
 
 const recursiveGrep = (arg) =>
   arg.text === '--recursive' || arg.text === '--dereference-recursive' || (isShortCluster(arg.text) && /[rR]/.test(arg.text));
-const recursiveLs = (arg) => isShortCluster(arg.text) && arg.text.includes('R');
+const recursiveLs = (arg) => arg.text === '--recursive' || (isShortCluster(arg.text) && arg.text.includes('R'));
+
+// grep -d and --directories take a value: the word after them is neither the pattern nor a path. -d recurse (also as two words after
+// --directories, or --directories=recurse) makes the search recurse.
+const takesDirectories = (args, k) => k > 0 && (args[k - 1].text === '-d' || args[k - 1].text === '--directories');
+function grepOperands(args) {
+  const recursive = args.some(
+    (arg, k) => recursiveGrep(arg) || arg.text === '--directories=recurse' || (arg.text === 'recurse' && takesDirectories(args, k)),
+  );
+  return recursive ? patternOperands(args.filter((arg, k) => !takesDirectories(args, k))) : null;
+}
+
+// fd reads --search-path and --base-directory as the directories it searches, the value in the next word or after =. Those values are
+// neither the pattern nor a path, so a root that follows an option is not taken for the pattern.
+const FD_ROOT_OPTIONS = ['--search-path', '--base-directory'];
+function fdOperands(args) {
+  const roots = [];
+  const rest = [];
+  for (let k = 0; k < args.length; k += 1) {
+    const { text } = args[k];
+    const eq = text.indexOf('=');
+    if (eq > 0 && FD_ROOT_OPTIONS.includes(text.slice(0, eq))) {
+      roots.push({ text: text.slice(eq + 1), literal: true });
+    } else if (FD_ROOT_OPTIONS.includes(text)) {
+      roots.push(args[k + 1] ?? { word: undefined });
+      k += 1;
+    } else {
+      rest.push(args[k]);
+    }
+  }
+  return [...roots, ...positionals(rest).slice(1)];
+}
 
 // The operands each recursive search reads, from the arguments after its name ({ word, text } items); null when it does not recurse.
 // fd takes its pattern first, and the operands after it are the paths. tree and du always recurse.
 const SEARCHERS = {
   find: findOperands,
-  fd: (args) => positionals(args).slice(1),
-  fdfind: (args) => positionals(args).slice(1),
+  fd: fdOperands,
+  fdfind: fdOperands,
   rg: patternOperands,
   ag: patternOperands,
   ack: patternOperands,
-  grep: (args) => (args.some(recursiveGrep) ? patternOperands(args) : null),
+  grep: grepOperands,
   ls: (args) => (args.some(recursiveLs) ? positionals(args) : null),
   tree: positionals,
   du: positionals,
 };
 
+// The wrapper options that change the directory the wrapped command runs in.
+const CHDIR_OPTIONS = { env: ['-C', '--chdir'], sudo: ['-D', '--chdir'] };
+
+// The directory a directory option gives with its value after = (--chdir=DIR) or glued to a short option (-CDIR), or null.
+function gluedValue(chdir, text) {
+  if (text.startsWith('--')) {
+    const eq = text.indexOf('=');
+    return eq > 0 && chdir.includes(text.slice(0, eq)) ? { text: text.slice(eq + 1), literal: true } : null;
+  }
+  return text.length > 2 && chdir.includes(text.slice(0, 2)) ? { text: text.slice(2), literal: true } : null;
+}
+
 // The index of the word after the wrapper at values[at]: its options, the value of each option that takes one, and the operands
-// that the wrapper skips (timeout's duration).
-function wrapperEnd(values, at, spec) {
+// that the wrapper skips (timeout's duration). dir: the directory its chdir options give last (a path item), or null when none.
+function wrapperEnd(words, values, at, spec, chdir) {
   let i = at + 1;
+  let dir = null;
   while (i < values.length) {
     const text = values[i];
     if (text === '--') {
@@ -181,15 +233,20 @@ function wrapperEnd(values, at, spec) {
       break;
     }
     if (!isOption(text)) break;
+    const glued = gluedValue(chdir, text);
+    if (glued !== null) dir = glued;
+    else if (chdir.includes(text)) dir = { word: words[i + 1] };
     i += wrapperTakesValue(spec.val, text) ? 2 : 1;
   }
-  return i + (spec.skip ?? 0);
+  return { end: i + (spec.skip ?? 0), dir };
 }
 
 // The root a Bash simple command searches, or null. A leading OMC_ALLOW_ROOT_SEARCH=1 assignment lets this one command run.
+// ctx.cwd is the directory the command runs in; a wrapper option that changes it (env -C, sudo -D) moves the command after it.
 function commandTarget(words, src, ctx) {
   const values = words.map((word) => wordValue(word, src));
   let allowed = false;
+  let here = ctx;
   let i = 0;
   for (;;) {
     if (i >= values.length) return null;
@@ -205,23 +262,43 @@ function commandTarget(words, src, ctx) {
       const args = words.slice(i + 1).map((word, k) => ({ word, text: values[i + 1 + k] }));
       const operands = SEARCHERS[name](args);
       if (operands === null) return null;
-      const hits = operands.length === 0 ? [rootAt(ctx.cwd, ctx)] : operands.map((arg) => rootAt(bashOperand(arg.word, src, ctx), ctx));
+      const hits = operands.length === 0 ? [rootAt(here.cwd, here)] : operands.map((arg) => rootAt(pathOf(arg, src, here), here));
       return hits.find(Boolean) ?? null;
     }
     const spec = Object.hasOwn(GIT_WRAPPERS, name) ? GIT_WRAPPERS[name] : null;
     // A wrapper whose options are scanned (su, sg, strace...) is not read here: the command it runs is unknown.
     if (spec === null || spec.scan) return null;
-    i = wrapperEnd(values, i, spec);
+    const wrapped = wrapperEnd(words, values, i, spec, Object.hasOwn(CHDIR_OPTIONS, name) ? CHDIR_OPTIONS[name] : []);
+    if (wrapped.dir !== null) here = { ...here, cwd: pathOf(wrapped.dir, src, here) };
+    i = wrapped.end;
   }
+}
+
+// The working directory after a simple command: cd and pushd move it to their operand (cd alone to the home directory); null when
+// it is not known (cd -, pushd alone, a directory that does not exist). pushd -n and every other command leave it where it is.
+function directoryAfter(words, src, ctx) {
+  const name = commandName(wordValue(words[0], src));
+  if (name !== 'cd' && name !== 'pushd') return ctx.cwd;
+  const texts = words.slice(1).map((word) => wordValue(word, src));
+  if (name === 'pushd' && texts.includes('-n')) return ctx.cwd;
+  const at = texts.findIndex((text) => !isOption(text) && text !== '--');
+  if (at === -1) return name === 'cd' ? ctx.home : null;
+  if (texts[at] === '-') return null;
+  const target = pathOf({ word: words[at + 1] }, src, ctx);
+  return target === null ? null : realOf(target);
 }
 
 function bashTarget(command, ctx) {
   if (typeof command !== 'string') return null;
   const { tokens } = tokenizeBash(command);
   for (const list of tokenLists(tokens, command)) {
+    // Each token list starts in the working directory of the call, and a cd in it moves the commands after it.
+    let cwd = ctx.cwd;
     for (const words of simpleCommands(list.tokens)) {
-      const hit = commandTarget(words, list.src, ctx);
+      const here = { ...ctx, cwd };
+      const hit = commandTarget(words, list.src, here);
       if (hit) return hit;
+      cwd = directoryAfter(words, list.src, here);
     }
   }
   return null;

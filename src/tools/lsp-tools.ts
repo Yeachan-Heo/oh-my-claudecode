@@ -639,12 +639,16 @@ function routeThroughDaemon<T extends { name: string; handler: (args: any) => Pr
         const { callLspDaemon } = await import('./lsp/daemon/ensure.js');
         return await callLspDaemon(tool.name, args, process.cwd());
       } catch (error) {
-        if (!(error instanceof LspDaemonUnavailableError)) throw error;
-        if (!daemonFallbackReported) {
-          daemonFallbackReported = true;
-          console.error(`LSP daemon unavailable, using local LSP tools: ${error.message}`);
+        if (error instanceof LspDaemonUnavailableError) {
+          if (!daemonFallbackReported) {
+            daemonFallbackReported = true;
+            console.error(`LSP daemon unavailable, using local LSP tools: ${error.message}`);
+          }
+          return localHandler(args);
         }
-        return localHandler(args);
+        // A call that timed out, was cancelled or failed on the daemon answers as withLspClient answers a local failure: a text error.
+        const message = error instanceof Error ? error.message : String(error);
+        return { isError: true, content: [{ type: 'text', text: `Error in ${tool.name}: ${message}` }] };
       }
     },
   };

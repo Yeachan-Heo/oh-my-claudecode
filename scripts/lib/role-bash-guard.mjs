@@ -291,18 +291,21 @@ const BINARY_WRITE_TOOL = /(^|__)binary_(edit|script)$/;
 // The LSP tools that write source files: lsp_replace_symbol always, lsp_rename only with apply true.
 const LSP_REPLACE_TOOL = /(^|__)lsp_replace_symbol$/;
 const LSP_RENAME_TOOL = /(^|__)lsp_rename$/;
+// The edit_file tool writes project files unless dry_run is true.
+const EDIT_FILE_TOOL = /(^|__)edit_file$/;
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers it refuses.
 export function roleGuardsTool(profile, toolName) {
   if (toolName === 'Bash' || toolName === 'Monitor' || toolName === 'PowerShell') return true;
   return profile === 'readonly' && (
-    toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName)
+    toolName === 'NotebookEdit' || toolName === 'MultiEdit' || /(^|__)ast_grep_replace$/.test(toolName) || EDIT_FILE_TOOL.test(toolName)
     || BINARY_WRITE_TOOL.test(toolName) || LSP_REPLACE_TOOL.test(toolName) || LSP_RENAME_TOOL.test(toolName)
   );
 }
 
 // The verdict on one tool call of a role: { ok, reason }. Bash and Monitor run the command text under the profile. PowerShell is refused
-// in both profiles, because its text is not read. The read-only profile refuses the file writers, ast_grep_replace unless dryRun is true,
+// in both profiles, because its text is not read. The read-only profile refuses the file writers, edit_file unless dry_run is true,
+// ast_grep_replace unless dryRun is true,
 // the binary tools that change the project or run code (binary_edit, binary_script), lsp_replace_symbol, and lsp_rename with apply true.
 export function evaluateRoleToolCall(profile, toolName, toolInput) {
   if (toolName === 'Bash' || toolName === 'Monitor') {
@@ -310,6 +313,9 @@ export function evaluateRoleToolCall(profile, toolName, toolInput) {
   }
   if (toolName === 'PowerShell') return refuse('PowerShell commands are not read by the role guard');
   if (profile === 'readonly' && (toolName === 'NotebookEdit' || toolName === 'MultiEdit')) return refuse(`${toolName} writes files`);
+  if (profile === 'readonly' && EDIT_FILE_TOOL.test(toolName) && toolInput?.dry_run !== true) {
+    return refuse(`${toolName} writes files unless dry_run is true`);
+  }
   if (profile === 'readonly' && /(^|__)ast_grep_replace$/.test(toolName) && toolInput?.dryRun === false) {
     return refuse('ast_grep_replace with dryRun false writes files');
   }
