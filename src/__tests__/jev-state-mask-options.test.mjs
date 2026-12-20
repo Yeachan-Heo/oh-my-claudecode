@@ -1134,6 +1134,32 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     for (const input of [nestedQuote, nestedBacktick]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('skips indentation after a leading heredoc continuation', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(cat >/dev/null << ${slash}${newline}    EOF${newline}case x in${newline}EOF${newline}printf https://example.com/${newline}) -U user:${SECRET}`,
+      `bash -c 'curl $(cat >/dev/null << ${slash}${newline}    EOF${newline}case x in${newline}EOF${newline}printf https://example.com/${newline}) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('keeps substitution-adjacent text inside the case subject', () => {
+    for (const input of [
+      `curl $(case some$(printf x)in in esac; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(case some$(printf x)in in esac; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves UTF-8 byte semantics in ANSI-C heredoc delimiters', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(cat <<$'caf${slash}303${slash}251'${newline}https://example.com/${newline}café${newline}) -U user:${SECRET}`,
+      `bash -c 'curl $(cat <<$'caf${slash}303${slash}251'${newline}https://example.com/${newline}café${newline}) -U user:${SECRET}'`,
+      `curl $(cat <<$'caf${slash}xc3${slash}xa9'${newline}https://example.com/${newline}café${newline}) -U user:${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],

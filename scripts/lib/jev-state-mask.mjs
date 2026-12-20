@@ -14,6 +14,40 @@
 
 import { maskPrivateKeys, maskSecrets } from './jev-mask.mjs';
 
+const pushUtf8Bytes = (bytes, str) => {
+  for (const ch of str) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x80) bytes.push(cp);
+    else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  }
+};
+const utf8StringFromBytes = (bytes) => {
+  let out = '';
+  let p = 0;
+  while (p < bytes.length) {
+    const b = bytes[p];
+    if (b < 0x80) {
+      out += String.fromCharCode(b);
+      p++;
+    } else if ((b & 0xe0) === 0xc0 && p + 1 < bytes.length && (bytes[p + 1] & 0xc0) === 0x80) {
+      out += String.fromCharCode(((b & 0x1f) << 6) | (bytes[p + 1] & 0x3f));
+      p += 2;
+    } else if ((b & 0xf0) === 0xe0 && p + 2 < bytes.length && (bytes[p + 1] & 0xc0) === 0x80 && (bytes[p + 2] & 0xc0) === 0x80) {
+      out += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[p + 1] & 0x3f) << 6) | (bytes[p + 2] & 0x3f));
+      p += 3;
+    } else if ((b & 0xf8) === 0xf0 && p + 3 < bytes.length && (bytes[p + 1] & 0xc0) === 0x80 && (bytes[p + 2] & 0xc0) === 0x80 && (bytes[p + 3] & 0xc0) === 0x80) {
+      out += String.fromCodePoint(((b & 0x07) << 18) | ((bytes[p + 1] & 0x3f) << 12) | ((bytes[p + 2] & 0x3f) << 6) | (bytes[p + 3] & 0x3f));
+      p += 4;
+    } else {
+      out += String.fromCharCode(b);
+      p++;
+    }
+  }
+  return out;
+};
+
 // Secret paths: SSH keys (every file in a .ssh directory but known_hosts*, authorized_keys*, config, config.d/,
 // environment, rc and *.pub, and an id_rsa, id_dsa, id_ecdsa or id_ed25519 key anywhere), git and gh credentials,
 // Claude Code credentials, AWS credentials, .netrc (_netrc on Windows), .env and .envrc files (not a .example
@@ -335,6 +369,7 @@ function lexShell(text) {
   const n = text.length;
   // close[i] is one more than the index of the character that closes the region opened at i (-1: it opened and never closes, 0: none opened)
   const close = new Int32Array(n + 1);
+  const wordJoinAt = new Uint8Array(n + 1);
   const regionOpen = [];
   const regionKind = [];
   const regionParent = [];
@@ -362,6 +397,7 @@ function lexShell(text) {
     const id = stack.pop();
     regionClose[id] = at;
     close[regionOpen[id]] = at + 1;
+    wordJoinAt[at + 1] = 1;
     marks.push(at, regionKind[id] >= SUB ? 2 : 5);
   };
   // Parser state for each command region (the top and every $( ), ` ` and ( ) region).
@@ -608,6 +644,7 @@ function lexShell(text) {
   };
   const isLogicalWordBoundary = (at, idx) => {
     if (idx <= at) return true;
+    if (wordJoinAt[idx]) return false;
     let p = idx - 1;
     while (p >= at) {
       if (text[p] === '\n' && p - 2 >= at && text[p - 1] === '\r' && text[p - 2] === '\\') { p -= 3; continue; }
@@ -991,11 +1028,21 @@ function lexShell(text) {
   const readRawHeredoc = (at) => {
     let k = at;
     let stripTabs = false;
+    while (k < n && text[k] === '\\' && (text[k + 1] === '\n' || text[k + 1] === '\r')) {
+      k += text[k + 1] === '\r' && text[k + 2] === '\n' ? 3 : 2;
+    }
     if (text[k] === '-') {
       stripTabs = true;
       k++;
     }
-    while (k < n && (text[k] === ' ' || text[k] === '\t')) k++;
+    while (k < n) {
+      if (text[k] === ' ' || text[k] === '\t') { k++; continue; }
+      if (text[k] === '\\' && (text[k + 1] === '\n' || text[k + 1] === '\r')) {
+        k += text[k + 1] === '\r' && text[k + 2] === '\n' ? 3 : 2;
+        continue;
+      }
+      break;
+    }
     let delim = '';
     let quoted = false;
     let hasDelim = false;
@@ -1040,6 +1087,8 @@ function lexShell(text) {
         quoted = true;
         k += 2;
         let truncated = false;
+        const bytes = [];
+        const pushText = (value) => pushUtf8Bytes(bytes, value);
         while (k < n && text[k] !== "'") {
           if (truncated) {
             if (text[k] === '\\' && k + 1 < n) k += 2;
@@ -1048,19 +1097,19 @@ function lexShell(text) {
           }
           if (text[k] === '\\' && k + 1 < n) {
             const e = text[k + 1];
-            if (e === 'n') { delim += '\n'; k += 2; }
-            else if (e === 't') { delim += '\t'; k += 2; }
-            else if (e === 'r') { delim += '\r'; k += 2; }
-            else if (e === 'a') { delim += String.fromCharCode(7); k += 2; }
-            else if (e === 'b') { delim += '\b'; k += 2; }
-            else if (e === 'e' || e === 'E') { delim += String.fromCharCode(27); k += 2; }
-            else if (e === 'f') { delim += '\f'; k += 2; }
-            else if (e === 'v') { delim += '\v'; k += 2; }
+            if (e === 'n') { pushText('\n'); k += 2; }
+            else if (e === 't') { pushText('\t'); k += 2; }
+            else if (e === 'r') { pushText('\r'); k += 2; }
+            else if (e === 'a') { bytes.push(7); k += 2; }
+            else if (e === 'b') { bytes.push(8); k += 2; }
+            else if (e === 'e' || e === 'E') { bytes.push(27); k += 2; }
+            else if (e === 'f') { pushText('\f'); k += 2; }
+            else if (e === 'v') { pushText('\v'); k += 2; }
             else if (e === 'c' && k + 2 < n) {
               const ctl = text[k + 2];
               const code = ctl === '?' ? 127 : (ctl.toUpperCase().charCodeAt(0) & 0x1f);
               if (code === 0) truncated = true;
-              else delim += String.fromCharCode(code);
+              else bytes.push(code);
               k += 3;
             }
             else if (e === 'x') {
@@ -1070,10 +1119,10 @@ function lexShell(text) {
               if (hex.length > 0) {
                 const code = parseInt(hex, 16);
                 if (code === 0) truncated = true;
-                else delim += String.fromCharCode(code);
+                else bytes.push(code);
                 k = p;
               } else {
-                delim += String.fromCharCode(92) + 'x';
+                pushText(String.fromCharCode(92) + 'x');
                 k += 2;
               }
             } else if (e === 'u' || e === 'U') {
@@ -1084,10 +1133,10 @@ function lexShell(text) {
               if (hex.length > 0) {
                 const codePoint = parseInt(hex, 16);
                 if (codePoint === 0) truncated = true;
-                else delim += codePoint <= 0x10FFFF ? String.fromCodePoint(codePoint) : String.fromCharCode(codePoint & 0xFFFF);
+                else pushText(codePoint <= 0x10FFFF ? String.fromCodePoint(codePoint) : String.fromCharCode(codePoint & 0xFFFF));
                 k = p;
               } else {
-                delim += String.fromCharCode(92) + e;
+                pushText(String.fromCharCode(92) + e);
                 k += 2;
               }
             } else if (e >= '0' && e <= '7') {
@@ -1096,18 +1145,19 @@ function lexShell(text) {
               while (p < n && oct.length < 3 && text[p] >= '0' && text[p] <= '7') oct += text[p++];
               const code = parseInt(oct, 8) & 0xff;
               if (code === 0) truncated = true;
-              else delim += String.fromCharCode(code);
+              else bytes.push(code);
               k = p;
             } else {
-              delim += e === '\\' || e === "'" || e === '"' || e === '?' ? e : String.fromCharCode(92) + e;
+              pushText(e === '\\' || e === "'" || e === '"' || e === '?' ? e : String.fromCharCode(92) + e);
               k += 2;
             }
           } else {
             if (text[k] === '\0') truncated = true;
-            else delim += text[k];
+            else pushText(text[k]);
             k++;
           }
         }
+        delim += utf8StringFromBytes(bytes);
         if (text[k] === "'") k++;
         continue;
       }
@@ -1346,6 +1396,7 @@ function lexShell(text) {
       if (text[i + 1] === '(' && text[i + 2] === '(') {
         consumeWord(state);
         i = skipRawArithmetic(i + 3);
+        wordJoinAt[i] = 1;
       } else if (text[i + 1] === '(') {
         open(SUB, i + 1);
         pushShellState(true);
@@ -1926,6 +1977,7 @@ function lexShell(text) {
         atWordStart = false;
         commandStart = false;
         j = skipArithmetic(j + (c === '$' ? 3 : 2), 2);
+        wordJoinAt[j] = 1;
         continue;
       }
       if (c === '<' && text[j + 1] === '<' && text[j + 2] === '<') {
@@ -1937,11 +1989,21 @@ function lexShell(text) {
       if (c === '<' && text[j + 1] === '<') {
         let k = j + 2;
         let stripTabs = false;
+        while (k < end && text[k] === '\\' && (text[k + 1] === '\n' || text[k + 1] === '\r')) {
+          k += text[k + 1] === '\r' && text[k + 2] === '\n' ? 3 : 2;
+        }
         if (text[k] === '-') {
           stripTabs = true;
           k++;
         }
-        while (k < end && (text[k] === ' ' || text[k] === '\t')) k++;
+        while (k < end) {
+          if (text[k] === ' ' || text[k] === '\t') { k++; continue; }
+          if (text[k] === '\\' && (text[k + 1] === '\n' || text[k + 1] === '\r')) {
+            k += text[k + 1] === '\r' && text[k + 2] === '\n' ? 3 : 2;
+            continue;
+          }
+          break;
+        }
         let delim = '';
         let hasDelim = false;
         let quoted = false;
@@ -2030,6 +2092,8 @@ function lexShell(text) {
             quoted = true;
             k += 2;
             let truncated = false;
+            const bytes = [];
+            const pushText = (value) => pushUtf8Bytes(bytes, value);
             while (k < end && text[k] !== "'") {
               if (truncated) {
                 if (text[k] === '\\' && k + 1 < end) k += 2;
@@ -2038,19 +2102,19 @@ function lexShell(text) {
               }
               if (text[k] === '\\' && k + 1 < end) {
                 const e = text[k + 1];
-                if (e === 'n') { delim += '\n'; k += 2; }
-                else if (e === 't') { delim += '\t'; k += 2; }
-                else if (e === 'r') { delim += '\r'; k += 2; }
-                else if (e === 'a') { delim += String.fromCharCode(7); k += 2; }
-                else if (e === 'b') { delim += '\b'; k += 2; }
-                else if (e === 'e' || e === 'E') { delim += String.fromCharCode(27); k += 2; }
-                else if (e === 'f') { delim += '\f'; k += 2; }
-                else if (e === 'v') { delim += '\v'; k += 2; }
+                if (e === 'n') { pushText('\n'); k += 2; }
+                else if (e === 't') { pushText('\t'); k += 2; }
+                else if (e === 'r') { pushText('\r'); k += 2; }
+                else if (e === 'a') { bytes.push(7); k += 2; }
+                else if (e === 'b') { bytes.push(8); k += 2; }
+                else if (e === 'e' || e === 'E') { bytes.push(27); k += 2; }
+                else if (e === 'f') { pushText('\f'); k += 2; }
+                else if (e === 'v') { pushText('\v'); k += 2; }
                 else if (e === 'c' && k + 2 < end) {
                   const ctl = text[k + 2];
                   const code = ctl === '?' ? 127 : (ctl.toUpperCase().charCodeAt(0) & 0x1f);
                   if (code === 0) truncated = true;
-                  else delim += String.fromCharCode(code);
+                  else bytes.push(code);
                   k += 3;
                 }
                 else if (e === 'x') {
@@ -2060,10 +2124,10 @@ function lexShell(text) {
                   if (hex.length > 0) {
                     const code = parseInt(hex, 16);
                     if (code === 0) truncated = true;
-                    else delim += String.fromCharCode(code);
+                    else bytes.push(code);
                     k = p;
                   } else {
-                    delim += '\\x';
+                    pushText(String.fromCharCode(92) + 'x');
                     k += 2;
                   }
                 } else if (e === 'u' || e === 'U') {
@@ -2074,10 +2138,10 @@ function lexShell(text) {
                   if (hex.length > 0) {
                     const codePoint = parseInt(hex, 16);
                     if (codePoint === 0) truncated = true;
-                    else delim += codePoint <= 0x10FFFF ? String.fromCodePoint(codePoint) : String.fromCharCode(codePoint & 0xFFFF);
+                    else pushText(codePoint <= 0x10FFFF ? String.fromCodePoint(codePoint) : String.fromCharCode(codePoint & 0xFFFF));
                     k = p;
                   } else {
-                    delim += String.fromCharCode(92) + e;
+                    pushText(String.fromCharCode(92) + e);
                     k += 2;
                   }
                 } else if (e >= '0' && e <= '7') {
@@ -2086,18 +2150,19 @@ function lexShell(text) {
                   while (p < end && oct.length < 3 && text[p] >= '0' && text[p] <= '7') oct += text[p++];
                   const code = parseInt(oct, 8) & 0xff;
                   if (code === 0) truncated = true;
-                  else delim += String.fromCharCode(code);
+                  else bytes.push(code);
                   k = p;
                 } else {
-                  delim += e === '\\' || e === "'" || e === '"' || e === '?' ? e : String.fromCharCode(92) + e;
+                  pushText(e === '\\' || e === "'" || e === '"' || e === '?' ? e : String.fromCharCode(92) + e);
                   k += 2;
                 }
               } else {
                 if (text[k] === '\0') truncated = true;
-                else delim += text[k];
+                else pushText(text[k]);
                 k++;
               }
             }
+            delim += utf8StringFromBytes(bytes);
             if (text[k] === "'") k++;
             continue;
           }
@@ -2274,6 +2339,7 @@ function lexShell(text) {
         depth--;
         const saved = parenStates.pop();
         if (cache && saved?.substitution && saved.openAt >= 0) cache[saved.openAt] = j + 1;
+        if (saved?.substitution) wordJoinAt[j + 1] = 1;
         inArrayData = saved ? Boolean(saved.parentArrayData) : false;
         if (saved?.substitution && pendingHeredocs.length > 1) pendingHeredocs.pop();
         if (depth === 0) return j;
