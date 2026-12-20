@@ -141,9 +141,26 @@ describe('state mutation lock fallback', () => {
     linkSync(walPath, join(directory, 'wal-alias'));
 
     expect(withStateFileMutationLock(statePath, () => 'held')).toEqual({ acquired: false, value: undefined });
+    expect(getStateMutationLockFailureMessage()).toContain('unverifiable');
   });
 
-  it('fails closed when the file-backed lock artifact disappears before release', () => {
+  it('reports contention, not the file fallback, when the SQLite open is busy', () => {
+    process.env.NODE_ENV = 'test';
+    process.env.OMC_TEST_SQLITE_OPEN_BUSY = '1';
+    const directory = mkdtempSync(join(tmpdir(), 'mode-state-lock-busy-'));
+    directories.push(directory);
+    const statePath = join(directory, 'state.json');
+
+    try {
+      expect(withStateFileMutationLock(statePath, () => 'held')).toEqual({ acquired: false, value: undefined });
+    } finally {
+      delete process.env.OMC_TEST_SQLITE_OPEN_BUSY;
+    }
+    expect(getStateMutationLockFailureMessage()).toContain('contention');
+    expect(existsSync(`${statePath}.mutation.lock`)).toBe(false);
+  });
+
+  it('keeps a mutation and releases cleanly when the file-backed lock artifact disappears before release', () => {
     process.env.NODE_ENV = 'test';
     process.env.OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE = '1';
     const directory = mkdtempSync(join(tmpdir(), 'mode-state-lock-release-'));
@@ -156,7 +173,8 @@ describe('state mutation lock fallback', () => {
       return 'mutated';
     });
 
-    expect(result).toEqual({ acquired: false, value: undefined });
+    expect(result).toEqual({ acquired: true, value: 'mutated' });
+    expect(existsSync(lockPath)).toBe(false);
   });
 
   it('retries a dead SQLite-backed owner whose artifact vanishes during the liveness probe', () => {
@@ -174,6 +192,8 @@ describe('state mutation lock fallback', () => {
 
     expect(probeControl.onProbe).toBeUndefined();
     expect(result).toEqual({ acquired: true, value: 'held' });
+    // The SQLite backend must have run; the file backend never creates this database.
+    expect(existsSync(join(directory, '.state-mutation-locks.db'))).toBe(true);
   });
 });
 
