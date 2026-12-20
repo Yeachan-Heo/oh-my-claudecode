@@ -16,11 +16,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { lastAssistantText } from '../../features/session-history-search/slim.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
-import {
-  registerSessionResources,
-  serverCapabilities,
-  sessionResourcesEnabled,
-} from '../session-resources.js';
+import { registerSessionResources, sessionResourcesEnabled } from '../session-resources.js';
+import { standaloneCapabilities } from '../standalone-handlers.js';
 
 const SESSION_A = '11111111-1111-4111-8111-111111111111';
 const SESSION_B = '22222222-2222-4222-8222-222222222222';
@@ -51,7 +48,7 @@ function writeTranscript(dir: string, id: string, entries: unknown[]): string {
 async function connect(enabled: boolean): Promise<Client> {
   const server = new Server(
     { name: 'session-resources-test', version: '0.0.0' },
-    { capabilities: serverCapabilities(enabled) },
+    { capabilities: standaloneCapabilities({ toolListChanged: false, resources: enabled }) },
   );
   if (enabled) registerSessionResources(server, project);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
