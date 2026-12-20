@@ -25,7 +25,12 @@ describe('getModifiedFiles', () => {
   });
 
   it('keeps a non-ASCII TypeScript path that git prints unquoted', () => {
-    execFileSyncMock.mockReturnValue('src/café.ts\nsrc/notes.md\n');
+    // git quotes non-ASCII paths unless core.quotepath=false is passed; the mock mirrors that.
+    execFileSyncMock.mockImplementation((_cmd: string, args: string[]) =>
+      args.includes('core.quotepath=false')
+        ? 'src/café.ts\nsrc/notes.md\n'
+        : '"src/caf\\303\\251.ts"\n"src/notes.md"\n',
+    );
     expect(getModifiedFiles('/repo')).toEqual(['src/café.ts']);
   });
 });
