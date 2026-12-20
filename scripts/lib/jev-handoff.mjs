@@ -15,7 +15,7 @@
 //   OMC_JEV_HANDOFF_WARN_MIB  warning threshold in MiB (default 20); OMC_JEV_HANDOFF_STEP_MIB: the growth between warnings (default 1)
 import { createHash } from 'crypto';
 import { existsSync, lstatSync, readSync, closeSync, realpathSync, statSync } from 'fs';
-import { basename, delimiter, dirname, join, resolve } from 'path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'path';
 import { acquireStateFileLockAtPathSync, atomicWriteFileSync, releaseStateFileLockSync } from './atomic-write.mjs';
 import { jevLogFiles, jevLogGroups, resolveJevTimeoutMs } from '../jev-resolve.mjs';
 import { openRegularFile, readRegularFile } from './regular-file.mjs';
@@ -89,7 +89,7 @@ export function isHandoffFileName(path, env = process.env) {
 
 // Bash (PowerShell) in handoff mode only with one launcher command: the first word is the launcher command, or a path whose real
 // path is the real path of the launcher found on PATH; the arguments are only --role, --brief, --name and --coordinator, once each
-// (launcherArgs). Refused: `;`, `&`, `|`, `<`, `>`, `$`, backtick, globs and braces, a new line, a doubled quote and, in bash, a backslash.
+// (launcherArgs). Refused: `;`, `&`, `|`, `<`, `>`, `$`, backtick, globs and braces, a new line, a doubled quote, in bash a backslash and, in PowerShell, a double quote inside a word.
 export function isLauncherCommand(command, env = process.env, options = {}) {
   return launcherArgs(command, env, options) !== null;
 }
@@ -120,23 +120,27 @@ function commandWords(text, shell) {
   }
   if (quote) return null;
   if (word !== null) words.push(word);
+  // PowerShell hands an embedded double quote to the child's command line unescaped: the launcher would read the rest as more arguments.
+  if (shell === 'powershell' && words.some((w) => w.includes('"'))) return null;
   return words;
 }
 
 // The first word: the launcher command itself, or a path with its base name whose real path is the real path of the launcher on PATH
-// (a file of that name in the session's directory does not pass).
+// (a file of that name in the session's directory does not pass). Either form needs the launcher on PATH.
 function isLauncherWord(word, env, cwd) {
   const name = launcherCommand(env);
-  if (word === name) return true;
-  if (basename(word.replace(/\\/g, '/')) !== name) return false;
+  if (word !== name && basename(word.replace(/\\/g, '/')) !== name) return false;
   const onPath = launcherOnPath(name, env);
-  try { return onPath !== null && realpathSync(resolve(cwd || '.', word)) === onPath; } catch { return false; }
+  if (onPath === null) return false;
+  if (word === name) return true; // the shell runs the first file of that name on PATH, which is the one found above
+  try { return realpathSync(resolve(cwd || '.', word)) === onPath; } catch { return false; }
 }
 
-// The real path of the first file of that name on PATH of the given environment; null when there is none.
+// The real path of the first file of that name on PATH of the given environment; null when there is none, or when an entry is empty or
+// relative: the shell searches the working directory for such an entry, so no launcher is trusted on that PATH.
 function launcherOnPath(name, env) {
   for (const dir of String(env?.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
+    if (!isAbsolute(dir)) return null;
     const file = join(dir, name);
     try { if (statSync(file).isFile()) return realpathSync(file); } catch { /* not in this directory */ }
   }

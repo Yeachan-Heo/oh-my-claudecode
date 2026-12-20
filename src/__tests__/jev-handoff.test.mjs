@@ -117,7 +117,7 @@ describe('handoff module', () => {
     assert.equal(isLauncherCommand(call, { PATH: bin }, { cwd }), true);
     assert.equal(isLauncherCommand(call, { PATH: '/usr/bin' }, { cwd }), false, 'the launcher is not installed');
     assert.equal(isLauncherCommand(call, {}, { cwd }), false, 'no PATH');
-    assert.equal(isLauncherCommand(call, { PATH: `${bin}${delimiter}` }, { cwd }), false, 'an empty PATH entry: the shell searches the working directory there');
+    assert.equal(isLauncherCommand(call, { PATH: `${bin}${delimiter}` }, { cwd }), true, 'an empty entry after the launcher: the shell stops at the launcher and never reaches it');
     assert.equal(isLauncherCommand(call, { PATH: `${delimiter}${bin}` }, { cwd }), false, 'an empty entry in front');
     assert.equal(isLauncherCommand(call, { PATH: `.${delimiter}${bin}` }, { cwd }), false, 'a relative PATH entry');
   });
