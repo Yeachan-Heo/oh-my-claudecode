@@ -196,27 +196,22 @@ describe.skipIf(process.platform === 'win32')('account pool core', () => {
 
   it('markSuccess writes nothing when the state does not change', () => {
     const f = fixture(join(tmp.dir, 'quiet'));
-    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40, now: T0 });
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', now: T0 });
     const before = statSync(pathsOf(f.dir).state, { bigint: true });
     for (let i = 0; i < 100; i += 1) {
-      accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40.2, now: T0 });
+      accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', now: T0 });
     }
     const after = statSync(pathsOf(f.dir).state, { bigint: true });
     expect(after.ino).toBe(before.ino);
     expect(after.mtimeNs).toBe(before.mtimeNs);
   });
 
-  it('markSuccess writes when the throttle counter goes back to zero and when usage moves by a point', () => {
+  it('markSuccess clears the throttle counter, and the state is written when the counter goes back to zero', () => {
     const f = fixture(join(tmp.dir, 'counters'));
     expect(accounts.refuse(f.profile, f.env, { session: 's1', account: 'a', reason: 'throttle', now: T0 })).toEqual({ benched: false, until: null });
     expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].throttle).toBe(1);
-    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40, now: T0 });
-    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0]).toMatchObject({ throttle: 0, usedPercent: 40 });
-    const before = statSync(pathsOf(f.dir).state, { bigint: true });
-    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 40.5, now: T0 });
-    expect(statSync(pathsOf(f.dir).state, { bigint: true }).ino).toBe(before.ino);
-    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 41.2, now: T0 });
-    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].usedPercent).toBe(41.2);
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', now: T0 });
+    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].throttle).toBe(0);
   });
 
   it('throttle benches an account on the third refusal in a row, then the ladder grows to 2 and 5 minutes; a success starts it again', () => {
@@ -355,7 +350,7 @@ for (let i = 0; i < 50; i += 1) acc.markSuccess(profile, process.env, { session:
 
   it('status and the state files carry account ids and reasons, never labels or key references', () => {
     const f = fixture(join(tmp.dir, 'no-secrets'));
-    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', usedPercent: 12, now: T0 });
+    accounts.markSuccess(f.profile, f.env, { session: 's1', account: 'a', now: T0 });
     accounts.markFailure(f.profile, f.env, { session: 's1', account: 'a', reason: 'quota', resetAt: T0 + HOUR, now: T0 });
     accounts.lease(f.profile, f.env, { owner: 'w1', pid: process.pid, now: T0 });
     const text = [JSON.stringify(accounts.status(f.profile, f.env, { now: T0 })), readFileSync(pathsOf(f.dir).state, 'utf8'), readFileSync(pathsOf(f.dir).journal, 'utf8')].join('\n');
@@ -366,22 +361,6 @@ for (let i = 0; i < 50; i += 1) acc.markSuccess(profile, process.env, { session:
     const f = fixture(join(tmp.dir, 'no-usage'));
     accounts.markSuccess(f.profile, f.env, { account: 'a', now: T0 });
     expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0]).not.toHaveProperty('usedPercent');
-  });
-
-  it('a usage reading whose reset has passed is not shown, and a new reading does not inherit it', () => {
-    const f = fixture(join(tmp.dir, 'expired-window'));
-    accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 10, resetAt: T0 - DAY, now: T0 - 2 * DAY });
-    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].usedPercent).toBeNull();
-    accounts.markSuccess(f.profile, f.env, { account: 'a', resetAt: T0 + 5 * DAY, now: T0 });
-    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].usedPercent).toBeNull();
-  });
-
-  it('a reading with a percent after an ended window keeps the reading and takes the new reset', () => {
-    const f = fixture(join(tmp.dir, 'expired-percent'));
-    accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 10, resetAt: T0 - DAY, now: T0 - 2 * DAY });
-    accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 70, now: T0 });
-    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].usedPercent).toBe(70);
-    expect(readState(f.dir).usage.a).toMatchObject({ percent: 70, resetAt: null });
   });
 });
 

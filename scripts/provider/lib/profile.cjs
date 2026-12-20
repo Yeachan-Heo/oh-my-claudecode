@@ -98,7 +98,6 @@ const PROFILE_DEFAULTS = Object.freeze({
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
-    ranking: 'balanced',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
     throttleBenchAfter: 3,
@@ -172,7 +171,7 @@ const rule = {
     return { [keys[0]]: rule.str(v[keys[0]], `${p}.${keys[0]}`) };
   },
   account: (v, p) => {
-    if (!isPlain(v)) fail(p, 'an object with the account fields id, label, type, key and optionally priority, maxUsedPercent, roles');
+    if (!isPlain(v)) fail(p, 'an object with the account fields id, label, type, key and optionally priority, roles');
     for (const key of Object.keys(v)) {
       if (!ACCOUNT_FIELDS.includes(key)) fail(`${p}.${key}`, `a known account field (${ACCOUNT_FIELDS.join(', ')})`);
     }
@@ -187,7 +186,6 @@ const rule = {
       key: rule.apiKey(v.key, `${p}.key`),
     };
     if (v.priority !== undefined) entry.priority = rule.int(0)(v.priority, `${p}.priority`);
-    if (v.maxUsedPercent !== undefined) entry.maxUsedPercent = rule.num(0, 100)(v.maxUsedPercent, `${p}.maxUsedPercent`);
     if (v.roles !== undefined) entry.roles = rule.strs(v.roles, `${p}.roles`);
     return entry;
   },
@@ -204,7 +202,7 @@ const rule = {
   },
 };
 
-const ACCOUNT_FIELDS = ['id', 'label', 'type', 'key', 'priority', 'maxUsedPercent', 'roles'];
+const ACCOUNT_FIELDS = ['id', 'label', 'type', 'key', 'priority', 'roles'];
 const ACCOUNT_TYPES = ['api-key', 'oauth-token'];
 const ACCOUNT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
@@ -330,7 +328,6 @@ const SCHEMA = {
   accountPool: {
     enabled: rule.bool,
     transport: rule.oneOf('gateway', 'process'),
-    ranking: rule.oneOf('balanced', 'earliest-reset'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
     throttleBenchAfter: rule.int(1),
