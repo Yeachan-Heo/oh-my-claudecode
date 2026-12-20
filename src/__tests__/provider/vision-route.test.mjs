@@ -373,7 +373,7 @@ describe.skipIf(process.platform === 'win32')('gateway image turns (router.visio
     const file = join(c.stateDir, 'route', 'vision-settings.json');
     mkdirSync(join(c.stateDir, 'route'), { recursive: true });
     writeFileSync(file, JSON.stringify({ timeoutMs: 'soon', models: { v: 'slow', w: 5000 } }));
-    const res = await run(['vision', '--timeout', '5s', '--model', 'v', '--state-dir', c.stateDir], c.env);
+    const res = await run(['vision', '--timeout', '5s', '--model', 'v', '--profile', 'acme', '--state-dir', c.stateDir], c.env);
     expect(res.code, res.err).toBe(0);
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ models: { w: 5000, v: 5000 } });
   }, 60000);
