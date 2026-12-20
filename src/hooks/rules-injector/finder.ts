@@ -98,9 +98,10 @@ export function findGitRoot(startPath: string): string | null {
 
 /**
  * Recursively find all rule files in a directory.
- * A symlink is followed only when its real path lies inside the project root (projectRealRoot, when there is one) or
- * inside the rule directory the walk started in (walkRealRoot). Any other link is skipped, so a link in a cloned
- * project cannot bring a file from outside it into the model context.
+ * In a project walk (projectRealRoot set) a symlink is followed only when its real path lies inside the project root, and
+ * a rule directory whose real path lies outside it is not walked at all. Any other link is skipped, so a link in a cloned
+ * project cannot bring a file from outside it into the model context. Without a project root (user rules) the bound is
+ * the real path of the directory the walk started in (walkRealRoot).
  */
 function findRuleFilesRecursive(
   dir: string,
@@ -113,8 +114,10 @@ function findRuleFilesRecursive(
   // A symlink can lead back to a directory already walked; each real directory is walked once.
   const realDir = safeRealpathSync(dir);
   if (visited.has(realDir)) return;
+  // The walk start is not a trusted bound: a rule directory that is itself a link out of the project is skipped.
+  if (projectRealRoot && !isWithin(realDir, projectRealRoot)) return;
   visited.add(realDir);
-  const bounds = projectRealRoot ? [projectRealRoot, walkRealRoot] : [walkRealRoot];
+  const bounds = projectRealRoot ? [projectRealRoot] : [walkRealRoot];
 
   try {
     const entries = readdirSync(dir, { withFileTypes: true });
