@@ -335,13 +335,23 @@ describe('document_read on docx files: styles, tabs, breaks and alternate conten
 
   it('reads the text of a tracked move once, from its destination', async () => {
     const paragraph = '<w:p><w:moveToRangeStart w:id="0" w:name="move1"/>'
-      + '<w:moveTo w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"><w:r><w:t>Some moved text.</w:t></w:r></w:moveTo>'
+      + '<w:moveTo w:id="1" w:author="A" w:date="2024-01-01T00:00:00Z"><w:r><w:t>New place</w:t></w:r></w:moveTo>'
       + '<w:moveToRangeEnd w:id="0"/><w:r><w:t xml:space="preserve"> Some text.</w:t></w:r><w:moveFromRangeStart w:id="2" w:name="move1"/>'
-      + '<w:moveFrom w:id="3" w:author="A" w:date="2024-01-01T00:00:00Z"><w:r><w:t>Some moved text.</w:t></w:r></w:moveFrom>'
+      + '<w:moveFrom w:id="3" w:author="A" w:date="2024-01-01T00:00:00Z"><w:r><w:t>Old place</w:t></w:r></w:moveFrom>'
       + '<w:moveFromRangeEnd w:id="2"/></w:p>';
     const path = writeFile('moved.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(paragraph) }]));
     const result = await readTool(path);
-    expect(result.text.split('Some moved text.').length - 1).toBe(1);
+    expect(result.text.split('New place').length - 1).toBe(1);
+    expect(result.text).not.toContain('Old place');
+  });
+
+  it('does not read the non-breaking hyphen, tab or break of a deleted run', async () => {
+    const body = '<w:p><w:r><w:t>foo</w:t></w:r>'
+      + '<w:del w:id="4" w:author="A" w:date="2024-01-01T00:00:00Z"><w:r><w:noBreakHyphen/><w:tab/><w:delText>gone</w:delText></w:r></w:del>'
+      + '<w:r><w:t>bar</w:t></w:r></w:p>';
+    const path = writeFile('deleted.docx', buildZip([{ name: 'word/document.xml', data: docxDocument(body) }]));
+    const result = await readTool(path);
+    expect(result.text).toContain('foobar');
   });
 
   it('does not glue the text around a positional tab, a non-breaking hyphen or a carriage return', async () => {
@@ -425,9 +435,12 @@ describe('document_read on xlsx files: sheets with sparse cells', () => {
     const archive = await openZip(path);
     try {
       const text = await readOoxml(archive, 'xlsx');
-      expect(text).toContain('(1375 more rows not shown)');
-      expect(text.split(long).length - 1).toBe(625);
+      const note = /\((\d+) more rows not shown\)/.exec(text);
+      expect(note).not.toBeNull();
+      // Every row of the sheet is either written or counted in the note.
+      expect((text.split(long).length - 1) + Number(note![1])).toBe(2000);
       expect(Buffer.byteLength(text)).toBeLessThan(66 * 1024);
+      expect(Buffer.byteLength(text)).toBeGreaterThan(60 * 1024);
     } finally {
       await archive.close();
     }

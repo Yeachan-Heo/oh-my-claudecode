@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -33,6 +33,29 @@ afterEach(() => {
 function writeModule(dir: string, file: string, source: string): void {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, file), source);
+}
+
+/** Files that order two loads: the test creates `hold` before the first load, and the factory writes `started` and waits for `release`. */
+function holdMarkers(): { hold: string; started: string; release: string } {
+  return { hold: join(root, 'hold'), started: join(root, 'started'), release: join(root, 'release') };
+}
+
+/** A module whose factory, when `markers.hold` exists as the factory starts, writes `markers.started` and waits for `markers.release`. */
+function holdingModule(markers: { hold: string; started: string; release: string }, name: string, description: string): string {
+  return `import { existsSync, writeFileSync } from 'node:fs';
+export default async ({ z }) => {
+  if (existsSync(${JSON.stringify(markers.hold)})) {
+    writeFileSync(${JSON.stringify(markers.started)}, '');
+    while (!existsSync(${JSON.stringify(markers.release)})) await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return { name: ${JSON.stringify(name)}, description: ${JSON.stringify(description)}, schema: { text: z.string() }, handler: ({ text }) => text };
+};
+`;
+}
+
+/** Waits until the file exists. The wait follows the file system, not the clock. */
+async function waitForFile(path: string): Promise<void> {
+  while (!existsSync(path)) await new Promise((resolve) => setTimeout(resolve, 10));
 }
 
 /** Loads the custom tools with the given environment; the project directory is the temporary root. */
@@ -304,15 +327,9 @@ describe('custom tools: reload', () => {
   });
 
   it('keeps the tools of the newer reload when an older, slower load finishes last', async () => {
-    writeModule(
-      toolsDir,
-      'slow.mjs',
-      `export default async ({ z }) => {
-  await new Promise((resolve) => setTimeout(resolve, 2500));
-  return { name: 'slow_tool', description: 'Slow factory.', schema: { text: z.string() }, handler: ({ text }) => text };
-};
-`,
-    );
+    const markers = holdMarkers();
+    writeFileSync(markers.hold, '');
+    writeModule(toolsDir, 'slow.mjs', holdingModule(markers, 'slow_tool', 'Slow factory.'));
     configureCustomTools({
       env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir },
       cwd: root,
@@ -320,7 +337,8 @@ describe('custom tools: reload', () => {
       log: (line) => logs.push(line),
     });
     const older = reloadCustomTools();
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await waitForFile(markers.started);
+    rmSync(markers.hold);
     writeModule(
       toolsDir,
       'slow.mjs',
@@ -328,8 +346,32 @@ describe('custom tools: reload', () => {
 `,
     );
     expect(await reloadCustomTools()).toEqual(['fast_tool']);
+    writeFileSync(markers.release, '');
     await older;
     expect(getCustomTools().map((tool) => tool.name)).toEqual(['fast_tool']);
+  }, 20_000);
+
+  it('loads an edited module after a reconfigure, and a load from before it does not replace the newer tools', async () => {
+    const markers = holdMarkers();
+    writeFileSync(markers.hold, '');
+    writeModule(toolsDir, 'slow.mjs', holdingModule(markers, 'slow_tool', 'Old factory.'));
+    const config = {
+      env: { OMC_CUSTOM_TOOLS_PATHS: toolsDir },
+      cwd: root,
+      reserved: builtinToolNames(),
+      log: (line: string) => logs.push(line),
+    };
+    configureCustomTools(config);
+    const older = reloadCustomTools();
+    await waitForFile(markers.started);
+    configureCustomTools(config);
+    rmSync(markers.hold);
+    writeModule(toolsDir, 'slow.mjs', holdingModule(markers, 'slow_tool', 'New factory.'));
+    expect(await reloadCustomTools()).toEqual(['slow_tool']);
+    expect(getCustomTools().map((tool) => tool.description)).toEqual(['New factory.']);
+    writeFileSync(markers.release, '');
+    await older;
+    expect(getCustomTools().map((tool) => tool.description)).toEqual(['New factory.']);
   }, 20_000);
 });
 
@@ -337,8 +379,8 @@ describe('custom tools: error results', () => {
   const MODE_TOOL = `export default ({ z }) => ({
   name: 'mode_tool',
   description: 'Picks a mode.',
-  schema: { mode: z.enum(['fast', 'slow']) },
-  handler: ({ mode }) => { if (mode === 'fast') throw new Error('C'.repeat(200000)); return mode; },
+  schema: { mode: z.enum(['fast', 'slow', 'wide']) },
+  handler: ({ mode }) => { if (mode === 'fast') throw new Error('C'.repeat(200000)); if (mode === 'wide') throw new Error('\u3042'.repeat(70000)); return mode; },
 });
 `;
 
@@ -361,6 +403,15 @@ describe('custom tools: error results', () => {
     expect(result.isError).toBe(true);
     expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(64 * 1024);
     expect(result.content[0].text).toContain('UNTRUSTED CLI RESPONSE (mode_tool:custom)');
+    expect(result.content[0].text).toContain('Error: CCCC');
+  });
+
+  it('caps a multi-byte error message by its bytes, and keeps the beginning of the message', async () => {
+    const result = await callModeTool('wide');
+    expect(result.isError).toBe(true);
+    expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(64 * 1024);
+    expect(result.content[0].text).toContain('UNTRUSTED CLI RESPONSE (mode_tool:custom)');
+    expect(result.content[0].text).toContain('Error: \u3042\u3042\u3042');
   });
 });
 
@@ -368,6 +419,21 @@ describe('custom tools: the documented global directory', () => {
   it('names the directory the loader reads on Linux, which is under XDG_CONFIG_HOME', () => {
     const docs = readFileSync(join(import.meta.dirname, '../../../docs/TOOLS.md'), 'utf8');
     expect(docs).toContain('${XDG_CONFIG_HOME:-~/.config}/omc/tools');
+  });
+
+  it.runIf(process.platform === 'linux')('loads the global tools from ${XDG_CONFIG_HOME:-~/.config}/omc/tools when OMC_HOME is not set', async () => {
+    const xdg = join(root, 'xdg');
+    writeModule(join(xdg, 'omc', 'tools'), 'xdg_tool.mjs', ECHO_UPPER.replace('echo_upper', 'xdg_tool'));
+    const savedXdg = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = xdg;
+    delete process.env.OMC_HOME;
+    try {
+      await load({ OMC_ENABLE_TOOLS: 'custom' });
+      expect(listedTools({ OMC_ENABLE_TOOLS: 'custom' }).map((tool) => tool.name)).toContain('xdg_tool');
+    } finally {
+      if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedXdg;
+    }
   });
 });
 
