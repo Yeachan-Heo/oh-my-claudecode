@@ -33,15 +33,6 @@ function isValidPaneId(paneId: string): boolean {
   return /^%\d+$/.test(paneId);
 }
 
-/**
- * Sanitize text for use in tmux send-keys command
- * Escapes single quotes to prevent command injection
- */
-function sanitizeForTmux(text: string): string {
-  // Escape single quotes by ending the quote, adding escaped quote, and reopening
-  return text.replace(/'/g, "'\\''");
-}
-
 /** Rate limit message patterns to detect in pane content */
 const RATE_LIMIT_PATTERNS = [
   /rate limit/i,
@@ -187,6 +178,7 @@ const LIVE_RESUME_OPTION_PATTERN =
 const LIVE_CONFIRMATION_PROMPT_PATTERN =
   /^\s*(?:enter to confirm(?:\s*·\s*esc to cancel)?|enter choice:)\s*$/i;
 const LIVE_MENU_OPTION_PATTERN = /^\s*(?:❯\s*)?(?:\[\d+\]|\d+[.)]?)\s+/;
+const LIVE_MENU_CURSOR_PATTERN = /^\s*❯/;
 const LIVE_MENU_QUESTION_PATTERN = /^\s*what (?:would you like|do you want) to do\?\s*$/i;
 const LIVE_MENU_DIVIDER_PATTERN = /^\s*[-─━═]+\s*$/;
 const LIVE_MENU_LABEL_PATTERN = /^\s*options:\s*$/i;
@@ -199,7 +191,8 @@ function hasLiveResumeMenuPrompt(lines: string[]): boolean {
   const lastLine = lines.at(-1) ?? '';
   const hasConfirmation = LIVE_CONFIRMATION_PROMPT_PATTERN.test(lastLine);
   if (!hasConfirmation && !LIVE_RESUME_OPTION_PATTERN.test(lastLine)) return false;
-  let firstOptionIndex = lines.length - (hasConfirmation ? 2 : 1);
+  const lastOptionIndex = lines.length - (hasConfirmation ? 2 : 1);
+  let firstOptionIndex = lastOptionIndex;
   if (firstOptionIndex < 0 || !LIVE_MENU_OPTION_PATTERN.test(lines[firstOptionIndex] ?? '')) {
     return false;
   }
@@ -208,6 +201,10 @@ function hasLiveResumeMenuPrompt(lines: string[]): boolean {
     firstOptionIndex--;
   }
   if (!LIVE_RESUME_OPTION_PATTERN.test(lines[firstOptionIndex] ?? '')) return false;
+  // Enter confirms the highlighted option, so a cursor on any later option means option 1 is not the one chosen.
+  if (lines.slice(firstOptionIndex + 1, lastOptionIndex + 1).some((line) => LIVE_MENU_CURSOR_PATTERN.test(line))) {
+    return false;
+  }
 
   let contextIndex = firstOptionIndex - 1;
   while (contextIndex >= 0 && isLiveMenuContextSeparator(lines[contextIndex] ?? '')) {
@@ -574,7 +571,10 @@ export function analyzePaneContent(content: string): PaneAnalysisResult {
   // Check for Claude Code indicators. OMC HUD footer evidence only counts as a
   // Claude pane when paired with live limit-screen wording; copied HUD footers
   // next to unrelated API/log rate-limit text must not impersonate a blocked pane.
-  const hasClaudeText = CLAUDE_CODE_PATTERNS.some((pattern) => pattern.test(cleanedContent));
+  // A saved transcript (copied terminal output) names Claude Code without being a live pane.
+  const hasClaudeText =
+    !hasSavedTranscriptContext(cleanedContent) &&
+    CLAUDE_CODE_PATTERNS.some((pattern) => pattern.test(cleanedContent));
   const hasLiveOmcHud = hasLiveOmcHudEvidence(cleanedContent);
   const hasClaudeCode =
     hasClaudeText || (hasLiveOmcHud && hasOmcRateLimitScreenText(cleanedContent));
@@ -792,16 +792,10 @@ export function sendToPaneOutcome(paneId: string, text: string, pressEnter = tru
     return 'not_attempted';
   }
 
-  let sanitizedText: string;
   try {
-    sanitizedText = sanitizeForTmux(text);
-  } catch (error) {
-    console.error(`[TmuxDetector] Error sending to pane ${paneId}:`, error);
-    return 'not_attempted';
-  }
-  try {
-    // Send text with -l flag (literal) to avoid key interpretation issues in TUI apps
-    const call = tmuxCall(socket, server, ['send-keys', '-t', paneId, '-l', sanitizedText]);
+    // Send text with -l flag (literal) to avoid key interpretation issues in TUI apps.
+    // `--` ends tmux's option parsing, so text that starts with a hyphen is typed, not read as a flag.
+    const call = tmuxCall(socket, server, ['send-keys', '-t', paneId, '-l', '--', text]);
     if (call === null) return 'not_attempted';
     const printed = tmuxExec(call.args, {
       stripTmux: true,

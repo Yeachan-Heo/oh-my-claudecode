@@ -366,7 +366,7 @@ describe('panelQuotaTmux adapter', () => {
     vi.mocked(tmuxExec).mockReturnValue('');
     expect(panelQuotaTmux.sendContinue(PANE)).toBe('delivered');
     const calls = vi.mocked(tmuxExec).mock.calls.map((call) => call[0]);
-    expect(calls).toContainEqual(['send-keys', '-t', '%7', '-l', 'continue']);
+    expect(calls).toContainEqual(['send-keys', '-t', '%7', '-l', '--', 'continue']);
     expect(calls).toContainEqual(['send-keys', '-t', '%7', 'Enter']);
   });
 
@@ -382,7 +382,7 @@ describe('panelQuotaTmux adapter', () => {
     it('the text went in and the Enter failed: unconfirmed, because the text sits in the pane', () => {
       vi.mocked(tmuxExec).mockReturnValueOnce('').mockImplementationOnce(() => { throw exited(1); });
       expect(panelQuotaTmux.sendContinue(PANE)).toBe('unconfirmed');
-      expect(sendKeysCalls()).toEqual([['send-keys', '-t', '%7', '-l', 'continue'], ['send-keys', '-t', '%7', 'Enter']]);
+      expect(sendKeysCalls()).toEqual([['send-keys', '-t', '%7', '-l', '--', 'continue'], ['send-keys', '-t', '%7', 'Enter']]);
     });
 
     it('the text went in and the Enter timed out: unconfirmed', () => {
@@ -425,7 +425,7 @@ describe('panelQuotaTmux adapter', () => {
     it('the text without Enter is delivered when the text call succeeds', () => {
       vi.mocked(tmuxExec).mockReturnValue('');
       expect(sendToPaneOutcome('%7', 'continue', false)).toBe('delivered');
-      expect(sendKeysCalls()).toEqual([['send-keys', '-t', '%7', '-l', 'continue']]);
+      expect(sendKeysCalls()).toEqual([['send-keys', '-t', '%7', '-l', '--', 'continue']]);
     });
 
     it('sendToPane keeps its boolean: true only when the text and the Enter both went in', () => {
