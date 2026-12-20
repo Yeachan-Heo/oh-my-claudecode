@@ -79,6 +79,17 @@ describe('manager portfolio', () => {
     }
   });
 
+  it('finds the plan inventory beside the script when neither plugin root variable is set, as in a Bash call from a skill', () => {
+    const env = { ...process.env, HOME: work };
+    delete env.CLAUDE_PLUGIN_ROOT;
+    delete env.OMC_PLUGIN_ROOT;
+    const result = spawnSync(process.execPath, [
+      REPORT_CLI, 'status', '--root', rootWithPlan, '--since', '2026-12-17', '--tz', 'Europe/Berlin', '--now', '2026-12-18T09:00',
+    ], { encoding: 'utf8', timeout: 15000, env });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(rootWithPlan);
+  });
+
   it('nextWindow returns the newest full window and the missed ones after a long gap', () => {
     expect(nextWindow({ lastEnd: '2026-12-15T00:00', cadence: '1d', now: '2026-12-18T09:00' })).toEqual({
       window: { start: '2026-12-17T00:00', end: '2026-12-18T00:00' },
