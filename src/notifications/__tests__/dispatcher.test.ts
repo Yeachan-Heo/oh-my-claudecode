@@ -237,6 +237,20 @@ describe("sendDiscord", () => {
     expect(body.allowed_mentions.roles).toEqual(["12345678901234567"]);
   });
 
+  it("drops an invalid mention passed directly to sendDiscord instead of prefixing it", async () => {
+    const config: DiscordNotificationConfig = {
+      enabled: true,
+      webhookUrl: "https://discord.com/api/webhooks/123/abc",
+      mention: "A".repeat(2000),
+    };
+    await sendDiscord(config, { ...basePayload, message: "hello world" });
+    const call = vi.mocked(fetch).mock.calls[0];
+    const body = JSON.parse(call[1]!.body as string);
+    expect(body.content).not.toContain("AAAA");
+    expect(body.content.length).toBeLessThanOrEqual(2000);
+    expect(body.allowed_mentions.users).toBeUndefined();
+  });
+
   it("truncates message to 2000 chars when no mention", async () => {
     const longMessage = "A".repeat(2500);
     const config: DiscordNotificationConfig = {
