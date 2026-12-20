@@ -354,7 +354,8 @@ cmd_review() {
     elif [[ "$no_tmux" != "true" ]]; then
         log_info "Creating tmux session..."
         local tmux_result
-        tmux_result=$(psm_create_tmux_session "$session_name" "$worktree_path")
+        # The function returns 1 on error or an existing session; the status is read from its output below, so set -e must not end the review here.
+        tmux_result=$(psm_create_tmux_session "$session_name" "$worktree_path") || true
 
         local tmux_status
         IFS='|' read -r tmux_status _ <<< "$tmux_result"
