@@ -303,6 +303,11 @@ describe("enforcement patterns in process skills", () => {
     }
   });
 
+  it("names a pattern file with MANDATORY or CRITICAL words and no baseline entry", () => {
+    writeSkill(tmp, "plan", "---\nname: plan\ndescription: fixture\n---\n\nCRITICAL: do it.\n");
+    expect(emphasisErrors(tmp, "plan")).toEqual(["plan: 1 MANDATORY/CRITICAL, baseline is 0"]);
+  });
+
   it("keeps the test-engineer iron law as a bare code block without capitals", () => {
     expect(testEngineerRuleErrors(REPO_ROOT)).toEqual([]);
   });
