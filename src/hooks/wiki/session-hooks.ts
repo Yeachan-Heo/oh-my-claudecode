@@ -150,22 +150,31 @@ export function commitWikiSessionEndCaptureIntent(
 
       const existingPage = readPage(intent.root, intent.filename);
       if (!pageHasCaptureKey(existingPage, captureKey)) {
-        const dateSlug = intent.capturedAt.split('T')[0] ?? 'unknown-date';
-        writePageUnsafe(intent.root, {
-          filename: intent.filename,
-          frontmatter: {
-            title: `Session Log ${dateSlug}`,
-            tags: ['session-log', 'auto-captured'],
-            created: intent.capturedAt,
-            updated: intent.capturedAt,
-            sources: [intent.sessionId],
-            links: [],
-            category: 'session-log',
-            confidence: 'medium',
-            schemaVersion: WIKI_SCHEMA_VERSION,
-          },
-          content: `\n# Session Log ${dateSlug}\n\nAuto-captured session metadata.\nSession ID: ${intent.sessionId}\n<!-- omc-wiki-capture:${captureKey} -->\n\nReview and promote significant findings to curated wiki pages via \`wiki_ingest\`.\n`,
-        });
+        if (existingPage) {
+          // Same-day capture for the same session: keep the earlier capture and frontmatter.
+          writePageUnsafe(intent.root, {
+            ...existingPage,
+            content: `${existingPage.content}\nSession ID: ${intent.sessionId}\n<!-- omc-wiki-capture:${captureKey} -->\n`,
+          });
+        } else {
+          const dateSlug = intent.capturedAt.split('T')[0] ?? 'unknown-date';
+          writePageUnsafe(intent.root, {
+            filename: intent.filename,
+            frontmatter: {
+              title: `Session Log ${dateSlug}`,
+              tags: ['session-log', 'auto-captured'],
+              created: intent.capturedAt,
+              updated: intent.capturedAt,
+              sources: [intent.sessionId],
+              links: [],
+              category: 'session-log',
+              confidence: 'medium',
+              schemaVersion: WIKI_SCHEMA_VERSION,
+            },
+            content: `\n# Session Log ${dateSlug}\n\nAuto-captured session metadata.\nSession ID: ${intent.sessionId}\n<!-- omc-wiki-capture:${captureKey} -->\n\nReview and promote significant findings to curated wiki pages via \`wiki_ingest\`.\n`,
+          });
+        }
+        updateIndexUnsafe(intent.root);
       }
 
       if (!isBeforeDeadline(options.deadlineAt)) return;
