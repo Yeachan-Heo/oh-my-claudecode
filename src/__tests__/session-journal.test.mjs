@@ -247,4 +247,41 @@ describe('session journal: the hooks', () => {
     expect(prompts.map((row) => row.text)).toEqual([PROMPT_B]);
     expect(journalPath(join(project, '.omc'), 'k1')).toContain('session-journal');
   });
+
+  // Runs one tool hook with a PostToolUse or PostToolUseFailure input in the project; returns the journal rows (stdout is not read).
+  function toolHook(script, payload, extra) {
+    execFileSync(process.execPath, [join(REPO, 'scripts', script)], {
+      input: JSON.stringify({ session_id: 'h1', cwd: project, ...payload }),
+      encoding: 'utf-8',
+      env: { ...BASE_ENV(), ...extra },
+      timeout: 60000,
+    });
+    return readJournal(join(project, '.omc'), 'h1');
+  }
+  const EDIT = { tool_name: 'Edit', tool_input: { file_path: 'foo.ts' }, tool_response: { success: true } };
+  const TODOS = { tool_name: 'TodoWrite', tool_input: { todos: [{ content: 'Port the journal', status: 'in_progress' }] }, tool_response: { success: true } };
+  const FAILED_TEST = { tool_name: 'Bash', tool_input: { command: 'npm test' }, error: 'exit code 1: 2 tests failed' };
+
+  it('the PostToolUse hook writes the edits and the open tasks, the failure hook the error, with the switch on', () => {
+    toolHook('post-tool-verifier.mjs', EDIT, ON);
+    toolHook('post-tool-verifier.mjs', TODOS, ON);
+    const rows = toolHook('post-tool-use-failure.mjs', FAILED_TEST, ON);
+    expect(rows.map((row) => row.t)).toEqual(['file', 'tasks', 'error']);
+    expect(rows[0]).toMatchObject({ t: 'file', v: 'foo.ts' });
+    expect(rows[1].v).toEqual([{ text: 'Port the journal', status: 'in_progress' }]);
+    expect(rows[2]).toMatchObject({ t: 'error', tool: 'Bash' });
+    expect(rows[2].text).toContain('2 tests failed');
+  });
+
+  it('a user interrupt writes no error row, an ordinary failure one', () => {
+    expect(toolHook('post-tool-use-failure.mjs', FAILED_TEST, ON).map((row) => row.t)).toEqual(['error']);
+    const rows = toolHook('post-tool-use-failure.mjs', { ...FAILED_TEST, error: '[Request interrupted by user]', is_interrupt: true }, ON);
+    expect(rows.map((row) => row.t)).toEqual(['error']);
+  });
+
+  it('writes no row from either tool hook while the switch is off', () => {
+    toolHook('post-tool-verifier.mjs', EDIT, {});
+    toolHook('post-tool-verifier.mjs', TODOS, {});
+    expect(toolHook('post-tool-use-failure.mjs', FAILED_TEST, {})).toEqual([]);
+  });
 });
