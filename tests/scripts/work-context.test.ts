@@ -162,6 +162,12 @@ describe('scanProjectFiles', () => {
     expect(files).toContain('docs/guide.md');
   });
 
+  it('resolves a non-git .omc-workspace marker before scanning from a subdirectory', () => {
+    const root = tree({ '.omc-workspace': '{}', 'a.js': '', 'docs/guide.md': '' });
+    const files = scanProjectFiles(join(root, 'docs'));
+    expect(files).toEqual(expect.arrayContaining(['a.js', 'docs/guide.md']));
+  });
+
   it('caps scheduled directories as well as directory reads', () => {
     const root = tree({});
     for (let index = 0; index < 260; index += 1) mkdirSync(join(root, `dir-${index}`));
@@ -395,6 +401,27 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
     const cwd = projectWith({ 'package.json': '{}', 'docs/guide.md': '', 'docs/spec.pdf': '' });
     expect(runKeywordHook(cwd, 'help me', 'session-root', ON)).not.toContain(NOTE_START);
     expect(runKeywordHook(join(cwd, 'docs'), 'help me', 'session-subdir', ON)).not.toContain(NOTE_START);
+  });
+
+  it('keeps the workspace marker scope when scanning from a subdirectory', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'work-context-workspace-'));
+    cwds.push(cwd);
+    writeFileSync(join(cwd, '.omc-workspace'), '{}');
+    for (const name of ['a.js', 'b.js', 'c.js']) writeFileSync(join(cwd, name), '');
+    mkdirSync(join(cwd, 'docs'), { recursive: true });
+    writeFileSync(join(cwd, 'docs', 'a.md'), '');
+    writeFileSync(join(cwd, 'docs', 'b.md'), '');
+    expect(scanProjectFiles(join(cwd, 'docs'))).toEqual(expect.arrayContaining(['a.js', 'docs/a.md']));
+    expect(runKeywordHook(join(cwd, 'docs'), 'help me', 'session-workspace', ON)).not.toContain(NOTE_START);
+  });
+
+  it('includes the context note on an explicit /ralplan invocation', () => {
+    const cwd = fixtureProject();
+    writeWorkContextMode(join(cwd, '.omc'), 'knowledge');
+    const output = runKeywordHook(cwd, '/ralplan summarize the interviews', 'session-ralplan', ON);
+    expect(output).toContain(NOTE_START);
+    expect(output).toContain('[RALPLAN INIT]');
+    expect(runKeywordHook(cwd, '/ralplan summarize the interviews', 'session-ralplan', ON)).not.toContain(NOTE_START);
   });
 
   it('does not record the note when an early return drops it', () => {

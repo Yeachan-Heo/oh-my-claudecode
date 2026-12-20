@@ -134,17 +134,20 @@ function probeGitRoot(directory) {
 }
 
 function isSafeWorkspaceRoot(workspaceRoot) {
+  const candidate = resolve(workspaceRoot);
   const home = resolve(homedir());
-  const normalized = workspaceRoot.replace(/\\/g, '/');
-  let cursor = workspaceRoot;
+  const normalized = candidate.replace(/\\/g, '/');
+  if (!normalized || candidate === home || dirname(candidate) === candidate) return false;
+  if (candidate === '/tmp' || candidate === '/private/tmp') return false;
+  let cursor = candidate;
   while (true) {
     const name = basename(cursor).toLowerCase();
-    if (cursor === home || cursor === '/' || cursor === '/tmp' || name.startsWith('.') || ['.ssh', '.gnupg', '.aws', '.config', '.claude', '.codex', '.cache', '.npm', 'desktop', 'documents', 'downloads', 'pictures', 'music'].includes(name)) return false;
+    if ((name.startsWith('.') && name !== '.omc') || ['.ssh', '.gnupg', '.aws', '.config', '.claude', '.codex', '.cache', '.npm', 'desktop', 'documents', 'downloads', 'pictures', 'music'].includes(name)) return false;
     const parent = dirname(cursor);
     if (parent === cursor) break;
     cursor = parent;
   }
-  return normalized !== '';
+  return true;
 }
 
 /**

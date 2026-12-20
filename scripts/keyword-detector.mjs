@@ -2334,23 +2334,6 @@ async function main() {
       return;
     }
 
-    if (isExplicitRalplanSlashInvocation(prompt)) {
-      const activationError = activateRalplanStartupState(directory, prompt, sessionId, omcRoot);
-      if (activationError) {
-        console.log(JSON.stringify(createHookOutput(
-          `[OMC STATE ERROR] ${activationError} No ralplan state was activated.`,
-        )));
-        return;
-      }
-      console.log(JSON.stringify(createHookOutput(
-        `[RALPLAN INIT]\n` +
-        `Explicit /ralplan invoke detected during UserPromptSubmit.\n` +
-        `ralplan state has been initialized immediately and marked awaiting confirmation so the stop hook will not block this startup path.\n\n` +
-        createSkillInvocation('ralplan', prompt, '', directory)
-      )));
-      return;
-    }
-
     // Strip pasted system-echo blocks BEFORE any mode-keyword dispatch runs.
     // This covers both the hasActionableKeyword() call sites AND alternative
     // matchers (e.g. isAntiSlopCleanupRequest) that bypass it. The helper
@@ -2359,6 +2342,41 @@ async function main() {
     const cleanPrompt = stripSystemEchoes(
       sanitizeForKeywordDetection(prompt).toLowerCase(),
     );
+
+    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
+    // Its seen record is committed only when the note is included in the hook output.
+    let workContextNoteText = '';
+    let commitWorkContextNote = () => {};
+    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
+      const workContext = detectWorkContext({
+        prompt: cleanPrompt,
+        files: () => scanProjectFiles(directory),
+        state: readWorkContextMode(omcRoot),
+      });
+      const workContextNote = await workContextNoteFor(directory, sessionId, workContext);
+      commitWorkContextNote = workContextNote.commit;
+      workContextNoteText = workContextNote.text;
+    }
+
+    if (isExplicitRalplanSlashInvocation(prompt)) {
+      const activationError = activateRalplanStartupState(directory, prompt, sessionId, omcRoot);
+      if (activationError) {
+        commitWorkContextNote();
+        console.log(JSON.stringify(createHookOutput(
+          workContextNoteText + `[OMC STATE ERROR] ${activationError} No ralplan state was activated.`,
+        )));
+        return;
+      }
+      commitWorkContextNote();
+      console.log(JSON.stringify(createHookOutput(
+        workContextNoteText +
+        `[RALPLAN INIT]\n` +
+        `Explicit /ralplan invoke detected during UserPromptSubmit.\n` +
+        `ralplan state has been initialized immediately and marked awaiting confirmation so the stop hook will not block this startup path.\n\n` +
+        createSkillInvocation('ralplan', prompt, '', directory)
+      )));
+      return;
+    }
 
     // Collect all matching keywords
     const matches = [];
@@ -2507,20 +2525,7 @@ async function main() {
     const taskSizeDetectionConfig = loadTaskSizeDetectionConfig(directory);
     const taskSizeNotice = isTaskSizeNoticeEnabled();
     const taskSizeNotes = [];
-
-    // Knowledge Work context (OMC_KNOWLEDGE_MODE=1): a note for document work, given once per session and context change.
-    // Its seen record is committed only when the note is included in the hook output.
-    let commitWorkContextNote = () => {};
-    if (process.env.OMC_KNOWLEDGE_MODE === '1') {
-      const workContext = detectWorkContext({
-        prompt: cleanPrompt,
-        files: () => scanProjectFiles(directory),
-        state: readWorkContextMode(omcRoot),
-      });
-      const workContextNote = await workContextNoteFor(directory, sessionId, workContext);
-      commitWorkContextNote = workContextNote.commit;
-      if (workContextNote.text) taskSizeNotes.push(workContextNote.text);
-    }
+    if (workContextNoteText) taskSizeNotes.push(workContextNoteText);
 
     // RALPLAN gate (issue #997), applied before task-size suppression as in the TypeScript
     // bridge: an underspecified ralph prompt is redirected to ralplan, and the heavy-mode
