@@ -596,6 +596,14 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         });
         return { status: run.status, out: run.stdout.trim(), err: run.stderr };
       };
+      const doctorRootOf = (overrides: Record<string, string>) => {
+        const run = spawnSync('bash', ['-c', `bash() { echo "\${OMC_SETUP_DOCTOR_ROOT:-unset}"; }\n${runnable(block)}`], {
+          encoding: 'utf8',
+          timeout: 30_000,
+          env: { ...process.env, CLAUDE_CONFIG_DIR: configDir, HOME: dir, USERPROFILE: dir, OMC_PLUGIN_ROOT: ROOT, CLAUDE_PLUGIN_ROOT: ROOT, ...overrides },
+        });
+        return { status: run.status, out: run.stdout.trim(), err: run.stderr };
+      };
       try {
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n');
@@ -619,6 +627,10 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         if (posix) {
           expect(styleOf(`${dir}/link/../profile`)).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         }
+        // A missing external CLAUDE_PLUGIN_ROOT falls back to OMC_PLUGIN_ROOT, while a missing managed root is retained.
+        expect(doctorRootOf({ CLAUDE_PLUGIN_ROOT: path.join(dir, 'deleted-install') }).out).toBe(ROOT);
+        const missingManaged = path.join(dir, 'old', '.claude', 'plugins', 'cache', 'omc', 'oh-my-claudecode', '5.20.0');
+        expect(doctorRootOf({ CLAUDE_PLUGIN_ROOT: missingManaged }).out).toBe(missingManaged);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
