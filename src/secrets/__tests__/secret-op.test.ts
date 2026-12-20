@@ -1,0 +1,131 @@
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import * as store from '../../../scripts/lib/secret-store.mjs';
+import { readAudit } from '../../../scripts/lib/secret-audit.mjs';
+import { rewriteSecretCommand } from '../../../scripts/lib/secret-substitute.mjs';
+import { secretCommand } from '../../cli/commands/secret.js';
+
+// 1Password items in the secrets store: no value on disk, a policy per item, a time-limited grant and an audit table.
+const T0 = Date.parse('2026-12-19T10:00:00Z');
+const MINUTE = 60_000;
+const REF = 'op://V/I/deploy';
+
+let home: string;
+let dir: string;
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'secret-op-'));
+  dir = join(home, 'omc', 'secrets');
+  vi.stubEnv('OMC_HOME', join(home, 'omc'));
+  vi.stubEnv('OMC_ENABLE_TOOLS', 'secrets');
+  vi.stubEnv('CLAUDE_CONFIG_DIR', join(home, 'claude'));
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  rmSync(home, { recursive: true, force: true });
+});
+
+/** A fake `op` on PATH that prints 123:ABC for op://V/I/f, and the service token file (mode 0600). */
+function fakeOpOnPath(): void {
+  const bin = join(home, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const op = join(bin, 'op');
+  writeFileSync(op, `#!${process.execPath}\nif (process.argv[2] === 'read' && process.argv[3] === 'op://V/I/f') process.stdout.write('123:ABC\\n');\nelse process.exit(2);\n`);
+  chmodSync(op, 0o755);
+  const tokenDir = join(home, 'claude', '.omc', 'secrets');
+  mkdirSync(tokenDir, { recursive: true });
+  const tokenFile = join(tokenDir, 'op-token');
+  writeFileSync(tokenFile, 'ops_test_service_token\n');
+  chmodSync(tokenFile, 0o600);
+  vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
+}
+
+function auditRowsRaw(): Record<string, unknown>[] {
+  const db = new Database(join(dir, 'audit.sqlite'), { readonly: true });
+  try {
+    return db.prepare('SELECT * FROM secret_audit').all() as Record<string, unknown>[];
+  } finally {
+    db.close();
+  }
+}
+
+describe('1Password items in the secrets store', () => {
+  it('stores an op item with its reference and policy, and no value', () => {
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'auto', allowedHosts: ['deploy.example.com'] }, T0);
+    const file = JSON.parse(readFileSync(join(dir, 'store.json'), 'utf8')) as { entries: Record<string, unknown>[] };
+    expect(file.entries).toHaveLength(1);
+    expect(file.entries[0]).toMatchObject({
+      name: 'DEPLOY',
+      source: 'op',
+      ref: REF,
+      policy: 'auto',
+      grantTtlHours: 1,
+      allowedHosts: ['deploy.example.com'],
+    });
+    expect(file.entries[0]).not.toHaveProperty('value');
+  });
+
+  it('refuses a reference that is not op:// and a policy it does not know', () => {
+    expect(() => store.setOpItem(dir, { name: 'DEPLOY', ref: 'https://example.com/x', policy: 'auto' })).toThrow(/op:\/\//);
+    expect(() => store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'maybe' })).toThrow(/policy/);
+  });
+
+  it('a deny item is refused in a Bash marker and the refusal is audited', () => {
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'deny' }, T0);
+    const result = rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir, now: T0 });
+    expect(result?.command).toBeUndefined();
+    expect(result?.deny).toMatch(/DEPLOY/);
+    expect(readAudit(dir).map((row) => [row.name, row.decision])).toEqual([['DEPLOY', 'deny']]);
+  });
+
+  it('an auto item is rewritten, and the audit table holds no value', () => {
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'auto' }, T0);
+    const result = rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir, now: T0 });
+    expect(result?.deny).toBeUndefined();
+    expect(result?.command).toMatch(/omc secret get DEPLOY --nonce [A-Za-z0-9_-]+/);
+    const rows = auditRowsRaw();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ name: 'DEPLOY', decision: 'allow' });
+    expect(JSON.stringify(rows)).not.toContain('123:ABC');
+  });
+
+  it('an approve item is refused without a grant, passes with a one-hour grant, and is refused again after 61 minutes', () => {
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'approve', grantTtlHours: 1 }, T0);
+    expect(rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir, now: T0 })?.deny).toMatch(/omc secret approve DEPLOY/);
+    store.grantOp(dir, 'DEPLOY', T0);
+    expect(rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir, now: T0 + MINUTE })?.deny).toBeUndefined();
+    expect(rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir, now: T0 + 61 * MINUTE })?.deny).toMatch(/omc secret approve DEPLOY/);
+  });
+
+  it('the nonce read of an op item returns its reference, not a value', () => {
+    store.setOpItem(dir, { name: 'DEPLOY', ref: REF, policy: 'auto' }, T0);
+    const nonce = store.issueNonce(dir, 'DEPLOY', T0);
+    expect(store.redeemNonceTarget(dir, 'DEPLOY', nonce, T0)).toEqual({ source: 'op', ref: REF });
+  });
+
+  it('omc secret op and omc secret approve store and grant the item from the command line', async () => {
+    await secretCommand().parseAsync(['node', 'secret', 'op', 'DEPLOY', '--ref', REF, '--policy', 'approve', '--grant-ttl-hours', '1'], { from: 'node' });
+    await secretCommand().parseAsync(['node', 'secret', 'approve', 'DEPLOY'], { from: 'node' });
+    expect(store.listSecrets(dir)).toEqual([expect.objectContaining({ name: 'DEPLOY', kind: 'op', policy: 'approve' })]);
+    expect(rewriteSecretCommand('echo {{omc-secret:DEPLOY}}', { dir })?.deny).toBeUndefined();
+  });
+
+  it('omc secret get reads the item with opRead when the nonce is valid, and audits the read', async () => {
+    fakeOpOnPath();
+    store.setOpItem(dir, { name: 'DEPLOY', ref: 'op://V/I/f', policy: 'auto' });
+    const nonce = store.issueNonce(dir, 'DEPLOY');
+    const written: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      written.push(String(chunk));
+      return true;
+    });
+    await secretCommand().parseAsync(['node', 'secret', 'get', 'DEPLOY', '--nonce', nonce], { from: 'node' });
+    expect(written.join('')).toBe('123:ABC');
+    expect(readAudit(dir).map((row) => row.decision)).toEqual(['read']);
+  });
+});

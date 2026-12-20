@@ -2,12 +2,14 @@
 // replaces it in the command it runs, as the last step before the output. An env secret becomes a read through
 // `omc secret get NAME --nonce N`: the nonce is one use and valid for ten minutes. The model cannot write that read, or the
 // `omc secret proxy` wrapper of a protected marker, itself: a command that tries is refused. The host check reads the text of the command: it is a guard, not a sandbox. The hook asks the
-// person before a rewritten command runs, and shows the command as the model wrote it.
+// person before a rewritten command runs, and shows the command as the model wrote it. A 1Password item is read the same way, but its
+// policy is checked first and every decision is audited (secret-audit.mjs).
 
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve, sep } from 'node:path';
-import { issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
+import { recordAudit } from './secret-audit.mjs';
+import { grantActive, issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
 
 const MARKER = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}/g;
 const MARKER_START = /\{\{omc-secret:/;
@@ -68,15 +70,51 @@ function quotingAt(command, index) {
   return state;
 }
 
+// The decision of a 1Password item's policy at `now`: allow, or deny / pending with the reason the audit log keeps.
+function opVerdict(entry, now) {
+  if (entry.policy === 'deny') return { decision: 'deny', reason: 'policy deny' };
+  if (entry.policy === 'approve' && !grantActive(entry, now)) return { decision: 'pending', reason: 'no grant' };
+  return { decision: 'allow', reason: entry.policy === 'approve' ? 'grant' : 'policy auto' };
+}
+
+function opDenial(name, decision) {
+  return decision === 'deny'
+    ? `[SECRETS] ${name} is set to deny: no command may use it`
+    : `[SECRETS] ${name} needs approval: the person runs omc secret approve ${name}`;
+}
+
+// The refusal of a stored value whose allowedHosts do not cover the hosts of the command, or null.
+function hostDenial(name, entry, hosts) {
+  if (entry.allowedHosts.length === 0) return null;
+  if (hosts.length === 0) {
+    return `[SECRETS] ${name} is limited to allowed hosts (${entry.allowedHosts.join(', ')}) and the command names none`;
+  }
+  const outside = hosts.filter((host) => !entry.allowedHosts.includes(host));
+  if (outside.length > 0) {
+    return `[SECRETS] ${name} may not be sent to ${outside.join(', ')}: allowed hosts are ${entry.allowedHosts.join(', ')}`;
+  }
+  return null;
+}
+
+// A refused 1Password item is audited. The refusal stands even when the row cannot be written: a refusal is the safe outcome.
+function refuseOp(dir, name, decision, reason, message, now) {
+  try {
+    recordAudit(dir, { name, decision, reason }, now);
+  } catch {
+    // No row: the refusal is the same.
+  }
+  return { deny: message };
+}
+
 /**
  * Replaces the markers of a command. Returns null when the command has no marker; `{ command }` with every marker replaced;
  * or `{ deny }` with the reason, when a marker is malformed, names no stored secret, sits in single quotes, or names a secret the
- * command may not use.
+ * command may not use, or a 1Password item whose policy refuses it.
  *
  * An env marker becomes a nonce read: `$(omc secret get NAME --nonce N)` inside double quotes, `"$(...)"` where it stands bare. A
  * protected marker becomes the variable `${NAME}`, and the whole command runs under
  * `omc secret proxy --names NAME -- bash -c '<command>'`, which starts the egress proxy for that command only. The host text check
- * applies to env secrets only: the proxy checks the host of every request for a protected secret.
+ * applies to env secrets and 1Password items only: the proxy checks the host of every request for a protected secret.
  */
 export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.now() } = {}) {
   if (!hasSecretMarker(command)) return null;
@@ -87,20 +125,33 @@ export function rewriteSecretCommand(command, { dir = secretsDir(), now = Date.n
   const entries = new Map(loadEntries(dir).map((entry) => [entry.name, entry]));
   const names = [...new Set(matches.map((match) => match[1]))];
   const hosts = hostsIn(command);
+  const allowed = [];
   for (const name of names) {
     const entry = entries.get(name);
     if (!entry) return { deny: `[SECRETS] no secret named ${name}: the person stores it with omc secret set ${name}` };
+    if (entry.source === 'op') {
+      const verdict = opVerdict(entry, now);
+      if (verdict.decision !== 'allow') {
+        return refuseOp(dir, name, verdict.decision, verdict.reason, opDenial(name, verdict.decision), now);
+      }
+      const denial = hostDenial(name, entry, hosts);
+      if (denial) return refuseOp(dir, name, 'deny', 'host not in allowedHosts', denial, now);
+      allowed.push({ name, reason: verdict.reason });
+      continue;
+    }
     if (entry.kind === 'protected') {
       if (entry.allowedHosts.length === 0) return { deny: `[SECRETS] ${name} has no allowed host, so no request could carry it` };
       continue;
     }
-    if (entry.allowedHosts.length === 0) continue;
-    if (hosts.length === 0) {
-      return { deny: `[SECRETS] ${name} is limited to allowed hosts (${entry.allowedHosts.join(', ')}) and the command names none` };
-    }
-    const outside = hosts.filter((host) => !entry.allowedHosts.includes(host));
-    if (outside.length > 0) {
-      return { deny: `[SECRETS] ${name} may not be sent to ${outside.join(', ')}: allowed hosts are ${entry.allowedHosts.join(', ')}` };
+    const denial = hostDenial(name, entry, hosts);
+    if (denial) return { deny: denial };
+  }
+  // A use of a 1Password item is audited before the command is rewritten; without the row the use does not happen.
+  for (const { name, reason } of allowed) {
+    try {
+      recordAudit(dir, { name, decision: 'allow', reason }, now);
+    } catch {
+      return { deny: `[SECRETS] ${name} is not used: the audit log cannot be written` };
     }
   }
   for (const match of matches) {

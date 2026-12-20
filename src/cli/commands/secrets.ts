@@ -3,20 +3,28 @@
  *
  * Reads .omc-config.json in the Claude config directory and reports the JSON path of every non-empty botToken,
  * webhookUrl or appToken under `notifications` and `notificationProfiles`. Values are never printed. With --helper
- * the secrets helper is run once and any status other than ok is an error. Exit codes: 0 clean, 1 plain text found,
- * 2 error.
+ * the secrets helper is run once: each name read from 1Password (`secrets.op`) is listed with its status, and any helper
+ * status other than ok is an error. Exit codes: 0 clean, 1 plain text found, 2 error or helper failure.
+ *
+ * `omc secrets audit --op` lists the decisions taken for 1Password items (never a value).
  */
 
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { loadSecretsHelper } from '../../notifications/secrets-helper.js';
+import { readAudit } from '../../../scripts/lib/secret-audit.mjs';
+import { secretsDir } from '../../../scripts/lib/secret-store.mjs';
 
 const SECRET_KEYS: ReadonlySet<string> = new Set(['botToken', 'webhookUrl', 'appToken']);
 
 export interface SecretsCheckOptions {
   json?: boolean;
   helper?: boolean;
+}
+
+export interface SecretsAuditOptions {
+  op?: boolean;
 }
 
 class SecretsCheckError extends Error {}
@@ -58,25 +66,51 @@ function readConfig(): Record<string, unknown> | null {
   return parsed;
 }
 
-/** Runs the check and prints the result. Returns the exit code: 0 clean, 1 plain text found, 2 error. */
+/** Runs the check and prints the result. Returns the exit code: 0 clean, 1 plain text found, 2 error or helper failure. */
 export function secretsCheckCommand(options: SecretsCheckOptions): number {
   try {
-    if (options.helper) {
-      const { status } = loadSecretsHelper(Number.POSITIVE_INFINITY);
-      if (status !== 'ok') throw new SecretsCheckError(`secrets helper ${status}`);
-    }
+    const helper = options.helper ? loadSecretsHelper(Number.POSITIVE_INFINITY) : undefined;
     const raw = readConfig();
     const findings = raw ? plainSecretPaths(raw) : [];
+    const helperOk = helper === undefined || helper.status === 'ok';
     if (options.json) {
-      console.log(JSON.stringify({ ok: findings.length === 0, findings: findings.map((path) => ({ path })) }, null, 2));
-    } else if (findings.length === 0) {
-      console.log('secrets check: no plain-text notification secret found');
+      console.log(JSON.stringify({
+        ok: findings.length === 0 && helperOk,
+        findings: findings.map((path) => ({ path })),
+        ...(helper ? { helper: { status: helper.status, attempts: helper.opAttempts } } : {}),
+      }, null, 2));
     } else {
-      for (const path of findings) console.log(`plain-text secret: ${path}`);
+      if (findings.length === 0) console.log('secrets check: no plain-text notification secret found');
+      else for (const path of findings) console.log(`plain-text secret: ${path}`);
+      if (helper) {
+        console.log(`secrets helper: ${helper.status}`);
+        for (const attempt of helper.opAttempts) console.log(`op ${attempt.name}: ${attempt.status}`);
+      }
+    }
+    if (!helperOk) {
+      console.error(`secrets check: secrets helper ${helper?.status}`);
+      return 2;
     }
     return findings.length === 0 ? 0 : 1;
   } catch (error) {
     console.error(`secrets check: ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
+}
+
+/** `omc secrets audit --op`: the decisions taken for 1Password items, oldest first. Returns the exit code. */
+export function secretsAuditCommand(options: SecretsAuditOptions): number {
+  if (!options.op) {
+    console.error('secrets audit: use --op (only 1Password item decisions are audited)');
+    return 2;
+  }
+  try {
+    const rows = readAudit(secretsDir());
+    if (rows.length === 0) console.log('no 1Password decisions recorded');
+    for (const row of rows) console.log(`${row.ts}  ${row.name}  ${row.decision}  ${row.reason}`);
+    return 0;
+  } catch (error) {
+    console.error(`secrets audit: ${error instanceof Error ? error.message : String(error)}`);
     return 2;
   }
 }

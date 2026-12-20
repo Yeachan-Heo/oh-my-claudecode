@@ -61,7 +61,7 @@ import { secretCommand } from './commands/secret.js';
 import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/capabilities.js';
 import { publicCheckCommand } from './commands/public-check.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
-import { secretsCheckCommand } from './commands/secrets.js';
+import { secretsAuditCommand, secretsCheckCommand } from './commands/secrets.js';
 import { buildPolicyCommand } from './commands/policy.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
@@ -1855,21 +1855,29 @@ Examples:
 
 const secretsCmd = program
   .command('secrets')
-  .description('Notification secrets: check for plain-text tokens in the config file');
+  .description('Notification secrets: check for plain-text tokens in the config file, and audit 1Password item decisions');
 
 secretsCmd
   .command('check')
   .description('Report plain-text notification tokens in the config file (values are not printed)')
   .option('--json', 'Output as JSON')
-  .option('--helper', 'Also run the secrets helper once and fail unless it succeeds (needs OMC_SECRETS_HELPER=1)')
+  .option('--helper', 'Also run the secrets helper once and list each secrets.op name with its status (needs OMC_SECRETS_HELPER=1 or OMC_SECRETS_OP=1)')
   .addHelpText('after', `
-Exit codes: 0 clean, 1 plain text found, 2 error.
+Exit codes: 0 clean, 1 plain text found, 2 error or helper failure.
 
 Examples:
   $ omc secrets check
   $ omc secrets check --json --helper`)
   .action((options) => {
     process.exit(secretsCheckCommand(options));
+  });
+
+secretsCmd
+  .command('audit')
+  .description('List the decisions taken for 1Password items (values and references are never recorded)')
+  .option('--op', 'the 1Password item decisions (the only kind audited)')
+  .action((options) => {
+    process.exit(secretsAuditCommand(options));
   });
 
 /**
