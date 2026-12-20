@@ -1579,6 +1579,16 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                             values.append(own)
                     except Exception:
                         pass
+            for w in words:
+                for m in PARAMETER.finditer(w):
+                    if m.group(3) in (':=', '=') and m.group(2) in current:
+                        try:
+                            values = current.setdefault(m.group(2), [])
+                            own = own_value(m.group(2), m.group(4))
+                            if own not in values:
+                                values.append(own)
+                        except Exception:
+                            pass
         return moves
     chain, moved_at, entered = moved and not defines, [], []   # for each simple command: `entered`, whether the directory of the shell is known where its words are expanded (before -C, which moves only the program it runs); whether it moves its own working directory (-C, --directory, --chdir) or a cd stands before it in its chain, or the command it is quoted in moved: the shell runs a relative path from there
     moved_dirs = []   # the known absolute directories that each simple command moves to (cd, pushd, wrapper -C): later commands may name a relative operand there
@@ -1881,8 +1891,10 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             index = source_operand_index(words, command_word(words), redirect_words(words))
             if index is not None:
                 for variant in literal_parameter_variants(words[index], current):
-                    for candidate in variant.split():
-                        hits.extend(source_hits(candidate, None))
+                    hits.extend(source_hits(variant, None))
+                    if re.search(r'[ \t\n]', variant):
+                        for candidate in variant.split():
+                            hits.extend(source_hits(candidate, None))
             for token in words:
                 if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
                     hits.extend(source_candidates(token, depth + 1, current))
@@ -1904,6 +1916,16 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                             values.append(own)
                     except Exception:
                         pass
+            for w in words:
+                for m in PARAMETER.finditer(w):
+                    if m.group(3) in (':=', '=') and m.group(2) in current:
+                        try:
+                            values = current.setdefault(m.group(2), [])
+                            own = own_value(m.group(2), m.group(4))
+                            if own not in values:
+                                values.append(own)
+                        except Exception:
+                            pass
         return list(dict.fromkeys(hits))
 
     tokens = collect(command, 0, MAX_COMMAND_WORDS)
@@ -2041,12 +2063,25 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             outputs[os.path.normcase(os.path.normpath(out))] = out
         except (TypeError, ValueError):
             pass
+    existing_outputs = []
+    for out in outputs.values():
+        try:
+            if out not in existing_outputs and os.path.exists(out):
+                existing_outputs.append(out)
+        except (OSError, ValueError):
+            pass
 
-    def output_matches(key):
+    def output_matches(key, path=None):
         if key in outputs:
             return [outputs[key]]
         if expand_globs and any(c in key for c in '*?['):
             return [out for out_key, out in outputs.items() if fnmatch.fnmatchcase(out_key, key)]
+        if existing_outputs and path and os.path.isabs(path) and not any(c in path for c in '*?['):
+            try:
+                if os.path.exists(path):
+                    return [out for out in existing_outputs if same_file(path, out)]
+            except (OSError, ValueError):
+                pass
         return []
 
     for word in words:
@@ -2055,7 +2090,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 key = os.path.normcase(os.path.normpath(path))
             except (TypeError, ValueError):
                 continue
-            for out in output_matches(key):
+            for out in output_matches(key, path):
                 if out in recovered:
                     continue
                 recovered.add(out)
@@ -2078,7 +2113,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 directories = cwd_dirs
                 relative = path
             else:
-                if os.path.isabs(path) or path.startswith('-') or ':' in path or not os.path.dirname(path):
+                if os.path.isabs(path) or path.startswith('-') or ':' in path:
                     continue
                 directories = cwd_dirs
                 relative = path
@@ -2089,7 +2124,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                         key = os.path.normcase(os.path.normpath(base))
                     except (TypeError, ValueError):
                         continue
-                    for out in output_matches(key):
+                    for out in output_matches(key, base):
                         if out in recovered:
                             continue
                         recovered.add(out)
