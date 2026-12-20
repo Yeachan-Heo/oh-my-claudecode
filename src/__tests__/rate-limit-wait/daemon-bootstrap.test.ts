@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
+import { EventEmitter } from 'events';
 import { getUsageProfileHash } from '../../features/rate-limit-wait/daemon-state.js';
 import type { DaemonConfig } from '../../features/rate-limit-wait/types.js';
 
@@ -135,7 +136,7 @@ describe('daemon bootstrap', () => {
 
     expect(mockSpawn).toHaveBeenCalledTimes(1);
     const [command, args, spawnOptions] = mockSpawn.mock.calls[0]!;
-    expect(command).toBe('node');
+    expect(command).toBe(process.execPath);
     expect(args[0]).toBe('-e');
     expect(args[1]).toContain("import(\"file:///repo/dist/features/rate-limit-wait/daemon.js\")");
     expect(spawnOptions?.detached).toBe(true);
@@ -295,5 +296,23 @@ describe('daemon bootstrap', () => {
     expect(result.success).toBe(false);
     expect(result.message).toBe('Daemon is already running');
     expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('survives a failed spawn without an unhandled error and removes the config file', () => {
+    const child = Object.assign(new EventEmitter(), { pid: undefined, unref: vi.fn() });
+    mockSpawn.mockReturnValue(child as any);
+
+    const result = startDaemon({
+      stateFilePath: join(testDir, 'state.json'),
+      pidFilePath: join(testDir, 'daemon.pid'),
+      logFilePath: join(testDir, 'daemon.log'),
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe('Failed to start daemon process');
+    const configPath = mockSpawn.mock.calls[0]![2].env.OMC_DAEMON_CONFIG_FILE;
+    expect(existsSync(configPath)).toBe(false);
+    // A missing binary is reported as an 'error' event; without a listener it throws in the caller.
+    expect(() => child.emit('error', new Error('spawn node ENOENT'))).not.toThrow();
   });
 });
