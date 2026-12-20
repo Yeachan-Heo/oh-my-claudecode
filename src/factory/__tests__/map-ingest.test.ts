@@ -15,7 +15,7 @@ import * as fsModule from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { defaultGhRunner, drainTrackedChild, executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderMapPlan, type GhRunner } from '../map-ingest.js';
-import { isProcessAlive } from '../../platform/index.js';
+import { getProcessStartIdentitySync, isProcessAlive } from '../../platform/index.js';
 import * as platform from '../../platform/index.js';
 import { WAYFINDER_TASK_AFK_LABEL, WAYFINDER_AWAITING_HUMAN_LABEL, type TicketRecord } from '../map-frontier.js';
 
@@ -332,6 +332,65 @@ describe('defaultGhRunner tracking', () => {
       Object.defineProperty(process, 'platform', originalPlatform);
       identitySpy.mockRestore();
       spawnSyncMock.mockClear();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('drain treats an unavailable identity probe as unconfirmed and preserves the fence', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const spawnSyncMock = childProcess.spawnSync as unknown as ReturnType<typeof vi.fn>;
+    const identitySpy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue(null);
+    const root = mkdtempSync(join(tmpdir(), 'gh-drain-unverified-'));
+    const pidFile = join(root, 'gh.pid');
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    writeFileSync(pidFile, JSON.stringify({ pid: child.pid, start: 'recorded-start', token: 'unused-token' }));
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    spawnSyncMock.mockClear();
+    try {
+      expect(drainTrackedChild(pidFile, 'unused-token', false)).toBe(false);
+      expect(spawnSyncMock.mock.calls.some((call) => call[0] === 'powershell')).toBe(false);
+      expect(isProcessAlive(child.pid!)).toBe(true);
+    } finally {
+      child.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once('exit', () => resolve());
+      });
+      Object.defineProperty(process, 'platform', originalPlatform);
+      identitySpy.mockRestore();
+      spawnSyncMock.mockClear();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('drain reports unconfirmed when the tracked child kill is rejected', async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const root = mkdtempSync(join(tmpdir(), 'gh-drain-killfail-'));
+    const pidFile = join(root, 'gh.pid');
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    writeFileSync(pidFile, JSON.stringify({
+      pid: child.pid,
+      start: getProcessStartIdentitySync(child.pid!),
+      token: 'unused-token',
+    }));
+    const originalKill = process.kill.bind(process);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(((...args: Parameters<typeof process.kill>) => {
+      if (args[1] === 'SIGKILL') throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+      return originalKill(...args);
+    }) as typeof process.kill);
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true, enumerable: true, writable: false });
+    try {
+      expect(drainTrackedChild(pidFile, 'unused-token', false)).toBe(false);
+      expect(isProcessAlive(child.pid!)).toBe(true);
+    } finally {
+      killSpy.mockRestore();
+      child.kill('SIGKILL');
+      await new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once('exit', () => resolve());
+      });
+      Object.defineProperty(process, 'platform', originalPlatform);
       rmSync(root, { recursive: true, force: true });
     }
   });

@@ -208,9 +208,10 @@ function clearEffectChildPidFile(stateDir: string, key: string): void {
   const pidFile = effectsChildPidPath(stateDir, key);
   try {
     const parsed = JSON.parse(readFileSync(pidFile, 'utf-8')) as { cleanupPending?: unknown } | null;
-    if (parsed && parsed.cleanupPending === true) return;
+    // Fail closed: preserve pending, unmarked, or corrupt markers as ownership fences.
+    if (!parsed || typeof parsed !== 'object' || parsed.cleanupPending !== false) return;
   } catch {
-    // Missing or non-JSON markers are safe to clear.
+    return;
   }
   rmSync(pidFile, { force: true });
 }
