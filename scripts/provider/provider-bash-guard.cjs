@@ -491,39 +491,103 @@ const CREDENTIAL_MESSAGE = 'reading credential files and the environment of a pr
 // A token variable is refused by its reference ($ANTHROPIC_CUSTOM_HEADERS, ${ANTHROPIC_AUTH_TOKEN}, %ANTHROPIC_API_KEY%), and an indirect expansion ${!x} and a glob in /proc
 // by their text. The command word is read at its position (the first word of a statement that is no assignment, shell word, shell, wrapper, option or duration),
 // so a word in a message or an argument (git commit -m "set up CI", kubectl set image, grep -r anthropic) is no hit.
-const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the session (env with no command or with a printing command, printenv, export or declare with -p or no name, set with no argument, Env:) or names a token variable (ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY); instead name the one value you need, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), or read a file with the Read and Grep tools';
+const CREDENTIAL_ENV_MESSAGE = 'the command prints the environment of the session (env with no command or with a printing command, printenv, export or declare with -p or no name, set with no argument, Env:, ps with an option word that holds e) or names a token variable (ANTHROPIC_CUSTOM_HEADERS, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY); instead name the one value you need, use the forms that print nothing (export NAME=value, set -eu, env NAME=value command), or read a file with the Read and Grep tools';
 const CREDENTIAL_ENV_TEXT = [/\$\{?ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|%ANTHROPIC_(?:CUSTOM_HEADERS|AUTH_TOKEN|API_KEY)|\$env:ANTHROPIC_/i, /\/proc\/[^\s;|&]*[*?[{]/];
 const CREDENTIAL_ENV_PRINTERS = new Set(['env', 'printenv', 'export', 'declare', 'typeset', 'set', 'get-variable', 'getenvironmentvariable', 'getenvironmentvariables']);
 const isAssignment = (w) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
-// The printing forms: env prints when no command follows its options and assignments (-u, -C and --unset, --chdir take an argument, which is no command; -S takes
+// The printing forms: env prints when no command follows its options and assignments (envOptions reads its options as env does, the value of -u and -C is no command; -S takes
 // the command line itself), and when the command it runs prints (env printenv, env -i printenv, env -- printenv); export, declare and typeset print with -p or with
 // no name; set prints with no argument.
-const ENV_OPTIONS_WITH_ARGUMENT = new Set(['-u', '--unset', '-C', '--chdir']);
+// The options of `env --help`: the short ones that take a value (-a, -u, -C, -S), the short flags, and the long ones with their kind of value
+// (required: the next word unless `=`; optional: only with `=`). A long option may be given by any unique prefix, as getopt reads it.
+const ENV_SHORT_VALUE = new Set(['a', 'u', 'C', 'S']);
+const ENV_SHORT_FLAG = new Set(['i', '0', 'v']);
+const ENV_LONG = new Map([['argv0', 'required'], ['unset', 'required'], ['chdir', 'required'], ['split-string', 'required'], ['block-signal', 'optional'], ['default-signal', 'optional'], ['ignore-signal', 'optional'], ['ignore-environment', 'none'], ['null', 'none'], ['debug', 'none'], ['list-signal-handling', 'none'], ['help', 'none'], ['version', 'none']]);
+// Reads env's options the way its getopt does. Returns `end`, the index of the command word (-1 when none follows), `split`, the value of -S, and `unknown`
+// when an option is not one of env's, so the command cannot be located and the statement is refused.
+const envOptions = (args) => {
+  let split;
+  for (let k = 0; k < args.length; k += 1) {
+    const w = args[k];
+    if (w === '--') return { end: k + 1 < args.length ? k + 1 : -1, split };
+    if (w.startsWith('--')) {
+      const eq = w.indexOf('=');
+      const name = eq < 0 ? w.slice(2) : w.slice(2, eq);
+      const found = ENV_LONG.has(name) ? [name] : [...ENV_LONG.keys()].filter((long) => long.startsWith(name));
+      if (found.length !== 1) return { unknown: true };
+      let value = eq < 0 ? undefined : w.slice(eq + 1);
+      if (eq < 0 && ENV_LONG.get(found[0]) === 'required') { k += 1; value = args[k]; if (value === undefined) return { unknown: true }; }
+      if (found[0] === 'split-string') split = value;
+      continue;
+    }
+    if (w.startsWith('-') && w !== '-') {
+      for (let j = 1; j < w.length; j += 1) {
+        const c = w[j];
+        if (ENV_SHORT_VALUE.has(c)) {
+          let value = w.slice(j + 1);
+          if (value === '') { k += 1; value = args[k]; if (value === undefined) return { unknown: true }; }
+          if (c === 'S') split = value;
+          break;
+        }
+        if (!ENV_SHORT_FLAG.has(c)) return { unknown: true };
+      }
+      continue;
+    }
+    if (w === '-' || isAssignment(w)) continue;
+    return { end: k, split };
+  }
+  return { end: -1, split };
+};
 const printsEnvironment = (name, args) => {
   if (name === 'env') {
-    for (let k = 0; k < args.length; k++) {
-      const w = args[k];
-      if (w === '-S' || w === '--split-string') return args[k + 1] !== undefined && credentialEnvHit(args[k + 1]) !== null;
-      if (ENV_OPTIONS_WITH_ARGUMENT.has(w)) { k++; continue; }
-      if (!(w.startsWith('-') || isAssignment(w))) return statementPrints(args.slice(k).join(' ')); // a command follows: env prints when that command prints
-    }
-    return true;
+    const o = envOptions(args);
+    if (o.unknown) return true; // an option env does not know: the command cannot be located, so the statement is refused
+    const splitHit = o.split !== undefined && credentialEnvHit(o.split, o.split) !== null;
+    if (o.end < 0) return o.split === undefined || splitHit;
+    return splitHit || statementPrints(args.slice(o.end)); // a command follows: env prints when that command prints
   }
-  if (name === 'export' || name === 'declare' || name === 'typeset') return args.every((w) => w.startsWith('-')) || args.includes('-p');
+  if (name === 'export' || name === 'declare' || name === 'typeset') return args.every((w) => w.startsWith('-')) || args.some((w) => /^-[A-Za-z]*p/.test(w));
   if (name === 'set') return args.length === 0;
   return true;
 };
 // The options that take the next word as their value (sudo -u USER, sudo -g GROUP, xargs -I STR, nice -n N): that word is no command word.
-const OPTIONS_TAKING_VALUE = new Set(['-u', '--user', '-g', '--group', '-C', '--chdir', '-D', '-I', '-n', '-S', '--split-string', '-p']);
+// Each wrapper has its own value options (the lists of its --help and man page): the word after such an option is its value, not the command word. A short
+// cluster takes the value of the first letter that takes one (`sudo -nu root env`: n is a flag, u takes root). env is read by envOptions instead.
+const NO_VALUE_OPTIONS = new Set();
+const WRAPPER_VALUE_OPTIONS = new Map([
+  ['sudo', new Set(['-C', '-D', '-g', '-h', '-p', '-R', '-r', '-t', '-T', '-u', '-U', '--close-from', '--chdir', '--group', '--host', '--prompt', '--chroot', '--role', '--type', '--command-timeout', '--user', '--other-user'])],
+  ['command', NO_VALUE_OPTIONS],
+  ['time', new Set(['-f', '-o', '--format', '--output'])],
+  ['timeout', new Set(['-s', '-k', '--signal', '--kill-after'])],
+  ['stdbuf', new Set(['-i', '-o', '-e', '--input', '--output', '--error'])],
+  ['nice', new Set(['-n', '--adjustment'])],
+  ['xargs', new Set(['-I', '-L', '-n', '-P', '-s', '-d', '-E', '-a', '--max-args', '--max-procs', '--max-lines', '--max-chars', '--delimiter', '--arg-file'])],
+  ['doas', new Set(['-u', '-C'])],
+]);
+// The wrappers of the account rule: the list above and the busybox and toybox applets, whose first word is the applet (busybox printenv, busybox env).
+const CREDENTIAL_WRAPPERS = new Set([...WRAPPERS, 'busybox', 'toybox']);
+// A redirection word: 2>/dev/null, >>x, <x, &>x (the target attached). The operator alone (2>, >, <) is followed by its target word.
+const REDIRECTION = /^(?:\d*|&)(?:>>?|<)/;
+const REDIRECTION_OPERATOR = /^(?:\d*|&)(?:>>?|<)$/;
+// How many words after the option word `w` are its value: a long option takes its value after `=` or as the next word; a short cluster takes the value of its
+// first letter that takes one (the rest of the cluster, or the next word when the cluster ends there).
+const optionValueWords = (w, valueOptions) => {
+  if (w.startsWith('--')) return !w.includes('=') && valueOptions.has(w) ? 1 : 0;
+  for (let j = 1; j < w.length; j += 1) if (valueOptions.has(`-${w[j]}`)) return j === w.length - 1 ? 1 : 0;
+  return 0;
+};
 // The command word of a statement: the first word that is no assignment, shell word, number, option (with its value) or wrapper. flock takes a lock file
 // before its command, so the word after flock is skipped too.
 const commandWordAt = (words) => {
   let lockFile = false;
+  let valueOptions = NO_VALUE_OPTIONS; // the value options of the last wrapper
   for (let i = 0; i < words.length; i += 1) {
     const w = words[i];
     if (isAssignment(w) || SHELL_WORDS.has(w) || SHELLS.has(base(w)) || /^\d+[smhd]?$/.test(w)) continue;
-    if (w.startsWith('-')) { if (OPTIONS_TAKING_VALUE.has(w)) i += 1; continue; }
-    if (WRAPPERS.has(base(w)) && base(w) !== 'env') { if (base(w) === 'flock') lockFile = true; continue; }
+    if (REDIRECTION.test(w)) { if (REDIRECTION_OPERATOR.test(w)) i += 1; continue; } // the target of a redirection is no command word
+    if (w.startsWith('-')) { i += optionValueWords(w, valueOptions); continue; }
+    const name = base(w);
+    if (CREDENTIAL_WRAPPERS.has(name) && name !== 'env') { valueOptions = WRAPPER_VALUE_OPTIONS.get(name) ?? NO_VALUE_OPTIONS; if (name === 'flock') lockFile = true; continue; }
     if (lockFile) { lockFile = false; continue; }
     return i;
   }
@@ -531,12 +595,11 @@ const commandWordAt = (words) => {
 };
 const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 // A statement prints the environment when its command word is a printer; find prints when the command of its -exec prints.
-const statementPrints = (text) => {
-  const words = text.trim().split(/\s+/).filter(Boolean);
+const statementPrints = (words) => {
   const at = commandWordAt(words);
   if (at < 0) return false;
   const name = base(words[at]).toLowerCase();
-  if (name === 'find') return words.some((w, k) => FIND_EXEC.has(w) && statementPrints(words.slice(k + 1).join(' ')));
+  if (name === 'find') return words.some((w, k) => FIND_EXEC.has(w) && statementPrints(words.slice(k + 1)));
   return CREDENTIAL_ENV_PRINTERS.has(name) && printsEnvironment(name, words.slice(at + 1));
 };
 // A here-document with a quoted delimiter holds no expansion: its body is data, and it is removed before the text is read as commands or as expansions.
@@ -552,26 +615,32 @@ const unquotedText = (quoted) => literalText(quoted).replace(/"[^"]*"/g, '""');
 // backslashes are dropped from the returned statements; `open` tells whether a quote is still open at the end of the text.
 const commandStatements = (quoted) => {
   const out = [];
+  let words = [];
   let cur = '';
+  let inWord = false;
   let quote = null;
   let substitutions = 0; // open $( ... ) inside double quotes: each ) closes one
+  const endWord = () => { if (inWord) words.push(cur); cur = ''; inWord = false; };
+  const endStatement = () => { endWord(); out.push(words); words = []; };
   for (let i = 0; i < quoted.length; i += 1) {
     const c = quoted[i];
-    if (c === '\\' && quote !== "'") { cur += quoted[i + 1] ?? ''; i += 1; continue; }
+    if (c === '\\' && quote !== "'") { cur += quoted[i + 1] ?? ''; inWord = true; i += 1; continue; }
     if (quote === "'") { if (c === "'") quote = null; else cur += c; continue; }
     if (quote === '"') {
       if (c === '"') { quote = null; continue; }
-      if (c === '$' && quoted[i + 1] === '(') { out.push(cur); cur = ''; substitutions += 1; i += 1; continue; }
-      if (c === '`' || (c === ')' && substitutions > 0)) { if (c === ')') substitutions -= 1; out.push(cur); cur = ''; continue; }
+      if (c === '$' && quoted[i + 1] === '(') { endStatement(); substitutions += 1; i += 1; continue; }
+      if (c === '`' || (c === ')' && substitutions > 0)) { if (c === ')') substitutions -= 1; endStatement(); continue; }
       cur += c;
       continue;
     }
-    if (c === "'" || c === '"') { quote = c; continue; }
-    if (/[()|&;\n`]/.test(c)) { out.push(cur); cur = ''; continue; }
+    if (c === "'" || c === '"') { quote = c; inWord = true; continue; }
+    if (/[()|&;\n`]/.test(c)) { endStatement(); continue; }
+    if (/\s/.test(c)) { endWord(); continue; }
     cur += c;
+    inWord = true;
   }
-  out.push(cur);
-  return { statements: out.map((statement) => statement.replace(/["'\\]/g, '')), open: quote !== null };
+  endStatement();
+  return { statements: out, open: quote !== null };
 };
 // The bodies of shell strings: a quoted argument that follows -c (bash -c '...', sudo sh -c "...", su -c '...') or eval is a command text of its own.
 const SHELL_BODY_COMMANDS = new Set([...SHELLS, 'su', 'sudo', 'xargs', 'script', 'eval', 'env']);
@@ -610,6 +679,9 @@ function credentialReason(raw, config) {
   if (config.credentials.some((re) => re.test(plain))) return CREDENTIAL_MESSAGE;
   if (/[*?[]/.test(plain) && /(^|[^A-Za-z0-9_])\.cred/.test(plain)) return 'glob on credential files (the patterns * ? [ cover key and login files)';
   if (credentialGlobDenial(plain)) return CREDENTIAL_GLOB_MESSAGE;
+  // A word that ends in environ reads a process environment through a relative path (cd /proc && cat self/environ), which procProcessDenial does not read.
+  if (plain.split(/[\s;&|()<>`=]+/).some((w) => /(?:^|\/)environ$/.test(w))) return CREDENTIAL_MESSAGE;
+  if (psEnvironmentHit(plain)) return CREDENTIAL_ENV_MESSAGE; // ps with an option that shows the environment (ps eww, ps e), as in the worker scope
   return procProcessDenial(plain) || groupPathDenial(plain) || credentialEnvHit(plain, decodeAnsiC(joined));
 }
 
