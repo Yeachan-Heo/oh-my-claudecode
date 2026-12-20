@@ -259,7 +259,9 @@ const stripCode = (text) => {
       defLines = !definition ? 0 : defLines === 2 && !defDestinationWithTitleRe.test(line) ? 1 : 0;
       if (definition) continue;
     }
-    if (code && /^[ \t]*$/.test(line)) code = 0;
+    // An inline-code span cannot continue across a blank line, a heading, or a thematic break.
+    const blockLine = /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|=+) *$/.test(line);
+    if (code && (/^[ \t]*$/.test(line) || blockLine)) code = 0;
     const rawBlank = /^[ \t]*$/.test(line);
     const rawIndented = /^(?: {4}| {0,3}\t)/.test(line);
     if (!comment && !code) {
@@ -333,6 +335,7 @@ const stripCode = (text) => {
     if (blank) { inParagraph = false; active.push(stripped); continue; }
     active.push(stripped);
     inParagraph = !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(stripped);
+    if (blockLine) code = 0;
   }
   const stripInlineCode = (text) => {
     let out = '';
