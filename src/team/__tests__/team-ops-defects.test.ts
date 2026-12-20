@@ -104,7 +104,13 @@ describe('team-ops review defects', () => {
     const configPath = join(teamRoot(), 'config.json');
     writeFileSync(configPath, JSON.stringify({
       ...JSON.parse(readFileSync(configPath, 'utf8')),
-      governance: { plan_approval_required: true },
+      governance: {
+        delegation_only: false,
+        plan_approval_required: true,
+        nested_teams_allowed: false,
+        one_team_per_leader_session: true,
+        cleanup_requires_all_workers_inactive: true,
+      },
     }));
     const created = await teamCreateTask(
       teamName,
