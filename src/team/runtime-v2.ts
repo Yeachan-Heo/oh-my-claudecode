@@ -5775,6 +5775,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           // persistActive names the output file after the worker's first
           // assigned task, while the continuation contract names the adopted
           // task. The verdict collector reads config's file, so realign it.
+          // Config keeps one output file per worker, so only the first adopted
+          // task's verdict is collected; verdicts of further adopted tasks have
+          // no reader (see the PR text).
           const outputFile = cliWorkerOutputFilePath(
             teamStateRoot(input.cwd, input.teamName),
             sagaInput.workerName,
@@ -5785,37 +5788,47 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           );
           const aligned = await withWorkerLaunchAttemptFence(
             pending.startupContext.attempt,
-            async () => {
+            async (): Promise<"aligned" | "missing" | "stale"> => {
               await ensureFence();
-              const current = await readRevisionedTeamConfig(
-                input.teamName,
-                input.cwd,
-              );
-              if (!current) return false;
-              if (
-                current.config.workers.find(
-                  (candidate) => candidate.name === sagaInput.workerName,
-                )?.output_file === outputFile
-              )
-                return true;
-              const next: TeamConfig = {
-                ...current.config,
-                workers: current.config.workers.map((candidate) =>
-                  candidate.name === sagaInput.workerName
-                    ? { ...candidate, output_file: outputFile }
-                    : candidate,
-                ),
-                state_revision: current.stateRevision + 1,
-              };
-              return saveTeamConfigAtRevision(
-                next,
-                current.stateRevision,
-                input.cwd,
-              );
+              // A lost revision check means a concurrent writer moved the
+              // revision: re-read and retry before reporting it as stale.
+              for (let round = 0; round < 3; round += 1) {
+                const current = await readRevisionedTeamConfig(
+                  input.teamName,
+                  input.cwd,
+                );
+                if (!current) return "missing";
+                if (
+                  current.config.workers.find(
+                    (candidate) => candidate.name === sagaInput.workerName,
+                  )?.output_file === outputFile
+                )
+                  return "aligned";
+                const next: TeamConfig = {
+                  ...current.config,
+                  workers: current.config.workers.map((candidate) =>
+                    candidate.name === sagaInput.workerName
+                      ? { ...candidate, output_file: outputFile }
+                      : candidate,
+                  ),
+                  state_revision: current.stateRevision + 1,
+                };
+                if (
+                  await saveTeamConfigAtRevision(
+                    next,
+                    current.stateRevision,
+                    input.cwd,
+                  )
+                )
+                  return "aligned";
+              }
+              return "stale";
             },
           );
-          if (!aligned.ok || !aligned.value)
+          if (!aligned.ok || aligned.value === "missing")
             return { ok: false, error: "worker_activation_failed" };
+          if (aligned.value === "stale")
+            return { ok: false, error: "stale_state_revision" };
         }
         return { ok: true, continuations };
       },
