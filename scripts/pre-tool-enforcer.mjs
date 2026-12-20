@@ -3284,11 +3284,11 @@ async function recordAgentFileOwnership(directory, agentId, target, sessionId) {
   } catch { /* the claim record is the gate; the tracker entry is best-effort */ }
 }
 
-// The files a call writes: the target of a write tool, or the write targets that the Bash scanner reads in a command.
+// The files a call writes: the target of a write tool, or the write targets that the Bash scanner reads in a command. Paths under /dev
+// (a redirect to /dev/null, for example) are pseudo devices that no agent edits, so they are not claimed; the /dev guard covers them.
 function fileEditTargets(toolName, data, directory) {
-  if (toolName === 'Bash') return absoluteWriteTargets('Bash', data, directory);
-  const target = writeTargetPath(toolName, data, directory);
-  return target === null ? [] : [target];
+  const targets = toolName === 'Bash' ? absoluteWriteTargets('Bash', data, directory) : [writeTargetPath(toolName, data, directory)];
+  return targets.filter((target) => typeof target === 'string' && target !== '/dev' && !target.startsWith('/dev/'));
 }
 
 async function evaluateFileEditClaim(toolName, data, directory, stateDir) {
