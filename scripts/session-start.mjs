@@ -1500,10 +1500,11 @@ async function runSkillCuratorAndExit() {
   const deadline = setTimeout(() => process.exit(0), SKILL_CURATOR_DEADLINE_MS);
   deadline.unref();
   try {
-    const { runSkillCuratorAtSessionStart } = await import(
-      pathToFileURL(join(__dirname, '..', 'dist', 'hooks', 'learner', 'curator-scan.js')).href
+    // Loads only the committed learner module; the curator re-export is feature-detected until the next release build.
+    const learner = await import(
+      pathToFileURL(join(__dirname, '..', 'dist', 'hooks', 'learner', 'index.js')).href
     );
-    runSkillCuratorAtSessionStart(Date.now());
+    if (typeof learner.runSkillCuratorAtSessionStart === 'function') learner.runSkillCuratorAtSessionStart(Date.now());
   } catch {
     // dist/ is missing or the pass failed: a detached child has nowhere to report it.
   }
