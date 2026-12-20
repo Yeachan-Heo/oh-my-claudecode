@@ -192,6 +192,8 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     [`docker login -p firstpw&&redis-cli -a ${SECRET}`, 'docker login -p ***&&redis-cli -a ***'],
     [`docker login -p firstpw|redis-cli -a ${SECRET}`, 'docker login -p ***|redis-cli -a ***'],
     [`mysql -p firstpw;redis-cli -a ${SECRET}`, 'mysql -p ***;redis-cli -a ***'],
+    // a program inside a quoted script is recorded at its own position, not at the start of the script
+    [`bash -c 'time -p redis-cli -a ${SECRET}; mysql --version'`, `bash -c 'time -p redis-cli -a ***; mysql --version'`],
     // a line continuation between the login tool and its subcommand keeps them adjacent shell words
     [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],
     [`helm \\\n  registry \\\n  login -p ${SECRET}`, `helm \\\n  registry \\\n  login -p ***`],

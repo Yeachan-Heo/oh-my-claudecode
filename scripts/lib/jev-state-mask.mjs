@@ -620,9 +620,12 @@ function lexShell(text) {
       let prev = null;
       let prev2 = null;
       scanContext(start, end, flat, (from, to, value) => {
-        // a program of the kind in the unescaped word, or in the raw word, since a shell escape (C:\\bin\\mysql.exe,
-        // /opt/my\\ tools/curl) changes the separators around the program name; a quoted word is scanned from its region too
-        if (word.test(value) || word.test(text.slice(from, to))) events.push(from);
+        // a program of the kind at its source position in the raw word (a shell escape such as C:\\bin\\mysql.exe or
+        // /opt/my\\ tools/curl keeps the program name there), or in the unescaped word when shell quoting split the name;
+        // a quoted word is scanned from its region too, at the exact position of each of its words
+        const at = text.slice(from, to).search(word);
+        if (at !== -1) events.push(from + at);
+        else if (word.test(value)) events.push(from);
         if (kind === 'password') {
           const blank = prev !== null && prev.to <= from && blankBetween(prev.to, from);
           if (blank && LOGIN_WORD.test(value)) {
