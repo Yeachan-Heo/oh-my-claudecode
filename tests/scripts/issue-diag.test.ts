@@ -120,6 +120,50 @@ describe('issue-create diagnostics: --lint-draft', () => {
     expect(problems.some((p) => p.startsWith('unredacted:'))).toBe(true);
   });
 
+  it('accepts a feature request without Reproduction, Expected or Actual', async () => {
+    const { lintDraft } = await loadDiag();
+    const draft = ['## Summary', 'Add a dry-run flag.', '## Environment', 'OMC 5.0.0, Linux.', ''].join('\n');
+    expect(lintDraft(draft, 'feature')).toEqual([]);
+  });
+
+  it('still requires Reproduction, Expected and Actual for a bug', async () => {
+    const { lintDraft } = await loadDiag();
+    const draft = ['## Summary', 'Start fails.', '## Environment', 'OMC 5.0.0, Linux.', ''].join('\n');
+    expect(lintDraft(draft, 'bug')).toEqual(['missing: Reproduction', 'missing: Expected', 'missing: Actual']);
+  });
+
+  it('rejects an unknown draft type', async () => {
+    const { lintDraft } = await loadDiag();
+    expect(() => lintDraft(FULL_DRAFT, 'epic')).toThrow(/unknown type/);
+  });
+
+  it('accepts a slash command, a GitHub link and the shell of the environment report', async () => {
+    const { lintDraft } = await loadDiag();
+    const draft = FULL_DRAFT.replace('OMC 5.0.0, Linux.', 'OMC 5.0.0, Linux, shell: /bin/zsh.')
+      .replace('1. Run the start command.', '1. Run /oh-my-claudecode:setup.')
+      .concat('Duplicate of https://github.com/Yeachan-Heo/oh-my-claudecode/issues/123\n');
+    expect(lintDraft(draft)).toEqual([]);
+  });
+
+  it('reports a private path and a non-GitHub link on the line that holds them', async () => {
+    const { lintDraft } = await loadDiag();
+    const problems = lintDraft(`${FULL_DRAFT}Log at /srv/private/app.log and https://db.internal.example/x\n`);
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toMatch(/^unredacted: line 11: /);
+    expect(problems[0]).toContain('/srv/private/app.log');
+  });
+
+  it('takes --type from the command line', () => {
+    const file = join(dir, 'feature.md');
+    writeFileSync(file, '## Summary\nAdd a flag.\n## Environment\nOMC 5.0.0, Linux.\n');
+    const result = spawnSync(process.execPath, [DIAG, '--lint-draft', file, '--type', 'feature'], {
+      encoding: 'utf-8',
+      timeout: CHILD_TIMEOUT_MS,
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('');
+  });
+
   it('exits with code 1 from the command line when the draft has a problem', () => {
     const file = join(dir, 'draft.md');
     writeFileSync(file, FULL_DRAFT.replace('## Reproduction\n1. Run the start command.\n', ''));
