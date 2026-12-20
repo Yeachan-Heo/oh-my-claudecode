@@ -8,7 +8,8 @@ import path from 'path';
 import os from 'os';
 import { writePage } from '../storage.js';
 import { queryWiki } from '../query.js';
-import { wikiReadIndexTool, wikiReadTool } from '../../../tools/wiki-tools.js';
+import { mkdirSync, writeFileSync } from 'fs';
+import { wikiHistoryTool, wikiListTool, wikiReadIndexTool, wikiReadTool } from '../../../tools/wiki-tools.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 
 const CREATED = '2026-01-10T09:00:00.000Z';
@@ -178,6 +179,35 @@ describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
 
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('OMC_WIKI_HISTORY=1');
+  });
+
+  it('reads a history file only inside the wiki for a page name with path parts', async () => {
+    writeRate(FIRST_WRITE, 'first text');
+    mkdirSync(path.join(tempDir, 'x'), { recursive: true });
+    writeFileSync(path.join(tempDir, 'x', 'index.jsonl'), `${JSON.stringify({ revision: 1, recordedAt: FIRST_WRITE, supersededAt: SECOND_WRITE, sha256: 'decoy' })}\n`);
+
+    const result = await wikiHistoryTool.handler({ page: '../../../x' });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).not.toContain('revision 1');
+  });
+
+  it('refuses a time argument that is not an ISO date, in wiki_read', async () => {
+    writeRate(FIRST_WRITE, 'first text');
+
+    const result = await readTool({ page: 'rate', asOf: '1' });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('Not a date: 1');
+  });
+
+  it('says in the wiki_list heading which time each argument gives', async () => {
+    writeRate(FIRST_WRITE, 'first text');
+
+    const result = await wikiListTool.handler({ asOf: '2026-01-15T00:00:00.000Z' } as Parameters<typeof wikiListTool.handler>[0]);
+
+    expect(textOf(result)).toContain('valid at 2026-01-15T00:00:00.000Z');
+    expect(textOf(result)).toContain('as known now');
   });
 
   it('queries the pages as they were recorded at the asked instant', () => {

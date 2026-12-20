@@ -16,6 +16,8 @@ import {
   wikiLintTool,
   wikiDeleteTool,
   wikiLookupTool,
+  wikiHistoryTool,
+  wikiLifecycleTool,
 } from '../wiki-tools.js';
 import { wikiGraphTool, wikiRelationAuditTool, wikiMergeTool } from '../wiki-graph-tools.js';
 
@@ -152,6 +154,52 @@ describe('wiki tools foreign-repository workingDirectory (#3858)', () => {
     expect(existsSync(join(foreignRepo, '.omc', 'wiki', 'graph.json'))).toBe(false);
     expect(existsSync(join(foreignRepo, '.omc', 'wiki', 'log.md'))).toBe(false);
     expect(existsSync(join(sessionRepo, '.omc', 'wiki'))).toBe(false);
+  });
+
+  it('the history and time tools reject a foreign-repository workingDirectory and write nothing to it', async () => {
+    const previous = process.env.OMC_WIKI_HISTORY;
+    process.env.OMC_WIKI_HISTORY = '1';
+    try {
+      const results = [
+        {
+          name: 'wiki_lifecycle',
+          result: await wikiLifecycleTool.handler({
+            action: 'withdraw',
+            page: 'aapanel-setup',
+            expectedRevision: 1,
+            requestId: 'req-foreign-withdraw',
+            reason: 'foreign',
+            workingDirectory: foreignRepo,
+          } as Parameters<typeof wikiLifecycleTool.handler>[0]),
+        },
+        { name: 'wiki_history', result: await wikiHistoryTool.handler({ page: 'aapanel-setup', workingDirectory: foreignRepo }) },
+        {
+          name: 'wiki_read_asOf',
+          result: await wikiReadTool.handler({
+            page: 'aapanel-setup',
+            asOf: '2026-01-01T00:00:00.000Z',
+            workingDirectory: foreignRepo,
+          } as Parameters<typeof wikiReadTool.handler>[0]),
+        },
+        {
+          name: 'wiki_merge_apply',
+          result: await wikiMergeTool.handler({
+            op: 'apply',
+            approved: [{ a: 'aapanel-setup.md', b: 'other.md' }],
+            workingDirectory: foreignRepo,
+          }),
+        },
+      ];
+      for (const { name, result } of results) {
+        expect(result.isError, name).toBe(true);
+        expect(result.content[0].text, name).toContain('belongs to a different repository');
+      }
+      expect(existsSync(join(foreignRepo, '.omc', 'wiki', '.receipts'))).toBe(false);
+      expect(existsSync(join(foreignRepo, '.omc', 'wiki', '.history'))).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.OMC_WIKI_HISTORY;
+      else process.env.OMC_WIKI_HISTORY = previous;
+    }
   });
 
   it('wiki_graph with graph mode on but no Relations section returns an error that says so', async () => {

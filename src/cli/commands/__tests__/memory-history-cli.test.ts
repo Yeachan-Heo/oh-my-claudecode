@@ -120,4 +120,38 @@ describe('omc memory history', () => {
     expect(code).toBe(1);
     expect(out.errors.join('\n')).toContain('missing.md');
   });
+
+  it('answers ended for a world time after valid_until', async () => {
+    writePage(tempDir, {
+      filename: 'lease.md',
+      frontmatter: {
+        title: 'Lease',
+        tags: ['lease'],
+        created: '2026-01-10T09:00:00.000Z',
+        updated: '2026-01-10T09:00:00.000Z',
+        sources: [],
+        links: [],
+        category: 'reference',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+        valid_until: '2026-02-01T00:00:00.000Z',
+      },
+      content: '\n# Lease\n\nbody\n',
+    });
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, 'lease', { asOf: '2026-03-01T00:00:00.000Z' }, out.logger);
+
+    expect(code).toBe(0);
+    expect(out.lines.join('\n')).toContain('**Verdict:** ended');
+  });
+
+  it('refuses an as-of value that is not an ISO date', async () => {
+    const out = capture();
+
+    const code = await memoryHistoryCommand(tempDir, 'rate', { asOf: '1' }, out.logger);
+
+    expect(code).toBe(1);
+    expect(out.errors.join('\n')).toContain('Not a date: 1');
+  });
 });
