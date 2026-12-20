@@ -154,11 +154,25 @@ describe('OMC_ENABLE_TOOLS budget', () => {
     }
   });
 
-  it('keeps the server instructions within 1000 bytes with every group enabled', () => {
-    // The line names only groups with a registered tool. Where no opt-in group registers one yet, the line is absent
-    // and this measures 0 bytes.
-    const instructions = optInInstructions(buildAllTools(ALL_GATES));
+  it('sends instructions exactly when the registry with every gate on has an opt-in tool, within 1000 bytes', () => {
+    const tools = buildAllTools(ALL_GATES);
+    const hasOptInTool = tools.some(
+      (tool) => tool.category !== undefined && (OPT_IN_GROUPS as string[]).includes(tool.category),
+    );
+    const instructions = optInInstructions(tools);
+    expect(instructions === undefined).toBe(!hasOptInTool);
     expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
+  });
+
+  it('names in the index exactly the opt-in groups with a registered tool, for every OMC_DISABLE_TOOLS setting', () => {
+    const registry = buildAllTools(ALL_GATES);
+    for (const disabled of [undefined, ...OPT_IN_GROUPS]) {
+      const tools = getEnabledTools(disabled, registry);
+      const instructions = optInInstructions(tools);
+      const named = instructions === undefined ? [] : instructions.replace('Opt-in tool groups on: ', '').split(', ');
+      const registered = OPT_IN_GROUPS.filter((group) => tools.some((tool) => tool.category === group));
+      expect(named, `OMC_DISABLE_TOOLS=${disabled}`).toEqual(registered);
+    }
   });
 
   it('adds one group name and a ", " per listed group, measured from OPT_IN_GROUPS', () => {
