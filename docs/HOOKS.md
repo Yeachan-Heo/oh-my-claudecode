@@ -1243,6 +1243,7 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OMC_GRAPH_SIGNAL_CLEANUP` | (unset) | `1` makes `omc graph run` handle SIGINT and SIGTERM: active command nodes get SIGTERM (SIGKILL to their process group after 5 s), the run stops, and the process exits 130 (SIGINT) or 143 (SIGTERM) once no process of those groups is left, or after 10 s at the latest. Any other value keeps the default behavior. |
+| `OMC_GRAPH_TARGETS` | (unset) | `1` enables graph execution targets: `omc graph target add|list|remove` and `omc graph run --target NAME`, which run command nodes in a Docker, Podman or Kubernetes target at the committed revision. Without it, `--target` and the `target` commands are refused and every run stays local. |
 | `OMC_GRAPH_GC` | (unset) | `1` lets `omc graph gc` delete expired final runs and repair torn journals. Without it the command only reports what it would do. A run is changed only while `omc graph gc` owns it through the same single-writer fence as `omc graph run`; a run that is owned, or a stale lock that is younger than 30 s, is kept. |
 | `OMC_GRAPH_RETENTION_DAYS` | `7` | Days a final run is kept by `omc graph gc` (positive integer; `--retention-days` overrides it). |
 | `OMC_GRAPH_REPAIR_TORN_WAL` | (unset) | `1` makes `omc graph gc` repair a torn last journal line, as `--repair-torn-wal` does. Writing the repair still needs `OMC_GRAPH_GC=1`. |
