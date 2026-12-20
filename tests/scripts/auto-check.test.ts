@@ -256,6 +256,8 @@ describe('auto check: formatter before lint (OMC_FORMATTER=1 with OMC_AUTO_CHECK
 
   it('with the formatter off in the project file, the lint command sees the file as it was edited', () => {
     const sb = sandbox({ lint: { '.ts': FORMATTED_LINT } });
+    // The formatter switch of a project file is read from the project's .omc, which is a git repository's own state root.
+    expect(spawnSync('git', ['init', '-q'], { cwd: sb.proj }).status).toBe(0);
     userFormatter(sb, { stub: { command: [process.execPath, 'stub-fmt.mjs', '$FILE'], extensions: ['.ts'] } });
     writeFileSync(join(sb.proj, 'stub-fmt.mjs'), FORMAT_STUB);
     projectConfig(sb, JSON.stringify({ formatter: false }));
