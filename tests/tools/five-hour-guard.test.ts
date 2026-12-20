@@ -3182,6 +3182,61 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('rescans a nested Unicode-quote failure inside a registered marked entry to recover its cwd-relative script', () => {
+    const f = fixture('nested-marked-unicode-cwd');
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    const script = join(hooks, 'audit.py');
+    writeFileSync(script, '', 'utf8');
+    const winDir = hooks.replace(/\\/g, '/');
+    const command = `bash.exe -c "cd ${winDir} && C:/Python/python.exe ./audit.py $'\\u00e9.txt'"; ${generatedCommand(f.pause, HOOK, PYBIN)}`;
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, state_file: f.state, log_file: script }), 'utf8');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name = "nt"',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(settings), "hooks", "audit.py")))',
+      'assert any(role == guard["ENTRY_FILE"] and os.path.normcase(os.path.realpath(p)) == expected for role, p in files), files',
+      'assert guard["log_is_program"]()',
+      'guard["log"]("must not be appended")',
+      'assert open(os.path.join(os.path.dirname(settings), "hooks", "audit.py"), encoding="utf-8").read() == ""',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
+  });
+
+  it('keeps recovery capacity for the decoded cwd-aware retry after a locale quote exhausts the literal pass', () => {
+    const f = fixture('locale-retry-recovery-capacity');
+    const args = Array.from({ length: 60 }, (_, i) => `a${i}`).join(' ');
+    const command = `cd C:/hooks && C:/Python/python.exe ./audit.py ${args} $'\\u00e9.txt' /tmp`;
+    const path = Array.from({ length: 100 }, (_, i) => `C:/bin${i}`).join(';');
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH: path }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'real_isdir = os.path.isdir',
+      'os.path.isdir = lambda p: ntpath.normcase(ntpath.normpath(p)) == ntpath.normcase("C:/hooks") or real_isdir(p)',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('retains unread records and the Windows interpreter after an unresolved gettext retry', () => {
     const f = fixture('gettext-retry');
     const result = runPyCode([

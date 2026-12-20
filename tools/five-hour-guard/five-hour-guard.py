@@ -1984,6 +1984,28 @@ def registered_runtime_files():
         generated = [t for t in command_tokens(ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())) if not is_operator(t)]
         generated_set = set(generated)
         own_text = lambda command: ' '.join(w for w in re.findall(r'\S+', command) if w.strip('\'"') not in generated)   # the entry without the words the guard generates: its own paths name no file that the session may run
+
+        def rescan_handler(handler, decoded, env, hooks, interpreters, logs):
+            """On Windows, rescan the decoded command of an entry: (words, extra found records)."""
+            if os.name != 'nt':
+                return [], []
+            exclude = generated_set | set(hooks) | set(interpreters) | set(logs) | {'--log'}
+            extra = []
+            try:
+                words = command_programs(decoded, list(generated) + [t for t in logs if os.path.isabs(t)], values=env, locale_raises=False)
+            except ShadowedGuardFile as err:
+                words = []
+                extra += [(UNSCANNED, f'{err}: {handler["command"][:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([err.path, *absent_in(err.search)])]
+            except UnknownProgram as err:
+                words = [path for _role, path in windows_literal_entries(decoded, env, set(), err.search, err.cwd, exclude)]
+            except ScanIncomplete as err:
+                expand_globs = 'too many files to scan' not in str(err) and not any(m in handler['command'] for m in GLOB_MODES) and not any(s in handler['command'] for s in EXTGLOB_STARTS)
+                expand_operators = 'trimming expression' not in str(err)
+                words = [path for _role, path in windows_literal_entries(decoded, env, set(), cwd=err.cwd, exclude=exclude, expand_globs=expand_globs, expand_operators=expand_operators)]
+            except Exception:
+                words = [path for _role, path in windows_literal_entries(decoded, env, set(), exclude=exclude)]
+            return words, extra
+
         if entries:
             found += [('registered hook', BUNDLED_HOOK), ('registered interpreter', sys.executable)]
         recorded_handlers = set()
@@ -2002,6 +2024,12 @@ def registered_runtime_files():
                     found += unknown_entries(f'{e}: {handler["command"][:60]}', e)
                     if os.name == 'nt':
                         words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), e.search, e.cwd, handler_exclude)]
+                except LocaleQuote as e:
+                    words = []
+                    found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
+                    decoded = GETTEXT_QUOTE.sub('"', decode_ansi_c(handler['command'], locale_raises=False))
+                    words, extra_found = rescan_handler(handler, decoded, env, hooks, interpreters, logs)
+                    found += extra_found
                 except ScanIncomplete as e:
                     words = []
                     found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
@@ -2023,20 +2051,8 @@ def registered_runtime_files():
                     except Exception:
                         pass
                 if os.name == 'nt':
-                    entry_exclude = generated_set | set(hooks) | set(interpreters) | set(logs) | {'--log'}
-                    try:
-                        words = command_programs(decoded, list(generated) + [t for t in logs if os.path.isabs(t)], values=env, locale_raises=False)
-                    except ShadowedGuardFile as err:
-                        words = []
-                        found += [(UNSCANNED, f'{err}: {handler["command"][:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([err.path, *absent_in(err.search)])]
-                    except UnknownProgram as err:
-                        words = [path for _role, path in windows_literal_entries(decoded, env, set(), err.search, err.cwd, entry_exclude)]
-                    except ScanIncomplete as err:
-                        expand_globs = 'too many files to scan' not in str(err) and not any(m in handler['command'] for m in GLOB_MODES) and not any(s in handler['command'] for s in EXTGLOB_STARTS)
-                        expand_operators = 'trimming expression' not in str(err)
-                        words = [path for _role, path in windows_literal_entries(decoded, env, set(), cwd=err.cwd, exclude=entry_exclude, expand_globs=expand_globs, expand_operators=expand_operators)]
-                    except Exception:
-                        words = [path for _role, path in windows_literal_entries(decoded, env, set(), exclude=entry_exclude)]
+                    words, extra_found = rescan_handler(handler, decoded, env, hooks, interpreters, logs)
+                    found += extra_found
                     found += [(ENTRY_FILE, path) for path in words]
                 if marked and id(handler) not in recorded_handlers:
                     recorded_handlers.add(id(handler))
@@ -2057,12 +2073,13 @@ def registered_runtime_files():
                     # the untranslated gettext or UTF-8 Unicode interpretation.
                     found += unread_entries(f'{e}: {command[:60]}', command)
                     decoded = decode_ansi_c(command, locale_raises=False)
-                    found.extend(windows_literal_entries(decoded, env, recovered))
                     # The whole command is scanned again with its gettext and Unicode quotes read as plain or decoded text, so that a
                     # nested `bash -c` holding one does not hide the words of the command around it, and the scan computes the cwd of a cd
-                    # before a relative operand (e.decoded is the inner command only, when the quote is nested).
+                    # before a relative operand (e.decoded is the inner command only, when the quote is nested). The cwd-aware recovery runs
+                    # before the speculative literal recovery, so that its paths keep the recovery budget.
                     scan_text = GETTEXT_QUOTE.sub('"', decoded)
                     found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env, locale_raises=False)]
+                    found.extend(windows_literal_entries(decoded, env, recovered))
             except ShadowedGuardFile as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
             except UnknownProgram as e:
