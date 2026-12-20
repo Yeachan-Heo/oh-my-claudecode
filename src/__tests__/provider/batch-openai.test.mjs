@@ -2,9 +2,10 @@
 // Batch engine, OpenAI-compatible wire: the CLI runs as a child against a loopback fake of the Files and Batches API.
 // The fake keeps every request; the engine uploads one JSONL file and creates one batch per attempt.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { spawn } from 'node:child_process';
+import { fork, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +13,7 @@ import { makeTmp, writeProfile } from './_helpers.mjs';
 
 const CLI = fileURLToPath(new URL('../../../scripts/provider/provider-batch.cjs', import.meta.url));
 const ADVISORY = fileURLToPath(new URL('../../../scripts/lib/batch-autocollect.mjs', import.meta.url));
+const SESSION_ADVISORY = fileURLToPath(new URL('../../../scripts/lib/session-advisory.mjs', import.meta.url));
 const ENDPOINT = '/v1/chat/completions';
 const KEY_ENV = 'OMC_TEST_BATCH_KEY';
 const KEY = 'sk-test-placeholder-openai';
@@ -381,9 +383,69 @@ describe.skipIf(process.platform === 'win32')('batch engine, OpenAI-compatible w
     const hook = await sessionStart(payload, { cwd: project, env: slowEnv });
     expect(String(hook?.systemMessage ?? '')).not.toContain('delivered');
     const target = join(project, 'slow/z.md');
+    const taskDir = join(tmp.dir, 'state', 'batch', taskOf(fresh.stdout));
+    const lock = join(taskDir, 'lock');
     const until = Date.now() + 15000;
-    while (!existsSync(target) && Date.now() < until) await new Promise((done) => setTimeout(done, 100));
+    while ((!existsSync(target) || existsSync(lock)) && Date.now() < until) await new Promise((done) => setTimeout(done, 100));
     expect(readFileSync(target, 'utf8')).toBe('Z-OUT');
+    // The collect wrote its record and released the task lock before it ended: no lock is left for the next command.
+    expect(existsSync(lock)).toBe(false);
+    expect(JSON.parse(readFileSync(join(taskDir, 'task.json'), 'utf8')).attempts.at(-1).state).toBe('collected');
+  }, 30000);
+
+  it('the SessionStart collect skips a task another command holds, with no line for the user', async () => {
+    const { batchAutocollectLine } = await import(ADVISORY);
+    const held = await submit('plan-busy.json', plan([{ id: 'k', source: 'a.md', target: 'busy/k.md' }]));
+    expect(held.status).toBe(0);
+    const task = taskOf(held.stdout);
+    complete(lastBatch(), [outputLine('k#1', { content: 'K-OUT' })]);
+    // A live holder on this host: this test process.
+    const lock = join(tmp.dir, 'state', 'batch', task, 'lock');
+    writeFileSync(lock, `${JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() })}\n`);
+    expect(await batchAutocollectLine({ directory: project, env: { ...env } })).toBeNull();
+    expect(existsSync(join(project, 'busy/k.md'))).toBe(false);
+    // The manual collect of every ready task still reports the busy task.
+    const manual = await run(['collect', '--all-ready', '--project'], { cwd: project, env });
+    expect(manual.stdout).toContain(`task ${task}: not collected`);
+    expect(manual.stdout).toContain('task is busy');
+    rmSync(lock);
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
+  });
+
+  it('the SessionStart collect starts no task after its deadline', async () => {
+    const { batchAutocollectLine } = await import(ADVISORY);
+    const late = await submit('plan-deadline.json', plan([{ id: 'd', source: 'a.md', target: 'deadline/d.md' }]));
+    expect(late.status).toBe(0);
+    const task = taskOf(late.stdout);
+    complete(lastBatch(), [outputLine('d#1', { content: 'D-OUT' })]);
+    const mark = state.hits.length;
+    expect(await batchAutocollectLine({ directory: project, env: { ...env }, deadline: Date.now() - 1 })).toBeNull();
+    expect(state.hits.length).toBe(mark);
+    expect(existsSync(join(project, 'deadline/d.md'))).toBe(false);
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
+  });
+
+  it('the SessionStart child stops at its hard bound: a collect still waiting on the provider does not outlive it', async () => {
+    const hard = await submit('plan-hard.json', plan([{ id: 'x', source: 'a.md', target: 'hard/x.md' }]));
+    expect(hard.status).toBe(0);
+    const task = taskOf(hard.stdout);
+    const batchId = lastBatch();
+    complete(batchId, [outputLine('x#1', { content: 'X-OUT' })]);
+    // The status answer comes ten seconds late. The child has an 800 ms budget and must be gone long before that answer.
+    state.delayNextStatus = 10000;
+    const mark = state.hits.length;
+    const child = fork(SESSION_ADVISORY, [], { env: { ...env }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], execArgv: [] });
+    const started = Date.now();
+    const exited = new Promise((done) => child.once('exit', () => done(Date.now() - started)));
+    child.send({ step: 'batch', options: { directory: project }, deadline: Date.now() + 800 });
+    const elapsed = await Promise.race([exited, new Promise((done) => setTimeout(() => done(null), 15000))]);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    expect(elapsed).not.toBeNull();
+    expect(elapsed).toBeLessThan(5000);
+    expect(state.hits.slice(mark).some((h) => h.method === 'GET' && h.path === `/v1/batches/${batchId}`)).toBe(true);
+    expect(existsSync(join(project, 'hard/x.md'))).toBe(false);
+    // The killed holder left its lock behind; the next command takes over the orphan lock and settles the task.
+    expect((await run(['collect', task], { cwd: project, env })).stdout).toContain('1 delivered');
   }, 30000);
 
   it('a batch that ends without an output file settles its items: failed, expired, cancelled, and completed with only an error file', async () => {

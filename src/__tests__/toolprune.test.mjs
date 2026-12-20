@@ -242,10 +242,11 @@ describe('applyToolPruneAtSessionStart', () => {
   });
 });
 
-// Runs fn with OMC_STATE_DIR set to stateDir, then restores the variable.
+// Runs fn with OMC_STATE_DIR set to stateDir (null: unset), then restores the variable.
 async function withStateDir(stateDir, fn) {
   const previous = process.env.OMC_STATE_DIR;
-  process.env.OMC_STATE_DIR = stateDir;
+  if (stateDir === null) delete process.env.OMC_STATE_DIR;
+  else process.env.OMC_STATE_DIR = stateDir;
   try {
     return await fn();
   } finally {
@@ -295,6 +296,61 @@ describe('the ownership record location', () => {
       expect(existsSync(join(project, '.omc'))).toBe(false);
       expect(restoreTools(project)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
       expect(existsSync(record)).toBe(false);
+    }));
+  });
+});
+
+describe('one record per project under a shared anchored root', () => {
+  // Two projects under one anchored root. The second is restored: its own rule goes, the user's entry with the same name stays,
+  // and the first project still has its rule, so restoring it removes that rule.
+  async function assertRecordsStayApart(one, two) {
+    mkdirSync(join(two, '.claude'), { recursive: true });
+    writeFileSync(join(two, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { deny: ['NotebookEdit'] } }));
+    expect(applyTools(one, ['NotebookEdit'])).toMatchObject({ ok: true, added: ['NotebookEdit'] });
+    expect(applyTools(two, [SESSION_SEARCH])).toMatchObject({ ok: true, added: [SESSION_SEARCH] });
+
+    expect(restoreTools(two)).toMatchObject({ ok: true, removed: [SESSION_SEARCH] });
+    expect(JSON.parse(readFileSync(join(two, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
+    expect(restoreTools(one)).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+    expect(JSON.parse(readFileSync(join(one, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual([]);
+  }
+
+  it('two projects in one git repository, without OMC_STATE_DIR', async () => {
+    await withTempBase((base) => withStateDir(null, async () => {
+      const repo = join(base, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'ignore' });
+      const one = join(repo, 'one');
+      const two = join(repo, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      await assertRecordsStayApart(one, two);
+    }));
+  });
+
+  it('two projects in one git repository, with OMC_STATE_DIR set', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), async () => {
+      const repo = join(base, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'ignore' });
+      const one = join(repo, 'one');
+      const two = join(repo, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      await assertRecordsStayApart(one, two);
+    }));
+  });
+
+  it('two projects in one .omc-workspace, with OMC_STATE_DIR set', async () => {
+    await withTempBase((base) => withStateDir(join(base, 'state'), async () => {
+      const workspace = join(base, 'workspace');
+      mkdirSync(workspace);
+      writeFileSync(join(workspace, '.omc-workspace'), '');
+      const one = join(workspace, 'one');
+      const two = join(workspace, 'two');
+      mkdirSync(one);
+      mkdirSync(two);
+      await assertRecordsStayApart(one, two);
     }));
   });
 });
