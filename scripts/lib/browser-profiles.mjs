@@ -37,6 +37,12 @@ const USERINFO = /\/\/([^/@\s]+)@/g;
 
 const USER_CONFIG = 'claude-omc/config.jsonc';
 
+function optionalPath(value, name, key) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.trim() === '') throw new Error(`browser.profiles.${name}.${key} must be a non-empty path`);
+  return value;
+}
+
 /**
  * `source` is `user` or `project`. A project profile may not attach to a browser, pass a cdpUrl or auto-accept dialogs:
  * those reach the user's own logged-in browser or skip the page's prompts, and a cloned repository must not decide that.
@@ -81,6 +87,8 @@ function normalizeProfile(name, raw, source) {
     dialogPolicy,
     allowedOrigins: [...allowedOrigins],
     cdpUrl: mode === 'attach' ? raw.cdpUrl : undefined,
+    storageState: optionalPath(raw.storageState, name, 'storageState'),
+    executablePath: optionalPath(raw.executablePath, name, 'executablePath'),
   };
 }
 
@@ -158,6 +166,8 @@ export function resolveNpx({
 export function buildPlaywrightArgs({ profile, wsEndpoint, pin = PLAYWRIGHT_MCP_VERSION }) {
   const args = ['-y', `@playwright/mcp@${pin}`, '--cdp-endpoint', wsEndpoint];
   if (profile.allowedOrigins.length > 0) args.push('--allowed-origins', profile.allowedOrigins.join(';'));
+  if (profile.storageState) args.push('--isolated', '--storage-state', profile.storageState);
+  if (profile.executablePath) args.push('--executable-path', profile.executablePath);
   return args;
 }
 
