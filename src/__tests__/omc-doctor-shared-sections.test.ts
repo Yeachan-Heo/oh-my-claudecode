@@ -645,6 +645,11 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // The host's CDATA opener is case-insensitive, so a lowercase `<![cdata[` block is still open at the end.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\n<![cdata[\nopen\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A block that ends mid-line leaves its remainder to be read again: a `<pre>` or fence after it still opens.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\ntext\n<?xml?> <pre>\nopen\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\ntext\n<?xml?> ~~~\nopen\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         rmSync(path.join(configDir, 'CLAUDE.md'));
         // User content outside the managed block, or a companion with no block, is refused before any mutation.
         writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '# mine\n');
@@ -831,6 +836,9 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // A comment inside a list item ends with the item, so the sibling item's heading is live.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '- <!--\n- # **Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A raw HTML block opened inside a list item ends with that item too.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- <pre>\n  open\n- # **Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // A heading inside a blockquote is a block boundary, so backticks on either side cannot pair across it.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '> intro `\n> # **Rules** @omc.md\n> outro `\n');

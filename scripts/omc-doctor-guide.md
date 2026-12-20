@@ -197,6 +197,37 @@ const stripCode = (text) => {
     const body = fenceSource(line);
     return /^ {0,3}#{1,6}(?:[ \t]|$)/.test(body) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|-+|=+) *$/.test(body);
   };
+  const itemMarkerIndent = (line) => {
+    const body = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
+    const marker = body.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
+    return marker ? marker[1].length : -1;
+  };
+  const openFence = (line) => {
+    if (comment) return false;
+    const fenceLine = fenceSource(line);
+    const open = fenceLine.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (!open || (open[1][0] == '`' && fenceLine.slice(open[0].length).includes('`'))) return false;
+    inParagraph = false;
+    code = 0;
+    const prefix = line.slice(0, line.length - fenceLine.length);
+    const bodyLine = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
+    const listMarker = bodyLine.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
+    const column = line.length - fenceLine.length + fenceLine.indexOf(open[1]);
+    fence = { marker: open[1], container: fenceLine != line, quoteDepth: (prefix.match(/>/g) || []).length, column, listColumn: listMarker ? column - (line.length - bodyLine.length) : -1 };
+    breakBlock();
+    return true;
+  };
+  const openRaw = (line) => {
+    const raw = !comment && line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s>])/i);
+    if (!raw) return false;
+    inParagraph = false;
+    code = 0;
+    rawTag = raw[1].toLowerCase();
+    rawTagItem = itemMarkerIndent(line);
+    if (new RegExp(`</${rawTag}>`, 'i').test(line.slice(raw[0].length))) { rawTag = null; rawTagItem = -1; }
+    breakBlock();
+    return true;
+  };
   const containerContinues = (line) => Number(containerKey(line).split(':')[0]) >= lastDepth;
   let lastKey = '';
   let lastDepth = 0;
@@ -208,6 +239,7 @@ const stripCode = (text) => {
   let commentItem = false;
   let code = 0;
   let rawTag = null;
+  let rawTagItem = -1;
   let rawUntil = null;
   let rawBlock = false;
   const withoutComments = (line) => {
@@ -264,9 +296,12 @@ const stripCode = (text) => {
   };
   for (let line of lines) {
     if (rawTag) {
-      if (new RegExp(`</${rawTag}>`, 'i').test(line)) { rawTag = null; continue; }
-      if (containerContinues(line)) continue;
+      if (new RegExp(`</${rawTag}>`, 'i').test(line)) { rawTag = null; rawTagItem = -1; continue; }
+      const indent = itemMarkerIndent(line);
+      const sibling = rawTagItem >= 0 && indent >= 0 && indent <= rawTagItem;
+      if (!sibling && containerContinues(line)) continue;
       rawTag = null;
+      rawTagItem = -1;
     }
     if (rawUntil) {
       if (containerContinues(line)) {
@@ -310,31 +345,11 @@ const stripCode = (text) => {
     }
     if (code && (/^[ \t]*$/.test(line) || blockLine || newItem)) code = 0;
     // A fenced code block interrupts a paragraph, so its opener is read before an open inline-code span suppresses blocks.
-    const fenceLine = fenceSource(line);
-    const open = fenceLine.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (!comment && open && (open[1][0] != '`' || !fenceLine.slice(open[0].length).includes('`'))) {
-      inParagraph = false;
-      code = 0;
-      const prefix = line.slice(0, line.length - fenceLine.length);
-      const bodyLine = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
-      const listMarker = bodyLine.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
-      const column = line.length - fenceLine.length + fenceLine.indexOf(open[1]);
-      fence = { marker: open[1], container: fenceLine != line, quoteDepth: (prefix.match(/>/g) || []).length, column, listColumn: listMarker ? column - (line.length - bodyLine.length) : -1 };
-      breakBlock();
-      continue;
-    }
+    if (openFence(line)) continue;
     const rawBlank = /^[ \t]*$/.test(line);
     const rawIndented = /^(?: {4}| {0,3}\t)/.test(line);
     // HTML blocks of types 1-6 interrupt a paragraph, so they are read before an open inline-code span suppresses blocks.
-    const raw = !comment && line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s>])/i);
-    if (raw) {
-      inParagraph = false;
-      code = 0;
-      rawTag = raw[1].toLowerCase();
-      if (new RegExp(`</${rawTag}>`, 'i').test(line.slice(raw[0].length))) rawTag = null;
-      breakBlock();
-      continue;
-    }
+    if (openRaw(line)) continue;
     const pi = !comment && line.match(/^ {0,3}<\?/);
     if (pi) {
       inParagraph = false;
@@ -343,7 +358,7 @@ const stripCode = (text) => {
       const end = line.indexOf('?>', pi[0].length);
       if (end < 0) { rawUntil = /\?>/; continue; }
       line = line.slice(end + 2);
-      if (!line) continue;
+      if (!line || openFence(line) || openRaw(line)) continue;
     }
     const cdata = !comment && line.match(/^ {0,3}<!\[CDATA\[/i);
     if (cdata) {
@@ -353,7 +368,7 @@ const stripCode = (text) => {
       const end = line.indexOf(']]>', cdata[0].length);
       if (end < 0) { rawUntil = /\]\]>/; continue; }
       line = line.slice(end + 3);
-      if (!line) continue;
+      if (!line || openFence(line) || openRaw(line)) continue;
     }
     const decl = !comment && line.match(/^ {0,3}<![A-Z]/i);
     if (decl) {
@@ -363,7 +378,7 @@ const stripCode = (text) => {
       const end = line.indexOf('>', decl[0].length);
       if (end < 0) { rawUntil = />/; continue; }
       line = line.slice(end + 1);
-      if (!line) continue;
+      if (!line || openFence(line) || openRaw(line)) continue;
     }
     const blockTag = !comment && /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line);
     if (blockTag) { inParagraph = false; code = 0; rawBlock = true; breakBlock(); continue; }
