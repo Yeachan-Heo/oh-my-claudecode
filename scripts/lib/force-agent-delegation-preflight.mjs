@@ -1,9 +1,7 @@
 // Force Agent Delegation Preflight
 //
-// Symmetric counterpart to evaluateAgentHeavyPreflight: where preflight blocks
-// agent spawning when context is exhausted, this evaluator blocks raw
-// Read/Edit/Write/Grep/Glob when delegation rules indicate the work should be
-// routed to a specialised agent instead.
+// This evaluator blocks raw Read/Edit/Write/Grep/Glob when delegation rules
+// indicate the work should be routed to a specialised agent instead.
 //
 // Opt-in: default OFF. Enable via `.omc/config.json`:
 //
