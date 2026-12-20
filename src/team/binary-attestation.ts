@@ -206,8 +206,9 @@ export function attestWorkerBinary(agentType: string, binaryPath: string): Worke
 export function assertWorkerBinaryAttested(
   agentType: string,
   attestation: WorkerBinaryAttestation | undefined,
+  enabled: boolean = isWorkerBinaryAttestEnabled(),
 ): void {
-  if (!isWorkerBinaryAttestEnabled()) return;
+  if (!enabled) return;
   if (!attestation) {
     throw attestationFailure(agentType, new BinaryAttestationRefusedError('attestation_missing'));
   }

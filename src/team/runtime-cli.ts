@@ -1320,7 +1320,9 @@ async function runRecoveryGateFromEnvironment(): Promise<void> {
   if (!raw) throw new Error('OMC_RECOVERY_GATE_SPEC is required');
   const gate = JSON.parse(raw) as RecoveryActivationGate;
   const result = await runWorkerActivationGate(gate);
-  if (result.outcome !== 'ran') throw new Error(`recovery_gate_${result.outcome}`);
+  if (result.outcome !== 'ran') throw new Error(
+    result.outcome === 'binary_attestation_failed' ? result.error : `recovery_gate_${result.outcome}`
+  );
   if (result.signal) process.kill(process.pid, result.signal);
   process.exit(result.exitCode ?? 0);
 }

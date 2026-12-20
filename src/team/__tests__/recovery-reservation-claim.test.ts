@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 
-import { adoptRecoveryReservations, claimTask, releaseTaskClaim, requeueRecoveredTask } from '../state/tasks.js';
+import { adoptRecoveryReservations, claimTask, releaseRecoveryReservation, releaseTaskClaim, requeueRecoveredTask } from '../state/tasks.js';
 import type { RecoveryTaskTransitionDeps } from '../state/tasks.js';
 import type { TeamTaskV2 } from '../types.js';
 
@@ -102,6 +102,31 @@ describe('recovery reservation claim protocol', () => {
     expect(tasks['1']).toMatchObject({ status: 'in_progress', owner: 'replacement', recovery_adoption: { replacement_generation: 2 } });
     const replay = await adoptRecoveryReservations(['1', '2'], 'replacement', { recoveryId: 'recovery', requestId: 'request', replacementGeneration: 2, adoptionToken: 'adoption-token' }, d);
     expect(replay.map((result) => result.ok && result.replayed)).toEqual([true, true]);
+  });
+
+  it('releases an adopted claim back to the queue and rejects another recovery adoption', async () => {
+    const adoption = {
+      recovery_id: 'recovery', request_id: 'request', continuation_sequence: 4,
+      checkpoint_path: '/checkpoint', checkpoint_hash: 'checkpoint-hash',
+      replacement_worker: 'replacement', replacement_generation: 2,
+      adopted_at: '2026-01-01T00:00:00.000Z',
+    };
+    const adoptedTask: TeamTaskV2 = {
+      ...liveTask(),
+      owner: 'replacement',
+      claim: { owner: 'replacement', token: 'replacement-token', leased_until: '2099-01-01T00:00:00.000Z' },
+      recovery_adoption: adoption,
+    };
+    const tasks = { '1': adoptedTask };
+    expect(await releaseRecoveryReservation('1', 'other-recovery', deps(tasks))).toEqual({ ok: false, error: 'claim_conflict' });
+    expect(tasks['1']).toMatchObject({ status: 'in_progress', recovery_adoption: adoption });
+
+    await expect(releaseRecoveryReservation('1', 'recovery', deps(tasks))).resolves.toMatchObject({
+      ok: true,
+      task: { status: 'pending', owner: undefined, claim: undefined, recovery_reservation: undefined, recovery_adoption: undefined, version: adoptedTask.version + 1 },
+    });
+    expect(tasks['1'].recovery_adoption).toBeUndefined();
+    await expect(releaseRecoveryReservation('1', 'recovery', deps(tasks))).resolves.toMatchObject({ ok: true });
   });
 
   it('rebinds a replayed adoption to the active replacement launch attempt', async () => {

@@ -675,8 +675,9 @@ export async function requeueRecoveredTask(input: RequeueRecoveredTaskInput, dep
 }
 
 /**
- * Returns a task this recovery reserved to the queue: pending, unowned, and no longer reserved, so claims can take it again.
- * A task without a reservation is already released and replays as ok; a reservation of another recovery is not released.
+ * Returns a task this recovery reserved or adopted to the queue: pending, unowned, and no longer reserved or adopted, so
+ * claims can take it again. A task without a reservation or adoption is already released and replays as ok; a reservation
+ * or adoption of another recovery is not released.
  */
 export async function releaseRecoveryReservation(taskId: string, recoveryId: string, deps: RecoveryTaskTransitionDeps): Promise<TaskRecoveryReleaseResult> {
   const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
@@ -684,9 +685,11 @@ export async function releaseRecoveryReservation(taskId: string, recoveryId: str
     if (!current) return { ok: false as const, error: 'task_not_found' as const };
     const task = deps.normalizeTask(current);
     const reservation = task.recovery_reservation;
-    if (!reservation) return { ok: true as const, task };
-    if (reservation.recovery_id !== recoveryId) return { ok: false as const, error: 'claim_conflict' as const };
-    const updated: TeamTaskV2 = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1, recovery_reservation: undefined };
+    const adoption = task.recovery_adoption;
+    if (!reservation && !adoption) return { ok: true as const, task };
+    if (reservation && reservation.recovery_id !== recoveryId) return { ok: false as const, error: 'claim_conflict' as const };
+    if (!reservation && adoption && adoption.recovery_id !== recoveryId) return { ok: false as const, error: 'claim_conflict' as const };
+    const updated: TeamTaskV2 = { ...task, status: 'pending', owner: undefined, claim: undefined, version: task.version + 1, recovery_reservation: undefined, recovery_adoption: undefined };
     await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
     return { ok: true as const, task: updated };
   });

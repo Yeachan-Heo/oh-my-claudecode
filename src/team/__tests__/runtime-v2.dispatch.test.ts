@@ -190,7 +190,7 @@ const mocks = vi.hoisted(() => {
     autoStartupEvidence: true,
     // How the fake recovery gate publishes its provider: launched (live), exited before its first
     // liveness check (terminal record only), or launched but already dead.
-    recoveryGateExit: 'none' as 'none' | 'before-launched' | 'after-launched' | 'identity-unknown' | 'never-launched',
+    recoveryGateExit: 'none' as 'none' | 'before-launched' | 'after-launched' | 'identity-unknown' | 'never-launched' | 'attestation-failed',
     nextStartupTaskId: 1,
     nextSplitPaneId: 2,
     cmuxSplitPaneId: null as string | null,
@@ -1256,7 +1256,15 @@ describe('runtime v2 startup inbox dispatch', () => {
         await mkdir(join(gate.readyPath, '..'), { recursive: true });
         await writeFile(gate.readyPath, JSON.stringify(launchAttempt), 'utf8');
         await writeFile(`${gate.readyPath}.adoption-ready`, JSON.stringify(launchAttempt), 'utf8');
-        if (mocks.recoveryGateExit === 'before-launched') {
+        if (mocks.recoveryGateExit === 'attestation-failed') {
+          await writeFile(`${gate.runPath}.terminal`, JSON.stringify({
+            ...launchAttempt,
+            provider_pid: null,
+            outcome: 'binary_attestation_failed',
+            cleanup_verified: true,
+            error: `worker_binary_attestation_failed:${config.provider}:binary_replaced`,
+          }), 'utf8');
+        } else if (mocks.recoveryGateExit === 'before-launched') {
           await writeFile(`${gate.runPath}.terminal`, JSON.stringify({
             ...launchAttempt,
             outcome: 'exit',
@@ -6134,6 +6142,60 @@ describe('runtime v2 startup inbox dispatch', () => {
       if (options.newOwnerProcess !== false) startNewOwnerProcess();
       return { binaryPath, fixture, splitPath };
     }
+
+    it('releases an adopted task back to the queue when a retried recovery refuses the changed binary', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await commitRecoveryPaneThenRestart('adopted-task-released');
+        const before = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(before).toMatchObject({ status: 'in_progress', owner: 'worker-1', recovery_adoption: { recovery_id: fixture.recoveryId } });
+        expect(before.recovery_reservation).toBeUndefined();
+        await replaceCodexBinary(binaryPath);
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending', version: before.version + 1 });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('refuses a provider whose binary fails attestation at the gate spawn and settles the adopted task', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-attestation-refused');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        mocks.recoveryGateExit = 'attestation-failed';
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalled();
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_reservation).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+        expect(readRecoveryOutcome(cwd, fixture.requestId)).toMatchObject({
+          kind: 'final',
+          outcome: 'failed',
+          result: { error: 'worker_binary_attestation_failed' },
+        });
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).toMatchObject({
+          agentType: 'codex',
+          providerArgv: [expect.any(String)],
+          binaryAttestation: { status: 'attested' },
+        });
+      } finally {
+        mocks.recoveryGateExit = 'none';
+        vi.unstubAllEnvs();
+      }
+    });
 
     it('stops an adopted recovery pane whose binary was replaced, and clears its split marker once the pane is dead', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');

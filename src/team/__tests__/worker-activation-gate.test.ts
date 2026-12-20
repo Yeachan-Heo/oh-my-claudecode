@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { attestBinary } from '../binary-attestation.js';
 import { runWorkerActivationGate } from '../worker-activation-gate.js';
 import {
   awaitWorkerLaunchAcknowledgement,
@@ -108,6 +109,42 @@ describe('worker recovery activation gate', () => {
       launch_attempt_id: launchAttempt.attempt_id,
       launch_nonce: launchAttempt.nonce,
       pane_attempt_id: 'attempt-a',
+    });
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses to spawn a provider whose binary changed after attestation', async () => {
+    const readyPath = join(cwd, 'attest-ready.json');
+    const activatePath = join(cwd, 'attest-activate.json');
+    const runPath = join(cwd, 'attest-run.json');
+    const launchAttempt = await acceptedAttempt('worker-1', '%2', 'recovery-attest', 2, 'attempt-attest');
+    const record = { recovery_id: 'recovery-attest', worker_name: 'worker-1', replacement_generation: 2,
+      pane_attempt_id: 'attempt-attest', launch_attempt_id: launchAttempt.attempt_id, launch_nonce: launchAttempt.nonce,
+      instance_id: INSTANCE_ID, written_at: new Date().toISOString() };
+    writeFileSync(activatePath, JSON.stringify(record));
+    writeFileSync(runPath, JSON.stringify(record));
+    const binDir = join(cwd, 'bin');
+    mkdirSync(binDir);
+    const binary = join(binDir, 'codex');
+    writeFileSync(binary, '#!/bin/sh\nexit 0\n');
+    chmodSync(binary, 0o755);
+    chmodSync(binDir, 0o755);
+    const attestation = attestBinary(binary);
+    writeFileSync(`${binary}.new`, '#!/bin/sh\nexit 1\n');
+    chmodSync(`${binary}.new`, 0o755);
+    renameSync(`${binary}.new`, binary);
+
+    await expect(runWorkerActivationGate({
+      recoveryId: 'recovery-attest', workerName: 'worker-1', replacementGeneration: 2,
+      paneAttemptId: 'attempt-attest', readyPath, activatePath, runPath,
+      providerArgv: [binary], agentType: 'codex', binaryAttestation: attestation,
+      launchAttempt, cwd, timeoutMs: 1_000, pollIntervalMs: 5,
+    })).resolves.toMatchObject({ outcome: 'binary_attestation_failed' });
+    expect(existsSync(`${runPath}.launched`)).toBe(false);
+    expect(JSON.parse(readFileSync(`${runPath}.terminal`, 'utf8'))).toMatchObject({
+      outcome: 'binary_attestation_failed',
+      cleanup_verified: true,
+      provider_pid: null,
+      error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
     });
   });
 

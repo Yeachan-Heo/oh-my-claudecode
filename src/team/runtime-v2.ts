@@ -3166,6 +3166,10 @@ async function buildRecoveryPaneContext(
       ),
     ),
     providerArgv: [descriptor.binary, ...descriptor.args],
+    agentType,
+    ...(descriptor.binary_attestation
+      ? { binaryAttestation: descriptor.binary_attestation }
+      : {}),
     cwd: workerCwd,
     env: providerEnv,
     timeoutMs: 300_000,
@@ -6390,6 +6394,51 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         if (launched !== "matched") {
           if (!(await isWorkerLaunchAttemptCurrent(startupContext.attempt)))
             throw new Error("worker_activation_failed");
+          if (launched === "stopped") {
+            const terminal = await readFile(
+              `${pending.gate.runPath}.terminal`,
+              "utf8",
+            ).then(
+              (raw) =>
+                JSON.parse(raw) as {
+                  outcome?: unknown;
+                  error?: unknown;
+                },
+              () => null,
+            );
+            if (terminal?.outcome === "binary_attestation_failed") {
+              const stopped = await withTeamInstanceLifecycleLock(
+                instance.cwd,
+                instance.team_name,
+                async () => {
+                  await assertTeamInstanceUnderLock(instance);
+                  return cleanupRecoveryPaneAttempt(
+                    input,
+                    recoveryId,
+                    pending,
+                    "worker_binary_attestation_failed",
+                  );
+                },
+              ).catch(() => false);
+              if (!stopped) throw new Error("worker_cleanup_incomplete");
+              for (const continuation of continuations) {
+                await ensureFence();
+                const released = await teamReleaseRecoveryReservation(
+                  input.teamName,
+                  input.cwd,
+                  continuation.taskId,
+                  sagaInput.recoveryId,
+                );
+                if (!released.ok) throw new Error("worker_cleanup_incomplete");
+              }
+              const message =
+                typeof terminal.error === "string" &&
+                terminal.error.startsWith("worker_binary_attestation_failed:")
+                  ? terminal.error
+                  : `worker_binary_attestation_failed:${pending.agentType}:binary_replaced`;
+              throw new Error(message);
+            }
+          }
           // Only the gate's terminal record proves the provider ended; a plain timeout stays transient.
           await failStartup("startup_ack_timeout", launched === "stopped");
         }
@@ -6593,13 +6642,24 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 : message.startsWith("team_instance_")
                   ? "invalid_persisted_state"
                   : "runtime_owner_unavailable";
-    if (ownerBound && message.startsWith("worker_startup_not_ready:")) {
+    if (
+      ownerBound &&
+      (message.startsWith("worker_startup_not_ready:") ||
+        message.startsWith("worker_binary_attestation_failed:"))
+    ) {
       // The replacement cannot take work; retrying the intent would only wait
       // on the same pane again while active_recovery blocks shutdown.
       return finalizeBoundRecoveryOwnerTerminal(
         input,
         recoveryId,
-        recoveryError(input, recoveryId, "worker_startup_not_ready", message),
+        recoveryError(
+          input,
+          recoveryId,
+          message.startsWith("worker_binary_attestation_failed:")
+            ? "worker_binary_attestation_failed"
+            : "worker_startup_not_ready",
+          message,
+        ),
       );
     }
     const result = recoveryError(input, recoveryId, code, message);
