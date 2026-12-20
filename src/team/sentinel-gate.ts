@@ -102,7 +102,7 @@ export function checkSentinelReadiness(
   if (claims) {
     ranCheck = true;
     try {
-      const sanitized = sanitizeClaims(claims);
+      const sanitized = { ...sanitizeClaims(claims), cwd: undefined };
       const factcheck = runFactcheck(sanitized, { workspace, runtimeCwd: workspace });
       blockers.push(...mapFactcheckToBlockers(factcheck));
     } catch (err) {
