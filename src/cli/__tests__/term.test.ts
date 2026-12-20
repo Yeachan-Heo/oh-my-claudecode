@@ -28,6 +28,7 @@ interface SessionEntry {
 interface ClaudeCall {
   argv: string[];
   cwd: string;
+  prompt: string;
 }
 
 let root: string;
@@ -37,37 +38,40 @@ let savedExitCode: typeof process.exitCode;
 let stdout: string;
 let stderr: string;
 
-// Fake `claude`: appends each call's argv and cwd to the log as one JSON line, waits TERM_TEST_CLAUDE_DELAY_MS,
-// then fails with TERM_TEST_CLAUDE_FAIL set (stderr, exit 1) or prints TERM_TEST_CLAUDE_OUTPUT (default: a JSON
-// result with a cost and no usage fields).
+// Fake `claude`: reads the prompt from stdin, appends each call's argv, cwd and prompt to the log as one JSON line,
+// waits TERM_TEST_CLAUDE_DELAY_MS, then fails with TERM_TEST_CLAUDE_FAIL set (stderr, exit 1) or prints
+// TERM_TEST_CLAUDE_OUTPUT (default: a JSON result with a cost and no usage fields).
 function writeFakeClaude(): void {
   const script = `#!${process.execPath}
 const fs = require('node:fs');
-const run = () => {
-  fs.appendFileSync(${JSON.stringify(claudeLog)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd() }) + '\\n');
-  if (process.env.TERM_TEST_CLAUDE_FAIL) {
-    process.stderr.write('No conversation found with session ID\\n');
-    process.exitCode = 1;
-    return;
-  }
-  if (process.env.TERM_TEST_CLAUDE_ECHO_STDIN) {
-    let data = '';
-    process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (chunk) => { data += chunk; });
-    process.stdin.on('end', () => process.stdout.write(JSON.stringify({ result: data, total_cost_usd: 0.01 }) + '\\n'));
-    return;
-  }
-  if (process.env.TERM_TEST_CLAUDE_SPLIT_UTF8) {
-    const payload = Buffer.from(JSON.stringify({ result: '世界🙂', total_cost_usd: 0.01 }) + '\\n');
-    const split = payload.indexOf(Buffer.from('世')) + 1;
-    process.stdout.write(payload.subarray(0, split));
-    setTimeout(() => process.stdout.write(payload.subarray(split)), 10);
-    return;
-  }
-  const answer = process.env.TERM_TEST_CLAUDE_OUTPUT ?? JSON.stringify({ result: 'ok', session_id: 'U', total_cost_usd: 0.01 });
-  process.stdout.write(answer + '\\n');
-};
-setTimeout(run, Number(process.env.TERM_TEST_CLAUDE_DELAY_MS ?? 0));
+const chunks = [];
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { chunks.push(chunk); });
+process.stdin.on('end', () => {
+  const prompt = chunks.join('');
+  const run = () => {
+    fs.appendFileSync(${JSON.stringify(claudeLog)}, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), prompt }) + '\\n');
+    if (process.env.TERM_TEST_CLAUDE_FAIL) {
+      process.stderr.write('No conversation found with session ID\\n');
+      process.exitCode = 1;
+      return;
+    }
+    if (process.env.TERM_TEST_CLAUDE_ECHO_STDIN) {
+      process.stdout.write(JSON.stringify({ result: prompt, total_cost_usd: 0.01 }) + '\\n');
+      return;
+    }
+    if (process.env.TERM_TEST_CLAUDE_SPLIT_UTF8) {
+      const payload = Buffer.from(JSON.stringify({ result: '世界🙂', total_cost_usd: 0.01 }) + '\\n');
+      const split = payload.indexOf(Buffer.from('世')) + 1;
+      process.stdout.write(payload.subarray(0, split));
+      setTimeout(() => process.stdout.write(payload.subarray(split)), 10);
+      return;
+    }
+    const answer = process.env.TERM_TEST_CLAUDE_OUTPUT ?? JSON.stringify({ result: 'ok', session_id: 'U', total_cost_usd: 0.01 });
+    process.stdout.write(answer + '\\n');
+  };
+  setTimeout(run, Number(process.env.TERM_TEST_CLAUDE_DELAY_MS ?? 0));
+});
 `;
   mkdirSync(bin, { recursive: true });
   writeFileSync(join(bin, 'claude'), script);
@@ -161,13 +165,15 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
   it('starts a named session with a new UUID, then resumes the same UUID', async () => {
     await omc('run', '--name', 'rev', '--', 'why?');
     await omc('run', '--name', 'rev', '--', 'and now?');
-    const [first, second] = calls().map((call) => call.argv);
+    const logged = calls();
+    const [first, second] = logged.map((call) => call.argv);
     const uuid = sessions().rev.id;
     expect(uuid).toMatch(UUID);
     expect(first).toEqual(expect.arrayContaining(['--session-id', uuid, '--name', 'rev']));
-    expect(first).toContain('why?');
+    expect(logged[0].prompt).toBe('why?');
     expect(second).toEqual(expect.arrayContaining(['--resume', uuid]));
     expect(second).not.toContain('--session-id');
+    expect(logged[1].prompt).toBe('and now?');
     expect(stdout).toBe('ok\nok\n');
   });
 
@@ -306,9 +312,9 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     expect(stdout).toBe('世界🙂\n');
   });
 
-  it('feeds a multiline prompt through stdin and returns the claude answer', async () => {
+  it('feeds a large multiline prompt through stdin and returns the claude answer', async () => {
     vi.stubEnv('TERM_TEST_CLAUDE_ECHO_STDIN', '1');
-    const prompt = 'first line\nsecond line\n\nRecent shell commands:\nls -la';
+    const prompt = Array.from({ length: 20 }, (_, i) => `command-${i} ${'x'.repeat(10_000)}`).join('\n');
     const raw = await askClaude(['-p', '--output-format', 'json'], root, prompt);
     expect((JSON.parse(raw) as { result: string }).result).toBe(prompt);
   });
@@ -323,7 +329,7 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     writeFileSync(join(root, '.bash_history'), 'echo from-bash\n');
     writeFileSync(join(root, '.zsh_history'), ': 1:0;echo from-zsh\n');
     await omc('run', '--name', 'hist', '--include-history', '--', 'why?');
-    const prompt = calls()[0].argv.at(-1) ?? '';
+    const prompt = calls()[0].prompt;
     expect(prompt).toContain(expected);
     expect(prompt).not.toContain(other);
   });
@@ -340,7 +346,7 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     );
     writeFileSync(join(root, '.bash_history'), 'echo from-bash\n');
     await omc('run', '--name', 'fish', '--include-history', '--', 'why?');
-    const prompt = calls()[0].argv.at(-1) ?? '';
+    const prompt = calls()[0].prompt;
     expect(prompt).toContain('echo from-fish');
     expect(prompt).toContain('echo multi');
     expect(prompt).not.toContain('echo from-bash');
@@ -352,7 +358,7 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     vi.stubEnv('HISTFILE', kind === 'missing' ? join(root, 'custom-history') : '');
     writeFileSync(join(root, '.bash_history'), 'echo from-bash-history\n');
     await omc('run', '--name', 'hist', '--include-history', '--', 'why?');
-    expect(calls()[0].argv.at(-1)).toBe('why?');
+    expect(calls()[0].prompt).toBe('why?');
   });
 
   it('records the directory of the first run and resumes the session in that directory', async () => {
@@ -395,11 +401,10 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     expect(Object.keys(sessions()).sort()).toEqual(['a', 'b']);
   });
 
-  it('passes a prompt that starts with a dash after the -- separator', async () => {
+  it('passes a prompt that starts with a dash intact through stdin', async () => {
     await omc('run', '--name', 'dash', '--', '-la shows hidden files, why?');
-    const argv = calls()[0].argv;
-    expect(argv.at(-2)).toBe('--');
-    expect(argv.at(-1)).toBe('-la shows hidden files, why?');
+    expect(calls()[0].argv).not.toContain('-la shows hidden files, why?');
+    expect(calls()[0].prompt).toBe('-la shows hidden files, why?');
   });
 
   it('refuses to resume when the recorded directory no longer exists, without starting claude', async () => {
@@ -601,7 +606,7 @@ describe('omc term init', () => {
   for (const shell of ['bash', 'zsh'] as const) {
     const setup = shell === 'bash' ? 'set -o history' : 'HISTSIZE=10; SAVEHIST=10';
     const seed = shell === 'bash' ? 'history -s pending-cmd' : 'print -s pending-cmd';
-    const body = (init: string, extra = ''): string => `${setup}\n${init}\n${seed}\n${extra}@omc hi\n`;
+    const body = (init: string, extra = ''): string => `${setup}\n${init}\n${seed}\n${extra}@omc hi\n@o bye\n`;
 
     it.skipIf(!hasShell(shell))(`${shell} @omc flushes history before dispatch`, () => {
       writeFakeOmc();
@@ -610,6 +615,7 @@ describe('omc term init', () => {
       expect(result.status).toBe(0);
       expect(result.stdout).toContain('history-flushed');
       expect(result.stdout).toContain('omc term run -- hi');
+      expect(result.stdout).toContain('omc term run -- bye');
     });
 
     it.skipIf(!hasShell(shell))(`${shell} @omc leaves explicitly disabled history unwritten`, () => {
@@ -619,6 +625,7 @@ describe('omc term init', () => {
       expect(result.status).toBe(0);
       expect(result.stdout).not.toContain('history-flushed');
       expect(result.stdout).toContain('omc term run -- hi');
+      expect(result.stdout).toContain('omc term run -- bye');
       expect(existsSync(join(root, '.bash_history'))).toBe(false);
       expect(existsSync(join(root, '.zsh_history'))).toBe(false);
     });
@@ -630,6 +637,7 @@ describe('omc term init', () => {
       const result = runShellInit(shell, body(init, `${failFlush}\n`));
       expect(result.status).toBe(0);
       expect(result.stdout).toContain('omc term run -- hi');
+      expect(result.stdout).toContain('omc term run -- bye');
     });
   }
 
@@ -648,22 +656,23 @@ describe('omc term init', () => {
     expect(claudeInvocation(['-p'], 'win32', undefined).command).toBe('cmd.exe');
   });
 
-  it('passes multiline prompts through stdin on Windows so cmd.exe never sees newlines', () => {
+  it('passes prompts through stdin on every platform so newlines and large history stay off argv', () => {
     const uuid = '11111111-1111-4111-8111-111111111111';
     const prompt = 'why?\n\nRecent shell commands:\nls -la';
-    const win = claudeSessionArgs({ known: false, uuid, name: 'rev', prompt }, 'win32');
-    expect(win).toEqual({
+    const first = claudeSessionArgs({ known: false, uuid, name: 'rev', prompt });
+    expect(first).toEqual({
       args: ['-p', '--session-id', uuid, '--name', 'rev', '--output-format', 'json'],
       stdin: prompt,
     });
-    expect(claudeInvocation(win.args ?? [], 'win32', 'cmd.exe').args).toEqual([
+    expect(claudeInvocation(first.args, 'win32', 'cmd.exe').args).toEqual([
       '/d',
       '/s',
       '/c',
       `claude -p --session-id ${uuid} --name rev --output-format json`,
     ]);
-    expect(claudeSessionArgs({ known: true, uuid, name: 'rev', prompt }, 'linux')).toEqual({
-      args: ['-p', '--resume', uuid, '--output-format', 'json', '--', prompt],
+    expect(claudeSessionArgs({ known: true, uuid, name: 'rev', prompt })).toEqual({
+      args: ['-p', '--resume', uuid, '--output-format', 'json'],
+      stdin: prompt,
     });
   });
 

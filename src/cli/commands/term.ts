@@ -145,30 +145,29 @@ export function claudeInvocation(
   };
 }
 
-/** Build the claude arguments; on Windows the prompt goes through stdin so newlines never enter the cmd.exe line. */
-export function claudeSessionArgs(
-  session: { known: boolean; uuid: string; name: string; prompt: string },
-  platform: NodeJS.Platform = process.platform,
-): { args: string[]; stdin?: string } {
+/** Build the claude arguments; the prompt always goes through stdin so newlines and large history prompts stay off argv. */
+export function claudeSessionArgs(session: {
+  known: boolean;
+  uuid: string;
+  name: string;
+  prompt: string;
+}): { args: string[]; stdin: string } {
   const args = session.known
     ? ['-p', '--resume', session.uuid, '--output-format', 'json']
     : ['-p', '--session-id', session.uuid, '--name', session.name, '--output-format', 'json'];
-  if (platform === 'win32') return { args, stdin: session.prompt };
-  return { args: [...args, '--', session.prompt] };
+  return { args, stdin: session.prompt };
 }
 
-export function askClaude(args: string[], cwd: string, stdinText?: string): Promise<string> {
+export function askClaude(args: string[], cwd: string, stdinText: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const invocation = claudeInvocation(args);
     const child = spawn(invocation.command, invocation.args, {
       cwd,
-      stdio: [stdinText === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
     });
-    if (stdinText !== undefined) {
-      child.stdin?.on('error', () => {});
-      child.stdin?.end(stdinText);
-    }
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(stdinText);
     let stdout = '';
     let stderr = '';
     child.stdout?.setEncoding('utf8');
@@ -235,8 +234,8 @@ export async function termRun(options: { name?: string; includeHistory?: boolean
   const prompt = promptText(text, options.includeHistory === true);
   const uuid = known?.id ?? randomUUID();
   const cwd = known?.cwd ?? process.cwd();
-  // The prompt follows `--` on POSIX so text that starts with `-` is never read as an option; on Windows it is
-  // sent through stdin so newlines do not have to pass through cmd.exe.
+  // The prompt goes through stdin on every platform so text that starts with `-`, newlines, and large
+  // shell-history prompts are not command-line options or argv-size failures.
   const request = claudeSessionArgs({ known: Boolean(known), uuid, name, prompt });
   const answer = parseAnswer(await askClaude(request.args, cwd, request.stdin));
   process.stdout.write(`${answer.result}\n`);
