@@ -138,24 +138,35 @@ function runChild(claude, args, env, cleanup) {
 
 // --resume-on with the process transport: the child gets the token of the account in its environment, and no gateway starts. The token is read
 // into memory here and never printed. Refused: an API key or an auth token in the environment, which would take precedence over the account token.
+// The variables the process child must not keep: the base URL and the gateway markers of an account session (the account token goes to the
+// Anthropic address only, the child has no gateway).
+const PROCESS_CHILD_DROPS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNT_POOL', 'OMC_ACCOUNTS_GUARD'];
+// The base URL in the env block of a settings file, when it names an address outside Anthropic: Claude Code applies that block over the environment,
+// so the account token would go there. The value is not printed.
+const foreignBaseUrlIn = (file) => (file && file.env && typeof file.env === 'object' && typeof file.env.ANTHROPIC_BASE_URL === 'string' && !isAnthropicUrl(file.env.ANTHROPIC_BASE_URL)
+  ? file.env.ANTHROPIC_BASE_URL
+  : null);
+
 function startProcessResume(profile) {
   for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']) {
     if ((process.env[name] ?? '').trim() !== '') fail(2, `${name} is set and would take precedence over the account token; start aborted`);
   }
+  if (foreignBaseUrlIn(userSettings)) fail(2, 'the user settings file sets ANTHROPIC_BASE_URL to an address outside Anthropic in its env block, which would receive the account token; start aborted');
+  if (foreignBaseUrlIn(settings)) fail(2, 'the --settings file sets ANTHROPIC_BASE_URL to an address outside Anthropic in its env block, which would receive the account token; start aborted');
   const entry = accountsOf(profile).find((item) => item.id === resume.account);
   const read = obtainKey(keySourcesOf(entry.key), process.env);
   if (!read.key) fail(3, mask(read.error));
   resumeOn(profile, process.env, resume.account, resume.session);
   const claude = settingsLib.resolveClaudeBinary(profile, process.env, __filename);
   if (!claude) fail(127, 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)');
-  const env = {
-    ...process.env,
+  const env = { ...process.env };
+  for (const name of PROCESS_CHILD_DROPS) delete env[name];
+  Object.assign(env, {
     CLAUDE_CODE_OAUTH_TOKEN: read.key,
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
     OMC_ACCOUNTS_STATE_DIR: statePath(profile, process.env, 'accounts'),
     OMC_ACCOUNTS_PROFILE: profile.name,
-  };
-  delete env.OMC_ACCOUNT_POOL;
+  });
   runChild(claude, ['--resume', resume.session, ...resume.rest], env, { unstarted: () => {}, ended: () => {} });
 }
 
