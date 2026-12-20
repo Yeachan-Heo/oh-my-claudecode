@@ -1,7 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'child_process';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { realpathSync } from 'fs';
 import {
   getContract,
   buildLaunchArgs,
@@ -31,6 +30,14 @@ vi.mock('child_process', async (importOriginal) => {
   return {
     ...actual,
     spawnSync: vi.fn(actual.spawnSync),
+  };
+});
+
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  return {
+    ...actual,
+    realpathSync: vi.fn(actual.realpathSync),
   };
 });
 
@@ -116,20 +123,17 @@ describe('model-contract', () => {
 
     it('resolveCliBinaryPath rejects a PATH entry that symlinks into /tmp', () => {
       const mockSpawnSync = vi.mocked(spawnSync);
-      const fixtureDir = mkdtempSync(join(process.cwd(), '.omc-untrusted-link-'));
-      const targetDir = mkdtempSync('/tmp/omc-untrusted-target-');
-      const link = join(fixtureDir, 'claude');
+      const mockRealpath = vi.mocked(realpathSync);
+      // Trusted-looking PATH entry whose link target sits in /tmp; realpath is mocked so no files are created.
+      mockSpawnSync.mockReturnValue({ status: 0, stdout: '/usr/local/bin/claude\n', stderr: '', pid: 0, output: [], signal: null });
+      mockRealpath.mockReturnValueOnce('/tmp/omc-untrusted-target/claude' as any);
       try {
-        writeFileSync(join(targetDir, 'claude'), '');
-        symlinkSync(join(targetDir, 'claude'), link);
-        mockSpawnSync.mockReturnValue({ status: 0, stdout: `${link}\n`, stderr: '', pid: 0, output: [], signal: null });
         clearResolvedPathCache();
         expect(() => resolveCliBinaryPath('claude')).toThrow('untrusted location');
       } finally {
         clearResolvedPathCache();
         mockSpawnSync.mockRestore();
-        rmSync(fixtureDir, { recursive: true, force: true });
-        rmSync(targetDir, { recursive: true, force: true });
+        mockRealpath.mockRestore();
       }
     });
 
@@ -1064,7 +1068,7 @@ describe('model-contract', () => {
 
     it('rejects a persisted descriptor whose binary is under an untrusted location', () => {
       for (const binary of ['/tmp/evil/claude', '/private/tmp/evil/claude']) {
-        expect(() => validateWorkerLaunchDescriptor({ schema_version: 1, provider: 'claude', model: null, binary, args: [] })).toThrow();
+        expect(() => validateWorkerLaunchDescriptor({ schema_version: 1, provider: 'claude', model: null, binary, args: [] })).toThrow('untrusted location');
       }
     });
 
