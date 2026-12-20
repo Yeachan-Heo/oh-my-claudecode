@@ -348,14 +348,23 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(callsOf('issue')).toHaveLength(2);
   });
 
-  it.each(['api.github.com', 'www.github.com', 'foo.github.com'])(
-    'normalizes %s to github.com before credential fingerprinting and gh calls',
-    async (alias) => {
+  it.each([
+    ['api.github.com', 'github.com'],
+    ['www.github.com', 'github.com'],
+    ['foo.github.com', 'github.com'],
+    ['api.github.localhost', 'github.localhost'],
+    ['foo.github.localhost', 'github.localhost'],
+    ['tenant.ghe.com', 'tenant.ghe.com'],
+    ['api.tenant.ghe.com', 'tenant.ghe.com'],
+    ['foo.tenant.ghe.com', 'tenant.ghe.com'],
+  ])(
+    'normalizes %s to %s before credential fingerprinting and gh calls',
+    async (alias, canonical) => {
       process.env.GH_TOKEN = 'public-token-one';
       process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
       const aliased = { kind: 'issue', number: 1, repo: `${alias}/a/b` } as const;
       expect(firstLine(await tool.handler(aliased))).toBe('Fetched live');
-      expect(callsOf('issue')[0]).toEqual(['issue', 'view', '1', '--repo', 'github.com/a/b']);
+      expect(callsOf('issue')[0]).toEqual(['issue', 'view', '1', '--repo', `${canonical}/a/b`]);
       expect(firstLine(await tool.handler(aliased))).toBe('Cached: 0s ago');
 
       process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-two';
