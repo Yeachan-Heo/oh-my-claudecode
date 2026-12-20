@@ -423,7 +423,7 @@ describe('public boundary lock: omc public-check and the rules acceptance', () =
       restore();
     }
     expect(errors.join('\n')).toContain('runs only from a terminal');
-    expect(sha256(snapshot)).toBe(before);
+    expect(sha256(snapshot as string)).toBe(before);
     expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toContain('rules-changed');
   });
 
@@ -446,7 +446,7 @@ describe('public boundary lock: omc public-check and the rules acceptance', () =
     } finally {
       restore();
     }
-    expect(sha256(snapshot)).toBe(before);
+    expect(sha256(snapshot as string)).toBe(before);
     expect(reasonOf(bash('gh pr comment 5 --body "Projekt-Tajny"'))).toContain('rules-changed');
   });
 });
