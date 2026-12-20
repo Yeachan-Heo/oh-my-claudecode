@@ -3081,16 +3081,30 @@ async function cleanupRefusedAdoptedRecoveryLaunchUnlocked(
   paneAttemptId: string,
 ): Promise<boolean> {
   const fence = paneTreeFence(ownership);
+  const paneDead = async (): Promise<boolean> => {
+    try {
+      return (await getOwnedWorkerLiveness(ownership)) === "dead";
+    } catch {
+      return false;
+    }
+  };
   const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
     launch,
     "worker_binary_attestation_failed",
     async () => {
       try {
+        // A prior attempt may have killed the pane before a transient liveness
+        // failure. Probing first also avoids kill rejecting the absent pane.
+        if (await paneDead()) return true;
         await fence.terminate();
-        await killOwnedWorkerPane(ownership);
-        return (await getOwnedWorkerLiveness(ownership)) === "dead";
+        try {
+          await killOwnedWorkerPane(ownership);
+        } catch {
+          return paneDead();
+        }
+        return paneDead();
       } catch {
-        return false;
+        return paneDead();
       }
     },
     fence.read,

@@ -17,6 +17,7 @@ import {
   observeWorkerLaunchProvider,
   isWorkerLaunchAttemptAccepted,
   isWorkerLaunchProviderStarted,
+  isWorkerLaunchRetirementPending,
   loadWorkerLaunchAttempt,
   loadCurrentWorkerLaunchAttempt,
   prepareWorkerLaunchAttempt,
@@ -1042,6 +1043,25 @@ describe('worker launch acknowledgement', () => {
     const retryCleanup = vi.fn(async () => true);
     await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'partial_shutdown_retry', retryCleanup)).resolves.toBe(true);
     expect(retryCleanup).not.toHaveBeenCalled();
+  });
+
+  it('reports cleanup-complete retirement with a remaining current pointer as pending finalization', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    await writeFile(`${launchAttempt.decisionPath}.retired`, JSON.stringify({
+      ...expected,
+      kind: 'worker_launch_retired',
+      reason: 'attestation_refused',
+      written_at: new Date().toISOString(),
+    }), 'utf8');
+    await writeFile(`${launchAttempt.decisionPath}.retired.cleanup-complete`, JSON.stringify({
+      ...expected,
+      kind: 'worker_launch_cleanup_complete',
+      reason: 'attestation_refused',
+      written_at: new Date().toISOString(),
+    }), 'utf8');
+    await expect(readFile(launchAttempt.currentPath, 'utf8')).resolves.toContain(launchAttempt.attempt_id);
+    await expect(isWorkerLaunchRetirementPending(launchAttempt)).resolves.toBe(true);
   });
 
   it('retries cleanup-complete retirement after a current-pointer unlink failure', async () => {

@@ -6342,6 +6342,63 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('resumes adopted-pane retirement when the pane died before liveness recovered', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, splitPath } = await commitRecoveryPaneThenRestart('adopted-pane-gone-retry');
+        await replaceCodexBinary(binaryPath);
+        let retirementPending = false;
+        let killed = false;
+        let transientLivenessUnknown = false;
+        launchMocks.isWorkerLaunchRetirementPending.mockImplementation(async () => retirementPending);
+        launchMocks.observeWorkerLaunchProvider.mockImplementation(async () => retirementPending ? 'unknown' : 'dead');
+        launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
+          _attempt: DurableWorkerLaunchAttempt,
+          _reason: string,
+          cleanup: () => Promise<boolean>,
+        ) => {
+          const cleaned = await cleanup();
+          retirementPending = !cleaned;
+          return cleaned;
+        });
+        mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => {
+          if (paneId === '%2') {
+            if (!killed) return 'alive';
+            if (transientLivenessUnknown) {
+              transientLivenessUnknown = false;
+              return 'unknown';
+            }
+            return 'dead';
+          }
+          return paneId === '%91' ? 'dead' : 'alive';
+        });
+        mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+          if (ownership.paneId === '%2') {
+            killed = true;
+            transientLivenessUnknown = true;
+          }
+        });
+        const first = await executeRecovery(fixture);
+        expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
+        expect(retirementPending).toBe(true);
+        expect(existsSync(splitPath)).toBe(true);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+
+        const second = await executeRecovery(fixture);
+        expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(existsSync(splitPath)).toBe(false);
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledTimes(1);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.owner).toBeUndefined();
+        expect(task.claim).toBeUndefined();
+        expect(task.recovery_adoption).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('ends a recovery whose binary was replaced while it holds an in-progress task, without reserving the task', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {

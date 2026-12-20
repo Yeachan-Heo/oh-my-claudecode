@@ -1381,7 +1381,7 @@ export async function isWorkerLaunchRetirementPending(
   if (!isValidIdentity(attempt)) return false;
   try {
     return await readWorkerLaunchRetirementState(attempt) === 'valid'
-      && await readWorkerLaunchRetirementCleanupState(attempt) === 'absent';
+      && await readWorkerLaunchRetirementCleanupState(attempt) !== 'invalid';
   } catch {
     return false;
   }
