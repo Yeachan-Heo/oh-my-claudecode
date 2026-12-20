@@ -1,6 +1,7 @@
 ---
 name: effort
 description: "Estimate an issue's implementation effort as SMALL (1 day or less), MEDIUM (2 to 3 days) or LARGE (3+ days), with reasoning, from the issue text and code exploration. Intermittent or platform-bound bugs are never SMALL."
+disable-model-invocation: true
 aliases: []
 metadata:
   credits:

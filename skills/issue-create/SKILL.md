@@ -2,6 +2,7 @@
 name: issue-create
 description: "Draft a GitHub issue from this repository's issue template (bug or feature), show the draft, and create it with gh only after the user agrees. Body goes through a temporary file and --body-file."
 argument-hint: "[bug|feature] [short description]"
+disable-model-invocation: true
 aliases: []
 metadata:
   credits:

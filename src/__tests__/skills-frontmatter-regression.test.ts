@@ -110,8 +110,10 @@ describe('shipped skill frontmatter', () => {
     }
   });
 
-  it('keeps aside manual-only, so its entry stays out of the always-on listing', () => {
-    expect(parseShippedSkillFrontmatter('aside')['disable-model-invocation']).toBe(true);
+  it('keeps aside, effort and issue-create manual-only, so their entries stay out of the always-on listing', () => {
+    for (const skillName of ['aside', 'effort', 'issue-create']) {
+      expect(parseShippedSkillFrontmatter(skillName)['disable-model-invocation'], skillName).toBe(true);
+    }
   });
 
   it('never routes a manual-only skill through the keyword detector', () => {
