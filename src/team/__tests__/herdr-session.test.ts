@@ -135,6 +135,38 @@ describe("herdr envelope handling", () => {
       runHerdr(["agent", "start", "x"], { env: {}, execFn: fake.fn }),
     ).rejects.toThrow(/agent_name_taken/);
   });
+
+  it("reads the JSON error envelope from stdout when stderr is empty", async () => {
+    const { runHerdr } = await import("../herdr-session.js");
+    const fail = Object.assign(new Error("Command failed"), {
+      stderr: "",
+      stdout: JSON.stringify({
+        error: { code: "server_not_running", message: "herdr server is not running" },
+      }),
+    });
+    const fake = fakeExec(() => ({ fail }));
+    await expect(
+      runHerdr(["agent", "list"], { env: {}, execFn: fake.fn }),
+    ).rejects.toMatchObject({ code: "server_not_running" });
+  });
+
+  it("probes and spawns through the explicit bin passed to ensureHerdrServer", async () => {
+    const { ensureHerdrServer } = await import("../herdr-session.js");
+    const bins: string[] = [];
+    const execFn = (bin: string) => {
+      bins.push(bin);
+      if (bin !== "/opt/custom/herdr") {
+        return Promise.reject(
+          Object.assign(new Error("spawn herdr ENOENT"), { code: "ENOENT", stderr: "" }),
+        );
+      }
+      return Promise.resolve({ stdout: envelope("x", { agents: [] }), stderr: "" });
+    };
+    await expect(
+      ensureHerdrServer({ bin: "/opt/custom/herdr", env: {}, execFn: execFn as never }),
+    ).resolves.toBe("running");
+    expect(bins).toEqual(["/opt/custom/herdr"]);
+  });
 });
 
 describe("herdr binary resolution", () => {
