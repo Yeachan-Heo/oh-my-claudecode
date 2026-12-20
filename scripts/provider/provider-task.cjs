@@ -16,7 +16,7 @@
 // through slugifyTask (a copy of the function of the `omc team` command); the task text starts with `ptask-<id> `.
 // The task file is <stateDir>/tasks/<id>.json. Every read, change and write of it goes under the lock
 // <id>.json.lock: a dead owner is taken over, retries every 50 ms up to 10 s, the write is atomic (temp file in the
-// same directory and rename), the lock is removed in finally only when it holds this pid. A lock with unreadable
+// same directory and rename) and owner-only (mode 0600), the lock is removed in finally only when it holds this pid. A lock with unreadable
 // content has its age from the mtime of the lock file and is taken over after 60 s.
 // Exit codes of the lifecycle subcommands: 0 ok; 2 bad configuration, bad arguments or usage; 3 no free session
 // slot; 4 quota gate refusal; 1 a failed run (also a lock held longer than the limit).
@@ -319,6 +319,15 @@ function readTask(id, e) {
     return text === null ? null : parseTaskFile(id, text);
   });
 }
+// The task file can carry a saved report, so it is private to its owner: the temp file is written with mode 0600 and
+// chmodded after the write (a stricter umask of the caller cannot make it unreadable for its owner), also when the state
+// directory is traversable by other local users.
+const writeTaskFile = (file, data) => {
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, file);
+};
 // Write of the task file under the lock: read, change(data) returns the new object (or null for no write), atomic write
 // (temp file and rename) with all keys kept. Returns the written object, or null when nothing was written (also when a
 // parallel process had already written the verdict), so that `result` can recognize being overtaken.
@@ -331,9 +340,7 @@ function changeTask(id, e, change) {
     const data = text === null ? {} : parseTaskFile(id, text);
     result = change(data);
     if (!result) return null;
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(result, null, 2) + '\n');
-    renameSync(tmp, file);
+    writeTaskFile(file, result);
   });
   return result;
 }
@@ -350,9 +357,7 @@ function completeTask(id, e, change) {
     if (!data || typeof data !== 'object' || !data.id) return null;
     result = change(data);
     if (!result) return null;
-    const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(result, null, 2) + '\n');
-    renameSync(tmp, file);
+    writeTaskFile(file, result);
   });
   return result;
 }

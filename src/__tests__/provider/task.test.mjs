@@ -458,8 +458,9 @@ process.exit(code);
 
   // A task whose OMC result is `report`, run through its first result: the sweep after it removes the team and the OMC task (a repository with only its base
   // commit: the sweep's leader event holds). Returns the task file after the sweep, and the parsed output of the repeated result, which runs without the OMC task.
-  const sweptReport = async (id, report) => {
+  const sweptReport = async (id, report, { extraEnv = {}, prepare = null } = {}) => {
     const f = fixture();
+    if (prepare) prepare(f);
     mkdirSync(f.cwd, { recursive: true });
     const git = (args) => spawnSync('git', args, { cwd: f.cwd, encoding: 'utf8' });
     expect(git(['init', '-q']).status).toBe(0);
@@ -471,13 +472,13 @@ process.exit(code);
     f.put(id, { id, team: `ptask-${id}-x`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: `ptask-${id} x` });
     const task = { id: 'task-1', subject: `ptask-${id} x`, status: 'completed', owner: 'worker-1' };
     const first = f.scenario({ listTasks: { ok: true, data: { count: 1, tasks: [task] } }, readTask: { 'task-1': { ...task, result: report } } });
-    const rr = f.run(['result', id], first);
+    const rr = f.run(['result', id], first, extraEnv);
     check(rr.status === 0 && JSON.parse(rr.stdout).result_raw === report, `first result: ${js({ s: rr.status, o: rr.stdout.slice(0, 300), e: rr.stderr.slice(0, 200) })}`);
     check(await waitFor(() => typeof (f.task(id) || {}).cleaned === 'string', 10000), `cleaned stamp: ${js(f.task(id))}`);
     const gone = f.scenario({ listTasks: { ok: true, data: { count: 0, tasks: [] } } });
     const again = f.run(['result', id], gone);
     check(again.status === 0, `repeated result: ${js({ s: again.status, o: again.stdout.slice(0, 300), e: again.stderr.slice(0, 200) })}`);
-    return { z: f.task(id), out: JSON.parse(again.stdout) };
+    return { z: f.task(id), out: JSON.parse(again.stdout), f };
   };
 
   it('(L7b) the opportunistic sweep after the first result removes the OMC task, and a repeated result still prints the report: it is kept in the task file beside the verdict', async () => {
@@ -504,6 +505,27 @@ process.exit(code);
     const { z, out } = await sweptReport('eee55555', `${kept}tail`);
     check(z.result_saved === kept && out.result_raw === kept, js({ len: z.result_saved?.length, out: out.result_raw?.length }));
     check(z.result_saved_truncated === true && out.result_saved_truncated === true, js({ z: z.result_saved_truncated, out: out.result_saved_truncated }));
+  });
+
+  it('(L7e) the task file that keeps a report is private to its owner (mode 0600) even in a traversable state directory with umask 022; a long unprefixed credential stays in the readable report but only its owner can read the file', async () => {
+    const umaskPreload = join(tmp.dir, 'umask-022.cjs');
+    writeFileSync(umaskPreload, 'process.umask(0o022);\n');
+    const credential = 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0';
+    const report = `credential ${credential} kept readable`;
+    const { z, out, f } = await sweptReport('fff66666', report, {
+      extraEnv: { NODE_OPTIONS: `--require=${umaskPreload}` },
+      prepare: (f) => {
+        chmodSync(tmp.dir, 0o755);
+        chmodSync(f.dir, 0o755);
+        mkdirSync(f.tasks, { recursive: true });
+        chmodSync(f.state, 0o755);
+        chmodSync(f.tasks, 0o755);
+      },
+    });
+    const file = join(f.tasks, 'fff66666.json');
+    const mode = statSync(file).mode & 0o777;
+    check(mode === 0o600, `task file mode: ${mode.toString(8)}`);
+    check(z.result_saved === report && out.result_raw === report, js({ saved: z.result_saved, out: out.result_raw }));
   });
 
   it('(L8) result with a fake result module (OMC_PROVIDER_TASK_RESULT_MODULE): evaluation fields + result_raw; the verdict written without result_raw; no task journal module: stderr about the journal, the output without header', async () => {
