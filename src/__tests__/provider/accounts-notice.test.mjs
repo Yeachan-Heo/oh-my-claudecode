@@ -390,6 +390,40 @@ describe.skipIf(process.platform === 'win32')('account notices', () => {
       expect(ACCOUNTS.next(p.loaded, p.env, { session: 's2' })).toMatchObject({ ok: true, account: 'spare' });
     });
 
+    it('a rate limit benches the account when the account has a bench for one model only: the account-wide bench is written', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      ACCOUNTS.markFailure(p.loaded, p.env, { account: 'main', model: 'sonnet', reason: 'rate_limit', resetAt: Date.now() + 3_600_000 });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((account) => account.id === 'main');
+      expect(main.benched).toEqual(expect.arrayContaining([expect.objectContaining({ model: null, reason: 'rate_limit' })]));
+      expect(ACCOUNTS.next(p.loaded, p.env, { session: 's2' })).toMatchObject({ ok: true, account: 'spare' });
+    });
+
+    it('a rate limit replaces an account-wide bench that ends sooner than the notice bench, and keeps a longer one', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      ACCOUNTS.markFailure(p.loaded, p.env, { account: 'main', reason: 'throttle_limit', resetAt: Date.now() + 60_000 });
+      p.run(rateLimit('s1'), p.hookEnv);
+      const main = ACCOUNTS.status(p.loaded, p.env, { now: Date.now() }).accounts.find((account) => account.id === 'main');
+      expect(main.benched).toEqual([expect.objectContaining({ model: null, reason: 'rate_limit' })]);
+      expect(main.benched[0].reset).toBeGreaterThanOrEqual(Date.now() + 4 * 60_000);
+    });
+
+    it('a session whose account left the profile still gets the next free account in its notice', () => {
+      const p = pool(fixture());
+      ACCOUNTS.select(p.loaded, p.env, { session: 's1' });
+      const stateFile = join(p.accounts, 'state.json');
+      const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+      state.sessions.s1.account = 'gone';
+      writeFileSync(stateFile, json(state), { mode: 0o600 });
+      const r = p.run(rateLimit('s1'), p.hookEnv);
+      expect(r.status).toBe(0);
+      const notice = JSON.parse(readFileSync(join(p.accounts, 'notices', 's1.json'), 'utf8'));
+      expect(notice).toMatchObject({ account: 'gone', next: 'spare' });
+      expect(notice.command).toContain('--resume-on spare --session s1');
+    });
+
     it('writes no notice for an error other than rate_limit', () => {
       const p = pool(fixture());
       ACCOUNTS.select(p.loaded, p.env, { session: 's1' });

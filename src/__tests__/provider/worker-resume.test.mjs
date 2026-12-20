@@ -209,6 +209,24 @@ describe.skipIf(process.platform === 'win32')('provider worker resumes a Claude 
     expect(f.runs()).toHaveLength(0);
   }, 60_000);
 
+  it('process transport: a foreign ANTHROPIC_BASE_URL in the env block of the user settings is refused, the account token does not go there', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    mkdirSync(join(f.home, '.claude'), { recursive: true });
+    writeFileSync(join(f.home, '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
+    const r = f.run();
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
+  }, 60_000);
+
+  it('process transport: a foreign ANTHROPIC_BASE_URL in the env block of the project settings of the worker directory is refused', () => {
+    const f = fixture(pool(['a', 'b']), 'process');
+    mkdirSync(join(f.dir, 'work', '.claude'), { recursive: true });
+    writeFileSync(join(f.dir, 'work', '.claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://llm.acme.example/anthropic' } }));
+    const r = f.run();
+    expect(r.status, r.stderr).toBe(2);
+    expect(f.runs()).toHaveLength(0);
+  }, 60_000);
+
   it('a child that ends without a failure row is not resumed', () => {
     const f = fixture(pool(['a', 'b']), 'process');
     const r = f.run({ FAKE_FAIL_RUNS: '0' });

@@ -361,4 +361,35 @@ for (let i = 0; i < 50; i += 1) acc.markSuccess(profile, process.env, { session:
     const text = [JSON.stringify(accounts.status(f.profile, f.env, { now: T0 })), readFileSync(pathsOf(f.dir).state, 'utf8'), readFileSync(pathsOf(f.dir).journal, 'utf8')].join('\n');
     expect(text).not.toMatch(/label-|KEY_A|fake\.key/);
   });
+
+  it('a usage reading whose reset has passed is not shown, and a new reading does not inherit it', () => {
+    const f = fixture(join(tmp.dir, 'expired-window'));
+    accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 10, resetAt: T0 - DAY, now: T0 - 2 * DAY });
+    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].usedPercent).toBeNull();
+    accounts.markSuccess(f.profile, f.env, { account: 'a', resetAt: T0 + 5 * DAY, now: T0 });
+    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].usedPercent).toBeNull();
+  });
+
+  it('a reading with a percent after an ended window keeps the reading and takes the new reset', () => {
+    const f = fixture(join(tmp.dir, 'expired-percent'));
+    accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 10, resetAt: T0 - DAY, now: T0 - 2 * DAY });
+    accounts.markSuccess(f.profile, f.env, { account: 'a', usedPercent: 70, now: T0 });
+    expect(accounts.status(f.profile, f.env, { now: T0 }).accounts[0].usedPercent).toBe(70);
+    expect(readState(f.dir).usage.a).toMatchObject({ percent: 70, resetAt: null });
+  });
+});
+
+// The vocabulary table of docs/PROVIDER-WORKERS.md lists every value of the two vocabularies that the account pool and the workers write.
+describe('docs/PROVIDER-WORKERS.md vocabulary table', () => {
+  const { ACCOUNT_REASONS, WORKER_EVENT_RESULTS } = require(join(LIB, 'vocab.cjs'));
+  const docs = readFileSync(fileURLToPath(new URL('../../../docs/PROVIDER-WORKERS.md', import.meta.url)), 'utf8');
+  const rowOf = (area) => docs.split('\n').find((line) => line.startsWith(`| ${area} |`));
+  it.each([
+    ['Account response reason', ACCOUNT_REASONS],
+    ['Worker event result', WORKER_EVENT_RESULTS],
+  ])('lists every value of %s', (area, values) => {
+    const row = rowOf(area);
+    expect(row).toBeDefined();
+    for (const value of Object.values(values)) expect(row).toContain(`\`${value}\``);
+  });
 });

@@ -71,11 +71,11 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
     const { profile: loaded } = loadProfile(env);
     const accountsDir = statePath(loaded, env, 'accounts');
     const proxyDir = statePath(loaded, env, 'proxy');
-    const run = (args, extra = {}) => {
+    const run = (args, extra = {}, cwd = undefined) => {
       rmSync(join(home, 'fake.json'), { force: true });
       const merged = { ...env, ...extra };
       for (const key of Object.keys(merged)) if (merged[key] === undefined) delete merged[key];
-      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, ...args], { env: merged, encoding: 'utf8', timeout: 30000 });
+      const r = spawnSync(process.execPath, [ACCOUNTS_LAUNCH, ...args], { env: merged, cwd, encoding: 'utf8', timeout: 30000 });
       let seen = null;
       try { seen = JSON.parse(readFileSync(join(home, 'fake.json'), 'utf8')); } catch { /* claude not called */ }
       return { status: r.status, stdout: r.stdout, stderr: r.stderr, called: seen !== null, argv: seen?.argv ?? null, env: seen?.env ?? null };
@@ -655,6 +655,29 @@ describe.skipIf(process.platform === 'win32')('account session launcher', () => 
       expect(r.status).toBe(2);
       expect(r.called).toBe(false);
       expect(r.stderr).toMatch(/ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(14b) process transport with a foreign ANTHROPIC_BASE_URL in the env block of the project settings of the working directory: exit 2, claude not called, nothing pinned', () => {
+      const f = fixture({ transport: 'process' });
+      const project = join(f.dir, 'project');
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      writeFileSync(join(project, '.claude', 'settings.local.json'), json({ env: { ANTHROPIC_BASE_URL: FOREIGN_TARGET } }), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', 'prompt'], {}, project);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
+      expect(r.stderr).toMatch(/ANTHROPIC_BASE_URL/);
+      expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
+    });
+
+    it('(14c) process transport with an apiKeyHelper in the project settings of the working directory: exit 2, claude not called', () => {
+      const f = fixture({ transport: 'process' });
+      const project = join(f.dir, 'project');
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      writeFileSync(join(project, '.claude', 'settings.json'), json({ apiKeyHelper: '/bin/true' }), { mode: 0o600 });
+      const r = f.run(['--resume-on', 'main', '--session', 'sess-1', 'prompt'], {}, project);
+      expect(r.status).toBe(2);
+      expect(r.called).toBe(false);
       expect(existsSync(join(f.accountsDir, 'state.json'))).toBe(false);
     });
 
