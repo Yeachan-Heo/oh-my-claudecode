@@ -1,3 +1,5 @@
+import type { MediaParams } from './media-providers.mjs';
+
 export type MediaKind = 'video' | 'music';
 export type MediaJobState = 'queued' | 'running' | 'succeeded' | 'failed';
 
@@ -23,6 +25,7 @@ export interface MediaJob {
   prompt: string;
   candidates: string[];
   idempotencyKey: string | null;
+  params: MediaParams | null;
   provider: string | null;
   attempts: MediaAttempt[];
   outputPath: string | null;
@@ -38,13 +41,13 @@ export const MEDIA_KINDS: readonly MediaKind[];
 export const TERMINAL_STATES: readonly MediaJobState[];
 export const MUSIC_REUSE_WINDOW_MS: number;
 export function jobsDirOf(omcRoot: string): string;
-export function requestHashOf(kind: MediaKind, prompt: string, idempotencyKey?: string): string;
+export function requestHashOf(kind: MediaKind, prompt: string, idempotencyKey?: string, params?: MediaParams): string;
 export function readJob(omcRoot: string, id: unknown): MediaJob | null;
 export function writeJob(omcRoot: string, job: MediaJob): MediaJob;
 export function updateJob(omcRoot: string, id: string, patch: Partial<MediaJob>): MediaJob | null;
 export function createJob(
   omcRoot: string,
-  request: { kind: MediaKind; prompt: string; candidates: string[]; idempotencyKey?: string },
+  request: { kind: MediaKind; prompt: string; candidates: string[]; idempotencyKey?: string; params?: MediaParams },
   now?: number,
 ): MediaJob;
 export function listJobs(omcRoot: string, kind?: MediaKind): MediaJob[];
@@ -55,4 +58,5 @@ export function findReusableJob(
   prompt: string,
   now?: number,
   idempotencyKey?: string,
+  params?: MediaParams,
 ): MediaJob | undefined;

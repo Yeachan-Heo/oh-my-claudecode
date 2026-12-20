@@ -3,14 +3,15 @@
 // output is (a URL to fetch or a local file), and cancel stops a running request. Three adapters are built in: fal (the public
 // queue protocol: POST <base>/<model>, then status_url and response_url), gateway (a local or configured media gateway:
 // POST videos/generations, GET and DELETE videos/{id}, with the job's idempotency key on the start request) and command (a
-// configured executable that gets the request as JSON on stdin and prints {"path": "<absolute file>"} on stdout). Neither
-// runs through a shell.
+// configured executable that gets the request as JSON on stdin and prints {"path": "<absolute file>"} on stdout) and letta
+// (Letta Cloud video, used only with OMC_VIDEO_PROVIDER=letta; see media-letta.mjs). None of them runs through a shell.
 
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, extname, isAbsolute, join } from 'node:path';
 import { getClaudeConfigDir } from './config-dir.mjs';
+import { lettaVideoAdapter } from './media-letta.mjs';
 
 const MIB = 1024 * 1024;
 const CONFIG_FILE_NAME = '.omc-config.json';
@@ -21,7 +22,7 @@ export const DEFAULT_MAX_BYTES = 16 * MIB;
 export const DEFAULT_TIMEOUT_MS = 300_000;
 export const MUSIC_MIN_TIMEOUT_MS = 120_000;
 export const DEFAULT_FAL_BASE_URL = 'https://queue.fal.run';
-export const PROVIDER_NAMES = ['fal', 'command', 'gateway'];
+export const PROVIDER_NAMES = ['fal', 'command', 'gateway', 'letta'];
 
 const KINDS = ['video', 'music'];
 const MAX_RETRIES = 5;
@@ -67,7 +68,9 @@ function positiveNumber(value, path) {
 
 function providerName(value, path) {
   if (value === undefined) return undefined;
-  if (!PROVIDER_NAMES.includes(value)) throw new Error(`${path} "${value}" is not a provider: use fal, command or gateway`);
+  if (!PROVIDER_NAMES.includes(value)) {
+    throw new Error(`${path} "${value}" is not a provider: use fal, command, gateway or letta`);
+  }
   return value;
 }
 
@@ -122,6 +125,9 @@ export function readMediaConfig(configDir = getClaudeConfigDir()) {
     if (entry.gateway !== undefined && (typeof entry.gateway !== 'string' || entry.gateway === '')) {
       throw new Error(`${path}.gateway must be the gateway model id`);
     }
+    if (entry.letta !== undefined && (typeof entry.letta !== 'string' || entry.letta === '')) {
+      throw new Error(`${path}.letta must be the Letta model id`);
+    }
     const retries = entry.retries ?? 0;
     if (!Number.isInteger(retries) || retries < 0 || retries > MAX_RETRIES) {
       throw new Error(`${path}.retries must be an integer from 0 to ${MAX_RETRIES}`);
@@ -134,6 +140,7 @@ export function readMediaConfig(configDir = getClaudeConfigDir()) {
       fal: entry.fal,
       gateway: entry.gateway,
       command: entry.command,
+      letta: entry.letta,
     };
   }
 
@@ -319,15 +326,25 @@ const commandAdapter = {
   },
 };
 
-export const ADAPTERS = { fal: falAdapter, command: commandAdapter, gateway: gatewayAdapter };
+export const ADAPTERS = { fal: falAdapter, command: commandAdapter, gateway: gatewayAdapter, letta: lettaVideoAdapter };
+
+/** The provider that OMC_VIDEO_PROVIDER names for video, or undefined when it is unset. Any other value is an error. */
+function videoProviderSwitch(env) {
+  const value = (env.OMC_VIDEO_PROVIDER ?? '').trim();
+  if (value === '') return undefined;
+  if (value !== 'letta') throw new Error(`OMC_VIDEO_PROVIDER "${value}" is not supported: use letta`);
+  return 'letta';
+}
 
 /**
- * The providers to try, in order: the requested one (the tool's model argument), then the configured primary, then the
- * fallbacks. With none of those set, every available adapter in PROVIDER_NAMES order.
+ * The providers to try, in order: the requested one (the tool's model argument), then the provider OMC_VIDEO_PROVIDER names
+ * (video only), then the configured primary, then the fallbacks. With none of those set, every available adapter in
+ * PROVIDER_NAMES order.
  */
 export function providerChain(kind, config, env, requested) {
   const entry = config.models[kind];
-  const named = [requested, entry.primary, ...entry.fallbacks].filter((name) => name !== undefined);
+  const switched = kind === 'video' ? videoProviderSwitch(env) : undefined;
+  const named = [requested, switched, entry.primary, ...entry.fallbacks].filter((name) => name !== undefined);
   const chain = named.length > 0 ? named : PROVIDER_NAMES.filter((name) => ADAPTERS[name].available(kind, config, env));
   return [...new Set(chain)];
 }
@@ -380,7 +397,10 @@ export async function saveDownload(download, destBase, maxBytes) {
     if (!(await isDownloadAllowed(download.url, download.trustedBase))) {
       throw new Error('The output URL is not allowed.');
     }
-    const response = await fetch(download.url);
+    // The provider's headers go only to its own origin, so the key never reaches another host.
+    const sendHeaders =
+      download.headers !== undefined && download.trustedBase !== undefined && sameOrigin(download.url, download.trustedBase);
+    const response = await fetch(download.url, sendHeaders ? { headers: download.headers } : undefined);
     if (!response.ok) throw new Error(`download failed (${response.status})`);
     if (Number(response.headers.get('content-length') ?? 0) > maxBytes) {
       await response.body?.cancel().catch(() => undefined);

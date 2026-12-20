@@ -23,11 +23,14 @@ function jobFileOf(omcRoot, id) {
 }
 
 /**
- * SHA-256 of the kind and the prompt: the same request has the same hash. A request with an idempotency key hashes the key
- * too, so the same prompt under another key is another request.
+ * SHA-256 of the kind, the prompt and the parameters: the same request has the same hash. A request with an idempotency key
+ * hashes the key too, and one with video parameters hashes them, so the same prompt under another key or other parameters is
+ * another request.
  */
-export function requestHashOf(kind, prompt, idempotencyKey) {
-  const parts = idempotencyKey === undefined ? [kind, prompt] : [kind, prompt, idempotencyKey];
+export function requestHashOf(kind, prompt, idempotencyKey, params) {
+  const parts = [kind, prompt];
+  if (idempotencyKey !== undefined || params !== undefined) parts.push(idempotencyKey ?? null);
+  if (params !== undefined) parts.push(params);
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
@@ -63,18 +66,20 @@ export function updateJob(omcRoot, id, patch) {
 
 /**
  * A new queued job. `candidates` is the provider chain in the order the worker tries it. `idempotencyKey` is the caller's
- * key for this request, if it gave one.
+ * key for this request, if it gave one. `params` are the video parameters of the request (duration, resolution, aspect_ratio),
+ * if it gave any.
  */
-export function createJob(omcRoot, { kind, prompt, candidates, idempotencyKey }, now = Date.now()) {
+export function createJob(omcRoot, { kind, prompt, candidates, idempotencyKey, params }, now = Date.now()) {
   if (!MEDIA_KINDS.includes(kind)) throw new Error(`Unknown media kind: ${kind}`);
   return writeJob(omcRoot, {
     id: randomUUID(),
     kind,
     status: 'queued',
-    requestHash: requestHashOf(kind, prompt, idempotencyKey),
+    requestHash: requestHashOf(kind, prompt, idempotencyKey, params),
     prompt,
     candidates,
     idempotencyKey: idempotencyKey ?? null,
+    params: params ?? null,
     provider: null,
     attempts: [],
     outputPath: null,
@@ -119,8 +124,8 @@ export function undeliveredSummary(omcRoot, limit = 5) {
  * any time, and for music within MUSIC_REUSE_WINDOW_MS when there is no key. Undefined when there is none, so the caller
  * creates a job.
  */
-export function findReusableJob(omcRoot, kind, prompt, now = Date.now(), idempotencyKey) {
-  const requestHash = requestHashOf(kind, prompt, idempotencyKey);
+export function findReusableJob(omcRoot, kind, prompt, now = Date.now(), idempotencyKey, params) {
+  const requestHash = requestHashOf(kind, prompt, idempotencyKey, params);
   return listJobs(omcRoot).find((job) => {
     if (job.requestHash !== requestHash) return false;
     if (job.status === 'queued' || job.status === 'running') return true;

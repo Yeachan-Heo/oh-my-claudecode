@@ -1010,6 +1010,16 @@ Views are stored as files with mode `0600` in `github-cache/` under `CLAUDE_PLUG
 
 ---
 
+## Music
+
+Opt-in group `music` (`OMC_ENABLE_TOOLS=music`).
+
+#### `generate_music`
+
+`generate_music` writes a song to an MP3 file in the project with Letta Cloud (see [TTS](#tts) for the file rules). It takes `prompt` with `music_length_ms` (3000 to 600000), or `composition_plan` (up to 30 chunks of 3000 to 120000 ms, length is their sum), never both, and `output_path` ending in `.mp3`. The model is `music_v2_5`; the format `mp3_48000_192` is a query parameter. The call waits for the whole song (up to 15 minutes) and returns the path and size. A 402 reply names the credits and is not retried; a 500 reply is retried once. The song never enters the model context.
+
+---
+
 ## Telegram
 
 Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN`, `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). The tool is registered when the group is enabled; a call then fails with an error if Telegram is not configured.
@@ -1264,7 +1274,9 @@ Speech audio for a text, written to a file in the project. It is registered only
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_TTS_CHAIN` | `openai,xai` | Providers in the order they are tried: `openai`, `xai`. |
+| `OMC_TTS_CHAIN` | `openai,xai` | Providers in the order they are tried: `openai`, `xai`, `letta`. |
+| `LETTA_BASE_URL` | none | Base URL of Letta Cloud for `letta` (https, or a loopback http address). Not read unless `letta` is in the chain. |
+| `LETTA_API_KEY` | none | Letta Cloud key for `letta`. Masked in error text. Without it and `LETTA_BASE_URL` the candidate is skipped with a sign-in message. |
 | `OMC_TTS_API_KEY` | none | Key of the OpenAI-compatible speech endpoint (`openai`). Masked in error text. |
 | `OMC_TTS_MODEL` | none | Speech model id of the OpenAI-compatible endpoint. |
 | `OMC_TTS_BASE_URL` | `https://api.openai.com/v1` | Base URL of the OpenAI-compatible endpoint. `https://` for any host; `http://` only for `localhost`, `127.0.0.1` or `::1`. |
@@ -1280,6 +1292,7 @@ Speaks `text` (1 to 15000 characters). `output_path` is resolved from the projec
 
 - `openai`: `POST <base>/audio/speech` with the model, the text, the format and `voice_id` when it is given. It does not take `sample_rate` or `bit_rate`, so it is skipped when either is set.
 - `xai`: `POST https://api.x.ai/v1/tts` with the text, `voice_id` (default `eve`) and `language` (default `auto`). `output_format` is sent only for WAV or for a sample rate or MP3 bit rate that is not the default.
+- `letta`: `POST <LETTA_BASE_URL>/v1/audio/speech` with the voice, the model (`eleven_v4` unless the persona names one), `output_format` (`mp3_44100_128` or `wav_44100`) and `language` as `language_code`. Letta Cloud charges the organization's credits. `with_timestamps` calls `/v1/audio/speech/with-timestamps` and writes the word timings to a `.json` file beside the audio. A 402 reply names the credits and is not retried; a 500 reply is retried once. `voice_id` is required. The candidate needs a voice and `LETTA_API_KEY`; without them it is skipped with a sign-in message.
 
 Each request has a 60 second limit, and a reply over 32 MB is refused. An HTTP error text is masked and cut to 300 characters.
 
@@ -1312,6 +1325,7 @@ A tool is registered only when a provider exists for its kind. Providers are set
 - `fal` uses the public queue of fal and needs `FAL_KEY` in the environment and the model id in `fal`.
 - `gateway` uses a media gateway at `gatewayBaseUrl` (https, or a loopback http address): it posts `videos/generations`, then reads and cancels `videos/{id}`. The model id is in `gateway`. It sends no key. The start request carries the job's `idempotency_key`, or the job id when the call gave none.
 - `command` runs the executable without a shell. It gets `{"kind", "prompt"}` as JSON on stdin and must print `{"path": "<absolute file>"}` on stdout.
+- `letta` makes video with Letta Cloud and is used only when `OMC_VIDEO_PROVIDER=letta` is set; it needs `LETTA_BASE_URL` and `LETTA_API_KEY`. The model is `media.models.video.letta` (default `bytedance/seedance-2.5`) and must be listed by `/v1/videos/models`. `video_generate` takes `duration`, `resolution` and `aspect_ratio`, and the letta provider sends only the values in that model's lists; the other providers ignore them. The job's failure code is `provider_error`; the Letta error text is not stored in the job file. `music_generate` does not use letta.
 
 The provider order is the `model` argument of the call, then `primary`, then `fallbacks`; without any of them, every provider that has its settings is tried in the order `fal`, `command`, `gateway`. A failed attempt passes the job to the next provider. `retries` (0 to 5, default 0) repeats a start request that the provider answered with 429 or a 5xx status before the job moves on; other failures are not repeated. A URL output is fetched only from the provider's own origin, or when it is an https URL that `validateUrlForSSRF` accepts. The output is written to `.omc/media/<job_id>.<ext>`; a file over `maxMb` (16 by default) fails the job with `too_large`. A `music` timeout below 120 s is raised to 120 s. A `status` or `list` call never starts a request. `disableExternalLLM` refuses `generate`.
 
@@ -1355,6 +1369,7 @@ The standalone server sends one instructions line, `Opt-in tool groups on: sqlit
 | `media` | `video_generate`, `music_generate` (only with a configured provider) |
 | `vision` | `vision_describe` |
 | `tts` | `tts` |
+| `music` | `generate_music` (needs `LETTA_BASE_URL` and `LETTA_API_KEY`) |
 
 ### Binary analysis (`binary`)
 

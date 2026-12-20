@@ -43,3 +43,9 @@ export function writeAudio(file: string, bytes: Buffer): number {
   chmodSync(file, 0o600);
   return bytes.length;
 }
+
+/** Writes a text file beside the audio, with mode 0600. */
+export function writeSidecar(file: string, text: string): void {
+  writeFileSync(file, text, { mode: 0o600 });
+  chmodSync(file, 0o600);
+}

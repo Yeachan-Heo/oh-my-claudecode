@@ -1,6 +1,6 @@
 import type { MediaArtifact, MediaKind } from './media-jobs.mjs';
 
-export type MediaProviderName = 'fal' | 'command' | 'gateway';
+export type MediaProviderName = 'fal' | 'command' | 'gateway' | 'letta';
 
 export interface MediaModelConfig {
   primary: MediaProviderName | undefined;
@@ -10,6 +10,14 @@ export interface MediaModelConfig {
   fal: string | undefined;
   gateway: string | undefined;
   command: string[] | undefined;
+  letta: string | undefined;
+}
+
+/** Per-job parameters of video_generate that the letta provider sends; the other providers ignore them. */
+export interface MediaParams {
+  duration?: number;
+  resolution?: string;
+  aspect_ratio?: string;
 }
 
 export interface MediaConfig {
@@ -28,6 +36,8 @@ export interface MediaDownload {
   file?: string;
   /** The adapter's own base URL: a URL on the same origin is fetched without the address check. */
   trustedBase?: string;
+  /** Request headers for a URL on the trusted origin only (the key of the provider). */
+  headers?: Record<string, string>;
 }
 
 export interface SavedMedia extends MediaArtifact {
@@ -41,6 +51,7 @@ export interface MediaAdapter<H = unknown> {
     kind: MediaKind;
     prompt: string;
     idempotencyKey?: string;
+    params?: MediaParams;
     config: MediaConfig;
     env: MediaEnv;
   }): Promise<H>;

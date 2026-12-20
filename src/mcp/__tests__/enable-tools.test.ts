@@ -96,7 +96,8 @@ const BUDGET_BYTES: Record<string, number> = {
   offload: 900,
   media: 0, // media tools register only with a configured provider; no provider is set in this test, so none are listed
   vision: 650,
-  tts: 1400,
+  tts: 1600,
+  music: 2000,
 };
 
 let savedHome: string | undefined;

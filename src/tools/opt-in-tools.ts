@@ -29,6 +29,7 @@ import { imageTools } from './image/tool.js';
 import { mediaToolsFor } from './media/tool.js';
 import { visionTools } from './vision/index.js';
 import { ttsTools } from './tts/tool.js';
+import { musicTools } from './media/music.js';
 
 /** The environment the registry reads: passed in, so tests do not change process.env. */
 export type OptInEnv = Record<string, string | undefined>;
@@ -95,6 +96,9 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(visionTools, TOOL_CATEGORIES.VISION) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TTS, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(ttsTools, TOOL_CATEGORIES.TTS)
+      : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.MUSIC, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(musicTools, TOOL_CATEGORIES.MUSIC)
       : []),
   ];
 }
