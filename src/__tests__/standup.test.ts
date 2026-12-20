@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -431,8 +432,18 @@ describe('standup entry point: Windows executable search', () => {
   it('lives in skills/standup/scripts and hardens the executable search before the first spawn', () => {
     expect(existsSync(STANDUP)).toBe(true);
     const source = readFileSync(STANDUP, 'utf8');
-    expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from ["']\.\.\/\.\.\/\.\.\/scripts\/lib\/windows-search\.mjs["'];$/m);
+    expect(source).toMatch(/^import \{ hardenWindowsExeSearch \} from ["']\.\/lib\/windows-search\.mjs["'];$/m);
     expect(source).toMatch(/^hardenWindowsExeSearch\(\);$/m);
     expect(source.indexOf('hardenWindowsExeSearch();')).toBeLessThan(source.indexOf('execFileSync('));
+  });
+
+  posixIt('runs help from a standalone-copied skill directory without the repo scripts tree', () => {
+    const copiedSkill = join(tempRoot(), 'skills', 'standup');
+    cpSync(join(REPO_ROOT, 'skills', 'standup'), copiedSkill, { recursive: true });
+
+    const result = spawnSync(process.execPath, [join(copiedSkill, 'scripts', 'standup.mjs'), 'help'], { encoding: 'utf8' });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('usage: standup');
   });
 });

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,6 +65,17 @@ describe('video-pipeline requirement check', () => {
       env: { ...(IS_WINDOWS && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}), PATH: pathDir, ...env },
     });
   }
+
+  it('runs from a standalone-copied skill directory without the repo scripts tree', () => {
+    const copiedSkill = join(work, 'skills', 'video-pipeline');
+    cpSync(SKILL_DIR, copiedSkill, { recursive: true });
+
+    const result = spawnSync(process.execPath, [join(copiedSkill, 'scripts', 'check-requirements.mjs')], { encoding: 'utf8' });
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('usage: check-requirements.mjs');
+    expect(result.stderr).not.toContain('ERR_MODULE_NOT_FOUND');
+  });
 
   it('exits 1 and names the missing env variable when it is unset, without naming present binaries', () => {
     const result = runChecker(binDirWithStub(), {});

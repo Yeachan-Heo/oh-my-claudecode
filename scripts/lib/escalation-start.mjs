@@ -9,7 +9,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
 export const ESCALATION_BLOCK_LIMIT_BYTES = 600;
@@ -114,10 +114,18 @@ export function hasStaleEntry(file, config, now = Date.now()) {
 }
 
 // Re-escalates the stale entries in a detached child (dist/notifications/index.js); a failure changes nothing here.
-function reescalateInBackground(file) {
+// Standalone installs have no CLAUDE_PLUGIN_ROOT: the installer bridge imports this module from the package root,
+// so dist resolves beside the helper module.
+function reescalateModuleUrl() {
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
-  if (!pluginRoot) return;
-  const moduleUrl = pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'index.js')).href;
+  return pluginRoot
+    ? pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'index.js')).href
+    : new URL('../../dist/notifications/index.js', import.meta.url).href;
+}
+
+function reescalateInBackground(file) {
+  const moduleUrl = reescalateModuleUrl();
+  if (!existsSync(fileURLToPath(moduleUrl))) return;
   const childSource = `import(${JSON.stringify(moduleUrl)})\n`
     + `  .then(({ reescalateStale }) => reescalateStale(${JSON.stringify(file)}))\n`
     + `  .catch(() => {});`;

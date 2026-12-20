@@ -28,7 +28,7 @@ import { statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
-import { hardenWindowsExeSearch } from "../../../scripts/lib/windows-search.mjs";
+import { hardenWindowsExeSearch } from "./lib/windows-search.mjs";
 
 hardenWindowsExeSearch();
 

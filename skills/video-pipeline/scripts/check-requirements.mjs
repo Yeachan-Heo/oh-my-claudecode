@@ -13,7 +13,7 @@
 //       - ffmpeg
 import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
