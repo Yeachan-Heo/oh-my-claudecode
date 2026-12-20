@@ -1,5 +1,5 @@
 // Autonomous memory pipeline with the endpoint backend (OMC_BACKGROUND_BACKEND=endpoint): batching by the profile batchSize,
-// masking, refusal of a remote profile, retriable failures and the default claude backend.
+// masking, refusal of a remote profile, retriable failures, the gaps listing and the default claude backend.
 // The endpoint is a loopback HTTP server in this process; the pipeline runs as a child process (async, so the server answers).
 import { execFile } from 'node:child_process';
 import http from 'node:http';
@@ -245,6 +245,16 @@ describe('auto memory with the endpoint backend', () => {
     } finally {
       await srv.close();
     }
+  }, 120000);
+
+  it('gaps lists one line per session in the phase 1 window that has no extract', async () => {
+    const box = sandbox();
+    writeSession(box, 'gap-a', 20 * HOUR);
+    writeSession(box, 'gap-b', 26 * HOUR);
+    writeSession(box, 'fresh', 1 * HOUR);
+    const result = await runAsync(box, ['gaps', '--project', box.project]);
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim().split('\n').sort()).toEqual(['gap-a', 'gap-b']);
   }, 120000);
 
   it('without OMC_BACKGROUND_BACKEND the claude child is used and the endpoint gets no request', async () => {

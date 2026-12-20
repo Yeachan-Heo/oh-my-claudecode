@@ -10,6 +10,7 @@
 // transcript goes through mask before it is written or sent.
 //
 // Usage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID]
+//        auto-memory.mjs gaps [--project DIR] [--exclude-session ID]
 import { createRequire } from 'node:module';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -396,6 +397,19 @@ async function clear(project) {
   return 0;
 }
 
+// The sessions of the phase 1 window that have no extract yet, one id per line. Read only.
+async function gaps(project, excludeSession) {
+  const memoryRoot = projectMemoryRootOf(project);
+  const dir = autoMemoryDir(await resolveOmcStateRoot(memoryRoot), memoryRoot);
+  const jobs = readJobs(dir);
+  for (const session of idleSessions(projectTranscriptDir(memoryRoot), Date.now(), excludeSession)) {
+    if (existsSync(join(dir, 'raw', `${session.sid}.md`))) continue;
+    if (jobs[session.sid]?.state === 'skipped') continue;
+    process.stdout.write(`${session.sid}\n`);
+  }
+  return 0;
+}
+
 // Skill drafts of the store, and the promotion of one of them into the project's .omc/skills (refused when it exists, unless --force).
 async function skills(words, project, force) {
   const dir = await storeOf(project);
@@ -474,8 +488,9 @@ async function main(argv, env) {
   if (options.words[0] === 'view') return view(options.project);
   if (options.words[0] === 'clear') return clear(options.project);
   if (options.words[0] === 'skills') return skills(options.words, options.project, options.force);
+  if (options.words[0] === 'gaps') return gaps(options.project, options.excludeSession);
   if (!options.rebuild) {
-    process.stderr.write('usage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID] | view | clear | skills list | skills promote <name> [--force] [--project DIR]\n');
+    process.stderr.write('usage: auto-memory.mjs --rebuild [--limit N] [--project DIR] [--exclude-session ID] | gaps | view | clear | skills list | skills promote <name> [--force] [--project DIR]\n');
     return 2;
   }
   const report = await runRebuild({ project: options.project, env, limit: options.limit, excludeSession: options.excludeSession });
