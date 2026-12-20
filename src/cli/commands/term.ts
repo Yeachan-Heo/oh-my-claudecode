@@ -157,7 +157,7 @@ export function claudeSessionArgs(
   return { args: [...args, '--', session.prompt] };
 }
 
-function askClaude(args: string[], cwd: string, stdinText?: string): Promise<string> {
+export function askClaude(args: string[], cwd: string, stdinText?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const invocation = claudeInvocation(args);
     const child = spawn(invocation.command, invocation.args, {

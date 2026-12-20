@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { claudeInvocation, claudeSessionArgs, registerTermCommand, renderTermSegment, termInitScript } from '../commands/term.js';
+import { askClaude, claudeInvocation, claudeSessionArgs, registerTermCommand, renderTermSegment, termInitScript } from '../commands/term.js';
 
 vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/atomic-write.js')>();
@@ -48,6 +48,13 @@ const run = () => {
   if (process.env.TERM_TEST_CLAUDE_FAIL) {
     process.stderr.write('No conversation found with session ID\\n');
     process.exitCode = 1;
+    return;
+  }
+  if (process.env.TERM_TEST_CLAUDE_ECHO_STDIN) {
+    let data = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => { data += chunk; });
+    process.stdin.on('end', () => process.stdout.write(JSON.stringify({ result: data, total_cost_usd: 0.01 }) + '\\n'));
     return;
   }
   if (process.env.TERM_TEST_CLAUDE_SPLIT_UTF8) {
@@ -297,6 +304,13 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     await omc('run', '--name', 'utf8', '--', 'x');
     expect(process.exitCode).toBeUndefined();
     expect(stdout).toBe('世界🙂\n');
+  });
+
+  it('feeds a multiline prompt through stdin and returns the claude answer', async () => {
+    vi.stubEnv('TERM_TEST_CLAUDE_ECHO_STDIN', '1');
+    const prompt = 'first line\nsecond line\n\nRecent shell commands:\nls -la';
+    const raw = await askClaude(['-p', '--output-format', 'json'], root, prompt);
+    expect((JSON.parse(raw) as { result: string }).result).toBe(prompt);
   });
 
   it.each([
