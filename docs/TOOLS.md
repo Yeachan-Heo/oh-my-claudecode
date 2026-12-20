@@ -1147,7 +1147,7 @@ No tool here takes or returns a value.
 
 #### `secret_request`
 
-Ask for a secret by `name` with a one-line `reason` and optional `allowedHosts`. Replies `pending` with the command the person runs (`omc secret set NAME`, with each allowed host as `--host HOST`), or `stored` with the metadata when the value is already there. The `reason` is one line of at most 500 characters.
+Ask for a secret by `name` with a one-line `reason` and optional `allowedHosts`. Replies `pending` with the command the person runs (`omc secret set NAME`, with each allowed host as `--host HOST`), or `stored` with the metadata when the value is already there. The `reason` is one line of at most 500 characters. The person sees the pending request, with its hosts and reason, in `omc secret list`; the store keeps the newest 32 requests.
 
 #### `secret_list`
 
@@ -1159,18 +1159,20 @@ Delete a stored secret by `name`.
 
 A subagent cannot call `secret_request`: the PreToolUse hook refuses it while the group is enabled. Name validation: `^[A-Z][A-Z0-9_]{1,63}$`.
 
-CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list`, `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
+CLI: `omc secret set NAME [--kind protected|env] [--host HOST]... [--value-file FILE]`, `omc secret list` (stored secrets and pending requests), `omc secret delete NAME`. `set` reads the value from the terminal unless `--value-file` is given. `protected` is the default kind.
 
 ### Kinds
 
-- `env`: a plain value. The hook replaces `{{omc-secret:NAME}}` in a Bash command with `$(omc secret get NAME --nonce N)` inside double quotes, and with `"$(omc secret get NAME --nonce N)"` where the marker stands bare. The nonce is one use and valid for ten minutes, the time a person may take to approve the command. A command the model writes with `omc secret get` is refused. The host check reads the text of the command: every `http(s)://host` in it must be in `allowedHosts`, and at least one must be there. It is a guard, not a sandbox.
-- `protected`: the command runs as `omc secret proxy --names NAME -- bash -c '<command>'`. The command sees `NAME=__omc_secret_NAME__`, never the value. `omc secret proxy` starts an egress proxy on `127.0.0.1` for that one command. The proxy ends TLS with a leaf certificate from a local CA in `~/.omc/secrets/ca/` (made with `openssl`), and puts the value into headers and bodies only for a host in `allowedHosts`. A request that carries the placeholder for another host, or for any host over plain `http` that is not loopback, gets 403; a request without the placeholder passes unchanged. The value goes to an allowed host on any of its ports. A header value with a line break or a character outside Latin-1 gets 502 and no value is sent. Each decision is one row in `~/.omc/secrets/egress.jsonl` with names and hosts, never a value. The command's environment trusts the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
+- `env`: a plain value. The hook replaces `{{omc-secret:NAME}}` in a Bash command with `$(omc secret get NAME --nonce N)` inside double quotes, and with `"$(omc secret get NAME --nonce N)"` where the marker stands bare. The nonce is one use and valid for ten minutes, the time a person may take to approve the command. A command the model writes with `omc secret get` or `omc secret proxy` (not `omc secret proxy doctor`) is refused: the model writes the marker, and the hook writes both commands. The host check reads the text of the command: every `http(s)://host` in it must be in `allowedHosts`, and at least one must be there. It is a guard, not a sandbox.
+- `protected`: the command runs as `omc secret proxy --names NAME -- bash -c '<command>'`. The command sees `NAME=__omc_secret_NAME__`, never the value. `omc secret proxy` starts an egress proxy on `127.0.0.1` for that one command. The proxy ends TLS with a leaf certificate from a local CA in `~/.omc/secrets/ca/` (made with `openssl`), and puts the value into headers and bodies only for a host in `allowedHosts`. A request that carries the placeholder for another host, or for any host over plain `http` that is not loopback, gets 403; a request without the placeholder passes unchanged. The value goes to an allowed host on any of its ports. The proxy takes a random credential for each run: `HTTP_PROXY` and `HTTPS_PROXY` carry it (`http://omc:TOKEN@127.0.0.1:PORT`), and a request without it gets 407, on CONNECT and as an absolute URL. A header value with a line break or a character outside Latin-1 gets 502 and no value is sent. Each decision is one row in `~/.omc/secrets/egress.jsonl` with names and hosts, never a value. The command's environment trusts the CA through `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS`.
 
 `omc secret proxy doctor` checks `openssl`, the CA certificate and the system CA bundle. Protected secrets need openssl and a system CA bundle; `env` secrets need neither.
 
 Substitution covers headers and bodies only. A placeholder in a URL path or query, or inside an encoded value such as a Basic-auth header, is sent as the placeholder text and the request fails at the server.
 
 Limits: a Bash command with a marker asks the person before it runs (the decision shows the command as written), in every permission mode. For a `protected` secret the command that Claude Code checks against its permission rules is the wrapped one (`omc secret proxy ... -- bash -c ...`), so a deny rule written for the original text does not match it; the question shows the original, and the person decides. A service that echoes a request header back returns the value in its response, and the command's output then carries it. Markers run in Claude Code only: Codex refuses a command with a marker. A marker inside single quotes is refused, and so is a marker whose name is not in capitals. The file tools (Read, Grep, Glob, Edit, Write) and Bash commands that name the secrets directory or its `store.json` cannot reach the store. A Grep or Glob whose search root contains the store, such as one run in the home directory, is refused: search a narrower directory. This is a guard, not a sandbox: a command can still reach the file by indirection. `protected` values stay out of the command's process only while the command goes through the proxy.
+
+Limits of a wrapped command: it runs as `bash -c` in a child of `omc secret proxy`, not in the session's shell, so `cd`, `export`, functions and aliases from earlier Bash calls are not there, and a `cd` or `export` made in the wrapped command is lost when it ends. The proxy keeps each request body in memory up to 16 MiB; a larger request of a wrapped command gets 413 with that reason, whatever its host and placeholder, because every HTTP(S) request of the command goes through the proxy.
 
 ### Masking
 
@@ -1214,6 +1216,8 @@ While a group is enabled, the server sends one instructions line for it.
 | `binary` | `binary_open`, `binary_list`, `binary_get`, `binary_edit`, `binary_script` |
 | `artifact` | `artifact_publish`, `artifact_list`, `artifact_delete` |
 | `review` | `report_findings` |
+
+`report_findings` saves the review under the session id the server started in, which `/clear` does not change. After a `/clear`, pass `session` with the current session id; without it the reply names the id it saved under.
 
 ### Binary analysis (`binary`)
 

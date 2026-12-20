@@ -272,6 +272,7 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
   // The server keeps the id of the session it started in, which stays the same after /clear. A reviewer that knows its session
   // passes it as `session`, and the findings are saved under that id.
   const reviewId = parsed.data.session ?? process.env.CLAUDE_CODE_SESSION_ID;
+  const explicitSession = parsed.data.session !== undefined;
   if (reviewId === undefined || !REVIEW_ID_PATTERN.test(reviewId)) {
     return fail('report_findings needs a session id: pass session, or start the server with CLAUDE_CODE_SESSION_ID set. The id is a file name: letters, digits, dots, dashes and underscores.');
   }
@@ -289,7 +290,9 @@ async function reportFindingsHandler(args: unknown): Promise<ToolReply> {
     findings,
   };
   atomicWriteJsonSync(reviewFilePath(reviewId), review);
-  return ok(`Saved ${review.findings.length} finding(s) for review ${reviewId}: verdict ${review.verdict}. Nothing else changed.`);
+  const saved = `Saved ${review.findings.length} finding(s) for review ${reviewId}: verdict ${review.verdict}. Nothing else changed.`;
+  // /clear does not change the id the server started in: without `session` the findings may land on an old review's file.
+  return ok(explicitSession ? saved : `${saved} The id is the session the server started in: after /clear, pass session with the current session id to save under it.`);
 }
 
 export const reportFindingsTool = {

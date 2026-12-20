@@ -30,11 +30,17 @@ function runCommand(argv: string[], env: NodeJS.ProcessEnv): Promise<number> {
   });
 }
 
-function formatList(rows: store.SecretMetadata[]): string {
-  if (rows.length === 0) return 'no secrets stored';
-  return rows
-    .map((row) => `${row.name}  ${row.kind}  ${row.allowedHosts.join(',') || '-'}  ${row.updatedAt}`)
-    .join('\n');
+/**
+ * The stored secrets, then the pending requests of the agent. A request's reason is the agent's text: its control characters print
+ * as `?`, so the terminal takes no escape sequence from it.
+ */
+function formatList(rows: store.SecretMetadata[], requests: store.SecretRequest[]): string {
+  const lines = rows.map((row) => `${row.name}  ${row.kind}  ${row.allowedHosts.join(',') || '-'}  ${row.updatedAt}`);
+  for (const request of requests) {
+    const reason = request.reason.replace(/\p{Cc}/gu, '?');
+    lines.push(`pending  ${request.name}  ${request.allowedHosts.join(',') || '-'}  ${request.requestedAt}  ${reason}`);
+  }
+  return lines.length === 0 ? 'no secrets stored' : lines.join('\n');
 }
 
 /**
@@ -77,10 +83,10 @@ export function secretCommand(): Command {
 
   command
     .command('list')
-    .description('List stored secrets: name, kind, hosts and update time (never the value)')
+    .description('List stored secrets and pending requests from the agent: name, kind, hosts and time (never the value)')
     .action(reporting(() => {
       assertSecretsEnabled();
-      console.log(formatList(store.listSecrets(store.secretsDir())));
+      console.log(formatList(store.listSecrets(store.secretsDir()), store.listRequests(store.secretsDir())));
     }));
 
   command

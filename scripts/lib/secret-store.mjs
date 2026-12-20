@@ -17,6 +17,8 @@ export const KINDS = ['protected', 'env'];
 export const NONCE_TTL_MS = 10 * 60_000;
 const MAX_VALUE_BYTES = 64 * 1024;
 const MAX_REASON_CHARS = 500;
+// The pending requests kept: the newest. An agent that asks for many names cannot grow the store, which every hook reads.
+const MAX_REQUESTS = 32;
 const HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
 const LOCK_TIMEOUT_MS = 5_000;
 const LOCK_STALE_MS = 30_000;
@@ -191,12 +193,13 @@ export function requestSecret(dir, { name, reason = '', allowedHosts = [] }, now
   if (typeof reason !== 'string' || reason.length > MAX_REASON_CHARS || /[\r\n]/.test(reason)) {
     throw new SecretError(`reason must be one line of at most ${MAX_REASON_CHARS} characters`);
   }
-  const hosts = [...allowedHosts];
+  const hosts = normalizeHosts(allowedHosts);
   return withLock(storeLock(dir), () => {
     const data = readStore(dir);
     const entry = data.entries.find((e) => e.name === name);
     if (entry) return { state: 'stored', ...metadataOf(entry) };
-    data.requests = [...data.requests.filter((r) => r.name !== name), { name, reason, allowedHosts: hosts, requestedAt: new Date(now).toISOString() }];
+    data.requests = [...data.requests.filter((r) => r.name !== name), { name, reason, allowedHosts: hosts, requestedAt: new Date(now).toISOString() }]
+      .slice(-MAX_REQUESTS);
     writeStore(dir, data);
     const hostFlags = hosts.map((host) => ` --host ${host}`).join('');
     return { state: 'pending', name, command: `omc secret set ${name}${hostFlags}` };

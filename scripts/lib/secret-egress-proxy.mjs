@@ -1,6 +1,7 @@
 /* global URL */
 // Egress proxy for protected secrets (OMC_ENABLE_TOOLS=secrets). `omc secret proxy -- <command>` starts it on 127.0.0.1 for the
-// lifetime of one command and gives the command the variables NAME=__omc_secret_NAME__ and the proxy and CA settings. The proxy
+// lifetime of one command and gives the command the variables NAME=__omc_secret_NAME__ and the proxy settings (HTTP(S)_PROXY with the
+// run's own credential, which the proxy requires: 407 without it) and CA settings. The proxy
 // ends TLS with a leaf certificate from a local CA (openssl, ~/.omc/secrets/ca), replaces the placeholder with the real value in
 // headers and body only for a host in that secret's allowedHosts (any port of it), over https or plain http to a loopback host,
 // and answers 403 for a placeholder sent anywhere else. The value never reaches the command's process. Each refusal, error and
@@ -8,6 +9,7 @@
 
 import { Buffer } from 'node:buffer';
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -24,6 +26,7 @@ const SYSTEM_BUNDLES = [
   '/usr/local/etc/openssl/cert.pem',
   '/opt/homebrew/etc/openssl@3/cert.pem',
 ];
+const AUTH_CHALLENGE = 'Basic realm="omc"';
 const HOP_BY_HOP = ['connection', 'proxy-connection', 'keep-alive', 'proxy-authorization', 'te', 'trailer', 'upgrade', 'transfer-encoding'];
 const EC_KEY = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes'];
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -171,6 +174,9 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
     selected.set(name, entry);
   }
   const paths = ensureCa(dir);
+  // One credential per run, carried in HTTP(S)_PROXY: another local process that reaches the port cannot use the secrets.
+  const token = randomBytes(24).toString('hex');
+  const expectedAuth = `Basic ${Buffer.from(`omc:${token}`).toString('base64')}`;
   const leaves = new Map();
   const leafFor = (host) => {
     if (!leaves.has(host)) leaves.set(host, makeLeaf(paths, host));
@@ -218,6 +224,11 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
     }
     res.writeHead(status, { 'content-type': 'text/plain' });
     res.end(text);
+  };
+
+  const answerUnauthorized = (res) => {
+    res.writeHead(407, { 'content-type': 'text/plain', 'proxy-authenticate': AUTH_CHALLENGE });
+    res.end('omc secret: the proxy needs its credential: the command gets it from HTTP_PROXY and HTTPS_PROXY\n');
   };
 
   const forward = (req, res, { scheme, host, port, path }) => {
@@ -285,6 +296,11 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
       forward(req, res, { scheme: 'https', host: tunnelHost, port: req.socket.omcPort, path: req.url });
       return;
     }
+    if (req.headers['proxy-authorization'] !== expectedAuth) {
+      logRow({ decision: 'deny', status: 407 });
+      answerUnauthorized(res);
+      return;
+    }
     let url;
     try {
       url = new URL(req.url);
@@ -300,6 +316,11 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
   const proxy = createHttpServer(handler);
   proxy.on('connect', (req, client, head) => {
     client.on('error', () => {});
+    if (req.headers['proxy-authorization'] !== expectedAuth) {
+      logRow({ decision: 'deny', status: 407 });
+      client.end(`HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: ${AUTH_CHALLENGE}\r\n\r\n`);
+      return;
+    }
     const { host: name, port } = connectTargetOf(req.url);
     let leaf;
     try {
@@ -321,7 +342,7 @@ export async function startEgressProxy({ dir = secretsDir(), names, resolve = (h
 
   await new Promise((resolveListen) => proxy.listen(0, '127.0.0.1', resolveListen));
   const { port } = proxy.address();
-  const proxyUrl = `http://127.0.0.1:${port}`;
+  const proxyUrl = `http://omc:${token}@127.0.0.1:${port}`;
   const bundle = paths.bundle;
   const env = {
     HTTPS_PROXY: proxyUrl,

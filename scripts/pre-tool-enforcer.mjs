@@ -3026,7 +3026,7 @@ async function loadSecretCommandRules() {
 }
 
 // The secret markers of a Bash command (secret-substitute.mjs), the last transform before the output. A command the model wrote
-// with `omc secret get` is refused, and so is a marker on Codex, which answers allow for any call that carries updatedInput. A refused
+// with `omc secret get` or `omc secret proxy` is refused, and so is a marker on Codex, which answers allow for any call that carries updatedInput. A refused
 // marker replaces the output with a deny. A rewrite asks the person before the command runs: the decision names the command as the
 // model wrote it, so the person sees what the proxy or the nonce read will run. A store that cannot be read is a deny, never a crash.
 function withSecretCommand(output, input) {

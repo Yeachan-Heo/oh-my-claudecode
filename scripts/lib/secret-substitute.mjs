@@ -1,7 +1,7 @@
 // Secret markers in a Bash command (OMC_ENABLE_TOOLS=secrets). The model writes {{omc-secret:NAME}}; the PreToolUse hook
 // replaces it in the command it runs, as the last step before the output. An env secret becomes a read through
-// `omc secret get NAME --nonce N`: the nonce is one use and valid for ten minutes. The model cannot write that read itself, and a
-// command that tries is refused. The host check reads the text of the command: it is a guard, not a sandbox. The hook asks the
+// `omc secret get NAME --nonce N`: the nonce is one use and valid for ten minutes. The model cannot write that read, or the
+// `omc secret proxy` wrapper of a protected marker, itself: a command that tries is refused. The host check reads the text of the command: it is a guard, not a sandbox. The hook asks the
 // person before a rewritten command runs, and shows the command as the model wrote it.
 
 import { realpathSync } from 'node:fs';
@@ -12,7 +12,9 @@ import { issueNonce, loadEntries, secretsDir } from './secret-store.mjs';
 const MARKER = /\{\{omc-secret:([A-Z][A-Z0-9_]{1,63})\}\}/g;
 const MARKER_START = /\{\{omc-secret:/;
 const MARKER_STARTS = /\{\{omc-secret:/g;
-const MODEL_SECRET_GET = /\bomc\s+secret\s+get\b/;
+// The commands only the hook writes: the nonce read (`omc secret get`) and the wrapper of a protected marker (`omc secret proxy`
+// with its command). `omc secret proxy doctor` is the person's diagnostic and stays allowed.
+const MODEL_HOOK_ONLY = /\bomc\s+secret\s+(?:get\b|proxy\b(?!\s+doctor\b))/;
 // The host of an http(s) URL: without scheme, userinfo, port or path.
 const URL_HOST = /\bhttps?:\/\/(?:[^/\s"'`<>?#@]*@)?([^/\s"'`<>?#:]+)/gi;
 // A Bash command that names the secrets directory, its store or its CA: `.omc/secrets`, `$OMC_HOME/secrets`, `secrets/store.json`.
@@ -26,10 +28,10 @@ export function hasSecretMarker(command) {
   return typeof command === 'string' && MARKER_START.test(command);
 }
 
-/** The refusal for a command the model wrote with `omc secret get`, or null. */
+/** The refusal for a command the model wrote with `omc secret get` or `omc secret proxy` (not `doctor`), or null. */
 export function denyModelSecretGet(command) {
-  if (typeof command !== 'string' || !MODEL_SECRET_GET.test(command)) return null;
-  return '[SECRETS] omc secret get is run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead.';
+  if (typeof command !== 'string' || !MODEL_HOOK_ONLY.test(command)) return null;
+  return '[SECRETS] omc secret get and omc secret proxy are run by the hook, never written by the model. Write {{omc-secret:NAME}} in the command instead.';
 }
 
 /** The host names of the http(s) URLs in a command, lowercased. */
