@@ -245,4 +245,18 @@ describe('account probe with empty state variables', () => {
     expect(result.status).toBe(3);
     expect(existsSync(join(state, 'account-alarm.txt'))).toBe(true);
   });
+
+  it('an empty OMC_JEV_LOG_DIR alone reads the Jev logs of the default directory', () => {
+    const home = join(root, 'home-empty-log');
+    const state = join(root, 'empty-log-state');
+    const cwd = join(root, 'empty-log-cwd');
+    mkdirSync(state, { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    appendRows(join(home, '.omc', 'state', 'jev', 'shadow.jsonl'), [error402(NOW - 10 * MIN)]);
+    const env = { ...process.env, HOME: home, OMC_JEV_LOG_DIR: '' };
+    delete env.OMC_JEV_BREAKER_DIR;
+    const result = spawnSync(process.execPath, [PROBE, '--state-dir', state, '--now', String(NOW)], { cwd, env, encoding: 'utf8' });
+    expect(result.status).toBe(3);
+    expect(existsSync(join(state, 'account-alarm.txt'))).toBe(true);
+  });
 });
