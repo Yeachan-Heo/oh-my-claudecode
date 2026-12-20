@@ -294,6 +294,18 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     expect(calls()[1].cwd).toBe(realpathSync(elsewhere));
   });
 
+  it('exits 1 without recording when the claude executable cannot be launched', async () => {
+    const emptyBin = join(root, 'noclaude');
+    mkdirSync(emptyBin);
+    vi.stubEnv('PATH', emptyBin);
+    await omc('run', '--name', 'missing', '--', 'x');
+    expect(process.exitCode).toBe(1);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('spawn claude ENOENT');
+    expect(existsSync(join(root, 'state', 'term', 'sessions.json'))).toBe(false);
+    expect(existsSync(join(root, 'state', 'term', 'missing.seg'))).toBe(false);
+  });
+
   it('shows the error that claude printed when it fails', async () => {
     vi.stubEnv('TERM_TEST_CLAUDE_FAIL', '1');
     await omc('run', '--name', 'rev', '--', 'x');
@@ -458,12 +470,13 @@ describe('omc term init', () => {
   }
 
   it.skipIf(!hasShell('fish'))('fish --default answers through omc, and fails with 127 when omc is not on PATH', () => {
+    const fishPath = spawnSync('sh', ['-c', 'command -v fish'], { encoding: 'utf8' }).stdout.trim();
     const init = termInitScript('fish', { name: 'rev', default: true });
     const script = `${init}\nmissing-cmd-x arg\n`;
     mkdirSync(bin, { recursive: true });
     writeFileSync(join(bin, 'omc'), '#!/bin/sh\necho "omc $*"\n');
     chmodSync(join(bin, 'omc'), 0o755);
-    const answered = spawnSync('fish', ['-c', script], {
+    const answered = spawnSync(fishPath, ['-c', script], {
       encoding: 'utf8',
       timeout: 15_000,
       env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, HOME: root },
@@ -474,7 +487,7 @@ describe('omc term init', () => {
 
     const absent = join(root, 'nobin');
     mkdirSync(absent);
-    const missing = spawnSync('fish', ['-c', script], {
+    const missing = spawnSync(fishPath, ['-c', script], {
       encoding: 'utf8',
       timeout: 15_000,
       env: { ...process.env, PATH: absent, HOME: root },
