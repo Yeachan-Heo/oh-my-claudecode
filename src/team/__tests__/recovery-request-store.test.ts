@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   aliasActiveRecoveryRequest,
   readRecoveryOutcome,
+  readRecoveryRequestReservation,
   readRecoveryResult,
   readRecoveryFinalState,
   reserveRecoveryRequest,
@@ -135,6 +136,24 @@ describe('global recovery request store', () => {
     expect(() => reserveRecoveryRequest(cwd, 'request-safe', payload, '../recovery'))
       .toThrow('invalid_recovery_request_id');
     expect(() => readRecoveryFinalState(cwd, '../owned')).toThrow('invalid_recovery_request_id');
+  });
+
+  it('rejects team, worker and workspace values that are not single safe path segments before publishing a reservation', () => {
+    expect(() => reserveRecoveryRequest(cwd, 'request-a', { ...payload, teamName: '../../../../../tmp/pwn' }, 'recovery-a'))
+      .toThrow('invalid_recovery_request_payload');
+    expect(() => reserveRecoveryRequest(cwd, 'request-a', { ...payload, workerName: 'worker/../x' }, 'recovery-a'))
+      .toThrow('invalid_recovery_request_payload');
+    expect(() => reserveRecoveryRequest(cwd, 'request-a', { ...payload, workspaceHash: 'not-64-hex' }, 'recovery-a'))
+      .toThrow('invalid_recovery_request_payload');
+    expect(readRecoveryRequestReservation(cwd, 'request-a')).toBeNull();
+  });
+
+  it('refuses to publish an invalid phase so it cannot hide the newest valid phase', () => {
+    reserveForFinal('request-a', 'recovery-a', 'team-a');
+    writeRecoveryPhase(cwd, pending('reserved'));
+    expect(() => writeRecoveryPhase(cwd, { ...pending('active'), state_revision: -1 })).toThrow('invalid_persisted_state');
+    expect(() => writeRecoveryPhase(cwd, { ...pending('active'), updated_at: 'not-a-timestamp' })).toThrow('invalid_persisted_state');
+    expect(readRecoveryOutcome(cwd, 'request-a')).toMatchObject({ kind: 'phase', phase: 'reserved' });
   });
 
   it('uses final outcome over phases and otherwise returns the newest durable phase', () => {
