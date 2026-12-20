@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createThinkingBlockValidatorHook,
+  startsWithThinkingBlock,
   validateMessage,
 } from '../index.js';
 import type { MessageWithParts } from '../types.js';
@@ -63,5 +64,27 @@ describe('thinking-block-validator issue #1386 regression', () => {
       thinking: SYNTHETIC_THINKING_CONTENT,
     });
     expect((insertedPart as { thinking?: string }).thinking).not.toContain(staleThinking);
+  });
+});
+
+describe('thinking-block-validator redacted_thinking leading block', () => {
+  it('treats a leading redacted_thinking part as a thinking block', () => {
+    expect(
+      startsWithThinkingBlock([{ type: 'redacted_thinking' }, { type: 'text', text: 'answer' }]),
+    ).toBe(true);
+  });
+
+  it('does not prepend a synthetic block before a leading redacted_thinking part', () => {
+    const messages: MessageWithParts[] = [
+      {
+        info: { id: 'assistant-1', role: 'assistant' },
+        parts: [{ type: 'redacted_thinking' }, { type: 'tool_use', id: 'tool-1' }],
+      },
+    ];
+
+    const result = validateMessage(messages[0], messages, 0, 'claude-opus-4-8');
+
+    expect(result.fixed).toBe(false);
+    expect(messages[0].parts.map((part) => part.type)).toEqual(['redacted_thinking', 'tool_use']);
   });
 });
