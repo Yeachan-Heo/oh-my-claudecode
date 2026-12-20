@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderMapPlan, type GhRunner } from '../map-ingest.js';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { defaultGhRunner, executePlanActions, loadMapRecords, parseMapRef, planFromMap, renderMapPlan, type GhRunner } from '../map-ingest.js';
 import { WAYFINDER_TASK_AFK_LABEL, WAYFINDER_AWAITING_HUMAN_LABEL, type TicketRecord } from '../map-frontier.js';
 
 const MAP = { repo: 'o/r', number: 46 };
@@ -20,6 +23,35 @@ function fakeGh(views: Record<number, string>, listJson: string): GhRunner {
     return { status: 1, stdout: '', stderr: 'unsupported' };
   };
 }
+
+describe('defaultGhRunner tracking', () => {
+  it.skipIf(process.platform === 'win32')('publishes the child PID to the tracking file when requested', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const script = join(bin, 'gh');
+    writeFileSync(script, '#!/bin/sh\nprintf tracked\n');
+    chmodSync(script, 0o755);
+    const pidFile = join(root, 'gh.pid');
+    const oldPath = process.env.PATH;
+    const oldPidFile = process.env.OMC_FLEET_GH_PID_FILE;
+    process.env.PATH = `${bin}:${oldPath ?? ''}`;
+    process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+    try {
+      const result = defaultGhRunner(['--version']);
+      expect(result).toMatchObject({ status: 0, stdout: 'tracked' });
+      const recorded = Number(readFileSync(pidFile, 'utf8'));
+      expect(Number.isInteger(recorded)).toBe(true);
+      expect(recorded).not.toBe(process.pid);
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH;
+      else process.env.PATH = oldPath;
+      if (oldPidFile === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+      else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('parseMapRef', () => {
   it('parses owner/repo#46, bare #46 with fallback, and rejects junk', () => {

@@ -123,6 +123,21 @@ describe('file-lock', () => {
       releaseFileLockSync(dead!);
     });
 
+    it('should keep a dead-owner lock held while a related child PID is alive', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      writeFileSync(childPidFile, String(process.pid));
+
+      expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+
+      writeFileSync(childPidFile, '999999999');
+      const handle = acquireFileLockSync(lockPath, opts);
+      expect(handle).not.toBeNull();
+      releaseFileLockSync(handle!);
+    });
+
     it('should retry with timeout and acquire stale lock', () => {
       const lockPath = join(testDir, 'test.lock');
 

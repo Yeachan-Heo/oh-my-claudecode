@@ -288,6 +288,31 @@ describe('PR fleet record', () => {
     });
   });
 
+  it('does not reclaim an effects lock while its tracked gh child is alive', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    const lockPath = effectsLockPath(stateDir, 'o/r#12');
+    const childPidFile = `${lockPath}.child`;
+    mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
+    writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, timestamp: 0 }));
+    writeFileSync(childPidFile, String(process.pid));
+
+    record(fake.runner, 8, 'progress');
+    expect(fake.calls.filter((c) => c[0] === 'pr' && c[1] === 'edit' && c.includes(FLEET_NEEDS_HUMAN_LABEL))).toHaveLength(0);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      needsHumanAt: null,
+      escalationPendingAt: expect.any(String),
+    });
+
+    writeFileSync(childPidFile, '2147483647');
+    record(fake.runner, 9, 'waiting');
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({
+      needsHumanAt: expect.any(String),
+      escalationPendingAt: null,
+    });
+  });
+
   it('does not reap a freshly created incomplete effects lock payload', () => {
     const fake = fakeGh();
     for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');

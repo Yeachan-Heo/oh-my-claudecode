@@ -12,6 +12,7 @@
  */
 
 import { spawnSync } from 'child_process';
+import { writeFileSync } from 'fs';
 import {
   enumerateFrontier,
   WAYFINDER_AWAITING_HUMAN_LABEL,
@@ -24,7 +25,33 @@ export interface GhRunner {
   (args: string[]): { status: number | null; stdout: string; stderr: string };
 }
 
+const TRACKED_GH_SCRIPT = [
+  "const fs = require('fs');",
+  "const { spawnSync } = require('child_process');",
+  "const [pidFile, ...ghArgs] = process.argv.slice(1);",
+  "const tmp = pidFile + '.' + process.pid + '.tmp';",
+  "fs.writeFileSync(tmp, String(process.pid));",
+  "fs.renameSync(tmp, pidFile);",
+  "const result = spawnSync('gh', ghArgs, { encoding: 'utf8', windowsHide: true, timeout: 60_000, maxBuffer: 32 * 1024 * 1024 });",
+  "if (result.error) process.stderr.write(String(result.error.message));",
+  "if (result.stdout) process.stdout.write(result.stdout);",
+  "if (result.stderr) process.stderr.write(result.stderr);",
+  "process.exit(typeof result.status === 'number' ? result.status : 1);",
+].join('\n');
+
 export const defaultGhRunner: GhRunner = (args) => {
+  const pidFile = process.env.OMC_FLEET_GH_PID_FILE;
+  if (pidFile) {
+    // Publish an in-flight marker before spawning the wrapper, which replaces it atomically with its own PID.
+    writeFileSync(pidFile, 'pending');
+    const result = spawnSync(process.execPath, ['-e', TRACKED_GH_SCRIPT, pidFile, ...args], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 60_000,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+  }
   const result = spawnSync('gh', args, { encoding: 'utf8', windowsHide: true, timeout: 60_000, maxBuffer: 32 * 1024 * 1024 });
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 };

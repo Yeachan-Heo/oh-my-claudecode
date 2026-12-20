@@ -13,7 +13,7 @@
  */
 
 import { createHash, randomUUID } from 'crypto';
-import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -28,9 +28,9 @@ const ARM_MARKER_PREFIX = '<!-- omc-fleet arm:';
 const DEFAULT_MAX_ROUNDS = 8;
 const CONSECUTIVE_FAILURE_LIMIT = 3;
 const STATE_LOCK_TIMEOUT_MS = 10_000;
-// Dead owners are reaped immediately; an incomplete payload gets the same 30 s grace as a normal stale lock so a
-// pause between creating the lock file and writing its PID cannot let another process steal a live lock.
-const EFFECTS_LOCK_OPTIONS = { staleLockMs: 0, incompleteGraceMs: 30_000 };
+// Dead owners are reaped immediately once no tracked gh child is alive; incomplete payloads and in-flight child
+// markers keep the same 30 s grace as a normal stale lock so a paused publisher is not preempted.
+const EFFECTS_INCOMPLETE_GRACE_MS = 30_000;
 
 export const FLEET_VERDICTS = ['progress', 'waiting', 'ready', 'blocked', 'failed'] as const;
 export type FleetVerdict = (typeof FLEET_VERDICTS)[number];
@@ -177,6 +177,37 @@ function effectsLockPath(stateDir: string, key: string): string {
   return join(stateDir, 'pr-fleet-locks', `${digest}.lock`);
 }
 
+/** PID file for the gh subprocess currently running an effect; a surviving child keeps the lock from being reaped. */
+function effectsChildPidPath(stateDir: string, key: string): string {
+  return `${effectsLockPath(stateDir, key)}.child`;
+}
+
+function effectsLockOptions(stateDir: string, key: string, timeoutMs = 0) {
+  return {
+    timeoutMs,
+    staleLockMs: 0,
+    incompleteGraceMs: EFFECTS_INCOMPLETE_GRACE_MS,
+    relatedPidFiles: [effectsChildPidPath(stateDir, key)],
+  };
+}
+
+/** Tell defaultGhRunner to publish its child PID to this PR's effects pid file while a gh effect runs. */
+function withEffectTracking<T>(stateDir: string, key: string, fn: () => T): T {
+  const pidFile = effectsChildPidPath(stateDir, key);
+  const previous = process.env.OMC_FLEET_GH_PID_FILE;
+  process.env.OMC_FLEET_GH_PID_FILE = pidFile;
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) delete process.env.OMC_FLEET_GH_PID_FILE;
+    else process.env.OMC_FLEET_GH_PID_FILE = previous;
+  }
+}
+
+function clearEffectChildPidFile(stateDir: string, key: string): void {
+  rmSync(effectsChildPidPath(stateDir, key), { force: true });
+}
+
 /** Run one gh call; a non-zero status is an error carrying gh's own diagnostics. */
 function run(ctx: FleetContext, args: string[]): string {
   const result = ctx.gh(args);
@@ -251,21 +282,24 @@ function escalate(ctx: FleetContext, entry: FleetEntry): void {
  * holds the lock, this process leaves the pending work to it and returns null.
  */
 function escalateIfPending(ctx: FleetContext, key: string): FleetEntry | null {
-  const handle = acquireFileLockSync(effectsLockPath(ctx.stateDir, key), EFFECTS_LOCK_OPTIONS);
+  const handle = acquireFileLockSync(effectsLockPath(ctx.stateDir, key), effectsLockOptions(ctx.stateDir, key));
   if (!handle) return null;
   try {
-    const current = readFleetState(ctx.stateDir).prs[key];
-    if (!current || current.needsHumanAt !== null || current.escalationPendingAt === null || current.rearmPendingAt !== null) return null;
-    escalate(ctx, current);
-    const completedAt = iso(ctx.now);
-    return updateFleetState(ctx, (state) => {
-      const live = state.prs[key];
-      if (!live || live.needsHumanAt !== null || live.escalationPendingAt === null) return live ?? current;
-      const completed: FleetEntry = { ...live, needsHumanAt: completedAt, escalationPendingAt: null };
-      state.prs[key] = completed;
-      return completed;
+    return withEffectTracking(ctx.stateDir, key, () => {
+      const current = readFleetState(ctx.stateDir).prs[key];
+      if (!current || current.needsHumanAt !== null || current.escalationPendingAt === null || current.rearmPendingAt !== null) return null;
+      escalate(ctx, current);
+      const completedAt = iso(ctx.now);
+      return updateFleetState(ctx, (state) => {
+        const live = state.prs[key];
+        if (!live || live.needsHumanAt !== null || live.escalationPendingAt === null) return live ?? current;
+        const completed: FleetEntry = { ...live, needsHumanAt: completedAt, escalationPendingAt: null };
+        state.prs[key] = completed;
+        return completed;
+      });
     });
   } finally {
+    clearEffectChildPidFile(ctx.stateDir, key);
     releaseFileLockSync(handle);
   }
 }
@@ -308,10 +342,14 @@ export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): Fleet
     withFileLockSync(
       effectsLockPath(ctx.stateDir, key),
       () => {
-        const current = readFleetState(ctx.stateDir).prs[key];
-        if (current && current.rearmPendingAt !== null) applyRearm(ctx, input.repo, input.pr, key);
+        try {
+          const current = readFleetState(ctx.stateDir).prs[key];
+          if (current && current.rearmPendingAt !== null) applyRearm(ctx, input.repo, input.pr, key);
+        } finally {
+          clearEffectChildPidFile(ctx.stateDir, key);
+        }
       },
-      { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS, ...EFFECTS_LOCK_OPTIONS },
+      effectsLockOptions(ctx.stateDir, key, ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS),
     );
   }
   if (!readFleetState(ctx.stateDir).prs[key]) {
@@ -352,36 +390,32 @@ export function recordFleetRound(ctx: FleetContext, rawInput: RoundInput): Fleet
   return escalateIfPending(ctx, key) ?? recorded.entry;
 }
 
-/**
- * Clears an escalation after a person has looked at the PR: removes
- * omc:needs-human (a 404 is fine, the label is already gone), restores
- * omc:takeover and starts the round counts again. The marker comments written
- * before the rearm no longer count, so the next escalation comments again.
- */
 /** Finish a rearm whose intent is already persisted. The caller must hold the per-PR effects lock. */
 function applyRearm(ctx: FleetContext, repo: string, pr: number, key: string): FleetEntry {
-  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
-  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
-    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
-  }
-  editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
+  return withEffectTracking(ctx.stateDir, key, () => {
+    const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
+    if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
+      throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
+    }
+    editLabel(ctx, repo, pr, '--add-label', FLEET_TAKEOVER_LABEL);
 
-  return updateFleetState(ctx, (state) => {
-    const current = state.prs[key];
-    if (!current) throw new FleetError(`no fleet record for ${key}`);
-    const rearmed: FleetEntry = {
-      ...current,
-      rounds: 0,
-      consecutiveFailures: 0,
-      takeover: true,
-      armId: randomUUID(),
-      armedAt: iso(ctx.now),
-      needsHumanAt: null,
-      escalationPendingAt: null,
-      rearmPendingAt: null,
-    };
-    state.prs[key] = rearmed;
-    return rearmed;
+    return updateFleetState(ctx, (state) => {
+      const current = state.prs[key];
+      if (!current) throw new FleetError(`no fleet record for ${key}`);
+      const rearmed: FleetEntry = {
+        ...current,
+        rounds: 0,
+        consecutiveFailures: 0,
+        takeover: true,
+        armId: randomUUID(),
+        armedAt: iso(ctx.now),
+        needsHumanAt: null,
+        escalationPendingAt: null,
+        rearmPendingAt: null,
+      };
+      state.prs[key] = rearmed;
+      return rearmed;
+    });
   });
 }
 
@@ -398,15 +432,19 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
   return withFileLockSync(
     effectsLockPath(ctx.stateDir, key),
     () => {
-      updateFleetState(ctx, (state) => {
-        const current = state.prs[key];
-        if (!current) throw new FleetError(`no fleet record for ${key}`);
-        if (current.rearmPendingAt === null) {
-          state.prs[key] = { ...current, rearmPendingAt: iso(ctx.now) };
-        }
-      });
-      return applyRearm(ctx, repo, pr, key);
+      try {
+        updateFleetState(ctx, (state) => {
+          const current = state.prs[key];
+          if (!current) throw new FleetError(`no fleet record for ${key}`);
+          if (current.rearmPendingAt === null) {
+            state.prs[key] = { ...current, rearmPendingAt: iso(ctx.now) };
+          }
+        });
+        return applyRearm(ctx, repo, pr, key);
+      } finally {
+        clearEffectChildPidFile(ctx.stateDir, key);
+      }
     },
-    { timeoutMs: ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS, ...EFFECTS_LOCK_OPTIONS },
+    effectsLockOptions(ctx.stateDir, key, ctx.stateLockTimeoutMs ?? STATE_LOCK_TIMEOUT_MS),
   );
 }

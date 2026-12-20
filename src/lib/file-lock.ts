@@ -43,6 +43,8 @@ export interface FileLockOptions {
   staleLockMs?: number;
   /** Age (ms) an incomplete or unreadable lock payload must reach before it is reaped. Default: staleLockMs */
   incompleteGraceMs?: number;
+  /** Files holding PIDs of subprocesses owned by the lock holder; a live PID or fresh non-PID marker keeps the lock held. */
+  relatedPidFiles?: string[];
 }
 
 // ============================================================================
@@ -60,11 +62,36 @@ const DEFAULT_RETRY_DELAY_MS = 50;
  * Check if an existing lock file is stale.
  * A lock is stale if older than staleLockMs AND the owning PID is dead.
  */
-function isLockStale(lockPath: string, staleLockMs: number, incompleteGraceMs: number): boolean {
+function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs: number): boolean {
+  if (!pidFiles) return false;
+  for (const pidFile of pidFiles) {
+    try {
+      const raw = readFileSync(pidFile, "utf-8").trim();
+      const pid = Number(raw);
+      if (Number.isInteger(pid) && pid > 0) {
+        if (isProcessAlive(pid)) return true;
+        continue;
+      }
+      const ageMs = Date.now() - statSync(pidFile).mtimeMs;
+      if (ageMs < incompleteGraceMs) return true;
+    } catch {
+      // Missing or unreadable related pid file proves nothing.
+    }
+  }
+  return false;
+}
+
+function isLockStale(
+  lockPath: string,
+  staleLockMs: number,
+  incompleteGraceMs: number,
+  relatedPidFiles?: string[],
+): boolean {
   try {
     const stat = statSync(lockPath);
     const ageMs = Date.now() - stat.mtimeMs;
     if (ageMs < staleLockMs) return false;
+    if (hasLiveRelatedProcess(relatedPidFiles, incompleteGraceMs)) return false;
 
     // A complete payload with a PID is judged by whether that owner is alive.
     try {
@@ -107,6 +134,7 @@ function tryAcquireSync(
   lockPath: string,
   staleLockMs: number,
   incompleteGraceMs: number,
+  relatedPidFiles?: string[],
 ): FileLockHandle | null {
   ensureDirSync(path.dirname(lockPath));
 
@@ -133,7 +161,7 @@ function tryAcquireSync(
       (err as { code: string }).code === "EEXIST"
     ) {
       // Lock file exists — check if stale
-      if (isLockStale(lockPath, staleLockMs, incompleteGraceMs)) {
+      if (isLockStale(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles)) {
         try {
           unlinkSync(lockPath);
         } catch {
@@ -179,10 +207,11 @@ export function acquireFileLockSync(
 ): FileLockHandle | null {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
   const incompleteGraceMs = opts?.incompleteGraceMs ?? staleLockMs;
+  const relatedPidFiles = opts?.relatedPidFiles;
   const timeoutMs = opts?.timeoutMs ?? 0;
   const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
-  const handle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs);
+  const handle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
   if (handle || timeoutMs <= 0) return handle;
 
   // Retry loop — try Atomics.wait (works in Workers), fall back to spin for main thread
@@ -199,7 +228,7 @@ export function acquireFileLockSync(
       const waitUntil = Date.now() + waitMs;
       while (Date.now() < waitUntil) { /* spin */ }
     }
-    const retryHandle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs);
+    const retryHandle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
     if (retryHandle) return retryHandle;
   }
 
@@ -271,17 +300,18 @@ export async function acquireFileLock(
 ): Promise<FileLockHandle | null> {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
   const incompleteGraceMs = opts?.incompleteGraceMs ?? staleLockMs;
+  const relatedPidFiles = opts?.relatedPidFiles;
   const timeoutMs = opts?.timeoutMs ?? 0;
   const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
-  const handle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs);
+  const handle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
   if (handle || timeoutMs <= 0) return handle;
 
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
     await sleep(Math.min(retryDelayMs, deadline - Date.now()));
-    const retryHandle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs);
+    const retryHandle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
     if (retryHandle) return retryHandle;
   }
 

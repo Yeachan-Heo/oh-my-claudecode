@@ -222,6 +222,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_FLEET_GH_PID_FILE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_FLEET_MAX_ROUNDS",
       "class": "public"
     },
