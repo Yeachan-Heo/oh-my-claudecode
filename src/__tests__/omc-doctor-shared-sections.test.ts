@@ -588,8 +588,11 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
       const dir = mkdtempSync(path.join(tmpdir(), 'omc-doctor-claude-md-'));
       const configDir = path.join(dir, 'profile');
       mkdirSync(configDir, { recursive: true });
+      // The block runs from a file, not as one argv string: on Windows a long argv was cut at about 8 KB, so the heredoc never closed.
       const styleOf = (configured: string = configDir) => {
-        const run = spawnSync('bash', ['-c', `bash() { echo "\${CLAUDE_CONFIG_DIR}|\${@:2}"; }\n${runnable(block)}`], {
+        const file = path.join(dir, 'style-of.sh');
+        writeFileSync(file, `bash() { echo "\${CLAUDE_CONFIG_DIR}|\${@:2}"; }\n${runnable(block)}`);
+        const run = spawnSync('bash', [file], {
           encoding: 'utf8',
           timeout: 30_000,
           env: { ...process.env, CLAUDE_CONFIG_DIR: configured, HOME: dir, USERPROFILE: dir, OMC_PLUGIN_ROOT: '', CLAUDE_PLUGIN_ROOT: ROOT },
@@ -597,7 +600,9 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         return { status: run.status, out: run.stdout.trim(), err: run.stderr };
       };
       const doctorRootOf = (overrides: Record<string, string>) => {
-        const run = spawnSync('bash', ['-c', `bash() { echo "\${OMC_SETUP_DOCTOR_ROOT:-unset}"; }\n${runnable(block)}`], {
+        const file = path.join(dir, 'doctor-root.sh');
+        writeFileSync(file, `bash() { echo "\${OMC_SETUP_DOCTOR_ROOT:-unset}"; }\n${runnable(block)}`);
+        const run = spawnSync('bash', [file], {
           encoding: 'utf8',
           timeout: 30_000,
           env: { ...process.env, CLAUDE_CONFIG_DIR: configDir, HOME: dir, USERPROFILE: dir, OMC_PLUGIN_ROOT: ROOT, CLAUDE_PLUGIN_ROOT: ROOT, ...overrides },
