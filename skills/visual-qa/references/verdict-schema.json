@@ -41,6 +41,6 @@
     }
   },
   "allOf": [
-    { "if": { "properties": { "assessment": { "const": "GOOD" } }, "required": ["assessment"] }, "then": { "properties": { "checklist": { "items": { "properties": { "status": { "not": { "const": "FAIL" } } } } } } } }
+    { "if": { "properties": { "assessment": { "const": "GOOD" } }, "required": ["assessment"] }, "then": { "properties": { "checklist": { "type": "array", "items": { "type": "object", "properties": { "status": { "not": { "const": "FAIL" } } } } } } } }
   ]
 }

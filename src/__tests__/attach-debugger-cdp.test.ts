@@ -235,7 +235,7 @@ describe('attach-debugger cdp-break.mjs (real Node inspector, no fake)', () => {
     expect((JSON.parse(run.stdout) as { eval: unknown[] }).eval[0]).toBe(true);
   });
 
-  it('applies --timeout to each inspector request, not only to the breakpoint wait', async () => {
+  it.skipIf(NODE_BELOW_22)('applies --timeout to each inspector request, not only to the breakpoint wait', async () => {
     // A fake inspector: it serves /json/list, accepts the WebSocket handshake and never answers a frame.
     const server = createServer((_request, response) => {
       const { port } = server.address() as AddressInfo;
