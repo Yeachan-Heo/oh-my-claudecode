@@ -4,9 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { isReceiptValid, readReceipt, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
+import { isReceiptValid, readReceipt, readReview, recordReview, repoState, runCheck } from '../../scripts/lib/finalize-receipts.mjs';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
-import { proposeFinalizeCommands, readProjectFinalizeSection, writeFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
+import { proposeFinalizeCommands, readProjectFinalizeSection, stripJsonc, writeFinalizeSection } from '../../scripts/lib/finalize-config.mjs';
 
 const GIT_ENV = {
   GIT_AUTHOR_NAME: 'test',
@@ -103,6 +103,82 @@ describe('finalize receipts', () => {
     await runCheck({ name: 'unit', run: 'true' }, { cwd: repo, omcRoot });
     expect(existsSync(join(repoState(repo, omcRoot).dir, 'receipts', 'unit.json'))).toBe(true);
     expect(existsSync(join(repo, '.omc'))).toBe(false);
+  });
+});
+
+describe('finalize command names and the commands they run', () => {
+  it('refuses a command name with a slash, and writes no receipt for it', async () => {
+    const repo = makeRepo('name-slash');
+    const omcRoot = join(repo, '.omc');
+    await expect(runCheck({ name: 'ci/unit', run: 'true' }, { cwd: repo, omcRoot })).rejects.toThrow(/plain identifier/);
+    expect(existsSync(join(repoState(repo, omcRoot).dir, 'receipts', 'ci', 'unit.json'))).toBe(false);
+  });
+
+  it('refuses a name that climbs out of receipts/, and leaves the stored review alone', async () => {
+    const repo = makeRepo('name-traversal');
+    const omcRoot = join(repo, '.omc');
+    const dir = repoState(repo, omcRoot).dir;
+    recordReview(dir, { head: git(repo, ['rev-parse', 'HEAD']).trim(), verdict: 'APPROVE', evidence: 'reviewed', source: 'manual' });
+    await expect(runCheck({ name: '../review', run: 'true' }, { cwd: repo, omcRoot })).rejects.toThrow(/plain identifier/);
+    expect(readReview(dir)).toMatchObject({ verdict: 'APPROVE' });
+  });
+
+  it('refuses an entry without a run before anything is spawned', async () => {
+    const repo = makeRepo('no-run');
+    await expect(runCheck({ name: 'unit' }, { cwd: repo, omcRoot: join(repo, '.omc') })).rejects.toThrow(/non-empty run/);
+  });
+});
+
+describe('git calls and the commands they run ignore repository variables of the environment', () => {
+  it('reads the state of the repository at its own path, whatever GIT_DIR says', () => {
+    const repo = makeRepo('git-env');
+    const omcRoot = join(repo, '.omc');
+    const head = git(repo, ['rev-parse', 'HEAD']).trim();
+    const saved = process.env.GIT_DIR;
+    process.env.GIT_DIR = join(TMP, 'no-such-git-dir');
+    try {
+      expect(repoState(repo, omcRoot).head).toBe(head);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = saved;
+    }
+  });
+
+  it('a finalize command runs without the repository variables of the environment', async () => {
+    const repo = makeRepo('git-env-command');
+    const omcRoot = join(repo, '.omc');
+    const saved = process.env.GIT_DIR;
+    process.env.GIT_DIR = join(TMP, 'no-such-git-dir');
+    try {
+      const receipt = await runCheck({ name: 'gitcheck', run: 'git rev-parse --verify -q HEAD >/dev/null' }, { cwd: repo, omcRoot });
+      expect(receipt.exitCode).toBe(0);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_DIR;
+      else process.env.GIT_DIR = saved;
+    }
+  });
+});
+
+describe('project config reader', () => {
+  it('stripJsonc keeps the text of a string literal, including a comma before a bracket inside it', () => {
+    const text = `{ "run": "grep -E 'foo{1,}' a.ts && echo [a,]", "lanes": [1, 2,], /* gone */ "tail": [3, /* c */ ] }`;
+    expect(JSON.parse(stripJsonc(text))).toEqual({ run: "grep -E 'foo{1,}' a.ts && echo [a,]", lanes: [1, 2], tail: [3] });
+  });
+
+  it('finds the project config at the repository top-level when read from a subdirectory', () => {
+    const repo = makeRepo('config-subdir');
+    const section = { commands: [{ name: 'unit', run: 'npm run test', lane: 'unit' }], requirePr: false, requireReview: false };
+    writeFinalizeSection(repo, section);
+    const sub = join(repo, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    expect(readProjectFinalizeSection(sub)).toEqual(section);
+  });
+
+  it('a malformed project config throws with its path instead of reading as no section', () => {
+    const repo = makeRepo('config-malformed');
+    mkdirSync(join(repo, '.claude'), { recursive: true });
+    writeFileSync(join(repo, '.claude', 'omc.jsonc'), '{ "finalize": ');
+    expect(() => readProjectFinalizeSection(repo)).toThrow(/omc\.jsonc cannot be read/);
   });
 });
 

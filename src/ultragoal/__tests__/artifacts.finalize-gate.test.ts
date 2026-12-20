@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { checkpointUltragoal, createUltragoalPlan, startNextUltragoal } from '../artifacts.js';
 // @ts-expect-error the finalize core is a standalone hook-safe JavaScript module
 import { runCheck } from '../../../scripts/lib/finalize-receipts.mjs';
@@ -87,5 +87,65 @@ describe('ultragoal final checkpoint and the finalize receipts', () => {
     const { cwd, goalId, objective } = await startedFinalGoal();
     const plan = await completeWith(cwd, goalId, objective);
     expect(plan.goals[0]?.status).toBe('complete');
+  });
+});
+
+// Starts a story branch from the default branch and commits one file on it.
+function commitOnStoryBranch(cwd: string, file: string): void {
+  const git = (args: string[]) => execFileSync('git', args, { cwd, env: { ...process.env, ...GIT_ENV } });
+  git(['checkout', '-q', '-b', 'story']);
+  mkdirSync(join(cwd, dirname(file)), { recursive: true });
+  writeFileSync(join(cwd, file), 'change\n');
+  git(['add', file]);
+  git(['commit', '-q', '-m', `story change ${file}`]);
+}
+
+const LANED_AND_UNLANED = [
+  { name: 'unit', run: 'true', lane: 'unit' },
+  { name: 'build', run: 'true' },
+];
+
+describe('the checkpoint requires the laned commands of the lanes the committed change touches', () => {
+  it('a docs-only story skips the laned unit command: the unlaned build receipt is enough', async () => {
+    const { cwd, goalId, objective } = await startedFinalGoal(LANED_AND_UNLANED);
+    commitOnStoryBranch(cwd, 'docs/NOTES.md');
+    process.env.OMC_FINALIZE = '1';
+    await runCheck({ name: 'build', run: 'true' }, { cwd, omcRoot: join(cwd, '.omc') });
+    const plan = await completeWith(cwd, goalId, objective);
+    expect(plan.goals[0]?.status).toBe('complete');
+  });
+
+  it('a docs-only story is still refused without the unlaned build receipt', async () => {
+    const { cwd, goalId, objective } = await startedFinalGoal(LANED_AND_UNLANED);
+    commitOnStoryBranch(cwd, 'docs/NOTES.md');
+    process.env.OMC_FINALIZE = '1';
+    await expect(completeWith(cwd, goalId, objective)).rejects.toThrow(/command build has no valid receipt for HEAD/);
+  });
+
+  it('a story that changes code requires the unit command of its lane and is refused without it', async () => {
+    const { cwd, goalId, objective } = await startedFinalGoal(LANED_AND_UNLANED);
+    commitOnStoryBranch(cwd, 'src/feature.ts');
+    process.env.OMC_FINALIZE = '1';
+    await runCheck({ name: 'build', run: 'true' }, { cwd, omcRoot: join(cwd, '.omc') });
+    await expect(completeWith(cwd, goalId, objective)).rejects.toThrow(/command unit has no valid receipt for HEAD/);
+  });
+
+  it('a story that changes code completes once the unit command has a receipt for HEAD too', async () => {
+    const { cwd, goalId, objective } = await startedFinalGoal(LANED_AND_UNLANED);
+    commitOnStoryBranch(cwd, 'src/feature.ts');
+    process.env.OMC_FINALIZE = '1';
+    await runCheck({ name: 'unit', run: 'true', lane: 'unit' }, { cwd, omcRoot: join(cwd, '.omc') });
+    await runCheck({ name: 'build', run: 'true' }, { cwd, omcRoot: join(cwd, '.omc') });
+    const plan = await completeWith(cwd, goalId, objective);
+    expect(plan.goals[0]?.status).toBe('complete');
+  });
+});
+
+describe('an unreadable project config', () => {
+  it('refuses the final completion with the parse error instead of passing with no section', async () => {
+    const { cwd, goalId, objective } = await startedFinalGoal();
+    writeFileSync(join(cwd, '.claude', 'omc.jsonc'), '{ "finalize": ');
+    process.env.OMC_FINALIZE = '1';
+    await expect(completeWith(cwd, goalId, objective)).rejects.toThrow(/cannot be read/);
   });
 });

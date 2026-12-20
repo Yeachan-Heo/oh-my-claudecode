@@ -219,6 +219,59 @@ describe('finalize verdict', () => {
   });
 });
 
+describe('a command entry that cannot run blocks the verdict, and names the problem', () => {
+  it.each([
+    ['an unsafe name', [{ name: 'ci/unit', run: 'true' }], /plain identifier/],
+    ['no run', [{ name: 'unit' }], /non-empty run/],
+    ['a null entry', [null], /is not an object/],
+    ['a name listed twice', [{ name: 'unit', run: 'true' }, { name: 'unit', run: 'true' }], /listed twice/],
+  ])('%s', (label, commands, message) => {
+    const repo = makeRepo(`invalid-${label.replace(/\W+/g, '-')}`);
+    const omcRoot = join(repo, '.omc');
+    const result = evaluateFinalizeFromReceipts(repo, { omcRoot, config: { commands } });
+    expect(result.verdict).toBe('BLOCKED');
+    expect(result.reasons.join('\n')).toMatch(message);
+  });
+});
+
+describe('a pull request receipt is cleared when the network check does not see it open at HEAD', () => {
+  it('a PR that is closed after an open check stops counting, so the hook blocks again', async () => {
+    const repo = makeRepo('pr-closed');
+    const omcRoot = join(repo, '.omc');
+    await passAll(repo, omcRoot);
+    const config = { ...CONFIG, requirePr: true };
+    const head = git(repo, ['rev-parse', 'HEAD']);
+    const receiptFile = join(repoState(repo, omcRoot).dir, 'pr.json');
+    expect(withGhStub(`{"number":9,"state":"OPEN","headRefOid":"${head}"}`, () => evaluateFinalize(repo, { omcRoot, config, network: true })).verdict).toBe('COMPLETE');
+    expect(existsSync(receiptFile)).toBe(true);
+    const closed = withGhStub(`{"number":9,"state":"CLOSED","headRefOid":"${head}"}`, () => evaluateFinalize(repo, { omcRoot, config, network: true }));
+    expect(closed.verdict).toBe('BLOCKED');
+    expect(closed.reasons.join('\n')).toContain('is CLOSED');
+    expect(existsSync(receiptFile)).toBe(false);
+    expect(evaluateFinalizeFromReceipts(repo, { omcRoot, config }).verdict).toBe('BLOCKED');
+  });
+
+  it('a gh call that fails also clears an OPEN receipt', async () => {
+    const repo = makeRepo('pr-gh-fails');
+    const omcRoot = join(repo, '.omc');
+    await passAll(repo, omcRoot);
+    const config = { ...CONFIG, requirePr: true };
+    const head = git(repo, ['rev-parse', 'HEAD']);
+    const receiptFile = join(repoState(repo, omcRoot).dir, 'pr.json');
+    withGhStub(`{"number":9,"state":"OPEN","headRefOid":"${head}"}`, () => evaluateFinalize(repo, { omcRoot, config, network: true }));
+    expect(existsSync(receiptFile)).toBe(true);
+    process.env.GH_STUB_FAIL = '1';
+    try {
+      const failed = withGhStub(undefined, () => evaluateFinalize(repo, { omcRoot, config, network: true }));
+      expect(failed.verdict).toBe('BLOCKED');
+    } finally {
+      delete process.env.GH_STUB_FAIL;
+    }
+    expect(existsSync(receiptFile)).toBe(false);
+    expect(evaluateFinalizeFromReceipts(repo, { omcRoot, config }).verdict).toBe('BLOCKED');
+  });
+});
+
 describe('omc finalize check', () => {
   it('exits 0 only for COMPLETE and 1 for everything else', async () => {
     const repo = makeRepo('check');

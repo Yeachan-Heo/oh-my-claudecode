@@ -64,8 +64,10 @@ const STANDALONE_HOOK_LIB_FILES = [
   'completion-claim.mjs',
   'config-dir.mjs',
   'model-routing-override-message.mjs',
+  'plan-turn-guard.mjs',
   'precompact-publisher.mjs',
   'precompact-restore.mjs',
+  'regular-file.mjs',
   'skill-entitlements.mjs',
   'state-root.mjs',
   'stdin.mjs',
@@ -163,7 +165,7 @@ describe('install() standalone hook reconciliation', () => {
     }
   });
 
-  it('installs every ./lib helper that a shipped hook template imports', async () => {
+  it('installs every ./lib helper that a shipped hook template imports, directly or through another helper', async () => {
     const { install } = await loadInstaller();
     const result = install({
       force: true,
@@ -182,7 +184,21 @@ describe('install() standalone hook reconciliation', () => {
     }
 
     expect(importedHelpers.size).toBeGreaterThan(0);
-    for (const filename of importedHelpers) {
+    // A helper imports other helpers (plan-turn-guard.mjs imports regular-file.mjs): the closure is what the hook needs at run time.
+    const pending = [...importedHelpers];
+    const closure = new Set<string>();
+    while (pending.length > 0) {
+      const filename = pending.pop()!;
+      if (closure.has(filename)) continue;
+      closure.add(filename);
+      const source = join(process.cwd(), 'scripts', 'lib', filename);
+      if (!existsSync(source)) continue; // state-lock.mjs is a bridge written by the installer, not a scripts/lib file
+      for (const match of readFileSync(source, 'utf-8').matchAll(/from\s+['"]\.\/([^'"]+)['"]/g)) {
+        pending.push(match[1]);
+      }
+    }
+    expect(closure.has('regular-file.mjs')).toBe(true);
+    for (const filename of closure) {
       expect(existsSync(join(testClaudeDir, 'hooks', 'lib', filename)), filename).toBe(true);
     }
   });
