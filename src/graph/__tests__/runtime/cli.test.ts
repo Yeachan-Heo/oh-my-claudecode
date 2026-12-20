@@ -279,7 +279,8 @@ describe('graphCommand run subcommand', () => {
     const message = payload.message as string;
     expect(message).toContain("```\nDeploy_now *soon* '''x''' [y]\n```");
     expect(message).toContain("```\n- env_x (enum, required: staging_a | prod*b)\n```");
-    expect(message).toContain('Answer: `omc graph approvals answer run-cli-fence ask-act0 --input answer.json`');
+    const answerCommand = `omc graph approvals answer run-cli-fence ask-act0 --runs-root ${runsRoot} --input answer.json`;
+    expect(message).toContain(`Answer: \`${answerCommand}\``);
   });
 
   it('keeps both fences closed when the prompt is longer than the message budget', async () => {
