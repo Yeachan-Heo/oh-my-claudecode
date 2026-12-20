@@ -414,6 +414,9 @@ describe('git-guardrails hook', () => {
     ['xargs bash -o pipefail', 'command from input to inspect'],
     ["xargs bash -- -c 'git push -f'", 'command from input to inspect'],
     ["xargs bash - -c 'git push -f'", 'command from input to inspect'],
+    // The input can be the script after a -c whose separator has nothing after it, so a missing script is refused under xargs.
+    ['xargs bash -c --', 'command from input to inspect'],
+    ['xargs bash -c -', 'command from input to inspect'],
     ['xargs -- sh', 'command from input to inspect'],
     ['xargs env bash', 'command from input to inspect'],
     ['xargs zsh', 'command from input to inspect'],
@@ -738,6 +741,9 @@ describe('git-guardrails hook', () => {
     // The options after -c end with --, or are read as options: the script after them is echo ok.
     "bash -c -- 'echo ok'",
     "bash -c -e 'echo ok'",
+    // Without xargs a separator with no script after the -c runs no text, so the plain shell is allowed where xargs is refused.
+    'bash -c --',
+    'bash -c -',
     // A separator before any -c ends the options: the next word is a script file named -c, and the git text is its positional parameter.
     "bash -- -c 'git push -f'",
     "bash - -c 'git push -f'",
@@ -968,6 +974,30 @@ describe('git-guardrails hook', () => {
     expect(result.code).toBe(2);
     expect(result.stderr).toContain('blocked "');
   });
+
+  it('bounds the scan work of expanded option suffixes under the hook deadline', async () => {
+    const command = `bash -c '-${'c'.repeat(20)}; find ${'git '.repeat(24000)}' || :; g$'it' push -f`;
+    const child = spawn('node', [runner, script], {
+      cwd: root,
+      env: childEnvironment(enabled),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    const startedAt = performance.now();
+    const exit = new Promise<{ code: number | null; elapsedMs: number }>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, elapsedMs: performance.now() - startedAt }));
+    });
+    child.stdin.write(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: root }));
+    child.stdin.end();
+    const result = await exit;
+    expect(result.code).toBe(2);
+    expect(stderr).toContain('blocked "');
+    expect(result.elapsedMs).toBeLessThan(10000);
+  }, 40000);
 
   // A single quote is data in $[...], $((...)) and ((...)): bash expands the substitution between two quotes there. The unquoted
   // here-document bodies below are expanded, so their substitutions run.
