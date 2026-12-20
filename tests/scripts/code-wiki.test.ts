@@ -286,6 +286,13 @@ describe('code-wiki verify-wiki.mjs', () => {
     expect(report?.problems).toEqual([{ file: 'modules/auth.md', line: 5, kind: 'path_missing' }]);
   });
 
+  it('does not check a list item outside the Key Files section', () => {
+    writeWiki({ auth: '# Module: auth\n\n## Public API\n\n- `libs/auth/login.ts` - login\n' });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it('accepts a flowchart decision node whose label holds a comparison', () => {
     writeWiki({ auth: '# Module: auth\n\n```mermaid\nflowchart TD\n    B{is n>0?} -->|yes| C[Done]\n```\n' });
     const { status, report } = run();
