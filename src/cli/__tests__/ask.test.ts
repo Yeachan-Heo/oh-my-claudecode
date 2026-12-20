@@ -2078,6 +2078,8 @@ describe('omc ask opencode, blackbox and openhands', () => {
     };
   }
 
+  const hasScript = spawnSync('script', ['--version']).error === undefined;
+
   it('accepts the three providers as omc ask providers', () => {
     expect(parseAskArgs(['opencode', 'ping'])).toEqual({ provider: 'opencode', prompt: 'ping' });
     expect(parseAskArgs(['blackbox', 'ping'])).toEqual({ provider: 'blackbox', prompt: 'ping' });
@@ -2243,6 +2245,111 @@ describe('omc ask opencode, blackbox and openhands', () => {
 
       expect(result.status, result.stderr).toBe(0);
       expect(result.stderr).toContain('[ask-openhands] Ignoring invalid OMC_OPENHANDS_TIMEOUT_MS');
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32' || !hasScript)('kills blackbox and its child after OMC_BLACKBOX_TIMEOUT_MS, so no write follows the timeout', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-timeout-'));
+    try {
+      const markerPath = join(wd, 'marker.txt');
+      // The fake ignores SIGHUP (the signal a closed terminal sends), so only an explicit kill stops it.
+      const binDir = writeFakeBinary(wd, 'blackbox', ['trap "" HUP', 'sleep 1', `touch "${markerPath}"`]);
+      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir, { OMC_BLACKBOX_TIMEOUT_MS: '500' }));
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain('[ask-blackbox] blackbox timed out after 500ms');
+      spawnSync('sleep', ['1.5']);
+      expect(existsSync(markerPath)).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('names script(1) and refuses blackbox when script is not on PATH', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-noscript-'));
+    try {
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'blackbox', [`printf '%s\\n' "$@" > "${argvPath}"`]);
+      // PATH holds only the fake blackbox, so script(1) cannot be found.
+      const result = runCli(['ask', 'blackbox', 'ping'], wd, providerEnv(wd, binDir, { PATH: binDir }));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('[ask-blackbox] script(1) is required');
+      expect(existsSync(argvPath)).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32' || !hasScript)('passes a role prompt that starts with --- to blackbox as the --prompt value', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-role-'));
+    try {
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'blackbox', [`printf '%s\\n' "$@" > "${argvPath}"`, 'echo BLACKBOX_OK']);
+      const result = runCli(
+        ['ask', 'blackbox', '--agent-prompt', 'critic', '--allow-write', 'ocen plan'],
+        wd,
+        providerEnv(wd, binDir),
+      );
+
+      expect(result.status, result.stderr).toBe(0);
+      const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
+      expect(argv.slice(0, 2)).toEqual(['--yolo', '--prompt']);
+      expect(argv[2].startsWith('---')).toBe(true);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('passes a role prompt that starts with --- to openhands as the -t value', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-role-'));
+    try {
+      mkdirSync(join(wd, '.openhands'), { recursive: true });
+      writeFileSync(join(wd, '.openhands', 'settings.json'), '{}', 'utf8');
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`, 'echo OPENHANDS_OK']);
+      const result = runCli(
+        ['ask', 'openhands', '--agent-prompt', 'critic', '--allow-write', 'ocen plan'],
+        wd,
+        providerEnv(wd, binDir),
+      );
+
+      expect(result.status, result.stderr).toBe(0);
+      const argv = readFileSync(argvPath, 'utf8').split('\n').filter(Boolean);
+      expect(argv.slice(0, 4)).toEqual(['--headless', '--json', '--exit-without-confirmation', '-t']);
+      expect(argv[4].startsWith('---')).toBe(true);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a read-only role on blackbox without --allow-write', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-blackbox-ro-'));
+    try {
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'blackbox', [`printf '%s\\n' "$@" > "${argvPath}"`]);
+      const result = runCli(['ask', 'blackbox', '--agent-prompt', 'critic', 'ocen plan'], wd, providerEnv(wd, binDir));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('--read-only is not supported for blackbox');
+      expect(existsSync(argvPath)).toBe(false);
+    } finally {
+      rmSync(wd, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a read-only role on openhands without --allow-write', () => {
+    const wd = mkdtempSync(join(tmpdir(), 'omc-ask-openhands-ro-'));
+    try {
+      const argvPath = join(wd, 'argv.txt');
+      const binDir = writeFakeBinary(wd, 'openhands', [`printf '%s\\n' "$@" > "${argvPath}"`]);
+      const result = runCli(['ask', 'openhands', '--agent-prompt', 'critic', 'ocen plan'], wd, providerEnv(wd, binDir));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('--read-only is not supported for openhands');
+      expect(existsSync(argvPath)).toBe(false);
     } finally {
       rmSync(wd, { recursive: true, force: true });
     }
