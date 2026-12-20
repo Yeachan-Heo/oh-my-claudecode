@@ -68,7 +68,21 @@ function phrasesFor(lang: string): Phrases {
   return lang.toLowerCase().startsWith("pl") ? PL : EN;
 }
 
-const FENCE_OPEN = /^\s*(`{3,}|~{3,})\s*([^\s`]*)/;
+interface FenceOpen {
+  marker: string;
+  lang: string;
+}
+
+function parseFenceOpen(line: string): FenceOpen | null {
+  const match = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!match) return null;
+  const marker = match[1];
+  const rest = match[2];
+  if (marker[0] === "`" && rest.includes("`")) return null;
+  const info = rest.trim();
+  const lang = (info.split(/\s+/, 1)[0] ?? "").replace(/`/g, "");
+  return { marker, lang };
+}
 const HORIZONTAL_RULE = /^\s*([-*_]\s*){3,}$/;
 const URL = /https?:\/\/[^\s<>"'`]*[^\s<>"'`.,;:!?)\]]/g;
 
@@ -167,7 +181,7 @@ function speakLine(line: string, phrases: Phrases): string {
     .replace(/^#{1,6}\s+/, "")
     .replace(/^>\s?/, "")
     .replace(/^([-*+]|\d+[.)])\s+/, "")
-    .replace(/`([^`]+)`/g, (_match, code: string) => placeholder(codeSpans.push(spokenCode(code)) - 1))
+    .replace(/(`+)(.+?)\1/g, (_match, _ticks: string, code: string) => placeholder(codeSpans.push(spokenCode(code)) - 1))
     .replace(/\[([^\]]+)\]\([^)\s]*\)/g, "$1")
     .replace(URL, phrases.link)
     .replace(/\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~/g, (_match, a?: string, b?: string, c?: string) => a ?? b ?? c ?? "")
@@ -185,7 +199,10 @@ function speakLine(line: string, phrases: Phrases): string {
  */
 export function toSpeech(text: string, lang: string): string {
   const phrases = phrasesFor(lang);
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const lines = text
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/^(?:\s{0,3}>\s?)+/, ""));
   const out: string[] = [];
   const listIndents: number[] = [];
   let prose = false;
@@ -199,21 +216,21 @@ export function toSpeech(text: string, lang: string): string {
     while (listIndents.length > 0 && indent < listIndents[listIndents.length - 1]) {
       listIndents.pop();
     }
-    const marker = listMarker(lines[i]);
-    if (marker !== null) listIndents.push(marker.contentIndent);
+    const list = listMarker(lines[i]);
+    if (list !== null) listIndents.push(list.contentIndent);
     const codeIndent = (listIndents[listIndents.length - 1] ?? 0) + 4;
 
-    const fence = FENCE_OPEN.exec(marker?.content ?? lines[i]);
+    const fence = parseFenceOpen(list?.content ?? lines[i]);
     if (fence) {
-      const marker = fence[1];
+      const fenceMarker = fence.marker;
       const body: string[] = [];
       i++;
-      while (i < lines.length && !isFenceClose(lines[i], marker)) {
+      while (i < lines.length && !isFenceClose(lines[i], fenceMarker)) {
         body.push(lines[i]);
         i++;
       }
       i++; // closing fence, or the end of the text when it is missing
-      out.push(phrases.code(fence[2], body.length));
+      out.push(phrases.code(fence.lang, body.length));
       continue;
     }
 

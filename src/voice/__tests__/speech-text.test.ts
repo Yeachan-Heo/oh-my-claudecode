@@ -58,6 +58,17 @@ describe("toSpeech", () => {
     );
   });
 
+  it("treats triple-backtick spans as inline code, not a fence opener", () => {
+    expect(toSpeech("```npm test```\n\nDone.", "en")).toBe("npm test. Done.");
+  });
+
+  it("summarizes fenced code inside a blockquote and keeps following prose", () => {
+    expect(toSpeech("> ```ts\n> const x = 1;\n> ```\n\nDone.", "en")).toBe(
+      "Code block, ts, 1 line. Done.",
+    );
+    expect(toSpeech("> ```ts\n> const x = 1;\n> ```", "en")).toBe("");
+  });
+
   it("describes a table by its data rows and drops the header and separator", () => {
     expect(toSpeech("Results:\n| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |", "en")).toBe(
       "Results. Table, 2 rows.",
@@ -132,6 +143,16 @@ describe("toSpeech", () => {
       "Call handlers[i](event) next.",
     );
   });
+
+  it("speaks UNC, relative-prefix and extensionless multi-slash paths but keeps arithmetic", () => {
+    expect(
+      toSpeech(
+        "Open `\\\\server\\share\\file.txt`, `./run`, `../lib/util`, `~/notes` and `src/components/Button`",
+        "en",
+      ),
+    ).toBe("Open file.txt, run, util, notes and Button.");
+    expect(toSpeech("Divide `6/2/3` and `a/b`", "en")).toBe("Divide 6/2/3 and a/b.");
+  });
 });
 
 describe("buildClaudeSpawn", () => {
@@ -158,7 +179,7 @@ describe("buildClaudeSpawn", () => {
   });
 });
 
-describe("speechText with OMC_VOICE_REWRITE=model", () => {
+describe.skipIf(process.platform === "win32")("speechText with OMC_VOICE_REWRITE=model", () => {
   let dir: string;
   let fakeBin: string;
   let savedPath: string | undefined;
