@@ -2497,7 +2497,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
   });
 
-  it.skipIf(IS_WINDOWS)('configuration paths with non-UTF-8 bytes keep their bytes in the guard and the settings tool', () => {
+  it.skipIf(IS_WINDOWS || process.platform === 'darwin')('configuration paths with non-UTF-8 bytes keep their bytes in the guard and the settings tool', () => {   // macOS file systems take valid Unicode names only
     const result = runPyCode([
       'import json, os, runpy, subprocess, sys, tempfile',
       'guard_path, settings_tool, pybin = sys.argv[1:4]',
