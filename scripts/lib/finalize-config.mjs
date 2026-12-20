@@ -1,0 +1,131 @@
+// Project configuration of the finalize gate: the `finalize` section of `.claude/omc.jsonc`. The Stop hook, the CLI and the
+// ultragoal gate all read it through readProjectFinalizeSection, so they agree on the same section. Plain JavaScript so the
+// standalone hook can import it.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { gitTop } from './finalize-receipts.mjs';
+
+// Comments are removed first, string-aware. The trailing-comma pass then runs on comment-free text, so a comma inside a
+// string literal (grep -E 'foo{1,}', echo [a,]) is never touched.
+function stripComments(text) {
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      out += ch;
+      if (ch === '\\') out += text[++i] ?? '';
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; out += ch; continue; }
+    if (ch === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+      out += '\n';
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end === -1 ? text.length : end + 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** Removes // and block comments and trailing commas outside strings. */
+export function stripJsonc(text) {
+  const noComments = stripComments(text);
+  const closing = /\s*[}\]]/y;
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < noComments.length; i++) {
+    const ch = noComments[i];
+    if (inString) {
+      out += ch;
+      if (ch === '\\') out += noComments[++i] ?? '';
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    if (ch === ',') {
+      closing.lastIndex = i + 1;
+      if (closing.test(noComments)) continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** The project directory of the finalize gate: the git top-level of cwd, or cwd itself outside a repository. */
+export function projectRoot(cwd) {
+  return gitTop(cwd) ?? resolve(cwd);
+}
+
+export function projectConfigPath(cwd) {
+  return join(projectRoot(cwd), '.claude', 'omc.jsonc');
+}
+
+/**
+ * The parsed project config object, or {} when the file is missing. A file that cannot be parsed, or whose top level is not an
+ * object, throws with its path: a broken config must not read as no config.
+ */
+export function readProjectConfigObject(cwd) {
+  const path = projectConfigPath(cwd);
+  if (!existsSync(path)) return {};
+  let config;
+  try {
+    config = JSON.parse(stripJsonc(readFileSync(path, 'utf8')));
+  } catch (error) {
+    throw new Error(`${path} cannot be read: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (config === null || typeof config !== 'object' || Array.isArray(config)) throw new Error(`${path} cannot be read: the top level must be an object`);
+  return config;
+}
+
+/**
+ * The `finalize` section of the project config, or null when there is none. A malformed config or section throws (see
+ * readProjectConfigObject): callers report it, they do not treat it as no section.
+ */
+export function readProjectFinalizeSection(cwd) {
+  const section = readProjectConfigObject(cwd).finalize;
+  if (section === undefined || section === null) return null;
+  if (typeof section !== 'object' || Array.isArray(section)) throw new Error(`${projectConfigPath(cwd)} cannot be read: the finalize section must be an object`);
+  return section;
+}
+
+/**
+ * Writes the `finalize` section into `.claude/omc.jsonc`. It never replaces an existing section.
+ * The file is rewritten as plain JSON, so its comments are not kept.
+ */
+export function writeFinalizeSection(cwd, section) {
+  const config = readProjectConfigObject(cwd);
+  if (config.finalize !== undefined) {
+    throw new Error(`${projectConfigPath(cwd)} already has a finalize section; edit or remove it before running init again.`);
+  }
+  config.finalize = section;
+  const path = projectConfigPath(cwd);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
+}
+
+const PROPOSED = [
+  ['test', 'unit', 'unit'],
+  ['lint', 'lint', 'types-lint'],
+  ['typecheck', 'typecheck', 'types-lint'],
+  ['build', 'build', undefined],
+];
+
+/** Proposed finalize commands from the scripts of a package.json object. Nothing is written here. */
+export function proposeFinalizeCommands(packageJson) {
+  const scripts = packageJson?.scripts ?? {};
+  const proposal = [];
+  for (const [script, name, lane] of PROPOSED) {
+    if (typeof scripts[script] !== 'string') continue;
+    const entry = { name, run: `npm run ${script}` };
+    if (lane !== undefined) entry.lane = lane;
+    proposal.push(entry);
+  }
+  return proposal;
+}

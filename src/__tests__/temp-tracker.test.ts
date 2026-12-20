@@ -84,7 +84,12 @@ describe('classifyTempFile', () => {
     const inScratch = makeFile('test_s.py', scratch);
     expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
-    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
+    // The other temp root exists, so the rejection below is the containment rule's doing, not a failed realpath.
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: elsewhere })).toBeNull();
+    // Control: the same kind of file is tracked under the temp root that contains it.
+    expect(classifyTempFile(makeFile('test_d2.py'), { tmpRoot: root })?.category).toBe('test');
   });
 
   it('rejects a file in the project directory under the temp root, and a file below a .git directory', () => {
