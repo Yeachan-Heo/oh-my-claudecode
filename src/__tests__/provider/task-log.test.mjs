@@ -499,4 +499,44 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     assert.equal(w.removed, 1);
     assert.ok(!w.warnings.includes('success_without_changes'), 'success_without_changes on a merged branch with work');
   });
+
+  it('(22) task-start SHA fallbacks: a valid SHA with an unmerged branch uses merge-base, and an unresolvable SHA is ignored; both keep committed work', () => {
+    const { taskRow } = logModule();
+    const runCase = (label, recorded) => {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${label}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'base\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${label}: git add base`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${label}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      let forkSha = baseSha;
+      if (recorded !== 'invalid') {
+        // A lead commit after the task start: the merge-base of the unmerged branch is this commit, not the recorded start.
+        writeFileSync(join(repo, 'b.txt'), 'lead\n');
+        assert.equal(git('add', 'b.txt').status, 0, `${label}: git add lead`);
+        assert.equal(git('commit', '-q', '-m', 'lead').status, 0, `${label}: git commit lead`);
+        forkSha = git('rev-parse', 'HEAD').stdout.trim();
+      }
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      assert.equal(git('checkout', '-q', '-b', branch).status, 0, `${label}: checkout branch`);
+      writeFileSync(join(repo, 'a.txt'), 'worker work\n');
+      assert.equal(git('commit', '-q', '-am', 'worker').status, 0, `${label}: worker commit`);
+      assert.equal(git('checkout', '-q', main).status, 0, `${label}: back to main`);
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo, start_sha: recorded === 'invalid' ? 'e'.repeat(40) : baseSha }));
+      const w = taskRow(z.id, { env: f.env });
+      assert.equal(w.branch, branch, `${label}: branch`);
+      assert.equal(w.base_sha, forkSha.slice(0, 12), `${label}: base is the merge-base`);
+      assert.equal(w.files_changed, 1, `${label}: only the worker change is counted`);
+      assert.equal(w.added, 1, `${label}: added`);
+      assert.equal(w.removed, 1, `${label}: removed`);
+      assert.ok(!w.warnings.includes('success_without_changes'), `${label}: warning`);
+    };
+    runCase('valid start_sha, unmerged branch', 'valid');
+    runCase('unresolvable start_sha, unmerged branch', 'invalid');
+  });
 });
