@@ -2,10 +2,25 @@ import { describe, expect, it } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseFrontmatter } from '../../src/utils/frontmatter.js';
+import { DENIED_APPS, DENIED_APP_NAMES } from '../../scripts/computer-guard.mjs';
+import { TREE_BUDGET_BYTES, computerFailureNote } from '../../scripts/computer-observe.mjs';
 
-const SKILL_MD = join(import.meta.dirname, '../../skills/computer-use/SKILL.md');
+const REPO = join(import.meta.dirname, '../..');
+const SKILL_MD = join(REPO, 'skills/computer-use/SKILL.md');
 const SKILL_BYTE_LIMIT = 5200;
 const DESCRIPTION_BYTE_LIMIT = 240;
+const COMPUTER_TOOL = 'mcp__qwen-cua-driver__get_window_state';
+// The failure codes the skill lists, each of which must yield a state note for a computer tool.
+const FAILURE_CODES = [
+  'window_target_not_found',
+  'window_id_not_found',
+  'px_window_not_found',
+  'permission_denied',
+  'accessibility_permission_denied',
+  'screen_recording_permission_denied',
+];
+// The source files the skill names as the contract.
+const NAMED_FILES = ['scripts/computer-guard.mjs', 'scripts/computer-observe.mjs', 'scripts/lib/computer-use.mjs', 'src/cli/commands/gui.ts'];
 
 describe('computer-use skill', () => {
   it('ships SKILL.md with name computer-use and a description within the shim budget', () => {
@@ -33,7 +48,7 @@ describe('computer-use skill', () => {
       'type_text',
       'DENIED_APPS',
       'credential',
-      '12000',
+      String(TREE_BUDGET_BYTES),
       'focused',
       'window_target_not_found',
       'window_id_not_found',
@@ -41,6 +56,31 @@ describe('computer-use skill', () => {
     ]) {
       expect(body, `SKILL.md names ${term}`).toContain(term);
     }
+  });
+
+  it('names the guard and cut lists and the files that define them, and the lists are not empty', () => {
+    const body = readFileSync(SKILL_MD, 'utf-8');
+    for (const name of ['DENIED_APPS', 'DENIED_APP_NAMES', 'TREE_BUDGET_BYTES']) {
+      expect(body, `SKILL.md names ${name}`).toContain(name);
+    }
+    for (const file of NAMED_FILES) {
+      expect(body, `SKILL.md names ${file}`).toContain(file);
+      expect(existsSync(join(REPO, file)), `${file} exists`).toBe(true);
+    }
+    expect(DENIED_APPS.length).toBeGreaterThan(0);
+    expect(DENIED_APP_NAMES.length).toBeGreaterThan(0);
+    expect(TREE_BUDGET_BYTES).toBeGreaterThan(0);
+  });
+
+  it('gives a state note for every failure code the skill lists', () => {
+    const body = readFileSync(SKILL_MD, 'utf-8');
+    for (const code of FAILURE_CODES) {
+      expect(body, `SKILL.md lists ${code}`).toContain(code);
+      expect(computerFailureNote(COMPUTER_TOOL, code), code).not.toBe('');
+    }
+    expect(computerFailureNote(COMPUTER_TOOL, 'the window is stale or no longer running'), 'stale window').not.toBe('');
+    expect(body).toContain('is stale or no longer running');
+    expect(computerFailureNote('Bash', 'window_target_not_found')).toBe('');
   });
 
   it('names no driver tool or field that the tree does not implement', () => {

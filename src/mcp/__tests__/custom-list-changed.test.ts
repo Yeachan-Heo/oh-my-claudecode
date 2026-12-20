@@ -59,6 +59,17 @@ describe('standalone server with the custom group', () => {
     expect(after.find((tool) => tool.name === 'echo_upper')?.description).toBe('Edited description.');
   }, 150_000);
 
+  it('answers the handshake and lists the built-in tools while a custom module never settles', async () => {
+    writeFileSync(join(toolsDir, 'hang.mjs'), 'await new Promise(() => {});\nexport default () => ({ name: "hang_tool", description: "Never loads.", schema: {}, handler: () => "x" });\n');
+    const server = new ServerClient({ OMC_ENABLE_TOOLS: 'custom', OMC_CUSTOM_TOOLS_PATHS: toolsDir, OMC_HOME: join(root, 'omc-home'), HOME: root }, root);
+    client = server;
+    const initialized = await server.initialize();
+    expect(initialized.result?.capabilities?.tools).toEqual({ listChanged: true });
+    // The load waits on the module's top-level await; the handshake and the listing must not wait for it.
+    const listed = await server.listTools(2);
+    expect(listed.map((tool) => tool.name)).toContain('custom_tools_reload');
+  }, 150_000);
+
   it('starts and lists the built-in tools when a custom directory is a file', async () => {
     const notADirectory = join(root, 'not-a-directory');
     writeFileSync(notADirectory, 'not a directory');

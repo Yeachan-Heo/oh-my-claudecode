@@ -9,7 +9,7 @@
 
 import { isComputerTool } from './lib/computer-use.mjs';
 
-export const TREE_BUDGET_BYTES = 12000;
+export const TREE_BUDGET_BYTES = 8000;
 
 const TREE_ROW = /^[\s+\-~]*\[\d+\]/;
 const QUOTED = /"(?:[^"\\]|\\.)*"/g;

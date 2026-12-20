@@ -49,7 +49,7 @@ export function customToolDirs(env: CustomToolsEnv = process.env, cwd: string = 
   for (const entry of (env.OMC_CUSTOM_TOOLS_PATHS ?? '').split(delimiter)) {
     if (entry.trim()) dirs.push(resolve(cwd, entry.trim()));
   }
-  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(resolveOmcPath('tools', resolveToWorktreeRoot(cwd)));
+  if (env.OMC_TRUST_PROJECT_TOOLS === '1') dirs.push(join(cwd, '.omc', 'tools'));
   return dirs;
 }
 

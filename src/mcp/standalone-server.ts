@@ -173,6 +173,7 @@ async function main() {
       void loadCustomToolsAtStart();
     };
   }
+  await loadCustomToolsAtStart();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   if (sshGroupEnabled) {
