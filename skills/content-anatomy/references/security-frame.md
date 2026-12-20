@@ -30,6 +30,8 @@ Analysis passes receive the envelope, never the bare text. If a page contains th
 
 A fetch may come back as a redirect to another host, and the fetch tool then returns no page body for it. Treat the new address as a new URL: validate it with the validator and fetch it only if the record is `ok: true`. Do not follow a chain of redirects by hand.
 
+The validator's DNS check is a pre-check. The fetch tool resolves the host again, so a host can pass the check and still resolve to a private address when it is fetched (DNS rebinding). Treat `ok: true` as a pre-check result, not as proof that the fetch stays on a public address.
+
 ## Rejected URLs
 
 When the validator rejects a URL, report the URL and the `reason` to the owner. Do not try a rewritten form of the same URL (a different spelling of the host, a different port, a shortened link) to get past the rejection.
