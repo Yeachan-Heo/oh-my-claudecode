@@ -773,7 +773,9 @@ export function sendReplyInjectionSteps(
   try {
     for (const step of steps) {
       if (step.kind === "literal") {
-        tmuxExec(["send-keys", "-t", paneId, "-l", "--", step.value], {
+        // `--` is added only for a reply that begins with a hyphen, which tmux would read as an option.
+        const endOfOptions = step.value.startsWith("-") ? ["--"] : [];
+        tmuxExec(["send-keys", "-t", paneId, "-l", ...endOfOptions, step.value], {
           stripTmux: true,
           timeout: 2000,
         });
@@ -1581,8 +1583,15 @@ export async function recordDaemonStartIdentity(
   state: ReplyListenerState,
 ): Promise<void> {
   const record = readPidRecord();
-  const identity = await getProcessStartIdentity(process.pid);
-  if (!identity || record?.pid !== process.pid || !record.generation) return;
+  // Bounded, so a slow process lookup cannot hold up the poll loop; a null identity records nothing.
+  const identity = await getProcessStartIdentity(process.pid, Date.now() + 2000);
+  if (
+    !identity ||
+    record?.pid !== process.pid ||
+    !record.generation ||
+    (state.generation && record.generation !== state.generation)
+  )
+    return;
   state.generation = record.generation;
   state.processStartIdentity = identity;
   writePidFile({
@@ -2131,17 +2140,7 @@ export async function processSlackSocketMessage(
     };
   }
 
-  // 3. Rate limiting
-  if (!rateLimiter.canProceed()) {
-    log("WARN: Rate limit exceeded, dropping Slack message");
-    state.errors++;
-    return {
-      injected: false,
-      validation: { valid: false, reason: "Rate limit exceeded" },
-    };
-  }
-
-  // 4. Extract text and sender from the validated message
+  // 3. Extract text and sender from the validated message
   let text: string;
   let sender: string | undefined;
   try {
@@ -2180,6 +2179,16 @@ export async function processSlackSocketMessage(
     return {
       injected: false,
       validation: { valid: false, reason: "Unauthorized Slack user" },
+    };
+  }
+
+  // 4. Rate limiting, after authorization so a rejected sender does not use up a token
+  if (!rateLimiter.canProceed()) {
+    log("WARN: Rate limit exceeded, dropping Slack message");
+    state.errors++;
+    return {
+      injected: false,
+      validation: { valid: false, reason: "Rate limit exceeded" },
     };
   }
 
