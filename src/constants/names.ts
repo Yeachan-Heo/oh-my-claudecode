@@ -37,6 +37,7 @@ export const TOOL_CATEGORIES = {
   AGENT: 'agent',
   ACP: 'acp',
   BINARY: 'binary',
+  MEMORY_DIRECTIVES: 'memory-directives',
   ARTIFACT: 'artifact',
   MEM: 'mem',
   SANDBOX: 'sandbox',
