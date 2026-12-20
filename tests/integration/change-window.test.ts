@@ -338,10 +338,13 @@ describe.skipIf(process.platform === 'win32')('change window git hooks', () => {
     expect(changeWindowInstall({ cwd: repo, ...WEEKDAY_WINDOW, out: captured().out })).toBe(0);
 
     // --no-verify skips pre-commit, so only the reference-transaction hook can refuse the new commit.
+    // git exits 128 when a reference-transaction hook refuses a commit, so the test checks that the commit failed and HEAD did not move.
+    const headBefore = git(worktree, ['rev-parse', 'HEAD']);
     setNow(INSIDE);
     const refused = gitResult(worktree, ['commit', '-q', '--no-verify', '-m', 'second']);
-    expect(refused.status).toBe(1);
+    expect(refused.status).not.toBe(0);
     expect(refused.stderr).toContain('change window');
+    expect(git(worktree, ['rev-parse', 'HEAD'])).toBe(headBefore);
   });
 
   it('git worktree add works with the window installed, inside the window and outside it', () => {
