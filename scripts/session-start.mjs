@@ -1697,16 +1697,14 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   // The background refresh writes the cache the block reads, so the next session has the map. It starts on every session that
   // finds no refresh of the folder running; the block module loads only with the switch on.
   // A copy without the block modules skips only the refresh: the rest of the start context does not depend on them.
-  // When the plugin's dependencies are missing the refresh stays off, and the start context says so once, with the install command.
+  // When @ast-grep/napi does not resolve the refresh stays off, and the user is told about it (see repoMapRefreshOffNotice).
   let refreshOffNotice = null;
   if (repoMapEnabled) {
     try {
-      const { packagesResolve, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const { astGrepResolves, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
       const runtimeBase = getRuntimeBaseDir();
       refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot });
-      if (!packagesResolve(runtimeBase)) {
-        refreshOffNotice = `[OMC] The repo map refresh is off: the plugin's dependencies are not installed. Run: cd "${runtimeBase}" && npm install`;
-      }
+      refreshOffNotice = repoMapRefreshOffNotice(runtimeBase, astGrepResolves(runtimeBase));
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
   const [wiki, summary, tree, repoMap] = await Promise.all([
@@ -1715,7 +1713,25 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
   ]);
-  return { advisories: [wiki, summary, ...(await runs), refreshOffNotice].filter(Boolean), tree, repoMap };
+  return { advisories: [wiki, summary, ...(await runs)].filter(Boolean), tree, repoMap, refreshOffNotice };
+}
+
+// The refresh stays off while @ast-grep/napi does not resolve. The user is told once per plugin location, in the system message
+// as the HUD reminder is; the marker clears as soon as the refresh can run. Returns the message to show, or null.
+function repoMapRefreshOffNotice(runtimeBase, resolved) {
+  const marker = join(configDir, '.omc', 'repo-map-refresh-reminded');
+  if (resolved) {
+    try { rmSync(marker, { force: true }); } catch { /* the next session clears it */ }
+    return null;
+  }
+  let remindedFor = null;
+  try { remindedFor = readFileSync(marker, 'utf-8'); } catch { /* no reminder shown yet */ }
+  if (remindedFor === runtimeBase) return null;
+  try {
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, runtimeBase);
+  } catch { /* the reminder repeats in the next session */ }
+  return `[OMC] The repo map refresh is off: @ast-grep/napi cannot be resolved for the plugin. To turn it on, run: cd "${runtimeBase}" && npm install`;
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.
@@ -2340,7 +2356,8 @@ ${contextText ? cleanBlock(cleanContent.replace(/\r\n/g, '\n')) : cleanContent}
     // Advisories absorbed from the standalone SessionStart hooks (see workspaceAdvisoryMessages). They run after the
     // restore is claimed, so a slow advisory cannot delay the publisher work. Their text is kept only when the whole
     // context, restore included, still fits, so a slow or failing step drops only its own text.
-    const { advisories, tree, repoMap } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    const { advisories, tree, repoMap, refreshOffNotice } = await workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, projectMemoryModules });
+    if (refreshOffNotice) userMessages.push(cleanBlock(refreshOffNotice));
     if (advisories.length > 0) {
       const withAdvisories = [...messages, ...advisories];
       const withAdvisoriesContext = buildSessionStartAdditionalContext(withAdvisories);
