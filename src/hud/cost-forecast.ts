@@ -4,10 +4,10 @@
  * Rule ported from claude-octopus (MIT), .claude/skills/skill-cost-projections/SKILL.md:
  * a forecast needs at least two completed steps. It is the spent cost plus the
  * average cost of a completed step times the steps still to do. The average is
- * the cost spent on the list since its base, divided by the completed count. The
- * base is the session cost at the last read before the list appeared (or at the
- * first read of a list after a reset), so spend before the list is not counted
- * as step cost. Comparisons run in whole cents.
+ * the cost spent on the list since its base, divided by the steps completed since
+ * the base. The base is the session cost and the completed count at the last read
+ * before the list appeared (or at the first read of a list after a reset), so
+ * spend and steps before the list are not counted. Comparisons run in whole cents.
  *
  * Session cost comes from the statusline stdin (cost.total_cost_usd), which
  * restarts at /clear. A cost drop, a drop in completed steps or an empty list
@@ -39,6 +39,8 @@ export interface CostForecastState {
   lastUsd: number;
   /** Session cost (USD) that the spend on the current list is measured from. */
   baseUsd: number;
+  /** Completed count at the base: steps done before the base are not in the average. */
+  baseDone: number;
   marks: CostMark[];
 }
 
@@ -51,9 +53,10 @@ export interface CostReading {
 /**
  * Advances the marks by one HUD read. A mark is added when the completed count
  * grows. A reset clears the marks, adds none, and sets a new base to the current
- * cost: no previous state, an empty list, a cost drop (new session) or a drop in
- * the completed count (new list). While the list is empty the base follows the
- * cost, so it is the cost at the last read before the list appeared.
+ * cost and completed count: no previous state, an empty list, a cost drop (new
+ * session) or a drop in the completed count (new list). While the list is empty
+ * the base follows the cost and count, so it is the state at the last read before
+ * the list appeared.
  */
 export function advanceCostForecastState(
   state: CostForecastState | null,
@@ -61,17 +64,17 @@ export function advanceCostForecastState(
 ): CostForecastState {
   const { done, total, usd } = reading;
   if (state === null || total === 0 || done < state.lastDone || usd < state.lastUsd) {
-    return { lastDone: done, lastUsd: usd, baseUsd: usd, marks: [] };
+    return { lastDone: done, lastUsd: usd, baseUsd: usd, baseDone: done, marks: [] };
   }
   const marks = done > state.lastDone ? [...state.marks, { done, usd }] : state.marks;
-  return { lastDone: done, lastUsd: usd, baseUsd: state.baseUsd, marks };
+  return { lastDone: done, lastUsd: usd, baseUsd: state.baseUsd, baseDone: state.baseDone, marks };
 }
 
 /**
  * Spent cost plus the projected rest of the run, in cents. The average step is
- * the spend since the base up to the last mark, divided by that mark's completed
- * count. Null when there is no forecast: fewer than two completed steps, no mark,
- * or no step left.
+ * the spend since the base up to the last mark, divided by the steps completed
+ * since the base (the last mark's completed count less the base's). Null when
+ * there is no forecast: fewer than two completed steps, no mark, or no step left.
  */
 export function projectCostCents(
   spentCents: number,
@@ -81,8 +84,10 @@ export function projectCostCents(
 ): number | null {
   const last = state.marks[state.marks.length - 1];
   if (!last || done < 2 || total <= done) return null;
+  const steps = last.done - state.baseDone;
+  if (steps < 1) return null;
   const spendCents = toCents(last.usd) - toCents(state.baseUsd);
-  return spentCents + Math.round((spendCents * (total - done)) / last.done);
+  return spentCents + Math.round((spendCents * (total - done)) / steps);
 }
 
 export interface CostForecastSettings {
@@ -150,8 +155,8 @@ function isUsd(value: unknown): value is number {
 
 function parseState(raw: unknown): CostForecastState | null {
   if (typeof raw !== "object" || raw === null) return null;
-  const { lastDone, lastUsd, baseUsd, marks } = raw as Record<string, unknown>;
-  if (!isCount(lastDone) || !isUsd(lastUsd) || !isUsd(baseUsd) || !Array.isArray(marks)) return null;
+  const { lastDone, lastUsd, baseUsd, baseDone, marks } = raw as Record<string, unknown>;
+  if (!isCount(lastDone) || !isUsd(lastUsd) || !isUsd(baseUsd) || !isCount(baseDone) || !Array.isArray(marks)) return null;
   const parsed: CostMark[] = [];
   for (const mark of marks) {
     if (typeof mark !== "object" || mark === null) return null;
@@ -159,7 +164,7 @@ function parseState(raw: unknown): CostForecastState | null {
     if (!isCount(done) || done < 1 || !isUsd(usd)) return null;
     parsed.push({ done, usd });
   }
-  return { lastDone, lastUsd, baseUsd, marks: parsed };
+  return { lastDone, lastUsd, baseUsd, baseDone, marks: parsed };
 }
 
 function readState(path: string): CostForecastState | null {

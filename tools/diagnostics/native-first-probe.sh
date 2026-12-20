@@ -19,7 +19,7 @@ trap 'rm -rf "$work"' EXIT
 command -v claude >/dev/null || { echo "claude is not on PATH" >&2; exit 2; }
 git -C "$REPO" remote get-url origin >/dev/null 2>&1 || { echo "$REPO has no origin remote" >&2; exit 2; }
 
-# Prints "<listed> <hit>" for a stream-json file. listed is 1 when the init event mentions native-first.
+# Prints "<listed> <hit>" for a stream-json file. listed is 1 when the init event's skill list names native-first, bare or plugin-namespaced.
 # hit is 1 when a Skill tool call names native-first or security-review, bare or plugin-namespaced.
 # Parsing the file as JSON means text in replies and tool results is not counted.
 scan() {
@@ -30,7 +30,8 @@ scan() {
       if (!line.trim()) continue;
       let event;
       try { event = JSON.parse(line); } catch { continue; }
-      if (event.type === "system" && event.subtype === "init" && line.includes("native-first")) listed = 1;
+      if (event.type === "system" && event.subtype === "init" && Array.isArray(event.skills)
+          && event.skills.some((s) => String(s).split(":").pop() === "native-first")) listed = 1;
       const content = Array.isArray(event.message?.content) ? event.message.content : [];
       for (const block of content) {
         if (block.type === "tool_use" && block.name === "Skill") {

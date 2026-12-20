@@ -109,7 +109,7 @@ describe('projectCostCents', () => {
     expect(projectCostCents(400, 5, 10, stateWith(3.2, [{ done: 5, usd: 4.0 }], 4))).toBe(800);
   });
 
-  it('counts the step that was already done at the base in neither the spend nor the divisor', () => {
+  it('divides by the steps after the base when the base already had a step done', () => {
     // Base at 1 step done (0.40 spent). Step 2 cost 0.50, so 0.50 per step, 1.50 for 3 steps left.
     expect(projectCostCents(100, 2, 5, stateWith(0.4, [{ done: 2, usd: 0.9 }], 1))).toBe(250);
   });

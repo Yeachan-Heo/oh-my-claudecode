@@ -66,7 +66,7 @@ export async function recordPromptShape(data) {
 
 /** PreToolUse in plan mode on the main thread: the call is the last tool of the turn when the prompt matches. */
 export async function recordTurnTool(data) {
-  if (data.permission_mode !== 'plan') return;
+  if (!planTurnGuardEnabled() || data.permission_mode !== 'plan') return;
   if (data.agent_id || data.agentId) return;
   try {
     const toolName = data.tool_name ?? data.toolName;
@@ -83,6 +83,7 @@ export async function recordTurnTool(data) {
 
 /** The state of the prompt of a Stop input, or null when the guard is off or no state exists. */
 export async function readPlanTurnState(input) {
+  if (!planTurnGuardEnabled()) return null;
   try {
     const path = await statePathOf(input);
     if (!path) return null;
