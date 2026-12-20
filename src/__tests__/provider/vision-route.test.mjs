@@ -18,6 +18,7 @@ const VISION = 'acme-vision';
 const PLACEHOLDER = '[image omitted: handled by the vision model in an earlier turn]';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
 const IMAGE = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } };
+const IMAGE_2 = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACAQMAAAC0aWvaAAAABlBMVEUAAAD///+l2Z/dAAAAAXRSTlMAQObYZgAAAAxJREFUCNdjYGBgAAAABAABJzQnCgAAAABJRU5ErkJggg==' } };
 const TOOLS = [{ name: 'Read', input_schema: { type: 'object' } }];
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
 
@@ -224,6 +225,21 @@ describe.skipIf(process.platform === 'win32')('gateway image turns (router.visio
     const main = fake.seen.find((r) => r.parsed.model === MAIN);
     expect(main.parsed.messages[0].content[0]).toEqual({ type: 'text', text: '[image 1: a red square]' });
     expect(imagesIn(main.parsed)).toBe(0);
+  }, 60000);
+
+  it('(d) the bridge describes an image once: a tool continuation with the same image reuses the description', async () => {
+    const fake = await fakeProvider();
+    const c = newCase('bridge-cache', { upstream: fake.url, extraModels: { v: { id: VISION, vision: true, agent: false } } });
+    const port = await startGateway(c, fake.url);
+    expect((await post(port, imageTurn())).status).toBe(200);
+    expect((await post(port, toolContinuation())).status).toBe(200);
+    expect(fake.seen.filter((r) => r.parsed.model === VISION)).toHaveLength(1);
+    const mains = fake.seen.filter((r) => r.parsed.model === MAIN);
+    expect(mains).toHaveLength(2);
+    expect(mains[1].parsed.messages[0].content[0]).toEqual({ type: 'text', text: '[image 1: a red square]' });
+    const other = { ...toolContinuation(), messages: [{ role: 'user', content: [IMAGE_2, { type: 'text', text: 'and this one' }] }] };
+    expect((await post(port, other)).status).toBe(200);
+    expect(fake.seen.filter((r) => r.parsed.model === VISION)).toHaveLength(2);
   }, 60000);
 
   it('(d) the bridge answers 502 after one retry when the vision model is too slow; the main model gets nothing', async () => {
