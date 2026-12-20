@@ -528,6 +528,13 @@ process.exit(code);
     check(z.result_saved === report && out.result_raw === report, js({ saved: z.result_saved, out: out.result_raw }));
   });
 
+  it('(L7f) an exact-cap Unicode report (262144 code points, 262145 UTF-16 units) survives whole and unmarked in the task file and the repeated output', async () => {
+    const kept = `${'ok '.repeat(87381)}\u{1F600}`;
+    const { z, out } = await sweptReport('eee55556', kept);
+    check(z.result_saved === kept && out.result_raw === kept, js({ len: z.result_saved?.length, out: out.result_raw?.length }));
+    check(!('result_saved_truncated' in z) && out.result_saved_truncated === undefined, js({ z: z.result_saved_truncated, out: out.result_saved_truncated }));
+  });
+
   it('(L8) result with a fake result module (OMC_PROVIDER_TASK_RESULT_MODULE): evaluation fields + result_raw; the verdict written without result_raw; no task journal module: stderr about the journal, the output without header', async () => {
     const f = fixture();
     const r = await f.start(['Test result with the module']);
