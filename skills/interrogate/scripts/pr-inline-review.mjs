@@ -100,22 +100,51 @@ export function skipPatterns(text) {
   return patterns;
 }
 
-function globSource(pattern) {
-  return (pattern.match(GLOB_TOKEN) ?? [])
-    .map((token) => {
-      if (token === '*') return '.*';
-      if (token === '?') return '.';
-      if (token === '[') return '\\[';
-      if (token.startsWith('[') && token.endsWith(']')) return token.replace(/\\/g, '\\\\');
-      return token.replace(/[.+^${}()|\\/]/g, '\\$&');
-    })
-    .join('');
+// One entry per glob token: null for `*`, otherwise a test of one character.
+function globTokens(pattern) {
+  return (pattern.match(GLOB_TOKEN) ?? []).flatMap((token) => {
+    if (token === '*') return [null];
+    if (token === '?') return [() => true];
+    if (token.startsWith('[') && token.endsWith(']')) {
+      const set = new RegExp(`^${token.replace(/\\/g, '\\\\')}$`);
+      return [(char) => set.test(char)];
+    }
+    return token.split('').map((literal) => (char) => char === literal);
+  });
+}
+
+// Greedy match with one retry point: a `*` that fails is re-tried one character further on. Each step moves forward,
+// so a Skip pattern with many stars cannot make the run slow the way a backtracking regular expression can.
+function matchTokens(tokens, path) {
+  let token = 0;
+  let index = 0;
+  let starToken = -1;
+  let starIndex = 0;
+  while (index < path.length) {
+    if (token < tokens.length && tokens[token] === null) {
+      starToken = token;
+      starIndex = index;
+      token += 1;
+    } else if (token < tokens.length && tokens[token](path[index])) {
+      token += 1;
+      index += 1;
+    } else if (starToken !== -1) {
+      token = starToken + 1;
+      starIndex += 1;
+      index = starIndex;
+    } else {
+      return false;
+    }
+  }
+  while (token < tokens.length && tokens[token] === null) token += 1;
+  return token === tokens.length;
 }
 
 // `*` crosses slashes, `?` is one character, `[abc]` is a class; a trailing `/` names a directory and its descendants.
 export function globMatches(pattern, path) {
-  const directory = pattern.endsWith('/');
-  return new RegExp(`^${globSource(pattern)}${directory ? '.*' : ''}$`).test(path);
+  const tokens = globTokens(pattern);
+  if (pattern.endsWith('/')) tokens.push(null);
+  return matchTokens(tokens, path);
 }
 
 // First 16 hex characters of sha256(path + normalized claim): stable across runs, too short for the long-string rule.
@@ -189,8 +218,8 @@ function inlineBody(finding) {
   return lines.join('\n');
 }
 
-function summaryItem(finding, reason) {
-  const place = finding.location ? `${finding.location}, ${reason}` : reason;
+function summaryItem(finding, reason, where) {
+  const place = where ? `${where}, ${reason}` : reason;
   return `- [${finding.severity}] ${finding.claim} (${place}; reviewers: ${reviewersText(finding)})`;
 }
 
@@ -291,19 +320,28 @@ export async function runInlineReview(argv, options = {}) {
       ...parseLines(gh(['api', `${repoPath}/pulls/${args.pr}/reviews`, '--paginate', '--jq', '.[] | tojson'])),
     ]);
 
+    // An absolute location under the working tree is matched and published as repo-relative; the local root never leaves.
+    const root = resolve(cwd).replace(/\/?$/, '/');
+    const shown = (text) => String(text ?? '').split(root).join('');
     const seen = new Set();
     const inline = [];
     const summary = [];
     let omitted = 0;
+    let duplicates = 0;
     let persistent = 0;
     for (const finding of findings) {
-      const location = parseLocation(finding.location);
+      const parsed = parseLocation(finding.location);
+      const location =
+        parsed !== null && parsed.path.startsWith(root) ? { ...parsed, path: parsed.path.slice(root.length) } : parsed;
       if (location !== null && patterns.some((pattern) => globMatches(pattern, location.path))) {
         omitted += 1;
         continue;
       }
       const key = fingerprint(location?.path ?? String(finding.location ?? ''), finding.claim);
-      if (seen.has(key)) continue;
+      if (seen.has(key)) {
+        duplicates += 1;
+        continue;
+      }
       seen.add(key);
       if (known.has(key)) {
         persistent += 1;
@@ -316,6 +354,9 @@ export async function runInlineReview(argv, options = {}) {
       }
     }
 
+    if (findings.length > 0 && omitted === findings.length) {
+      err('pr-inline-review: warning: REVIEW.md skips every finding; check that it is the base branch version\n');
+    }
     const comments = inline.map(({ key, finding, location }) => {
       const body = inlineBody(finding);
       gate(body, scan, config);
@@ -332,7 +373,7 @@ export async function runInlineReview(argv, options = {}) {
       return comment;
     });
     const summaryItems = summary.map(({ key, finding, reason }) => {
-      const item = summaryItem(finding, reason);
+      const item = summaryItem(finding, reason, shown(finding.location));
       gate(item, scan, config);
       return `${item} <!-- omc-interrogate:${key} -->`;
     });
@@ -350,11 +391,11 @@ export async function runInlineReview(argv, options = {}) {
             comments,
           };
     if (!args.post) {
-      out(`${JSON.stringify({ mode: 'trial', new: fresh, persistent, omitted, payload }, null, 2)}\n`);
+      out(`${JSON.stringify({ mode: 'trial', new: fresh, persistent, omitted, duplicates, payload }, null, 2)}\n`);
       return 0;
     }
     if (fresh === 0) {
-      out(`${JSON.stringify({ mode: 'post', new: 0, persistent, omitted, posted: false }, null, 2)}\n`);
+      out(`${JSON.stringify({ mode: 'post', new: 0, persistent, omitted, duplicates, posted: false }, null, 2)}\n`);
       return 0;
     }
     const dir = mkdtempSync(join(tmpdir(), 'omc-interrogate-'));
@@ -370,7 +411,7 @@ export async function runInlineReview(argv, options = {}) {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-    out(`${JSON.stringify({ mode: 'post', new: fresh, persistent, omitted, posted: true }, null, 2)}\n`);
+    out(`${JSON.stringify({ mode: 'post', new: fresh, persistent, omitted, duplicates, posted: true }, null, 2)}\n`);
     return 0;
   } catch (error) {
     err(`pr-inline-review: ${error instanceof Error ? error.message : String(error)}\n`);
