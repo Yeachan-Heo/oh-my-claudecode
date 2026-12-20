@@ -230,8 +230,18 @@ export class TestReportStore {
       const target = join(directory, `${reportId}.json`);
       try {
         await lstat(target);
-        // A snapshot with this id exists: it is returned, or refused when it is corrupt. It is never replaced.
-        return await this.load(reportId);
+        // A snapshot with this id exists: it is returned, or refused when it is corrupt. It is never replaced, so a
+        // corrupt one has to be deleted by hand; the error names the file to say so.
+        return await this.load(reportId).catch((loadError: unknown) => {
+          if (loadError instanceof ExplorerError && loadError.code === 'REPORT_UNAVAILABLE') {
+            throw new ExplorerError(
+              'REPORT_UNAVAILABLE',
+              `Corrupt snapshot .omc/test-reports/${reportId}.json is kept. ` +
+                'Delete that file, then import the source report again.',
+            );
+          }
+          throw loadError;
+        });
       } catch (error) {
         if (!isCode(error, 'ENOENT')) throw error;
       }
