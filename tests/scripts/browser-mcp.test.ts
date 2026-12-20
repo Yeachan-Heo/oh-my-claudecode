@@ -361,10 +361,13 @@ describe('launcher run, enable, disable, doctor', () => {
   it('two runs under one parent keep separate leases: releasing one leaves the other its Chrome', async () => {
     const sb = makeSandbox({ chrome: true });
     const releases = [join(sb.root, 'release-1'), join(sb.root, 'release-2')];
-    // Both runs have this shell as their parent pid.
-    const script = [1, 2]
-      .map((n) => `(env FAKE_NPX_ID=s${n} FAKE_NPX_RELEASE=${releases[n - 1]} "$0" "$@"; echo ${n} > ${sb.root}/exit-${n}) &`)
-      .join(' ') + ' wait';
+    // Both runs are children of this shell, so they share one parent pid.
+    const script = [
+      `FAKE_NPX_ID=s1 FAKE_NPX_RELEASE=${releases[0]} "$0" "$@" & p1=$!`,
+      `FAKE_NPX_ID=s2 FAKE_NPX_RELEASE=${releases[1]} "$0" "$@" & p2=$!`,
+      `wait $p1; echo 1 > ${sb.root}/exit-1`,
+      `wait $p2; echo 2 > ${sb.root}/exit-2`,
+    ].join('; ');
     const parent = spawn('/bin/sh', ['-c', script, process.execPath, SCRIPT, 'run'], {
       cwd: sb.root,
       env: sandboxEnv(sb),

@@ -6,13 +6,15 @@ disable-model-invocation: true
 
 # Browser
 
-The `omc-browser` MCP server gives the agent a Chrome it can navigate, snapshot and click. It is not registered by default. Register it once with `scripts/browser-mcp.mjs enable`; remove it with `disable`.
+The `omc-browser` MCP server gives the agent a Chrome it can navigate, snapshot and click. It is not registered by default. Register it once with `<plugin-root>/scripts/browser-mcp.mjs enable`; remove it with `disable`.
 
 ## Setup
 
+`<plugin-root>` below is the OMC plugin directory, the one that holds `scripts/`.
+
 1. Install Chrome or Chromium, Node 20+ and npm. Set `CHROME_PATH` if the binary is not named `google-chrome`, `chromium` or `chromium-browser` on PATH.
-2. `node scripts/browser-mcp.mjs doctor` checks Chrome, npx, the endpoint and the profile directory. Add `--deep` to start the server and list its tools with their schema sizes.
-3. `node scripts/browser-mcp.mjs enable` registers the server at user scope. Restart Claude Code to load it.
+2. `node <plugin-root>/scripts/browser-mcp.mjs doctor` checks Chrome, npx, the endpoint and the profile directory. Add `--deep` to start the server and list its tools with their schema sizes.
+3. `node <plugin-root>/scripts/browser-mcp.mjs enable` registers the server at user scope. Restart Claude Code to load it.
 
 ## Profiles
 
