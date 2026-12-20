@@ -201,7 +201,7 @@ function rationalizationErrors(root: string, skill: string): string[] {
 
 function emphasisErrors(root: string, name: string): string[] {
   const count = (readPattern(root, name).match(/\b(MANDATORY|CRITICAL)\b/g) ?? []).length;
-  const baseline = EMPHASIS_BASELINE[name];
+  const baseline = EMPHASIS_BASELINE[name] ?? 0;
   return count > baseline ? [`${name}: ${count} MANDATORY/CRITICAL, baseline is ${baseline}`] : [];
 }
 
