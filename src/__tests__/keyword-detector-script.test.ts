@@ -2132,17 +2132,23 @@ describe('keyword-detector script: review findings on dev (pasted blocks, typogr
   });
 
   it('drops the code-editing skills for a typographic apostrophe or hyphen in "do not implement" or "read-only"', () => {
-    const context = detectInFreshCwd('don’t implement, ralph fix src/auth.ts', 'session-review-typography-apostrophe').context;
-    const readOnly = detectInFreshCwd('read‑only review, ralph fix src/auth.ts', 'session-review-typography-hyphen').context;
+    const apostrophe = detectInFreshCwd('don’t implement, ralph fix src/auth.ts', 'session-review-typography-apostrophe');
+    const readOnly = detectInFreshCwd('read‑only review, ralph fix src/auth.ts', 'session-review-typography-hyphen');
 
-    expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
-    expect(readOnly).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(apostrophe.context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(apostrophe.ralphState).toBe(false);
+    expect(readOnly.context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(readOnly.ralphState).toBe(false);
   });
 
   it('still drops the code-editing skills for the ASCII form of the same request', () => {
-    const context = detectInFreshCwd("don't implement anything, ralph fix the auth bug in src/auth.ts", 'session-review-typography-ascii').context;
+    const { context, ralphState } = detectInFreshCwd(
+      "don't implement anything, ralph fix the auth bug in src/auth.ts",
+      'session-review-typography-ascii',
+    );
 
     expect(context).not.toContain('[MAGIC KEYWORD: RALPH]');
+    expect(ralphState).toBe(false);
   });
 
   it('still starts ralph for a plain request without a negation', () => {
