@@ -5164,6 +5164,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         recoveryError(input, recoveryId, "launch_descriptor_unresolvable"),
       );
     }
+    let refusalClaimSettlement = workerBinaryAttestationRefused(launchDescriptor);
     if (!owner.config.tmux_session)
       return finalizeBoundRecoveryOwnerTerminal(
         input,
@@ -5567,7 +5568,8 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       },
       listOwnedInProgressTasks: async () => {
         const tasks = await teamListTasks(input.teamName, input.cwd);
-        if (workerBinaryAttestationRefused(launchDescriptor)) {
+        if (workerBinaryAttestationRefused(launchDescriptor)) refusalClaimSettlement = true;
+        if (refusalClaimSettlement) {
           return tasks.filter(
             (task) =>
               task.recovery_reservation?.recovery_id === recoveryId ||
@@ -5671,6 +5673,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       },
       spawnGatedPane: async (sagaInput, options) => {
         const cleanupOnly = options?.cleanupOnly === true;
+        if (cleanupOnly) refusalClaimSettlement = true;
         const assertAttested = (): void => {
           if (cleanupOnly) {
             throw new Error(
@@ -6866,6 +6869,47 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 },
               ).catch(() => false);
               if (!stopped) throw new Error("worker_cleanup_incomplete");
+              const gateConfig = await ensureFence();
+              if (!gateConfig.tmux_session) throw new Error("worker_cleanup_incomplete");
+              const gateLeaderPaneId = gateConfig.leader_pane_id ?? "";
+              const gateReservedPaneIds = gateConfig.workers
+                .filter((candidate) => candidate.name !== sagaInput.workerName)
+                .map((candidate) => candidate.pane_id)
+                .filter((paneId): paneId is string => Boolean(paneId));
+              const gateSettled = await refuseRecordedRecoveryPanes(
+                instance,
+                input,
+                sagaInput.recoveryId,
+                new Error(terminal.error),
+                async (paneId) => {
+                  const adopted = await adoptWorkerPaneOwnership({
+                    provider: providerForTeamTarget(
+                      gateConfig.tmux_session!,
+                      paneId,
+                    ),
+                    providerTarget: gateConfig.tmux_session!,
+                    paneId,
+                    leaderPaneId: gateLeaderPaneId,
+                    reservedPaneIds: gateReservedPaneIds,
+                    ...(tmuxServerIdentityForTarget(
+                      gateConfig.tmux_session!,
+                      gateConfig.tmux_server_identity,
+                    )
+                      ? {
+                          tmuxServerIdentity: tmuxServerIdentityForTarget(
+                            gateConfig.tmux_session!,
+                            gateConfig.tmux_server_identity,
+                          ),
+                        }
+                      : {}),
+                  });
+                  return adopted.ok ? adopted.ownership : null;
+                },
+                (paneId) =>
+                  configuredPaneOwnership(gateConfig, { pane_id: paneId }),
+              );
+              if (gateSettled !== "worker_binary_attestation_failed")
+                throw new Error(gateSettled);
               for (const continuation of continuations) {
                 await ensureFence();
                 const released = await teamReleaseRecoveryReservation(

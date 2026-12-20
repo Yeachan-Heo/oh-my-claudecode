@@ -85,12 +85,13 @@ vi.mock('node:fs/promises', importOriginal => mockFsPromises(importOriginal));
 vi.mock('fs/promises', importOriginal => mockFsPromises(importOriginal));
 
 // Lets a test make the attestation check fail with an error that is not a refusal, to check that the pane is left alone.
-const attestationFault = vi.hoisted(() => ({ nonRefusal: false }));
+const attestationFault = vi.hoisted(() => ({ nonRefusal: false, accept: false }));
 vi.mock('../binary-attestation.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../binary-attestation.js')>();
   return {
     ...actual,
     assertWorkerBinaryAttested: (agentType: string, attestation: Parameters<typeof actual.assertWorkerBinaryAttested>[1]) => {
+      if (attestationFault.accept) return;
       if (attestationFault.nonRefusal) throw new Error('descriptor_read_failed');
       return actual.assertWorkerBinaryAttested(agentType, attestation);
     },
@@ -6217,6 +6218,8 @@ describe('runtime v2 startup inbox dispatch', () => {
             },
             created_at: new Date().toISOString(),
           }));
+          // The binary identity is restored during cleanup, while the saga remains in refusal cleanup mode.
+          attestationFault.accept = true;
           return cleanup();
         });
         const result = await executeRecovery(fixture);
@@ -6228,6 +6231,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(task.recovery_reservation).toBeUndefined();
         expect(task.recovery_adoption).toBeUndefined();
       } finally {
+        attestationFault.accept = false;
         vi.unstubAllEnvs();
       }
     });
@@ -6305,6 +6309,27 @@ describe('runtime v2 startup inbox dispatch', () => {
           providerArgv: [expect.any(String)],
           binaryAttestation: { status: 'attested' },
         });
+      } finally {
+        mocks.recoveryGateExit = 'none';
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('settles older recorded split panes when the activation gate refuses attestation', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { fixture } = await setUpAttestedCodexRecovery('gate-attestation-refused-leftover');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        const splitDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitDir, { recursive: true });
+        const olderMarker = join(splitDir, 'older-split.json');
+        await writeFile(olderMarker, JSON.stringify({ pane_id: '%3' }), 'utf8');
+        mocks.recoveryGateExit = 'attestation-failed';
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%3' }));
+        expect(existsSync(olderMarker)).toBe(false);
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
       } finally {
         mocks.recoveryGateExit = 'none';
         vi.unstubAllEnvs();
