@@ -378,6 +378,9 @@ describe('errorSeriesKey', () => {
     expect(exit(regexEscapedBracketMember)).toBe(exit(regexEscapedBracketMember.replace('test -f', 'test  -f')));
     const regexQuotedBracketMember = 'echo banner; [[ " " =~ [" "] ]]; test -f /__omc_review_missing__';
     expect(exit(regexQuotedBracketMember)).toBe(exit(regexQuotedBracketMember.replace('test -f', 'test  -f')));
+    const regexSubstitutionBracketMember = 'echo banner; [[ a =~ [$(printf a)] ]]; test -f /__omc_review_missing__';
+    expect(exit(regexSubstitutionBracketMember)).toBe(exit(regexSubstitutionBracketMember.replace('test -f', 'test  -f')));
+    expect(exit(regexSubstitutionBracketMember)).not.toBe(exit(regexSubstitutionBracketMember.replace('printf a', 'printf b')));
     const regexSingleQuotedBracketMember = 'echo banner; [[ " " =~ [\' \'] ]]; test -f /__omc_review_missing__';
     expect(exit(regexSingleQuotedBracketMember)).toBe(exit(regexSingleQuotedBracketMember.replace('test -f', 'test  -f')));
     const regexGroupClosingData = 'echo banner; [[ "a ]] b" =~ (a ]] b) ]]; test -f /__omc_review_missing__';
@@ -385,6 +388,15 @@ describe('errorSeriesKey', () => {
     const paramQuotedSingleLiteral = "unset v; echo banner; echo \"${v:-'$(printf abc)'}\"; false";
     expect(exit(paramQuotedSingleLiteral)).toBe(exit(paramQuotedSingleLiteral.replace('printf abc', 'printf  abc')));
     expect(exit(paramQuotedSingleLiteral)).not.toBe(exit(paramQuotedSingleLiteral.replace('abc', 'abd')));
+    const regexParamQuotedSingleLiteral = "unset v; echo banner; [[ x =~ \"${v:-'$(printf abc)'}\" ]]; false";
+    expect(exit(regexParamQuotedSingleLiteral)).toBe(exit(regexParamQuotedSingleLiteral.replace('printf abc', 'printf  abc')));
+    expect(exit(regexParamQuotedSingleLiteral)).not.toBe(exit(regexParamQuotedSingleLiteral.replace('abc', 'abd')));
+    const terminatedNewline = 'echo banner;\nfalse';
+    expect(exit(terminatedNewline)).toBe(exit('echo banner; false'));
+    const awayNewline = 'echo banner &\nfalse';
+    expect(exit(awayNewline)).toBe(exit('echo banner & false'));
+    const commandNewline = 'echo banner\nfalse';
+    expect(exit(commandNewline)).not.toBe(exit('echo banner false'));
     // A regex operand ends before the next conditional expression.
     const conditionalAnd = '[[ abc =~ a && -f /__omc_missing__ ]]';
     expect(exit(conditionalAnd)).toBe(exit(conditionalAnd.replace('&& -f', '&&   -f')));
@@ -586,6 +598,9 @@ describe('errorSeriesKey', () => {
     const coprocNamedIf = String.raw`echo banner; coproc NAME if [[ "a  b" =~ (a  b) ]]; then echo yes >&2; else echo no >&2; fi; wait; false`;
     expect(exit(coprocNamedIf)).not.toBe(exit(coprocNamedIf.replace('(a  b)', '(a b)')));
     expect(exit(coprocNamedIf)).toBe(exit(coprocNamedIf.replace('; wait', ';   wait')));
+    const coprocNamedSubshell = String.raw`echo banner; coproc NAME ( [[ "a  b" =~ (a  b) ]] && echo matched ); wait; false`;
+    expect(exit(coprocNamedSubshell)).not.toBe(exit(coprocNamedSubshell.replace('(a  b)', '(a b)')));
+    expect(exit(coprocNamedSubshell)).toBe(exit(coprocNamedSubshell.replace('; wait', ';   wait')));
     const crHash = "echo banner; [[ $'a\r#one' =~ \"$(printf %s a\r#one)\" ]] && echo matched; false";
     expect(exit(crHash)).not.toBe(exit(crHash.replace('printf %s a\r#one', 'printf %s a\r#two')));
     const regexBacktickLeadingComment = "echo banner; [[ abc =~ `# don't\nprintf abc` ]]; test -f /__omc_review_missing__";

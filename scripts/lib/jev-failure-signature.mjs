@@ -441,7 +441,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     const j = skipContinuations(start);
     return command[j] === '(' || command[j] === '{' ? { ch: command[j], index: j } : null;
   };
-  const enterRegexSubstitution = (frame, index) => {
+  const enterRegexSubstitution = (frame, index, enclosingDouble = false) => {
     const opener = joinedOpener(index + 1);
     if (!opener) return -1;
     const current = frame.regexSubShells?.[frame.regexSubShells.length - 1];
@@ -451,6 +451,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     frame.regexSubShells.push({
       kind: opener.ch === '(' ? 'paren' : 'brace',
       quote: null, parenDepth: 0, childStart: frame.buf.length, wordStart: true,
+      enclosingDouble: opener.ch === '{' && enclosingDouble,
     });
     return opener.index;
   };
@@ -723,7 +724,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             sub.quote = null;
             sub.wordStart = false;
           } else if (ch === '$') {
-            const opened = enterRegexSubstitution(top, i);
+            const opened = enterRegexSubstitution(top, i, true);
             if (opened >= 0) i = opened;
             else top.buf += ch;
           } else if (ch === '`' && shell === 'Bash' && sub.kind !== 'backtick') {
@@ -772,7 +773,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             top.buf += ch + command[++i];
             sub.wordStart = false;
           }
-        } else if (ch === "'") {
+        } else if (ch === "'" && !sub.enclosingDouble) {
           top.buf += ch;
           sub.quote = 'single';
           sub.wordStart = false;
@@ -782,7 +783,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           sub.wordStart = false;
         } else if (ch === '$') {
           sub.wordStart = false;
-          const opened = enterRegexSubstitution(top, i);
+          const opened = enterRegexSubstitution(top, i, sub.enclosingDouble === true);
           if (opened >= 0) {
             i = opened;
           } else if (command[skipContinuations(i + 1)] === "'") {
@@ -863,7 +864,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           top.buf += ch;
           top.regexQuote = null;
         } else if (ch === '$') {
-          const opened = enterRegexSubstitution(top, i);
+          const opened = enterRegexSubstitution(top, i, true);
           if (opened >= 0) i = opened;
           else top.buf += ch;
         } else if (ch === '`') {
@@ -884,8 +885,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       } else if (ch === '$') {
         const opened = enterRegexSubstitution(top, i);
         if (opened >= 0) {
+          if (top.regexBracket === 1 && top.regexBracketFirst) top.regexBracketFirst = false;
           i = opened;
         } else if (command[skipContinuations(i + 1)] === "'") {
+          if (top.regexBracket === 1 && top.regexBracketFirst) top.regexBracketFirst = false;
           top.regexQuote = 'ansi';
           top.buf += "$'";
           i = skipContinuations(i + 1);
@@ -1359,8 +1362,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       out += ch;
       if (ch === '|') {
         afterListOperator = true;
-      } else if (ch === '&') {
-        afterListOperator = out.endsWith('&&') || out.endsWith('|&');
+      } else if (ch === '&' || ch === ';') {
+        afterListOperator = true;
       } else {
         afterListOperator = false;
       }
