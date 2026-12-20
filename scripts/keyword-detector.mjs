@@ -205,7 +205,7 @@ const RALPH_GATE_WELL_SPECIFIED_SIGNALS = [
   /\b[\w/.-]+\.(?:ts|js|py|go|rs|java|tsx|jsx|vue|svelte|rb|c|cpp|h|css|scss|html|json|yaml|yml|toml)\b/,
   /(?:src|lib|test|spec|app|pages|components|hooks|utils|services|api|dist|build|scripts)\/\w+/,
   // A declaration word counts with a following name, unless the next word is prose ("let me", "type the summary").
-  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?!(?:me|the|a|an|to|it|this)\b)\w{2,}/i,
+  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?!(?:me|the|a|an|to|it|this|of|for|us|that|these|those|your|my|our|in|on|with|at|by|from|is|are|and|or|you|we|about)\b)\w{2,}/i,
   /\b[a-z]+(?:[A-Z][a-z]+)+\b/,
   /\b[A-Z][a-z]+(?:[A-Z][a-z0-9]*)+\b/,
   /\b[a-z]+(?:_[a-z]+)+\b/,
@@ -1045,20 +1045,32 @@ const KEYWORD_QUESTION_START = /^\s*["'(*_`]*(?:should\s+i|how\s+do\s+i|do\s+i)\
 const IMPERATIVE_KEYWORD_HEAD = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:(?:use|run|start)\s+)?$/i;
 // "can you run ..." before the keyword in the same sentence, e.g. "but can you run ralph now ...".
 const KEYWORD_REQUEST_BEFORE = /\b(?:can|could|would|will)\s+you\s+(?:\S+\s+){0,3}$/i;
-// The emergency stop is never disabled by a question about it.
+// A question sentence opens with a question word or an auxiliary: "what is ...", "is ...", "does ...", "can ...".
+const KEYWORD_QUESTION_FORM = /^\s*(?:[-*+>#]+\s+)?["'(*_`]*(?:what|how|why|when|where|which|who|is|are|was|were|do|does|did|can|could|would|will|should|shall|may|might|must|has|have|had)\b/i;
+// An emergency stop that opens its line is never disabled by a question about it. Mid-sentence it is an ordinary keyword:
+// "what does cancelomc do?" asks about it.
 const EMERGENCY_STOP_KEYWORD_PATTERN = /^(?:cancelomc|stopomc)$/i;
+function isLeadingEmergencyStop(text, position, keywordLength) {
+  const { start } = getLineBounds(text, position);
+  return EMERGENCY_STOP_KEYWORD_PATTERN.test(text.slice(position, position + keywordLength)) &&
+    /^\s*(?:[-*+>#]+\s+)?["'(*_`]*$/.test(text.slice(start, position));
+}
 function isQuestionAboutKeyword(text, position, keywordLength) {
-  if (EMERGENCY_STOP_KEYWORD_PATTERN.test(text.slice(position, position + keywordLength))) return false;
+  if (isLeadingEmergencyStop(text, position, keywordLength)) return false;
   const { start, end } = getLineBounds(text, position);
   const head = text.slice(start, position);
   if (/(?:^|[\s"'(])[\/$!](?:oh-my-claudecode:|omc:)?$/i.test(head) || /\bforce:\s*$/i.test(head)) return false;
   const sentenceHead = head.replace(/^.*[.!?]\s*/, '');
   if (KEYWORD_REQUEST_BEFORE.test(sentenceHead)) return false;
-  // A '?' later on the line asks about the keyword only when no comma or semicolon comes first. A command verb right
-  // after the keyword makes it a request only when the keyword opens an imperative: "ralph fix the bug ok?" is a request,
-  // "does ralph handle merge conflicts?" is a question. "ralph fix the bug, ok?" is a request by the comma.
+  // A '?' later on the line asks about the keyword. A comma or semicolon before it keeps the keyword a request, unless the
+  // sentence before the keyword is a question: "does ralph fix the bug, or is that too big?" is a question, while
+  // "ralph fix the bug, ok?" is a request. A command verb right after an imperative keyword is a request without a comma:
+  // "ralph fix the bug ok?"; "does ralph handle merge conflicts?" is a question.
+  const rest = text.slice(position + keywordLength, end);
   const commandVerbRequest = hasLeadingCommandVerb(text, position, keywordLength) && IMPERATIVE_KEYWORD_HEAD.test(sentenceHead);
-  const endsWithQuestion = /^[^.!?,;]*\?/.test(text.slice(position + keywordLength, end)) && !commandVerbRequest;
+  const questionBeforeComma = /^[^.!?,;]*\?/.test(rest);
+  const questionWithComma = KEYWORD_QUESTION_FORM.test(sentenceHead) && /^[^.!?]*\?/.test(rest);
+  const endsWithQuestion = (questionBeforeComma || questionWithComma) && !commandVerbRequest;
   return endsWithQuestion || KEYWORD_QUESTION_START.test(sentenceHead);
 }
 
@@ -1081,8 +1093,8 @@ function hasActionableKeyword(text, pattern) {
       continue;
     }
 
-    // The emergency stop is not dropped as informational context either ("stopomc it keeps looping, why is it still running?").
-    if (!EMERGENCY_STOP_KEYWORD_PATTERN.test(match[0]) &&
+    // A line-opening emergency stop is not dropped as informational context ("stopomc it keeps looping, why is it still running?").
+    if (!isLeadingEmergencyStop(searchText, match.index, match[0].length) &&
         isInformationalKeywordContext(searchText, match.index, match[0].length, match[0])) {
       continue;
     }

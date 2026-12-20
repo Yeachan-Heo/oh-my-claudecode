@@ -1390,7 +1390,7 @@ const WELL_SPECIFIED_SIGNALS: RegExp[] = [
   /(?:src|lib|test|spec|app|pages|components|hooks|utils|services|api|dist|build|scripts)\/\w+/,
   // References specific functions/classes/methods by keyword
   // A declaration word counts with a following name, unless the next word is prose ("let me", "type the summary").
-  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?!(?:me|the|a|an|to|it|this)\b)\w{2,}/i,
+  /\b(?:function|class|method|interface|type|const|let|var|def|fn|struct|enum)\s+(?!(?:me|the|a|an|to|it|this|of|for|us|that|these|those|your|my|our|in|on|with|at|by|from|is|are|and|or|you|we|about)\b)\w{2,}/i,
   // CamelCase identifiers (likely symbol names: processKeyword, getUserById)
   /\b[a-z]+(?:[A-Z][a-z]+)+\b/,
   // PascalCase identifiers (likely class/type names: KeywordDetector, UserModel)
