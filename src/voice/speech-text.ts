@@ -99,8 +99,19 @@ function isTableSeparator(line: string): boolean {
   return cells !== null && cells.length > 0 && cells.every((cell) => /^:?-+:?$/.test(cell));
 }
 
-function isIndentedCode(line: string): boolean {
-  return line.trim() !== "" && /^(?: {4}|\t)/.test(line);
+function leadingIndentWidth(line: string): number {
+  let width = 0;
+  for (const char of line) {
+    if (char === " ") width++;
+    else if (char === "\t") width += 4;
+    else break;
+  }
+  return width;
+}
+
+function listMarkerContentIndent(line: string): number | null {
+  const marker = /^(?:[-*+]|\d{1,9}[.)])\s+/.exec(line.trimStart());
+  return marker ? leadingIndentWidth(line) + marker[0].length : null;
 }
 
 /** Adds the sentence end a line needs before it is joined with the next one. */
@@ -131,15 +142,20 @@ function spokenCode(code: string): string {
 function speakLine(line: string, phrases: Phrases): string {
   let text = line.trim();
   if (HORIZONTAL_RULE.test(text)) return "";
+  const codeSpans: string[] = [];
+  let token = "\u0000";
+  while (text.includes(token)) token += "\u0000";
+  const placeholder = (index: number): string => `${token}${index}${token}`;
   text = text
     .replace(/^#{1,6}\s+/, "")
     .replace(/^>\s?/, "")
     .replace(/^([-*+]|\d+[.)])\s+/, "")
     .replace(/\[([^\]]+)\]\([^)\s]*\)/g, "$1")
     .replace(URL, phrases.link)
-    .replace(/`([^`]+)`/g, (_match, code: string) => spokenCode(code))
+    .replace(/`([^`]+)`/g, (_match, code: string) => placeholder(codeSpans.push(spokenCode(code)) - 1))
     .replace(/\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~/g, (_match, a?: string, b?: string, c?: string) => a ?? b ?? c ?? "")
     .replace(/\*([^*\s][^*]*)\*/g, "$1")
+    .replace(new RegExp(`${token}(\\d+)${token}`, "g"), (_match, index: string) => codeSpans[Number(index)])
     .replace(/\s+/g, " ")
     .trim();
   if (!/[\p{L}\p{N}]/u.test(text)) return "";
@@ -154,9 +170,22 @@ export function toSpeech(text: string, lang: string): string {
   const phrases = phrasesFor(lang);
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const out: string[] = [];
+  const listIndents: number[] = [];
   let prose = false;
 
   for (let i = 0; i < lines.length; ) {
+    if (lines[i].trim() === "") {
+      i++;
+      continue;
+    }
+    const indent = leadingIndentWidth(lines[i]);
+    while (listIndents.length > 0 && indent < listIndents[listIndents.length - 1]) {
+      listIndents.pop();
+    }
+    const markerIndent = listMarkerContentIndent(lines[i]);
+    if (markerIndent !== null) listIndents.push(markerIndent);
+    const codeIndent = (listIndents[listIndents.length - 1] ?? 0) + 4;
+
     const fence = FENCE_OPEN.exec(lines[i]);
     if (fence) {
       const marker = fence[1];
@@ -171,10 +200,10 @@ export function toSpeech(text: string, lang: string): string {
       continue;
     }
 
-    if (isIndentedCode(lines[i]) && (i === 0 || lines[i - 1].trim() === "")) {
+    if (indent >= codeIndent && (i === 0 || lines[i - 1].trim() === "")) {
       const body: string[] = [];
       let end = i;
-      while (end < lines.length && (isIndentedCode(lines[end]) || lines[end].trim() === "")) {
+      while (end < lines.length && (lines[end].trim() === "" || leadingIndentWidth(lines[end]) >= codeIndent)) {
         body.push(lines[end]);
         end++;
       }

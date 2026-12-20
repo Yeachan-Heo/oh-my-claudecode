@@ -91,6 +91,11 @@ describe("toSpeech", () => {
     );
   });
 
+  it("keeps loose-list continuations as list content, not indented code", () => {
+    expect(toSpeech("1. Build.\n\n    - Run npm test.", "en")).toBe("Build. Run npm test.");
+    expect(toSpeech("1. Build.\n\n    Keep the logs.", "en")).toBe("Build. Keep the logs.");
+  });
+
   it("speaks the file name of a Windows path in inline code", () => {
     expect(toSpeech("Changed `C:\\src\\a\\b.ts` and `docs\\guide.md`.", "en")).toBe(
       "Changed b.ts and guide.md.",
@@ -100,6 +105,12 @@ describe("toSpeech", () => {
 
   it("keeps a lone leading backslash escape in inline code", () => {
     expect(toSpeech("Match `\\d+` here", "en")).toBe("Match \\d+ here.");
+  });
+
+  it("does not apply emphasis replacements to inline code", () => {
+    expect(toSpeech("Compute `2**3**2` and edit `src/pkg/__init__.py`", "en")).toBe(
+      "Compute 2**3**2 and edit __init__.py.",
+    );
   });
 });
 

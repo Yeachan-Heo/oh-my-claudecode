@@ -13,6 +13,7 @@ vi.mock("fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("fs")>();
   return {
     ...actual,
+    mkdtempSync: vi.fn(actual.mkdtempSync),
     writeFileSync: vi.fn(actual.writeFileSync),
   };
 });
@@ -49,6 +50,7 @@ describe("speechText Windows rewrite lifecycle", () => {
     child = new FakeChild();
     spawnMock.mockReset();
     execFileSyncMock.mockReset();
+    vi.mocked(fs.mkdtempSync).mockClear();
     vi.mocked(fs.writeFileSync).mockClear();
     spawnMock.mockReturnValue(child);
     setPlatform("win32");
@@ -98,6 +100,25 @@ describe("speechText Windows rewrite lifecycle", () => {
     expect(spawnMock).not.toHaveBeenCalled();
     const promptPath = String(vi.mocked(fs.writeFileSync).mock.calls[0][0]);
     expect(vi.mocked(fs.writeFileSync)).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(dirname(promptPath))).toBe(false);
+  });
+
+  it("returns deterministic text without spawning when temp-directory allocation fails", async () => {
+    vi.mocked(fs.mkdtempSync).mockImplementationOnce(() => {
+      throw new Error("ENOSPC");
+    });
+    const out = await speechText("Changed `src/a/b/c.ts`.", "en", { env: env() });
+    expect(out).toBe("Changed c.ts.");
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it("returns deterministic text and removes the temp directory when spawning throws synchronously", async () => {
+    spawnMock.mockImplementationOnce(() => {
+      throw new Error("EACCES");
+    });
+    const out = await speechText("Changed `src/a/b/c.ts`.", "en", { env: env() });
+    expect(out).toBe("Changed c.ts.");
+    const promptPath = String(vi.mocked(fs.writeFileSync).mock.calls[0][0]);
     expect(fs.existsSync(dirname(promptPath))).toBe(false);
   });
 });
