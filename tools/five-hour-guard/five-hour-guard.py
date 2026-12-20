@@ -1551,14 +1551,14 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     if is_directory(target, current):
                         for variant in parameter_variants(target, current):
                             path = msys_drive(variant)
-                            if os.path.isabs(path) and not re.search(r'[$`~{}*?\[\\]', path):
+                            if os.path.isabs(path) and not re.search(r'[$`~{}*?[\]]', path):
                                 moves.append(path)
             for j, w in enumerate(words[:before]):
                 target = words[j + 1] if w in CHDIR_WORDS and j + 1 < len(words) else w.partition('=')[2] if w.startswith(('--directory=', '--chdir=')) else None
                 if target is not None and is_directory(target, current):
                     for variant in parameter_variants(target, current):
                         path = msys_drive(variant)
-                        if os.path.isabs(path) and not re.search(r'[$`~{}*?\[\\]', path):
+                        if os.path.isabs(path) and not re.search(r'[$`~{}*?[\]]', path):
                             moves.append(path)
             for word in words:
                 moves.extend(nested_cwd_moves(word, depth + 1, current))
@@ -1613,7 +1613,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             known = len(operands) == 1 and starts[k] + operands[0] < clean and is_directory(words[operands[0]], assigned) and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:]))   # (exactly one operand, which stands in the text that is read as it is (`starts[k] + operands[0] < clean`), a directory, and not `pushd -n`, which changes no directory)
             chain = counted and known and not defines   # (a target that is relative, `cd child`, is run from a directory that is not known, so it moves nothing that is known; a cd after `||`, a pipe or `|&` may not run or runs in a pipe, so it counts for nothing; a cd after `&&` counts only after a known cd, as `cd a && cd b` runs the second one only when the first succeeded; one whose target only the session knows, `cd "$DIR"`, moves to a place that is not known: nothing after it, a cd before it included, tells where a relative path is run from)
             prev_known = chain   # the next `&&` counts only after this known cd
-            src_dir = msys_drive(words[operands[0]]) if counted and known and os.path.isabs(msys_drive(words[operands[0]])) and not re.search(r'[$`~{}*?\[\\]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
+            src_dir = msys_drive(words[operands[0]]) if counted and known and os.path.isabs(msys_drive(words[operands[0]])) and not re.search(r'[$`~{}*?[\]]', words[operands[0]]) else None   # the literal absolute directory that this cd names: the shell is in it for the next simple command (a directory that a parameter, a `~` or a glob gives is not known)
             if chain and src_dir:
                 cmd_moves.append(src_dir)
         else:
@@ -1642,7 +1642,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 target = words[j + 1] if w in CHDIR_WORDS else w.partition('=')[2]
                 for variant in parameter_variants(target, assigned):
                     expanded = msys_drive(variant)
-                    if os.path.isabs(expanded) and not re.search(r'[$`~{}*?\[\\]', expanded):
+                    if os.path.isabs(expanded) and not re.search(r'[$`~{}*?[\]]', expanded):
                         cmd_moves.append(expanded)
         moved_at.append(not unknown_dir and (chain or known_dir))
         for nested_word in words:
@@ -1708,7 +1708,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 try:
                     found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises) if t not in found]
                 except ScanIncomplete as e:
-                    if type(e) is ScanIncomplete and not e.cwd:
+                    if type(e) in (ScanIncomplete, UnknownProgram) and not e.cwd:
                         e.cwd = list(named)
                     raise
             names = set()   # the names that this word can have as the program: the program word (every name of it, see program_names); a word after it that may be a program too: on a known PATH every word with no directory part and no option (an operand of a wrapper, or any argument: a stated over-approximation), and on a PATH that is not known or none, the words after a wrapper of OPERAND_RUNNERS (`{env,x} audit`); a redirection and its file are no name
@@ -2034,31 +2034,68 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         expanded = os.path.expanduser(os.path.expandvars(word))
         return dict.fromkeys((msys_drive(expanded), expanded, msys_drive(word), word))
 
+    cwd_dirs = list(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
     outputs = {}
     for _label, out in written_files():
         try:
             outputs[os.path.normcase(os.path.normpath(out))] = out
         except (TypeError, ValueError):
             pass
+
+    def output_matches(key):
+        if key in outputs:
+            return [outputs[key]]
+        if expand_globs and any(c in key for c in '*?['):
+            return [out for out_key, out in outputs.items() if fnmatch.fnmatchcase(out_key, key)]
+        return []
+
     for word in words:
         for path in path_forms(word):
             try:
                 key = os.path.normcase(os.path.normpath(path))
             except (TypeError, ValueError):
                 continue
-            if key in outputs:
-                matches = [outputs[key]]
-            elif expand_globs and any(c in key for c in '*?['):
-                matches = [out for out_key, out in outputs.items() if fnmatch.fnmatchcase(out_key, key)]
-            else:
-                continue
-            for out in matches:
+            for out in output_matches(key):
                 if out in recovered:
                     continue
                 recovered.add(out)
                 yield OTHER_PROGRAM, out
                 if len(recovered) >= MAX_COMMAND_PROGRAMS:
                     return
+
+    for word in words:
+        if not word or is_operator(word):
+            continue
+        for path in path_forms(word):
+            if not path or is_operator(path):
+                continue
+            drive_relative = DRIVE_RELATIVE.fullmatch(path) if os.name == 'nt' else None
+            rooted = os.name == 'nt' and not os.path.splitdrive(path)[0] and path[:1] in ('/', '\\')
+            if drive_relative:
+                directories = [d for d in cwd_dirs if os.path.splitdrive(d)[0].lower().endswith(drive_relative.group(1).lower() + ':')]
+                relative = drive_relative.group(2)
+            elif rooted:
+                directories = cwd_dirs
+                relative = path
+            else:
+                if os.path.isabs(path) or path.startswith('-') or ':' in path or not os.path.dirname(path):
+                    continue
+                directories = cwd_dirs
+                relative = path
+            for directory in directories:
+                joined = os.path.join(directory, relative)
+                for base in dict.fromkeys((os.path.normpath(joined), joined)):
+                    try:
+                        key = os.path.normcase(os.path.normpath(base))
+                    except (TypeError, ValueError):
+                        continue
+                    for out in output_matches(key):
+                        if out in recovered:
+                            continue
+                        recovered.add(out)
+                        yield OTHER_PROGRAM, out
+                        if len(recovered) >= MAX_COMMAND_PROGRAMS:
+                            return
 
     for word in words:
         for path in path_forms(word):

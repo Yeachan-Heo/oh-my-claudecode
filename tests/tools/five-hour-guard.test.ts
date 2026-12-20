@@ -3474,10 +3474,56 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
   });
 
+  it('preserves inherited cwd for nested UnknownProgram recovery without settings PATH', () => {
+    const f = fixture('nested-unknown-inherited-cwd');
+    const command = `env -C C:/hooks C:/Git/bash.exe -c 'python.exe -W "ignore:$PKG:DeprecationWarning" ./audit.py'`;
+    writeFileSync(f.settings, JSON.stringify({ env: { PKG: 'message' }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'real_isdir = os.path.isdir',
+      'os.path.isdir = lambda p: ntpath.normcase(ntpath.normpath(p)) == ntpath.normcase(ntpath.normpath("C:/hooks")) or real_isdir(p)',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('recovers a nested cwd candidate after a generic Windows /tmp interruption', () => {
     const f = fixture('generic-nested-cwd-recovery');
     const command = 'echo /tmp; C:/Git/bash.exe -c "cd C:/hooks && C:/Python/python.exe ./audit.py"';
     writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'real_isdir = os.path.isdir',
+      'os.path.isdir = lambda p: ntpath.normcase(ntpath.normpath(p)) == ntpath.normcase(ntpath.normpath("C:/hooks")) or real_isdir(p)',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('recovers a cwd-relative script after an earlier stream refusal through a native-separator wrapper -C directory', () => {
+    const f = fixture('native-separator-wrapper-c-recovery');
+    const command = 'echo 12:30; env -C "$DIR" C:/Python/python.exe ./audit.py';
+    writeFileSync(f.settings, JSON.stringify({ env: { DIR: 'C:\\hooks' }, statusLine: { type: 'command', command } }), 'utf8');
     const result = runPyCode([
       'import ntpath, os, runpy, sys',
       'settings = sys.argv.pop(2)',
@@ -3627,6 +3673,32 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'real_isabs = ntpath.isabs',
       'ntpath.isabs = lambda p: bool(ntpath.splitdrive(str(p))[0]) or str(p).startswith(("/", "\\\\")) or real_isabs(p)',
       'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('prioritizes a configured output resolved through cwd before alternate MSYS absolute spellings exhaust recovery', () => {
+    const f = fixture('msys-cwd-output-cap');
+    const operands = Array.from({ length: 2050 }, (_, i) => `/c/x${i}`).join(' ');
+    const command = `echo 12:30 ${operands} ; cd C:/hooks && C:/Python/python.exe ./audit.py`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'real_isabs = ntpath.isabs',
+      'ntpath.isabs = lambda p: bool(ntpath.splitdrive(str(p))[0]) or str(p).startswith(("/", "\\\\")) or real_isabs(p)',
+      'real_isdir = os.path.isdir',
+      'os.path.isdir = lambda p: ntpath.normcase(ntpath.normpath(p)) == ntpath.normcase(ntpath.normpath("C:/hooks")) or real_isdir(p)',
       'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
       'files = scan()',
       'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
