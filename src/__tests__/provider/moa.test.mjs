@@ -15,7 +15,7 @@ import { makeTmp, fakeKeyFile, writeProfile } from './_helpers.mjs';
 
 const require = createRequire(import.meta.url);
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
-const { describePresets, normalizeMoa, referenceBody, boundReferenceCall } = require('../../../scripts/provider/lib/moa.cjs');
+const { describePresets, normalizeMoa, referenceBody, boundReferenceCall, AdviceCache } = require('../../../scripts/provider/lib/moa.cjs');
 
 const SCRIPT = fileURLToPath(new URL('../../../scripts/provider/provider-proxy.mjs', import.meta.url));
 const CLIENT_CREDENTIAL = 'client-placeholder-credential';
@@ -144,7 +144,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
         requests.push({ method: req.method, url: req.url, headers: req.headers, body: text, json });
         const reply = (status, value, headers = {}) => {
           res.writeHead(status, { 'content-type': 'application/json', ...headers });
-          res.end(JSON.stringify(value));
+          res.end(Buffer.isBuffer(value) ? value : JSON.stringify(value));
         };
         if (req.method === 'GET') {
           if (fake.list === 'fail') return reply(500, { type: 'error' });
@@ -392,6 +392,35 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     const secondBlock = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
     expect(secondBlock).toContain('ref answer 2');
     expect(secondBlock).not.toContain('ref answer 1');
+  });
+
+  it('(29) a gzipped reference reply over 1 MiB is decoded with the proxy body limit and its advice is kept', async () => {
+    const c = await startMoa('m29');
+    const large = 'x'.repeat(1_100_000);
+    c.fake.override = (req, json) => {
+      if (json.model !== 'ref-a') return null;
+      const body = gzipSync(Buffer.from(JSON.stringify({ ...message('ref-a'), content: [{ type: 'text', text: `large ${large}` }] })));
+      return { status: 200, headers: { 'content-encoding': 'gzip' }, body };
+    };
+    const res = await request(c, { body: moaBody('claude-moa-duo', [user('plan X')]) });
+    expect(res.status).toBe(200);
+    const block = c.fake.requests.filter(isAgg)[0].json.messages.at(-1).content.at(-1).text;
+    expect(block).toContain('large xxxx');
+    expect(block.length).toBeGreaterThan(1_000_000);
+    expect(counters(c).moa_degraded).toBe(0);
+  });
+
+  it('(30) AdviceCache refreshes recency on get and evicts only the least-recently-used key past capacity', () => {
+    const cache = new AdviceCache(3);
+    cache.set('a', { count: 1 });
+    cache.set('b', { count: 2 });
+    cache.set('c', { count: 3 });
+    expect(cache.get('a')).toEqual({ count: 1 });
+    cache.set('d', { count: 4 });
+    expect(cache.get('b')).toBeUndefined();
+    expect(cache.get('a')).toEqual({ count: 1 });
+    expect(cache.get('c')).toEqual({ count: 3 });
+    expect(cache.get('d')).toEqual({ count: 4 });
   });
 
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {

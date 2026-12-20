@@ -1023,7 +1023,7 @@ function startServer(opts, auth, clientToken, onReady) {
     if (res.statusCode !== 200) return { model: slot.model, text: null, reason: `status ${res.statusCode}` };
     let text = '';
     try {
-      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), res.headers['content-encoding']) ?? '');
+      const json = JSON.parse(decodeBody(Buffer.concat(read.chunks), res.headers['content-encoding'], opts.maxBufferedBodyBytes) ?? '');
       text = moa.textOf(json.content);
     } catch { /* an unreadable answer is left out below */ }
     return text === '' ? { model: slot.model, text: null, reason: 'no text answer' } : { model: slot.model, text };

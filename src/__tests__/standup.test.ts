@@ -225,6 +225,18 @@ describe('standup skill: room protocol', () => {
     expect(status.stdout).toContain('consensus: true');
   });
 
+  it('serializes concurrent unforced opens under the room lock so one room wins and the rest refuse', async () => {
+    const { repo } = makeWorktreeRepo();
+    const codes = await Promise.all(
+      Array.from({ length: 5 }, (_, i) => standupAsync(repo, ['open', '--agent', `f${i}`, '--goal', `GOAL-${i}`, '--prompt', 'P'])),
+    );
+
+    expect(codes.filter((code) => code === 0)).toHaveLength(1);
+    expect(codes.filter((code) => code === 2)).toHaveLength(4);
+    const doc = readFileSync(roomPath(repo), 'utf8');
+    expect([0, 1, 2, 3, 4].filter((i) => doc.includes(`GOAL-${i}`))).toHaveLength(1);
+  }, 30_000);
+
   it('keeps all eight turns when eight posts run at the same time, and removes the lock', async () => {
     const { repo } = makeWorktreeRepo();
     openRoom(repo);

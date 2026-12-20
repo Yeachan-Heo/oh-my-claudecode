@@ -47,10 +47,10 @@ If the worker is still running, send it a note with the exact fix: which file, w
 Do not add a task to a running team. Start a new team with the numbered lines of the added work once the running team has finished or been shut down.
 
 ### Stop a stuck worker
-Send a note first. If the worker still does not respond, shut the team down with `omc team shutdown <team>` and re-start it with the remaining tasks. Shutdown ends every worker in the team.
+Send a note first. If the worker still does not respond, shut the team down with `omc team shutdown <team> --force` and re-start it with the remaining tasks. Use `--force` only for a stuck or active team: it skips the task-status gate, which otherwise refuses to shut down a team with active tasks. Shutdown ends every worker in the team. Use the normal `omc team shutdown <team>` once every task is completed.
 
 ### Change the brief
-Stop the team, edit `brief.md`, get the user's approval again, then start the affected phase again. Do not edit scope while workers are running.
+Stop the team (`omc team shutdown <team> --force` if a task is still active), edit `brief.md`, get the user's approval again, then start the affected phase again. Do not edit scope while workers are running.
 
 ## Finish
 

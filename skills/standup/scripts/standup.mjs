@@ -496,19 +496,20 @@ async function cmdOpen() {
   if (!goal || !prompt) throw new StandupError("open needs --goal and --prompt");
 
   const file = roomFile();
-  if (await exists(file)) {
-    if (!opts.force) {
-      throw new StandupError(`room exists: ${file} (use --force to rotate it aside)`, 2);
-    }
-    const archived = archivePath(file);
-    await rename(file, archived);
-    console.error(`rotated existing room to ${archived}`);
-  }
   await mkdir(dirname(file), { recursive: true });
-  const ts = nowIso();
-  const fold = (s) => s.replace(/\s+/g, " ").trim();
-  // The opener does not join the room: participants are the agents that post.
-  const doc = `---
+  await withLock(file, async () => {
+    if (await exists(file)) {
+      if (!opts.force) {
+        throw new StandupError(`room exists: ${file} (use --force to rotate it aside)`, 2);
+      }
+      const archived = archivePath(file);
+      await rename(file, archived);
+      console.error(`rotated existing room to ${archived}`);
+    }
+    const ts = nowIso();
+    const fold = (s) => s.replace(/\s+/g, " ").trim();
+    // The opener does not join the room: participants are the agents that post.
+    const doc = `---
 channel: STANDUP
 opened_by: ${agent}
 opened_at: ${ts}
@@ -536,7 +537,8 @@ The room is open. Post under **## Chat** following the protocol above.
 
 ## Chat
 `;
-  await replaceRoom(file, doc);
+    await replaceRoom(file, doc);
+  });
   console.log(`opened ${file} (opened by "${agent}")`);
 }
 
