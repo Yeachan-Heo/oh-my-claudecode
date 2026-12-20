@@ -425,9 +425,21 @@ describe('Smart Skill Matcher', () => {
       expect(matchSkills('run the tests', [{ id: 'auth', triggers: ['authentication'] }])).toEqual([]);
     });
 
+    it('does not count a common word as a fragment of a trigger', () => {
+      expect(fuzzyMatch('fix bug for me', 'form')).toBeLessThan(80);
+      expect(fuzzyMatch('run the tests', 'theme')).toBeLessThan(80);
+      expect(fuzzyMatch('use the api', 'user')).toBeLessThan(80);
+    });
+
+    it('still counts a prefix of a longer trigger as a fragment match', () => {
+      expect(fuzzyMatch('type something', 'typescript')).toBe(80);
+      expect(fuzzyMatch('fix auth bug', 'authentication')).toBe(80);
+      expect(fuzzyMatch('check the config', 'configuration')).toBe(80);
+    });
+
     it('ignores empty and whitespace-only triggers and tags', () => {
       expect(matchSkills('hello world', [{ id: 'empty', triggers: [''] }])).toEqual([]);
-      expect(matchSkills('hello world', [{ id: 'blank', triggers: ['   '] }])).toEqual([]);
+      expect(matchSkills('hello world', [{ id: 'blank', triggers: [' '] }])).toEqual([]);
       expect(matchSkills('hello world', [{ id: 'empty-tag', triggers: ['unrelated'], tags: [''] }])).toEqual([]);
     });
   });
