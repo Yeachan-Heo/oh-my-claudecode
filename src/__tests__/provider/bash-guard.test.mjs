@@ -441,6 +441,9 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(guard.canonicalPath('/Users/u/.claude', { pathApi: win32, lstat: enoent, cwd }), 'a root-relative path takes the current drive').toBe('C:\\Users\\u\\.claude');
     expect(guard.canonicalPath('\\Users\\u\\.claude', { pathApi: win32, lstat: enoent, cwd }), 'a backslash root-relative path takes the current drive').toBe('C:\\Users\\u\\.claude');
     expect(guard.canonicalPath('/Users/u/../.claude', { pathApi: win32, lstat: enoent, cwd }), 'a root-relative path keeps .. after qualification').toBe('C:\\Users\\.claude');
+    const uncCwd = () => '\\\\server\\share\\work';
+    expect(guard.canonicalPath('\\Users\\u\\.claude', { pathApi: win32, lstat: enoent, cwd: uncCwd }), 'a root-relative path takes the complete UNC root').toBe('\\\\server\\share\\Users\\u\\.claude');
+    expect(guard.canonicalPath('/Users/u/.claude', { pathApi: win32, lstat: enoent, cwd: uncCwd }), 'a slash root-relative path takes the complete UNC root').toBe('\\\\server\\share\\Users\\u\\.claude');
     const links = { 'C:\\work\\lnk': 'D:\\real\\dir', 'C:\\work\\rel': '..\\other' };
     const lstat = (p) => ({ isSymbolicLink: () => p in links });
     const readlink = (p) => links[p];
@@ -464,6 +467,20 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     const failing = (code) => () => { throw Object.assign(new Error(code), { code }); };
     for (const code of ['EACCES', 'EIO']) expect(() => guard.canonicalPath('/a/b', { lstat: failing(code) }), code).toThrow(code);
     for (const code of ['ENOENT', 'ENOTDIR']) expect(guard.canonicalPath('/a/b', { lstat: failing(code) }), code).toBe('/a/b');
+  });
+  it('(22e-empty-quote-concatenation) an empty quoted span inside a shell word disappears instead of splitting the command or path', () => {
+    const home = join(tmp.dir, 'home-quotes');
+    const settings = join(home, '.claude', 'settings.json');
+    const source = join(tmp.dir, 'new-settings');
+    const target = join(tmp.dir, 'quotes-target.txt');
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(settings, '{}');
+    writeFileSync(source, '{}');
+    writeFileSync(target, 'x');
+    const sp = (command) => run({ tool_name: 'Bash', tool_input: { command } }, { ...ENV, HOME: home });
+    expect(deniedRun(sp(`c''p ${source} ${settings}`)), 'an empty quote inside the command name keeps cp and its protected target').toBe(true);
+    expect(deniedRun(sp(`cp ${source} ${settings.replace('.claude', ".cla''ude")}`)), 'an empty quote inside the protected path keeps the path').toBe(true);
+    expect(sp(`cp ${source} ${target}`).stdout).toBe('');
   });
   it('(22e-forbidden-lexical) a new file under a symlinked .claude or .omc directory is refused by the lexical components', () => {
     const wt = join(tmp.dir, 'wt-forbidden-lexical');

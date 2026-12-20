@@ -379,6 +379,14 @@ const TEAM_API_INPUT_MESSAGE = `this instruction starts like the worker channel 
 const GLUE = '\x1f'; // the byte the whitespace of a quoted span becomes, so the span stays one word
 const EMPTY_QUOTE = '\x1e'; // an empty quoted argument: kept as a word so argv positions stay aligned
 const keepWord = (span) => (/\s/.test(span) && !/[;&|`(){}<>\n]/.test(span) ? span.replace(/\s/g, GLUE) : span);
+const WORD_DELIMITER = /[\s;&|`(){}<>\n]/;
+const standaloneEmptyQuote = (start, end, whole) => {
+  let left = start - 1;
+  while (left >= 0 && (whole[left] === "'" || whole[left] === '"')) left--;
+  let right = end;
+  while (right < whole.length && (whole[right] === "'" || whole[right] === '"')) right++;
+  return (left < 0 || WORD_DELIMITER.test(whole[left])) && (right >= whole.length || WORD_DELIMITER.test(whole[right]));
+};
 // ---- tmux: a text rule, no reading of shell syntax ----
 // The text the shell hands to the programs (no quotes, no backslashes, no line continuations, ANSI C decoded), in any letter case: when it holds `tmux` (or one of the verbs kill-server, kill-session and
 // kill-window, which a program name that an expansion builds can run) the command is refused unless the whole
@@ -632,8 +640,8 @@ function canonicalPath(path, { pathApi = nodePath, lstat = lstatSync, readlink =
     if (pathApi.sep !== '\\' || !pathApi.isAbsolute(p)) return p;
     const root = pathApi.parse(p).root;
     if (/^[A-Za-z]:/.test(root) || root.startsWith('\\\\') || root.startsWith('//')) return p;
-    const drive = /^[A-Za-z]:/.exec(pathApi.parse(currentDir).root); // a drive-root-relative path resolves against the current drive
-    return drive ? `${drive[0]}${p}` : p;
+    const cwdRoot = pathApi.parse(currentDir).root; // a root-relative path resolves against the complete current root (drive or UNC share)
+    return cwdRoot ? `${cwdRoot}${p}` : p;
   };
   const absolute = pathApi.isAbsolute(path) ? qualify(path) : `${currentDir}/${path}`;
   let current = pathApi.parse(absolute).root; // the platform root is kept: `/`, or `C:\` on Windows
@@ -738,7 +746,7 @@ function sedPathOperands(args) {
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 function bashWritesSupervision(command, config = guardConfig()) {
-  const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q) => (q.length === 2 ? EMPTY_QUOTE : keepWord(q))).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
+  const text = String(command).replace(/"[^"]*"|'[^']*'/g, (q, start, whole) => (q.length === 2 ? (standaloneEmptyQuote(start, start + q.length, whole) ? EMPTY_QUOTE : '') : keepWord(q))).replace(/["'\\]/g, ''); // the same word boundaries as the kill parser above: a quoted write target keeps its name whole (tee '/home/u/.claude/settings local.json')
   const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {
