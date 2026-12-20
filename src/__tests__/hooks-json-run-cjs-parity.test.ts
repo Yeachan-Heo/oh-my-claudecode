@@ -121,6 +121,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'ptv-agent-remember', script: 'post-tool-verifier.mjs', payload: post('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix' }, { content: [{ type: 'text', text: 'Done. <remember>tests live in src</remember>' }], totalTokens: 12000, totalToolUseCount: 4, totalDurationMs: 9000 }) },
   { id: 'pm-read', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
+  { id: 'obs-capture-off', script: 'observation-capture.mjs', payload: post('Bash', { command: 'npm test' }, { exit_code: 0, stdout: 'ok' }) },
+  { id: 'mb-read-src', script: 'memory-bridge-pretool.mjs', payload: pre('Read', { file_path: '$PROJ/src/a.ts' }) },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'il-session-start', script: 'instructions-loaded-journal.mjs', payload: { hook_event_name: 'InstructionsLoaded', file_path: '$PROJ/src/a.ts', load_reason: 'session_start' } },
   { id: 'grep-context-bash', script: 'post-tool-grep-context.mjs', env: { OMC_GREP_CONTEXT: '1' }, payload: post('Bash', { command: 'grep -rn export src' }, { stdout: 'src/a.ts:1:export const a = 1;', stderr: '', interrupted: false, isImage: false }) },

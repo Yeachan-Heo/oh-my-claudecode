@@ -33,6 +33,9 @@ import {
   STAR_REMINDER_MESSAGE,
 } from './lib/star-reminder.mjs';
 import { clearPendingImport, importPointer, readPendingImport } from './lib/session-import-pointer.mjs';
+import { startObserverInBackground } from './lib/observer-launch.mjs';
+import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
+import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
 
 // Detached update-cache refresh: argv flag and the child's overall deadline.
 const REFRESH_UPDATE_CACHE_FLAG = '--refresh-update-cache';
@@ -1096,6 +1099,7 @@ function buildSessionStartAdditionalContext(messages) {
     /\[RALPH LOOP RESTORED\]/,
     /\[PROJECT MEMORY\]/,
     /\[AUTO MEMORY\]/,
+    /\[OBSERVATION INDEX\]/,
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
     /<repo-map>/,
@@ -1795,16 +1799,19 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     const { refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
     refreshRepoMapInBackground(directory, getRuntimeBaseDir(), { stateRoot: omcRoot });
   }
-  const [wiki, summary, autoMemory, tree, repoMap] = await Promise.all([
+  const [wiki, summary, autoMemory, tree, repoMap, observations] = await Promise.all([
     settledStep(runAbsorbedStep('wiki', { data })),
     projectMemoryModules ? projectMemorySummaryMessage(directory, projectMemoryModules) : null,
     autoMemoryMessage(directory),
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
+    observationIndexMessage(omcRoot),
   ]);
   const wikiMessage = wiki && envelopeText ? envelopeText.untrustedEnvelopeAround(wiki, 'file-content') : wiki;
   if (wikiMessage && envelopeText) indivisibleMessages.add(wikiMessage);
-  return { advisories: [wikiMessage, summary, autoMemory, ...(await runs)].filter(Boolean), tree, repoMap };
+  const observationMessage = observations && envelopeText ? envelopeText.untrustedEnvelopeAround(observations, 'file-content') : observations;
+  if (observationMessage && envelopeText) indivisibleMessages.add(observationMessage);
+  return { advisories: [wikiMessage, summary, autoMemory, observationMessage, ...(await runs)].filter(Boolean), tree, repoMap };
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.
@@ -1832,6 +1839,22 @@ async function workspaceTreeBlock(directory, projectMemoryModules) {
   const skipPaths = await hotPathSkipPaths(directory, projectMemoryModules);
   const tree = await runAbsorbedStep('tree', { directory, deadlineMs: WORKSPACE_TREE_BUDGET_MS, skipPaths });
   return tree?.full ? tree : null;
+}
+
+// The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
+async function observationIndexMessage(omcRoot) {
+  if (!observationsOn(process.env)) return null;
+  const db = openEvents(omcRoot, { create: false });
+  if (!db) return null;
+  try {
+    const rows = observationRows(db, INDEX_ROWS);
+    if (rows.length === 0) return null;
+    return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot) });
+  } catch {
+    return null;
+  } finally {
+    closeEvents(db);
+  }
 }
 
 function settledStep(step) {
@@ -1957,6 +1980,8 @@ async function main() {
     await purgeLegacyToolFailureState(omcRoot);
     deferToolFailureCleanupStabilization(omcRoot);
     startAutoMemoryInBackground(directory, sessionId);
+    // The observer takes the queue of the sessions before this one; the current session is still running.
+    startObserverInBackground({ directory, exclude: sessionId ?? '' });
     let messages = [];
     const userMessages = [];
     let pendingRestore = null;

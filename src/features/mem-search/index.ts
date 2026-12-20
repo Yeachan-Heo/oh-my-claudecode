@@ -6,7 +6,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync, type Stats } from 'node:fs';
+import { existsSync, readFileSync, statSync, type Stats } from 'node:fs';
 import {
   getMeta,
   getRow,
@@ -19,6 +19,14 @@ import {
   type Row,
 } from '../../../scripts/lib/fts-store.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import {
+  closeEvents,
+  eventsDbPath,
+  observationRows,
+  openEventsFile,
+  summaryRows,
+  type EventsDb,
+} from '../../../scripts/lib/observation-store.mjs';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { buildCurrentProjectTargets, extractTranscriptTexts } from '../session-history-search/index.js';
 
@@ -105,6 +113,46 @@ registerMemSource({
     .filter((target) => TRANSCRIPT_TARGETS.has(target.sourceType))
     .map((target) => target.filePath),
   read: readTranscript,
+});
+
+// The observer's observations and summaries, read from the events database of the project. Only with OMC_OBSERVATIONS=1; the
+// index can be rebuilt from the database at any time.
+function observationRefs(projectRoot: string): string[] {
+  if (process.env.OMC_OBSERVATIONS !== '1') return [];
+  const file = eventsDbPath(getOmcRoot(projectRoot));
+  return existsSync(file) ? [file] : [];
+}
+
+function withEvents(file: string, read: (db: EventsDb) => MemRow[]): MemRow[] {
+  const db = openEventsFile(file, { create: false });
+  if (!db) return [];
+  try {
+    return read(db);
+  } finally {
+    closeEvents(db);
+  }
+}
+
+registerMemSource({
+  kind: 'observation',
+  list: observationRefs,
+  read: (ref) => withEvents(ref, (db) => observationRows(db).map((row) => ({
+    pos: row.id,
+    text: `${row.type}: ${row.title}\n${row.narrative}\nfiles: ${row.files}\nconcepts: ${row.concepts}`,
+    created: row.ts,
+    session: row.session,
+  }))),
+});
+
+registerMemSource({
+  kind: 'summary',
+  list: observationRefs,
+  read: (ref) => withEvents(ref, (db) => summaryRows(db).map((row) => ({
+    pos: row.id,
+    text: `investigated: ${row.investigated}\nlearned: ${row.learned}\ncompleted: ${row.completed}\nnotes: ${row.notes}`,
+    created: row.ts,
+    session: row.session,
+  }))),
 });
 
 /** The `mem` index of a project, under the project's OMC state root. Null when the FTS engine is unavailable. */
