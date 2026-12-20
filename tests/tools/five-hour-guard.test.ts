@@ -3057,6 +3057,22 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
+    // a name that nothing settled before the expansion stays unread: the session may have a value, so the recovery does not assign one
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const unset = runPyCode([
+      'import os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name = "nt"',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert not guard["log_is_program"]()',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(unset.status, unset.stderr).toBe(0);
   });
 
   it('retains unread records and the Windows interpreter after an unresolved gettext retry', () => {

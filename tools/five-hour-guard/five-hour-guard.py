@@ -1793,8 +1793,8 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     param_candidates = []
     seen_param_keys = set()
     for token in tokens:
-        for m in PARAMETER.finditer(token):   # ${NAME:=word} and ${NAME=word} assign NAME for the words that follow
-            if m.group(3) in (':=', '='):
+        for m in PARAMETER.finditer(token):   # ${NAME:=word} and ${NAME=word} assign a settled NAME for the words that follow
+            if m.group(3) in (':=', '=') and m.group(2) in assigned:
                 try:
                     values = assigned.setdefault(m.group(2), [])
                     own = own_value(m.group(2), m.group(4))
