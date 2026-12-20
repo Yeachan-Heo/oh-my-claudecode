@@ -307,8 +307,11 @@ function escalateIfPending(ctx: FleetContext, key: string): FleetEntry | null {
       });
     });
   } finally {
-    clearEffectChildPidFile(ctx.stateDir, key);
-    releaseFileLockSync(handle);
+    try {
+      clearEffectChildPidFile(ctx.stateDir, key);
+    } finally {
+      releaseFileLockSync(handle);
+    }
   }
 }
 

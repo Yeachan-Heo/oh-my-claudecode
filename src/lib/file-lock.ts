@@ -148,8 +148,12 @@ function hasLiveRelatedProcess(pidFiles: string[] | undefined, incompleteGraceMs
       if (token !== null && hasLiveProcessWithToken(token)) return true;
       const ageMs = Date.now() - statSync(pidFile).mtimeMs;
       if (ageMs < incompleteGraceMs) return true;
-    } catch {
-      // Missing or unreadable related pid file proves nothing.
+    } catch (err: unknown) {
+      if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ENOENT') {
+        continue;
+      }
+      // Non-ENOENT read/stat failure leaves child ownership unknown: retain the lock.
+      return true;
     }
   }
   return false;

@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { ...actual, readdirSync: vi.fn(actual.readdirSync) };
+  return { ...actual, readdirSync: vi.fn(actual.readdirSync), rmSync: vi.fn(actual.rmSync) };
 });
 vi.mock('child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
@@ -416,6 +416,55 @@ describe('defaultGhRunner tracking', () => {
       else process.env.OMC_FLEET_GH_PID_FILE = oldPidFile;
       if (oldDelay === undefined) delete process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS;
       else process.env.OMC_FLEET_GH_DELAY_AFTER_SPAWN_MS = oldDelay;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('releases the effects lock even when cleanup throws, allowing a subsequent rearm', () => {
+    const root = mkdtempSync(join(tmpdir(), 'gh-tracked-fleet-release-retry-'));
+    const stateDir = join(root, 'state');
+    const calls: string[][] = [];
+    const runner: GhRunner = (args) => {
+      calls.push(args);
+      if (args[0] === 'pr' && args[1] === 'view') {
+        return { status: 0, stdout: JSON.stringify({ comments: [] }), stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const baseCtx: FleetContext = {
+      stateDir, gh: runner, settings: { maxRounds: 8 }, now: Date.now(), enabled: true, stateLockTimeoutMs: 100,
+    };
+    for (let round = 1; round <= 7; round++) {
+      recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round, verdict: 'progress' });
+    }
+    const digest = createHash('sha256').update('o/r#12').digest('hex').slice(0, 24);
+    const pidFile = join(stateDir, 'pr-fleet-locks', `${digest}.lock.child`);
+    mkdirSync(join(stateDir, 'pr-fleet-locks'), { recursive: true });
+    writeFileSync(pidFile, JSON.stringify({ pid: 2147483647, start: 'dead', cleanupPending: false }));
+
+    const rmMock = fsModule.rmSync as unknown as ReturnType<typeof vi.fn>;
+    const actualRm = rmMock.getMockImplementation() as (...args: unknown[]) => unknown;
+    let failedOnce = false;
+    rmMock.mockImplementation((...args: unknown[]) => {
+      if (args[0] === pidFile && !failedOnce) {
+        failedOnce = true;
+        throw Object.assign(new Error('resource busy'), { code: 'EBUSY' });
+      }
+      return actualRm(...args);
+    });
+    try {
+      expect(() => recordFleetRound(baseCtx, { repo: 'o/r', pr: 12, round: 8, verdict: 'progress' })).toThrow();
+      rmMock.mockImplementation(actualRm);
+      const rearmCalls: string[][] = [];
+      const rearmRunner: GhRunner = (args) => {
+        rearmCalls.push(args);
+        return { status: 0, stdout: '', stderr: '' };
+      };
+      const rearmed = rearmFleetPr({ ...baseCtx, gh: rearmRunner }, 'o/r', 12);
+      expect(rearmCalls.length).toBeGreaterThan(0);
+      expect(rearmed.rearmPendingAt).toBeNull();
+    } finally {
+      rmMock.mockImplementation(actualRm);
       rmSync(root, { recursive: true, force: true });
     }
   });

@@ -257,6 +257,22 @@ describe('file-lock', () => {
       }
     });
 
+    it('should retain the lock when a related sidecar cannot be inspected', () => {
+      const lockPath = join(testDir, 'test.lock');
+      const childPidFile = join(testDir, 'test.lock.child');
+      const opts = { staleLockMs: 0, incompleteGraceMs: 1000, relatedPidFiles: [childPidFile] };
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() }));
+      mkdirSync(childPidFile);
+      try {
+        expect(acquireFileLockSync(lockPath, opts)).toBeNull();
+      } finally {
+        rmSync(childPidFile, { recursive: true, force: true });
+      }
+      const handle = acquireFileLockSync(lockPath, opts);
+      expect(handle).not.toBeNull();
+      releaseFileLockSync(handle!);
+    });
+
     it.skipIf(process.platform !== 'linux')('should refuse a new lock while a cleanup-pending child is alive, then recover', async () => {
       const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
       try {
