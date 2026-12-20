@@ -177,6 +177,7 @@ describe('Builtin Skills', () => {
         'maintain-formal-verification-skill',
         'maintain-verification-skill',
         'map',
+        'memory-review',
         'minimal-code-discipline',
         'minimal-prose-discipline',
         'models',

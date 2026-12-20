@@ -2,7 +2,7 @@
 
 /**
  * Memory recall hook (OMC_MEMORY_RECALL=on|shadow, default off).
- *   UserPromptSubmit  injects the approved memory that answers a question about the past, framed as untrusted data.
+ *   UserPromptSubmit  injects the approved memory that answers a question about the past, framed as untrusted data when OMC_UNTRUSTED_ENVELOPE is on.
  *   PreCompact        prints the list of items injected in this session, as instructions for the summary.
  *   PostCompact       clears the dedupe state, so the next turn may inject the items again.
  *
