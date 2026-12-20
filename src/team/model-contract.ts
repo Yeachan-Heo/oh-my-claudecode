@@ -487,9 +487,11 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || (descriptor.model !== null && (typeof descriptor.model !== 'string' || descriptor.model.length === 0))
     || typeof descriptor.binary !== 'string' || descriptor.binary.length === 0 || descriptor.binary.includes('\0')
     || !(isAbsolute(descriptor.binary) || win32Path.isAbsolute(descriptor.binary))
-    || isUntrustedBinaryLocation(descriptor.binary)
     || !Array.isArray(descriptor.args) || descriptor.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))) {
     throw new Error('Invalid worker launch descriptor');
+  }
+  if (isUntrustedBinaryLocation(descriptor.binary)) {
+    throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
   getContract(descriptor.provider as CliAgentType);
   const args = descriptor.provider === 'cursor'
