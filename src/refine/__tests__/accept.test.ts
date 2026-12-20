@@ -266,7 +266,7 @@ describe('recording an assessment', () => {
     const broken: Assessment = {
       pairId: 'null-criterion',
       sha256: sha(draft),
-      judges: [{ provider: 'claude', ok: true, criteria: [null as unknown as { id: string; score: number }], blockers: [] }, ok(4)],
+      judges: [{ provider: 'claude', ok: true, criteria: [null as unknown as never], blockers: [] }, ok(4)],
     };
     expect(() => record({ runDir, round: 1, candidatePath: draft, assessment: broken, guardsPassed: true })).toThrow(/not an object/);
   });
