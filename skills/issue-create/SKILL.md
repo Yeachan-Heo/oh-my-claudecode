@@ -44,6 +44,8 @@ Turn a request into a GitHub issue that follows this repository's template. An i
    gh issue create --title "$(cat "$title_file")" --body-file "$body_file" [--label '<label>']
    ```
 
+   The quoted heredoc guards only against expansion. A line that is exactly the delimiter still ends the heredoc early, and the rest would run as shell. If the title or the body has a line equal to its delimiter (`ISSUE_TITLE` or `ISSUE_BODY`), use another delimiter that no line of that text equals (for example `ISSUE_BODY_<random>`) for both the opening and the closing line.
+
 8. **Link.** Give the user the issue URL that `gh` prints. If `gh` fails, report the error and stop. Do not retry the create without the user's agreement.
 
 ## Rules

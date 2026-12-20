@@ -28,9 +28,13 @@ const REQUEST_SCHEMA = 'omc.reviewer_request.v0';
 const PATTERN_SUPPORT = 'common_subset';
 const CODEOWNERS_FILES = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS'];
 const HISTORY_LIMIT = 500;
-// Domain commits per author count up to this cap, so the domain evidence (12 each) stays far below the
-// declared primary contact (800) and the CODEOWNERS match (1000), however many commits an author has.
-const DOMAIN_HISTORY_CAP = 10;
+// Domain commits per author count up to this cap, so the domain evidence (12 each, at most 600) stays below
+// the declared primary contact (800) and the CODEOWNERS match (1000), however many commits an author has.
+const DOMAIN_HISTORY_CAP = 50;
+// Line blame runs for at most this many changed files; the run reports the cap in its diagnostics.
+const LINE_BLAME_FILE_LIMIT = 50;
+// One git call stops after this long, so a very large history cannot hang the plan.
+const GIT_TIMEOUT_MS = 120000;
 const PR_URL_PATTERN = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+$/;
 const LOGIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,38})$/;
 
@@ -93,7 +97,7 @@ function readJsonFile(file, option) {
 }
 
 function git(repoPath, args) {
-  const result = spawnSync('git', ['-C', repoPath, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  const result = spawnSync('git', ['-C', repoPath, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: GIT_TIMEOUT_MS });
   if (result.error || result.status !== 0) {
     throw new ReviewerPlanError(`git ${args[0]} failed on the checkout`);
   }
@@ -219,7 +223,8 @@ function currentBranch(repoPath) {
   return result.status === 0 ? result.stdout.trim() : null;
 }
 
-// The checkout's own user is always skipped, so they are never recommended for their own work.
+// The checkout's git identity is skipped as history evidence (domain, path and blame) only; CODEOWNERS and
+// maintainer routes are not filtered by it.
 function loginForEmail(email, identities, self) {
   const normalized = email.trim().toLowerCase();
   if (normalized === '' || normalized === self) return undefined;
@@ -236,11 +241,12 @@ function historyLogins(repoPath, pathspec, identities, self) {
   return logins;
 }
 
-// Commits by each author that touch any of the domain files, counted once per commit.
-function domainCommitCounts(repoPath, domainFiles, identities, self) {
+// Commits by each author that touch any of the domain files, counted once per commit. Only history up to the
+// merge base counts, so the commits on the pull request branch (its author's included) are not evidence.
+function domainCommitCounts(repoPath, mergeBase, domainFiles, identities, self) {
   const counts = new Map();
   const pathspecs = domainFiles.map((file) => `:(literal)${file}`);
-  const emails = git(repoPath, ['log', '--use-mailmap', `--max-count=${HISTORY_LIMIT}`, '--format=%aE', '--', ...pathspecs]);
+  const emails = git(repoPath, ['log', '--use-mailmap', `--max-count=${HISTORY_LIMIT}`, '--format=%aE', mergeBase, '--', ...pathspecs]);
   for (const email of emails.split('\n')) {
     const login = loginForEmail(email, identities, self);
     if (login !== undefined) counts.set(login, (counts.get(login) ?? 0) + 1);
@@ -261,17 +267,16 @@ function changedBaseRanges(repoPath, baseRef, file) {
   return ranges;
 }
 
-// Lines of the file at the merge base that the branch changes, counted per author.
+// Lines of the file at the merge base that the branch changes, counted per author. One blame call per file.
 function blamedLines(repoPath, blameRev, file, ranges, identities, self) {
   const lines = new Map();
-  for (const [start, end] of ranges) {
-    const porcelain = git(repoPath, ['blame', '--line-porcelain', '-L', `${start},${end}`, blameRev, '--', file]);
-    for (const header of porcelain.split('\n')) {
-      if (!header.startsWith('author-mail ')) continue;
-      const email = header.slice('author-mail '.length).replace(/^</, '').replace(/>$/, '');
-      const login = loginForEmail(email, identities, self);
-      if (login !== undefined) lines.set(login, (lines.get(login) ?? 0) + 1);
-    }
+  const rangeArgs = ranges.flatMap(([start, end]) => ['-L', `${start},${end}`]);
+  const porcelain = git(repoPath, ['blame', '--line-porcelain', ...rangeArgs, blameRev, '--', file]);
+  for (const header of porcelain.split('\n')) {
+    if (!header.startsWith('author-mail ')) continue;
+    const email = header.slice('author-mail '.length).replace(/^</, '').replace(/>$/, '');
+    const login = loginForEmail(email, identities, self);
+    if (login !== undefined) lines.set(login, (lines.get(login) ?? 0) + 1);
   }
   return lines;
 }
@@ -316,11 +321,14 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
   };
 
   // The domain evidence is opt-in with --domain-files; without it the ranking is the path ranking.
-  const blameRev = domainFiles === undefined ? undefined : git(repoPath, ['merge-base', baseRef, 'HEAD']).trim();
-  if (domainFiles !== undefined) {
-    for (const [login, commits] of domainCommitCounts(repoPath, domainFiles, identities, self)) {
+  const mergeBase = domainFiles === undefined ? undefined : git(repoPath, ['merge-base', baseRef, 'HEAD']).trim();
+  const blamed = new Set(mergeBase === undefined ? [] : files.slice(0, LINE_BLAME_FILE_LIMIT));
+  const diagnostics = [...codeowners.diagnostics];
+  if (mergeBase !== undefined) {
+    for (const [login, commits] of domainCommitCounts(repoPath, mergeBase, domainFiles, identities, self)) {
       add(login, 'domain_history', Math.min(commits, DOMAIN_HISTORY_CAP));
     }
+    if (files.length > LINE_BLAME_FILE_LIMIT) diagnostics.push({ code: 'line_blame_truncated', limit: LINE_BLAME_FILE_LIMIT });
   }
 
   for (const file of files) {
@@ -353,10 +361,10 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
       for (const code of codes) add(login, code, 1);
     }
 
-    if (blameRev !== undefined) {
+    if (blamed.has(file)) {
       const ranges = changedBaseRanges(repoPath, baseRef, file);
       if (ranges.length > 0) {
-        for (const [login, lines] of blamedLines(repoPath, blameRev, file, ranges, identities, self)) add(login, 'line_blame', lines);
+        for (const [login, lines] of blamedLines(repoPath, mergeBase, file, ranges, identities, self)) add(login, 'line_blame', lines);
       }
     }
   }
@@ -375,7 +383,7 @@ function recommend({ repoPath, baseRef, excluded, identities, routes, domainFile
     status: candidates.length > 0 ? 'planned' : 'no_candidates',
     codeowners_pattern_support: PATTERN_SUPPORT,
     candidates,
-    diagnostics: codeowners.diagnostics,
+    diagnostics,
   };
 }
 
