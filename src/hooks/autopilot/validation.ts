@@ -125,7 +125,7 @@ export function shouldRetryValidation(directory: string, maxRounds: number = 3, 
   }
 
   const hasRejection = state.validation.verdicts.some(
-    v => v.verdict === 'REJECTED'
+    v => v.verdict !== 'APPROVED'
   );
 
   const canRetry = state.validation.validation_rounds < maxRounds;
@@ -145,7 +145,7 @@ export function getIssuesToFix(directory: string, sessionId?: string): string[] 
   const issues: string[] = [];
 
   for (const verdict of state.validation.verdicts) {
-    if (verdict.verdict === 'REJECTED' && verdict.issues) {
+    if (verdict.verdict !== 'APPROVED' && verdict.issues) {
       issues.push(`[${verdict.type.toUpperCase()}] ${verdict.issues.join(', ')}`);
     }
   }
@@ -338,16 +338,16 @@ export function formatSummary(summary: AutopilotSummary): string {
 
   // Delivered section
   lines.push('│  Delivered:                                          │');
-  lines.push(`│  • ${summary.filesCreated.length} files created${' '.repeat(36 - String(summary.filesCreated.length).length)}│`);
-  lines.push(`│  • ${summary.filesModified.length} files modified${' '.repeat(35 - String(summary.filesModified.length).length)}│`);
-  lines.push(`│  • Tests: ${summary.testsStatus}${' '.repeat(36 - summary.testsStatus.length)}│`);
+  lines.push(`│  • ${summary.filesCreated.length} files created${' '.repeat(Math.max(0, 36 - String(summary.filesCreated.length).length))}│`);
+  lines.push(`│  • ${summary.filesModified.length} files modified${' '.repeat(Math.max(0, 35 - String(summary.filesModified.length).length))}│`);
+  lines.push(`│  • Tests: ${summary.testsStatus}${' '.repeat(Math.max(0, 36 - summary.testsStatus.length))}│`);
   lines.push('│                                                      │');
 
   // Metrics
   lines.push('│  Metrics:                                            │');
   const durationStr = formatDuration(summary.duration);
-  lines.push(`│  • Duration: ${durationStr}${' '.repeat(35 - durationStr.length)}│`);
-  lines.push(`│  • Agents spawned: ${summary.agentsSpawned}${' '.repeat(30 - String(summary.agentsSpawned).length)}│`);
+  lines.push(`│  • Duration: ${durationStr}${' '.repeat(Math.max(0, 35 - durationStr.length))}│`);
+  lines.push(`│  • Agents spawned: ${summary.agentsSpawned}${' '.repeat(Math.max(0, 30 - String(summary.agentsSpawned).length))}│`);
   lines.push(`│  • Phases completed: ${summary.phasesCompleted.length}/5${' '.repeat(27)}│`);
 
   lines.push('╰──────────────────────────────────────────────────────╯');
