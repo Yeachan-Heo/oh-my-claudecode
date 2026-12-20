@@ -554,7 +554,7 @@ export function transitionRalphToUltraQA(
     directory,
     {
       ralph_iterations:
-        ralphState?.iteration ?? autopilotState.execution.ralph_iterations,
+        ralphState?.iteration ?? autopilotState.execution?.ralph_iterations,
       ralph_completed_at: new Date().toISOString(),
     },
     sessionId,
