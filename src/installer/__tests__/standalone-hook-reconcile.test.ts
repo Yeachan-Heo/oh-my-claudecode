@@ -149,6 +149,87 @@ describe('install() standalone hook reconciliation', () => {
     expect(readFileSync(join(testClaudeDir, 'hooks', 'code-simplifier.mjs'), 'utf-8')).toContain('Code Simplifier');
   });
 
+  it('a standalone install blocks a plan-mode turn that ends without a question or a plan', async () => {
+    const { install } = await loadInstaller();
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+
+    const hooks = join(testClaudeDir, 'hooks');
+    const project = join(testHomeDir, 'project');
+    mkdirSync(project, { recursive: true });
+    const env: NodeJS.ProcessEnv = {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !/^(OMC_|DISABLE_OMC|CLAUDE|ANTHROPIC_|CODEX)/i.test(key)),
+      ),
+      CLAUDE_CONFIG_DIR: testClaudeDir,
+      HOME: testHomeDir,
+      OMC_PLAN_TURN_GUARD: '1',
+      OMC_STATE_DIR: join(testHomeDir, 'omc-state'),
+      OMC_JEV_LOG_DIR: join(testHomeDir, 'jev-logs'),
+      OMC_JEV_QUIET: '1',
+    };
+    const runHook = (script: string, input: Record<string, unknown>): string => execFileSync(process.execPath, [join(hooks, script)], {
+      input: JSON.stringify({ cwd: project, session_id: 'standalone-session', permission_mode: 'plan', ...input }),
+      encoding: 'utf8',
+      env,
+    });
+    const prompt = { hook_event_name: 'UserPromptSubmit', prompt_id: 'standalone-turn', prompt: 'add caching to the API' };
+    const stop = { hook_event_name: 'Stop', prompt_id: 'standalone-turn', last_assistant_message: 'Here is the plan for the change.' };
+
+    runHook('keyword-detector.mjs', prompt);
+    const output = JSON.parse(runHook('workflow-drift-guard.mjs', stop)) as { decision?: string };
+    expect(output.decision).toBe('block');
+  }, 20_000);
+
+  it('a standalone install does not block a plan-mode turn after AskUserQuestion', async () => {
+    const { install } = await loadInstaller();
+    expect(install({ force: true, skipClaudeCheck: true }).success).toBe(true);
+
+    const hooks = join(testClaudeDir, 'hooks');
+    const project = join(testHomeDir, 'project');
+    mkdirSync(project, { recursive: true });
+    const env: NodeJS.ProcessEnv = {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(([key]) => !/^(OMC_|DISABLE_OMC|CLAUDE|ANTHROPIC_|CODEX)/i.test(key)),
+      ),
+      CLAUDE_CONFIG_DIR: testClaudeDir,
+      HOME: testHomeDir,
+      OMC_PLAN_TURN_GUARD: '1',
+      OMC_STATE_DIR: join(testHomeDir, 'omc-state'),
+      OMC_JEV_LOG_DIR: join(testHomeDir, 'jev-logs'),
+      OMC_JEV_QUIET: '1',
+    };
+    const runHook = (script: string, input: Record<string, unknown>): string => execFileSync(process.execPath, [join(hooks, script)], {
+      input: JSON.stringify({ cwd: project, session_id: 'standalone-session', permission_mode: 'plan', ...input }),
+      encoding: 'utf8',
+      env,
+    });
+
+    runHook('keyword-detector.mjs', { hook_event_name: 'UserPromptSubmit', prompt_id: 'standalone-turn', prompt: 'add caching to the API' });
+    runHook('pre-tool-use.mjs', { hook_event_name: 'PreToolUse', prompt_id: 'standalone-turn', tool_name: 'AskUserQuestion', tool_input: {} });
+    const output = JSON.parse(runHook('workflow-drift-guard.mjs', {
+      hook_event_name: 'Stop',
+      prompt_id: 'standalone-turn',
+      last_assistant_message: 'Here is the plan for the change.',
+    })) as { decision?: string };
+    expect(output.decision).toBeUndefined();
+
+    const findState = (dir: string): string | undefined => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          const nested = findState(path);
+          if (nested) return nested;
+        } else if (entry.name === 'plan-turn.json') {
+          return path;
+        }
+      }
+      return undefined;
+    };
+    const statePath = findState(join(testHomeDir, 'omc-state'));
+    expect(statePath).toBeDefined();
+    expect(JSON.parse(readFileSync(statePath ?? '', 'utf8'))).toMatchObject({ last_tool: 'AskUserQuestion' });
+  }, 20_000);
+
   it('copies the complete standalone hooks/lib helper set from scripts/lib', async () => {
     const { install } = await loadInstaller();
     const result = install({
