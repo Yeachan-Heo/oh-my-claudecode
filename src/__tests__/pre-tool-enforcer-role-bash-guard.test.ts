@@ -195,6 +195,13 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callTool('mcp__t__ast_grep_replace', { dryRun: false }, SCIENTIST))).toBe('allow');
   });
 
+  it('deny: refuses edit_file for the read-only profile, also as an MCP tool, unless dry_run is true', () => {
+    expect(verdictOf(callTool('edit_file', { input: '[README.md#ABCD]' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__oh-my-claudecode__edit_file', { input: '[README.md#ABCD]' }, EXPLORE))).toBe('deny');
+    expect(verdictOf(callTool('mcp__oh-my-claudecode__edit_file', { input: 'x', dry_run: true }, EXPLORE))).toBe('allow');
+    expect(verdictOf(callTool('edit_file', { input: '[README.md#ABCD]' }, SCIENTIST))).toBe('allow');
+  });
+
   it('deny: refuses binary_edit and binary_script for the read-only profile only', () => {
     expect(verdictOf(callTool('mcp__t__binary_edit', { name: 'add', rename: 'sum' }, EXPLORE))).toBe('deny');
     expect(verdictOf(callTool('mcp__t__binary_script', { code: 'print(1)' }, EXPLORE))).toBe('deny');

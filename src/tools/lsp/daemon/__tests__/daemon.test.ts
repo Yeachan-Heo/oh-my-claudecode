@@ -465,6 +465,27 @@ describe('LSP tools switch', () => {
     errorSpy.mockRestore();
     delete process.env.OMC_LSP_DAEMON;
   });
+
+  it('with the switch on, a daemon call that times out or is cancelled answers with an isError text result, not a throw', async () => {
+    process.env.OMC_LSP_DAEMON = '1';
+    vi.resetModules();
+    vi.doMock('../ensure.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../ensure.js')>()),
+      callLspDaemon: async (tool: string) => {
+        throw new Error(`LSP call ${tool} timed out after 120000 ms`);
+      },
+    }));
+    const lsp = await import('../../../lsp-tools.js');
+    type Handled = { name: string; handler: (args: Record<string, unknown>) => Promise<LspToolResult> };
+    const wrapped = (lsp.lspTools as unknown as Handled[]).find((tool) => tool.name === 'lsp_servers');
+    expect(wrapped).toBeDefined();
+
+    const result = await wrapped!.handler({});
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toEqual([{ type: 'text', text: 'Error in lsp_servers: LSP call lsp_servers timed out after 120000 ms' }]);
+    delete process.env.OMC_LSP_DAEMON;
+  });
 });
 
 describe('LSP daemon bundle', () => {

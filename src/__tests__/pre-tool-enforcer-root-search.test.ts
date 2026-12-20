@@ -167,6 +167,49 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('OMC_ALLOW_ROOT_SEARCH=1 find / -name x && find / -name y'))).toBe('deny');
   });
 
+  it('judges a search after a cd or pushd, and in a wrapper that changes the directory', () => {
+    for (const command of [
+      'cd / && find . -name x',
+      `cd ${homeDir} && rg foo`,
+      'pushd / >/dev/null && ls -R',
+      'env -C / find . -name x',
+      'env --chdir=/ find . -name x',
+      'sudo --chdir / find . -name x',
+      'sudo -D / find . -name x',
+      'sudo -D/ find . -name x',
+    ]) {
+      expect(verdictOf(bash(command)), command).toBe('deny');
+    }
+    for (const command of [`cd ${projectDir}/src && grep -r foo .`, 'cd src && find . -name x', 'env -C src find . -name x']) {
+      expect(verdictOf(bash(command)), command).toBe('allow');
+    }
+  });
+
+  it('reads the recursive forms of grep and ls: -d recurse, --directories=recurse and ls --recursive', () => {
+    for (const command of ['grep -d recurse foo /', 'grep --directories=recurse foo /', 'grep --directories recurse foo /', 'ls --recursive /']) {
+      expect(verdictOf(bash(command)), command).toBe('deny');
+    }
+    expect(verdictOf(bash('grep -d recurse foo', { cwd: homeDir }))).toBe('deny');
+    for (const command of ['grep -d skip foo /', 'grep -d skip foo src', 'ls --recursive src']) {
+      expect(verdictOf(bash(command)), command).toBe('allow');
+    }
+  });
+
+  it('judges the roots that fd and fdfind read from --search-path and --base-directory', () => {
+    for (const command of [
+      'fd --search-path / foo',
+      'fd --search-path=/ foo',
+      'fdfind --search-path / foo',
+      'fd --base-directory=/ foo',
+      'fd --base-directory / foo',
+    ]) {
+      expect(verdictOf(bash(command)), command).toBe('deny');
+    }
+    for (const command of ['fd --search-path src foo', 'fd --base-directory=src foo']) {
+      expect(verdictOf(bash(command)), command).toBe('allow');
+    }
+  });
+
   it('has no effect without the variable and with DISABLE_OMC=1', () => {
     const off = { OMC_ROOT_SEARCH_GUARD: undefined };
     expect(verdictOf(callTool('Grep', { pattern: 'foo', path: '/' }, { env: off }))).toBe('allow');
