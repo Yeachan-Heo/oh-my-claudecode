@@ -621,6 +621,13 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        // Prose that merely mentions a companion file name in a code span or at the end of a sentence is not an import.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\nOMC instructions are in `CLAUDE-omc.md`.\nSee (`CLAUDE-notes.md`).\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        // A bare name that ends at white space is still a companion reference, as the doctor reads it.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\nAlso load CLAUDE-notes.md now\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n');
         rmSync(path.join(configDir, 'CLAUDE.md'));
         // The coordinator receives the normalized configuration directory, not the raw CLAUDE_CONFIG_DIR.
         // POSIX only: a drive-letter path of Windows is kept as written by config-dir.sh.

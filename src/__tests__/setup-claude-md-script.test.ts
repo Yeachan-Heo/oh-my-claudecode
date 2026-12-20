@@ -2302,6 +2302,74 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     expect(readFileSync(skillPath, 'utf-8')).toBe('# User-managed wiki skill\n');
   });
 
+  describe('doctor repair without a doctor root or a registry', () => {
+    function createCacheVersion(fixture: ReturnType<typeof createIssue3743Fixture>, version: string) {
+      const configDir = join(fixture.homeRoot, '.claude');
+      const root = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', version);
+      const canonical = `<!-- OMC:START -->\n<!-- OMC:VERSION:${version} -->\n# Profile cache\n<!-- OMC:END -->\n`;
+      mkdirSync(join(root, 'docs'), { recursive: true });
+      installSetupSurface(root);
+      writeFileSync(join(root, 'docs', 'CLAUDE.md'), canonical);
+      writeFileSync(join(root, 'package.json'), JSON.stringify({ version }));
+      buildCoordinatorFixture(root, canonical, version);
+    }
+
+    function runRepair(fixture: ReturnType<typeof createIssue3743Fixture>, repair: boolean) {
+      const configDir = join(fixture.homeRoot, '.claude');
+      const result = spawnSync('bash', [join(fixture.checkoutRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+        cwd: fixture.projectRoot,
+        env: {
+          ...process.env,
+          HOME: fixture.homeRoot,
+          CLAUDE_CONFIG_DIR: configDir,
+          OMC_SETUP_DOCTOR_REPAIR: repair ? '1' : '',
+          CLAUDE_PLUGIN_ROOT: '',
+          OMC_PLUGIN_ROOT: '',
+        },
+        encoding: 'utf-8',
+        timeout: 10_000,
+      });
+      const claudeMd = join(configDir, 'CLAUDE.md');
+      return { result, installed: existsSync(claudeMd) ? readFileSync(claudeMd, 'utf-8') : '' };
+    }
+
+    it('repairs from a newer complete profile cache version than the script package when no registry exists', () => {
+      const fixture = createIssue3743Fixture();
+      writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '9.9.9' }));
+      createCacheVersion(fixture, '9.9.10');
+
+      const { result, installed } = runRepair(fixture, true);
+
+      expect(result.status).toBe(0);
+      expect(installed).toContain('9.9.10');
+      expect(installed).not.toContain('9.9.9');
+    });
+
+    it('keeps the script package when it is newer than the profile cache during a doctor repair', () => {
+      const fixture = createIssue3743Fixture();
+      writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '9.9.11' }));
+      createCacheVersion(fixture, '9.9.10');
+
+      const { result, installed } = runRepair(fixture, true);
+
+      expect(result.status).toBe(0);
+      expect(installed).toContain('Issue 3743 fixture');
+      expect(installed).not.toContain('Profile cache');
+    });
+
+    it('does not consult the profile cache outside a doctor repair', () => {
+      const fixture = createIssue3743Fixture();
+      writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '9.9.9' }));
+      createCacheVersion(fixture, '9.9.10');
+
+      const { result, installed } = runRepair(fixture, false);
+
+      expect(result.status).toBe(0);
+      expect(installed).toContain('Issue 3743 fixture');
+      expect(installed).not.toContain('Profile cache');
+    });
+  });
+
   it('classifies a symlinked managed-cache doctor root lexically instead of by its target', () => {
     const fixture = createIssue3743Fixture();
     const configDir = join(fixture.homeRoot, '.claude');
