@@ -637,7 +637,7 @@ describe('Stop gate regressions', () => {
       expect(result.mode).toBe('team');
     });
 
-    it('still blocks on fresh team state, async () => {
+    it('still blocks on fresh team state', async () => {
       const sessionId = 'team-fresh';
       writeState(sessionId, 'team-state.json', {
         active: true,
