@@ -489,20 +489,45 @@ function lexShell(text) {
     let depth = 1;
     let j = open + 1;
     const cases = [];
+    const pendingHeredocs = [];
     let commandStart = true;
     let atWordStart = true;
+    const consumeHeredocs = (at) => {
+      let k = at;
+      for (const { delim, stripTabs } of pendingHeredocs) {
+        while (k < end) {
+          const lineEnd = flatLineEnd(k, end);
+          const rawLine = text.slice(k, lineEnd);
+          const line = stripTabs ? rawLine.replace(/^\t+/, '') : rawLine;
+          k = lineEnd < end ? lineEnd + (text[lineEnd] === '\\' ? 2 : 1) : end;
+          if (line === delim) break;
+        }
+      }
+      pendingHeredocs.length = 0;
+      return k;
+    };
     while (j < end) {
       const c = text[j];
       if (c === '\\') {
         if (text[j + 1] === 'n' || text[j + 1] === 'r') {
           commandStart = true;
           atWordStart = true;
-        } else if (text[j + 1] !== '\n' && text[j + 1] !== '\r') atWordStart = false;
+          j = pendingHeredocs.length > 0 ? consumeHeredocs(j + 2) : j + 2;
+          continue;
+        }
+        if (text[j + 1] !== '\n' && text[j + 1] !== '\r') atWordStart = false;
         j += 2;
         continue;
       }
       if (/\s/.test(c)) {
-        if (c === '\n' || c === '\r') commandStart = true;
+        if (c === '\n' || c === '\r') {
+          commandStart = true;
+          if (pendingHeredocs.length > 0) {
+            atWordStart = true;
+            j = consumeHeredocs(j + 1);
+            continue;
+          }
+        }
         atWordStart = true;
         j++;
         continue;
@@ -601,7 +626,11 @@ function lexShell(text) {
       }
       if (c === '<' && text[j + 1] === '<') {
         let k = j + 2;
-        if (text[k] === '-') k++;
+        let stripTabs = false;
+        if (text[k] === '-') {
+          stripTabs = true;
+          k++;
+        }
         while (k < end && (text[k] === ' ' || text[k] === '\t')) k++;
         let delim = '';
         while (k < end) {
@@ -626,17 +655,9 @@ function lexShell(text) {
           }
         }
         if (delim.length > 0) {
-          let lineEnd = flatLineEnd(k, end);
-          k = lineEnd < end ? lineEnd + (text[lineEnd] === '\\' ? 2 : 1) : end;
-          while (k < end) {
-            lineEnd = flatLineEnd(k, end);
-            const line = text.slice(k, lineEnd).replace(/^\t+/, '');
-            k = lineEnd < end ? lineEnd + (text[lineEnd] === '\\' ? 2 : 1) : end;
-            if (line === delim) break;
-          }
+          pendingHeredocs.push({ delim, stripTabs });
           j = k;
-          atWordStart = true;
-          commandStart = true;
+          atWordStart = false;
           continue;
         }
       }
@@ -1128,6 +1149,7 @@ function lexShell(text) {
       }
       const outer = [false];
       const quoted = [false];
+      const serializedSaved = [];
       let p = 0;
       let m = 0;
       return (offset) => {
@@ -1152,13 +1174,15 @@ function lexShell(text) {
             else if (what === 5) {
               if (quoted.length > 1) quoted.pop();
             } else if (what === 6) {
+              if (kind === 'password') serializedSaved.push([outer[outer.length - 1], quoted[quoted.length - 1]]);
+            } else if (what === 7) {
               if (kind === 'password') {
-                outer.push(false);
-                quoted.push(false);
+                const saved = serializedSaved.pop();
+                if (saved !== undefined) {
+                  outer[outer.length - 1] = saved[0];
+                  quoted[quoted.length - 1] = saved[1];
+                }
               }
-            } else if (kind === 'password') {
-              if (outer.length > 1) outer.pop();
-              if (quoted.length > 1) quoted.pop();
             }
             m += 2;
           } else {

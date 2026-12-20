@@ -232,6 +232,11 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     [`bash -c "curl \\$(printf $'https://example.com/\\'(') -U user:${SECRET}"`, `bash -c "curl \\$(printf $'https://example.com/\\'(') -U user:***"`],
     // an escaped space keeps `#` inside the assignment word rather than starting a comment
     [`bash -c 'curl $(x=\\ #; printf https://example.com) -U user:${SECRET}'`, `bash -c 'curl $(x=\\ #; printf https://example.com) -U user:***'`],
+    // multiple heredoc delimiters are queued and their bodies skipped in order
+    [`bash -c $'curl $(cat <<A <<B\\none\\nA\\nhttps://example.com/(\\nB\\n) -U user:${SECRET}'`, `bash -c $'curl $(cat <<A <<B\\none\\nA\\nhttps://example.com/(\\nB\\n) -U user:***'`],
+    // leading tabs end a heredoc only for <<-
+    [`bash -c 'curl $(cat <<EOF\n\tEOF\n(\nEOF\n) -U user:${SECRET}'`, `bash -c 'curl $(cat <<EOF\n\tEOF\n(\nEOF\n) -U user:***'`],
+    [`bash -c 'curl $(cat <<-EOF\n\t(\n\tEOF\n) -U user:${SECRET}'`, `bash -c 'curl $(cat <<-EOF\n\t(\n\tEOF\n) -U user:***'`],
     [`{"command":"bash -c 'echo $(curl x);curl -U user:${SECRET}'"}`, `{"command":"bash -c 'echo $(curl x);curl -U user:***"}`],
     // a line continuation between the login tool and its subcommand keeps them adjacent shell words
     [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],
@@ -287,7 +292,7 @@ describe('maskJevState: the decisions of the table, one by one', () => {
   });
 
   it('hides the password of an array written out as text, and of the arguments of a command inside a quoted string', () => {
-    for (const input of [`["mysql","-p","${SECRET}","db"]`, `["curl","-u","user:${SECRET}"]`, `["mysql", "-p${SECRET}"]`, `'bash' '-c' 'mysql -u r -p${SECRET}'`, `sh -c 'sh -c "docker login -p ${SECRET}"'`, `["docker","login","-p","${SECRET}","x"]`, `["docker", "login", "-p", "${SECRET}"]`, `["helm","registry","login","-p","${SECRET}"]`]) {
+    for (const input of [`["mysql","-p","${SECRET}","db"]`, `["curl","-u","user:${SECRET}"]`, `["mysql", "-p${SECRET}"]`, `'bash' '-c' 'mysql -u r -p${SECRET}'`, `sh -c 'sh -c "docker login -p ${SECRET}"'`, `["docker","login","-p","${SECRET}","x"]`, `["docker", "login", "-p", "${SECRET}"]`, `["helm","registry","login","-p","${SECRET}"]`, `{"program":"sshpass","args":["-p","${SECRET}","ssh","host","docker","login"]}`]) {
       expect(asText(input), input).not.toContain(SECRET);
     }
   });
