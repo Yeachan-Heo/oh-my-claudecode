@@ -182,6 +182,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EMBED_KEY_ENV",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_MODEL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_EMBED_URL",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
@@ -446,6 +458,38 @@
       "class": "internal"
     },
     {
+      "name": "OMC_MEMORY_INDEX",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_MMR",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_SCOPE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_IMPORTED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_INFERRED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_STATED",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_TOOL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY_WEIGHT_UNKNOWN",
+      "class": "public"
+    },
+    {
       "name": "OMC_MIGRATE_LEGACY_STATE",
       "class": "public"
     },
@@ -484,6 +528,10 @@
     {
       "name": "OMC_NOTIFY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_NOTIFY_LAST_REPLY",
+      "class": "public"
     },
     {
       "name": "OMC_NOTIFY_PROFILE",
@@ -990,11 +1038,19 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_SQLITE_NO_FTS5",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_TERMINAL_CLEANUP_REPLACEMENTS_BASE64",
       "class": "internal"
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
     },
     {
@@ -1020,6 +1076,14 @@
     {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WIKI_GRAPH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_WIKI_HISTORY",
+      "class": "public"
     },
     {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",
