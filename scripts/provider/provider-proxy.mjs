@@ -1455,7 +1455,7 @@ function startServer(opts, auth, clientToken, onReady) {
     if (rewritten === null) return null;
     let translated = null;
     try {
-      translated = wireRoute(fallbackRoute.models, req.method, ctx.target.split('?')[0], rewritten, toolIdsFor(req.headers));
+      translated = wireRoute({}, req.method, ctx.target.split('?')[0], rewritten, toolIdsFor(req.headers));
     } catch (error) {
       if (!(error instanceof wire.WireError)) throw error;
       return null;
@@ -1931,7 +1931,7 @@ const translationOf = (opts) => {
 // both profiles keep their defaults, so a server that predates this field matches them. Only the digest reaches the health document.
 const valuesOf = (opts) => {
   if (!opts.profile) return '';
-  const profiles = [opts.profile, opts.fallbackProfile ?? null];
+  const profiles = [opts.profile, null];
   const plain = (profile) => Object.keys(profile.extraHeaders).length === 0 && Object.keys(profile.extraBody).length === 0
     && profile.sessionAffinityHeader === null && !isKeyless(profile);
   if (profiles.every((profile) => profile === null || plain(profile))) return '';
