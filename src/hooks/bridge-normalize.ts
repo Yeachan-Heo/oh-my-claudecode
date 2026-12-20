@@ -172,6 +172,7 @@ export function normalizeHookInput(raw: unknown, hookType?: string): HookInput {
         rawObj.directory as string | undefined,
       );
     }
+    const hookEventName = rawObj.hookEventName as string | undefined;
     return {
       sessionId: rawObj.sessionId as string | undefined,
       toolName: rawObj.toolName as string | undefined,
@@ -181,7 +182,7 @@ export function normalizeHookInput(raw: unknown, hookType?: string): HookInput {
       prompt: rawObj.prompt as string | undefined,
       message: rawObj.message as HookInput['message'],
       parts: rawObj.parts as HookInput['parts'],
-      hookEventName: rawObj.hookEventName as string | undefined,
+      ...(hookEventName !== undefined ? { hookEventName } : {}),
       ...passthrough,
     } as HookInput;
   }
@@ -205,6 +206,7 @@ export function normalizeHookInput(raw: unknown, hookType?: string): HookInput {
     );
   }
 
+  const hookEventName = input.hook_event_name ?? input.hookEventName;
   return {
     sessionId: input.session_id ?? input.sessionId,
     toolName: input.tool_name ?? input.toolName,
@@ -215,7 +217,7 @@ export function normalizeHookInput(raw: unknown, hookType?: string): HookInput {
     prompt: input.prompt,
     message: input.message,
     parts: input.parts,
-    hookEventName: input.hook_event_name ?? input.hookEventName,
+    ...(hookEventName !== undefined ? { hookEventName } : {}),
     // Pass through extra fields with sensitivity filtering
     ...extraFields,
   } as HookInput;
