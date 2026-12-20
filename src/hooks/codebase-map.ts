@@ -7,7 +7,7 @@
  * Issue #804 - Startup codebase map injection hook
  */
 
-import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, lstatSync, readFileSync } from 'node:fs';
 import { join, extname } from 'node:path';
 
 export interface CodebaseMapOptions {
@@ -131,16 +131,21 @@ export function buildTree(
     return [];
   }
 
-  // Sort: dirs first, then files — both alphabetically
-  const withMeta = entries.map((name) => {
+  // Sort: dirs first, then files — both alphabetically.
+  // Symlinks are skipped: following them can list files outside the project,
+  // loop back into the tree, or count dangling targets.
+  const withMeta: { name: string; isDir: boolean }[] = [];
+  for (const name of entries) {
     let isDir = false;
     try {
-      isDir = statSync(join(dir, name)).isDirectory();
+      const stat = lstatSync(join(dir, name));
+      if (stat.isSymbolicLink()) continue;
+      isDir = stat.isDirectory();
     } catch {
       // ignore stat errors
     }
-    return { name, isDir };
-  });
+    withMeta.push({ name, isDir });
+  }
 
   withMeta.sort((a, b) => {
     if (a.isDir && !b.isDir) return -1;
