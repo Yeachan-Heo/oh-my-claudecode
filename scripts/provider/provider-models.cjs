@@ -11,7 +11,7 @@
 //   provider-models.cjs detect [--json]
 
 const { createHash } = require('node:crypto');
-const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { mkdirSync, readFileSync, renameSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { isKeyless, loadProfile, ProfileError, stateDirOf } = require('./lib/profile.cjs');
 const { readKey } = require('./lib/settings.cjs');
@@ -82,6 +82,21 @@ async function kiroListPage(region, key, body) {
   }
 }
 
+// A cached roster is used for a day; a missing, damaged or empty file is fetched again.
+const KIRO_ROSTER_TTL_MS = 24 * 60 * 60 * 1000;
+const KIRO_ROSTER_MAX_PAGES = 50;
+
+function cachedKiroRoster(file) {
+  try {
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    const age = Date.now() - Date.parse(doc.fetchedAt);
+    if (Array.isArray(doc.models) && doc.models.length > 0 && age >= 0 && age < KIRO_ROSTER_TTL_MS) return doc.models;
+  } catch {
+    // Not a readable roster: the caller fetches it again.
+  }
+  return null;
+}
+
 // The Kiro roster of a key in the profile's region: model ids from every page, cached per key and region.
 async function discoverKiro(profile, env, key) {
   const match = KIRO_RUNTIME.exec(profile.baseUrl);
@@ -90,11 +105,15 @@ async function discoverKiro(profile, env, key) {
   const scope = createHash('sha256').update(`${key}\u0000${region}`).digest('hex').slice(0, 32);
   const dir = join(stateDirOf(profile, env), 'kiro-models');
   const file = join(dir, `${scope}.json`);
-  if (existsSync(file)) return JSON.parse(readFileSync(file, 'utf8')).models;
+  const cached = cachedKiroRoster(file);
+  if (cached) return cached;
   const ids = [];
   const seen = new Set();
   let nextToken;
+  let pages = 0;
   do {
+    pages += 1;
+    if (pages > KIRO_ROSTER_MAX_PAGES) throw new Error(`Kiro ListAvailableModels paged more than ${KIRO_ROSTER_MAX_PAGES} times`);
     const page = await kiroListPage(region, key, { origin: kiro.KIRO_ORIGIN, ...(nextToken ? { nextToken } : {}) });
     for (const raw of Array.isArray(page.models) ? page.models : []) {
       if (raw && typeof raw.modelId === 'string' && raw.modelId !== '' && !ids.includes(raw.modelId)) ids.push(raw.modelId);
@@ -104,7 +123,10 @@ async function discoverKiro(profile, env, key) {
   } while (nextToken);
   if (ids.length === 0) throw new Error('Kiro ListAvailableModels answered no models');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  writeFileSync(file, `${JSON.stringify({ models: ids })}\n`, { mode: 0o600 });
+  // Written under a temporary name and renamed, so a killed write never leaves a truncated roster.
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify({ fetchedAt: new Date().toISOString(), models: ids })}\n`, { mode: 0o600 });
+  renameSync(tmp, file);
   return ids;
 }
 

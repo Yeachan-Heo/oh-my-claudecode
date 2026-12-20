@@ -816,8 +816,8 @@ function translatorFor(route) {
 }
 
 // A Kiro 200 answer read to its first frame: its failure (null when the answer is fine) and the response to answer with.
-async function kiroAnswer(real) {
-  const peeked = await kiroWire.peekException(real);
+async function kiroAnswer(real, timeoutMs) {
+  const peeked = await kiroWire.peekException(real, timeoutMs);
   if (peeked.error) return { failure: peeked.error, upstreamRes: kiroFailureResponse(real, peeked.error) };
   return { failure: null, upstreamRes: peeked.relay };
 }
@@ -871,7 +871,9 @@ async function answerTranslated(res, upstreamRes, route, opts, secrets) {
     sendJson(res, 200, wire.toAnthropicResponse(route.wireApi, JSON.parse(text), route.model, route.ids));
   } catch (error) {
     const message = error instanceof wire.WireError ? error.message : 'upstream answer could not be translated';
-    sendJson(res, 502, wireErrorBody(502, message));
+    // A Kiro failure inside the answer keeps the status it had (a context overflow stays a 400, not a retryable 502).
+    const status = route.wireApi === 'kiro' && error instanceof wire.WireError ? error.status : 502;
+    sendJson(res, status, wireErrorBody(status, message));
   }
 }
 
@@ -1240,7 +1242,7 @@ function startServer(opts, auth, clientToken, onReady) {
         if (result.res) {
           const real = result.res;
           // A Kiro answer can carry its failure in its first frame, behind a 200: that failure is answered with its own status.
-          const kiroCheck = route && route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real) : null;
+          const kiroCheck = route && route.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real, opts.responseHeaderTimeoutMs) : null;
           const failure = kiroCheck ? kiroCheck.failure : null;
           if (failure && !retryableStatus(failure.status)) {
             status = failure.status;
@@ -1347,7 +1349,7 @@ function startServer(opts, auth, clientToken, onReady) {
       return { kind: 'infra', status: timedOut ? 504 : 502, held: null, timedOut };
     }
     const real = result.res;
-    const kiroCheck = xlate && xlate.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real) : null;
+    const kiroCheck = xlate && xlate.wireApi === 'kiro' && real.statusCode < 300 ? await kiroAnswer(real, options.responseHeaderTimeoutMs) : null;
     const failure = kiroCheck ? kiroCheck.failure : null;
     const upstreamRes = kiroCheck ? kiroCheck.upstreamRes : real;
     const code = upstreamRes.statusCode;

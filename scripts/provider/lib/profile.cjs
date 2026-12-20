@@ -605,19 +605,27 @@ function catalogTier(entry, model) {
 }
 
 // The first use of a catalog host pins it; a later different host stops the start until `accept` pins the new one.
-function enforcePin(pin, chosen) {
-  const pins = readPins(pin.stateDir);
+// The pins are read again just before a first-use write, so a pin another process wrote meanwhile is kept; a failed write is
+// a warning, because the check itself passed.
+function enforcePin(pin, chosen, warn) {
+  let pins = readPins(pin.stateDir);
   if (pins[pin.id] === undefined) {
-    writePins(pin.stateDir, { ...pins, [pin.id]: pin.host });
-    return;
+    pins = readPins(pin.stateDir);
+    if (pins[pin.id] === undefined) {
+      try {
+        writePins(pin.stateDir, { ...pins, [pin.id]: pin.host });
+      } catch (error) {
+        warn(`provider profile "${chosen}": the catalog host of "${pin.id}" was not pinned: ${error.message}`);
+      }
+      return;
+    }
   }
   if (pins[pin.id] !== pin.host) {
     throw new ProfileError('bad_field', `provider profile "${chosen}" field baseUrl: the catalog host of "${pin.id}" is not the pinned one; check the catalog, then run provider-catalog.cjs accept ${pin.id}`);
   }
 }
 
-// `pins: false` reads a profile without writing or checking the catalog host pins (the catalog command uses it to accept a host).
-function loadProfile(env = process.env, { name, file, onWarning, pins = true } = {}) {
+function loadProfile(env = process.env, { name, file, onWarning } = {}) {
   const warn = onWarning ?? ((text) => process.stderr.write(`${text}\n`));
   const path = file ?? profilesFilePath(env);
   const doc = readDocument(path);
@@ -667,7 +675,7 @@ function loadProfile(env = process.env, { name, file, onWarning, pins = true } =
     const other = accountsOf(profile).find((entry) => entry.type !== 'oauth-token');
     if (other) throw new ProfileError('bad_field', `provider profile field profiles.${chosen}.accountPool.transport: the process transport takes oauth-token accounts only; account ${other.id} is ${other.type}`);
   }
-  if (pin && pins) enforcePin(pin, chosen);
+  if (pin) enforcePin(pin, chosen, warn);
   profile.name = chosen;
   profile.file = path;
   profile.stateDir = profile.stateDir ? resolve(expandHome(profile.stateDir)) : null;
