@@ -1960,7 +1960,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         candidates = []
         for resolved in resolved_candidates:
             candidates.append(resolved)
-            if os.path.dirname(resolved):
+            if not os.path.isabs(msys_drive(resolved)):
                 for directory in cwd_dirs:
                     candidates.append(os.path.join(directory, resolved))
         basename_match = False
@@ -1978,32 +1978,35 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 except (TypeError, ValueError):
                     pass
             if '/' in candidate or '\\' in candidate:
+                identity_paths = list(dict.fromkeys((candidate, candidate.replace('\\', '/'))))
                 if any(c in candidate for c in '*?['):
-                    try:
-                        for expanded in itertools.islice(glob.iglob(candidate), MAX_COMMAND_PROGRAMS + 1):
-                            for probe in dict.fromkeys((expanded, expanded.replace('\\', '/'))):
-                                for path in output_paths:
-                                    try:
-                                        if same_file(probe, path):
-                                            return 0
-                                    except (OSError, ValueError):
-                                        pass
-                    except (OSError, ValueError):
-                        pass
-                else:
-                    for path in output_paths:
+                    for pattern in identity_paths:
                         try:
-                            if same_file(candidate, path):
-                                return 0
+                            for expanded in itertools.islice(glob.iglob(pattern), MAX_COMMAND_PROGRAMS + 1):
+                                for probe in dict.fromkeys((expanded, expanded.replace('\\', '/'))):
+                                    for path in output_paths:
+                                        try:
+                                            if same_file(probe, path):
+                                                return 0
+                                        except (OSError, ValueError):
+                                            pass
                         except (OSError, ValueError):
                             pass
+                else:
+                    for probe in identity_paths:
+                        for path in output_paths:
+                            try:
+                                if same_file(probe, path):
+                                    return 0
+                            except (OSError, ValueError):
+                                pass
         return 1 if basename_match else 2
 
     def is_output_candidate(token):
         return output_candidate_rank(token) < 2
 
-    def limited_indices(seq, limit):
-        """Indices of seq within limit, keeping definite output candidates ahead of basename guesses and ordinary tokens."""
+    def limited_indices(seq, limit, nested=None):
+        """Indices of seq within limit, keeping definite output candidates, nested commands, and basename guesses ahead of ordinary tokens."""
         if limit <= 0:
             return []
         if len(seq) <= limit:
@@ -2012,11 +2015,19 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
 
         def rank_of(i):
             if i not in ranks:
-                ranks[i] = output_candidate_rank(seq[i])
+                base = output_candidate_rank(seq[i])
+                if base == 0:
+                    ranks[i] = 0
+                elif nested is not None and nested(seq[i]):
+                    ranks[i] = 1
+                elif base == 1:
+                    ranks[i] = 2
+                else:
+                    ranks[i] = 3
             return ranks[i]
 
         picked = set()
-        for desired in (0, 1):
+        for desired in range(4):
             for i in range(len(seq)):
                 if len(picked) >= limit:
                     break
@@ -2042,7 +2053,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         kept = [token for token in found or [] if token not in excluded and token.strip('\'"') not in excluded]
         is_nested = lambda token: depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token)
         outer_budget = budget - 256 if depth < 2 and budget > 256 and any(is_nested(token) for token in kept) else budget
-        selected = limited_indices(kept, outer_budget)
+        selected = limited_indices(kept, outer_budget, is_nested)
         words = []
         expanded = set()
         while True:
@@ -2056,7 +2067,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                     continue
                 words.extend(collect(token, depth + 1, room))
             # Reclaim the slots the nested commands left unused, and read any nested command the reclaimed prefix added.
-            selected = limited_indices(kept, min(len(kept), budget - len(words)))
+            selected = limited_indices(kept, min(len(kept), budget - len(words)), is_nested)
             if all(index in expanded or not is_nested(kept[index]) for index in selected):
                 return [kept[index] for index in selected] + words
 
@@ -2361,8 +2372,9 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             return matches
         if existing_outputs and path and os.path.isabs(path) and not any(c in path for c in '*?['):
             try:
-                if os.path.exists(path):
-                    return [out for out in existing_outputs if same_file(path, out)]
+                probes = list(dict.fromkeys((path, path.replace('\\', '/'))))
+                if any(os.path.exists(probe) for probe in probes):
+                    return [out for out in existing_outputs if any(same_file(probe, out) for probe in probes)]
             except (OSError, ValueError):
                 pass
         return []
