@@ -36,8 +36,12 @@ export function cpSlice(text: string, count: number): string {
   return Array.from(text).slice(0, count).join('');
 }
 
+// The envelope tags of the recall hook and of the host. A stored text that contains one would end the envelope early.
+const ENVELOPE_TAG = /<(\/?)(recalled-memory|system-reminder)/gi;
+
+/** One line of text, with the envelope tags spelled out so that no stored text can close the envelope. */
 function oneLine(text: string): string {
-  return text.replace(/\s+/g, ' ').trim();
+  return text.replace(/\s+/g, ' ').replace(ENVELOPE_TAG, '&lt;$1$2').trim();
 }
 
 function bytesOf(text: string): number {
@@ -50,7 +54,7 @@ export function recalledBlock(items: MemoryItem[]): string {
   const close = '</recalled-memory>';
   const kept: string[] = [];
   for (const item of items.slice(0, RECALLED_ITEMS)) {
-    const line = cpSlice(`- ${item.id}: ${oneLine(item.text)}`, ITEM_CHARS);
+    const line = cpSlice(`- ${oneLine(item.id)}: ${oneLine(item.text)}`, ITEM_CHARS);
     if (bytesOf([open, ...kept, line, close].join('\n')) > RECALLED_BYTES) break;
     kept.push(line);
   }
@@ -62,7 +66,7 @@ export function recalledBlock(items: MemoryItem[]): string {
 export function pointerBlock(items: PointerItem[]): string {
   let text = 'Pamięć może zawierać:';
   for (const item of items) {
-    const next = `${text} [${item.id}] ${cpSlice(oneLine(item.title), 80)};`;
+    const next = `${text} [${oneLine(item.id)}] ${cpSlice(oneLine(item.title), 80)};`;
     if (bytesOf(next) > POINTER_BYTES) break;
     text = next;
   }
@@ -83,7 +87,7 @@ export function changesBlock(changes: ChangeItem[]): string {
     const header = 'No longer in memory (deleted, invalidated, or expired):';
     const kept: string[] = [];
     for (const change of removed) {
-      const line = `- ${change.id}`;
+      const line = `- ${oneLine(change.id)}`;
       if (!fits([...out, header, ...kept, line])) break;
       kept.push(line);
     }
@@ -91,7 +95,7 @@ export function changesBlock(changes: ChangeItem[]): string {
   }
   for (const change of updated) {
     const block = [
-      `- Updated: ${change.id}`,
+      `- Updated: ${oneLine(change.id)}`,
       `  Recalled as: ${cpSlice(oneLine(change.before ?? ''), 220)}`,
       `  Now: ${cpSlice(oneLine(change.after ?? ''), 220)}`,
     ];
@@ -107,7 +111,7 @@ export function precompactBlock(items: Array<{ id: string; preview: string }>): 
   const header = 'Memory recalled earlier in this session. Keep these items in the summary:';
   const lines: string[] = [];
   for (const item of items) {
-    const line = cpSlice(`- ${item.id}: ${oneLine(item.preview)}`, ITEM_CHARS);
+    const line = cpSlice(`- ${oneLine(item.id)}: ${oneLine(item.preview)}`, ITEM_CHARS);
     if ([header, ...lines, line].join('\n').length > PRECOMPACT_CHARS) break;
     lines.push(line);
   }

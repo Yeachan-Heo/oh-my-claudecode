@@ -105,7 +105,7 @@ export async function memoryInboxAcceptCommand(
       return 1;
     }
     try {
-      await acceptInto(root, kind, row);
+      await acceptInto(root, kind, row, logger);
     } catch (error) {
       logger.error(`Error accepting ${id}: ${error instanceof Error ? error.message : String(error)}`);
       return 1;
@@ -116,8 +116,8 @@ export async function memoryInboxAcceptCommand(
   });
 }
 
-async function acceptInto(root: string, kind: InboxKind, row: InboxRow): Promise<void> {
-  if (kind === 'wiki') return acceptWiki(root, row);
+async function acceptInto(root: string, kind: InboxKind, row: InboxRow, logger: LoggerLike): Promise<void> {
+  if (kind === 'wiki') return acceptWiki(root, row, logger);
   if (kind === 'directive') return acceptDirective(root, row);
   return acceptNote(root, row);
 }
@@ -160,10 +160,15 @@ async function acceptDirective(root: string, row: InboxRow): Promise<void> {
   });
 }
 
-async function acceptWiki(root: string, row: InboxRow): Promise<void> {
+async function acceptWiki(root: string, row: InboxRow, logger: LoggerLike): Promise<void> {
   const title = row.text.slice(0, WIKI_TITLE_CHARS);
   const tags = [WIKI_TAG];
   const decision = await judgeMemoryWrite(root, { kind: 'wiki', title, text: row.text, tags, category: 'reference' });
   const result = ingestKnowledge(root, { title, content: row.text, tags, category: 'reference', sources: [row.session] });
-  await settleWikiWrite(root, result.created[0] ?? result.updated[0], decision);
+  // The page is written at this point. A failure to save its guard flag must not keep the row: a retry would append the text again.
+  try {
+    await settleWikiWrite(root, result.created[0] ?? result.updated[0], decision);
+  } catch (error) {
+    logger.error(`Warning: the page for ${row.id} was written, but its memory guard flag was not saved: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
