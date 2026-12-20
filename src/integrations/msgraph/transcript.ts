@@ -42,7 +42,15 @@ export interface TranscriptDeps {
   env: NodeJS.ProcessEnv;
   /** Emits the event with the notification id, and resolves to false when the event is not delivered. */
   emit: (eventId: string, event: TranscriptEvent) => Promise<boolean>;
+  /** The wait before each retry of a failed job, one entry per retry. Defaults to TRANSCRIPT_RETRY_DELAYS_MS. */
+  retryDelaysMs?: readonly number[];
 }
+
+/**
+ * The waits before the retries of a failed job: four attempts in all, the last one ten minutes after the third, so a
+ * Graph outage or a refused event of a few minutes does not lose the transcript.
+ */
+export const TRANSCRIPT_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000, 600_000];
 
 /** Notification ids whose job runs in this process. A repeat of one of them is skipped, not run again. */
 const inFlight = new Set<string>();
@@ -59,7 +67,10 @@ export function parseTranscriptResource(resource: string): TranscriptResource | 
   return { meetingId, transcriptId };
 }
 
-/** Runs the job of one transcript notification and reports how it ended. A failure is recorded in jobs.json. */
+/**
+ * Runs the job of one transcript notification and reports how it ended. A failure is recorded in jobs.json and retried
+ * after the waits in TRANSCRIPT_RETRY_DELAYS_MS; the outcome is 'failed' only when the last attempt fails.
+ */
 export async function handleTranscriptNotification(
   notification: { id: string; resource: string },
   deps: TranscriptDeps,
@@ -70,9 +81,18 @@ export async function handleTranscriptNotification(
   if (inFlight.has(notification.id) || previous?.state === 'delivered') return 'skipped';
   inFlight.add(notification.id);
   try {
-    return await runJob(notification.id, resource, deps);
+    return await runWithRetries(notification.id, resource, deps);
   } finally {
     inFlight.delete(notification.id);
+  }
+}
+
+async function runWithRetries(id: string, resource: TranscriptResource, deps: TranscriptDeps): Promise<JobOutcome> {
+  const delays = deps.retryDelaysMs ?? TRANSCRIPT_RETRY_DELAYS_MS;
+  for (let retry = 0; ; retry += 1) {
+    const outcome = await runJob(id, resource, deps);
+    if (outcome !== 'failed' || retry >= delays.length) return outcome;
+    await new Promise<void>((resolve) => setTimeout(resolve, delays[retry]));
   }
 }
 
