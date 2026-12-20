@@ -231,7 +231,7 @@ class BashLexer {
         // A delimiter whose $'...' escapes do not decode is refused: bash may read another word, so the body cannot be found. So is a
         // delimiter with a backslash-newline: bash joins it into the word, and whether the joined word counts as quoted (so whether the
         // body is expanded) is not decided here.
-        const delimiter = heredocDelimiter(word, this.s);
+        const delimiter = decodedWordValue(word, this.s);
         if (delimiter === null || /\\\n/.test(this.s.slice(word.start, word.end))) this.errors.push({ kind: 'ambiguous', what: '<<', start: word.start });
         this.pending.push({ delimiter: delimiter ?? wordValue(word, this.s), quoted: word.parts.some((p) => p.kind === 'single' || p.kind === 'ansi' || p.kind === 'double') || /\\/.test(this.s.slice(word.start, word.end)), strip: op === '<<-', redirStart: start });
       }
@@ -799,9 +799,10 @@ export function ansiValue(text) {
   return unknown || !/^[\x20-\x7e]*$/.test(value) ? null : value;
 }
 
-// The delimiter of a here-document as bash reads it: quote removal as wordValue does it, and the escapes of $'...' (ansiValue).
-// null when an ANSI-C part does not decode or does not close: the caller refuses the text.
-function heredocDelimiter(word, src) {
+// The value of a word as bash reads it: quote removal as wordValue does it, and the escapes of $'...' (ansiValue).
+// null when an ANSI-C part does not decode or does not close: the caller refuses the text. Used for here-document delimiters and
+// for the command words and redirection targets the role guards read.
+export function decodedWordValue(word, src) {
   let value = '';
   for (const p of word.parts) {
     if (p.kind !== 'ansi') {

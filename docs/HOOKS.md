@@ -686,7 +686,7 @@ The `readonly` profile refuses a Bash, Monitor or PowerShell call unless every s
 
 The `verify` profile is weaker by design: it lets test runners, builds and scripts run. It refuses the commands that write, move, delete or change permissions (`rm`, `mv`, `cp`, `dd`, `truncate`, `chmod`, `chown`, `ln`), `tee` and redirections that write outside `/tmp/`, `.omc/` and `/dev/null`, `sed -i` and `perl -i`, `find` with its writing options, and git subcommands outside the read-only list. It reads the text of `sh -c`, `bash -c`, `zsh -c` and `eval` again, up to three levels deep. It is not a sandbox: a file written under `/tmp/` can be run later, a variable such as `BASH_ENV` or `NODE_OPTIONS` changes how a runner starts, and the commands it lets through (python, node and the test runners) can write any file. PowerShell is refused in this profile too, because its text is not read.
 
-A refused call gets a `[ROLE BASH]` message that names the role, the profile and the reason. A call that the guard cannot read (a syntax error, a substitution, a control construct, a here-document outside python or node) is refused in `deny` mode. An unexpected error in the guard passes the call and writes an `error` row. A call without a listed `agent_type` (the main session) passes without a row. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `role-bash-guard`.
+A refused call gets a `[ROLE BASH]` message that names the role, the profile and the reason. A call that the guard cannot read (a syntax error, a substitution, a control construct, a here-document outside python or node) is refused in `deny` mode. A `$'...'` word whose escapes do not decode is one of these texts: a control escape (`\t`, `\n`, `\e` or a `\xHH` below `\x20`), a NUL, a byte above `\x7f`, `\u`, `\c` or an unknown escape. Bash reads `\t` and `\n` exactly, but the guard refuses them fail-closed in both profiles: `git log --format=$'%h\t%s'` is refused by readonly, and `printf $'%s\n' x | tee /tmp/out` or `FOO=$'a\nb' npm test` by verify. An unexpected error in the guard passes the call and writes an `error` row. A call without a listed `agent_type` (the main session) passes without a row. With `OMC_JEV_DENIAL_COUNTER=1` the refusal also goes through the [denial counter](#denial-counter) under the guard name `role-bash-guard`.
 
 #### Bash Intercept (`pre-tool-enforcer.mjs`)
 
@@ -696,6 +696,8 @@ Opt-in rules for `Bash` calls, default off. `OMC_BASH_INTERCEPT` is a comma-sepa
 |----------|---------|-------------|
 | `OMC_BASH_INTERCEPT` | unset (off) | `cat`, `sed`, `tail`, `tail-strip`, `head`, `search`. The suggested starting set is `cat,sed,tail`. |
 | `OMC_JEV_LOG_DIR` | `<state root>/state/jev` | Log directory of `bash-intercept.jsonl`. |
+
+Both kinds of rule read the same words as the role bash guard (`splitSimpleCommands`). A `$'...'` word is matched on its decoded value, so `$'\x63at' f.txt` is a `cat` read. A text with a `$'...'` word that does not decode is left alone, as any text the splitter cannot read is (see the role bash guard for the escapes); `producer $'x\ty' | tail -5` is not rewritten.
 
 Refusing rules stop the call with a reason that names the tool to use instead:
 
