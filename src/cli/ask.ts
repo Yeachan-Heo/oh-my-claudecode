@@ -54,7 +54,7 @@ function warnDeprecatedAlias(alias: string, canonical: string): void {
   process.stderr.write(`[ask] DEPRECATED: ${alias} is deprecated; use ${canonical} instead.\n`);
 }
 
-function getPackageRoot(): string {
+export function getPackageRoot(): string {
   if (typeof __dirname !== 'undefined' && __dirname) {
     const currentDirName = basename(__dirname);
     const parentDirName = basename(dirname(__dirname));

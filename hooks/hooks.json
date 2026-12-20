@@ -184,6 +184,21 @@
             ]
           }
         ]
+      },
+      {
+        "matcher": "^mcp__plugin_oh-my-claudecode_t__(video|music)_generate$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 900,
+            "asyncRewake": true,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/media-wake.mjs"
+            ]
+          }
+        ]
       }
     ],
     "PostToolUseFailure": [
