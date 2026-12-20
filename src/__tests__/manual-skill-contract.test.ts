@@ -1,3 +1,7 @@
+/**
+ * Contract for manual-only skills (disable-model-invocation: true). Each entry of MANUAL_SKILLS, sorted by name, must
+ * declare the flag, link only to references/ and scripts/ files that exist, and keep its SKILL.md below maxBytes.
+ */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -7,10 +11,15 @@ const ROOT = join(import.meta.dirname, '..', '..');
 // Manually invoked skills (`disable-model-invocation: true`), one per line,
 // sorted by name. `maxBytes` caps the SKILL.md size.
 export const MANUAL_SKILLS: Array<{ name: string; maxBytes: number }> = [
+  { name: 'api-design', maxBytes: 4000 },
   { name: 'blue-green-deploy', maxBytes: 6000 },
   { name: 'co-change', maxBytes: 6000 },
   { name: 'goal-draft', maxBytes: 9500 },
+  { name: 'graph-design', maxBytes: 8000 },
   { name: 'pr-program', maxBytes: 8192 },
+  { name: 'refine', maxBytes: 6000 },
+  { name: 'string-review', maxBytes: 4000 },
+  { name: 'test-failures', maxBytes: 4000 },
 ];
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
@@ -24,6 +33,7 @@ describe('manual skill contract', () => {
   it('lists skills sorted by name', () => {
     const names = MANUAL_SKILLS.map((skill) => skill.name);
     expect(names).toEqual([...names].sort());
+    expect(new Set(names).size).toBe(names.length);
   });
 
   for (const { name, maxBytes } of MANUAL_SKILLS) {

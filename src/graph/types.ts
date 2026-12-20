@@ -6,12 +6,15 @@
  * for behavioral cross-checks, never as import authority or copied structure.
  */
 
+import type { GateSpec } from "./gates.js";
+
 /** Stable node kinds. */
 export type GraphNodeKind =
   | "agent"
   | "command"
   | "human-approval"
   | "human-ask"
+  | "gate"
   | "join";
 
 /** Effect policy for executable nodes (discriminated object union). */
@@ -90,6 +93,22 @@ export interface GraphHumanAskNode extends GraphNodeBase {
   readonly publish?: readonly string[];
 }
 
+/** Outcome a gate reports: satisfied follows the fixed edge, failed and expired follow gate_failed. */
+export type GateOutcome = "satisfied" | "failed" | "expired";
+
+/**
+ * Waits for an outside event (timer, GitHub Actions run, pull request). Exactly
+ * one fixed outgoing edge takes a satisfied gate; an optional conditional edge
+ * with route `gate_failed` takes a failed or expired one.
+ */
+export interface GraphGateNode extends GraphNodeBase {
+  readonly kind: "gate";
+  readonly gate: GateSpec;
+  readonly timeout_ms: number;
+  readonly poll_interval_ms: number;
+  readonly escalate: boolean;
+}
+
 export interface GraphJoinNode extends GraphNodeBase {
   readonly kind: "join";
   readonly fan_out_node_id: string;
@@ -101,6 +120,7 @@ export type GraphNode =
   | GraphCommandNode
   | GraphHumanApprovalNode
   | GraphHumanAskNode
+  | GraphGateNode
   | GraphJoinNode;
 
 /** Fields shared by every graph edge. */
@@ -327,6 +347,15 @@ export interface GraphExpiredTransition extends GraphCommittedTransitionBase {
 }
 
 /** Discriminated union on `outcome`; exact per-outcome fields. */
+/** Gate result: satisfied selects the fixed edge; failed or expired select gate_failed when declared, else fail the activation. No evidence. */
+export interface GraphGatedTransition extends GraphCommittedTransitionBase {
+  readonly outcome: "gated";
+  readonly gate_outcome: GateOutcome;
+  readonly selected_edge_ids: readonly [] | readonly [string];
+  readonly created_activation_ids: readonly [] | readonly [string];
+  readonly evidence_refs: readonly [];
+}
+
 export type GraphCommittedTransition =
   | GraphSucceededTransition
   | GraphFailedTransition
@@ -334,7 +363,8 @@ export type GraphCommittedTransition =
   | GraphDeniedTransition
   | GraphAnsweredTransition
   | GraphExpiredTransition
-  | GraphJoinResolvedTransition;
+  | GraphJoinResolvedTransition
+  | GraphGatedTransition;
 
 /** Descriptor-bound scheduler projection. */
 export interface GraphSchedulerProjection {
@@ -379,6 +409,13 @@ export interface ApplyHumanApprovalInput {
   readonly activation_id: string;
   readonly transition_id: string;
   readonly decision: GraphApprovalDecision;
+  readonly identities?: SchedulerTransitionIdentities;
+}
+
+export interface ApplyGateResultInput {
+  readonly activation_id: string;
+  readonly transition_id: string;
+  readonly outcome: GateOutcome;
   readonly identities?: SchedulerTransitionIdentities;
 }
 

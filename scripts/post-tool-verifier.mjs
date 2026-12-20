@@ -16,7 +16,8 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
-import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import { recordTddFields, tddFieldsOfBash, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -28,6 +29,7 @@ import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { maskHighConfidenceSecrets } from './lib/jev-mask.mjs';
 import { NO_REPLACE, REDACT_BUDGET_MS, appendRedactRows, redactToolResponse } from './lib/tool-output-redact.mjs';
+import { maskSecretLiterals } from './lib/secret-mask.mjs';
 import { appendToolResponseProbe } from './lib/tool-response-probe.mjs';
 import { toolPruneMode } from './lib/toolprune.mjs';
 import { contentRulesEnabled, openContentRules, postToolContentDecision, toolResponseTexts } from './lib/content-rules.mjs';
@@ -353,6 +355,9 @@ function stripClaudeTempCwdErrors(output) {
 // Pattern matching Claude Code's "Error: Exit code N" prefix line
 // Note: no /g flag — module-level regex with /g is stateful (.lastIndex persists across calls)
 const CLAUDE_EXIT_CODE_PREFIX = /^Error: Exit code \d+\s*$/m;
+// The line Claude Code puts before the output of a failed Bash call. Only this line marks a test run as red from the output: a
+// passing run may print `exit code: 1` in a test name or a log line.
+const CLAUDE_FAILED_EXIT_LINE = /^Error: Exit code [1-9]\d*\s*$/m;
 const QUOTED_SPAN_PATTERN =
   /"[^"\n]{1,400}"|'[^'\n]{1,400}'|“[^”\n]{1,400}”|‘[^’\n]{1,400}’/g;
 const NON_ACTIONABLE_ERROR_LINES = [
@@ -1219,11 +1224,29 @@ const REDACT_FAILED_NOTICE = '[REDACT] masking failed';
  * writes. A tool in NO_REPLACE keeps its result and gets a notice instead. `contentRules` is `{ text, commit }` or null; commit runs
  * once the text is part of the message.
  */
-export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null } = {}) {
+// The masking literals of the stored secrets (secret-mask.mjs) while the secrets group is on; none otherwise. A store that cannot
+// be read gives none: no value can be known from it.
+async function loadSecretLiterals() {
+  if (!process.env.OMC_ENABLE_TOOLS) return [];
+  try {
+    const { isToolGroupEnabled } = await import('./lib/tool-groups.mjs');
+    if (!isToolGroupEnabled('secrets', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS)) return [];
+    const store = await import('./lib/secret-store.mjs');
+    const { secretMaskLiterals } = await import('./lib/secret-mask.mjs');
+    return secretMaskLiterals(store.loadEntries(store.secretsDir()));
+  } catch {
+    return [];
+  }
+}
+
+export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET_MS, contentRules = null, literals = [] } = {}) {
   const composed = { message, updatedToolOutput: undefined, rows: [] };
   const text = contentRules?.text ? combineMessages(message, contentRules.text) : message;
   if (contentRules?.text) contentRules.commit();
-  if (process.env.OMC_REDACT_TOOL_OUTPUT !== '1') {
+  // The credential patterns run with OMC_REDACT_TOOL_OUTPUT=1. The stored secret literals (secret-mask.mjs) run whenever the
+  // secrets group is on, with the patterns off unless the switch is on.
+  const patterns = process.env.OMC_REDACT_TOOL_OUTPUT === '1';
+  if (!patterns && literals.length === 0) {
     composed.message = text;
     return composed;
   }
@@ -1232,7 +1255,7 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   const rawResponse = data.tool_response || data.toolOutput || '';
   const notices = [];
   try {
-    const result = redactToolResponse(toolName, rawResponse, { budgetMs });
+    const result = redactToolResponse(toolName, rawResponse, { budgetMs, literals, patterns });
     if (NO_REPLACE.has(toolName)) {
       if (result.changed) {
         notices.push(`[REDACT] ${toolName} output contains a credential pattern and could not be masked`);
@@ -1248,7 +1271,8 @@ export function composeToolOutput(data, message = '', { budgetMs = REDACT_BUDGET
   }
 
   try {
-    composed.message = maskHighConfidenceSecrets(text);
+    const masked = maskSecretLiterals(text, literals);
+    composed.message = patterns ? maskHighConfidenceSecrets(masked) : masked;
   } catch {
     if (!notices.includes(REDACT_FAILED_NOTICE)) notices.push(REDACT_FAILED_NOTICE);
   }
@@ -1464,6 +1488,20 @@ async function main() {
       } catch { /* the content rules are skipped for this call */ }
     }
 
+    // Opt-in TDD guard (OMC_TDD_GUARD): a successful write of a test file, and a test run (red or green), are recorded for the
+    // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
+    if (tddStateOn()) {
+      try {
+        const fields = toolName === 'Bash'
+          ? tddFieldsOfBash(toolInput.command, { failed: isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput) })
+          : TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse) ? tddFieldsOfWrite(data, directory) : [];
+        if (fields.length > 0) {
+          const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+          recordTddFields(writePath, fields);
+        }
+      } catch { /* never breaks the hook */ }
+    }
+
     // Generate contextual message, then compose it with the tool result (masking, see composeToolOutput)
     const composed = composeToolOutput(
       data,
@@ -1477,7 +1515,7 @@ async function main() {
         }),
         await maybeBuildPreemptiveCompactionMessage(toolName, data, directory),
       ),
-      { contentRules },
+      { contentRules, literals: await loadSecretLiterals() },
     );
 
     // Build response - use hookSpecificOutput.additionalContext for PostToolUse

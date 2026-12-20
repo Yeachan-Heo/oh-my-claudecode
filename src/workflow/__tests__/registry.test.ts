@@ -83,11 +83,11 @@ describe('workflow registry — risk classes and gate policy', () => {
 });
 
 describe('workflow registry — aliases and classification', () => {
-  it('classifies all 93 installed skills and 22 installed commands exactly once', () => {
+  it('classifies all 100 installed skills and 22 installed commands exactly once', () => {
     const skills = WORKFLOW_ENTRIES.filter((e) => e.kind === 'skill' && !e.declaredOnly);
     const commands = WORKFLOW_ENTRIES.filter((e) => e.kind === 'command' && !e.declaredOnly);
-    // execute/review/research and graph ship as real skill directories; 93 = 88 + goal-draft + co-change + blue-green-deploy + pr-program + agent-quality (manual skill).
-    expect(skills).toHaveLength(93);
+    // execute/review/research and graph ship as real skill directories; 100 = 88 + goal-draft + session-audit + co-change + blue-green-deploy + pr-program + agent-quality (manual skill) + extragoal + api-design + refine + string-review + graph-design + test-failures.
+    expect(skills).toHaveLength(100);
     expect(getEntry('tdd', 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
     for (const name of ['pr', 'refit']) {
       expect(getEntry(name, 'skill')).toMatchObject({ decision: 'keep', riskClass: 'advisory' });
@@ -228,6 +228,14 @@ describe('workflow registry — feature flag and resolver adapter seam', () => {
     expect(registryAliasLookup('learner')).toBeUndefined();
     process.env.OMC_WORKFLOW_REGISTRY = '0';
     expect(registryAliasLookup('autopilot')).toBeUndefined();
+  });
+});
+
+describe('workflow registry — refine note', () => {
+  it('describes refine as a snapshot of the shipped profile, not a frozen rubric', () => {
+    const refine = getEntry('refine', 'skill');
+    expect(refine?.notes).toContain('snapshots the shipped rubric profile at the first scoring call');
+    expect(refine?.notes).not.toMatch(/freezes a rubric|frozen/);
   });
 });
 

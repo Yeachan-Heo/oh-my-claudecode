@@ -1,0 +1,227 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
+import { commandLabels, LABELS } from '../../scripts/git-guardrails.mjs';
+
+const root = process.cwd();
+const hookScript = join(root, 'scripts', 'delivery-check-hook.mjs');
+const tempDirs: string[] = [];
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const GIT_ENV = {
+  GIT_AUTHOR_NAME: 't',
+  GIT_AUTHOR_EMAIL: 't@t',
+  GIT_COMMITTER_NAME: 't',
+  GIT_COMMITTER_EMAIL: 't@t',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+};
+
+// A Git repository with one commit; the checks run from inside it.
+function makeRepo(): string {
+  const repo = tempDir('omc-delivery-repo-');
+  const env = { ...process.env, ...GIT_ENV };
+  execFileSync('git', ['init', '-q'], { cwd: repo, env });
+  writeFileSync(join(repo, 'README.md'), 'x\n');
+  execFileSync('git', ['add', 'README.md'], { cwd: repo, env });
+  execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo, env });
+  return repo;
+}
+
+// A check script that records its stdin and environment in `record` and prints `output`, outside any repository.
+function makeCheck(body: string, mode = 0o700): string {
+  const dir = tempDir('omc-delivery-check-');
+  const script = join(dir, 'check.cjs');
+  writeFileSync(script, `#!${process.execPath}\n${body}\n`);
+  chmodSync(script, mode);
+  return script;
+}
+
+// Prints the verdict JSON and records what the script was given.
+function recordingCheck(verdict: Record<string, string>): { script: string; record: string } {
+  const dir = tempDir('omc-delivery-record-');
+  const record = join(dir, 'record.json');
+  const script = makeCheck(
+    `const fs = require('node:fs');
+     fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ stdin: fs.readFileSync(0, 'utf8'), env: process.env }));
+     process.stdout.write(${JSON.stringify(JSON.stringify(verdict))});`,
+  );
+  return { script, record };
+}
+
+interface HookRun {
+  status: number | null;
+  stderr: string;
+  ms: number;
+}
+
+function runHook(input: unknown, cwd: string, env: Record<string, string>): HookRun {
+  const home = tempDir('omc-delivery-home-');
+  const started = Date.now();
+  const result = spawnSync(process.execPath, [hookScript], {
+    cwd,
+    input: typeof input === 'string' ? input : JSON.stringify(input),
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '', HOME: home, ...env },
+    timeout: 30_000,
+  });
+  return { status: result.status, stderr: result.stderr, ms: Date.now() - started };
+}
+
+const bashPayload = (command: string, cwd: string) => ({
+  hook_event_name: 'PreToolUse',
+  tool_name: 'Bash',
+  tool_input: { command },
+  cwd,
+  session_id: 'delivery-test',
+});
+
+describe('git-guardrails commandLabels', () => {
+  it('returns every git label of a chained command', () => {
+    const labels = commandLabels('git reset --hard && git push');
+    expect(labels).toContain(LABELS.push);
+    expect(labels).toContain(LABELS.hardReset);
+  });
+
+  it('returns no label for a read-only git command', () => {
+    expect(commandLabels('git status')).toEqual([]);
+  });
+
+  it('returns no push label for a dry run', () => {
+    expect(commandLabels('git push --dry-run origin main')).not.toContain(LABELS.push);
+  });
+});
+
+describe('delivery check hook', () => {
+  it('passes an accepted check and gives it the request with LANG=C only', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'accepted' });
+    const run = runHook(bashPayload('git push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+
+    const { stdin, env } = JSON.parse(readFileSync(record, 'utf8'));
+    const request = JSON.parse(stdin);
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    expect(request).toMatchObject({
+      schema: 'omc.delivery-check/v1',
+      stage: 'push',
+      head_revision: head,
+    });
+    expect(Object.keys(env)).toEqual(['LANG']);
+  });
+
+  it('blocks a pending verdict and names it with its reason', () => {
+    const repo = makeRepo();
+    const { script } = recordingCheck({ verdict: 'pending', reason: 'CI jeszcze trwa' });
+    const run = runHook(bashPayload('git push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('pending');
+    expect(run.stderr).toContain('CI jeszcze trwa');
+  });
+
+  it.each([
+    ['group and other writable', () => makeCheck('process.stdout.write(\'{"verdict":"accepted"}\');', 0o777)],
+    ['a symlink', () => {
+      const target = makeCheck('process.stdout.write(\'{"verdict":"accepted"}\');');
+      const link = join(tempDir('omc-delivery-link-'), 'check');
+      symlinkSync(target, link);
+      return link;
+    }],
+    // A real script, named by a path relative to the repository: only the absolute-path rule refuses it.
+    ['a relative path', (repo: string) => relative(repo, makeCheck('process.stdout.write(\'{"verdict":"accepted"}\');'))],
+    ['a script inside the repository', (repo: string) => {
+      const script = join(repo, 'check.cjs');
+      writeFileSync(script, `#!${process.execPath}\nprocess.stdout.write('{"verdict":"accepted"}');\n`);
+      chmodSync(script, 0o700);
+      return script;
+    }],
+    ['a script that exits 1', () => makeCheck('process.exit(1);')],
+    ['a script that prints invalid JSON', () => makeCheck('process.stdout.write("accepted");')],
+  ])('refuses %s', (_label, makeScript) => {
+    const repo = makeRepo();
+    const script = makeScript(repo);
+    const run = runHook(bashPayload('git push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('refused');
+  });
+
+  it('refuses when the check outlives OMC_DELIVERY_CHECK_TIMEOUT_S', () => {
+    const repo = makeRepo();
+    const script = makeCheck('setTimeout(() => {}, 10000);');
+    const run = runHook(bashPayload('git push origin main', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+      OMC_DELIVERY_CHECK_TIMEOUT_S: '1',
+    });
+    expect(run.status).toBe(2);
+    expect(run.stderr).toContain('refused');
+    expect(run.ms).toBeLessThan(6000);
+  });
+
+  it('checks a push that follows another command in a chain', () => {
+    const repo = makeRepo();
+    const marker = join(tempDir('omc-delivery-marker-'), 'ran');
+    const script = makeCheck(`require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');
+     process.stdout.write('{"verdict":"accepted"}');`);
+    const run = runHook(bashPayload('npm test && git push', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(readFileSync(marker, 'utf8')).toBe('ran');
+  });
+
+  it('does not run the check for a command that publishes nothing', () => {
+    const repo = makeRepo();
+    const marker = join(tempDir('omc-delivery-marker-'), 'ran');
+    const script = makeCheck(`require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');
+     process.stdout.write('{"verdict":"repair"}');`);
+    const run = runHook(bashPayload('git status', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(0);
+    expect(() => readFileSync(marker, 'utf8')).toThrow();
+  });
+
+  it('runs the merge stage for gh pr merge and blocks a repair verdict', () => {
+    const repo = makeRepo();
+    const { script, record } = recordingCheck({ verdict: 'repair', reason: 'stale head' });
+    const run = runHook(bashPayload('gh pr merge 7 --squash', repo), repo, {
+      OMC_DELIVERY_CHECK_COMMAND: script,
+    });
+    expect(run.status).toBe(2);
+    expect(JSON.parse(JSON.parse(readFileSync(record, 'utf8')).stdin).stage).toBe('merge');
+  });
+
+  it('exits 0 quickly for a push when the variable is unset', () => {
+    // The plan's 200 ms bound is below bare Node start-up on this shared host (145-340 ms measured), so the bound is bare Node start-up plus 1000 ms: a timing bound only catches gross regressions.
+    const bareStarted = Date.now();
+    spawnSync(process.execPath, ['-e', '']);
+    const bareMs = Date.now() - bareStarted;
+    const repo = makeRepo();
+    const run = runHook(bashPayload('git push origin main', repo), repo, {});
+    expect(run.status).toBe(0);
+    expect(run.ms).toBeLessThan(bareMs + 1000);
+  });
+});
