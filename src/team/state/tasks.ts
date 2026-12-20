@@ -684,6 +684,7 @@ export async function releaseRecoveryReservation(taskId: string, recoveryId: str
     const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
     if (!current) return { ok: false as const, error: 'task_not_found' as const };
     const task = deps.normalizeTask(current);
+    if (task.status === 'completed' || task.status === 'failed') return { ok: true as const, task };
     const reservation = task.recovery_reservation;
     const adoption = task.recovery_adoption;
     if (!reservation && !adoption) return { ok: true as const, task };

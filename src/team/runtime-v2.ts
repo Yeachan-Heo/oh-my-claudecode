@@ -103,6 +103,7 @@ import { resolvePreflightBinaryPath } from "./cli-detection.js";
 import {
   assertWorkerBinaryAttested,
   attestWorkerBinary,
+  isWorkerBinaryAttestEnabled,
   type WorkerBinaryAttestation,
 } from "./binary-attestation.js";
 import {
@@ -3167,7 +3168,7 @@ async function buildRecoveryPaneContext(
     ),
     providerArgv: [descriptor.binary, ...descriptor.args],
     agentType,
-    ...(descriptor.binary_attestation
+    ...(descriptor.binary_attestation && isWorkerBinaryAttestEnabled()
       ? { binaryAttestation: descriptor.binary_attestation }
       : {}),
     cwd: workerCwd,

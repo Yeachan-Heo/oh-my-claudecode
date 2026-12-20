@@ -74,7 +74,17 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
   }
   if (!input.originalPaneId?.trim()) return finalize(failure(input, 'worker_liveness_unknown'), 'none', 'not_started');
   const refusal = await deps.refuseBeforeReservation?.(input);
-  if (refusal) return finalize(failure(input, refusal), 'none', 'not_started');
+  if (refusal) {
+    if (refusal === 'worker_binary_attestation_failed') {
+      try {
+        // A retry after the last release may still carry the previous attempt's reserved continuation in the phase log.
+        persistPhase('reserved', 'none', 'not_started');
+      } catch (error) {
+        return finalize(failure(input, 'invalid_persisted_state', error instanceof Error ? error.message : String(error)), 'none', 'not_started');
+      }
+    }
+    return finalize(failure(input, refusal), 'none', 'not_started');
+  }
 
   const tasks = await deps.listOwnedInProgressTasks(input.teamName, input.workerName);
   // The idle branch is deliberately neutral: no checkpoint, reservation, or adoption.

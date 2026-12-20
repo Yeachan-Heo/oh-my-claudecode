@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { runRecoverySaga, type RecoverySagaDependencies, type RecoverySagaInput } from '../recovery-saga.js';
-import { readRecoveryOutcome, reserveRecoveryRequest } from '../recovery-request-store.js';
+import { readRecoveryOutcome, reserveRecoveryRequest, writeRecoveryPhase } from '../recovery-request-store.js';
 import type { TeamTask } from '../types.js';
 
 let cwd: string;
@@ -173,6 +173,22 @@ describe('recovery saga ordering and rollback contract', () => {
 
     expect(result).toMatchObject({ outcome: 'failed', error: 'worker_liveness_unknown' });
     expect(order).toEqual(['liveness']);
+  });
+
+  it('clears a stale reserved continuation before returning a pre-reservation refusal', async () => {
+    writeRecoveryPhase(cwd, {
+      schema_version: 1, kind: 'phase', request_id: input.requestId, recovery_id: input.recoveryId,
+      team_name: input.teamName, worker_name: input.workerName, phase: 'requeued', continuation: 'reserved',
+      adoption: 'not_started', services: 'not_started', manifest: 'not_started', updated_at: new Date().toISOString(),
+    });
+    const result = await runRecoverySaga(input, dependencies([], {
+      refuseBeforeReservation: async () => 'worker_binary_attestation_failed',
+      listOwnedInProgressTasks: async () => { throw new Error('must not list tasks after refusal'); },
+    }));
+    expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+    expect(readRecoveryOutcome(cwd, input.requestId)).toMatchObject({
+      kind: 'phase', phase: 'reserved', continuation: 'none', adoption: 'not_started',
+    });
   });
 
   it('replays the same recovery identity after a later task fails requeue', async () => {

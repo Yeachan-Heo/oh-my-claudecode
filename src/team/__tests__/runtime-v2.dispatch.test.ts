@@ -6556,6 +6556,8 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
         expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
         expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
+        const launch = mocks.spawnOwnedWorkerInPane.mock.calls.at(-1)?.[2] as { envVars?: Record<string, string> };
+        expect(JSON.parse(launch.envVars?.OMC_RECOVERY_GATE_SPEC ?? '{}')).not.toHaveProperty('binaryAttestation');
       } finally {
         vi.unstubAllEnvs();
       }

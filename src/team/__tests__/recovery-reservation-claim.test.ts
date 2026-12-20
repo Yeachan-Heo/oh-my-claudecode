@@ -129,6 +129,30 @@ describe('recovery reservation claim protocol', () => {
     await expect(releaseRecoveryReservation('1', 'recovery', deps(tasks))).resolves.toMatchObject({ ok: true });
   });
 
+  it('leaves terminal adopted tasks settled instead of returning them to the queue', async () => {
+    const adoption = {
+      recovery_id: 'recovery', request_id: 'request', continuation_sequence: 4,
+      checkpoint_path: '/checkpoint', checkpoint_hash: 'checkpoint-hash',
+      replacement_worker: 'replacement', replacement_generation: 2,
+      adopted_at: '2026-01-01T00:00:00.000Z',
+    };
+    for (const status of ['completed', 'failed'] as const) {
+      const terminalTask: TeamTaskV2 = {
+        ...liveTask(),
+        status,
+        owner: 'replacement',
+        claim: undefined,
+        result: status === 'completed' ? 'done' : undefined,
+        error: status === 'failed' ? 'boom' : undefined,
+        completed_at: '2026-01-01T00:05:00.000Z',
+        recovery_adoption: adoption,
+      };
+      const tasks = { '1': terminalTask };
+      await expect(releaseRecoveryReservation('1', 'recovery', deps(tasks))).resolves.toEqual({ ok: true, task: terminalTask });
+      expect(tasks['1']).toEqual(terminalTask);
+    }
+  });
+
   it('rebinds a replayed adoption to the active replacement launch attempt', async () => {
     const task: TeamTaskV2 = {
       ...liveTask(),
