@@ -725,18 +725,41 @@ function sedExpressionWriteTargets(script) {
     const name = text.slice(start, i).trim();
     if (name) targets.push(name);
   };
-  const skipToDelimiter = (delim) => {
+  const skipToDelimiter = (delim, bracket = false) => {
+    let inBracket = false;
+    let bracketClass = null;
     while (i < text.length) {
-      if (text[i] === '\\') { i += 2; continue; }
-      if (text[i] === delim) { i++; return true; }
+      const c = text[i];
+      if (c === '\\') { i += 2; continue; }
+      if (bracket) {
+        if (!inBracket && c === '[') {
+          inBracket = true;
+          i++;
+          if (text[i] === '^') i++;
+          if (text[i] === ']') i++; // a leading ] is literal in a bracket expression
+          continue;
+        }
+        if (inBracket) {
+          if (!bracketClass && c === '[' && (text[i + 1] === ':' || text[i + 1] === '=' || text[i + 1] === '.')) { bracketClass = text[i + 1]; i += 2; continue; }
+          if (bracketClass) {
+            if (c === bracketClass && text[i + 1] === ']') { bracketClass = null; i += 2; continue; }
+            i++;
+            continue;
+          }
+          if (c === ']') { inBracket = false; i++; continue; }
+          i++;
+          continue;
+        }
+      }
+      if (c === delim) { i++; return true; }
       i++;
     }
     return false;
   };
   const skipAddress = () => {
     const c = text[i];
-    if (c === '/') { i++; return skipToDelimiter('/'); }
-    if (c === '\\') { const delim = text[i + 1]; if (!delim) return false; i += 2; return skipToDelimiter(delim); }
+    if (c === '/') { i++; return skipToDelimiter('/', true); }
+    if (c === '\\') { const delim = text[i + 1]; if (!delim) return false; i += 2; return skipToDelimiter(delim, true); }
     if (c === '$' || /[0-9]/.test(c)) {
       while (i < text.length && (text[i] === '$' || /[0-9]/.test(text[i]))) i++;
       if (text[i] === '~') { i++; while (i < text.length && /[0-9]/.test(text[i])) i++; }
@@ -759,9 +782,9 @@ function sedExpressionWriteTargets(script) {
     if (cmd === 'w' || cmd === 'W') { i++; readFilename(); continue; }
     if (cmd === 's') {
       const delim = text[i + 1];
-      if (!delim || delim === '\\' || delim === '\n' || delim === '\r' || space(delim)) { i++; continue; }
+      if (!delim || delim === '\\' || delim === '\n' || delim === '\r') { i++; continue; }
       i += 2;
-      if (!skipToDelimiter(delim) || !skipToDelimiter(delim)) break;
+      if (!skipToDelimiter(delim, true) || !skipToDelimiter(delim)) break;
       const flagsStart = i;
       while (i < text.length && !space(text[i]) && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r') i++;
       const flags = text.slice(flagsStart, i);
@@ -781,7 +804,8 @@ function sedExpressionWriteTargets(script) {
       continue;
     }
     if (cmd === 'a' || cmd === 'i' || cmd === 'c' || cmd === 'e') { i++; while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
-    if (cmd === 'r' || cmd === 'R' || cmd === 'b' || cmd === 't' || cmd === 'T' || cmd === ':') { i++; while (i < text.length && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
+    if (cmd === 'r' || cmd === 'R') { i++; readFilename(); continue; }
+    if (cmd === 'b' || cmd === 't' || cmd === 'T' || cmd === ':') { i++; while (i < text.length && text[i] !== ';' && text[i] !== '\n' && text[i] !== '\r') i++; continue; }
     i++;
   }
   return targets;
@@ -860,9 +884,9 @@ function writeCheckText(command) {
   return out.replace(/["'\\]/g, '');
 }
 const RSYNC_PATH_OPTIONS = new Set(['--backup-dir', '--compare-dest', '--copy-dest', '--early-input', '--exclude-from', '--files-from', '--include-from', '--link-dest', '--log-file', '--only-write-batch', '--partial-dir', '--password-file', '--read-batch', '--rsync-path', '--temp-dir', '--write-batch']);
-const RSYNC_DATA_OPTIONS = new Set(['--exclude', '--include', '--filter', '--out-format', '--log-file-format', '--log-format', '--chmod', '--usermap', '--groupmap', '--suffix', '--max-size', '--min-size', '--bwlimit', '--timeout', '--contimeout', '--compress-level', '--block-size', '--port', '--sockopts', '--max-delete', '--modify-window', '--checksum-choice', '--compress-choice', '--iconv', '--info', '--debug', '--protocol', '--address', '--outbuf', '--stop-after', '--stop-at', '--time-limit', '--max-alloc']);
+const RSYNC_DATA_OPTIONS = new Set(['--exclude', '--include', '--filter', '--out-format', '--log-file-format', '--log-format', '--chmod', '--usermap', '--groupmap', '--chown', '--suffix', '--max-size', '--min-size', '--bwlimit', '--timeout', '--contimeout', '--compress-level', '--compress-choice', '--skip-compress', '--block-size', '--port', '--sockopts', '--max-delete', '--modify-window', '--checksum-choice', '--checksum-seed', '--iconv', '--info', '--debug', '--stderr', '--protocol', '--address', '--outbuf', '--copy-as', '--stop-after', '--stop-at', '--time-limit', '--max-alloc']);
 const RSYNC_SHORT_PATH_OPTIONS = new Set(['T']);
-const RSYNC_SHORT_DATA_OPTIONS = new Set(['B', 'e', 'f']);
+const RSYNC_SHORT_DATA_OPTIONS = new Set(['@', 'B', 'e', 'f']);
 function rsyncForwardedOperands(value, depth) {
   if (!value || depth >= 4) return [];
   const text = String(value);
