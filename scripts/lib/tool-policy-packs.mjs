@@ -17,6 +17,7 @@ const PACK_NAME = /^[a-z0-9][a-z0-9-]*$/;
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const DOWNLOAD_TIMEOUT_MS = 30000;
 const MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
 
 function omcVersion() {
   const pkg = readJsonObject(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json'));
@@ -136,10 +137,33 @@ function disablePackPolicies(name, { cwd, home }) {
   }
 }
 
+// The members of an archive, checked before anything is extracted: regular files and directories only, names that are relative and
+// have no '..', and a total size within the cap. The names and the types come from two listings in the same order.
+function checkArchive(archive) {
+  const names = spawnSync('tar', ['-tzf', archive]);
+  const entries = spawnSync('tar', ['-tvzf', archive]);
+  if (names.status !== 0 || entries.status !== 0) throw new Error(`cannot list ${basename(archive)}: ${String(names.stderr)}`);
+  const memberNames = String(names.stdout).split('\n').filter(Boolean);
+  for (const name of memberNames) {
+    if (name.startsWith('/') || name.split('/').includes('..')) {
+      throw new Error(`archive member ${name} is an absolute path or has ..; an archive may hold regular files and directories inside its root`);
+    }
+  }
+  let total = 0;
+  String(entries.stdout).split('\n').filter(Boolean).forEach((line, index) => {
+    if (line[0] !== '-' && line[0] !== 'd') {
+      throw new Error(`${memberNames[index] ?? line} is a link or a special file; an archive may hold regular files and directories only`);
+    }
+    total += Number(/^\S+\s+\S+\s+(\d+)\s/.exec(line)?.[1] ?? 0);
+  });
+  if (total > MAX_ARCHIVE_BYTES) throw new Error(`archive ${basename(archive)} unpacks to more than ${MAX_ARCHIVE_BYTES} bytes`);
+}
+
 function unpack(archive, into) {
+  checkArchive(archive);
   const extracted = join(into, 'extracted');
   mkdirSync(extracted);
-  const result = spawnSync('tar', ['-xzf', archive, '-C', extracted]);
+  const result = spawnSync('tar', ['-xzf', archive, '-C', extracted, '--no-same-owner']);
   if (result.status !== 0) throw new Error(`cannot extract ${basename(archive)}: ${String(result.stderr)}`);
   if (existsSync(join(extracted, 'manifest.json'))) return extracted;
   const dirs = readdirSync(extracted, { withFileTypes: true }).filter((entry) => entry.isDirectory());
@@ -152,6 +176,10 @@ function unpack(archive, into) {
 async function download(url) {
   const response = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
   if (!response.ok) throw new Error(`download failed: HTTP ${response.status} for ${url}`);
+  // fetch follows redirects, so the bytes may come from another origin: the final URL must be https too.
+  if (response.url && !response.url.startsWith('https://')) {
+    throw new Error(`download of ${url} ended at ${response.url}: only https:// responses are accepted`);
+  }
   const chunks = [];
   let size = 0;
   for await (const chunk of response.body ?? []) {

@@ -1,4 +1,4 @@
-/* global AbortSignal, Buffer, Response */
+/* global AbortController, AbortSignal, Buffer, Response */
 /**
  * Tool policy packs (scripts/lib/tool-policy-packs.mjs): `add` from a directory, a .tar.gz archive or an http(s) URL, the
  * checksum and minimum-version checks, the policies each selector enables, `show` (reads the manifest only) and `remove`.
