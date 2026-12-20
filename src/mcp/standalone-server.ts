@@ -77,7 +77,12 @@ const customToolsEnabled = isToolGroupEnabled(
 const extManagerEnabled = isExtManagerEnabled(process.env);
 const announcesListChanges = customToolsEnabled || extManagerEnabled;
 const sessionResources = sessionResourcesEnabled();
-const projectRoot = resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR);
+// Resolved on first use, so a server without session resources does not run git at start.
+let projectRootCache: string | undefined;
+function sessionProjectRoot(): string {
+  if (projectRootCache === undefined) projectRootCache = resolveToWorktreeRoot(process.env.CLAUDE_PROJECT_DIR);
+  return projectRootCache;
+}
 
 // Create the MCP server
 const server = new Server(
@@ -93,7 +98,7 @@ const server = new Server(
 
 // Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
 if (sessionResources) {
-  registerSessionResources(server, projectRoot);
+  registerSessionResources(server, sessionProjectRoot());
 }
 // The built-in tools, and the custom tools once main() has loaded them.
 let serverTools: ToolDef[] = allTools;
@@ -178,7 +183,11 @@ async function loadCustomToolsAtStart(): Promise<void> {
     );
     return;
   }
-  notifyCustomToolsChanged();
+  try {
+    notifyCustomToolsChanged();
+  } catch (error) {
+    console.error(`OMC custom tools: tool list change not sent: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 // Start the server
@@ -214,14 +223,14 @@ async function main() {
       name: 't',
       version: '1.0.0',
       ...(instructions ? { instructions } : {}),
-      toolListChanged: announcesListChanges,
+      toolListChanged: sshGroupEnabled || announcesListChanges,
       listTools: () => listStandaloneTools(serverTools),
       callTool: (name, args) => callStandaloneTool(serverTools, name, args),
       ...(sessionResources
         ? {
             sessionResources: {
-              list: () => listSessionResources(projectRoot),
-              read: (uri: string) => readSessionResource(projectRoot, uri),
+              list: () => listSessionResources(sessionProjectRoot()),
+              read: (uri: string) => readSessionResource(sessionProjectRoot(), uri),
             },
           }
         : {}),
@@ -231,9 +240,17 @@ async function main() {
         interrupt: (context) => interruptPythonTask(serverTools, context),
       },
     });
+    if (sshGroupEnabled) {
+      onSshHostsChanged(() => sdk2?.notifyToolListChanged());
+      watchSshHostFiles();
+    }
     // The SDK 1.x server object is never connected on this path, so its oninitialized hook never fires: load here.
+    // The load starts on the next turn of the event loop, after the requests this turn has read. A custom module still
+    // blocks the loop while it is evaluated, so a host that sends initialize after that point waits for it.
     if (customToolsEnabled) {
-      void loadCustomToolsAtStart();
+      setImmediate(() => {
+        void loadCustomToolsAtStart();
+      });
     }
     console.error('OMC Tools MCP Server (SDK 2.x) running on stdio');
     return;

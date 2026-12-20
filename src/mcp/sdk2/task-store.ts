@@ -23,6 +23,8 @@ const INTERNAL_ERROR = -32603;
 const RESTART_MESSAGE = 'Server restarted while the task was running';
 /** Task ids are generated here as UUIDs; anything else is refused before a path is built from it. */
 const TASK_ID = /^[A-Za-z0-9_-]{1,128}$/;
+/** The ttl of a task whose client gave none: the client is told the same value, and a finished task expires after it. */
+const DEFAULT_TTL_MS = 86_400_000;
 
 type StoredStatus = 'working' | 'completed' | 'failed' | 'cancelled';
 
@@ -40,6 +42,8 @@ interface StoredTask {
   error?: { code: number; message: string; data?: unknown };
   /** The server process that runs the task's work. */
   pid: number;
+  /** The start time of that process, when the platform reports it; a pid that now starts at another time is not it. */
+  pidStart?: string;
 }
 
 export interface FileTaskStoreOptions {
@@ -89,6 +93,32 @@ function processAlive(pid: number): boolean {
   }
 }
 
+/** The start time of a process as Linux records it in /proc, or undefined where that is not available. */
+function processStartTime(pid: number): string | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    // The command name is in parentheses and may hold spaces, so the fields are counted after the last ')'.
+    // Field 22 (starttime) is the 20th field after the state, which is field 3.
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether the process that runs a task's work is still the process that started it. */
+function ownerAlive(record: StoredTask): boolean {
+  // The store is built at start-up, before this process creates a task: a task with this pid was left by an earlier process.
+  if (record.pid === process.pid || !processAlive(record.pid)) return false;
+  if (record.pidStart === undefined) return true;
+  const started = processStartTime(record.pid);
+  return started === undefined || started === record.pidStart;
+}
+
+/** A finished task past its ttl. A working task is not expired: its late result is still wanted. */
+function expired(record: StoredTask, now: number): boolean {
+  return record.status !== 'working' && record.ttlMs !== null && now - record.createdAt > record.ttlMs;
+}
+
 export class FileTaskStore implements TaskStore {
   readonly #dir: string;
   readonly #onCancel: ((context: Record<string, unknown>) => unknown) | undefined;
@@ -96,7 +126,7 @@ export class FileTaskStore implements TaskStore {
   constructor(options: FileTaskStoreOptions) {
     this.#dir = options.dir;
     this.#onCancel = options.onCancel;
-    mkdirSync(this.#dir, { recursive: true });
+    mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
     this.#settleInterrupted();
   }
 
@@ -105,16 +135,18 @@ export class FileTaskStore implements TaskStore {
       throw new RangeError(`ttlMs must be a non-negative integer or null, got ${params.ttlMs}`);
     }
     const now = Date.now();
+    const pidStart = processStartTime(process.pid);
     const record: StoredTask = {
       taskId: randomUUID(),
       status: 'working',
       createdAt: now,
       lastUpdatedAt: now,
-      ttlMs: params.ttlMs,
+      ttlMs: params.ttlMs ?? DEFAULT_TTL_MS,
       ...(params.pollIntervalMs !== undefined && { pollIntervalMs: params.pollIntervalMs }),
       ...(params.principal !== undefined && { principal: params.principal }),
       ...(params.context !== undefined && { context: params.context }),
       pid: process.pid,
+      ...(pidStart !== undefined && { pidStart }),
     };
     this.#write(record);
     return snapshot(record);
@@ -187,7 +219,11 @@ export class FileTaskStore implements TaskStore {
       } catch {
         continue;
       }
-      if (record.status !== 'working' || processAlive(record.pid)) continue;
+      if (expired(record, Date.now())) {
+        rmSync(join(this.#dir, file), { force: true });
+        continue;
+      }
+      if (record.status !== 'working' || ownerAlive(record)) continue;
       record.status = 'failed';
       record.error = { code: INTERNAL_ERROR, message: RESTART_MESSAGE };
       record.statusMessage = RESTART_MESSAGE;
@@ -214,7 +250,7 @@ export class FileTaskStore implements TaskStore {
     } catch {
       return undefined;
     }
-    if (record.ttlMs !== null && Date.now() - record.createdAt > record.ttlMs) {
+    if (expired(record, Date.now())) {
       rmSync(path, { force: true });
       return undefined;
     }
@@ -224,7 +260,7 @@ export class FileTaskStore implements TaskStore {
   #write(record: StoredTask): void {
     const path = join(this.#dir, `${record.taskId}.json`);
     const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-    writeFileSync(temp, JSON.stringify(record));
+    writeFileSync(temp, JSON.stringify(record), { mode: 0o600 });
     renameSync(temp, path);
   }
 }

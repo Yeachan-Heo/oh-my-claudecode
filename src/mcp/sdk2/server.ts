@@ -124,7 +124,13 @@ export function serveSdk2(options: Sdk2ServerOptions, serveOptions: ServeStdioOp
     return current;
   }, serveOptions);
   return {
-    notifyToolListChanged: () => current?.sendToolListChanged(),
+    notifyToolListChanged: () => {
+      void Promise.resolve()
+        .then(() => current?.sendToolListChanged())
+        .catch((error: unknown) => {
+          console.error(`OMC tool list change not sent: ${error instanceof Error ? error.message : String(error)}`);
+        });
+    },
     close: () => handle.close(),
   };
 }

@@ -39,8 +39,12 @@ Claude Code version here.
 
 ## Behaviour with the switch on
 
-- Tool list, instructions, capabilities and session resources come from the same handlers as the SDK 1.x path
+- Tool list, instructions and session resources come from the same handlers as the SDK 1.x path
   (`src/mcp/standalone-handlers.ts`), so both paths answer the same bytes for the same tool list.
+- Capabilities are declared by `src/mcp/sdk2/server.ts` itself, with the values the SDK 1.x path declares:
+  `tools.listChanged` when the custom, ssh or extension group is on, and `resources` when session resources are on.
+- Custom tools load at start on this path. On SDK 1.x they load after the host has initialized the session.
+- A `tools/list_changed` sent before the host has connected may not reach it.
 - Negotiation is done by the SDK: 2025-era clients (`initialize`, 2025-03-26 to 2025-11-25) and 2026-07-28 clients
   (per-request envelope) are served by the same server.
 - A `python_repl` `execute` with a `researchSessionID`, from a client that declares the
@@ -48,7 +52,10 @@ Claude Code version here.
   `<OMC state>/mcp-tasks/<taskId>.json`, written atomically. `tasks/get` returns the result when the work completes.
 - `tasks/cancel` sends the python `interrupt` action for the task's session. The session stays usable.
 - A task still working when its server process has gone is settled as `failed` with the message
-  `Server restarted while the task was running` when the next server starts.
+  `Server restarted while the task was running` when the next server starts. A task whose recorded process now starts
+  at another time (Linux) is treated the same way.
+- A task without a client `ttlMs` gets 24 hours. A finished task past its ttl is removed when the next server starts.
+  Task files are readable by the owner only.
 - Without the extension, and for every other tool, the call runs as it does on SDK 1.x.
 
 Not in this change: the team server (`omc_run_team_start` and the task mapping of its job id) stays on SDK 1.x.
