@@ -15,13 +15,37 @@ let root: string;
 let claudeDir: string;
 let parent: string;
 
+// The fixture repositories ignore the owner's global and system git config (signing, hooks, templates), and a failing command
+// reports git's own message instead of an opaque one.
 function git(cwd: string, args: string[], date?: string): void {
-  const env = { ...process.env, GIT_AUTHOR_NAME: 'Owner', GIT_AUTHOR_EMAIL: 'owner@example.invalid', GIT_COMMITTER_NAME: 'Owner', GIT_COMMITTER_EMAIL: 'owner@example.invalid' };
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Owner',
+    GIT_AUTHOR_EMAIL: 'owner@example.invalid',
+    GIT_COMMITTER_NAME: 'Owner',
+    GIT_COMMITTER_EMAIL: 'owner@example.invalid',
+  };
   if (date) {
     env.GIT_AUTHOR_DATE = date;
     env.GIT_COMMITTER_DATE = date;
   }
-  execFileSync('git', args, { cwd, env, stdio: 'ignore' });
+  try {
+    execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd, env, encoding: 'utf-8', stdio: 'pipe', timeout: 60_000 });
+  } catch (error) {
+    throw new Error(`git ${args.join(' ')} failed: ${(error as { stderr?: string }).stderr ?? ''}`);
+  }
+}
+
+// Commits with an empty tree, written in one fast-import stream; the subjects are long enough to pass git's default output buffer.
+function manyCommits(repo: string, count: number): void {
+  const stream: string[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const subject = `commit ${String(index).padStart(6, '0')} ${'x'.repeat(40)}`;
+    stream.push('commit refs/heads/bulk',`committer Owner <owner@example.invalid> ${1_798_000_000 + index} +0000`, `data ${subject.length + 1}`, subject, '');
+  }
+  execFileSync('git', ['-C', repo, 'fast-import', '--quiet'], { input: `${stream.join('\n')}\n`, stdio: ['pipe', 'ignore', 'pipe'], timeout: 120_000 });
 }
 
 function commitAt(repo: string, name: string, subject: string, date: string): void {
@@ -35,6 +59,7 @@ function run(script: string, args: string[], cwd: string, extraEnv: Record<strin
     cwd,
     encoding: 'utf-8',
     env: { ...process.env, TZ: 'UTC', CLAUDE_CONFIG_DIR: claudeDir, ...extraEnv },
+    timeout: 120_000,
   });
 }
 
@@ -90,6 +115,9 @@ interface Summary {
   tokens: number;
   needs_consent: boolean;
   file: string;
+  sources: { commits: number; sessions: number; decisions: number; verifications: number };
+  transcripts_read: number;
+  unplaced_transcripts: number;
 }
 
 function timelineRows(text: string): string[] {
@@ -165,6 +193,60 @@ describe('build-timeline.mjs', () => {
     };
     expect(cells('main')[columns.indexOf('input_tokens')]).toBe('10');
     expect(cells('sidechain')[columns.indexOf('input_tokens')]).toBe('3');
+  });
+
+  it('counts the subagent transcripts of a session in the sidechain usage sums', () => {
+    mkdirSync(join(claudeDir, 'projects', '-parent-proj', 's1', 'subagents'), { recursive: true });
+    writeFileSync(
+      join(claudeDir, 'projects', '-parent-proj', 's1', 'subagents', 'agent-1.jsonl'),
+      `${JSON.stringify(assistantText('2026-12-16T11:05:00Z', parent, 's1', 'sa7', 'Subagent work', { input_tokens: 7, output_tokens: 2 }, true))}\n`,
+    );
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out, '--usage'], parent);
+    expect(result.status, result.stderr).toBe(0);
+    const lines = readFileSync(join(out, 'usage.md'), 'utf-8').split('\n');
+    // The fixture's own sidechain row (3 input, 1 output) plus the subagent transcript (7 input, 2 output).
+    expect(lines).toContain('| 2026-W51 | sidechain | 10 | 3 |');
+  });
+
+  it('reads only the transcripts of the project it reports', () => {
+    const other = join(root, 'other-proj');
+    mkdirSync(other, { recursive: true });
+    git(other, ['init', '-q']);
+    writeTranscript('-other-proj', 'o1.jsonl', [userPrompt('2026-12-16T12:00:00Z', other, 'o1', 'Other project work')]);
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out], parent);
+    expect(result.status, result.stderr).toBe(0);
+    expect((JSON.parse(result.stdout) as Summary).transcripts_read).toBe(2);
+    expect(readFileSync(join(out, 'timeline.md'), 'utf-8')).not.toContain('Other project work');
+  });
+
+  it('reports the transcripts of a removed worktree as unplaced instead of dropping them silently', () => {
+    writeTranscript('-gone-wt', 'g1.jsonl', [userPrompt('2026-12-16T13:00:00Z', join(root, 'gone-wt'), 'g1', 'Removed worktree work')]);
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out], parent);
+    expect(result.status, result.stderr).toBe(0);
+    expect((JSON.parse(result.stdout) as Summary).unplaced_transcripts).toBe(1);
+    expect(readFileSync(join(out, 'timeline.md'), 'utf-8')).not.toContain('Removed worktree work');
+  });
+
+  it('counts every commit of a long history without a git output error', () => {
+    manyCommits(parent, 20_000);
+    const out = join(root, 'out');
+    const result = run(TIMELINE, ['--out', out], parent);
+    expect(result.status, result.stderr).toBe(0);
+    // The three fixture commits and the 20000 of the long history.
+    expect((JSON.parse(result.stdout) as Summary).sources.commits).toBe(20_003);
+  }, 180_000);
+});
+
+describe('Windows executable search', () => {
+  it('hardens the search in each project-journey script before it runs git', () => {
+    for (const script of [TIMELINE, WEEKS, YEAR]) {
+      const text = readFileSync(script, 'utf-8');
+      expect(text, script).toMatch(/^import \{ hardenWindowsExeSearch \} from /m);
+      expect(text, script).toMatch(/^hardenWindowsExeSearch\(\);$/m);
+    }
   });
 });
 
@@ -269,5 +351,59 @@ describe('year-review.mjs', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('brak danych');
     expect(existsSync(join(work, '.omc', 'journey', 'year-2026.html'))).toBe(false);
+  });
+
+  it('reports the figures of the year, counting only the sessions and commits inside it', () => {
+    writeYear();
+    // The year boundary: a prompt at 23:59 on the last day of 2025 and one at midnight on 1 January 2027 are outside 2026.
+    writeTranscript('-parent-proj', 'edge-before.jsonl', [userPrompt('2025-12-31T23:59:00Z', parent, 'eb', 'EDGE-BEFORE')]);
+    writeTranscript('-parent-proj', 'edge-after.jsonl', [userPrompt('2027-01-01T00:00:00Z', parent, 'ea', 'EDGE-AFTER')]);
+    const work = join(root, 'work');
+    mkdirSync(work, { recursive: true });
+    const result = run(YEAR, ['--year', '2026'], work);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('sessions: 3\n');
+    expect(result.stdout).toContain('prompts: 3\n');
+    expect(result.stdout).toContain('tokens: 6\n');
+    expect(result.stdout).toContain('cache_tokens: 0\n');
+    expect(result.stdout).toContain('projects: 1\n');
+    expect(result.stdout).toContain('busiest_day: 2026-02-01 (1)\n');
+    expect(result.stdout).toContain('longest_streak_days: 1\n');
+    // The three fixture commits of 2026 (the parent repository's commits are dated 16 and 17 December 2026).
+    expect(result.stdout).toContain('commits: 3\n');
+  });
+
+  it('labels the commit figure as commits of the repositories, not as the owner\'s commits', () => {
+    writeYear();
+    const work = join(root, 'work');
+    mkdirSync(work, { recursive: true });
+    expect(run(YEAR, ['--year', '2026'], work).status).toBe(0);
+    expect(readFileSync(join(work, '.omc', 'journey', 'year-2026.html'), 'utf-8')).toContain('<th>Commits in the repositories</th>');
+  });
+
+  it('does not count a removed worktree as a project and reports its transcript as unplaced', () => {
+    writeYear();
+    writeTranscript('-gone-wt', 'gone.jsonl', [userPrompt('2026-07-01T10:00:00Z', join(root, 'gone-wt'), 'gone', 'MARKER-GONE work')]);
+    const work = join(root, 'work');
+    mkdirSync(work, { recursive: true });
+    const result = run(YEAR, ['--year', '2026'], work);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain('projects: 1\n');
+    expect(result.stdout).toContain('unplaced_transcripts: 1\n');
+  });
+});
+
+describe('git helper isolation', () => {
+  it('builds fixture commits under a global git config that cannot sign', () => {
+    const config = join(root, 'signing.gitconfig');
+    writeFileSync(config, '[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent/gpg-for-test\n');
+    const saved = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = config;
+    try {
+      expect(() => commitAt(parent, 'd.txt', 'fourth subject', '2026-12-18T09:00:00Z')).not.toThrow();
+    } finally {
+      if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = saved;
+    }
   });
 });
