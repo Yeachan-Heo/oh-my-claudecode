@@ -1303,7 +1303,7 @@ let discordBackoffUntil = 0;
 /**
  * Poll Discord for new replies and inject them.
  */
-async function pollDiscord(
+export async function pollDiscord(
   config: ReplyListenerDaemonConfig,
   state: ReplyListenerState,
   rateLimiter: RateLimiter,
@@ -1376,7 +1376,8 @@ async function pollDiscord(
         messageId: msg.id,
         text: msg.content,
       };
-      noteFollowThroughMessage(inbound, log);
+      // Captured only from an authorized author, as the other platforms capture only their authorized senders or chat
+      if (config.authorizedDiscordUserIds.includes(msg.author.id)) noteFollowThroughMessage(inbound, log);
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.message_reference?.message_id
         ? lookupByMessageId("discord-bot", msg.message_reference.message_id)
@@ -1575,7 +1576,8 @@ export async function pollTelegram(
       }
 
       const inbound = telegramInbound(msg);
-      noteFollowThroughMessage(inbound, log);
+      // Captured only from the configured chat, the only chat the listener is authorized for on Telegram
+      if (String(msg.chat.id) === config.telegramChatId) noteFollowThroughMessage(inbound, log);
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.reply_to_message?.message_id
         ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))

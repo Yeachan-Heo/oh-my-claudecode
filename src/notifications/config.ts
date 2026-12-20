@@ -939,7 +939,9 @@ function parsePositiveInt(value: unknown): number | undefined {
 export function getFollowThroughConfig(): FollowThroughPolicy {
   const raw = readRawConfig();
   const followThrough = (raw?.notifications as any)?.followThrough;
-  const ownerId = followThrough?.ownerId;
+  const rawOwnerId = followThrough?.ownerId;
+  // Telegram ids are numbers in JSON as often as strings; a whole number is the same id as its digits.
+  const ownerId = typeof rawOwnerId === "number" && Number.isSafeInteger(rawOwnerId) ? String(rawOwnerId) : rawOwnerId;
   if (ownerId !== undefined && (typeof ownerId !== "string" || ownerId.trim() === "")) {
     throw new Error("notifications.followThrough.ownerId must be a non-empty platform id");
   }
