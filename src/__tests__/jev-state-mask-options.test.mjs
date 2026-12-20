@@ -333,6 +333,44 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('does not join heredoc lines ending in an even number of backslashes', () => {
+    const slash = String.fromCharCode(92);
+    const input = [
+      "bash -c 'curl $(cat <<EOF",
+      `https://example.com/${slash}${slash}`,
+      'EOF',
+      `) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('decodes escaped wrapper quotes in heredoc delimiters', () => {
+    const slash = String.fromCharCode(92);
+    const q = slash + '"';
+    const input = [
+      `bash -c "curl $(cat <<${q}EOF${q}`,
+      'https://example.com/',
+      'EOF',
+      `) -U user:${SECRET}"`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('decodes ANSI-C quoted heredoc delimiters', () => {
+    const input = [
+      `bash -c "curl $(cat <<$'EOF'`,
+      'https://example.com/',
+      'EOF',
+      `) -U user:${SECRET}"`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('does not treat argument keywords as command-position case keywords', () => {
+    const input = `bash -c 'curl $(echo if case x in >&2; printf https://example.com) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],

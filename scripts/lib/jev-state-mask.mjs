@@ -502,10 +502,14 @@ function lexShell(text) {
             const rawLine = text.slice(k, lineEnd);
             const atNewline = lineEnd < end;
             k = atNewline ? lineEnd + (text[lineEnd] === '\\' ? 2 : 1) : end;
-            if (!quoted && atNewline && rawLine.endsWith('\\')) {
-              line += rawLine.slice(0, -1);
-              if (k >= end) break;
-              continue;
+            if (!quoted && atNewline) {
+              let backslashes = 0;
+              for (let p = rawLine.length - 1; p >= 0 && rawLine[p] === '\\'; p--) backslashes++;
+              if (backslashes % 2 === 1) {
+                line += rawLine.slice(0, -1);
+                if (k >= end) break;
+                continue;
+              }
             }
             line += rawLine;
             break;
@@ -718,6 +722,49 @@ function lexShell(text) {
           if (/\s/.test(d) || /[;&|()<>]/.test(d)) break;
           if (d === '\\' && (text[k + 1] === 'n' || text[k + 1] === 'r')) break;
           hasDelim = true;
+          if (escapedQuotes && d === '\\' && text[k + 1] === '"') {
+            quoted = true;
+            k += 2;
+            while (k < end) {
+              if (text[k] === '\\' && text[k + 1] === '"') {
+                k += 2;
+                break;
+              }
+              if (text[k] === '\\' && k + 1 < end) {
+                const next = text[k + 1];
+                if (next === '$' || next === '`' || next === '"' || next === '\\') {
+                  delim += next;
+                  k += 2;
+                } else {
+                  delim += '\\';
+                  k++;
+                }
+              } else {
+                delim += text[k];
+                k++;
+              }
+            }
+            continue;
+          }
+          if (d === '$' && text[k + 1] === "'") {
+            quoted = true;
+            k += 2;
+            while (k < end && text[k] !== "'") {
+              if (text[k] === '\\' && k + 1 < end) {
+                const e = text[k + 1];
+                if (e === 'n') delim += '\n';
+                else if (e === 't') delim += '\t';
+                else if (e === 'r') delim += '\r';
+                else delim += e;
+                k += 2;
+              } else {
+                delim += text[k];
+                k++;
+              }
+            }
+            if (text[k] === "'") k++;
+            continue;
+          }
           if (d === '\\' && k + 1 < end) {
             quoted = true;
             delim += text[k + 1];
@@ -763,8 +810,9 @@ function lexShell(text) {
           if (top === 'start' && token === 'in') cases[cases.length - 1] = 'pattern';
           else if (token === 'esac' && top !== 'start') cases.pop();
         }
-        if (token === 'case' && commandStart) cases.push('start');
-        commandStart = /^(?:then|do|else|elif|if|while|until|!)$/.test(token);
+        const wasCommandStart = commandStart;
+        if (token === 'case' && wasCommandStart) cases.push('start');
+        commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until)$/.test(token);
         if (cases.length > 0 && cases[cases.length - 1] === 'pattern') commandStart = false;
         atWordStart = false;
         j = k;
