@@ -2264,6 +2264,44 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
     expect(readFileSync(companion, 'utf-8')).toBe('keep companion\n');
   });
 
+  it('uses the registered cache resolution when both plugin-root variables are unset during a doctor repair', () => {
+    const fixture = createIssue3743Fixture();
+    const configDir = join(fixture.homeRoot, '.claude');
+    const currentCache = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
+    const registeredRoot = join(currentCache, '9.9.10');
+    const canonicalRegistered = `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.10 -->\n# Registered cache\n<!-- OMC:END -->\n`;
+    mkdirSync(join(registeredRoot, 'docs'), { recursive: true });
+    installSetupSurface(registeredRoot);
+    writeFileSync(join(registeredRoot, 'docs', 'CLAUDE.md'), canonicalRegistered);
+    writeFileSync(join(registeredRoot, 'package.json'), JSON.stringify({ version: '9.9.10' }));
+    buildCoordinatorFixture(registeredRoot, canonicalRegistered, '9.9.10');
+    writeInstalledPlugins(fixture.homeRoot, registeredRoot);
+
+    const skillPath = join(configDir, 'skills', 'wiki', 'SKILL.md');
+    mkdirSync(join(configDir, 'skills', 'wiki'), { recursive: true });
+    writeFileSync(skillPath, '# User-managed wiki skill\n');
+
+    const result = spawnSync('bash', [join(fixture.checkoutRoot, 'scripts', 'setup-claude-md.sh'), 'global', 'overwrite'], {
+      cwd: fixture.projectRoot,
+      env: {
+        ...process.env,
+        HOME: fixture.homeRoot,
+        CLAUDE_CONFIG_DIR: configDir,
+        OMC_SETUP_DOCTOR_REPAIR: '1',
+        CLAUDE_PLUGIN_ROOT: '',
+        OMC_PLUGIN_ROOT: '',
+      },
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+
+    expect(result.status).toBe(0);
+    const installed = readFileSync(join(configDir, 'CLAUDE.md'), 'utf-8');
+    expect(installed).toContain('9.9.10');
+    expect(installed).not.toContain('9.9.9');
+    expect(readFileSync(skillPath, 'utf-8')).toBe('# User-managed wiki skill\n');
+  });
+
   it('classifies a symlinked managed-cache doctor root lexically instead of by its target', () => {
     const fixture = createIssue3743Fixture();
     const configDir = join(fixture.homeRoot, '.claude');
