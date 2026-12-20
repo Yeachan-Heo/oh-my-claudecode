@@ -1,10 +1,12 @@
 /**
  * Text-to-speech engine for the local voice conversation.
  *
- * OMC_VOICE_TTS_CMD is an argv template (no shell): `{text_path}`, `{audio_path}`
- * and `{voice}` are replaced inside each token after the template is split, so a
- * voice name or a path with spaces stays one argument. Without the template the
- * platform engine is used: `say` on macOS, `espeak-ng` on Linux.
+ * OMC_VOICE_TTS_CMD is the argv template that speaks a reply (no shell): `{text_path}` and
+ * `{voice}` are replaced inside each token after the template is split, so a voice name or a path
+ * with spaces stays one argument. A speak template with `{audio_path}` is refused.
+ * OMC_VOICE_TTS_WAV_CMD is the same kind of template for a file render (a Telegram voice note): it
+ * must contain `{audio_path}`, the WAV file it writes. Without a template the platform engine is
+ * used: `say` on macOS, `espeak-ng` on Linux, in speak form or in file form.
  *
  * The engine runs with an environment that has no OMC variables and no
  * credentials (names ending in _API_KEY, _TOKEN, _SECRET or _PASSWORD).
@@ -102,7 +104,7 @@ function fill(token: string, values: Record<string, string>): string {
  * form that writes a WAV file to {audio_path} instead of speaking.
  */
 function engineTemplate(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, voice: string, synth = false): string[] {
-  const configured = env.OMC_VOICE_TTS_CMD?.trim();
+  const configured = (synth ? env.OMC_VOICE_TTS_WAV_CMD : env.OMC_VOICE_TTS_CMD)?.trim();
   if (configured) return splitArgv(configured);
   const voiceArgs = voice ? ["-v", "{voice}"] : [];
   if (platform === "darwin") {
@@ -115,7 +117,7 @@ function engineTemplate(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, voice
       ? ["espeak-ng", ...voiceArgs, "-f", "{text_path}", "-w", "{audio_path}"]
       : ["espeak-ng", ...voiceArgs, "-f", "{text_path}"];
   }
-  throw new Error(`no default voice engine on ${platform}; set OMC_VOICE_TTS_CMD`);
+  throw new Error(`no default voice engine on ${platform}; set ${synth ? "OMC_VOICE_TTS_WAV_CMD" : "OMC_VOICE_TTS_CMD"}`);
 }
 
 function speakerPidPath(): string {
@@ -203,6 +205,10 @@ export function speak(text: string, options: TtsOptions = {}): number | null {
   const env = options.env ?? process.env;
   const voice = options.voice ?? "";
   const template = engineTemplate(env, options.platform ?? process.platform, voice);
+  // A file render fills {audio_path}; a speak template with it would speak with an empty path.
+  if (template.some((token) => token.includes("{audio_path}"))) {
+    throw new Error("OMC_VOICE_TTS_CMD has {audio_path}, which only a voice note fills in: move that template to OMC_VOICE_TTS_WAV_CMD");
+  }
   stopSpeaking();
 
   const stateRoot = getGlobalOmcStateRoot();
@@ -247,7 +253,7 @@ export function synthesizeToFile(text: string, wavPath: string, options: TtsOpti
   }
   // Checked before the engine runs: a template without {audio_path} would play the speech on this machine and then fail.
   if (!template.some((token) => token.includes("{audio_path}"))) {
-    return Promise.reject(new Error("OMC_VOICE_TTS_CMD has no {audio_path}, so it cannot write the WAV file a voice note needs"));
+    return Promise.reject(new Error("OMC_VOICE_TTS_WAV_CMD has no {audio_path}, so it cannot write the WAV file a voice note needs"));
   }
   const workDir = mkdtempSync(join(tmpdir(), "omc-tts-"));
   const textPath = join(workDir, "text.txt");
