@@ -13,5 +13,8 @@
  */
 
 import { readPresence } from '../dist/lib/presence.js';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 console.log(JSON.stringify(await readPresence()));

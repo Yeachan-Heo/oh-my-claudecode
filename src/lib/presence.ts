@@ -51,6 +51,8 @@ const MAX_IDLE_SECONDS = 30 * 24 * 60 * 60;
 const QUERY_TIMEOUT_MS = 2000;
 // Add-Type compiles C# on every call, which takes longer than the other queries.
 const POWERSHELL_TIMEOUT_MS = 5000;
+// A hint reads the source at most this often per session; between reads it reuses the recorded state.
+const HINT_REUSE_MS = 30_000;
 const DEFAULT_SKIP_EVENTS = "session-idle";
 // These events block a pipeline waiting for the user, so they are never skipped.
 const NEVER_SKIPPED_EVENTS: ReadonlySet<string> = new Set(["ask-user-question", "approval-request"]);
@@ -90,6 +92,12 @@ function parseSeconds(output: string): number {
   const text = output.trim();
   if (!/^\d+(\.\d+)?$/.test(text)) throw new Error(`not a number: ${text}`);
   return Number(text);
+}
+
+/** Windows searches the current directory for bare program names, so PowerShell is run by its System32 path. */
+function powershellFile(env: NodeJS.ProcessEnv): string {
+  const root = env.SystemRoot ?? env.SYSTEMROOT;
+  return root ? `${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` : "powershell";
 }
 
 function commandSetting(env: NodeJS.ProcessEnv): string | undefined {
@@ -164,7 +172,7 @@ export async function readPresence(options: ReadPresenceOptions = {}): Promise<P
       source: "powershell",
       idleSeconds: async () =>
         parseSeconds(
-          await run("powershell", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
+          await run(powershellFile(env), ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
             timeoutMs: POWERSHELL_TIMEOUT_MS,
             env,
           }),
@@ -217,12 +225,17 @@ export function presenceProfileForState(state: PresenceState, env: NodeJS.Proces
   return undefined;
 }
 
-function readRecordedState(file: string): PresenceState | undefined {
+interface RecordedPresence {
+  state: PresenceState;
+  readAtMs: number;
+}
+
+function readRecordedPresence(file: string): RecordedPresence | undefined {
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf-8")) as { state?: unknown };
-    return typeof parsed.state === "string" && PRESENCE_STATES.has(parsed.state)
-      ? (parsed.state as PresenceState)
-      : undefined;
+    const parsed = JSON.parse(readFileSync(file, "utf-8")) as { state?: unknown; readAtMs?: unknown };
+    if (typeof parsed.state !== "string" || !PRESENCE_STATES.has(parsed.state)) return undefined;
+    if (typeof parsed.readAtMs !== "number") return undefined;
+    return { state: parsed.state as PresenceState, readAtMs: parsed.readAtMs };
   } catch {
     return undefined;
   }
@@ -233,20 +246,51 @@ export function presenceHintEnabled(env: NodeJS.ProcessEnv = process.env): boole
   return env.OMC_PRESENCE_HINT === "1";
 }
 
+export interface PresenceHintCheck {
+  /** The line for the model context, or "" when nothing should be added. */
+  line: string;
+  /**
+   * Records the reading for this session. Call it only after the output that
+   * carries `line` has been written: a line that was dropped is then due again.
+   */
+  commit: () => void;
+}
+
+const NO_PRESENCE_HINT: PresenceHintCheck = { line: "", commit: () => {} };
+
 /**
- * Hint line for the model context, or "" when nothing should be added.
+ * Hint line for the model context, with the commit that records the reading.
  * The line is `user_presence=<state>` with no times and no names, so it stays
  * byte-identical while the state does not change. Without `force`, it is
  * returned only when the state differs from the one recorded for this session.
+ * A recorded reading younger than HINT_REUSE_MS is reused, so a prompt does not
+ * start the source again.
  */
-export async function presenceHint(options: PresenceHintOptions): Promise<string> {
-  if (!presenceHintEnabled(options.env) || !SESSION_ID_PATTERN.test(options.sessionId)) return "";
+export async function presenceHintCheck(options: PresenceHintOptions): Promise<PresenceHintCheck> {
+  if (!presenceHintEnabled(options.env) || !SESSION_ID_PATTERN.test(options.sessionId)) return NO_PRESENCE_HINT;
 
-  const { state } = await readPresence(options);
+  const nowMs = options.nowMs ?? Date.now();
   const recordFile = join(options.stateDir, `presence-${options.sessionId}.json`);
-  if (!options.force && readRecordedState(recordFile) === state) return "";
+  const recorded = readRecordedPresence(recordFile);
+  const reusable = recorded !== undefined && nowMs >= recorded.readAtMs && nowMs - recorded.readAtMs < HINT_REUSE_MS;
+  const state = reusable && recorded ? recorded.state : (await readPresence(options)).state;
 
-  ensureDirSync(options.stateDir);
-  atomicWriteFileSync(recordFile, `${JSON.stringify({ state })}\n`);
-  return `user_presence=${state}`;
+  const line = !options.force && recorded?.state === state ? "" : `user_presence=${state}`;
+  const commit = (): void => {
+    if (reusable) return;
+    try {
+      ensureDirSync(options.stateDir);
+      atomicWriteFileSync(recordFile, `${JSON.stringify({ state, readAtMs: nowMs })}\n`);
+    } catch {
+      // The record is only a cache: without it the next prompt reads the source again.
+    }
+  };
+  return { line, commit };
+}
+
+/** The hint line, recorded at once. Callers that write the line later use presenceHintCheck. */
+export async function presenceHint(options: PresenceHintOptions): Promise<string> {
+  const { line, commit } = await presenceHintCheck(options);
+  commit();
+  return line;
 }

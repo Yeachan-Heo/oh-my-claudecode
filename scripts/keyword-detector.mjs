@@ -37,7 +37,7 @@ import { isJevShadowOptedIn, recordJevApplied, recordJevShadow, setJevHookContex
 import { choiceOf } from './lib/jev-answers.mjs';
 import { createPrdScaffold } from './lib/ralph-startup.mjs';
 import { recordPromptShape } from './lib/plan-turn-guard.mjs';
-import { presenceHintLine } from './lib/presence-hint.mjs';
+import { presenceHintCheck } from './lib/presence-hint.mjs';
 
 // Resolve OMC package root: CLAUDE_PLUGIN_ROOT (plugin system) or derive from this script's location
 const _omcRoot = process.env.CLAUDE_PLUGIN_ROOT ||
@@ -2151,8 +2151,11 @@ async function taskListPromptNotes(data, prompt, options) {
  */
 // Presence hint for this prompt, '' when none is due (set in main before any output).
 let presenceHintForPrompt = '';
+// Records the presence reading; runs only when an output is written (see presenceHintCheck).
+let commitPresenceHintForPrompt = () => {};
 
 function createHookOutput(additionalContext) {
+  commitPresenceHintForPrompt();
   const context = presenceHintForPrompt
     ? [additionalContext, presenceHintForPrompt].filter(Boolean).join('\n')
     : additionalContext;
@@ -2334,7 +2337,9 @@ async function main() {
       return;
     }
     if (ownership) attachSystemMessage(ownership.text);
-    presenceHintForPrompt = await presenceHintLine(join(omcRoot, 'state'), sessionId);
+    const presence = await presenceHintCheck(join(omcRoot, 'state'), sessionId);
+    presenceHintForPrompt = presence.line;
+    commitPresenceHintForPrompt = presence.commit;
     await attachJevDeliveryGuardMessage(data, omcRoot);
     // Opt-in plan turn guard (OMC_PLAN_TURN_GUARD=1): records the prompt before the early exits below.
     await recordPromptShape(data);
