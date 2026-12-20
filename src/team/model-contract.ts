@@ -511,12 +511,16 @@ export function buildValidatedWorkerLaunchDescriptor(
   appendedArgs: readonly string[] = [],
 ): WorkerLaunchDescriptor {
   const [binary, ...args] = buildWorkerArgv(agentType, config);
+  // Claude's --allowedTools and --add-dir take lists, so a positional prompt after them would be read as one more
+  // rule or directory. `--` ends the lists; launches without those options keep their argv.
+  const listEnd = agentType === 'claude' && appendedArgs.length > 0
+    && args.some(arg => arg === '--allowedTools' || arg === '--add-dir') ? ['--'] : [];
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
     provider: agentType,
     model: config.model ?? null,
     binary,
-    args: [...args, ...appendedArgs],
+    args: [...args, ...listEnd, ...appendedArgs],
   });
 }
 
