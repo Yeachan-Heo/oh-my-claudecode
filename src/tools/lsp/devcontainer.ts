@@ -90,6 +90,11 @@ export function resolveDevContainerContext(workspaceRoot: string): DevContainerC
   return bestMatch?.context ?? null;
 }
 
+// path.relative() can return an absolute path, for example across two drives on Windows.
+export function isOutsideWorkspace(relativePath: string): boolean {
+  return relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath);
+}
+
 export function hostPathToContainerPath(filePath: string, context: DevContainerContext | null | undefined): string {
   if (!context) {
     return resolve(filePath);
@@ -100,7 +105,7 @@ export function hostPathToContainerPath(filePath: string, context: DevContainerC
   if (relativePath === '') {
     return context.containerWorkspaceRoot;
   }
-  if (relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) {
+  if (isOutsideWorkspace(relativePath)) {
     return resolvedPath;
   }
 
@@ -314,7 +319,7 @@ function deriveContainerWorkspaceRoot(
     }
 
     const relativePath = relative(source, hostWorkspaceRoot);
-    if (relativePath === '' || relativePath === '..' || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) {
+    if (relativePath === '' || isOutsideWorkspace(relativePath)) {
       continue;
     }
 
