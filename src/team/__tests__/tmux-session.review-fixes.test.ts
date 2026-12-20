@@ -31,6 +31,25 @@ describe("redactBoundedDiagnostic secret shapes", () => {
       redactBoundedDiagnostic(new Error('{"API_KEY": "sk-json-secret"}')),
     ).not.toContain("sk-json-secret");
   });
+
+  it("redacts a bare JSON secret value that contains an escaped quote", () => {
+    expect(
+      redactBoundedDiagnostic(new Error('{"API_KEY": "ab\\"cd"}')),
+    ).toBe('{"API_KEY": "<redacted>"}');
+  });
+
+  it("redacts a shell-quoted secret that nests an apostrophe escape", () => {
+    expect(
+      redactBoundedDiagnostic(
+        new Error(`OPENAI_API_KEY='"'"'sk-abc123'"'"' codex`),
+      ),
+    ).toBe("<redacted> codex");
+    expect(
+      redactBoundedDiagnostic(
+        new Error(`OPENAI_API_KEY='sk abc'"'"'tail' codex`),
+      ),
+    ).toBe("<redacted> codex");
+  });
 });
 
 describe("providerForTeamTarget with a cmux session and a tmux pane", () => {
@@ -100,6 +119,76 @@ describe("verifyTeamTargetOwnership cmux pane scan", () => {
       }),
     ).resolves.toMatchObject({ kind: "owned", provider: "cmux" });
     expect(cmuxExec).toHaveBeenCalledTimes(3);
+  });
+
+  describe("unreadable or empty pane listings", () => {
+    const target: MailboxNotificationTarget = {
+      provider: "cmux",
+      providerTarget: "cmux:ws-1",
+      recipient: "worker",
+      recipientRole: "worker",
+      paneId: "surf-2",
+    };
+    // Maps each pane id to the raw list-pane-surfaces stdout for that pane.
+    const verifyWithPanes = (listings: Record<string, string>) =>
+      verifyTeamTargetOwnership(target, {
+        tmuxExec: vi.fn(),
+        cmuxExec: vi.fn(async (args: string[]) => {
+          if (args.includes("list-panes")) {
+            return {
+              stdout: JSON.stringify({
+                panes: Object.keys(listings).map((id) => ({ id })),
+              }),
+              stderr: "",
+            };
+          }
+          const pane = args[args.indexOf("--pane") + 1] ?? "";
+          return { stdout: listings[pane] ?? "", stderr: "" };
+        }),
+      });
+
+    it("does not report foreign after an unreadable pane listing", async () => {
+      await expect(
+        verifyWithPanes({
+          "pane-1": "not json",
+          "pane-2": JSON.stringify([{ id: "surf-1" }]),
+        }),
+      ).resolves.toEqual({ kind: "unavailable" });
+    });
+
+    it("reports owned when the target is in a later pane after an unreadable listing", async () => {
+      await expect(
+        verifyWithPanes({
+          "pane-1": "not json",
+          "pane-2": JSON.stringify([{ id: "surf-2" }]),
+        }),
+      ).resolves.toMatchObject({ kind: "owned", provider: "cmux" });
+    });
+
+    it("reports foreign only when every pane is readable and lacks the target", async () => {
+      await expect(
+        verifyWithPanes({
+          "pane-1": JSON.stringify([{ id: "surf-1" }]),
+          "pane-2": JSON.stringify([{ id: "surf-3" }]),
+        }),
+      ).resolves.toEqual({ kind: "foreign" });
+    });
+
+    it("does not report foreign for a listing whose entries lack an id", async () => {
+      await expect(
+        verifyWithPanes({
+          "pane-1": JSON.stringify([{ ref: "surface:12" }]),
+        }),
+      ).resolves.toEqual({ kind: "unavailable" });
+    });
+
+    it("does not report foreign for an empty pane listing", async () => {
+      await expect(
+        verifyWithPanes({
+          "pane-1": JSON.stringify({ surfaces: [] }),
+        }),
+      ).resolves.toEqual({ kind: "unavailable" });
+    });
   });
 });
 
