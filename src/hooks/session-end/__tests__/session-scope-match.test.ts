@@ -12,7 +12,8 @@ vi.mock('../../../tools/python-repl/bridge-manager.js', () => ({
   })),
 }));
 
-import { cleanupMissionState, cleanupTransientState, processSessionEndCleanupWorker } from '../index.js';
+import { cleanupMissionState, cleanupSessionPython, cleanupTransientState, processSessionEndCleanupWorker } from '../index.js';
+import { sessionEndJobPath } from '../cleanup-manifest.js';
 import { cleanupBridgeSessions } from '../../../tools/python-repl/bridge-manager.js';
 
 describe('session end: agent replay logs of other sessions', () => {
@@ -40,6 +41,17 @@ describe('session end: agent replay logs of other sessions', () => {
 
     expect(fs.existsSync(path.join(stateDir, 'agent-replay-session-A.jsonl'))).toBe(false);
     expect(fs.existsSync(path.join(stateDir, 'agent-replay-session-B.jsonl'))).toBe(true);
+  });
+
+  it('removes the ending session replay log when its id has characters the file name replaces', () => {
+    // The writer names the log agent-replay-ses_2026_12.jsonl for the id 'ses.2026:12'.
+    fs.writeFileSync(path.join(stateDir, 'agent-replay-ses_2026_12.jsonl'), '{}\n');
+    fs.writeFileSync(path.join(stateDir, 'agent-replay-ses_2026_13.jsonl'), '{}\n');
+
+    cleanupTransientState(tmpRoot, 'ses.2026:12');
+
+    expect(fs.existsSync(path.join(stateDir, 'agent-replay-ses_2026_12.jsonl'))).toBe(false);
+    expect(fs.existsSync(path.join(stateDir, 'agent-replay-ses_2026_13.jsonl'))).toBe(true);
   });
 
   it('still sweeps every agent replay log when no endingSessionId is given (legacy callers)', () => {
@@ -101,6 +113,58 @@ describe('cleanupMissionState: session id matching', () => {
       'session:other-7',
     ]);
     expect(left).toEqual(['session:other-7']);
+  });
+});
+
+describe('cleanupSessionPython: transcript path of an existing session-end job', () => {
+  let tmpRoot: string;
+
+  beforeEach(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-session-end-job-'));
+    vi.stubEnv('HOME', tmpRoot);
+    vi.stubEnv('USERPROFILE', tmpRoot);
+    vi.mocked(cleanupBridgeSessions).mockClear();
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  });
+
+  it('reads the transcript path the job holds and leaves the job file unchanged', async () => {
+    const sessionId = 'session-789';
+    const transcriptPath = path.join(tmpRoot, 'transcript.jsonl');
+    fs.writeFileSync(
+      transcriptPath,
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          content: [
+            { type: 'tool_use', name: 'python_repl', input: { action: 'execute', researchSessionID: 'bridge-D' } },
+          ],
+        },
+      }),
+      'utf-8',
+    );
+    const jobPath = sessionEndJobPath(tmpRoot, sessionId);
+    fs.mkdirSync(path.dirname(jobPath), { recursive: true });
+    fs.writeFileSync(
+      jobPath,
+      JSON.stringify({
+        version: 1,
+        sessionId,
+        revision: 3,
+        producers: { core: { state: 'absent' }, wiki: { state: 'absent' } },
+        actions: { 'python-cleanup': { status: 'pending', payload: { transcriptPath } } },
+      }),
+    );
+    const before = fs.readFileSync(jobPath, 'utf-8');
+
+    await cleanupSessionPython(tmpRoot, sessionId);
+
+    expect(cleanupBridgeSessions).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(cleanupBridgeSessions).mock.calls[0]?.[0]).toEqual(['bridge-D']);
+    expect(fs.readFileSync(jobPath, 'utf-8')).toBe(before);
   });
 });
 
