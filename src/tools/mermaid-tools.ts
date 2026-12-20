@@ -78,13 +78,13 @@ async function renderDiagram(mermaid: string, options: RenderOptions, timeoutMs:
     }
   }
   const name = 'beautiful-' + 'mermaid';
-  const meta = import.meta as ImportMeta & { resolve?: (specifier: string) => string };
-  if (typeof meta.resolve !== 'function') {
+  const resolve = (import.meta as unknown as { resolve?: (specifier: string) => string }).resolve;
+  if (typeof resolve !== 'function') {
     throw new Error('Mermaid renderer is not available; run \`npm run build\` (module resolution is unavailable)');
   }
   let rendererUrl: string;
   try {
-    rendererUrl = meta.resolve(name);
+    rendererUrl = resolve(name);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new Error(`Mermaid renderer is not available; run \`npm run build\` (${reason})`);
