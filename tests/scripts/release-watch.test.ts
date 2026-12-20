@@ -508,19 +508,54 @@ describe.skipIf(!POSIX)('sweep', () => {
     expect(out.done).toBe(false);
   });
 
-  it('recovers a watch lock left by a dead process and removes it after the operation', () => {
+  it('recovers stale watch and reclaim locks left by a dead process and removes them', () => {
     writeState({});
     const lockDir = `${statePathOf(TAG)}.lock`;
-    mkdirSync(lockDir, { recursive: true });
-    writeFileSync(
-      join(lockDir, 'owner.json'),
-      JSON.stringify({ token: 'dead-owner', pid: 2_147_483_647, createdAt: new Date(0).toISOString() }),
-    );
+    const reclaimDir = `${lockDir}.reclaim`;
+    for (const dir of [lockDir, reclaimDir]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'owner.json'),
+        JSON.stringify({ token: `dead-${dir}`, pid: 2_147_483_647, createdAt: new Date(0).toISOString() }),
+      );
+    }
 
     const r = runScript(['triage', TAG, '7']);
     expect(r.status, r.stderr).toBe(0);
     expect(existsSync(lockDir)).toBe(false);
+    expect(existsSync(reclaimDir)).toBe(false);
     expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8')).triaged_issues).toEqual([7]);
+  });
+
+  it('serializes competing stale-lock reclaimers without losing triage updates', async () => {
+    writeState({});
+    const lockDir = `${statePathOf(TAG)}.lock`;
+    const reclaimDir = `${lockDir}.reclaim`;
+    for (const dir of [lockDir, reclaimDir]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'owner.json'),
+        JSON.stringify({ token: `dead-${dir}`, pid: 2_147_483_647, createdAt: new Date(0).toISOString() }),
+      );
+    }
+    const runAsync = (args: string[]) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveRun) => {
+      const child = spawn(process.execPath, [SCRIPT, ...args], {
+        cwd: work,
+        env: { PATH: bin, OMC_STATE_DIR: join(work, 'omc-state') },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (chunk) => { stdout += chunk; });
+      child.stderr.on('data', (chunk) => { stderr += chunk; });
+      child.once('close', (code) => resolveRun({ code, stdout, stderr }));
+    });
+
+    const results = await Promise.all([runAsync(['triage', TAG, '7']), runAsync(['triage', TAG, '8'])]);
+    for (const result of results) expect(result.code, result.stderr).toBe(0);
+    expect(existsSync(lockDir)).toBe(false);
+    expect(existsSync(reclaimDir)).toBe(false);
+    expect(JSON.parse(readFileSync(statePathOf(TAG), 'utf8')).triaged_issues).toEqual([7, 8]);
   });
 
   it('serializes triage with an in-flight sweep so triage updates are not overwritten', async () => {

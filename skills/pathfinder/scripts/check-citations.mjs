@@ -18,11 +18,11 @@ hardenWindowsExeSearch();
 
 // `path:line` or `path:from-to`. Extensionless paths are accepted when they look like repository paths
 // (contain `/`) or resolve to an existing root-level file; prose such as `e.g.:3` is filtered out.
-const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_.@][\w./()\[\]@-]*):(\d+)(?:-(\d+))?/g;
+const CITATION = /(?<![\w./-])(\/?[A-Za-z0-9_.@+][\w./()\[\]@+-]*):(\d+)(?:-(\d+))?/g;
 const MERMAID_OPEN = /^\s*```mermaid\s*$/;
 const FENCE = /^\s*```/;
 const HEADING = /^#{1,3}\s/;
-const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)\b/;
+const MERMAID_KEYWORD = /^(flowchart|graph|subgraph|end|classDef|class|style|linkStyle|click|direction)(?![\w-])/;
 // `ID["label"]`, `ID[label]`, `ID("label")`, `ID(label)`, `ID{label}` and quoted variants.
 const NODE_DEF = /([A-Za-z0-9_][\w-]*)\s*(\["[^"]*"\]|\[[^\]]*\]|\("[^"]*"\)|\([^)]*\)|\{"[^"]*"\}|\{[^}]*\}|@\{[^}]*\})/g;
 const ASYMMETRIC_NODE_DEF = /([A-Za-z0-9_](?:[\w-]*[\w])?)\s*(>[^\]]*\])/g;

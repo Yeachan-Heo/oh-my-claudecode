@@ -26,6 +26,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
+import { withStateFileLockSync } from '../../../scripts/lib/state-lock.mjs';
 
 hardenWindowsExeSearch();
 
@@ -218,45 +219,24 @@ function isStaleLockDir(lockDir) {
   return Number.isSafeInteger(owner.pid) && owner.pid > 0 && !pidIsAlive(owner.pid);
 }
 
-/** Serializes stale-lock reclamation so two processes cannot remove one another's fresh lock. */
-async function reclaimStaleWatchLock(lockDir, waitStarted) {
-  const reclaimDir = `${lockDir}.reclaim`;
-  while (true) {
+/** Serializes stale-lock reclamation using OMC's cross-process state lock so competing reclaimers cannot race. */
+function reclaimStaleWatchLock(lockDir) {
+  const result = withStateFileLockSync(`${lockDir}.reclaim`, () => {
+    // Clean any legacy reclaim directory left by older runs; no active reclaimer can exist outside this lock.
     try {
-      mkdirSync(reclaimDir);
-      break;
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      if (isStaleLockDir(reclaimDir)) {
-        const owner = readLockOwner(reclaimDir);
-        if (owner?.token) removeOwnedLockDir(reclaimDir, owner.token);
-        else {
-          try {
-            rmSync(reclaimDir, { recursive: true, force: true });
-          } catch {}
-        }
-        continue;
-      }
-      if (Date.now() - waitStarted > LOCK_WAIT_MAX_MS) {
-        throw new Error(`timed out waiting for release-watch reclaim lock: ${reclaimDir}`);
-      }
-      await new Promise((resolveWait) => setTimeout(resolveWait, LOCK_RETRY_MS));
+      rmSync(`${lockDir}.reclaim`, { recursive: true, force: true });
+    } catch {}
+    if (!isStaleLockDir(lockDir)) return;
+    const owner = readLockOwner(lockDir);
+    if (owner?.token) removeOwnedLockDir(lockDir, owner.token);
+    else {
+      try {
+        rmSync(lockDir, { recursive: true, force: true });
+      } catch {}
     }
-  }
-  const reclaimToken = randomUUID();
-  try {
-    writeLockOwner(reclaimDir, reclaimToken);
-    if (isStaleLockDir(lockDir)) {
-      const owner = readLockOwner(lockDir);
-      if (owner?.token) removeOwnedLockDir(lockDir, owner.token);
-      else {
-        try {
-          rmSync(lockDir, { recursive: true, force: true });
-        } catch {}
-      }
-    }
-  } finally {
-    removeOwnedLockDir(reclaimDir, reclaimToken);
+  });
+  if (!result.acquired) {
+    throw new Error(`timed out waiting for release-watch reclaim lock: ${lockDir}`);
   }
 }
 
@@ -272,7 +252,7 @@ async function withWatchLock(filePath, callback) {
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error;
       if (isStaleLockDir(lockDir)) {
-        await reclaimStaleWatchLock(lockDir, waitStarted);
+        reclaimStaleWatchLock(lockDir);
         continue;
       }
       if (Date.now() - waitStarted > LOCK_WAIT_MAX_MS) {

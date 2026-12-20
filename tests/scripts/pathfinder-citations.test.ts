@@ -208,7 +208,7 @@ describe('pathfinder check-citations.mjs', () => {
     );
   });
 
-  it.each(['src/app/[slug]/page.tsx', 'src/app/@modal/page.tsx', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts'])(
+  it.each(['src/app/[slug]/page.tsx', 'src/app/@modal/page.tsx', 'src/routes/+page.svelte', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts'])(
     'accepts a citation containing route or leading-dot path segments: %s',
     (routePath) => {
       const fullPath = join(repo, routePath);
@@ -332,6 +332,14 @@ describe('pathfinder check-citations.mjs', () => {
       name: 'an uncited property-style Mermaid node declaration',
       overrides: {
         flowchart: '```mermaid\nflowchart TD\n  A["Cited<br/>src/a.ts:1"] --> B@{ shape: rect, label: "Uncited" }\n```\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a hyphenated Mermaid node id sharing a directive prefix',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD\n  graph-worker["Uncited"] --> B["Cited<br/>src/a.ts:1"]\n```\n',
       },
       file: join('01-flowcharts', 'main.md'),
       kind: 'node-no-citation',

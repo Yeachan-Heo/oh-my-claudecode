@@ -2197,7 +2197,13 @@ function isOmcManagedSkillDir(skillDir: string): boolean {
 // Skill scripts import shared helpers with `../../../scripts/lib/<file>.mjs`. In the plugin layout that resolves inside
 // the package, but a standalone install copies a skill into `<config>/skills/<skill>/`, where the same relative path is
 // `<config>/scripts/lib/`. Provision those helpers beside the standalone skills so the copied scripts remain runnable.
-const STANDALONE_SKILL_SCRIPT_LIB_FILES = ['glob.mjs', 'state-root.mjs', 'windows-search.mjs'] as const;
+const STANDALONE_SKILL_SCRIPT_LIB_FILES = [
+  'glob.mjs',
+  'regular-file.mjs',
+  'state-lock.mjs',
+  'state-root.mjs',
+  'windows-search.mjs',
+] as const;
 
 function ensureStandaloneSkillScriptHelpers(): void {
   const packageLibDir = join(getPackageDir(), 'scripts', 'lib');

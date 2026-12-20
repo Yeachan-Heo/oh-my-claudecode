@@ -152,7 +152,7 @@ describe('install() bundled skill destination collisions', () => {
   it('provisions the shared script helpers so copied standalone skill scripts run', async () => {
     const { result } = await installBundledSkills();
     expect(result.success).toBe(true);
-    for (const filename of ['glob.mjs', 'state-root.mjs', 'windows-search.mjs']) {
+    for (const filename of ['glob.mjs', 'regular-file.mjs', 'state-lock.mjs', 'state-root.mjs', 'windows-search.mjs']) {
       expect(existsSync(join(configDir, 'scripts', 'lib', filename)), filename).toBe(true);
     }
 
