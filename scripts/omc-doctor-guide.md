@@ -154,11 +154,14 @@ try { configDirReal = fs.realpathSync(configDir); } catch {}
 const defaultCompanion = path.resolve(configDirReal, 'CLAUDE-omc.md');
 const stripCode = (text) => {
   const lines = text.replace(/\r\n|\r/g, '\n').split('\n');
-  const kept = [];
+  const active = [];
+  let inParagraph = false;
+  let inIndented = false;
   let fence = null;
   let comment = false;
   let code = 0;
   let rawTag = null;
+  let rawUntil = null;
   let rawBlock = false;
   const withoutComments = (line) => {
     let out = '';
@@ -214,6 +217,10 @@ const stripCode = (text) => {
       if (new RegExp(`</${rawTag}\\s*>`, 'i').test(line)) rawTag = null;
       continue;
     }
+    if (rawUntil) {
+      if (rawUntil.test(line)) rawUntil = null;
+      continue;
+    }
     if (rawBlock) {
       if (/^[ \t]*$/.test(line)) rawBlock = false;
       continue;
@@ -224,40 +231,69 @@ const stripCode = (text) => {
       continue;
     }
     if (code && /^[ \t]*$/.test(line)) code = 0;
+    const rawBlank = /^[ \t]*$/.test(line);
+    const rawIndented = /^(?: {4}| {0,3}\t)/.test(line);
     if (!comment && !code) {
-      const raw = line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s/>]|$)/i);
+      if (inIndented) {
+        if (rawBlank || rawIndented) continue;
+        inIndented = false;
+        inParagraph = true;
+      } else if (rawIndented && !inParagraph) {
+        inIndented = true;
+        continue;
+      }
+      if (!inParagraph && /^ {0,3}\[(?!\s*\])(?:\\.|[^[\]\\])+\]:/.test(line)) continue;
+      const raw = line.match(/^ {0,3}<(pre|script|style|textarea)(?=[\s>])/i);
       if (raw) {
+        inParagraph = false;
         rawTag = raw[1].toLowerCase();
         if (new RegExp(`</${rawTag}\\s*>`, 'i').test(line.slice(raw[0].length))) rawTag = null;
         continue;
       }
-      if (/^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s/>]|$)/i.test(line)) { rawBlock = true; continue; }
+      const pi = line.match(/^ {0,3}<\?/);
+      if (pi) {
+        inParagraph = false;
+        rawUntil = /\?>/;
+        if (/\?>/.test(line.slice(pi[0].length))) rawUntil = null;
+        continue;
+      }
+      const cdata = line.match(/^ {0,3}<!\[CDATA\[/);
+      if (cdata) {
+        inParagraph = false;
+        rawUntil = /\]\]>/;
+        if (/\]\]>/.test(line.slice(cdata[0].length))) rawUntil = null;
+        continue;
+      }
+      const decl = line.match(/^ {0,3}<![A-Z]/);
+      if (decl) {
+        inParagraph = false;
+        rawUntil = />/;
+        if (/>/.test(line.slice(decl[0].length))) rawUntil = null;
+        continue;
+      }
+      if (/^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line)) { inParagraph = false; rawBlock = true; continue; }
+      if (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line)) { inParagraph = false; rawBlock = true; continue; }
       const open = line.match(/^ {0,3}(`{3,}|~{3,})/);
-      if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { fence = open[1]; continue; }
+      if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { inParagraph = false; fence = open[1]; continue; }
     }
-    kept.push(withoutComments(line));
-  }
-  const active = [];
-  let inParagraph = false;
-  let inIndented = false;
-  for (const line of kept) {
-    const blank = /^[ \t]*$/.test(line);
-    const indented = /^(?: {4}| {0,3}\t)/.test(line);
+    const stripped = withoutComments(line);
+    const blank = /^[ \t]*$/.test(stripped);
+    const indented = /^(?: {4}| {0,3}\t)/.test(stripped);
     if (inIndented) {
       if (blank || indented) continue;
       inIndented = false;
       inParagraph = true;
-      active.push(line);
+      active.push(stripped);
       continue;
     }
     if (indented) {
-      if (inParagraph) active.push(line);
+      if (inParagraph) active.push(stripped);
       else inIndented = true;
       continue;
     }
-    if (blank) { inParagraph = false; active.push(line); continue; }
-    active.push(line);
-    inParagraph = !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line);
+    if (blank) { inParagraph = false; active.push(stripped); continue; }
+    active.push(stripped);
+    inParagraph = !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(stripped);
   }
   const stripInlineCode = (text) => {
     let out = '';

@@ -687,6 +687,22 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // Raw HTML blocks are inactive, so their @tokens do not block repair beside an inactive code example.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '<pre>\n@notes.md\n</pre>\n\nExample: `cat @file.md`.\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        // Block-tag HTML stays inactive until its terminating blank line; a live OMC import after it is still refused.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<details>\n@notes.md\n</details>\n\nExample: `cat @file.md`.\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<div>\n@notes.md\n</div>\n\n@omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
+        // A four-space-indented HTML comment example is code, not a comment opener that hides later content.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n\n    <!--\n\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A self-closing <pre/> is not the host's raw-text opener and cannot hide the following import.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n\n<pre/>\n\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A link reference definition is not prose and its destination is not an import candidate.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '[notes]: @notes.md\n\nExample: `cat @file.md`.\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         // An email address is not an import candidate when another paragraph only warns about inline markup.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'me@example.com\n\nExample: `cat @notes.md`.\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
