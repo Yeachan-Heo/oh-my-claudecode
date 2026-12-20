@@ -252,6 +252,25 @@ describe('Cloudflare provider: server code, bindings, migrations and crons', () 
     expect(seen.some((request) => request.body.includes('CREATE TABLE notes'))).toBe(false);
   });
 
+  it('ends a migration without a trailing semicolon, or with a trailing comment, before its record insert', async () => {
+    writeFiles(join(root, 'site'), {
+      ...serverSite(),
+      'migrations/001_init.sql': 'CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)',
+      'migrations/002_idx.sql': 'CREATE INDEX idx_notes ON notes(id)\n-- add index',
+    });
+    const result = await publish(cfEnv());
+    expect(result.isError).toBe(false);
+    const batches = seen
+      .filter((request) => request.body.includes('INSERT INTO d1_migrations'))
+      .map((request) => (JSON.parse(request.body) as { sql: string }).sql);
+    expect(batches).toHaveLength(2);
+    for (const sql of batches) {
+      const lines = sql.split('\n');
+      const insertAt = lines.findIndex((line) => line.startsWith('INSERT INTO d1_migrations'));
+      expect(lines[insertAt - 1]).toBe(';');
+    }
+  });
+
   it.each(['./migrations', 'migrations/'])(
     'applies the migrations in %s and keeps them out of the public files',
     async (folder) => {
