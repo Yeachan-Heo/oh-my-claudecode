@@ -17,21 +17,6 @@ import { join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { readSavingsRows, savingsLogPath, type SavingsRow } from '../../../scripts/lib/compress-savings-log.mjs';
 import {
-  findCompressRule,
-  loadCompressRules,
-  readRulesFile,
-  ruleFilePaths,
-  trustRuleFile,
-  type RuleFilePaths,
-} from '../../../scripts/lib/compress-rules.mjs';
-import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
-import {
-  COMPRESS_MIN_INPUT_BYTES,
-  COMPRESS_MIN_SAVED_BYTES,
-  COMPRESS_MIN_SAVED_RATIO,
-  compressToolOutput,
-} from '../../../scripts/lib/tool-output-compress.mjs';
-import {
   applyChain,
   findCompressRule,
   loadCompressRules,
@@ -41,6 +26,13 @@ import {
   type RuleFilePaths,
   type RuleTest,
 } from '../../../scripts/lib/compress-rules.mjs';
+import { readRegularFile } from '../../../scripts/lib/regular-file.mjs';
+import {
+  COMPRESS_MIN_INPUT_BYTES,
+  COMPRESS_MIN_SAVED_BYTES,
+  COMPRESS_MIN_SAVED_RATIO,
+  compressToolOutput,
+} from '../../../scripts/lib/tool-output-compress.mjs';
 import { RTK_RULES } from '../../../scripts/lib/command-filters/rtk-rules.mjs';
 import { filterFor } from '../../../scripts/lib/command-filters/index.mjs';
 import { claudeProjectDir, groupUncutCalls, listBashCalls } from '../../../scripts/lib/bash-history.mjs';
