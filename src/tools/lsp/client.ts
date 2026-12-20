@@ -1373,9 +1373,13 @@ export class LspClientManager {
   private idleDeadlines = new Map<string, ReturnType<typeof setTimeout>>();
   private idleTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor() {
+  /**
+   * @param options.exitOnSignal Off by default. When on, a signal that no other listener is left to handle
+   *   is re-sent to the process so its default action ends it. Only the process owner should enable it.
+   */
+  constructor(options: { exitOnSignal?: boolean } = {}) {
     this.startIdleCheck();
-    this.registerCleanupHandlers();
+    this.registerCleanupHandlers(options.exitOnSignal === true);
   }
 
   /**
@@ -1383,7 +1387,7 @@ export class LspClientManager {
    * Prevents orphaned language server processes (e.g. kotlin-language-server)
    * when the MCP bridge process exits or a claude session ends.
    */
-  private registerCleanupHandlers(): void {
+  private registerCleanupHandlers(exitOnSignal: boolean): void {
     const forceKillAll = () => {
       if (this.idleTimer) {
         clearInterval(this.idleTimer);
@@ -1419,10 +1423,11 @@ export class LspClientManager {
 
     // For signals, force-kill LSP servers but do NOT call process.exit()
     // to allow other signal handlers (e.g., Python bridge cleanup) to run.
-    // When no other listener is left, re-send the signal so the default action ends the process.
+    // With exitOnSignal, the listener removes itself and re-sends the signal once no listener is left.
     for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
       const onSignal = () => {
         forceKillAll();
+        if (!exitOnSignal) return;
         process.off(sig, onSignal);
         if (process.listenerCount(sig) === 0) {
           process.kill(process.pid, sig);
