@@ -2497,7 +2497,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
   });
 
-  it.skipIf(IS_WINDOWS)('configuration paths with non-UTF-8 bytes keep their bytes in the guard and the settings tool', () => {
+  it.skipIf(IS_WINDOWS || process.platform === 'darwin')('configuration paths with non-UTF-8 bytes keep their bytes in the guard and the settings tool', () => {   // macOS file systems take valid Unicode names only
     const result = runPyCode([
       'import json, os, runpy, subprocess, sys, tempfile',
       'guard_path, settings_tool, pybin = sys.argv[1:4]',
@@ -2523,6 +2523,48 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       '    check = subprocess.run([pybin, "-I", settings_tool, "check", "--config", cfg], capture_output=True)',
       '    assert check.returncode == 1, (check.returncode, check.stdout, check.stderr)',
       '    assert b"0 entry/entries" in check.stdout and b"does not exist" not in check.stdout, check.stdout',
+    ].join('\n'), [GUARD, SETTINGS_TOOL, PYBIN]);
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+  });
+
+  it.skipIf(IS_WINDOWS)('configuration paths under a single-byte filesystem encoding keep ordinary Unicode names and surrogate-escaped bytes', () => {
+    const result = runPyCode([
+      'import contextlib, io, json, os, runpy, sys, tempfile, types',
+      'guard_path, settings_tool, pybin = sys.argv[1:4]',
+      'with tempfile.TemporaryDirectory() as root:',
+      '    directory = os.path.join(root, "caf\\u00e9")',
+      '    os.mkdir(directory)',
+      '    settings = os.path.join(directory, "settings.json")',
+      '    with open(settings, "w", encoding="utf-8") as out:',
+      '        out.write("{}\\n")',
+      '    cfg = os.path.join(root, "config.json")',
+      '    with open(cfg, "w", encoding="utf-8") as out:',
+      '        json.dump({"settings_file": settings, "pause_file": os.path.join(directory, "pause.json"), "state_file": os.path.join(directory, "state.json")}, out)',
+      '    argv = sys.argv',
+      '    try:',
+      '        sys.argv = [guard_path, "--config", cfg, "--interval", "0.2", "--heartbeat", "5", "--margin", "1"]',
+      '        guard = runpy.run_path(guard_path)',
+      '    finally:',
+      '        sys.argv = argv',
+      '    latin = types.SimpleNamespace(fsencode=lambda s: s if isinstance(s, bytes) else s.encode("latin-1", "surrogateescape"), fsdecode=lambda b: b if isinstance(b, str) else b.decode("latin-1", "surrogateescape"))',
+      '    fs_text = guard["fs_text"]',
+      '    fs_text.__globals__["os"] = latin',
+      '    assert fs_text(os.path.join(directory, "pause.json")) == os.path.join(directory, "pause.json")',
+      '    assert fs_text("caf\\udcff") == "caf\\udcff"',
+      '    real = os.fsencode, os.fsdecode',
+      '    os.fsencode, os.fsdecode = latin.fsencode, latin.fsdecode',
+      '    captured = io.StringIO()',
+      '    try:',
+      '        sys.argv = [settings_tool, "check", "--config", cfg]',
+      '        with contextlib.redirect_stdout(captured):',
+      '            try:',
+      '                runpy.run_path(settings_tool, run_name="__main__")',
+      '            except SystemExit as error:',
+      '                assert error.code == 1, error.code',
+      '    finally:',
+      '        sys.argv = argv',
+      '        os.fsencode, os.fsdecode = real',
+      '    assert "0 entry/entries" in captured.getvalue() and "does not exist" not in captured.getvalue(), captured.getvalue()',
     ].join('\n'), [GUARD, SETTINGS_TOOL, PYBIN]);
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
   });

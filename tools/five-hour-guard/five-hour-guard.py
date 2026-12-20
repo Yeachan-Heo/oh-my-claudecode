@@ -138,9 +138,15 @@ def load_json(f):
 
 def fs_text(value):
     """A string read from JSON as the file system of this platform spells it (what argv gives too): a path with non-ASCII letters is opened
-    under a POSIX locale that is not UTF-8, and is the same string where the file system is UTF-8 (Windows, most POSIX systems). A
-    surrogate-escaped byte (os.fsdecode of a non-UTF-8 name) keeps that byte."""
-    return os.fsdecode(value.encode('utf-8', 'surrogateescape')) if isinstance(value, str) else value
+    under a POSIX locale that is not UTF-8 (its UTF-8 bytes are read with the file system codec), a string the file system can encode is
+    kept as it is (a normal Unicode path of a legacy single-byte locale, and a surrogate-escaped byte of os.fsdecode)."""
+    if not isinstance(value, str):
+        return value
+    try:
+        os.fsencode(value)
+    except UnicodeEncodeError:
+        return os.fsdecode(value.encode('utf-8', 'surrogateescape'))
+    return value
 
 
 def load_config(path):
