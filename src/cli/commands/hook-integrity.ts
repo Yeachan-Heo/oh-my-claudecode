@@ -3,10 +3,11 @@
  * (scripts/lib/hook-integrity.mjs). verify prints one line per script: PASS (Verified), FAIL (Tampered), WARN (NoBaseline, or
  * OrphanedHash with the prefix `orphaned`) and SKIP (NotInstalled). It exits 1 when any script is tampered.
  */
-import { dirname, resolve } from 'path';
+import { existsSync } from 'fs';
+import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
-import { storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
+import { readBaseline, storeBaseline, verifyHookIntegrity } from '../../../scripts/lib/hook-integrity.mjs';
 
 export interface HookIntegrityOptions {
   /** Plugin root; CLAUDE_PLUGIN_ROOT, then the package root, by default. */
@@ -44,11 +45,22 @@ export async function hookIntegrityVerifyCommand(options: HookIntegrityOptions =
   return entries.some((entry) => entry.state === 'Tampered') ? 1 : 0;
 }
 
-/** Runs `omc hook-integrity store`: writes the baseline of the plugin root, replacing an existing one. Returns 0. */
+/**
+ * Runs `omc hook-integrity store`: writes the baseline of the plugin root, replacing an existing one. Returns 0, or 1 when a
+ * directory without hooks.json (a standalone install) has no baseline whose file list it could keep.
+ */
 export async function hookIntegrityStoreCommand(options: HookIntegrityOptions = {}): Promise<number> {
   const root = pluginRoot(options);
   const stateRoot = await resolveOmcStateRoot(root);
-  const file = storeBaseline(root, stateRoot);
+  // Without hooks.json the files come from the baseline being replaced; an empty list would store a baseline that checks nothing.
+  const kept = existsSync(join(root, 'hooks', 'hooks.json'))
+    ? undefined
+    : Object.keys(readBaseline(stateRoot, root)?.files ?? {});
+  if (kept !== undefined && kept.length === 0) {
+    console.error('omc hook-integrity store: no hooks.json in this directory and no baseline to take its file list from; nothing stored');
+    return 1;
+  }
+  const file = storeBaseline(root, stateRoot, kept);
   console.log(`stored ${file}`);
   return 0;
 }

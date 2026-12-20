@@ -971,12 +971,20 @@ function ensureStandaloneHookScripts(log: (msg: string) => void): void {
 
   // A standalone directory has no hooks.json, so its baseline names the files the installer just copied (read back by
   // `omc hook-integrity verify --root`). Nothing is stored unless OMC_HOOK_INTEGRITY is warn or enforce.
+  // A failed store (an unwritable state directory) only skips the baseline: the hooks are already in place and the switch stays opt-in.
   if (hookIntegrityMode()) {
-    storeBaseline(HOOKS_DIR, getOmcRoot(HOOKS_DIR), [
-      ...STANDALONE_HOOK_TEMPLATE_FILES,
-      ...STANDALONE_HOOK_LIB_FILES.map((filename) => `lib/${filename}`),
-    ], VERSION);
-    log('  Stored standalone hook integrity baseline');
+    try {
+      storeBaseline(HOOKS_DIR, getOmcRoot(HOOKS_DIR), [
+        ...STANDALONE_HOOK_TEMPLATE_FILES,
+        ...STANDALONE_HOOK_LIB_FILES.map((filename) => `lib/${filename}`),
+        'find-node.sh',
+        'lib/config-dir.sh',
+        'lib/state-lock.mjs',
+      ], VERSION);
+      log('  Stored standalone hook integrity baseline');
+    } catch (error) {
+      log(`  Standalone hook integrity baseline not stored: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 }
 

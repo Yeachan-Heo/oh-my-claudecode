@@ -3426,7 +3426,9 @@ async function evaluateHookIntegrityGuard(toolName, data, directory) {
     const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
     const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
       && /hook-integrity|\.omc/.test(command);
-    if (!inside && !unreadNamed) return null;
+    // `omc hook-integrity store` replaces the baseline from the current files, so a Bash command that runs it is refused too.
+    const storesBaseline = typeof command === 'string' && /\bhook-integrity\s+store\b/.test(command);
+    if (!inside && !unreadNamed && !storesBaseline) return null;
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',

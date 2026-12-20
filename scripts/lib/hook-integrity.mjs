@@ -10,6 +10,7 @@ import { join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
+import { hardenWindowsExeSearch } from './windows-search.mjs';
 
 export const HOOK_INTEGRITY_STATES = Object.freeze({
   verified: 'Verified',
@@ -160,6 +161,7 @@ export async function gateHookTarget(pluginRoot, targetPath) {
 // Entry point for scripts/run.cjs, which is synchronous and cannot import this ESM module: argv is <pluginRoot> <targetPath>.
 // It prints one JSON line. A failure prints nothing and exits non-zero, so the runner runs the hook (fail-open).
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  hardenWindowsExeSearch();
   const [pluginRoot, targetPath] = process.argv.slice(2);
   gateHookTarget(pluginRoot, targetPath).then(
     (verdict) => process.stdout.write(`${JSON.stringify(verdict)}\n`),

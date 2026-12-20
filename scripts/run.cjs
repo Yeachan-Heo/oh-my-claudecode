@@ -1138,7 +1138,7 @@ function hookIntegrityOutcome(targetPath) {
   if (mode !== 'warn' && mode !== 'enforce') return null;
   const pluginRoot = dirname(dirname(targetPath));
   const gate = spawnSync(process.execPath, [HOOK_INTEGRITY_GATE, pluginRoot, targetPath], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, windowsHide: true,
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true,
   });
   if (gate.status !== 0) return null;
   let verdict;
