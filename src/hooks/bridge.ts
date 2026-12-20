@@ -50,6 +50,7 @@ import {
   removeCodeBlocks,
   getAllKeywordsWithSizeCheck,
   applyRalplanGate,
+  sanitizeForRalplanGate,
   sanitizeForKeywordDetection,
   NON_LATIN_SCRIPT_PATTERN,
   parseExplicitWorkflowSlashInvocation,
@@ -1165,6 +1166,8 @@ export interface HookInput {
   toolOutput?: unknown;
   /** Working directory */
   directory?: string;
+  /** agent_id of the subagent that made this tool call; absent in the main thread */
+  agent_id?: string;
 }
 
 /**
@@ -1173,6 +1176,8 @@ export interface HookInput {
 export interface HookOutput {
   /** Whether to continue with the operation */
   continue: boolean;
+  /** 'block' sends `reason` back to a subagent, which keeps working (SubagentStop) */
+  decision?: "block";
   /** Optional message to inject into context */
   message?: string;
   /** Reason for blocking (when continue=false) */
@@ -1599,7 +1604,7 @@ async function processKeywordDetector(input: HookInput): Promise<HookOutput> {
     ...sizeCheckResult.keywords,
     ...sizeCheckResult.suppressedKeywords,
   ];
-  const gateResult = applyRalplanGate(fullKeywords, cleanedText);
+  const gateResult = applyRalplanGate(fullKeywords, sanitizeForRalplanGate(promptText));
 
   let keywords: typeof fullKeywords;
   if (gateResult.gateApplied) {
@@ -3238,7 +3243,7 @@ async function processHookImpl(
         ) {
           return { continue: true };
         }
-        const { processSubagentStop } =
+        const { handleSubagentStop } =
           await import("./subagent-tracker/index.js");
         // Reconstruct snake_case fields from normalized camelCase input.
         // Same normalization mismatch as subagent-start: cwd→directory, session_id→sessionId.
@@ -3255,10 +3260,14 @@ async function processHookImpl(
           hook_event_name: "SubagentStop",
           output: normalizedStop.output as string | undefined,
           success: normalizedStop.success as boolean | undefined,
+          stop_hook_active: normalizedStop.stop_hook_active as boolean | undefined,
+          last_assistant_message: normalizedStop.last_assistant_message as string | undefined,
         };
+        // The background-job and agent_yield holds need the owned jobs and the yield flag, which only the script route
+        // (scripts/subagent-tracker.mjs) passes to handleSubagentStop. This route holds report criteria only.
         // recordAgentStop is already called inside processSubagentStop,
         // so we don't call it here to avoid duplicate session replay entries.
-        return processSubagentStop(stopInput);
+        return handleSubagentStop(stopInput);
       }
 
       case "pre-compact": {

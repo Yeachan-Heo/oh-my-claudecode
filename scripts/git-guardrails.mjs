@@ -17,16 +17,27 @@
  *   git clean -f / --force        - destroys untracked files
  *   git branch -D                 - force-deletes a branch
  *   git checkout/restore .        - discards working-tree changes
+ *   omc checkpoint rollback --force - restores the tree and removes files made after the checkpoint
+ *   omc graph approvals decide --rollback ID --force - the same rollback, after a denial
+ *   omc undo                      - resets HEAD (a rollback of the last commit)
  *
  * A guardrail must bite to count: feed it a planted violation and watch it
  * block before trusting it in a session (see refit's landing rule).
  */
 
+import process from 'node:process';
 import { existsSync, readFileSync } from 'fs';
+import { resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveSessionStatePathsForHook } from './lib/state-root.mjs';
+import {
+  preserveBranchTips,
+  preserveDirtyWorktree,
+  preserveMaxBytesFromEnv,
+  preserveModeFromEnv,
+} from './lib/preserve-worktree.mjs';
 import { ansiValue, tokenizeBash, walkBashParts, walkParts, wordValue } from './lib/shell-parse.mjs';
-import { GIT_WRAPPERS, wrapperTakesValue } from './lib/shell-wrappers.mjs';
+import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './lib/shell-wrappers.mjs';
 
 const LABELS = {
   push: 'git push',
@@ -35,6 +46,8 @@ const LABELS = {
   forceDelete: 'git branch -D',
   checkout: 'git checkout . (working-tree discard)',
   restore: 'git restore . (working-tree discard)',
+  omcRollback: 'omc checkpoint rollback --force',
+  omcUndo: 'omc undo',
 };
 
 // The mark of a $'...' part whose escapes do not decode (ansiValue gives null): bash may read any text there, so the value of the word
@@ -46,6 +59,19 @@ const INPUT_TEXT = '\u0001';
 const SCANNED = '\u0002scan';
 const PARALLEL = '\u0002parallel';
 const SHELL_NAMES = new Set(['sh', 'bash', 'dash', 'ash', 'ksh', 'zsh', 'mksh', 'rbash', 'yash', 'fish', 'csh', 'tcsh']);
+// The names of the omc command: the bin names of this package (package.json bin).
+const OMC_NAMES = new Set(['omc', 'oh-my-claudecode', 'omc-cli']);
+// The options of npx that take a value as the next word: the package to install (-p, --package) and the npm options of the run (registry, workspace,
+// prefix, cache). npx -c TEXT is read as a shell text (commandStart).
+const NPX_VALUE_OPTIONS = new Set(['-p', '--package', '-w', '--workspace', '--registry', '--prefix', '--cache']);
+// The package runners run a package's command after their options: npx and bunx directly; npm exec, pnpm dlx and yarn dlx after their subcommand word.
+const PACKAGE_RUNNERS = new Map([['npx', null], ['bunx', null], ['npm', 'exec'], ['pnpm', 'dlx'], ['yarn', 'dlx']]);
+// node and bun run a script as their first word after their options. The plugin-only installs run the bridge and the bin of this package that way
+// (skills document `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`). The options of node that take a value as the next word are listed; bun run takes the script after its word.
+const SCRIPT_RUNTIMES = new Set(['node', 'bun']);
+const RUNTIME_VALUE_OPTIONS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--input-type']);
+// The script of the omc command in a plugin-only install: the bridge (bridge/cli.cjs) and the bin (bin/oh-my-claudecode.js) of this package.
+const OMC_SCRIPT = /(^|[\\/])(bridge[\\/]cli\.cjs|bin[\\/]oh-my-claudecode\.js)$/i;
 // A positional parameter ($0, $1, $@, $*, ${1}, ${@}...): its value is a word after the shell text, or the input of xargs.
 const POSITIONAL = /\$(?:[0-9@*]|\{[0-9@*])/;
 // The options of the shells the guard reads (readShellOptions). script: the letter whose value is the shell text (-c). init: the letter whose value fish
@@ -77,9 +103,6 @@ const SHELL_OPTIONS = new Map([
   ['ash', BOTH_FORMS_SHELL_OPTIONS], ['ksh', BOTH_FORMS_SHELL_OPTIONS], ['mksh', BOTH_FORMS_SHELL_OPTIONS], ['zsh', BOTH_FORMS_SHELL_OPTIONS],
   ['yash', BOTH_FORMS_SHELL_OPTIONS], ['csh', CSH_SHELL_OPTIONS], ['tcsh', CSH_SHELL_OPTIONS], ['fish', FISH_SHELL_OPTIONS],
 ]);
-// The option of a long list that a word names: the whole name, or a prefix of it with at least one character after the dashes (getopt_long reads an
-// unambiguous prefix as the option it abbreviates).
-const longOption = (list, name) => list.find((v) => v === name || (name.length >= 3 && v.startsWith(name)));
 // The command name of a word, as commandStart reads it: the last part of a path, in lower case.
 const commandName = (word) => word.split(/[\\/]/).pop().toLowerCase();
 // A word that holds git as a word of its own: git, git.exe, a path that ends in one of them, or git between characters that are not word characters
@@ -449,6 +472,13 @@ function skipWrapper(tokens, at, name, spec) {
   return { index: i + (spec.skip ?? 0), replace };
 }
 
+// The index of the first word after the options that start at `from`: an option of NPX_VALUE_OPTIONS takes the next word as its value.
+function skipRunnerOptions(tokens, from) {
+  let next = from;
+  while (next < tokens.length && tokens[next].startsWith('-')) next += NPX_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+  return next;
+}
+
 // The default {} is always a replace string: under xargs, a word with it is the input.
 function commandStart(tokens) {
   let index = 0;
@@ -472,6 +502,43 @@ function commandStart(tokens) {
     const executable = tokens[index].split(/[\\/]/).pop().toLowerCase();
     if (executable === 'git' || executable === 'git.exe')
       return { executable: 'git', index, xargs, text, replace };
+
+    // A package runner runs its package's command after its options: `npx omc undo`, `npx -p oh-my-claude-sisyphus omc undo`, `npm exec -- omc undo`.
+    // `npx -c TEXT` runs TEXT as a shell text.
+    if (PACKAGE_RUNNERS.has(executable)) {
+      const subcommand = PACKAGE_RUNNERS.get(executable);
+      let next = index + 1;
+      if (subcommand !== null) {
+        next = skipRunnerOptions(tokens, next);
+        if (tokens[next] !== subcommand) return { executable, index, xargs, text, replace };
+        next += 1;
+      }
+      while (next < tokens.length && tokens[next].startsWith('-')) {
+        if (tokens[next] === '-c' || tokens[next] === '--call' || tokens[next].startsWith('--call=')) {
+          const call = tokens[next].startsWith('--call=') ? tokens[next].slice('--call='.length) : tokens.slice(next + 1).join(' ');
+          // Under xargs the input is appended to the text, so what runs is not known.
+          if (xargs) return { executable: 'xargs', index, label: XARGS_LABEL };
+          return { executable: 'text', index: tokens.length, text: joinTexts(text, call) };
+        }
+        next += NPX_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+      }
+      if (!OMC_NAMES.has(commandName(tokens[next] ?? ''))) return { executable, index, xargs, text, replace };
+      index = next;
+      continue;
+    }
+
+    // node and bun run a script: the bridge or the bin of this package is the omc command, and its words are read by omcInvocation.
+    if (SCRIPT_RUNTIMES.has(executable)) {
+      let next = index + 1;
+      while (next < tokens.length && tokens[next].startsWith('-')) next += RUNTIME_VALUE_OPTIONS.has(tokens[next]) ? 2 : 1;
+      if (executable === 'bun' && tokens[next] === 'run') next += 1;
+      if (next < tokens.length && tokens[next].includes(UNDECODED)) return { executable: UNDECODED, index: next };
+      if (next < tokens.length && OMC_SCRIPT.test(tokens[next])) return { executable: 'omc', index: next, xargs, replace };
+      return { executable, index, xargs, text, replace };
+    }
+
+    // The omc command: its words are read by omcInvocation (gitInvocation).
+    if (OMC_NAMES.has(executable)) return { executable: 'omc', index, xargs, replace };
 
     // A brace group runs its commands, so its first word is the command: `{ git push; }`, `time { git push; }`.
     if (executable === '{') {
@@ -548,16 +615,21 @@ function gitInvocation(tokens) {
     const label = command.executable === SCANNED ? scanLabel(tokens, command.index) : parallelLabel(tokens, command.index);
     return label ? { label } : null;
   }
+  if (command.executable === 'omc') return omcInvocation(tokens, command);
   if (command.executable !== 'git') return null;
   let index = command.index + 1;
+  // The directory options in the order git reads them: -C and --work-tree, each with its value.
+  const chdirs = [];
 
   while (index < tokens.length && tokens[index].startsWith('-')) {
     if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
+      if (tokens[index] === '-C' || tokens[index] === '--work-tree') chdirs.push(tokens[index + 1]);
       index += 2;
     } else {
+      if (tokens[index].startsWith('--work-tree=')) chdirs.push(tokens[index].slice('--work-tree='.length));
       index += 1;
     }
   }
@@ -566,7 +638,33 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
-  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs };
+  return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
+}
+
+// The omc command discards work in three forms: `checkpoint rollback --force` (it restores the tree and the index and removes the files made after the
+// checkpoint; without --force the command itself refuses a dirty tree), `graph approvals decide ... --rollback ID --force` (the same rollback, run when a
+// denial is recorded), and `undo`, which resets HEAD. The words after the command name decide it.
+// Under xargs the input can add words to the command, so a form the input can complete is refused whatever its static words are.
+function omcInvocation(tokens, command) {
+  const args = tokens.slice(command.index + 1);
+  if (command.xargs && args.some((arg) => isReplaced(arg, command.replace))) return { label: XARGS_LABEL };
+  const [subcommand, action] = args;
+  if (subcommand === undefined) return command.xargs ? { label: XARGS_LABEL } : null;
+  if (subcommand.includes(UNDECODED)) return { label: UNDECODED_LABEL };
+  if (subcommand === 'undo') return { label: LABELS.omcUndo };
+  if (subcommand === 'graph') {
+    if (action !== 'approvals' || args[2] !== 'decide') return null;
+    if (args.some((arg) => arg.includes(UNDECODED))) return { label: UNDECODED_LABEL };
+    const rollback = args.some((arg) => arg === '--rollback' || arg.startsWith('--rollback='));
+    // Under xargs the input can add the rollback or its flag.
+    return command.xargs || (rollback && args.includes('--force')) ? { label: LABELS.omcRollback } : null;
+  }
+  if (subcommand !== 'checkpoint') return null;
+  if (action === undefined) return command.xargs ? { label: XARGS_LABEL } : null;
+  if (action !== 'rollback') return action.includes(UNDECODED) ? { label: UNDECODED_LABEL } : null;
+  if (args.some((arg) => arg.includes(UNDECODED))) return { label: UNDECODED_LABEL };
+  // Without --force the rollback refuses a dirty tree itself; under xargs the input can add the flag.
+  return command.xargs || args.includes('--force') ? { label: LABELS.omcRollback } : null;
 }
 
 // The words of a scanned wrapper (find, strace, su, ...): its options are not read, so every word is read where it stands, and every hit is read,
@@ -579,7 +677,7 @@ function scanLabel(tokens, from) {
     // su, runuser and sg take the command text as --command=TEXT or -cTEXT (one word once the quotes are removed): that text is a shell text.
     const attached = /^--command=/.test(word) ? word.slice('--command='.length) : /^-c./.test(word) ? word.slice(2) : null;
     const label =
-      (name === 'git' || name === 'git.exe' ? destructiveLabel(tokens.slice(j)) : null) ??
+      (name === 'git' || name === 'git.exe' || name === 'npx' || OMC_NAMES.has(name) ? destructiveLabel(tokens.slice(j)) : null) ??
       (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j)) : null) ??
       parsedDestructiveLabel(word) ??
       (attached === null ? null : textLabel(attached));
@@ -928,16 +1026,66 @@ function destructiveLabel(tokens) {
 // substitution in an arithmetic expansion or an array assignment) is still caught. The two verdicts only add up: a
 // command blocked today stays blocked, except a substitution after a $( or a backtick that the splitter cannot close: shellCommands
 // takes none from there, and the second detector decides them.
-function destructiveCommandLabel(command) {
+// The directory a destructive command acts on, and the arguments of its subcommand. The result is { label, dir, gitArgs, targetUncertain }:
+// dir is the directory git runs in (cwd when nothing moves it), gitArgs the arguments after the subcommand (the removal options of clean), and
+// targetUncertain is true when dir may not be the directory git acts on: a nested shell text, a label the guard cannot read, or a directory
+// that is an expansion or an empty word. The label is what the guard reports; the directory is what the snapshot of the worktree reads.
+function destructiveCommandLabel(command, cwd) {
   const commands = shellCommands(command);
+  const topLevel = commands.length;
+  // A cd or pushd before the destructive command moves the directory of the commands after it. Parentheses and pipes run a command in a
+  // subshell, which this reading does not follow: a cd in such a text makes the directory uncertain.
+  const grouped = /[()|]/.test(command);
+  let location = { dir: cwd, uncertain: false };
   for (let index = 0; index < commands.length; index += 1) {
     const tokens = commands[index];
     const nestedCommand = shellCommand(tokens);
     if (nestedCommand !== null) commands.push(...shellCommands(nestedCommand));
     const label = destructiveLabel(tokens);
-    if (label) return label;
+    if (label) {
+      return index < topLevel
+        ? destructiveTarget(label, tokens, location)
+        : { label, dir: location.dir, gitArgs: gitTarget(tokens)?.args ?? null, targetUncertain: true };
+    }
+    if (index < topLevel) location = moveLocation(location, tokens, grouped);
   }
-  return parsedDestructiveLabel(command);
+  const label = parsedDestructiveLabel(command);
+  return label ? { label, dir: cwd, gitArgs: null, targetUncertain: true } : null;
+}
+
+// A path that is read as written: no expansion, no home, no glob, not empty, and not an option of cd (cd -P, cd -).
+const LITERAL_PATH = /^[^-$`~*?[{][^$`~*?[{]*$/;
+
+function gitTarget(tokens) {
+  const invocation = gitInvocation(tokens);
+  return invocation && invocation.subcommand !== undefined ? invocation : null;
+}
+
+function destructiveTarget(label, tokens, location) {
+  const command = commandStart(tokens);
+  // An omc command has no git -C: it runs in the directory of the shell, which the guard tracks. Only an xargs input can make that uncertain.
+  if (command?.executable === 'omc') return { label, dir: location.dir, gitArgs: null, targetUncertain: location.uncertain || command.xargs === true };
+  const invocation = gitTarget(tokens);
+  if (invocation === null) return { label, dir: location.dir, gitArgs: null, targetUncertain: true };
+  let dir = location.dir;
+  // Under xargs the input can add words to the command (its arguments, a clean option): the arguments read here may not be the ones that run.
+  let uncertain = location.uncertain || invocation.xargs === true;
+  for (const value of invocation.chdirs) {
+    if (LITERAL_PATH.test(value)) dir = resolve(dir, value);
+    else uncertain = true;
+  }
+  return { label, dir, gitArgs: invocation.args, targetUncertain: uncertain };
+}
+
+// The directory after a top-level command: cd and pushd move it to their literal path, and anything else that moves it (popd, a cd
+// without a literal path) leaves it unknown.
+function moveLocation(location, tokens, grouped) {
+  if (tokens[0] === 'cd' || tokens[0] === 'pushd') {
+    if (grouped || tokens[1] === undefined || !LITERAL_PATH.test(tokens[1])) return { dir: location.dir, uncertain: true };
+    return { dir: resolve(location.dir, tokens[1]), uncertain: location.uncertain };
+  }
+  if (tokens[0] === 'popd') return { dir: location.dir, uncertain: true };
+  return location;
 }
 
 // A plain {name} word (no quotes, no escapes): bash reads it as a descriptor variable when a redirection follows it.
@@ -1078,8 +1226,30 @@ function parsedDestructiveLabel(command, seen = new Set()) {
   return null;
 }
 
+// The snapshot of a destructive command's target. Push changes no tree and is not snapshotted. A branch deletion keeps the tips of the
+// branches (branch-tips.json), not the tree. Any other label keeps the tree: the tracked changes, diff.patch, and the untracked files the
+// command would remove.
+function snapshotTarget(target, directory, cleanLabel) {
+  if (target.label === LABELS.forceDelete) {
+    const dir = target.targetUncertain ? directory : target.dir;
+    const branches = (target.gitArgs ?? []).filter((arg) => arg !== '--' && !arg.startsWith('-'));
+    const path = preserveBranchTips(dir, branches);
+    const reasons = [];
+    if (target.targetUncertain) reasons.push('target-unknown');
+    if (path === null) reasons.push('no-repository');
+    return { path, stashRef: null, snapshotComplete: reasons.length === 0, incompleteReasons: reasons };
+  }
+  return preserveDirtyWorktree(target.targetUncertain ? directory : target.dir, {
+    maxBytes: preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES),
+    cleanArgs: cleanLabel && target.gitArgs ? target.gitArgs : undefined,
+    targetUncertain: target.targetUncertain,
+  });
+}
+
 async function main() {
-  if (process.env.OMC_GIT_GUARDRAILS === '0') process.exit(0);
+  const guard = process.env.OMC_GIT_GUARDRAILS;
+  const preserve = preserveModeFromEnv(process.env.OMC_PRESERVE_DIRTY);
+  if (guard === '0' && preserve === 'off') process.exit(0);
 
   const raw = await readStdin(3000);
   let payload = null;
@@ -1094,23 +1264,43 @@ async function main() {
   // so only pay for it when the command could actually be blocked (#4221).
   const command = commandFromPayload(payload);
   if (!command) process.exit(0);
-  const label = destructiveCommandLabel(command);
-  if (!label) process.exit(0);
+  const data = payload && typeof payload === 'object' ? payload : {};
+  const directory = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
+  const target = destructiveCommandLabel(command, directory);
+  if (!target) process.exit(0);
+  const { label } = target;
 
-  const explicit = process.env.OMC_GIT_GUARDRAILS === '1';
   let activeMode = null;
-  if (!explicit) {
-    const data = payload && typeof payload === 'object' ? payload : {};
-    const directory =
-      typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
-    const sessionId =
-      typeof data.session_id === 'string' ? data.session_id : undefined;
+  if (guard === '1') activeMode = 'explicit';
+  else if (guard !== '0') {
+    const sessionId = typeof data.session_id === 'string' ? data.session_id : undefined;
     activeMode = await activeUnattendedMode(directory, sessionId);
-    if (!activeMode) process.exit(0);
   }
+  // A push is never snapshotted: it publishes history and changes no tree.
+  const snapshot = preserve === 'off' || label === LABELS.push ? null : snapshotTarget(target, directory, label === LABELS.clean);
+  const incomplete = snapshot !== null && !snapshot.snapshotComplete ? snapshot.incompleteReasons.join(', ') : null;
+  if (preserve === 'require' && incomplete !== null) {
+    process.stderr.write(
+      `Git guardrail: blocked "${label}" because its snapshot of the dirty worktree is incomplete (${incomplete}). Free the space or the time, or run it without OMC_PRESERVE_DIRTY=require.\n`,
+    );
+    process.exit(2);
+  }
+  if (activeMode !== null && guard !== '0') {
+    const note = snapshot?.path ? `\n${preservedNote(snapshot)}` : '';
+    process.stderr.write(`${guardMessage(label, activeMode === 'explicit' ? null : activeMode)}${note}\n`);
+    process.exit(2);
+  }
+  if (snapshot?.path) {
+    process.stdout.write(
+      `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: preservedNote(snapshot) } })}\n`,
+    );
+  }
+  process.exit(0);
+}
 
-  process.stderr.write(`${guardMessage(label, activeMode)}\n`);
-  process.exit(2);
+function preservedNote(snapshot) {
+  const ref = snapshot.stashRef ? ` (stash ref ${snapshot.stashRef})` : '';
+  return `Dirty worktree preserved at ${snapshot.path}${ref}.`;
 }
 
 await main();

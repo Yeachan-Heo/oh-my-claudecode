@@ -1,0 +1,93 @@
+/**
+ * Masking of tool results for the PostToolUse hook (OMC_REDACT_TOOL_OUTPUT=1). The result keeps its shape: a string stays a
+ * string, an array stays an array and an object keeps its keys and their types. Only the text leaves are masked, with the
+ * narrow profile of maskHighConfidenceSecrets.
+ *
+ * A long text is masked in parts that end at line ends (the profile matches within a line, so the parts mask the same as
+ * the whole). The time for one call is bounded: a part that is not scanned when the time runs out is replaced by
+ * WITHHELD_MARKER, and the number of characters left out is reported.
+ */
+
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+import { maskHighConfidenceSecrets, maskPrivateKeys } from './jev-mask.mjs';
+
+export const WITHHELD_MARKER = '[output withheld: not scanned]';
+export const REDACT_BUDGET_MS = 3000;
+// Tools whose host rejects a replacement of their result (the shape probe names them). Their result is never replaced; a
+// credential found in it is reported instead.
+export const NO_REPLACE = new Set();
+
+const SEGMENT_CHARS = 64 * 1024;
+
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// The end of the part that starts at `start`: after the first line end at or beyond SEGMENT_CHARS, or the end of the text. A line
+// longer than that is one part.
+function segmentEnd(text, start) {
+  const target = start + SEGMENT_CHARS;
+  if (target >= text.length) return text.length;
+  const newline = text.indexOf('\n', target - 1);
+  return newline === -1 ? text.length : newline + 1;
+}
+
+// Masks one text leaf. The private key blocks are masked on the whole text first, so a block is never cut between parts.
+function maskText(text, ctx) {
+  ctx.chars += text.length;
+  const body = maskPrivateKeys(text);
+  let out = '';
+  for (let start = 0; start < body.length;) {
+    if (Date.now() >= ctx.deadline) {
+      ctx.unscanned += body.length - start;
+      return out + WITHHELD_MARKER;
+    }
+    const end = segmentEnd(body, start);
+    out += maskHighConfidenceSecrets(body.slice(start, end));
+    start = end;
+  }
+  return out;
+}
+
+// Walks the value. `skip` is set below an image's data or an object flagged isImage: those strings are returned as they are.
+function redactValue(value, skip, ctx) {
+  if (typeof value === 'string') {
+    if (skip) return value;
+    const masked = maskText(value, ctx);
+    if (masked !== value) ctx.changed = true;
+    return masked;
+  }
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, skip, ctx));
+  if (isObject(value)) {
+    const skipAll = skip || value.isImage === true;
+    const image = value.type === 'image';
+    const out = {};
+    for (const key of Object.keys(value)) {
+      out[key] = redactValue(value[key], skipAll || (image && key === 'data'), ctx);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Masks a tool result. Returns `{ changed, value, unscanned, chars }`: `value` has the shape of the result (for an MCP tool
+ * whose result is an object with a `content` array, the masked `content` array), `changed` says whether any text differs,
+ * `unscanned` counts the characters withheld because the time ran out, and `chars` counts the characters of the text leaves.
+ */
+export function redactToolResponse(toolName, toolResponse, { budgetMs = REDACT_BUDGET_MS } = {}) {
+  const ctx = { deadline: Date.now() + budgetMs, changed: false, unscanned: 0, chars: 0 };
+  const isMcpContent = typeof toolName === 'string' && toolName.startsWith('mcp__') && isObject(toolResponse) && Array.isArray(toolResponse.content);
+  const value = redactValue(isMcpContent ? toolResponse.content : toolResponse, false, ctx);
+  return { changed: ctx.changed, value, unscanned: ctx.unscanned, chars: ctx.chars };
+}
+
+/**
+ * Appends rows to the JSON lines file of the redaction log, creating its directory. A row says a tool result was not
+ * replaced or not scanned; the text of the result is never written.
+ */
+export function appendRedactRows(file, rows) {
+  if (rows.length === 0) return;
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, rows.map((row) => `${JSON.stringify({ at: new Date().toISOString(), ...row })}\n`).join(''));
+}

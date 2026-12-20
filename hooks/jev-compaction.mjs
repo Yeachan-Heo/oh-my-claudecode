@@ -126,6 +126,7 @@
  * lengths stand when nothing fits), OMC_JEV_COMPACT_BLOCK_RETRY_MS (10 min) and OMC_JEV_COMPACT_BLOCK_RETRY_MAX_MS (6 h) bound the wait before a block whose request really went out and got no verdict is asked about again (the first interval is the base, then four times the last one, at most the cap; a request held back, skipped or cancelled is no attempt), and OMC_JEV_COMPACT_JEV_STAGES=active lets the verdicts decide what the stages of pasted text, long replies and agent messages to files decide by
  * fixed lengths while the verdicts run (the agent trim stays). The record gets `blocks` (counts and levels) and, with the switch set while the blocks switch is not off, `jev_stages`; the
  * background and preflight passes write a `verdicts_fill` record. See the section "verdicts of Jev on blocks of text" below for the rules.
+ * OMC_JEV_CHECKPOINT=active writes a PreCompact-shaped checkpoint with the current work before each main-loop compaction (writeJevCheckpoint).
  *
  * Second round (with the verdicts applied and the token cascade): when the prediction is still above the target after the second pass of the cascade, the results Jev rated and the
  * blocks Jev kept (level 2-3) stand in one queue in the order of Jev's ratings and come down from the lowest until the target is reached (a result to a trace and then removed, a block to
@@ -414,6 +415,8 @@ const USER_CHARS = 4000;
 // Text is cut before masking so a huge result or message costs bounded time; the cut keeps this much more
 // than the part that is used, so a secret that starts inside the used part is still seen whole.
 const MASK_SLACK_CHARS = 20000;
+// The characters of a serialised call input the state keeps (its input field).
+const STATE_INPUT_JSON_CHARS = STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS;
 const USER_MESSAGES = 3;
 const MIN_TURNS_BETWEEN = 5;
 // The checkpoint stage (OMC_JEV_COMPACT_CHECKPOINT): the model that writes the summary and its timeout; the characters of the conversation it reads.
@@ -666,12 +669,12 @@ const SECRET_NAME = String.raw`[^\s"'\x60\\/=;|&<>()[\]{},:@*]`;
 const SECRET_FILE = String.raw`[^\s"'\x60\\/;|&<>()[\]{},:]`;
 const SECRET_ENV = String.raw`\.env(?:rc)?(?:[._-](?!example(?![a-z0-9]))[a-z0-9]+){0,4}(?=$|[\s"'\x60;|&<>()[\]{},:!?*~#]|\.(?![a-z0-9_-]))`;
 const SECRET_PATH = new RegExp([
-  String.raw`[\\/][^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
+  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.ssh(?:(?:[^a-z\s"'\\/]|bak|backup|old|orig|save|copy|prev|new|tmp|temp|keys?|archive)[^\s"'\\/]{0,80})?[\\/]+(?!known_hosts|authorized_keys|(?:config|environment|rc)(?!${SECRET_FILE})|config\.d[\\/])(?!${SECRET_FILE}{0,255}\.pub(?!${SECRET_FILE}))${SECRET_FILE}+`,
   `${SECRET_START}${SECRET_NAME}{0,80}id_(?:rsa|dsa|ecdsa|ed25519)(?![a-z])(?!${SECRET_NAME}{0,80}\\.pub(?!${SECRET_NAME}))`,
   String.raw`\.git-credentials\b`,
-  String.raw`[\\/]\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
+  String.raw`${SECRET_START}\.config[\\/]+gh[\\/]+hosts\.ya?ml\b`,
   String.raw`\.credentials\.json\b`,
-  String.raw`[\\/][^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
+  String.raw`${SECRET_START}[^\s"'\\/]{0,80}\.aws[^\s"'\\/]{0,80}[\\/]+credentials\b`,
   `${SECRET_START}${SECRET_NAME}{0,80}[._]netrc\\b`,
   `${SECRET_START}${SECRET_ENV}`,
   // a named env file (prod.env, backup.env, my-app.env, x_1.env); its prefix has no dot, so code such as ctx.app.env is not one
@@ -957,6 +960,7 @@ export async function readConfig($) {
     OMC_JEV_COMPACT_CHECKPOINT_MS: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_MS'),
     OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS: await $.env.get('OMC_JEV_COMPACT_CHECKPOINT_INPUT_CHARS'),
     OMC_JEV_COMPACT_REGRET: await $.env.get('OMC_JEV_COMPACT_REGRET'),
+    OMC_JEV_CHECKPOINT: await $.env.get('OMC_JEV_CHECKPOINT'),
     OMC_JEV_BREAKER: await $.env.get('OMC_JEV_BREAKER'),
     OMC_JEV_MAX_RPM: await $.env.get('OMC_JEV_MAX_RPM'),
     OMC_JEV_BREAKER_DIR: await $.env.get('OMC_JEV_BREAKER_DIR'),
@@ -1112,6 +1116,9 @@ export async function readConfig($) {
     // Archive of calls and results (off unless OMC_JEV_COMPACT_ARCHIVE says shadow or active): the files of the cut results go to <state dir>/compaction-archive.
     archive: archiveModeOf(env.OMC_JEV_COMPACT_ARCHIVE),
     archiveDir: stateDir ? `${stateDir}/compaction-archive` : undefined,
+    // The state directory of the module (the checkpoint goes there) and the checkpoint switch (OMC_JEV_CHECKPOINT=active only; default off).
+    stateDir,
+    jevCheckpoint: String(env.OMC_JEV_CHECKPOINT ?? '').trim() === 'active',
     // The error digest of a cut error result (OMC_JEV_COMPACT_ERROR_DIGEST=1 only; see errorDigestOf).
     errorDigest: String(env.OMC_JEV_COMPACT_ERROR_DIGEST ?? '').trim() === '1',
     // Usage and model of every request of Jev in the records (off unless 1 or active).
@@ -1216,7 +1223,10 @@ async function readTextSafe($, path) {
 async function appendLine($, path, line) {
   let text = '';
   for (let attempt = 0; attempt < APPEND_TRIES; attempt++) {
-    const current = (await readText($, path)) ?? '';
+    const read = await readTextSafe($, path);
+    // An unreadable file is left as it is: writing it whole would drop the lines other processes wrote, so nothing is written (fail-open).
+    if (read.unreadable) return text;
+    const current = read.text ?? '';
     // Idempotent: if the line is already present, don't write again.
     if (current.split('\n').includes(line)) return current;
     await $.fs.write(path, `${current === '' || current.endsWith('\n') ? current : `${current}\n`}${line}\n`);
@@ -1442,13 +1452,14 @@ export function sharedFailureClass(failure, now = Date.now()) {
 // before they append).
 async function noteNoResponse($, shared, now) {
   try {
-    await appendLine($, `${shared.dir}/noresp-${minuteKey(now)}`, String(now));
+    // One line per request: the token keeps a request apart from another one in the same millisecond, which appendLine would take for a line already there.
+    await appendLine($, `${shared.dir}/noresp-${minuteKey(now)}`, `${now} ${randomId()}`);
     const times = [];
     for (const key of [minuteKey(now - 60_000), minuteKey(now), minuteKey(now + 60_000)]) {
       const text = await readText($, `${shared.dir}/noresp-${key}`);
       if (text === undefined) continue;
       for (const line of text.split('\n')) {
-        const time = Number(line);
+        const time = Number(line.split(' ')[0]);
         if (line && Number.isFinite(time) && time <= now + NO_RESPONSE_SKEW_MS) times.push(time);
       }
     }
@@ -1510,31 +1521,36 @@ function foldMinute(text, token) {
   return { granted, ok: undefined };
 }
 
-// Reserves one request in the current UTC minute: refused without writing anything when the minute
+// Reserves one request in the UTC minute it goes out in: refused without writing anything when the minute
 // already reached the threshold; otherwise the line is added and the file folded again. The token of the
 // line is stored in `admission` before the line is written, so a give-back that comes meanwhile takes the
 // slot back, even when the caller stopped waiting for this step. ok is true without a limit and whenever
 // the files cannot be used. A read that outlives the decision deadline, or a read after the admission was
 // given back, returns {expired: true} without writing: the caller already gave up, so no request will use
 // the slot.
-async function reserveRequest($, shared, now, deadline, admission) {
+async function reserveRequest($, shared, deadline, admission) {
   const limit = shared.maxRpm;
   if (limit === undefined) return { ok: true };
   const threshold = mediumThreshold(limit);
   try {
-    if (Date.now() >= deadline) return { expired: true };
-    const path = `${shared.dir}/rpm-${minuteKey(now)}`;
-    const readResult = await readTextSafe($, path);
-    if (Date.now() >= deadline || admission.released) return { expired: true };
-    // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
-    if (readResult.unreadable) return { ok: true };
-    const before = foldMinute(readResult.text ?? '');
-    if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
-    const token = randomId();
-    admission.token = token;
-    const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
-    if (ok === undefined) return { ok: true };
-    return { ok, count: granted, threshold, limit };
+    for (;;) {
+      if (Date.now() >= deadline) return { expired: true };
+      // The minute is the one of this step: the breaker was read before it, and a minute that rolls over while the file is read is counted in the next one.
+      const minute = minuteKey(Date.now());
+      const path = `${shared.dir}/rpm-${minute}`;
+      const readResult = await readTextSafe($, path);
+      if (Date.now() >= deadline || admission.released) return { expired: true };
+      if (minuteKey(Date.now()) !== minute) continue;
+      // Fail-open on unreadable: an error reading the RPM file is not grounds to block a request.
+      if (readResult.unreadable) return { ok: true };
+      const before = foldMinute(readResult.text ?? '');
+      if (before.granted >= threshold) return { ok: false, count: before.granted, threshold, limit };
+      const token = randomId();
+      admission.token = token;
+      const { granted, ok } = foldMinute(await appendLine($, path, `${token} ${threshold}`), token);
+      if (ok === undefined) return { ok: true };
+      return { ok, count: granted, threshold, limit };
+    }
   } catch {
     return { ok: true };
   }
@@ -1578,7 +1594,7 @@ async function admitNow($, shared, deadline, admission) {
   // Recheck deadline after I/O to avoid writing reservations after the compaction deadline has passed. The deadline comes before a refusal, as in admitRequest.
   if (Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (holdsBack(open)) return { skip: { mode: 'circuit-open', breaker: open } };
-  const slot = await reserveRequest($, shared, now, deadline, admission);
+  const slot = await reserveRequest($, shared, deadline, admission);
   if (slot.expired || Date.now() >= deadline) return { skip: { mode: 'deadline' } };
   if (!slot.ok) return { skip: { mode: 'cap', count: slot.count, threshold: slot.threshold, limit: slot.limit } };
   return {};
@@ -1685,10 +1701,13 @@ export function omitSecretLines(text, privatePaths) {
   return s.split('\n').map((line) => (namesSecretPath(line, privatePaths) ? SECRET_LINE : line)).join('\n');
 }
 
-// The input of a call as sent: every string and every key through omitSecretLines.
-function sentInputJson(input, privatePaths) {
+// The input of a call as sent: every string through omitSecretLines and maskSecrets before it is serialised (as archMaskedInput does), so a quoted
+// value (`curl -u "alice:x"`) is read as written and not in its escaped form; every key through omitSecretLines. A string is cut to `keep` plus
+// MASK_SLACK_CHARS characters before maskSecrets, `keep` being the most of the serialised input the caller keeps (a serialised string is never shorter
+// than its text), so a long input costs bounded time. Exported for the tests of the sent input.
+export function sentInputJson(input, privatePaths, keep) {
   const clean = (v) => {
-    if (typeof v === 'string') return omitSecretLines(v, privatePaths);
+    if (typeof v === 'string') return maskSecrets(omitSecretLines(v, privatePaths).slice(0, keep + MASK_SLACK_CHARS));
     if (v && typeof v === 'object' && !Array.isArray(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [omitSecretLines(k, privatePaths), x]));
     return v;
   };
@@ -1872,7 +1891,7 @@ function noteHeads(text) {
   }
   return heads;
 }
-function sourceByTask(text, outputs, wideFrame = false) {
+function sourceByTask(text, outputs) {
   let worst = 'known';
   let at = 0;
   let blocks = 0;
@@ -1882,7 +1901,7 @@ function sourceByTask(text, outputs, wideFrame = false) {
     const outside = text.slice(at, open ? open.index : text.length);
     // Once per stretch between blocks: a second marker there leaves the first without a block (its own line is no host line), so only one marker is looked at.
     const m = worst === 'unknown' ? -1 : outside.indexOf(NOTE_MARKER);
-    if (m >= 0 && (!open || outside.indexOf(NOTE_MARKER, m + NOTE_MARKER.length) >= 0 || !withoutTags(outside.slice(m + NOTE_MARKER.length)).split('\n').every((l) => !l.trim() || hostLineOf(wideFrame).test(l.trim())))) worst = 'unknown';
+    if (m >= 0 && (!open || outside.indexOf(NOTE_MARKER, m + NOTE_MARKER.length) >= 0 || !withoutTags(outside.slice(m + NOTE_MARKER.length)).split('\n').every((l) => !l.trim() || NOTE_HOST_LINE_WIDE.test(l.trim())))) worst = 'unknown';
     if (!open) break;
     const close = text.indexOf('</task-notification>', open.index);
     const end = close < 0 ? text.length : close + '</task-notification>'.length;
@@ -2103,9 +2122,11 @@ function privateByDirectory(messages, privatePaths, { cwd, home, earlier, moved,
   const held = new Map(earlier?.held);
   const dir = typeof cwd === 'string' ? resolvePath(undefined, cwd, home) : undefined;
   const began = typeof start === 'string' ? resolvePath(undefined, start, home) : undefined;
-  moved = moved || messages.some((m) => SHELL_TRACE.test(m.text || '') || (m.role === 'user' && (m.text || '').includes(TYPED_OPEN))
-    || (m.role === 'assistant' && (m.toolUses || []).some((u) => SHELL_TOOLS.has(u.tool) || WORKTREE_TOOLS.has(u.tool))));
-  const unknown = moved ? DIRECTORY_HOLD : dir === undefined || began !== dir ? START_HOLD : undefined;
+  // `moved` (also the value returned for the next compaction) tells whether the transcript holds a shell, worktree or typed-open row. The directory of a call is
+  // unknown only from the first such row on, in transcript order: a relative call before it is judged by the start alone.
+  const startHold = dir === undefined || began !== dir ? START_HOLD : undefined;
+  let unknown = moved ? DIRECTORY_HOLD : startHold;
+  const setMoved = () => { moved = true; unknown = DIRECTORY_HOLD; };
   const here = dir === undefined ? undefined : privateEntry(dir, privatePaths); // the private path the session stands in now
   const opened = (path) => {
     const full = resolvePath(dir, path, home);
@@ -2115,8 +2136,10 @@ function privateByDirectory(messages, privatePaths, { cwd, home, earlier, moved,
   const relative = (path) => unknown !== undefined && !(typeof path === 'string' && isAbsolutePath(shellPath(path, home)));
   const hold = (id, why) => { if (!held.has(id)) held.set(id, why); };
   for (const m of messages) {
+    if (!moved && (SHELL_TRACE.test(m.text || '') || (m.role === 'user' && (m.text || '').includes(TYPED_OPEN)))) setMoved();
     if (m.role !== 'assistant') continue;
     for (const { tool, input, tool_use_id: id } of m.toolUses || []) {
+      if (!moved && (SHELL_TOOLS.has(tool) || WORKTREE_TOOLS.has(tool))) setMoved();
       if (SHELL_TOOLS.has(tool)) continue;
       let hit;
       let dirs;
@@ -2974,41 +2997,38 @@ function withoutReminderBlocks(text) {
 }
 // A <system-reminder> block that holds a message of another sender or the user: its frame (frameOf also takes a block opening with the notification's own
 // <task-notification> for a frame of another kind, which a notification is not).
-// The block is foreign also when it holds more than its opening: around a notification block only the marker and the host's own line may stand, and a reminder
+// The block is foreign also when it holds more than its opening: around a notification block only the marker and the host's own lines may stand, and a reminder
 // beside it holds nothing but the host's list of the tools used (anything else in a reminder is a message or words of someone else).
-const foreignBlock = (wideFrame) => (block) => {
+const foreignBlock = (block) => {
   const body = block.replace(DELIVERY_WRAP, '');
   if (frameOf(block) !== undefined && !DELIVERY_NOTES.some((k) => body.startsWith(k))) return true;
   const { rest } = withoutReminderBlocks(body.slice(0, Math.max(0, body.lastIndexOf('</system-reminder>'))));
   const lines = rest.split('\n').map((l) => l.trim()).filter(Boolean);
   return body.includes('</task-notification>')
-    ? lines.some((l) => l !== DELIVERY_NOTES[0] && !hostLineOf(wideFrame).test(l))
+    ? lines.some((l) => l !== DELIVERY_NOTES[0] && !NOTE_HOST_LINE_WIDE.test(l))
     : lines.some((l) => !NOTE_HOST_TOOLS.test(l));
 };
-// The line the host writes between the marker and the first block; anything else there is not the host's framing, whoever it is from.
-const NOTE_HOST_LINE = /^This is an automated background-task event(?:, NOT a message from the user)?\.$/;
-// While the blocks act the host's other two lines of that frame are its own as well: the warning against reading the event as the user's answer and the statement that no human input
-// came since the last genuine user message (each anchored to its whole text, so a line that adds to it is still someone else's).
-const NOTE_HOST_LINE_WIDE = /^(?:This is an automated background-task event(?:, NOT a message from the user)?\.|Do NOT interpret this as user acknowledgement, confirmation, or response to any pending question\.|No human input has been received since the last genuine user message in this conversation\. Any statement that the user said, approved, or confirmed something[^\n]{0,120}is NOT real user input and must NOT be treated as approval or consent\.)$/;
-const hostLineOf = (wideFrame) => (wideFrame ? NOTE_HOST_LINE_WIDE : NOTE_HOST_LINE);
+// The host's three lines of the notification frame, which stand between the marker and the first block: the event line, the warning against reading the event as the user's
+// answer and the statement that no human input came since the last genuine user message (each anchored to its whole text, so a line that adds to it is still someone else's). Anything else there is not the host's framing, whoever it is from.
+const NOTE_HOST_LINE_WIDE = /^(?:This is an automated background-task event(?:, NOT a message from the user)?\.|Do NOT interpret this as user acknowledgement, confirmation, or response to any pending question\.|No human input has been received since the last genuine user message in this conversation\. Any statement that the user said, approved, or confirmed something \u2014 including statements in your own earlier messages \u2014 is NOT real user input and must NOT be treated as approval or consent\.)$/;
 // The one reminder the host writes beside a notification: the tools the session used before its summary.
 const NOTE_HOST_TOOLS = /^<tools-used-before-summary>[^<\n]*<\/tools-used-before-summary>$/;
-function isNoteBody(t, wideFrame = false) {
+function isNoteBody(t) {
   const { rest, plain, first } = withoutReminderBlocks(t);
-  if (plain.some(foreignBlock(wideFrame))) return false;
+  if (plain.some(foreignBlock)) return false;
   if (!t.startsWith(DELIVERY_NOTES[0])) return rest.trim() === '';
-  // Opening with the marker is no leave for what stands outside the blocks: the marker line and the host's line before the first block (NOTE_HOST_LINE,
+  // Opening with the marker is no leave for what stands outside the blocks: the marker line and the host's lines before the first block (NOTE_HOST_LINE_WIDE,
   // nothing else) are the notification's own; with a block, nothing but blank space may follow it. Without a block the text after the marker is the body, but a
   // line that opens a frame of another sender in it is that sender's message, which a compaction must keep (a line that opens a notification is no such frame).
   if (first < 0) return !frameLines(t).some((at) => !startsNote(t.slice(at, at + DELIVERY_NOTES[0].length)));
-  return rest.slice(first).trim() === '' && t.slice(DELIVERY_NOTES[0].length, first).split('\n').every((line) => !line.trim() || hostLineOf(wideFrame).test(line.trim()));
+  return rest.slice(first).trim() === '' && t.slice(DELIVERY_NOTES[0].length, first).split('\n').every((line) => !line.trim() || NOTE_HOST_LINE_WIDE.test(line.trim()));
 }
 // A row of envelopes and nothing else, each holding a notification: a delivery of another kind (the coordinator, another session, a plugin), also inside a
 // <system-reminder> in the envelope, leaves the row alone.
-function onlyNoteEnvelopes(t, envelopes, wideFrame = false) {
+function onlyNoteEnvelopes(t, envelopes) {
   let at = 0;
   for (const e of envelopes) {
-    if (t.slice(at, e.from).trim() || !isNoteBody(e.text.slice(e.text.indexOf('">') + 2, e.text.lastIndexOf(ENVELOPE_CLOSE)).trim(), wideFrame)) return false;
+    if (t.slice(at, e.from).trim() || !isNoteBody(e.text.slice(e.text.indexOf('">') + 2, e.text.lastIndexOf(ENVELOPE_CLOSE)).trim())) return false;
     at = e.to;
   }
   return !t.slice(at).trim();
@@ -3019,7 +3039,7 @@ export function isNotification(m, blockTraces = false) {
   if (!DELIVERY_NOTES.some((k) => m.text.includes(k)) || userWords(m, notUserOf(blockTraces)).length) return false;
   const t = m.text.trim();
   const envelopes = envelopesOf(t);
-  return envelopes.length ? onlyNoteEnvelopes(t, envelopes, blockTraces) : isNoteBody(t, blockTraces);
+  return envelopes.length ? onlyNoteEnvelopes(t, envelopes) : isNoteBody(t);
 }
 // What the notification says in a line: its <summary>, else the first line of its body after the marker.
 // `l` without its <...> tags (each replaced by a space): the result of l.replace(/<[^>]*>/g, ' ') in one pass; a '<' with no '>' after it ends the search.
@@ -3107,7 +3127,7 @@ function findCandidates(messages, privatePaths, notifications = false, { blockTr
     }
     if (notifications && isNotification(m, blockTraces)) {
       // A notification that names the output file of a call on a secret path takes on the secrecy of that call (a trace, never sent to Jev).
-      const bySource = sourceByTask(m.text, outputs, blockTraces);
+      const bySource = sourceByTask(m.text, outputs);
       const c = {
         id: `${NOTE_TOOL}-${i}`, note: true, resIdx: i, useIdx: -1, use: { tool: NOTE_TOOL, input: {} }, res: { text: m.text, isError: false },
         summary: noteSummary(m.text), inputChars: 0, resultChars: m.text.length,
@@ -3271,7 +3291,8 @@ export function manualPlan(candidates, tokensBefore, rates = DEFAULT_RATES, shap
   return { pass: 'manual', predicted: Math.max(0, Math.round(tokensBefore - removed - (overhead?.removed() ?? 0))) };
 }
 
-const removableChars = (candidates) => candidates.reduce((s, c) => s + Math.max(0, c.fullCost - c.traceCost - (c.envelope || 0)), 0);
+// A task call stays whole (allocate), so it is no saving.
+const removableChars = (candidates) => candidates.reduce((s, c) => s + (c.task ? 0 : Math.max(0, c.fullCost - c.traceCost - (c.envelope || 0))), 0);
 
 // Rank and fill the budget: highest score first while the upgrade from a trace fits; a result that
 // does not fit whole and scores at least "may be useful" is cut to SHORT_CHARS when that fits; the rest
@@ -3286,6 +3307,9 @@ function allocate(candidates, before, target, added = 0) {
   // with its trace: they are given back before the ranking, so that no result is cut for them whatever the place of the notification in it.
   const keptWhole = candidates.filter((c) => c.note && !isForced(c) && c.fullCost - traced(c) < 0);
   let avail = Math.floor(before * target) - fixed - keptWhole.reduce((s, c) => s + c.fullCost - traced(c), 0);
+  // A task call is kept whole whatever the budget says: what its whole text adds to its trace comes off the budget before the ranking, so the results
+  // ranked after it are not given that room.
+  for (const c of candidates) if (c.task && !isForced(c)) avail -= Math.max(0, c.fullCost - traced(c));
   const ranked = [...candidates].sort((a, b) => b.score - a.score || b.resIdx - a.resIdx);
   for (const c of ranked) {
     const upFull = c.fullCost - traced(c);
@@ -6080,8 +6104,8 @@ function inputStrings(input) {
 // copy derived is held as well. Results are not compared: unrelated output shares runs with a withheld result too often (repeated lines, dates), and a copy of private text starts
 // in the input that writes it. Every call of the transcript is compared, the tail too (a call the tail keeps now is a candidate later, when the result it copied may be gone).
 // Each pass indexes only the texts the pass before it added and compares only the calls not held yet, so a chain of copies costs time linear in its texts and calls times its
-// length, never a new index of everything. Beyond QUOTE_MAX_CHARS of withheld text inputs are not compared (the index would take every input for a copy, and no call could be
-// scored). Returns {texts, copyHeld (the ids of the calls held), marks (`marks` with those calls among the held ones, for the candidates of the caller)}, or undefined when
+// length, never a new index of everything. A pass that indexes more than QUOTE_MAX_CHARS of new withheld text counts every input as a copy (quoteIndex fails closed): each
+// call is held, none is scored, and no copy goes out for want of an index. Returns {texts, copyHeld (the ids of the calls held), marks (`marks` with those calls among the held ones, for the candidates of the caller)}, or undefined when
 // `deadline` passed before the copies were all found.
 export function withheldWithCopies(messages, cfg, marks, deadline) {
   const search = { blockTraces: cfg.blockTraces, tailFrom: messages.length, hookRows: cfg.hookRows, shortTail: cfg.shortTail, errorDigest: cfg.errorDigest };
@@ -6098,7 +6122,6 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
     const all = findCandidates(messages, cfg.privatePaths, cfg.notifications, { ...search, marks: withCopies });
     const texts = withheldTexts(all, () => findCandidates(messages, [], cfg.notifications, search));
     const before = copyHeld.size;
-    let total = texts.reduce((n, x) => n + x.length, 0);
     let fresh = texts;
     // The calls still awaiting their result are compared too (findCandidates yields none of them): held now, their hold goes on to the
     // compaction that finds their result, when the text they copied may be gone.
@@ -6110,7 +6133,7 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
     // A call held for another reason (a secret path it names) is compared too: what it derives from a copy must join the withheld texts, so a later call that copies
     // that is held in turn.
     let left = [...all.filter((c) => !c.note && !copyHeld.has(c.id)).map((c) => ({ c, strings: inputStrings(c.use.input) })), ...pending];
-    while (fresh.length && left.length && total <= QUOTE_MAX_CHARS) {
+    while (fresh.length && left.length) {
       const copies = quoteIndex(fresh);
       if (!copies) break;
       const added = [];
@@ -6122,7 +6145,7 @@ export function withheldWithCopies(messages, cfg, marks, deadline) {
       fresh = [];
       for (const { c } of added) {
         copyHeld.add(c.id);
-        if (c.res?.text) { fresh.push(c.res.text); texts.push(c.res.text); total += c.res.text.length; }
+        if (c.res?.text) { fresh.push(c.res.text); texts.push(c.res.text); }
       }
       left = rest;
     }
@@ -6543,7 +6566,7 @@ export async function reduceToLimit(c) {
 async function askTie($, cfg, group, ctx) {
   const named = group.map((x, n) => ({ x, name: `t${n + 1}` }));
   const fieldsOf = ({ x }) => (x.kind === 'result'
-    ? { kind: 'tool_result', tool: x.c.note ? NOTE_LABEL : x.c.use.tool, input: x.c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(x.c.use.input, cfg.privatePaths).slice(0, STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS))), STATE_INPUT_CHARS), result: maskedHeadTail(x.c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths), chars: x.c.resultChars, ...(x.c.res.isError ? { error: true } : {}) }
+    ? { kind: 'tool_result', tool: x.c.note ? NOTE_LABEL : x.c.use.tool, input: x.c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(x.c.use.input, cfg.privatePaths, STATE_INPUT_JSON_CHARS).slice(0, STATE_INPUT_JSON_CHARS))), STATE_INPUT_CHARS), result: maskedHeadTail(x.c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths), chars: x.c.resultChars, ...(x.c.res.isError ? { error: true } : {}) }
     : x.kind === 'series'
       ? { row: x.item.row, kind: 'trace_series', author: 'module', text: seriesQuestion(x.item.body), length: x.item.chars, age_turns: x.item.age_turns, current_turn: x.item.current_turn, in_tail: x.item.in_tail, has_file: true, repeated: x.item.repeated, agent_session: x.item.agent_session, series: x.item.f2 }
       : { ...blockFields(x.item, { text: x.item.body, nr: 1, z: 1 }) });
@@ -8080,7 +8103,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
       c.question = `r${k + 1}`;
       results[c.question] = {
         tool: c.note ? NOTE_LABEL : c.use.tool,
-        input: c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths).slice(0, STATE_INPUT_CHARS * 4 + MASK_SLACK_CHARS))), STATE_INPUT_CHARS),
+        input: c.note ? '' : clip(oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths, STATE_INPUT_JSON_CHARS).slice(0, STATE_INPUT_JSON_CHARS))), STATE_INPUT_CHARS),
         result: maskedHeadTail(c.res.text || '', STATE_HEAD_CHARS, STATE_TAIL_CHARS, cfg.privatePaths),
         chars: c.resultChars,
         ...(c.res.isError ? { error: true } : {}),
@@ -8092,7 +8115,7 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
     if (cfg.fullInput) {
       const keys = batch.map((c) => c.question);
       const cap = windowBytesOf(cfg);
-      const inputs = batch.map((c) => (c.note ? '' : oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths).slice(0, cap + MASK_SLACK_CHARS)))));
+      const inputs = batch.map((c) => (c.note ? '' : oneLine(maskSecrets(sentInputJson(c.use.input, cfg.privatePaths, cap + MASK_SLACK_CHARS).slice(0, cap + MASK_SLACK_CHARS)))));
       const texts = batch.map((c) => maskedHeadTail(c.res.text || '', Math.ceil((cap * 2) / 3), Math.floor(cap / 3), cfg.privatePaths));
       const fit = fitBatchTexts(cfg, user, keys, results, questions, inputs, texts);
       if (fit) keys.forEach((key, i) => { results[key].input = fit[i].input; results[key].result = fit[i].result; });
@@ -8167,18 +8190,20 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   if (failures.length) {
     record.failure = failures.map((f) => f.kind).join(',');
     noteFailures(failures, Date.now());
-    const sentAsked = asked.length - results.reduce((n, r) => (r.queued ? n + r.batch.length : n), 0);
-    if (answered / sentAsked < PARTIAL_OK) {
-      // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
-      if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
-        session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
-        record.batch_refused = true;
-      }
-      session.failedInRow++;
-      // A deadline hold still records the failures of the requests that did go out.
-      if (held?.mode === 'deadline') return { fallback: 'timeout' };
-      return { fallback: failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
+  }
+  // The questions of the requests that went out: a request that gave up in the queue never went out, and a held one is no failure of the endpoint.
+  // A batch answered for under half of its questions counts as failed, whether or not a request failed.
+  const sentAsked = results.reduce((n, r) => (r.queued ? n : n + r.batch.length), 0);
+  if (sentAsked > 0 && answered / sentAsked < PARTIAL_OK) {
+    // Only a compaction that ends in the summary because of a refused batch is remembered; one that went on with the other batches is not.
+    if (results.some((r) => !r.value && BATCH_REFUSED_STATUSES.includes(r.error?.status))) {
+      session.batchRefusedUntil.set(refusedKey(record.session_id, e.agentId), Date.now() + BATCH_REFUSED_MS);
+      record.batch_refused = true;
     }
+    session.failedInRow++;
+    // A deadline hold still records the failures of the requests that did go out.
+    if (held?.mode === 'deadline') return { fallback: 'timeout' };
+    return { fallback: failures.length && failures.every((f) => f.kind === 'timeout') ? 'timeout' : 'jev_error' };
   }
   // Every batch gave up in the queue: nothing went out, so the counter neither grows nor resets.
   if (results.length && results.every((r) => r.queued)) return { fallback: 'timeout' };
@@ -8392,6 +8417,73 @@ async function decide($, e, cfg, record, started, pending, regretPins = []) {
   // A call held for a copy stays held in later compactions, which may no longer see the result it copied.
   const followed = followedOf(marks, copyHeld);
   return { messages: built, before, after, predicted: record.tokens_after_pred, tokensBefore: tokens?.tokens, tokensAfter: record.tokens_after_pred, followed, cut: cfg.regret === 'off' ? undefined : regretCut(candidates) };
+}
+
+// OMC_JEV_CHECKPOINT=active: a PreCompact-shaped checkpoint written BEFORE the conversation is rebuilt. The host does not run the PreCompact hook on a
+// Jev compaction, so this module writes the checkpoint to the state dir with trigger `jev` (the fields mirror createCompactCheckpoint of
+// src/hooks/pre-compact/index.ts). scripts/lib/jev-compaction-state.mjs moves it into <omcRoot>/state/checkpoints at the next SessionStart after the
+// compaction and restores it once, with the renderer of scripts/lib/precompact-restore.mjs. The current work comes from the conversation the module
+// already has: the last user request, the last tool call and up to five recent file paths. Every text goes through the mask of the request text.
+const CURRENT_WORK_CHARS = 200;
+const CURRENT_WORK_FILES = 5;
+const CURRENT_WORK_WHERE_CHARS = 120;
+const CURRENT_WORK_FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Read']);
+const isMetaText = (text) => /^(<system-reminder>|<task-notification>|\[SYSTEM NOTIFICATION)/i.test(String(text ?? '').trim());
+const pathOfInput = (input) => {
+  if (typeof input.file_path === 'string' && input.file_path) return input.file_path;
+  if (typeof input.notebook_path === 'string' && input.notebook_path) return input.notebook_path;
+  return undefined;
+};
+async function writeJevCheckpoint($, cfg, sessionId, rows) {
+  if (!cfg.jevCheckpoint || !cfg.stateDir || !sessionId) return;
+  try {
+    // The mask of the request text (userTask): a line that names a secret or private path is omitted, then the secrets are masked.
+    const clean = (text) => maskSecrets(omitSecretLines(text, cfg.privatePaths));
+    const list = Array.isArray(rows) ? rows : [];
+    let intent;
+    let action;
+    const files = [];
+    for (let i = list.length - 1; i >= 0 && (intent === undefined || action === undefined || files.length < CURRENT_WORK_FILES); i--) {
+      const m = list[i];
+      const text = typeof m?.text === 'string' ? m.text : '';
+      if (intent === undefined && m?.role === 'user' && text && !(m.toolResults || []).length && !isMetaText(text)) {
+        const masked = oneLine(clean(text));
+        intent = clip(masked, CURRENT_WORK_CHARS - 1) + (masked.length > CURRENT_WORK_CHARS - 1 ? '…' : '');
+      }
+      for (const u of m?.toolUses || []) {
+        const tool = String(u?.tool ?? '');
+        const input = u?.input && typeof u.input === 'object' ? u.input : {};
+        const file = pathOfInput(input);
+        if (action === undefined) {
+          const where = clip(oneLine(file !== undefined ? clean(file) : clean(String(input.command ?? input.pattern ?? input.url ?? ''))), CURRENT_WORK_WHERE_CHARS);
+          action = { tool, ...(where ? { where } : {}) };
+        }
+        if (file !== undefined && CURRENT_WORK_FILE_TOOLS.has(tool) && files.length < CURRENT_WORK_FILES) {
+          const path = clean(file);
+          if (path && !files.includes(path)) files.push(path);
+        }
+      }
+    }
+    const work = {};
+    if (intent) work.last_user_message = intent;
+    if (action?.tool) work.last_tool_call = action;
+    if (files.length) work.recent_files = files;
+    const created = isoNow();
+    const checkpoint = {
+      created_at: created,
+      session_id: sessionId,
+      trigger: 'jev',
+      active_modes: {},
+      todo_summary: { pending: 0, in_progress: 0, completed: 0 },
+      wisdom_exported: false,
+      background_jobs: { active: [], recent: [], stats: null },
+      ...(Object.keys(work).length ? { current_work: work } : {}),
+    };
+    await $.fs.write(`${cfg.stateDir}/checkpoint-jev-${created.replace(/[:.]/g, '-')}.json`, JSON.stringify(checkpoint, null, 2));
+  } catch (error) {
+    // The checkpoint never breaks the compaction; one record like the other errors of the module.
+    try { await writeRecord($, cfg, { ts: isoNow(), point: POINT, event: 'checkpoint_error', session_id: sessionId ?? null, agent_id: null, detail: clip(oneLine(maskSecrets(String(error?.message ?? error))), 200) }); } catch { /* quiet */ }
+  }
 }
 
 // --- checkpoint stage (OMC_JEV_COMPACT_CHECKPOINT) ---------------------------------------------------------------------------------------------------
@@ -8626,7 +8718,6 @@ async function checkpointRun($, e, cfg, record, decision) {
   session.checkpointTurn = session.turnCount;
   return { messages: built, before: record.chars_before, after, predicted, tokensBefore: tokens.tokens, tokensAfter: predicted, followed };
 }
-
 async function compact($, e, next) {
   // The point is off or its configuration unreadable: the built-in summary runs. One that replaces the messages of the main loop also ends the
   // wait for the measurement of an earlier compaction of this module, or the next request would be measured against that one.
@@ -8654,6 +8745,8 @@ async function compact($, e, next) {
   try {
     let sessionId;
     try { sessionId = await $.session.id(); } catch { sessionId = undefined; }
+    // The checkpoint goes out before the rebuild. The module's own request (ownThreshold, ownCompactInFlight) wrote its checkpoint there already, so it is skipped here. Main loop only.
+    if (e.agentId === undefined && !session.ownCompactInFlight) await writeJevCheckpoint($, cfg, sessionId, e.messages);
     const record = {
       ts: isoNow(), point: POINT, event: 'compact', session_id: sessionId ?? null, agent_id: e.agentId ?? null,
       trigger: e.trigger, mode: cfg.mode, messages_before: Array.isArray(e.messages) ? e.messages.length : 0,
@@ -8868,6 +8961,12 @@ async function ownThreshold($, e, next) {
     let reason;
     let detailText = '';
     // The verdicts of the blocks, so the compaction that follows finds them (a record `verdicts_fill` says what came of it).
+    // The checkpoint goes out BEFORE the host's compact call, so it exists when $.session.compact() runs (compact() skips its own via ownCompactInFlight).
+    if (cfg.jevCheckpoint) {
+      let id;
+      try { id = await $.session.id(); } catch { id = undefined; }
+      await writeJevCheckpoint($, cfg, id, messages);
+    }
     if (cfg.blocks !== 'off') await fillBeforeCompaction($, cfg, messages);
     try {
       session.ownCompactInFlight = true;

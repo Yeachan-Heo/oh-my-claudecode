@@ -62,6 +62,7 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { renderBinding } from './jev-binding.mjs';
 import { maskSecrets } from './jev-mask.mjs';
 import { cleanForJevLong } from './jev-series-mask.mjs';
+import { CHECKPOINT_MAX_AGE_MS, claimPreCompactCheckpointRestore, preparePreCompactCheckpointRestore } from './precompact-restore.mjs';
 import { transcriptAgent } from './jev-task-list.mjs';
 
 export const POINT = 'compaction';
@@ -272,6 +273,13 @@ export function foldRegistry(sessionId, agentId, env = process.env, budgets = RE
 
 const STATUS_LABEL = { in_progress: 'in progress', pending: 'pending' };
 
+/** The open tasks of a registry as one line; abandoned tasks are not open. null when no task is open. */
+export function openTasksLine(tasks) {
+  const open = tasks.filter((x) => x.status !== 'abandoned');
+  if (open.length === 0) return null;
+  return 'Open tasks: ' + open.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; ');
+}
+
 /**
  * The registry as text for the model, at most `budgets.chars` characters (REGISTRY_CHARS by default); '' when there is nothing to say.
  * `options.afterJev`: the text follows a Jev compaction that removed something, so the open tasks are left out (see afterSessionStart).
@@ -281,7 +289,8 @@ export function renderRegistry(sessionId, agentId, env = process.env, writers, b
   if (!reg) return '';
   const lines = [];
   // After a Jev compaction (options.afterJev) the tasks stay in the conversation, so they are not written again.
-  if (reg.tasks.length && !options.afterJev) lines.push('Open tasks: ' + reg.tasks.map((x) => `[${STATUS_LABEL[x.status] || x.status || '?'}] ${x.text}`).join('; '));
+  const tasksLine = options.afterJev ? null : openTasksLine(reg.tasks);
+  if (tasksLine) lines.push(tasksLine);
   if (reg.error) lines.push(`Last tool error with no later successful call of the same: ${reg.error.tool}(${reg.error.input}): ${reg.error.text}`);
   if (reg.git.length) lines.push('Recent git changes: ' + reg.git.join(' | '));
   // With the cleaning writers of the SessionStart hook a changed file is written exactly (escaped, not cleaned), and a text over
@@ -488,6 +497,63 @@ export function sweepArchive(sessionId, now = Date.now(), env = process.env, bud
   return out;
 }
 
+// OMC_JEV_CHECKPOINT=active is the only value that turns the checkpoint on.
+export const checkpointOn = (env = process.env) => String(env.OMC_JEV_CHECKPOINT ?? '').trim() === 'active';
+
+// Removes the module's checkpoints (checkpoint-jev-*.json in the state dir) whose created_at is older than the restore's age bound. A file that
+// cannot be read or has no time is kept: nothing the module wrote is removed on a guess.
+function pruneJevCheckpoints(dir, now) {
+  let names;
+  try { names = readdirSync(dir).filter((n) => /^checkpoint-jev-.+\.json$/.test(n)); } catch { return; }
+  for (const name of names) {
+    try {
+      const created = Date.parse(JSON.parse(readRegularFile(join(dir, name)))?.created_at);
+      if (Number.isFinite(created) && now - created > CHECKPOINT_MAX_AGE_MS) rmSync(join(dir, name), { force: true });
+    } catch { /* kept: unreadable */ }
+  }
+}
+
+// After a Jev compaction the host does not run the PreCompact hook, so the module wrote its checkpoint (trigger `jev`, checkpoint-jev-*.json in the
+// state dir) before the compaction. This moves the newest one of the session into <omcRoot>/state/checkpoints and restores it with the renderer of
+// precompact-restore.mjs, claiming its restored marker so that a later SessionStart does not restore it again. Checkpoints older than the restore's
+// age bound are removed. Fail-open like everything here: an error returns null and changes nothing else.
+export function restoreJevCheckpoint(sessionId, env = process.env, omcRoot, writers) {
+  try {
+    const dir = stateDirOf(env);
+    const now = Date.now();
+    pruneJevCheckpoints(dir, now);
+    let files;
+    try { files = readdirSync(dir).filter((n) => /^checkpoint-jev-.+\.json$/.test(n)).sort().reverse(); } catch { return null; } // newest first
+    if (!files.length || !omcRoot) return null;
+    let picked; // the newest file of this session
+    for (const name of files) {
+      let raw; let parsed;
+      try { raw = readRegularFile(join(dir, name)); parsed = JSON.parse(raw); } catch { continue; } // unreadable or unparsable: skipped, never deleted
+      if (!picked && parsed?.session_id === sessionId && Number.isFinite(Date.parse(parsed.created_at))) picked = { name, raw, checkpoint: parsed };
+    }
+    if (!picked) return null;
+    const target = join(omcRoot, 'state', 'checkpoints'); // the directory the upstream restore reads
+    mkdirSync(target, { recursive: true });
+    const base = `checkpoint-${picked.checkpoint.created_at.replace(/[:.]/g, '-')}`; // the upstream file name
+    let destination = join(target, `${base}.json`);
+    if (!writeAtomic(destination, picked.raw)) {
+      destination = join(target, `${base}-${process.pid}.json`); // name clash fallback
+      if (!writeAtomic(destination, picked.raw)) return null;
+    }
+    try { rmSync(join(dir, picked.name), { force: true }); } catch { /* the marker claims the checkpoint anyway */ }
+    try {
+      for (const name of readdirSync(target)) { // retention of the checkpoints directory
+        if (!/^checkpoint-.+\.json$/.test(name)) continue; // the file pattern the upstream restore reads
+        try { const created = Date.parse(JSON.parse(readRegularFile(join(target, name)))?.created_at); if (Number.isFinite(created) && now - created > CHECKPOINT_MAX_AGE_MS) rmSync(join(target, name), { force: true }); } catch { /* skip unreadable */ }
+      }
+    } catch { /* retention never breaks the restore */ }
+    const prepared = preparePreCompactCheckpointRestore(omcRoot, sessionId, writers);
+    if (!prepared) return null;
+    const status = claimPreCompactCheckpointRestore(omcRoot, sessionId, prepared.path, prepared.created_at, prepared.mtime_ms, prepared.checkpoint_sha256);
+    return status === 'written' ? prepared.text : null; // contended: the next SessionStart restores it
+  } catch { return null; }
+}
+
 // The session's spool files: [{name, record}], record undefined for an unreadable file.
 function readSpool(spoolDir, sessionId) {
   let names = [];
@@ -532,9 +598,10 @@ const removedAfterJev = (record) => record.cascade_dropped > 0 || Boolean(record
  * SessionStart: move the session's module records to compaction.jsonl; after a compaction return
  * {context?, systemMessage?} for the hook output. `logDir` is the Jev log directory of the session's
  * state root (where shadow.jsonl goes). `writers` (optional) is the text cleaning module of the hook: with it
- * the changed files in the registry text are written exactly (see renderRegistry).
+ * the changed files in the registry text are written exactly (see renderRegistry). `omcRoot` (optional) is the state root of the
+ * session, where a Jev checkpoint is restored with OMC_JEV_CHECKPOINT=active.
  */
-export function afterSessionStart(data, { logDir, writers } = {}, env = process.env) {
+export function afterSessionStart(data, { logDir, writers, omcRoot } = {}, env = process.env) {
   try {
     if (!compactionEnabled(env)) return {};
     const sessionId = data?.session_id || data?.sessionId;
@@ -566,6 +633,10 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
         const binding = claimed && bindingOn(env) ? takeBinding(sessionId, claimed.record, env) : '';
         const context = [text, binding].filter(Boolean).join('\n\n');
         if (context) out.context = context;
+      } else if (omcRoot && checkpointOn(env)) {
+        // A Jev compaction that removed nothing kept the conversation whole, so the registry would only repeat it: the checkpoint restores the current work.
+        const restored = restoreJevCheckpoint(sessionId, env, omcRoot, writers);
+        if (restored) out.context = restored;
       }
     }
     if (appendRows(target, rows, env)) {
@@ -575,6 +646,8 @@ export function afterSessionStart(data, { logDir, writers } = {}, env = process.
       sweep(spoolDir, now);
       sweep(join(stateDir, 'compaction-registry'), now);
       sweep(join(stateDir, 'compaction-binding'), now);
+      // A checkpoint that no SessionStart after its compaction claimed (the registry path ran instead) waits here for its age bound.
+      if (checkpointOn(env)) pruneJevCheckpoints(stateDir, now);
     }
     if (data.source !== 'compact') {
       sweepPastes(sessionId, now, env);

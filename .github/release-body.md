@@ -1,22 +1,24 @@
-# oh-my-claudecode v5.14.0: bound scoring requests, skip rule and
+# oh-my-claudecode v5.25.0: Bug Fixes
 
 ## Release Notes
 
-Release with **2 new features** across **2 merged PRs**.
+Release with **1 bug fix** across **2 merged PRs**.
 
 ### Highlights
 
-- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
-- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
+- **fix(hooks): raise the workflow drift guard Stop timeout to 10s** (#5361)
 
-### New Features
+### Bug Fixes
 
-- **feat(jev): bound scoring requests to the Jev window under OMC_JEV_COMPACT_FULL_INPUT=active** (#5594)
-- **feat(hooks): skip rule and AGENTS files that Claude Code loads natively** (#5571)
+- **fix(hooks): raise the workflow drift guard Stop timeout to 10s** (#5361)
+
+### Documentation
+
+- **docs(i18n): add Arabic README** (#5730)
 
 ### Stats
 
-- **2 PRs merged** | **2 new features** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **2 PRs merged** | **0 new features** | **1 bug fix** | **0 security/hardening improvements** | **0 other changes**
 
 ### Install / Update
 
@@ -25,7 +27,7 @@ The npm CLI and the Claude Code marketplace/plugin are separate install tracks, 
 **CLI / runtime:**
 
 ```bash
-npm install -g oh-my-claude-sisyphus@5.14.0
+npm install -g oh-my-claude-sisyphus@5.25.0
 ```
 
 **Claude Code plugin:**
@@ -34,10 +36,10 @@ npm install -g oh-my-claude-sisyphus@5.14.0
 /plugin marketplace update omc
 ```
 
-**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.13.0...v5.14.0
+**Full Changelog**: https://github.com/Yeachan-Heo/oh-my-claudecode/compare/v5.24.0...v5.25.0
 
 ## Contributors
 
 Thank you to all contributors who made this release possible!
 
-@maciejdrazkowski @Yeachan-Heo
+@moamen-ui @Yeachan-Heo
