@@ -41,7 +41,8 @@ const modelOk = (env) => {
 // ---- classification of a check run (test/build/typecheck/lint without a pipe, &&, || or ;: those mask the exit code) ----
 const CHECK_BINARIES = new Set(['pytest', 'py.test', 'vitest', 'jest', 'mocha', 'tsc', 'tsgo', 'mypy', 'pyright', 'eslint', 'biome', 'ruff', 'pylint', 'rubocop', 'golangci-lint', 'shellcheck']);
 const CHECK_SUBCOMMANDS = new Set(['test', 'tests', 'spec', 'specs', 'build', 'compile', 'typecheck', 'type-check', 'lint', 'check', 'checks', 'verify', 'ci']);
-// the text outside quotes: an operator inside a quoted argument (jest -t "a|b") is literal; an escaped character is literal too; a substitution or an unclosed quote keeps the whole text
+// the text outside quotes: an operator inside a quoted argument (jest -t "a|b") is literal; an escaped character is literal too; a substitution or an unclosed quote keeps the whole text.
+// A quoted span is left as one placeholder character, so a word after an operator (pytest | "tee") stays visible to the operator checks
 function outsideQuotes(text) {
   if (/\$\(|`/.test(text)) return text;
   let out = '';
@@ -50,7 +51,7 @@ function outsideQuotes(text) {
     const c = text[i];
     if (c === '\\' && quote !== "'") { if (!quote) out += ' '; i += 1; continue; }
     if (quote) { if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '"' || c === "'") { quote = c; out += 'x'; continue; }
     out += c;
   }
   return quote ? text : out;
