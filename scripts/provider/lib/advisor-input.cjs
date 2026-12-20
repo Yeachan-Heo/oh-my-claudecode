@@ -61,6 +61,7 @@ const CREDENTIAL_REFUSAL = 'credential pattern (login of the host, copies of the
 const COMPONENT_REFUSAL = 'component .git, .claude or .omc (shared repository state and session configuration)';
 const KEY_REFUSAL = 'key file (.env*, *.pem, id_rsa*)';
 // The credential patterns compare without case, like the names above: Windows and macOS file systems open `.CREDENTIALS.JSON` as `.credentials.json`.
+// The same pattern without case: Windows and macOS file systems open `.GIT` as `.git`, so a caller's spelling counts.
 const caseless = (re) => (re.flags.includes('i') ? re : new RegExp(re.source, `${re.flags}i`));
 const credentialRefusal = (raw, env) => (credentialPatterns(env).some((re) => caseless(re).test(raw)) ? CREDENTIAL_REFUSAL : null);
 // The refusal of a path relative to the worktree (slash-separated) by its components and file name; null when allowed.
@@ -69,8 +70,7 @@ function locationRefusal(rel) {
   if (KEY_NAME_PATTERN.test(plainName(basename(rel)))) return KEY_REFUSAL;
   return null;
 }
-// The separators of the platform become `/`, so the rules above read one form. The containment check (UNDER_DIRECTORY) compares without
-// case on win32 only; the component and key-name rules above compare without case everywhere.
+// The separators of the platform become `/`, so the rules above read one form.
 const slashed = (p, pathApi) => (pathApi.sep === '/' ? p : p.split(pathApi.sep).join('/'));
 const UNDER_DIRECTORY = (path, directory, pathApi = nodePath) => {
   const fold = pathApi.sep === '/' ? (x) => x : (x) => x.toLowerCase();
@@ -95,7 +95,11 @@ function verifyPath(raw, base, { realpathFn = realpathSync, env = process.env, p
   let baseReal;
   try { baseReal = realpathFn(base); } catch { return { refusal: 'base directory inaccessible' }; }
   if (!UNDER_DIRECTORY(real, baseReal, pathApi)) return { refusal: `outside the worktree (${base})` };
-  const location = locationRefusal(slashed(pathApi.relative(baseReal, real), pathApi));
+  // relative() resolves `..` segments: a path that climbs out of the base, or is on another drive (absolute), is outside.
+  const fromBase = pathApi.relative(baseReal, real);
+  const rel = slashed(fromBase, pathApi);
+  if (pathApi.isAbsolute(fromBase) || rel === '..' || rel.startsWith('../')) return { refusal: `outside the worktree (${base})` };
+  const location = locationRefusal(rel);
   if (location) return { refusal: location };
   return { real };
 }
