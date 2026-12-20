@@ -2287,6 +2287,13 @@ async function main() {
       return;
     }
 
+    // Session journal (OMC_COMPACT_STATE=1): the prompt the user typed, unless it is not the user's words (see session-journal.mjs).
+    if (process.env.OMC_COMPACT_STATE === '1') {
+      try {
+        (await import('./lib/session-journal.mjs')).recordPrompt(omcRoot, sessionId, data.agent_id || data.agentId, prompt);
+      } catch { /* never breaks the hook */ }
+    }
+
     // Named profiles are an explicit command surface. Handle them before generic
     // autopilot keyword activation so only a complete, validated state is written.
     const workflowInvocation = parseWorkflowInvocation(prompt);

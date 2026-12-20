@@ -84,9 +84,9 @@ const ARCHIVE_DOOMED = '.removing';
 // The file of a session directory that every compaction with the archive touches (the module's ARCHIVE_MARKER).
 const ARCHIVE_MARKER = '.compaction';
 const FILE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+export const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 // git subcommands that change the repository or its remote (status, log and diff are not worth a line).
-const GIT_CHANGE = /\bgit(?:\.exe)?(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)|-c\s+\S+|--[a-z-]+(?:=\S+)?))*\s+(commit|push|pull|fetch|merge|rebase|reset|checkout|switch|restore|add|rm|mv|stash|tag|cherry-pick|revert|apply|am|worktree|clone|init|branch\s+(?:-[dDmMcC]\b|--delete|--move|[^-\s]))/;
+export const GIT_CHANGE = /\bgit(?:\.exe)?(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|\S+)|-c\s+\S+|--[a-z-]+(?:=\S+)?))*\s+(commit|push|pull|fetch|merge|rebase|reset|checkout|switch|restore|add|rm|mv|stash|tag|cherry-pick|revert|apply|am|worktree|clone|init|branch\s+(?:-[dDmMcC]\b|--delete|--move|[^-\s]))/;
 const MODULE_FILE = join(dirname(dirname(dirname(fileURLToPath(import.meta.url)))), 'hooks', 'jev-compaction.mjs');
 
 // The context window, in tokens, at which the registry limits above apply as they are.
@@ -214,40 +214,76 @@ export function recordCompactionState(kind, data, env = process.env, listRecord 
     const tool = String(data.tool_name || data.toolName || '');
     const rawInput = data.tool_input ?? data.toolInput;
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
+    const key = errorKey(tool, input);
     const path = registryPath(sessionId, data.agent_id || data.agentId, env);
     const marker = path.replace(/\.jsonl$/, '.open-error.json');
-    const events = [];
-    const key = errorKey(tool, input);
-    if (kind === 'failure') {
-      const what = input.command ?? input.file_path ?? input.url ?? input.pattern ?? responseText(input);
-      events.push({ t: 'error', tool, key, input: oneLine(maskSecrets(what), 160), text: oneLine(maskSecrets(data.error ?? responseText(data.tool_response)), 300) });
-      writeAtomic(marker, JSON.stringify({ tool, key }));
-    } else {
-      if (existsSync(marker)) {
-        const open = readJson(marker, null);
-        if (open && open.tool === tool && open.key === key) { events.push({ t: 'ok' }); try { rmSync(marker, { force: true }); } catch { /* resolved next time */ } }
-      }
-      if (FILE_TOOLS.has(tool)) {
-        const file = input.file_path || input.notebook_path;
-        if (typeof file === 'string' && file) events.push({ t: 'file', v: file });
-      } else if (SHELL_TOOLS.has(tool) && typeof input.command === 'string' && GIT_CHANGE.test(input.command)) {
-        events.push({ t: 'git', v: oneLine(maskSecrets(input.command, { keepGitHashes: true }), 200) });
-      } else if (tool === 'TodoWrite' && Array.isArray(input.todos)) {
-        events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm, env), status: String(x.status ?? '') })) });
-      } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
-        events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
-      } else if (/(^|__)task_list$/.test(tool) && Array.isArray(listRecord?.items)) {
-        events.push({ t: 'tasks', v: listRecord.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
-      } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
-        events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description, env) });
-      } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
-        events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: taskText(input.subject, env) } : {}) });
-      }
-    }
+    const open = existsSync(marker) ? readJson(marker, null) : null;
+    const events = deriveCompactionEvents(kind, data, env, listRecord, open);
+    if (kind === 'failure') writeAtomic(marker, JSON.stringify({ tool, key }));
+    else if (open && open.tool === tool && open.key === key) { try { rmSync(marker, { force: true }); } catch { /* resolved next time */ } }
     if (!events.length) return;
     mkdirSync(dirname(path), { recursive: true });
     appendRegularFile(path, events.map((ev) => JSON.stringify(ev)).join('\n') + '\n');
   } catch { /* the registry never breaks a hook */ }
+}
+
+/**
+ * The registry events of one PostToolUse ("post") or PostToolUseFailure ("failure") input, as a pure function: no file is read or
+ * written. `openError` is the open error of this input's tool and key as `{tool, key}` or null: a post that resolves it gives an `ok`
+ * event. `listRecord` is the task list of the agent after a list call (see recordListCall in jev-task-list.mjs), or null: the open
+ * tasks of that list are the tasks event of the call. The session journal (session-journal.mjs) uses the same events, so files,
+ * git and tasks count the same in both.
+ */
+export function deriveCompactionEvents(kind, data, env = process.env, listRecord = null, openError = null) {
+  if (!data) return [];
+  const tool = String(data.tool_name || data.toolName || '');
+  const rawInput = data.tool_input ?? data.toolInput;
+  const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
+  const key = errorKey(tool, input);
+  const events = [];
+  if (kind === 'failure') {
+    const what = input.command ?? input.file_path ?? input.url ?? input.pattern ?? responseText(input);
+    events.push({ t: 'error', tool, key, input: oneLine(maskSecrets(what), 160), text: oneLine(maskSecrets(data.error ?? responseText(data.tool_response)), 300) });
+    return events;
+  }
+  if (openError && openError.tool === tool && openError.key === key) events.push({ t: 'ok' });
+  if (FILE_TOOLS.has(tool)) {
+    const file = input.file_path || input.notebook_path;
+    if (typeof file === 'string' && file) events.push({ t: 'file', v: file });
+  } else if (SHELL_TOOLS.has(tool) && typeof input.command === 'string' && GIT_CHANGE.test(input.command)) {
+    events.push({ t: 'git', v: oneLine(maskSecrets(input.command, { keepGitHashes: true }), 200) });
+  } else if (tool === 'TodoWrite' && Array.isArray(input.todos)) {
+    events.push({ t: 'tasks', v: input.todos.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content ?? x.activeForm, env), status: String(x.status ?? '') })) });
+  } else if (/(^|__)update_plan$/.test(tool) && Array.isArray(input.items)) {
+    events.push({ t: 'tasks', v: input.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
+  } else if (/(^|__)task_list$/.test(tool) && Array.isArray(listRecord?.items)) {
+    events.push({ t: 'tasks', v: listRecord.items.filter((x) => x && x.status !== 'completed').slice(0, taskRecordCap(env)).map((x) => ({ text: taskText(x.content, env), status: String(x.status ?? '') })) });
+  } else if (tool === 'TaskCreate' && (input.subject || input.description)) {
+    events.push({ t: 'task+', id: taskIdOf(data.tool_response) ?? null, text: taskText(input.subject || input.description, env) });
+  } else if (tool === 'TaskUpdate' && input.taskId !== undefined) {
+    events.push({ t: 'task~', id: String(input.taskId), status: String(input.status ?? ''), ...(input.subject ? { text: taskText(input.subject, env) } : {}) });
+  }
+  return events;
+}
+
+/**
+ * The workflow modes of a PreCompact checkpoint (saveModeSummary) as one registry event per mode, when the compaction point is on.
+ * The checkpoint text already carries them into the context after the compaction, so these events only keep the story and the
+ * phase of the checkpoint in the registry: the same data is not written a second time to the context.
+ */
+export function recordModeCheckpoint(sessionId, activeModes, env = process.env) {
+  try {
+    if (!sessionId || !activeModes || !compactionEnabled(env)) return;
+    const events = [];
+    const ultragoal = activeModes.ultragoal;
+    if (ultragoal && typeof ultragoal === 'object') events.push({ t: 'mode', mode: 'ultragoal', id: String(ultragoal.story ?? '').slice(0, 200), artifact: String(ultragoal.artifact ?? '').slice(0, 400), cycle: Number(ultragoal.cycle) || 0 });
+    const ralplan = activeModes.ralplan;
+    if (ralplan && typeof ralplan === 'object') events.push({ t: 'mode', mode: 'ralplan', phase: String(ralplan.phase ?? '').slice(0, 100) });
+    if (!events.length) return;
+    const path = registryPath(sessionId, null, env);
+    mkdirSync(dirname(path), { recursive: true });
+    appendRegularFile(path, events.map((ev) => JSON.stringify(ev)).join('\n') + '\n');
+  } catch { /* the registry never breaks the checkpoint */ }
 }
 
 /** The registry folded from its event file: {files, git, tasks, error}, its lists within `budgets`, or undefined without a file. */
@@ -599,9 +635,11 @@ const removedAfterJev = (record) => record.cascade_dropped > 0 || Boolean(record
  * {context?, systemMessage?} for the hook output. `logDir` is the Jev log directory of the session's
  * state root (where shadow.jsonl goes). `writers` (optional) is the text cleaning module of the hook: with it
  * the changed files in the registry text are written exactly (see renderRegistry). `omcRoot` (optional) is the state root of the
- * session, where a Jev checkpoint is restored with OMC_JEV_CHECKPOINT=active.
+ * session, where a Jev checkpoint is restored with OMC_JEV_CHECKPOINT=active. `journal` is true when the session journal's
+ * block (session-journal.mjs) goes into the same context: the registry text then stays out, since the block carries the same events.
+ * `registryDue` (in the result, after a compaction) says whether the registry rule wants the work state in the context at all.
  */
-export function afterSessionStart(data, { logDir, writers, omcRoot } = {}, env = process.env) {
+export function afterSessionStart(data, { logDir, writers, omcRoot, journal = false } = {}, env = process.env) {
   try {
     if (!compactionEnabled(env)) return {};
     const sessionId = data?.session_id || data?.sessionId;
@@ -626,9 +664,11 @@ export function afterSessionStart(data, { logDir, writers, omcRoot } = {}, env =
         rows.push({ ts: new Date(now).toISOString(), point: POINT, event: 'module_missing', session_id: sessionId, agent_id: data.agent_id ?? null, agent_type: data.agent_type ?? null });
         if (noteMissing(stateDir, now)) out.systemMessage = MISSING_MESSAGE;
       }
-      if (!claimed || claimed.record.result !== 'jev' || removedAfterJev(claimed.record)) {
+      const due = !claimed || claimed.record.result !== 'jev' || removedAfterJev(claimed.record);
+      if (journal) out.registryDue = due;
+      if (due) {
         const budgets = registryByWindowOn(env) && claimed ? registryBudgets(claimed.record.window) : undefined;
-        const text = renderRegistry(sessionId, agent, env, writers, budgets, { afterJev: claimed?.record.result === 'jev' });
+        const text = journal ? '' : renderRegistry(sessionId, agent, env, writers, budgets, { afterJev: claimed?.record.result === 'jev' });
         // The owner's prohibitions go after the registry text, in the same context, after an empty line.
         const binding = claimed && bindingOn(env) ? takeBinding(sessionId, claimed.record, env) : '';
         const context = [text, binding].filter(Boolean).join('\n\n');

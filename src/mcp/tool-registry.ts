@@ -35,6 +35,7 @@ import { repoMapTool } from '../tools/repo-map-tools.js';
 import { agentYieldTool } from '../tools/agent-yield-tools.js';
 import { outputTools } from '../tools/output-tools.js';
 import { recallTools } from '../tools/recall-tools.js';
+import { sessionResumeTool } from '../tools/session-history-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
@@ -113,6 +114,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the recall tool is registered only when OMC_RECALL_SEARCH=1 is set when the server starts.
     ...(env.OMC_RECALL_SEARCH === '1'
       ? tagCategory(recallTools as unknown as ToolDef[], TOOL_CATEGORIES.RECALL)
+      : []),
+    // Opt-in: session_resume is registered only when OMC_COMPACT_STATE=1 is set when the server starts (the session journal).
+    ...(env.OMC_COMPACT_STATE === '1'
+      ? tagCategory([sessionResumeTool] as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
       : []),
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env),

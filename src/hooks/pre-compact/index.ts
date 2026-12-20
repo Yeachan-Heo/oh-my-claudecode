@@ -29,6 +29,7 @@ import type { RalphLoopState } from '../ralph/loop.js';
 import { findPrdPath, getPrdStatus, readPrdFromPath } from '../ralph/prd.js';
 import { readBoulderState, getPlanProgress } from '../../features/boulder-state/index.js';
 import { loadContextText } from '../../../scripts/lib/context-text-loader.mjs';
+import { recordModeCheckpoint } from '../../../scripts/lib/jev-compaction-state.mjs';
 import { maskJevState } from '../../../scripts/lib/jev-state-mask.mjs';
 import { readAgentList } from '../../lib/task-list-read.js';
 import { isTaskIncomplete, readTaskFiles } from '../todo-continuation/index.js';
@@ -531,6 +532,7 @@ export async function createCompactCheckpoint(
   extra?: { transcriptPath?: string; currentWorkActive?: boolean },
 ): Promise<CompactCheckpoint> {
   const activeModes = await saveModeSummary(directory, sessionId);
+  recordModeCheckpoint(sessionId, activeModes);
   const todoSummary = await readTodoSummary(directory, sessionId);
   const planRefs = collectPlanRefs(directory, sessionId);
 
