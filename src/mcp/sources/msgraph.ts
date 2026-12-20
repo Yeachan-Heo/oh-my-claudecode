@@ -191,7 +191,8 @@ export function createMsgraphSource(env: NodeJS.ProcessEnv): ChannelSourceFactor
         if (outcome === 'failed') {
           console.error(`[omc-channel] msgraph transcript of notification ${notification.id} failed; see msgraph/jobs.json`);
         }
-      };
+      }
+    };
     const receiver = await startReceiver({
       config,
       onNotification: async (notification) => {

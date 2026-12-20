@@ -267,9 +267,11 @@ NON_PUBLIC.addSubnet('172.16.0.0', 12, 'ipv4');
 NON_PUBLIC.addSubnet('192.168.0.0', 16, 'ipv4');
 NON_PUBLIC.addSubnet('::', 128, 'ipv6');
 NON_PUBLIC.addSubnet('::1', 128, 'ipv6');
-NON_PUBLIC.addSubnet('::ffff:0:0', 96, 'ipv6');
 NON_PUBLIC.addSubnet('fc00::', 7, 'ipv6');
 NON_PUBLIC.addSubnet('fe80::', 10, 'ipv6');
+/** Kept apart: a BlockList matches every IPv4 address against an IPv4-mapped IPv6 rule, so it cannot sit in NON_PUBLIC. */
+const NON_PUBLIC_MAPPED = new BlockList();
+NON_PUBLIC_MAPPED.addSubnet('::ffff:0:0', 96, 'ipv6');
 
 /**
  * True for an https URL whose host is not a name of this machine and not a loopback, private or link-local address.
@@ -287,7 +289,8 @@ export function isPublicHttpsUrl(value: string): boolean {
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return false;
   const type = isIP(host);
   if (type === 0) return true;
-  return !NON_PUBLIC.check(host, type === 6 ? 'ipv6' : 'ipv4');
+  if (type === 4) return !NON_PUBLIC.check(host, 'ipv4');
+  return !NON_PUBLIC.check(host, 'ipv6') && !NON_PUBLIC_MAPPED.check(host, 'ipv6');
 }
 
 async function expectOk(response: Response, what: string): Promise<void> {

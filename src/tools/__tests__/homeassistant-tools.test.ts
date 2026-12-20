@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { startHomeassistantStub, type HomeassistantStub } from '../../mcp/sources/__tests__/fixtures/homeassistant-stub.js';
 import { homeassistantTools } from '../homeassistant-tools.js';
 import { runChannelAction } from '../../notifications/channel-actions.js';
@@ -114,6 +114,13 @@ describe('read tools', () => {
 });
 
 describe('message_channel to homeassistant', () => {
+  beforeEach(() => {
+    process.env.OMC_HOMEASSISTANT = '1';
+  });
+  afterEach(() => {
+    delete process.env.OMC_HOMEASSISTANT;
+  });
+
   it('creates a persistent notification titled OMC', async () => {
     const result = await runChannelAction(
       { action: 'send', channel: 'homeassistant', message: 'door closed' },
