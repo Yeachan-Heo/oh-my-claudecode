@@ -148,7 +148,7 @@ function leadingIndentWidth(line: string): number {
   let width = 0;
   for (const char of line) {
     if (char === " ") width++;
-    else if (char === "\t") width += 4;
+    else if (char === "\t") width += 4 - (width % 4);
     else break;
   }
   return width;
@@ -271,16 +271,26 @@ export function toSpeech(text: string, lang: string): string {
     if (fence) {
       const fenceMarker = fence.marker;
       const fenceQuoteDepth = quoted.depth;
+      const fenceListIndent = listIndents[listIndents.length - 1] ?? 0;
       const body: string[] = [];
+      let closed = false;
       i++;
       while (i < lines.length) {
         if (fenceQuoteDepth > 0 && quotePrefix(lines[i]).depth < fenceQuoteDepth) break;
-        if (isFenceClose(stripQuoteDepth(lines[i], fenceQuoteDepth), fenceMarker)) {
+        const lineContent = stripQuoteDepth(lines[i], fenceQuoteDepth);
+        const lineIndent = leadingIndentWidth(lineContent);
+        if (fenceListIndent > 0 && lineContent.trim() !== "" && lineIndent < fenceListIndent) break;
+        const relativeIndent = lineIndent - fenceListIndent;
+        if (relativeIndent >= 0 && relativeIndent <= 3 && isFenceClose(lineContent, fenceMarker)) {
           i++; // closing fence
+          closed = true;
           break;
         }
         body.push(lines[i]);
         i++;
+      }
+      if (!closed) {
+        while (body.length > 0 && body[body.length - 1].trim() === "") body.pop();
       }
       out.push(phrases.code(fence.lang, body.length));
       continue;

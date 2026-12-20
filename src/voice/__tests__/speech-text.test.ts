@@ -106,6 +106,22 @@ describe("toSpeech", () => {
     );
   });
 
+  it("ends a list-contained fenced block when the list ends", () => {
+    expect(toSpeech("- ~~~ts\n  const x = 1;\n\nDone.", "en")).toBe(
+      "Code block, ts, 1 line. Done.",
+    );
+  });
+
+  it("rejects a closing fence indented more than three spaces", () => {
+    expect(toSpeech("Example:\n~~~md\n    ~~~\nsample\n~~~\n\nDone.", "en")).toBe(
+      "Example. Code block, md, 2 lines. Done.",
+    );
+  });
+
+  it("expands tabs to tab stops so list continuations remain list content", () => {
+    expect(toSpeech("- Build.\n\n   \tKeep the logs.", "en")).toBe("Build. Keep the logs.");
+  });
+
   it("requires exact backtick runs when closing inline code", () => {
     expect(toSpeech("An empty template is `const s = ``;`.", "en")).toBe(
       "An empty template is const s = ``;.",
@@ -154,6 +170,19 @@ describe("toSpeech", () => {
     expect(toSpeech("Tabela:\n| a |\n|---|\n| 1 |\n| 2 |\n| 3 |\n| 4 |\n| 5 |", "pl")).toBe(
       "Tabela. Tabela, 5 wierszy.",
     );
+  });
+
+  it("covers Polish singular and teen-boundary plural forms", () => {
+    const plCode = (lines: number) => `Tekst:\n\`\`\`\n${"a\n".repeat(lines)}\`\`\``;
+    const plTable = (rows: number) => `Tekst:\n| a |\n|---|\n${"| 1 |\n".repeat(rows)}`;
+    expect(toSpeech(plCode(1), "pl")).toBe("Tekst. Blok kodu, 1 linia.");
+    expect(toSpeech(plCode(12), "pl")).toBe("Tekst. Blok kodu, 12 linii.");
+    expect(toSpeech(plCode(14), "pl")).toBe("Tekst. Blok kodu, 14 linii.");
+    expect(toSpeech(plCode(22), "pl")).toBe("Tekst. Blok kodu, 22 linie.");
+    expect(toSpeech(plTable(1), "pl")).toBe("Tekst. Tabela, 1 wiersz.");
+    expect(toSpeech(plTable(12), "pl")).toBe("Tekst. Tabela, 12 wierszy.");
+    expect(toSpeech(plTable(14), "pl")).toBe("Tekst. Tabela, 14 wierszy.");
+    expect(toSpeech(plTable(22), "pl")).toBe("Tekst. Tabela, 22 wiersze.");
   });
 
   it("recognizes indented code blocks instead of reciting them as prose", () => {
