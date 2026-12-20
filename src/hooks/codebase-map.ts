@@ -7,7 +7,7 @@
  * Issue #804 - Startup codebase map injection hook
  */
 
-import { existsSync, readdirSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, statSync, lstatSync, readFileSync } from 'node:fs';
 import { join, extname } from 'node:path';
 
 export interface CodebaseMapOptions {
@@ -19,6 +19,8 @@ export interface CodebaseMapOptions {
   ignorePatterns?: string[];
   /** Whether to include package.json metadata. Default: true */
   includeMetadata?: boolean;
+  /** Leave symbolic links out of the map instead of following them. Default: false */
+  skipSymlinks?: boolean;
 }
 
 export interface CodebaseMapResult {
@@ -121,6 +123,7 @@ export function buildTree(
   fileCount: { value: number },
   maxFiles: number,
   ignorePatterns: string[],
+  skipSymlinks = false,
 ): TreeNode[] {
   if (depth > maxDepth || fileCount.value >= maxFiles) return [];
 
@@ -132,15 +135,15 @@ export function buildTree(
   }
 
   // Sort: dirs first, then files — both alphabetically.
-  // Symlinks are skipped: following them can list files outside the project,
-  // loop back into the tree, or count dangling targets.
+  // With skipSymlinks, symlinks are left out: following them can list files
+  // outside the project, loop back into the tree, or count dangling targets.
   const withMeta: { name: string; isDir: boolean }[] = [];
   for (const name of entries) {
     let isDir = false;
     try {
-      const stat = lstatSync(join(dir, name));
-      if (stat.isSymbolicLink()) continue;
-      isDir = stat.isDirectory();
+      const path = join(dir, name);
+      if (skipSymlinks && lstatSync(path).isSymbolicLink()) continue;
+      isDir = statSync(path).isDirectory();
     } catch {
       // ignore stat errors
     }
@@ -168,6 +171,7 @@ export function buildTree(
         fileCount,
         maxFiles,
         ignorePatterns,
+        skipSymlinks,
       );
       nodes.push({ name, isDir: true, children });
     } else {
@@ -241,6 +245,7 @@ export function generateCodebaseMap(
     maxDepth = 4,
     ignorePatterns = [],
     includeMetadata = true,
+    skipSymlinks = false,
   } = options;
 
   if (!existsSync(directory)) {
@@ -248,7 +253,7 @@ export function generateCodebaseMap(
   }
 
   const fileCount = { value: 0 };
-  const tree = buildTree(directory, 0, maxDepth, fileCount, maxFiles, ignorePatterns);
+  const tree = buildTree(directory, 0, maxDepth, fileCount, maxFiles, ignorePatterns, skipSymlinks);
 
   const treeLines: string[] = [];
   renderTree(tree, '', treeLines);
