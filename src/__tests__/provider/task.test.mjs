@@ -535,6 +535,25 @@ process.exit(code);
     check(!('result_saved_truncated' in z) && out.result_saved_truncated === undefined, js({ z: z.result_saved_truncated, out: out.result_saved_truncated }));
   });
 
+  it('(L7g) the result line ends when the stdout reader closes mid-write: EPIPE breaks the write loop instead of retrying forever', async () => {
+    const f = fixture();
+    const id = 'aaa77777';
+    const report = 'ok '.repeat(60000);
+    f.put(id, { id, team: `ptask-${id}-x`, start: '2026-01-01T00:00:00.000Z', cwd: f.cwd, text: `ptask-${id} x`, verdict: { status: 'completed', cause: null, gaps: null, required: null, unverified: null, evidence: null, points: null, handoff: false, errors: [] }, verdict_ts: '2026-01-01T00:00:01.000Z', result_saved: report });
+    const scenario = f.scenario({ listTasks: { ok: true, data: { count: 0, tasks: [] } } });
+    const child = spawn(process.execPath, [TASK, 'result', id], {
+      env: { ...f.env, OMC_FAKE_SCENARIO: scenario, OMC_PROVIDER_TASK_RESULT_MODULE: join(f.dir, 'no-result.cjs'), OMC_PROVIDER_TASK_LOG_MODULE: join(f.dir, 'no-journal.cjs') },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const ended = new Promise((done) => { child.once('exit', (code) => done(code)); child.once('error', () => done(null)); });
+    // The report is larger than the pipe buffer: the write waits on EAGAIN until the reader goes away; EPIPE ends the command.
+    await sleep(100);
+    child.stdout.destroy();
+    const code = await Promise.race([ended, sleep(3000).then(() => 'timeout')]);
+    if (code === 'timeout') child.kill('SIGKILL');
+    check(code === 0, `the result command did not exit on a closed stdout reader: ${js({ code })}`);
+  });
+
   it('(L8) result with a fake result module (OMC_PROVIDER_TASK_RESULT_MODULE): evaluation fields + result_raw; the verdict written without result_raw; no task journal module: stderr about the journal, the output without header', async () => {
     const f = fixture();
     const r = await f.start(['Test result with the module']);
