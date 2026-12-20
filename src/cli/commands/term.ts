@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { withStateFileMutationLock } from '../../lib/mode-state-io.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
+import { quoteForCmd } from '../tmux-utils.js';
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -122,9 +123,36 @@ function promptText(text: string, includeHistory: boolean): string {
   return history ? `${text}\n\nRecent shell commands:\n${history}` : text;
 }
 
+export interface ClaudeInvocation {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments: boolean;
+}
+
+/** Resolve how to launch claude: directly on POSIX, or through cmd.exe so a .cmd shim works on Windows. */
+export function claudeInvocation(
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+  comspec: string | undefined = process.env.COMSPEC,
+): ClaudeInvocation {
+  if (platform !== 'win32') {
+    return { command: 'claude', args, windowsVerbatimArguments: false };
+  }
+  return {
+    command: comspec || 'cmd.exe',
+    args: ['/d', '/s', '/c', ['claude', ...args].map(quoteForCmd).join(' ')],
+    windowsVerbatimArguments: true,
+  };
+}
+
 function askClaude(args: string[], cwd: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn('claude', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const invocation = claudeInvocation(args);
+    const child = spawn(invocation.command, invocation.args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+    });
     let stdout = '';
     let stderr = '';
     child.stdout?.setEncoding('utf8');

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { registerTermCommand, renderTermSegment, termInitScript } from '../commands/term.js';
+import { claudeInvocation, registerTermCommand, renderTermSegment, termInitScript } from '../commands/term.js';
 
 vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/atomic-write.js')>();
@@ -594,12 +594,44 @@ describe('omc term init', () => {
     });
   }
 
+  it('builds the claude invocation directly on POSIX and through cmd.exe on Windows', () => {
+    expect(claudeInvocation(['-p', '--', 'x'], 'linux')).toEqual({
+      command: 'claude',
+      args: ['-p', '--', 'x'],
+      windowsVerbatimArguments: false,
+    });
+    const win = claudeInvocation(['-p', '--', 'why "now"?'], 'win32', 'C:\\Windows\\System32\\cmd.exe');
+    expect(win).toEqual({
+      command: 'C:\\Windows\\System32\\cmd.exe',
+      args: ['/d', '/s', '/c', 'claude -p -- "why ""now""?"'],
+      windowsVerbatimArguments: true,
+    });
+    expect(claudeInvocation(['-p'], 'win32', undefined).command).toBe('cmd.exe');
+  });
+
   it('prints the script to stdout, and refuses a name that is not a plain file name', async () => {
     await omc('init', 'bash', '--name', 'rev');
     expect(stdout).toContain('OMC_TERM_SESSION');
     expect(process.exitCode).toBeUndefined();
     await omc('init', 'bash', '--name', '../escape');
     expect(process.exitCode).toBe(2);
+  });
+
+  it('generates fresh valid names when init has no --name, ignoring an inherited session name', async () => {
+    vi.stubEnv('OMC_TERM_SESSION', 'from-env');
+    await omc('init', 'bash');
+    const first = stdout;
+    stdout = '';
+    await omc('init', 'bash');
+    const second = stdout;
+    const pattern = /^export OMC_TERM_SESSION='(term-[0-9a-f]{8})'$/m;
+    const firstName = first.match(pattern)?.[1];
+    const secondName = second.match(pattern)?.[1];
+    expect(firstName).toBeDefined();
+    expect(secondName).toBeDefined();
+    expect(firstName).not.toBe('from-env');
+    expect(firstName).not.toBe(secondName);
+    expect(process.exitCode).toBeUndefined();
   });
 
   it('refuses PowerShell and nu, whose @omc names do not parse there', async () => {
