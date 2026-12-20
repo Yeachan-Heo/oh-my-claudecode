@@ -1696,10 +1696,16 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   // The background refresh writes the cache the block reads, so the next session has the map. It starts on every session that
   // finds no refresh of the folder running; the block module loads only with the switch on.
   // A copy without the block modules skips only the refresh: the rest of the start context does not depend on them.
+  // When the plugin's dependencies are missing the refresh stays off, and the start context says so once, with the install command.
+  let refreshOffNotice = null;
   if (repoMapEnabled) {
     try {
-      const { refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
-      refreshRepoMapInBackground(directory, getRuntimeBaseDir(), { stateRoot: omcRoot });
+      const { packagesResolve, refreshRepoMapInBackground } = await import('./lib/repo-map-start.mjs');
+      const runtimeBase = getRuntimeBaseDir();
+      refreshRepoMapInBackground(directory, runtimeBase, { stateRoot: omcRoot });
+      if (!packagesResolve(runtimeBase)) {
+        refreshOffNotice = `[OMC] The repo map refresh is off: the plugin's dependencies are not installed. Run: cd "${runtimeBase}" && npm install`;
+      }
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
   const [wiki, summary, tree, repoMap] = await Promise.all([
@@ -1708,7 +1714,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
     treeEnabled ? settledStep(workspaceTreeBlock(directory, projectMemoryModules)) : null,
     repoMapEnabled ? settledStep(runAbsorbedStep('repo-map', { directory, budgetTokens: repoMapStartTokens() })) : null,
   ]);
-  return { advisories: [wiki, summary, ...(await runs)].filter(Boolean), tree, repoMap };
+  return { advisories: [wiki, summary, ...(await runs), refreshOffNotice].filter(Boolean), tree, repoMap };
 }
 
 // Opt-in (OMC_WORKSPACE_TREE=1 or true): the workspace layout block, at startup and clear only.

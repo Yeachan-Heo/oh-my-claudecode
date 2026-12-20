@@ -31,4 +31,7 @@ export interface RefreshOptions {
  * Starts one detached child that refreshes the cache of the folder. False inside a background child, when the plugin root
  * lacks zod or @ast-grep/napi, and while another refresh of the folder holds the lock.
  */
+/** True when the plugin root resolves zod and @ast-grep/napi, the packages the refresh child needs. */
+export function packagesResolve(runtimeBase: string): boolean;
+
 export function refreshRepoMapInBackground(directory: string, runtimeBase: string, options: RefreshOptions): boolean;

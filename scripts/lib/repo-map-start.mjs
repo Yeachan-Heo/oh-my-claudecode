@@ -64,7 +64,7 @@ export function repoMapStartBlock(directory, stateRoot, { budgetTokens = DEFAULT
 
 // The child imports dist/tools/repo-map-tools.js, whose bare imports (zod, @ast-grep/napi) resolve from the plugin root's
 // node_modules. Without them the child would fail with no cache written, so the refresh is not started.
-function packagesResolve(runtimeBase) {
+export function packagesResolve(runtimeBase) {
   try {
     const require = createRequire(join(runtimeBase, 'package.json'));
     require.resolve('zod');
