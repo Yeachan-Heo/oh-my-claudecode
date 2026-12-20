@@ -469,13 +469,15 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     const a = buildTask(f, { model: 'acme-large[1m]', ordered: 'sonnet[1m]' });
     const w = taskRow(a.id, { env: f.env, git: false });
     assert.ok(!w.warnings.includes('model_mismatch'), 'an alias with [1m] flagged as mismatching');
+    const foreign = buildTask(f, { model: 'acme-other[1m]', ordered: 'sonnet[1m]' });
+    assert.ok(taskRow(foreign.id, { env: f.env, git: false }).warnings.includes('model_mismatch'), 'a really different model with [1m] still warns');
   });
 
-  it('(22) a Bash result with an empty, boolean or blank returnCode takes the code from the Exit code text', () => {
+  it('(22) a Bash result with an empty, boolean or blank returnCode takes the code from the Exit code text; a numeric returnCode is the code', () => {
     const f = fixture();
     const { taskRow } = logModule();
     const ts = (s) => new Date(Date.parse('2026-11-14T22:00:00.000Z') + s * 1000).toISOString();
-    for (const rc of ['', false, '   ']) {
+    for (const rc of ['', false, true, '   ']) {
       const z = skeleton(f, { model: 'acme-small', ordered: 'haiku' });
       const lines = [
         assistantLine(ts(1), 'acme-small', { input_tokens: 1000, output_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
@@ -485,6 +487,17 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
       writeFileSync(join(z.projectDir, `${z.sid}.jsonl`), lines.join('\n') + '\n');
       const w = taskRow(z.id, { env: f.env, git: false });
       assert.equal(w.bash_last_code, 2, `code with returnCode ${JSON.stringify(rc)}`);
+    }
+    for (const [rc, want] of [[2, 2], ['3', 3], [0, 0]]) { // a numeric returnCode wins over the text, which says Exit code 5
+      const z = skeleton(f, { model: 'acme-small', ordered: 'haiku' });
+      const lines = [
+        assistantLine(ts(1), 'acme-small', { input_tokens: 1000, output_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+          [{ type: 'tool_use', id: 'toolu-N', name: 'Bash', input: { command: 'exit 2' } }]),
+        resultLine(ts(2), [{ type: 'tool_result', tool_use_id: 'toolu-N', is_error: true, content: 'Exit code 5\nboom' }], { toolUseResult: { returnCode: rc } }),
+      ];
+      writeFileSync(join(z.projectDir, `${z.sid}.jsonl`), lines.join('\n') + '\n');
+      const w = taskRow(z.id, { env: f.env, git: false });
+      assert.equal(w.bash_last_code, want, `numeric returnCode ${JSON.stringify(rc)} is the code`);
     }
   });
 });
