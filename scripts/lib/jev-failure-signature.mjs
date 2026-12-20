@@ -52,6 +52,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const conditionalClosePositions = new Set();
   const conditionalCloseEnds = new Map();
   const arithmeticSpans = new Map();
+  const arithmeticBaseDepths = new Map();
   if (shell === 'PowerShell') {
     try {
       for (const segment of tokenizePowerShell(command)) {
@@ -130,6 +131,20 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             } else if (functionHeader && lit === '{') {
               functionHeader = false;
               atCommandStart = true; // the function body starts a fresh command
+            } else if (functionHeader && lit === '[[') {
+              functionHeader = false;
+              timePrefix = false;
+              coprocPrefix = false;
+              conditionalOpenPositions.add(startAbs);
+              conditionalDepth++;
+              atCommandStart = false;
+            } else if (functionHeader && lit === 'case') {
+              functionHeader = false;
+              cases.push({ phase: 'subject' });
+              atCommandStart = false;
+            } else if (functionHeader && lit && (lit === 'if' || lit === 'while' || lit === 'until' || lit === 'for' || lit === 'select')) {
+              functionHeader = false;
+              atCommandStart = true; // the compound body starts a fresh command
             } else if (atCommandStart && lit === 'time') {
               coprocPrefix = false;
               timePrefix = true;
@@ -169,6 +184,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             }
           } else if (token.type === 'op') {
             const opIndex = toCommand(token.start);
+            if (functionHeader && token.value === '(') functionHeader = false;
             if (open?.phase === 'pattern') {
               if (token.value === '(') casePatternOpens.add(opIndex);
               else if (token.value === ')') {
@@ -280,7 +296,22 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         k++;
         continue;
       }
+      if (quote === 'ansi') {
+        if (c === '\\' && k + 1 < end) {
+          result += c + command[k + 1];
+          k += 2;
+          continue;
+        }
+        result += c;
+        if (c === "'") quote = null;
+        k++;
+        continue;
+      }
       if (c === '\\' && k + 1 < end) {
+        if (command[k + 1] === '\n') {
+          k += 2;
+          continue;
+        }
         result += c + command[k + 1];
         k += 2;
         continue;
@@ -325,6 +356,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         continue;
       }
       if (c === '$') {
+        const ansiIndex = skipContinuations(k + 1);
+        if (shell === 'Bash' && ansiIndex < end && command[ansiIndex] === "'") {
+          result += "$'";
+          k = ansiIndex + 1;
+          quote = 'ansi';
+          continue;
+        }
         const opener = joinedOpener(k + 1);
         if (opener) {
           const close = findSubstitutionEnd(opener.index, opener.ch);
@@ -439,6 +477,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           wordStart = false;
           if (opener) j = findSubstitutionEnd(opener.index, opener.ch) + 1;
           else j++;
+        } else if (ch === '`' && shell === 'Bash' && openChar !== '`') {
+          wordStart = false;
+          j = findSubstitutionEnd(j, '`') + 1;
         } else {
           j++;
         }
@@ -470,6 +511,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         wordStart = true;
       } else if (openChar === '`' && ch === '`') {
         return j;
+      } else if (ch === '`' && shell === 'Bash') {
+        wordStart = false;
+        j = findSubstitutionEnd(j, '`') + 1;
       } else if (ch === "'") {
         quote = 'single';
         wordStart = false;
@@ -531,6 +575,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   for (let i = 0; i < command.length; i++) {
     const top = stack[stack.length - 1];
     const ch = command[i];
+    if (shell === 'Bash' && arithmeticSpans.has(i) && !arithmeticBaseDepths.has(i)) {
+      arithmeticBaseDepths.set(i, stack.length + (ch === '$' ? 1 : 0));
+    }
     const hadLeadingSpace = top.leadingSpace === true;
     const hadLeadingNewline = top.leadingNewline === true;
     if (!isHorizontalBlank(ch)) {
@@ -1245,12 +1292,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       if (ch === '\r') i++;
       let inArith = false;
       if (shell === 'Bash' && ch === '\n') {
+        let spanStart = -1;
         for (const [start, end] of arithmeticSpans) {
-          if (i >= start && i < end) {
-            inArith = true;
-            break;
-          }
+          if (i >= start && i < end && start > spanStart) spanStart = start;
         }
+        if (spanStart >= 0 && stack.length === arithmeticBaseDepths.get(spanStart)) inArith = true;
       }
       if (inArith) {
         pendingSpace = pendingSpace || out.length > top.start;

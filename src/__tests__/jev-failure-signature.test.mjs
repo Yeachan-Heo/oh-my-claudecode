@@ -301,6 +301,30 @@ describe('errorSeriesKey', () => {
     const globParamChild = 'unset v; echo banner; a=(@("' + '${v:-$(printf /__omc_review_missing__/abc)}' + '"))' + globTail;
     expect(exit(globParamChild)).toBe(exit(globParamChild.replace('printf /', 'printf  /')));
     expect(exit(globParamChild)).not.toBe(exit(globParamChild.replace('v:-$(', 'v:-x$(')));
+    const globParamBacktick = 'unset v; echo banner; a=(@("' + '${v:-' + commentTick + "printf '%s' 'a  b'" + commentTick + '}' + '"))' + globTail;
+    expect(exit(globParamBacktick)).toBe(exit(globParamBacktick.replace("printf '%s'", "printf   '%s'")));
+    expect(exit(globParamBacktick)).not.toBe(exit(globParamBacktick.replace("'a  b'", "'a b'")));
+    expect(exit(globParamBacktick)).toBe(exit(globParamBacktick.replace('test -f', 'test  -f')));
+    const globParamDoubleBacktick = 'unset v; echo banner; a=(@("' + '${v:-"' + commentTick + "printf '%s' 'a  b'" + commentTick + '"}' + '"))' + globTail;
+    expect(exit(globParamDoubleBacktick)).toBe(exit(globParamDoubleBacktick.replace("printf '%s'", "printf   '%s'")));
+    expect(exit(globParamDoubleBacktick)).not.toBe(exit(globParamDoubleBacktick.replace("'a  b'", "'a b'")));
+    expect(exit(globParamDoubleBacktick)).toBe(exit(globParamDoubleBacktick.replace('test -f', 'test  -f')));
+    const globParamContinuationUnquoted = 'unset v; echo banner; a=(@("' + '${v:-a' + bs + '\n' + 'b}' + '"))' + globTail;
+    expect(exit(globParamContinuationUnquoted)).toBe(exit('unset v; echo banner; a=(@("${v:-ab}"))' + globTail));
+    expect(exit(globParamContinuationUnquoted)).toBe(exit(globParamContinuationUnquoted.replace('test -f', 'test  -f')));
+    const globParamContinuationRaw = 'unset v; echo banner; a=(@(${v:-a' + bs + '\n' + 'b})); false';
+    expect(exit(globParamContinuationRaw)).toBe(exit('unset v; echo banner; a=(@(${v:-ab})); false'));
+    const globParamContinuationDouble = 'unset v; echo banner; a=(@("' + '${v:-"a' + bs + '\n' + 'b"}' + '"))' + globTail;
+    expect(exit(globParamContinuationDouble)).toBe(exit('unset v; echo banner; a=(@("' + '${v:-"ab"}' + '"))' + globTail));
+    const globParamContinuationSingle = 'unset v; echo banner; a=(@("' + "${v:-'a" + bs + '\n' + "b'}" + '"))' + globTail;
+    expect(exit(globParamContinuationSingle)).not.toBe(exit('unset v; echo banner; a=(@("' + "${v:-'ab'}" + '"))' + globTail));
+    const globParamAnsi = "unset v; echo banner; a=(@(${v:-$'can\\'t $(printf foo  bar)'})); false";
+    expect(exit(globParamAnsi)).not.toBe(exit(globParamAnsi.replace('foo  bar', 'foo bar')));
+    const globParamAnsiContinuation = "unset v; echo banner; a=(@(${v:-$'a" + bs + '\n' + "b'})); false";
+    expect(exit(globParamAnsiContinuation)).not.toBe(exit("unset v; echo banner; a=(@(${v:-$'ab'})); false"));
+    const globChildNestedBacktick = 'echo banner; a=(@("' + '$(printf "%s" "' + commentTick + 'printf ")  abc"' + commentTick + '"' + ')' + '"' + ')); test -f /__omc_review_missingA';
+    expect(exit(globChildNestedBacktick)).not.toBe(exit(globChildNestedBacktick.replace('missingA', 'missingB')));
+    expect(exit(globChildNestedBacktick)).toBe(exit(globChildNestedBacktick.replace('test -f', 'test  -f')));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -343,6 +367,9 @@ describe('errorSeriesKey', () => {
     const functionBodyRegex = "function f { [[ 'a  b' =~ (a  b) ]] && echo matched; }; echo banner; f; false";
     expect(exit(functionBodyRegex)).not.toBe(exit(functionBodyRegex.replace('(a  b)', '(a b)')));
     expect(exit(functionBodyRegex)).toBe(exit(functionBodyRegex.replace(']] && echo', ']]   &&   echo')));
+    const functionBodyConditional = 'function f [[ "a  b" =~ (a  b) ]]; echo banner; f && echo matched; false';
+    expect(exit(functionBodyConditional)).not.toBe(exit(functionBodyConditional.replace('(a  b)', '(a b)')));
+    expect(exit(functionBodyConditional)).toBe(exit(functionBodyConditional.replace('; echo', ';   echo')));
     // A literal opening bracket inside a regex class does not nest another class.
     const literalBracketRegex = String.raw`echo banner; [[ '[' =~ [[] ]]; test -f /__omc_missing_one__`;
     expect(exit(literalBracketRegex)).not.toBe(exit(literalBracketRegex.replace('__omc_missing_one__', '__omc_missing_two__')));
@@ -537,10 +564,16 @@ describe('errorSeriesKey', () => {
     const regexChildNestedBacktick = 'echo banner; [[ ")  abc" =~ "' + '$(printf "%s" "' + commentTick + 'printf ")  abc"' + commentTick + '"' + ')' + '"' + ' ]]; test -f /__omc_review_missing__';
     expect(exit(regexChildNestedBacktick)).not.toBe(exit(regexChildNestedBacktick.replace('printf ")  abc"', 'printf ") abc"')));
     expect(exit(regexChildNestedBacktick)).toBe(exit(regexChildNestedBacktick.replace('test -f', 'test  -f')));
+    const regexChildUnquotedNestedBacktick = 'echo banner; [[ x =~ "$(printf %s ' + commentTick + "printf 'a  b'" + commentTick + ')" ]] && echo matched; false';
+    expect(exit(regexChildUnquotedNestedBacktick)).not.toBe(exit(regexChildUnquotedNestedBacktick.replace("'a  b'", "'a b'")));
+    expect(exit(regexChildUnquotedNestedBacktick)).toBe(exit(regexChildUnquotedNestedBacktick.replace('printf %s', 'printf   %s')));
+    expect(exit(regexChildUnquotedNestedBacktick)).toBe(exit(regexChildUnquotedNestedBacktick.replace(']] && echo', ']]   &&   echo')));
     const arithNewline = 'echo banner; ((1 +\n2)); false';
     expect(exit(arithNewline)).toBe(exit('echo banner; ((1 + 2)); false'));
     const arithSubstNewline = 'echo $((1 +\n2))';
     expect(exit(arithSubstNewline)).toBe(exit('echo $((1 + 2))'));
+    const arithChildNewline = 'echo banner; echo $(( $(printf 1 >&2\nprintf 2) + 1 )); false';
+    expect(exit(arithChildNewline)).not.toBe(exit(arithChildNewline.replace('\n', ' ')));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
