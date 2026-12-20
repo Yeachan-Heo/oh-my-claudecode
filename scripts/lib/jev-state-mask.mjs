@@ -363,6 +363,16 @@ function lexShell(text) {
     close[regionOpen[id]] = at + 1;
     marks.push(at, regionKind[id] >= SUB ? 2 : 5);
   };
+  // Parser state for each command region (the top and every $( ), ` ` and ( ) region).
+  const shellStates = [{ commandStart: true, atWordStart: true, cases: [], timePrefix: false }];
+  const shellState = () => shellStates[shellStates.length - 1];
+  const pushShellState = () => shellStates.push({ commandStart: true, atWordStart: true, cases: [], timePrefix: false });
+  const consumeWord = (state) => {
+    state.commandStart = false;
+    state.atWordStart = false;
+    const frame = state.cases[state.cases.length - 1];
+    if (frame && frame.state === 'pattern') frame.start = false;
+  };
   let dollar = -2;
   let i = 0;
   while (i < n && tooDeep < 0) {
@@ -382,41 +392,159 @@ function lexShell(text) {
         i++;
       } else if (kind === DQ && c === '$' && text[i + 1] === '(') {
         open(SUB, i + 1);
+        pushShellState();
         i += 2;
       } else if (kind === DQ && c === '`') {
         open(BACK, i);
+        pushShellState();
         i++;
       } else i++;
       continue;
     }
     // a region of commands, or the top
-    if (c === '\\') i += 2;
-    else if (c === "'") {
+    const state = shellState();
+    const topCase = state.cases.length > 0 ? state.cases[state.cases.length - 1] : null;
+    if (topCase && topCase.state === 'pattern' && topCase.start && c !== '(' && !/\s/.test(c)) topCase.start = false;
+    if (c === '-' && state.commandStart && state.timePrefix && text[i + 1] === 'p' && (i + 2 >= n || /[\s;&|()<>]/.test(text[i + 2]))) {
+      state.timePrefix = false;
+      state.atWordStart = false;
+      i += 2;
+      continue;
+    }
+    if (state.timePrefix && !/\s/.test(c)) state.timePrefix = false;
+    if (c === '\\') {
+      if (text[i + 1] !== '\n' && text[i + 1] !== '\r') consumeWord(state);
+      i += 2;
+      continue;
+    }
+    if (/\s/.test(c)) {
+      if (c === '\n' || c === '\r') {
+        if (c === '\n') marks.push(i, 0);
+        state.commandStart = true;
+        state.atWordStart = true;
+        state.timePrefix = false;
+      } else state.atWordStart = true;
+      i++;
+      continue;
+    }
+    if (c === "'") {
+      consumeWord(state);
       open(dollar === i - 1 ? ANSI : SQ, i);
       i++;
-    } else if (c === '"') {
+      continue;
+    }
+    if (c === '"') {
+      consumeWord(state);
       open(DQ, i);
       i++;
-    } else if (c === '`') {
-      if (kind === BACK) shut(i);
-      else open(BACK, i);
+      continue;
+    }
+    if (c === '`') {
+      if (kind === BACK) {
+        shut(i);
+        if (shellStates.length > 1) shellStates.pop();
+        consumeWord(shellState());
+      } else {
+        open(BACK, i);
+        pushShellState();
+      }
       i++;
-    } else if (c === '$') {
+      continue;
+    }
+    if (c === '$') {
       dollar = i;
       if (text[i + 1] === '(') {
         open(SUB, i + 1);
+        pushShellState();
         i += 2;
-      } else i++;
-    } else if (c === '(') {
-      open(GROUP, i);
-      i++;
-    } else if (c === ')') {
-      if (kind === SUB || kind === GROUP) shut(i);
-      i++;
-    } else {
-      if (c === ';' || c === '&' || c === '|' || c === '\n') marks.push(i, 0);
-      i++;
+      } else {
+        consumeWord(state);
+        i++;
+      }
+      continue;
     }
+    if (c === '(' && topCase && topCase.state === 'pattern' && topCase.start) {
+      topCase.start = false;
+      state.commandStart = false;
+      state.atWordStart = false;
+      i++;
+      continue;
+    }
+    if (c === '(') {
+      open(GROUP, i);
+      pushShellState();
+      i++;
+      continue;
+    }
+    if (c === ')') {
+      if (topCase && topCase.state === 'pattern') {
+        topCase.state = 'body';
+        topCase.start = false;
+        state.commandStart = true;
+        state.atWordStart = true;
+      } else if (kind === SUB || kind === GROUP) {
+        shut(i);
+        if (shellStates.length > 1) shellStates.pop();
+        consumeWord(shellState());
+      }
+      i++;
+      continue;
+    }
+    if (c === ';' && (text[i + 1] === ';' || text[i + 1] === '&') && topCase && topCase.state === 'body') {
+      topCase.state = 'pattern';
+      topCase.start = true;
+      state.commandStart = false;
+      state.atWordStart = true;
+      marks.push(i, 0);
+      marks.push(i + 1, 0);
+      i += 2;
+      continue;
+    }
+    if (c === ';' || c === '&' || c === '|') {
+      marks.push(i, 0);
+      state.commandStart = true;
+      state.atWordStart = true;
+      i++;
+      continue;
+    }
+    if (c === '{' && state.commandStart && (i + 1 >= n || /[\s;&|(){}<>]/.test(text[i + 1]))) {
+      state.atWordStart = false;
+      i++;
+      continue;
+    }
+    if (c === '!' && state.commandStart && (i + 1 >= n || /[\s;&|()<>]/.test(text[i + 1]))) {
+      state.atWordStart = false;
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(c) && (i === 0 || /[\s;&|()<>]/.test(text[i - 1]))) {
+      let k = i + 1;
+      while (k < n && /[A-Za-z0-9_]/.test(text[k])) k++;
+      if (k < n && !/[\s;&|()<>]/.test(text[k])) {
+        consumeWord(state);
+        i = k;
+        continue;
+      }
+      const token = text.slice(i, k);
+      if (state.cases.length > 0) {
+        const top = state.cases[state.cases.length - 1];
+        if (top.state === 'start' && token === 'in') {
+          top.state = 'pattern';
+          top.start = true;
+        } else if (token === 'esac' && (top.state === 'pattern' || (top.state === 'body' && state.commandStart))) state.cases.pop();
+      }
+      const wasCommandStart = state.commandStart;
+      if (token === 'case' && wasCommandStart) state.cases.push({ state: 'start', start: false });
+      state.commandStart = wasCommandStart && /^(?:then|do|else|elif|if|while|until|time)$/.test(token);
+      if (token === 'time' && wasCommandStart) state.timePrefix = true;
+      if (state.cases.length > 0 && state.cases[state.cases.length - 1].state === 'pattern') state.commandStart = false;
+      state.atWordStart = false;
+      i = k;
+      continue;
+    }
+    if (c !== '<' && c !== '>') state.commandStart = false;
+    state.atWordStart = false;
+    i++;
   }
 
   // The innermost region that holds index p (-1: none): the last region that opened before p, or the nearest one around it that is
@@ -485,7 +613,7 @@ function lexShell(text) {
     }
     return end;
   };
-  const flatCloseParen = (open, end, escapedQuotes = false) => {
+  const flatCloseParen = (open, end, escapedQuotes = false, serializedNewlines = false) => {
     let depth = 1;
     let j = open + 1;
     const cases = [];
@@ -567,7 +695,7 @@ function lexShell(text) {
           continue;
         }
         if (b === '$' && text[k + 1] === '(') {
-          k = Math.min(flatCloseParen(k + 1, end, escapedQuotes) + 1, end);
+          k = Math.min(flatCloseParen(k + 1, end, escapedQuotes, serializedNewlines) + 1, end);
           continue;
         }
         if (b === '(') nesting++;
@@ -611,7 +739,7 @@ function lexShell(text) {
           continue;
         }
         if (b === '$' && text[k + 1] === '(') {
-          k = Math.min(flatCloseParen(k + 1, end, escapedQuotes) + 1, end);
+          k = Math.min(flatCloseParen(k + 1, end, escapedQuotes, serializedNewlines) + 1, end);
           continue;
         }
         if (b === '`') {
@@ -641,7 +769,7 @@ function lexShell(text) {
           continue;
         }
         if (b === '$' && text[k + 1] === '(') {
-          k = Math.min(flatCloseParen(k + 1, end, escapedQuotes) + 1, end);
+          k = Math.min(flatCloseParen(k + 1, end, escapedQuotes, serializedNewlines) + 1, end);
           continue;
         }
         if (b === '`') {
@@ -673,7 +801,7 @@ function lexShell(text) {
           j = skipDoubleQuote(j + 2);
           continue;
         }
-        if (text[j + 1] === 'n' || text[j + 1] === 'r') {
+        if (serializedNewlines && (text[j + 1] === 'n' || text[j + 1] === 'r')) {
           commandStart = true;
           atWordStart = true;
           j = currentHeredocs().length > 0 ? consumeHeredocs(j + 2, true) : j + 2;
@@ -734,8 +862,8 @@ function lexShell(text) {
       }
       if (c === '#' && atWordStart) {
         j++;
-        while (j < end && text[j] !== '\n' && text[j] !== '\r' && !(text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r'))) j++;
-        const serializedNewline = j < end && text[j] === '\\';
+        while (j < end && text[j] !== '\n' && text[j] !== '\r' && !(serializedNewlines && text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r'))) j++;
+        const serializedNewline = serializedNewlines && j < end && text[j] === '\\';
         if (j < end) j += serializedNewline ? 2 : 1;
         if (currentHeredocs().length > 0) j = consumeHeredocs(j, serializedNewline);
         commandStart = true;
@@ -979,6 +1107,20 @@ function lexShell(text) {
         j++;
         continue;
       }
+      if ((c === '<' || c === '>') && text[j + 1] === '(') {
+        parenStates.push({ commandStart, atWordStart, substitution: true });
+        depth++;
+        pendingHeredocs.push([]);
+        commandStart = true;
+        atWordStart = true;
+        j += 2;
+        continue;
+      }
+      if (c === '!' && commandStart && (j + 1 >= end || /[\s;&|()<>]/.test(text[j + 1]))) {
+        atWordStart = false;
+        j++;
+        continue;
+      }
       if (c === '(' || (c === '$' && text[j + 1] === '(')) {
         const substitution = c === '$';
         parenStates.push({ commandStart, atWordStart, substitution });
@@ -1040,7 +1182,7 @@ function lexShell(text) {
     }
     return end;
   };
-  const scanContext = (start, end, flat, onWord, onBoundary, onQuote, onSub) => {
+  const scanContext = (start, end, flat, onWord, onBoundary, onQuote, onSub, serializedNewlines = false) => {
     let i = start;
     while (i < end) {
       const c = text[i];
@@ -1059,7 +1201,7 @@ function lexShell(text) {
             i = afterRegion(i + 1, end);
             continue;
           }
-          const closeParen = flatCloseParen(i + 1, end);
+          const closeParen = flatCloseParen(i + 1, end, false, serializedNewlines);
           onSub?.(i + 1, i + 2, closeParen, closeParen);
           i = Math.min(closeParen + 1, end);
           continue;
@@ -1075,7 +1217,7 @@ function lexShell(text) {
           continue;
         }
         if ((c === '<' || c === '>') && i + 1 < end && text[i + 1] === '(') {
-          const closeParen = flatCloseParen(i + 1, end);
+          const closeParen = flatCloseParen(i + 1, end, false, serializedNewlines);
           onSub?.(i + 1, i + 2, closeParen, closeParen);
           i = Math.min(closeParen + 1, end);
           continue;
@@ -1103,7 +1245,7 @@ function lexShell(text) {
             continue;
           }
           if (flat) {
-            const closeParen = flatCloseParen(i + 1, end);
+            const closeParen = flatCloseParen(i + 1, end, false, serializedNewlines);
             onSub?.(i + 1, i + 2, closeParen, closeParen);
             i = Math.min(closeParen + 1, end);
             has = true;
@@ -1125,14 +1267,14 @@ function lexShell(text) {
           }
         }
         if (flat && (ch === '<' || ch === '>') && i + 1 < end && text[i + 1] === '(') {
-          const closeParen = flatCloseParen(i + 1, end);
+          const closeParen = flatCloseParen(i + 1, end, false, serializedNewlines);
           onSub?.(i + 1, i + 2, closeParen, closeParen);
           i = Math.min(closeParen + 1, end);
           has = true;
           continue;
         }
         if (flat && ch === '\\' && i + 2 < end && text[i + 1] === '$' && text[i + 2] === '(') {
-          const closeParen = flatCloseParen(i + 2, end, true);
+          const closeParen = flatCloseParen(i + 2, end, true, serializedNewlines);
           onSub?.(i + 2, i + 3, closeParen, closeParen);
           i = Math.min(closeParen + 1, end);
           has = true;
@@ -1228,7 +1370,7 @@ function lexShell(text) {
         }
         if (ch === '\\') {
           if (i + 1 < end) {
-            if (flat && (text[i + 1] === 'n' || text[i + 1] === 'r')) {
+            if (flat && serializedNewlines && (text[i + 1] === 'n' || text[i + 1] === 'r')) {
               onBoundary?.(i);
               i += 2;
               break;
@@ -1319,7 +1461,7 @@ function lexShell(text) {
     const events = [];
     const word = PROGRAM_WORD[kind];
     const allWords = new RegExp(word.source, 'gi');
-    const scan = (start, end, flat, depth = 0) => {
+    const scan = (start, end, flat, depth = 0, serializedNewlines = false) => {
       let prev = null;
       let prev2 = null;
       scanContext(start, end, flat, (from, to, value) => {
@@ -1347,18 +1489,18 @@ function lexShell(text) {
       }, (openAt, contentStart, contentEnd, closeAt) => {
         if (!flat || depth >= LEX_MAX_DEPTH) return;
         if (!flatMarksAdded) nestedQuotes.push([openAt, closeAt]);
-        if (contentStart < contentEnd) scan(contentStart, contentEnd, true, depth + 1);
+        if (contentStart < contentEnd) scan(contentStart, contentEnd, true, depth + 1, serializedNewlines);
       }, (openAt, contentStart, contentEnd, closeAt) => {
         if (!flat || depth >= LEX_MAX_DEPTH) return;
         if (!flatMarksAdded) nestedSubs.push([openAt, closeAt]);
-        if (contentStart < contentEnd) scan(contentStart, contentEnd, true, depth + 1);
-      });
+        if (contentStart < contentEnd) scan(contentStart, contentEnd, true, depth + 1, serializedNewlines);
+      }, serializedNewlines);
     };
     scan(0, n, false);
     for (let id = 0; id < regionOpen.length; id++) {
       const start = regionOpen[id] + 1;
       const end = regionClose[id] === -1 ? n : regionClose[id];
-      if (start < end) scan(start, end, regionKind[id] <= DQ);
+      if (start < end) scan(start, end, regionKind[id] <= DQ, 0, regionKind[id] === ANSI || regionKind[id] === DQ);
     }
     const serialized = serializedLoginData();
     if (kind === 'password') {

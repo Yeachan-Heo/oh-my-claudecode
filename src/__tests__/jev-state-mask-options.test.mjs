@@ -475,6 +475,33 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('applies shell-aware substitution bounds outside quoted wrappers', () => {
+    const input = `command $(case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('gives process substitutions independent heredoc queues', () => {
+    const input = [
+      `bash -c 'curl https://example.com $(cat <<A <(cat <<B`,
+      'B',
+      ')',
+      'ignored',
+      'A',
+      `) -U user:${SECRET}'`,
+    ].join(String.fromCharCode(10));
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('preserves command position after pipeline negation', () => {
+    const input = `bash -c 'command $(! case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('decodes escaped newlines only in serialized script contexts', () => {
+    const input = `bash -c 'curl $(printf https://example.com/\\n case x in) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
   it('keeps literal backslash-n in multiline heredoc delimiters and bodies', () => {
     const slash = String.fromCharCode(92);
     const input = [
