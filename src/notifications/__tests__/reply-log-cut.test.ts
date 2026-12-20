@@ -170,7 +170,7 @@ describe("a failed command that typed a cut reply: the log shows the reply redac
     return { logged: lastLine("Failed to send reply injection steps"), typedInPane };
   };
   const expectedLine = (message: (args: string[]) => string, shown: string): string =>
-    `ERROR: Failed to send reply injection steps to pane %5: ${message(["send-keys", "-t", "%5", "-l", shown])}`;
+    `ERROR: Failed to send reply injection steps to pane %5: ${message(["send-keys", "-t", "%5", "-l", "--", shown])}`;
 
   describe("switch on", () => {
     beforeEach(() => {
@@ -243,7 +243,7 @@ describe("a failed command that typed a cut reply: the log shows the reply redac
       });
       expect(sendReplyInjectionSteps("%5", [{ kind: "literal", value: "PASSWORD=canary" }])).toBe(false);
       expect(lastLine("Failed to send reply injection steps")).toBe(
-        "ERROR: Failed to send reply injection steps to pane %5: Command failed: tmux send-keys -t %5 -l PASSWORD=****",
+        "ERROR: Failed to send reply injection steps to pane %5: Command failed: tmux send-keys -t %5 -l -- PASSWORD=****",
       );
     });
   });
