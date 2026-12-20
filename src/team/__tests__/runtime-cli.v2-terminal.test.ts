@@ -131,7 +131,7 @@ describe('runtime-cli v2 terminal decision', () => {
   it('runs the sentinel gate before completing when task counts report completion', async () => {
     await writeTeam();
     vi.mocked(monitorTeamV2).mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
-    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: false, blockers: ['sentinel: test blocker'], skipped: false, timedOut: false, elapsedMs: 0 });
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: false, blockers: ['sentinel: test blocker'], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
 
     expect(await runMain()).toBe(1);
     expect(waitForSentinelReadiness).toHaveBeenCalledTimes(1);
@@ -145,7 +145,7 @@ describe('runtime-cli v2 terminal decision', () => {
       .mockResolvedValueOnce(blocked)
       .mockResolvedValueOnce(blocked)
       .mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
-    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0 });
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
 
     expect(await runMain()).toBe(0);
     expect(stderr).not.toContain('Persistent task-count mismatch');
