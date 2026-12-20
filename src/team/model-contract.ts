@@ -4,6 +4,7 @@ import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
 import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
+import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import type { WorkerLaunchDescriptor } from './types.js';
 import type { ExternalModelsDefaults } from '../shared/types.js';
 import { isBuiltinAgentType, type BuiltinAgentType, type CustomProviderName } from './providers.js';
@@ -460,7 +461,8 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || (descriptor.model !== null && (typeof descriptor.model !== 'string' || descriptor.model.length === 0))
     || typeof descriptor.binary !== 'string' || descriptor.binary.length === 0 || descriptor.binary.includes('\0')
     || !(isAbsolute(descriptor.binary) || win32Path.isAbsolute(descriptor.binary))
-    || !Array.isArray(descriptor.args) || descriptor.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))) {
+    || !Array.isArray(descriptor.args) || descriptor.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))
+    || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))) {
     throw new Error('Invalid worker launch descriptor');
   }
   const provider = descriptor.provider as CliAgentType;
@@ -490,6 +492,7 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     binary: descriptor.binary,
     args,
     ...(providerConfigSha256 !== undefined ? { provider_config_sha256: providerConfigSha256 } : {}),
+    ...(descriptor.binary_attestation ? { binary_attestation: descriptor.binary_attestation } : {}),
   };
 }
 

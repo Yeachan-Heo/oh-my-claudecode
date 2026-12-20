@@ -51,6 +51,7 @@ import type {
   TaskRecoveryAdoptionProof,
   TaskRecoveryAdoptionResult,
   TaskRecoveryCheckpoint,
+  TaskRecoveryReleaseResult,
   TaskRecoveryRequeueResult,
   TaskRecoveryRequeueSidecar,
   TaskRecoveryCheckpointValidation,
@@ -63,6 +64,7 @@ import type {
 import {
   adoptRecoveryReservations as adoptRecoveryReservationsImpl,
   claimTask as claimTaskImpl,
+  releaseRecoveryReservation as releaseRecoveryReservationImpl,
   requeueRecoveredTask as requeueRecoveredTaskImpl,
   transitionTaskStatus as transitionTaskStatusImpl,
   releaseTaskClaim as releaseTaskClaimImpl,
@@ -104,6 +106,7 @@ export type {
   TaskRecoveryAdoptionProof,
   TaskRecoveryAdoptionResult,
   TaskRecoveryCheckpoint,
+  TaskRecoveryReleaseResult,
   TaskRecoveryRequeueResult,
   TaskRecoveryRequeueSidecar,
   TaskRecoveryCheckpointValidation,
@@ -809,6 +812,11 @@ export async function teamPublishTaskRecoveryCheckpoint(input: PublishTaskRecove
 
 export async function teamRequeueRecoveredTask(teamName: string, cwd: string, input: { recoveryId: string; requestId: string; taskId: string; replacementWorker: string; replacementGeneration: number; adoptionTokenHash: string }): Promise<TaskRecoveryRequeueResult> {
   return requeueRecoveredTaskImpl(input, recoveryTransitionDeps(teamName, cwd));
+}
+
+/** Runtime-owner-only: returns a task this recovery reserved to the queue when the recovery ends refused. */
+export async function teamReleaseRecoveryReservation(teamName: string, cwd: string, taskId: string, recoveryId: string): Promise<TaskRecoveryReleaseResult> {
+  return releaseRecoveryReservationImpl(taskId, recoveryId, recoveryTransitionDeps(teamName, cwd));
 }
 
 /** Runtime-owner-only continuation adoption; call before provider launch. */

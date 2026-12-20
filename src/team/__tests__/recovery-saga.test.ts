@@ -58,6 +58,7 @@ function dependencies(order: string[], overrides: Partial<RecoverySagaDependenci
     listOwnedInProgressTasks: async () => { order.push('list'); return [task]; },
     validateCheckpoint: async () => { order.push('validate'); return { ok: true, sequence: 4 }; },
     requeue: async () => { order.push('requeue'); return { ok: true, sequence: 4 }; },
+    releaseReservation: async () => { order.push('release'); return true; },
     spawnGatedPane: async () => { order.push('spawn'); return { ok: true, paneId: '%9', paneAttemptId: 'attempt-a', committed: false }; },
     persistActive: async () => { order.push('persist'); return { stateRevision: 8, manifestSync: 'synced' }; },
     activatePane: async () => { order.push('activate'); return { ok: true }; },

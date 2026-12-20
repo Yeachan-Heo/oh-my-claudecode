@@ -26,10 +26,17 @@ export interface RecoverySagaDependencies {
    * need to reconcile.
    */
   isCommittedReplacement?: (input: RecoverySagaInput) => Promise<boolean>;
+  /**
+   * Runs after the liveness decision and before any task is reserved. An error ends the recovery there with nothing
+   * reserved; null lets the saga continue.
+   */
+  refuseBeforeReservation?: (input: RecoverySagaInput) => Promise<RecoverDeadWorkerV2Error | null>;
   listOwnedInProgressTasks: (teamName: string, workerName: string) => Promise<TeamTask[]>;
   /** Must validate every checkpoint before any transition is made. */
   validateCheckpoint: (teamName: string, task: TeamTask) => Promise<{ ok: true; sequence: number } | { ok: false; error: RecoverDeadWorkerV2Error }>;
   requeue: (input: RecoverySagaInput, taskId: string, adoptionTokenHash: string) => Promise<{ ok: true; sequence: number } | { ok: false; error: RecoverDeadWorkerV2Error }>;
+  /** Returns a task this recovery reserved to the queue. False leaves the reservation held, so the recovery stays transient. */
+  releaseReservation: (input: RecoverySagaInput, taskId: string) => Promise<boolean>;
   spawnGatedPane: (input: RecoverySagaInput) => Promise<{ ok: true; paneId: string; paneAttemptId: string; committed: boolean; stateRevision?: number; manifestSync?: 'synced' | 'repair_required' } | { ok: false; error: RecoverDeadWorkerV2Error }>;
   /** Writes activate only after the attempt-specific ready marker is observed. */
   activatePane: (input: RecoverySagaInput, paneAttemptId: string) => Promise<{ ok: true } | { ok: false; error: RecoverDeadWorkerV2Error }>;
@@ -66,6 +73,8 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     return finalize({ outcome: 'already_running', committed: true, oldPaneId: null, newPaneId: input.originalPaneId, requeuedTaskIds: [], continuationSequenceByTask: {}, stateRevision: 0, activation: 'active', manifestSync: 'synced', servicesSync: 'synced', warnings: [], requestId: input.requestId, recoveryId: input.recoveryId, teamName: input.teamName, workerName: input.workerName, updatedAt: new Date().toISOString() }, 'none', 'not_started', 'synced');
   }
   if (!input.originalPaneId?.trim()) return finalize(failure(input, 'worker_liveness_unknown'), 'none', 'not_started');
+  const refusal = await deps.refuseBeforeReservation?.(input);
+  if (refusal) return finalize(failure(input, refusal), 'none', 'not_started');
 
   const tasks = await deps.listOwnedInProgressTasks(input.teamName, input.workerName);
   // The idle branch is deliberately neutral: no checkpoint, reservation, or adoption.
@@ -87,6 +96,18 @@ export async function runRecoverySaga(input: RecoverySagaInput, deps: RecoverySa
     }
   }
   const pane = await deps.spawnGatedPane(input);
+  if (!pane.ok && pane.error === 'worker_binary_attestation_failed' && tasks.length) {
+    // The refused binary never ran and its pane is settled. The reservations go back to the queue, where claims can take them again; the refusal is then final, since nothing is left to wait for.
+    for (const task of tasks) {
+      if (!(await deps.releaseReservation(input, task.id))) return finalize(failure(input, 'worker_cleanup_incomplete'), 'reserved', 'not_started');
+    }
+    try {
+      persistPhase('reserved', 'none', 'not_started');
+    } catch (error) {
+      return finalize(failure(input, 'invalid_persisted_state', error instanceof Error ? error.message : String(error)), 'none', 'not_started');
+    }
+    return finalize(failure(input, pane.error), 'none', 'not_started');
+  }
   if (!pane.ok) return finalize(failure(input, pane.error), tasks.length ? 'reserved' : 'none', 'not_started');
   if (!pane.paneId.trim()) return finalize(failure(input, 'spawn_failed'), tasks.length ? 'reserved' : 'none', 'not_started');
 

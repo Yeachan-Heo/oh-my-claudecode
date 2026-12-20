@@ -646,6 +646,7 @@ describe('runtime owner team mutation contention', () => {
       listOwnedInProgressTasks: async () => [task] as never,
       validateCheckpoint: async () => ({ ok: true as const, sequence: 7 }),
       requeue: async () => ({ ok: true as const, sequence: 7 }),
+      releaseReservation: async () => true,
       spawnGatedPane: async () => ({
         ok: true as const,
         paneId: '%replacement',
