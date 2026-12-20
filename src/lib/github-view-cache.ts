@@ -6,8 +6,8 @@
  * freshness notes follow it. The store is JSON files, not SQLite, because the plugin may run without better-sqlite3.
  */
 
-import { createHash } from 'crypto';
-import { chmodSync, closeSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync } from 'fs';
+import { createHash, randomBytes } from 'crypto';
+import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { runGhProcess } from './gh-process.js';
@@ -417,15 +417,88 @@ const LOCK_TIMEOUT_MS = 2_000;
 const LOCK_STALE_MS = 30_000;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+async function acquireReaperLock(lock: string, deadline: number): Promise<string> {
+  const reaper = `${lock}.reap`;
+  for (;;) {
+    const token = randomBytes(16).toString('hex');
+    try {
+      const fd = openSync(reaper, 'wx', 0o600);
+      try {
+        writeSync(fd, token);
+      } finally {
+        closeSync(fd);
+      }
+      return token;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    try {
+      const info = lstatSync(reaper);
+      if (info.isSymbolicLink()) throw new Error('view cache lock is a symlink');
+      if (Date.now() - info.mtimeMs > LOCK_STALE_MS) throw new Error('stale view cache reaper lock requires cleanup');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (performance.now() > deadline) throw new Error('timed out waiting for the view cache reaper lock');
+    await sleep(LOCK_RETRY_MS);
+  }
+}
+
+function releaseReaperLock(lock: string, token: string): void {
+  const reaper = `${lock}.reap`;
+  try {
+    if (readFileSync(reaper, 'utf8') === token) rmSync(reaper, { force: true });
+  } catch {
+    // Best-effort cleanup; a missing reaper lock means it was already released.
+  }
+}
+
+async function releaseOwnedLock(lock: string, token: string): Promise<void> {
+  const reaperToken = await acquireReaperLock(lock, performance.now() + LOCK_TIMEOUT_MS);
+  try {
+    let current: string | undefined;
+    try {
+      current = readFileSync(lock, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (current === token) rmSync(lock, { force: true });
+  } finally {
+    releaseReaperLock(lock, reaperToken);
+  }
+}
+
+async function reclaimStaleLock(lock: string, deadline: number): Promise<void> {
+  const reaperToken = await acquireReaperLock(lock, deadline);
+  try {
+    try {
+      const info = lstatSync(lock);
+      if (info.isSymbolicLink()) throw new Error('view cache lock is a symlink');
+      if (Date.now() - info.mtimeMs > LOCK_STALE_MS) rmSync(lock, { force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  } finally {
+    releaseReaperLock(lock, reaperToken);
+  }
+}
+
 async function withFileLock<T>(dir: string, file: string, fn: () => T): Promise<T> {
   const lock = join(dir, `${file}.lock`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   const start = performance.now();
+  const deadline = start + LOCK_TIMEOUT_MS;
   for (;;) {
+    const token = randomBytes(16).toString('hex');
     let locked = false;
     try {
-      closeSync(openSync(lock, 'wx', 0o600));
+      const fd = openSync(lock, 'wx', 0o600);
+      try {
+        writeSync(fd, token);
+      } finally {
+        closeSync(fd);
+      }
       locked = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
@@ -434,18 +507,17 @@ async function withFileLock<T>(dir: string, file: string, fn: () => T): Promise<
       try {
         return fn();
       } finally {
-        rmSync(lock, { force: true });
+        await releaseOwnedLock(lock, token);
       }
     }
     try {
-      if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
-        rmSync(lock, { force: true });
-        continue;
-      }
-    } catch {
-      continue;
+      const info = lstatSync(lock);
+      if (info.isSymbolicLink()) throw new Error('view cache lock is a symlink');
+      if (Date.now() - info.mtimeMs > LOCK_STALE_MS) await reclaimStaleLock(lock, deadline);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    if (performance.now() - start > LOCK_TIMEOUT_MS) throw new Error('timed out waiting for the view cache lock');
+    if (performance.now() > deadline) throw new Error('timed out waiting for the view cache lock');
     await sleep(LOCK_RETRY_MS);
   }
 }

@@ -1,7 +1,7 @@
 /**
  * github_view host resolution, gh credential discovery and machine-readable JSON failure tests.
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -240,6 +240,48 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
     expect(stored.text).toContain('newer while locked');
     expect(stored.text).not.toContain('background locked');
+  });
+
+  it('reclaims a stale lock and completes the background publication', async () => {
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    writeFileSync(lock, 'crashed-owner');
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    vi.setSystemTime(T0 + 301_000);
+    process.env.FAKE_GH_ISSUE_BODY = 'reclaimed refresh';
+    process.env.FAKE_GH_ISSUE_DELAY_MS = '50';
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    await vi.waitFor(
+      () => {
+        const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
+        expect(stored.text).toContain('reclaimed refresh');
+      },
+      { timeout: 2_000 },
+    );
+    expect(existsSync(lock)).toBe(false);
+    expect(existsSync(`${lock}.reap`)).toBe(false);
+  });
+
+  it('fails storage without busy-looping on a dangling lock symlink', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    const [file] = cachedFiles();
+    expect(file).toBeDefined();
+    const path = join(cacheDir, file);
+    const lock = join(cacheDir, `${file}.lock`);
+    symlinkSync(join(cacheDir, 'missing-target'), lock);
+    vi.setSystemTime(T0 + 301_000);
+    process.env.FAKE_GH_ISSUE_BODY = 'dangling refresh';
+    process.env.FAKE_GH_ISSUE_DELAY_MS = '50';
+    await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    await vi.waitFor(() => expect(callsOf('issue')).toHaveLength(2));
+    await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('view cache lock is a symlink')));
+    const stored = JSON.parse(readFileSync(path, 'utf8')) as { text: string };
+    expect(stored.text).not.toContain('dangling refresh');
   });
 
   it('does not let an older background refresh overwrite a newer publication from another process', async () => {
