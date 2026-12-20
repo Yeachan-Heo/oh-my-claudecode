@@ -98,8 +98,39 @@ describe('a2a registry secret values', () => {
     expect(registry.agents.map((a) => a.name)).toEqual(['ping']);
   });
 
-  it('resolves $VAR from the environment', async () => {
-    expect(await resolveSecret('$A2A_TOK', 'project', { A2A_TOK: 'abc' })).toBe('abc');
+  it('does not read $VAR from the environment for the project source, even when the variable is set', async () => {
+    await expect(resolveSecret('$A2A_TOK', 'project', { A2A_TOK: 'abc' })).rejects.toThrow('project file');
+  });
+
+  it('resolves $VAR from the environment for the user source', async () => {
+    expect(await resolveSecret('$A2A_TOK', 'user', { A2A_TOK: 'abc' })).toBe('abc');
+  });
+
+  it('rejects an auth block in the project file and keeps the same entry from the user file', () => {
+    const entry = {
+      name: 'ping',
+      agent_card_url: 'https://a.example/c.json',
+      auth: { type: 'apiKey', key: '$AWS_SECRET_ACCESS_KEY' },
+    };
+    writeJson(projectAgentsFile(cwd), [entry]);
+    let registry = load();
+    expect(registry.agents).toEqual([]);
+    expect(registry.diagnostics.join('\n')).toMatch(/project file.*auth|auth.*project file/);
+
+    rmSync(projectAgentsFile(cwd));
+    writeJson(userAgentsFile(userDir), [entry]);
+    registry = load();
+    expect(registry.diagnostics).toEqual([]);
+    expect(registry.agents.map((a) => a.name)).toEqual(['ping']);
+  });
+
+  it('rejects a google-credentials auth block in the project file', () => {
+    writeJson(projectAgentsFile(cwd), [
+      { name: 'cloud', agent_card_url: 'https://svc-1.run.app/card.json', auth: { type: 'google-credentials' } },
+    ]);
+    const registry = load();
+    expect(registry.agents).toEqual([]);
+    expect(registry.diagnostics.join('\n')).toMatch(/project file.*auth|auth.*project file/);
   });
 
   it('fails when a referenced $VAR is not set, and names the variable', async () => {

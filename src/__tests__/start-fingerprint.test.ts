@@ -187,8 +187,17 @@ describe('omc doctor cache: report', () => {
   });
 });
 
+// Five runs with the notepad alternating, so that its section changes inside the window the stable-first predicate reads.
+function seedAlternatingHistory(extra: Record<string, string> = {}): void {
+  for (let index = 0; index < 5; index += 1) {
+    writeNotepad(index % 2 === 0 ? NOTE_ONE : NOTE_TWO);
+    runStart(extra);
+  }
+}
+
 describe('OMC_START_STABLE_FIRST: order only', () => {
   it('prints the same sections in the same set with the switch on', () => {
+    seedAlternatingHistory();
     const off = contextOf(runStart());
     const on = contextOf(runStart({ OMC_START_STABLE_FIRST: '1' }));
     expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
@@ -196,11 +205,27 @@ describe('OMC_START_STABLE_FIRST: order only', () => {
 
   it('keeps the same sections under a budget smaller than their sum, with and without the switch', () => {
     const budget = { OMC_SESSION_START_CONTEXT_BUDGET: '600' };
+    seedAlternatingHistory(budget);
     const off = contextOf(runStart(budget));
     const on = contextOf(runStart({ ...budget, OMC_START_STABLE_FIRST: '1' }));
     expect(off.length).toBeGreaterThan(0);
     expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
   });
+
+  it('moves a stable workspace tree block ahead of the variable notepad, in the output and in the fingerprint', () => {
+    writeFileSync(join(project, 'visible-entry.ts'), 'export {};\n');
+    const tree = { OMC_WORKSPACE_TREE: '1' };
+    seedAlternatingHistory(tree);
+    const off = contextOf(runStart(tree));
+    const on = contextOf(runStart({ ...tree, OMC_START_STABLE_FIRST: '1' }));
+    expect(off).toContain('<workspace-tree>');
+    expect(on.split('\n').sort()).toEqual(off.split('\n').sort());
+    expect(on.indexOf('<workspace-tree>')).toBeLessThan(off.indexOf('<workspace-tree>'));
+
+    const runs = readStartFingerprintRuns(startFingerprintPath(omcRoot));
+    const treePosition = (run: (typeof runs)[number]) => run.sections.find((section) => section.marker === '<workspace-tree>')?.position;
+    expect(treePosition(runs[runs.length - 1])).toBeLessThan(treePosition(runs[runs.length - 2]) ?? 0);
+  }, 30_000);
 
   it('puts the sections that held their hash for the last five runs first and keeps the rest in order', () => {
     const stable = '[STABLE A]\nbody a';
