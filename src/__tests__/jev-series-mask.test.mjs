@@ -236,8 +236,8 @@ describe('series mask: an @ inside the password and a long line of URL starts', 
 
   it('reads a long line of URL starts without an @ in linear time (a timing bound of 3 s)', () => {
     const text = '//a:'.repeat(37500);
-    const started = performance.now();
+    const started = Date.now();
     cleanForJevLong(text);
-    expect(performance.now() - started).toBeLessThan(3000);
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 });
