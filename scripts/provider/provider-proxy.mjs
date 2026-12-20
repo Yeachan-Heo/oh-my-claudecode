@@ -1080,14 +1080,28 @@ function startServer(opts, auth, clientToken, onReady) {
       agent: req.headers['x-claude-code-agent-id'] || null,
       messages,
     });
-    const entry = (key === null ? null : advice.get(key)) ?? { count: 0, block: null };
+    const cached = key === null ? undefined : advice.get(key);
+    const entry = cached ?? { count: 0, block: null, pending: null };
+    if (key !== null && cached === undefined) advice.set(key, entry);
     entry.count++;
     const runReferences = key !== null || (session === null && moa.hasUserTurn(messages));
+    let block = entry.block;
     if (runReferences && moa.runsReferences(preset.fanout, entry.count, messages)) {
-      entry.block = await referenceAdvice(req, parsed, preset, signal);
+      // Publish the in-flight run before awaiting so overlapping requests of this key increment the
+      // same counter and await its advice instead of starting duplicate paid reference calls.
+      const pending = referenceAdvice(req, parsed, preset, signal);
+      if (key !== null) entry.pending = pending;
+      try {
+        block = await pending;
+        if (key !== null) entry.block = block;
+      } finally {
+        if (key !== null && entry.pending === pending) entry.pending = null;
+      }
+    } else if (key !== null && entry.pending) {
+      block = await entry.pending.catch(() => entry.block);
+      if (block !== null && entry.block === null) entry.block = block;
     }
-    if (key !== null) advice.set(key, entry);
-    return { body: Buffer.from(JSON.stringify(moa.aggregatorBody(parsed, preset, entry.block))) };
+    return { body: Buffer.from(JSON.stringify(moa.aggregatorBody(parsed, preset, block))) };
   }
 
   // The body to send for a claude-moa-<preset> count_tokens request: the aggregator model, without reference calls.

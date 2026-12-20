@@ -131,18 +131,20 @@ function textOf(content) {
   return content.filter((block) => block && block.type === 'text' && typeof block.text === 'string').map((block) => block.text).join('\n');
 }
 
-// Key of the turn a request belongs to inside one conversation: a hash of the text of its opening user message (a user
-// message without tool_result) and the number of user turns up to it. Tool iterations of one turn share the key. Null without a user turn.
+// Key of the turn a request belongs to inside one conversation: a hash of the stable conversation prefix through its
+// latest opening user message (a user message without tool_result) and the number of user turns up to it. Tool iterations
+// after that opening message share the key; different earlier context cannot reuse another turn's advice. Null without a user turn.
 function turnKeyOf(messages) {
   let turns = 0;
-  let opening = null;
-  for (const message of messages) {
+  let openingIndex = -1;
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
     if (message.role !== 'user' || isToolResultMessage(message)) continue;
     turns++;
-    opening = message;
+    openingIndex = index;
   }
-  if (opening === null) return null;
-  const digest = createHash('sha256').update(textOf(opening.content)).digest('hex');
+  if (openingIndex === -1) return null;
+  const digest = createHash('sha256').update(JSON.stringify(messages.slice(0, openingIndex + 1))).digest('hex');
   return `${digest}:${turns}`;
 }
 

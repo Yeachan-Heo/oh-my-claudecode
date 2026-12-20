@@ -134,7 +134,7 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
   // with { status, body, headers } instead.
   function makeFake() {
     const requests = [];
-    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], listFields: {}, listGzip: false, listConditional: false, url: '', close: null, override: null };
+    const fake = { requests, failing: new Set(), list: [{ id: 'claude-x' }], listFields: {}, listGzip: false, listConditional: false, url: '', close: null, override: null, delayMs: null };
     const server = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
@@ -161,10 +161,15 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
           }
           return reply(200, listed);
         }
-        const override = fake.override ? fake.override(req, json) : null;
-        if (override) return reply(override.status, override.body, override.headers);
-        if (fake.failing.has(json.model)) return reply(500, { type: 'error', error: { type: 'overloaded_error' } });
-        return reply(200, message(json.model));
+        const finish = () => {
+          const override = fake.override ? fake.override(req, json) : null;
+          if (override) return reply(override.status, override.body, override.headers);
+          if (fake.failing.has(json.model)) return reply(500, { type: 'error', error: { type: 'overloaded_error' } });
+          return reply(200, message(json.model));
+        };
+        const delay = fake.delayMs ? fake.delayMs(json) : 0;
+        if (delay > 0) return setTimeout(finish, delay);
+        return finish();
       });
     });
     return new Promise((done) => {
@@ -485,6 +490,48 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     const advice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
     expect(advice).toContain('answer from ref-a');
     expect(advice).toContain('answer from ref-b');
+  });
+
+  it('(33) overlapping requests of one session turn share the in-flight reference run', async () => {
+    const c = await startMoa('m33');
+    c.fake.delayMs = (json) => (json.model === 'ref-a' || json.model === 'ref-b' ? 300 : 0);
+    const body = moaBody('claude-moa-duo', [user('overlap plan')]);
+
+    const first = request(c, { headers: SESSION, body });
+    expect(await waitFor(() => c.fake.requests.filter(isRef).length >= 2)).toBe(true);
+    const second = request(c, { headers: SESSION, body });
+    const [a, b] = await Promise.all([first, second]);
+
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+    expect(c.fake.requests.filter(isAgg)).toHaveLength(2);
+    for (const agg of c.fake.requests.filter(isAgg)) {
+      expect(JSON.stringify(agg.json.messages)).toContain('<moa-advice>');
+    }
+  });
+
+  it('(34) identical latest user text with different earlier context gets separate advice', async () => {
+    const c = await startMoa('m34');
+    let tag = 'context A';
+    tagAnswers(c.fake, () => tag);
+    const history = (context) => [
+      user(context),
+      { role: 'assistant', content: [{ type: 'text', text: 'ack' }] },
+      user('continue'),
+    ];
+
+    await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', history('context A')) });
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+    const firstAdvice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(firstAdvice).toContain('context A');
+
+    tag = 'context B';
+    await request(c, { headers: SESSION, body: moaBody('claude-moa-duo', history('context B')) });
+    expect(c.fake.requests.filter(isRef)).toHaveLength(4);
+    const secondAdvice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
+    expect(secondAdvice).toContain('context B');
+    expect(secondAdvice).not.toContain('context A');
   });
 
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {
