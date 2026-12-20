@@ -266,6 +266,20 @@ describe('omc profile create --clone', () => {
     expect(treeContains(profileDir('kopia'), 'PRIVATE-CONTENT')).toBe(false);
   });
 
+  it('never copies Claude Code backup and temp copies of .claude.json, even with --clone-all', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    writeFileSync(join(source, '.claude.json.backup.1700000000000'), '{"oauthAccount":"ACCOUNT-STATE"}');
+    writeFileSync(join(source, '.claude.json.tmp.1'), '{"oauthAccount":"ACCOUNT-STATE"}');
+
+    const result = await runProfile(['create', 'kopia', '--clone', 'praca', '--clone-all']);
+
+    expect(result.code).toBe(0);
+    expect(existsSync(join(profileDir('kopia'), '.claude.json.backup.1700000000000'))).toBe(false);
+    expect(existsSync(join(profileDir('kopia'), '.claude.json.tmp.1'))).toBe(false);
+    expect(treeContains(profileDir('kopia'), 'ACCOUNT-STATE')).toBe(false);
+  });
+
   it('never copies the .omc-launch runtime dir that omc launch builds, with its credentials and projects', async () => {
     await runProfile(['create', 'praca']);
     seedSource();
@@ -422,6 +436,35 @@ describe('omc profile export / import', () => {
     expect(entries).not.toMatch(/praca\/(backups|paste-cache|plans|tasks|session-env)(\/|$)/m);
     const contents = execFileSync('tar', ['-xzOf', archive], { encoding: 'utf8' });
     expect(contents).not.toContain('PRIVATE-CONTENT');
+  });
+
+  it('exports and imports without Claude Code backup and temp copies of .claude.json', async () => {
+    await runProfile(['create', 'praca']);
+    const source = profileDir('praca');
+    writeFileSync(join(source, 'settings.json'), '{"a":1}');
+    writeFileSync(join(source, '.claude.json.backup.1'), '{"oauthAccount":"ACCOUNT-STATE"}');
+    writeFileSync(join(source, '.claude.json.tmp.1'), '{"oauthAccount":"ACCOUNT-STATE"}');
+    const archive = join(tempRoot, 'account-backups.tgz');
+
+    expect((await runProfile(['export', 'praca', archive])).code).toBe(0);
+    const entries = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' });
+    expect(entries).toContain('praca/settings.json');
+    expect(entries).not.toMatch(/\.claude\.json/);
+    const contents = execFileSync('tar', ['-xzOf', archive], { encoding: 'utf8' });
+    expect(contents).not.toContain('ACCOUNT-STATE');
+
+    const staging = join(tempRoot, 'staging');
+    mkdirSync(join(staging, 'praca'), { recursive: true });
+    writeFileSync(join(staging, 'praca', '.claude.json.backup.1'), '{"oauthAccount":"ACCOUNT-STATE"}');
+    writeFileSync(join(staging, 'praca', '.claude.json.tmp.1'), '{"oauthAccount":"ACCOUNT-STATE"}');
+    writeFileSync(join(staging, 'praca', 'settings.json'), '{}');
+    const legacy = join(tempRoot, 'legacy.tgz');
+    execFileSync('tar', ['-czf', legacy, '-C', staging, 'praca']);
+
+    expect((await runProfile(['import', legacy, '--name', 'druga'])).code).toBe(0);
+    expect(existsSync(join(profileDir('druga'), '.claude.json.backup.1'))).toBe(false);
+    expect(existsSync(join(profileDir('druga'), '.claude.json.tmp.1'))).toBe(false);
+    expect(existsSync(join(profileDir('druga'), 'settings.json'))).toBe(true);
   });
 
   it('import drops .omc-launch and .omc-config.json from an archive', async () => {
