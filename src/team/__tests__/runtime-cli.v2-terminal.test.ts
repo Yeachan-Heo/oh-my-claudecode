@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { Readable } from 'stream';
@@ -159,6 +159,27 @@ describe('runtime-cli v2 terminal decision', () => {
 
     expect(await runMain()).toBe(0);
     expect(stderr).not.toContain('Persistent task-count mismatch');
+  });
+
+  it('keeps all-dead recovery grace when the only outstanding tasks are blocked', async () => {
+    await writeTeam();
+    const configPath = absPath(cwd, TeamPaths.config(TEAM));
+    writeFileSync(configPath, JSON.stringify({
+      ...JSON.parse(ownerConfig(1)),
+      worker_count: 1,
+      workers: [{ name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%1' }],
+    }));
+    const deadWorkers = {
+      ...snapshot({ pending: 0, blocked: 2, in_progress: 0, completed: 0, failed: 0 }, 'executing'),
+      workers: [{ liveness: 'dead', providerLiveness: 'dead' }],
+    } as unknown as TeamSnapshotV2;
+    vi.mocked(monitorTeamV2)
+      .mockResolvedValueOnce(deadWorkers)
+      .mockResolvedValue(snapshot({ pending: 0, blocked: 0, in_progress: 0, completed: 2, failed: 0 }, 'completed'));
+    vi.mocked(waitForSentinelReadiness).mockResolvedValue({ ready: true, blockers: [], skipped: false, timedOut: false, elapsedMs: 0, attempts: 1 });
+
+    expect(await runMain()).toBe(0);
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).all_dead_recovery).toBeDefined();
   });
 });
 
