@@ -2,6 +2,7 @@
  * Review rounds for one pull request, behind OMC_REVIEW_ROUNDS=1. This file reads a saved review, numbers the round and
  * keeps the state; the rules are pure and live in floor.ts, approach.ts and docs-nav.ts.
  */
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { readStoredReview, type ReviewVerdict, type StoredFinding } from '../../tools/review-findings-tools.js';
 import { approachNote, approachRoundsSetting } from './approach.js';
@@ -40,17 +41,24 @@ export interface RecordResult {
   verdict: ReviewVerdict;
 }
 
-/** The key that tells a finding apart across rounds: its id, or its place and text when it has none. */
+/**
+ * The key that tells a finding apart across rounds. An id is only unique inside one review, so it is kept together with the
+ * severity, the file and a digest of the summary; a finding without an id is keyed by its place and text.
+ */
 function findingKey(finding: StoredFinding): string {
-  if (finding.id !== undefined) return `id:${finding.id}`;
-  return `fp:${finding.severity}|${finding.file}|${finding.line ?? ''}|${finding.summary}`;
+  if (finding.id === undefined) return `fp:${finding.severity}|${finding.file}|${finding.line ?? ''}|${finding.summary}`;
+  const digest = createHash('sha256').update(finding.summary).digest('hex').slice(0, 16);
+  return `id:${finding.id}|${finding.severity}|${finding.file}|${digest}`;
 }
 
 /** Numbers the next round of the pull request, decides its floor, and records what it carried. */
 export function recordRound(options: RecordOptions): RecordResult {
   const review = readStoredReview(options.artifactFile);
+  const artifact = createHash('sha256').update(readFileSync(options.artifactFile)).digest('hex');
   return withRoundsLock(options.pr, options.cwd, () => {
     const previous: RoundsState = readRoundsState(options.pr, options.cwd);
+    const earlier = previous.rounds.find((record) => record.artifact === artifact);
+    if (earlier !== undefined) throw new Error(`this review is already recorded as round ${earlier.round}`);
     const round = previous.round + 1;
     const keys = review.findings.map(findingKey);
     const seen = new Set(previous.seenKeys);
@@ -71,13 +79,14 @@ export function recordRound(options: RecordOptions): RecordResult {
       approachRounds: approachRoundsSetting(),
       src0,
       srcLines: options.srcLines,
+      findings: review.findings.length,
     });
     const next: RoundsState = {
       schemaVersion: 1,
       pr: options.pr,
       round,
       seenKeys: [...new Set([...previous.seenKeys, ...keys])],
-      rounds: [...previous.rounds, { round, fresh, floor: decision.floor }],
+      rounds: [...previous.rounds, { round, fresh, floor: decision.floor, artifact }],
       flatRounds: decision.flatRounds,
       latched: decision.latched,
       ...(src0 === undefined ? {} : { src0 }),

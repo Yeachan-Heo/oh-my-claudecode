@@ -3,14 +3,16 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 // Byte budget for every bundled agent prompt. Each limit is the file size at the last change that shrank it, so an agent
-// prompt can shrink but not grow. Lower a limit in the same change that shrinks its file.
+// prompt can shrink but not grow. Lower a limit in the same change that shrinks its file. A limit that rises is an exception
+// and says why in a comment next to its entry.
 const ROOT = join(__dirname, '..', '..');
 const AGENTS_DIR = join(ROOT, 'agents');
 
 const BUDGET_BYTES: Readonly<Record<string, number>> = {
   'analyst.md': 7730,
   'architect.md': 12093,
-  'code-reviewer.md': 17967,
+  // Raised for the Direction and Baseline instruction, a new part of the default prompt, net of the duplicate step 9 sentence removed.
+  'code-reviewer.md': 17974,
   'code-simplifier.md': 6665,
   'critic.md': 23361,
   'debugger.md': 13060,

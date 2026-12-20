@@ -24,11 +24,13 @@ export interface ApproachInput {
   /** The source diff lines of round 1; undefined when no round 1 was recorded. */
   src0: number | undefined;
   srcLines: number;
+  /** Findings of this round. A round with none has no defect for the note to point at. */
+  findings: number;
 }
 
 /** The advisory paragraph, or undefined when the signal does not speak. */
 export function approachNote(input: ApproachInput): string | undefined {
-  if (input.verdict === 'APPROVE' || input.round < input.approachRounds) return undefined;
+  if (input.verdict === 'APPROVE' || input.findings === 0 || input.round < input.approachRounds) return undefined;
   if (input.src0 === undefined || input.src0 <= 0) return undefined;
   if (input.srcLines <= APPROACH_MIN_SOURCE_LINES || input.srcLines < APPROACH_GROWTH_FACTOR * input.src0) return undefined;
   return (

@@ -240,10 +240,6 @@ function roundsRecord(args: string[], cwd: string): void {
   const artifact = requireOption(values, '--artifact');
   const srcLines = wholeNumber(requireOption(values, '--src-lines'), '--src-lines', 0);
   const floor = parseFloorOption(values.get('--severity-floor') ?? 'auto');
-  if (!roundsEnabled()) {
-    console.log('disabled');
-    return;
-  }
   const result = recordRound({ pr, artifactFile: resolveReviewFile(artifact, cwd), srcLines, floor, cwd });
   console.log(JSON.stringify(result, null, 2));
 }
@@ -251,10 +247,6 @@ function roundsRecord(args: string[], cwd: string): void {
 function roundsStatus(args: string[], cwd: string): void {
   const { values, flags } = parseOptions(args, ['--pr'], ['--json']);
   const pr = wholeNumber(requireOption(values, '--pr'), '--pr', 1);
-  if (!roundsEnabled()) {
-    console.log('disabled');
-    return;
-  }
   const state = readRoundsState(pr, cwd);
   if (flags.has('--json')) {
     console.log(JSON.stringify({ pr, round: state.round, flatRounds: state.flatRounds, latched: state.latched, rounds: state.rounds }, null, 2));
@@ -267,14 +259,15 @@ function roundsStatus(args: string[], cwd: string): void {
 function roundsClassify(args: string[], cwd: string): void {
   const { values } = parseOptions(args, ['--diff'], []);
   const diff = requireOption(values, '--diff');
-  if (!roundsEnabled()) {
-    console.log('disabled');
-    return;
-  }
   console.log(classifyDiffFile(resolve(cwd, diff), cwd));
 }
 
 function roundsCommand(args: string[], cwd: string): void {
+  // The switch is checked before any argument is parsed, so a disabled feature always prints disabled and exits 0.
+  if (!roundsEnabled()) {
+    console.log('disabled');
+    return;
+  }
   const [subcommand, ...rest] = args;
   if (subcommand === 'record') return roundsRecord(rest, cwd);
   if (subcommand === 'status') return roundsStatus(rest, cwd);

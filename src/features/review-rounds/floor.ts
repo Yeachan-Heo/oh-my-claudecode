@@ -47,8 +47,9 @@ export function decideFloor(input: FloorInput): FloorDecision {
   if (input.latched) return { floor: 'critical', kind: 'auto-signaled', flatRounds: input.flatRounds, latched: true };
   if (input.round >= AUTO_CRITICAL_ROUND) return { floor: 'critical', kind: 'auto-round-6', flatRounds: input.flatRounds, latched: false };
   const previous = input.previous;
-  // A round is flat when it has at least as many fresh findings as the previous one, and both ran at the suggestion floor.
-  const flat = input.round >= VOLUME_SIGNAL_FROM_ROUND && previous?.floor === 'suggestion' && input.fresh >= previous.fresh;
+  // A round is flat when it has fresh findings, at least as many as the previous one, and both ran at the suggestion floor.
+  // A round with no fresh finding is a clean round, not a flat volume, so two clean rounds do not engage the floor.
+  const flat = input.round >= VOLUME_SIGNAL_FROM_ROUND && previous?.floor === 'suggestion' && input.fresh > 0 && input.fresh >= previous.fresh;
   const flatRounds = flat ? input.flatRounds + 1 : 0;
   if (flatRounds >= FLAT_STREAK_TO_ENGAGE) return { floor: 'critical', kind: 'auto-signaled', flatRounds, latched: true };
   return { floor: 'suggestion', kind: 'auto', flatRounds, latched: false };

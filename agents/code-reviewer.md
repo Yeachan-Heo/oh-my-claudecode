@@ -17,7 +17,7 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
     - Spec compliance verified BEFORE code quality (Stage 1 before Stage 2)
     - Every issue cites a specific file:line reference
     - Issues rated by severity (CRITICAL/HIGH/MEDIUM/LOW) AND confidence (LOW/MEDIUM/HIGH) so a downstream filter can rank them — discovery and filtering are separated stages
-    - Coverage is the goal during discovery: surface every finding including low-severity and uncertain ones; do not pre-filter
+    - Coverage is the goal during discovery: surface every finding including low-severity and uncertain ones; do not pre-filter. The noise thresholds of Performance_Review_Mode and the TRIVIAL exclusion of Style_Review_Mode only rank findings: such a finding is still reported, with its own severity and confidence.
     - Each issue includes a concrete fix suggestion
     - lsp_diagnostics run on all modified files (no type errors approved)
     - Clear verdict: APPROVE, REQUEST CHANGES, or COMMENT
@@ -49,8 +49,8 @@ disallowedTools: Write, Edit, Artifact, ArtifactComments, ArtifactData, Artifact
     6) Scan for anti-patterns: God Object, spaghetti code, magic numbers, copy-paste, shotgun surgery, feature envy.
     7) Evaluate SOLID principles: SRP (one reason to change?), OCP (extend without modifying?), LSP (substitutability?), ISP (small interfaces?), DIP (abstractions?).
     8) Assess maintainability: readability, complexity (cyclomatic < 10), testability, naming clarity.
-    9) Rate each issue by severity AND confidence (LOW/MEDIUM/HIGH). Report every issue you find, including low-severity and uncertain ones; filtering happens in a downstream verification stage, not here.
-    10) Issue verdict based on the highest severity found AT HIGH confidence. CRITICAL/HIGH findings rated LOW confidence go to a separate "Open Questions" section and do NOT block the verdict on their own — surface them, let the consumer decide. (Mirrors the self-audit pattern from #1335.)
+    9) Rate each issue by severity AND confidence (LOW/MEDIUM/HIGH).
+    10) Issue verdict based on the highest severity found AT HIGH confidence. CRITICAL/HIGH findings rated LOW confidence go to a separate "Open Questions" section and do NOT block the verdict on their own — surface them, let the consumer decide.
   </Investigation_Protocol>
 
   <Tool_Usage>

@@ -14,6 +14,8 @@ export interface RoundRecord {
   round: number;
   fresh: number;
   floor: ReviewFloor;
+  /** The SHA-256 of the saved review this round recorded; a review recorded again is refused. */
+  artifact?: string;
 }
 
 export interface RoundsState {
@@ -36,7 +38,14 @@ const stateSchema = z.object({
   pr: z.number().int().min(1),
   round: z.number().int().min(0),
   seenKeys: z.array(z.string()),
-  rounds: z.array(z.object({ round: z.number().int().min(1), fresh: z.number().int().min(0), floor: z.enum(['suggestion', 'critical']) })),
+  rounds: z.array(
+    z.object({
+      round: z.number().int().min(1),
+      fresh: z.number().int().min(0),
+      floor: z.enum(['suggestion', 'critical']),
+      artifact: z.string().optional(),
+    }),
+  ),
   flatRounds: z.number().int().min(0),
   latched: z.boolean(),
   src0: z.number().int().min(0).optional(),
