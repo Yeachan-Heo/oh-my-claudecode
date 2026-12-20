@@ -489,9 +489,11 @@ function lexShell(text) {
     let depth = 1;
     let j = open + 1;
     const cases = [];
+    let commandStart = true;
     while (j < end) {
       const c = text[j];
       if (c === '\\') {
+        if (text[j + 1] === 'n' || text[j + 1] === 'r') commandStart = true;
         j += 2;
         continue;
       }
@@ -550,7 +552,11 @@ function lexShell(text) {
         }
         continue;
       }
-      if (c === '<' && text[j + 1] === '<' && text[j + 2] !== '<') {
+      if (c === '<' && text[j + 1] === '<' && text[j + 2] === '<') {
+        j += 3;
+        continue;
+      }
+      if (c === '<' && text[j + 1] === '<') {
         let k = j + 2;
         if (text[k] === '-') k++;
         while (k < end && (text[k] === ' ' || text[k] === '\t')) k++;
@@ -589,7 +595,7 @@ function lexShell(text) {
           continue;
         }
       }
-      if (/[A-Za-z_]/.test(c) && (j === open + 1 || !/[A-Za-z0-9_]/.test(text[j - 1]))) {
+      if (/[A-Za-z_]/.test(c) && (j === open + 1 || /[\s;&|(){}<>]/.test(text[j - 1]))) {
         let k = j + 1;
         while (k < end && /[A-Za-z0-9_]/.test(text[k])) k++;
         const token = text.slice(j, k);
@@ -598,12 +604,15 @@ function lexShell(text) {
           if (top === 'start' && token === 'in') cases[cases.length - 1] = 'pattern';
           else if (token === 'esac' && top !== 'start') cases.pop();
         }
-        if (token === 'case') cases.push('start');
+        if (token === 'case' && commandStart) cases.push('start');
+        commandStart = /^(?:then|do|else|elif|if|while|until|!)$/.test(token);
+        if (cases.length > 0 && cases[cases.length - 1] === 'pattern') commandStart = false;
         j = k;
         continue;
       }
       if (cases.length > 0 && cases[cases.length - 1] === 'pattern' && c === ')' && depth === 1) {
         cases[cases.length - 1] = 'body';
+        commandStart = true;
         j++;
         continue;
       }
@@ -614,12 +623,21 @@ function lexShell(text) {
       }
       if (c === '(' || (c === '$' && text[j + 1] === '(')) {
         depth++;
+        commandStart = true;
         j += c === '$' ? 2 : 1;
         continue;
       }
       if (c === ')') {
         depth--;
         if (depth === 0) return j;
+        commandStart = true;
+        j++;
+        continue;
+      }
+      if (c === ';' || c === '&' || c === '|' || c === '\n' || c === '\r') {
+        commandStart = true;
+        j++;
+        continue;
       }
       j++;
     }
@@ -865,6 +883,67 @@ function lexShell(text) {
   const nestedQuotes = [];
   const nestedSubs = [];
   let flatMarksAdded = false;
+  let serializedCache;
+  // Serialized argument lists: comma-separated quoted elements, and the bounding `[` ... `]` of a login phrase's list.
+  const serializedLoginData = () => {
+    if (serializedCache !== undefined) return serializedCache;
+    const logins = [];
+    const scopes = [];
+    if (text.includes(',') && (text.includes('"') || text.includes("'"))) {
+      const tokens = [];
+      for (let i = 0; i < n;) {
+        const quote = text[i];
+        if (quote !== '"' && quote !== "'") {
+          i++;
+          continue;
+        }
+        let j = i + 1;
+        let value = '';
+        while (j < n) {
+          if (text[j] === '\\' && j + 1 < n) {
+            value += text[j + 1];
+            j += 2;
+          } else if (text[j] === quote) break;
+          else {
+            value += text[j];
+            j++;
+          }
+        }
+        if (j >= n) break;
+        tokens.push({ open: i, end: j + 1, value });
+        i = j + 1;
+      }
+      const separated = (a, b) => /^\s*,\s*$/.test(text.slice(a.end, b.open));
+      const seenScopes = new Set();
+      for (let k = 1; k < tokens.length; k++) {
+        if (!separated(tokens[k - 1], tokens[k]) || !LOGIN_WORD.test(tokens[k].value)) continue;
+        let toolIndex = -1;
+        if (LOGIN_TOOL_WORD.test(tokens[k - 1].value)) toolIndex = k - 1;
+        else if (k >= 2 && REGISTRY_WORD.test(tokens[k - 1].value) && separated(tokens[k - 2], tokens[k - 1]) && HELM_WORD.test(tokens[k - 2].value)) toolIndex = k - 2;
+        if (toolIndex === -1) continue;
+        const tool = tokens[toolIndex];
+        const region = innermost(tool.open);
+        logins.push([tool.open, region !== -1 && regionKind[region] <= DQ]);
+        let lo = toolIndex;
+        while (lo > 0 && separated(tokens[lo - 1], tokens[lo])) lo--;
+        let hi = toolIndex;
+        while (hi + 1 < tokens.length && separated(tokens[hi], tokens[hi + 1])) hi++;
+        let p = tokens[lo].open - 1;
+        while (p >= 0 && /\s/.test(text[p])) p--;
+        let q = tokens[hi].end;
+        while (q < n && /\s/.test(text[q])) q++;
+        if (p >= 0 && text[p] === '[' && q < n && text[q] === ']') {
+          const key = `${p}:${q}`;
+          if (!seenScopes.has(key)) {
+            seenScopes.add(key);
+            scopes.push([p, q]);
+          }
+        }
+      }
+    }
+    serializedCache = { logins, scopes };
+    return serializedCache;
+  };
   const programEvents = (kind) => {
     const events = [];
     const word = PROGRAM_WORD[kind];
@@ -910,50 +989,19 @@ function lexShell(text) {
       const end = regionClose[id] === -1 ? n : regionClose[id];
       if (start < end) scan(start, end, regionKind[id] <= DQ);
     }
-    if (kind === 'password' && text.includes(',') && (text.includes('"') || text.includes("'"))) {
-      const tokens = [];
-      for (let i = 0; i < n;) {
-        const quote = text[i];
-        if (quote !== '"' && quote !== "'") {
-          i++;
-          continue;
-        }
-        let j = i + 1;
-        let value = '';
-        while (j < n) {
-          if (text[j] === '\\' && j + 1 < n) {
-            value += text[j + 1];
-            j += 2;
-          } else if (text[j] === quote) break;
-          else {
-            value += text[j];
-            j++;
-          }
-        }
-        if (j >= n) break;
-        tokens.push({ open: i, end: j + 1, value });
-        i = j + 1;
-      }
-      const separated = (a, b) => /^\s*,\s*$/.test(text.slice(a.end, b.open));
-      for (let k = 1; k < tokens.length; k++) {
-        if (!separated(tokens[k - 1], tokens[k]) || !LOGIN_WORD.test(tokens[k].value)) continue;
-        let tool = null;
-        if (LOGIN_TOOL_WORD.test(tokens[k - 1].value)) tool = tokens[k - 1];
-        else if (k >= 2 && REGISTRY_WORD.test(tokens[k - 1].value) && separated(tokens[k - 2], tokens[k - 1]) && HELM_WORD.test(tokens[k - 2].value)) tool = tokens[k - 2];
-        if (tool !== null) {
-          const region = innermost(tool.open);
-          events.push([tool.open, region !== -1 && regionKind[region] <= DQ]);
-        }
-      }
+    const serialized = serializedLoginData();
+    if (kind === 'password') {
+      for (const login of serialized.logins) events.push(login);
     }
     if (!flatMarksAdded) {
       flatMarksAdded = true;
-      if (flatBoundaries.length > 0 || nestedQuotes.length > 0 || nestedSubs.length > 0) {
+      if (flatBoundaries.length > 0 || nestedQuotes.length > 0 || nestedSubs.length > 0 || serialized.scopes.length > 0) {
         const pairs = [];
         for (let k = 0; k < marks.length; k += 2) pairs.push([marks[k], marks[k + 1]]);
         for (const at of flatBoundaries) pairs.push([at, 3]);
         for (const [openAt, closeAt] of nestedQuotes) pairs.push([openAt, 4], [closeAt, 5]);
         for (const [openAt, closeAt] of nestedSubs) pairs.push([openAt, 1], [closeAt, 2]);
+        for (const [openAt, closeAt] of serialized.scopes) pairs.push([openAt, 1], [closeAt, 2]);
         pairs.sort((a, b) => a[0] - b[0]);
         marks.length = 0;
         for (const [at, what] of pairs) marks.push(at, what);

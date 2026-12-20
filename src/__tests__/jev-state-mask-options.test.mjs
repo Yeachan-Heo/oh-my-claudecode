@@ -216,6 +216,12 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     [`bash -c 'command $(case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`, `bash -c 'command $(case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ***'`],
     // nested escaped backticks inside a raw backtick substitution are not its close
     ["bash -c 'command `echo \\`docker login --help >/dev/null\\`` -p redis-cli -a " + SECRET + "'", "bash -c 'command `echo \\`docker login --help >/dev/null\\`` -p redis-cli -a ***'"],
+    // a here-string is consumed as one operator, not a heredoc
+    [`bash -c 'curl $(cat <<<https://example.com/) -U user:${SECRET}'`, `bash -c 'curl $(cat <<<https://example.com/) -U user:***'`],
+    // case/in path fragments are ordinary arguments, not case keywords
+    [`bash -c 'curl $(echo https://example.com/case/in) -U user:${SECRET}'`, `bash -c 'curl $(echo https://example.com/case/in) -U user:***'`],
+    // a serialized login list does not set the login program for a sibling field
+    [`{"argv":["docker","login","--help"],"command":"command -p redis-cli -a ${SECRET}"}`, `{"argv":["docker","login","--help"],"command":"command -p redis-cli -a ***"}`],
     [`{"command":"bash -c 'echo $(curl x);curl -U user:${SECRET}'"}`, `{"command":"bash -c 'echo $(curl x);curl -U user:***"}`],
     // a line continuation between the login tool and its subcommand keeps them adjacent shell words
     [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],
