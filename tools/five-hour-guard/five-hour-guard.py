@@ -1160,7 +1160,7 @@ def is_descriptor(text, token, end):
     return begin >= 0 and text[begin:end - 1] == token and (begin == 0 or text[begin - 1] in ' \t' + PUNCTUATION)
 
 
-def command_tokens(command, quoted=False):
+def command_tokens(command, quoted=False, locale_raises=True):
     """The words and the operators of a command as the shell splits them (shlex), None for a command with a NUL character or one that cannot be
     parsed. Raises ScanIncomplete past MAX_COMMAND_CHARS or MAX_COMMAND_WORDS: a prefix would pass for the whole command."""
     if not isinstance(command, str) or '\0' in command:
@@ -1169,7 +1169,7 @@ def command_tokens(command, quoted=False):
         raise ScanIncomplete('command too long to scan')
     command = join_continuations(command)
     tokens = None
-    decoded = decode_ansi_c(command)
+    decoded = decode_ansi_c(command, locale_raises)
     for text in dict.fromkeys([decoded, command]):   # the command with its `$'...'` decoded first, then as written: a shell that has no such quote (dash) reads `$` and the text
         # A nested command can run under another shell, e.g. dash -c.
         if os.name == 'nt' and not quoted and text == command and decoded != command and tokens is not None:
@@ -1414,7 +1414,7 @@ def entry_in(directory, entry):
     return [os.path.normpath(joined)] + ([joined] if '..' in joined.split(os.sep) else [])
 
 
-def command_programs(command, exclude=None, depth=0, inherited=(), values=None, moved=False, defined=False):
+def command_programs(command, exclude=None, depth=0, inherited=(), values=None, moved=False, defined=False, locale_raises=True):
     """The files that a shell command of a hook that is not ours may run or read, the same for every command and without knowing what any
     word means (nothing is run, nothing is expanded by a shell): every word of the command, each word that is a quoted command (it holds a
     blank: the words of an argument of -c or -S, two levels deep), the part of a word after its first `=` and the part after a short option that is glued to its value (`-SFILE`). A word with a directory part
@@ -1429,7 +1429,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     command = join_continuations(command) if depth == 0 and isinstance(command, str) else command   # (the text of a quoted word has had its continuations removed with the command around it)
     if has_substitution(command if depth > 0 else ENTRY.strip_comments(command)):   # at depth 0 a comment is no command (as in command_tokens); a quoted command is read as it is
         raise ScanIncomplete('command has a command substitution, a special parameter of the shell, an extended glob pattern, the name of a shell option that changes what a glob pattern matches or an append assignment (NAME+=value), whose result cannot be known')
-    tokens = command_tokens(command, depth > 0)
+    tokens = command_tokens(command, depth > 0, locale_raises)
     if tokens is None:
         if re.search(r'(?<!<)<<(?!<)', command) and '\0' not in command:
             raise ScanIncomplete('command has a here-document whose text the shell reads and the scan cannot (a quote that is not closed in it)')   # (the text of a here-document may hold a quote that the shell takes as text)
@@ -1621,7 +1621,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     raise ScanIncomplete('quoted commands nested too deeply to scan', cwd=named)
                 here_names = {w.partition('=')[0] for w in words if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL)}   # the quoted command gets what is set for the whole command and what stands in front of it in its own simple command (`env A=x sh -c '...'`)
                 try:
-                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines) if t not in found]
+                    found += [t for t in command_programs(word, exclude, depth + 1, named, {n: v for n, v in assigned.items() if (n in settled_at[k][index] or n in here_names) and not (n == 'PATH' and clear_at >= 0)}, here, defines, locale_raises) if t not in found]
                 except ScanIncomplete as e:
                     if type(e) is ScanIncomplete and not e.cwd:
                         e.cwd = list(named)
@@ -1656,7 +1656,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
                     # an operand of a program with a known path (`/usr/bin/python audit.py`) is a file in the directory that a cd of the command names: the literal recovery looks it up there
-                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece), cwd=named if prog is not None and index > prog and os.path.isabs(words[prog]) else ())
+                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece), cwd=named if prog is not None and index > prog else ())
                 if cwd_hits and any(c in piece for c in '*?['):   # a glob that `source` or `.` runs is expanded in the working directory of the shell before the PATH is searched: a file of the guard that it matches there is refused as a bare glob is
                     raise UnknownProgram('command sources a glob that the shell expands in its working directory, and a file of the guard that it matches may be there', search_dirs, cwd_hits, name=bare_name(piece))
                 for path in word_files(piece, directories, named):
@@ -1908,12 +1908,16 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             if not path or is_operator(path):
                 continue
             drive_relative = DRIVE_RELATIVE.fullmatch(path) if os.name == 'nt' else None
+            rooted = os.name == 'nt' and not os.path.splitdrive(path)[0] and path[:1] in ('/', '\\')
             if drive_relative:
                 drive = drive_relative.group(1).lower() + ':'
                 directories = [d for d in cwd_dirs if os.path.splitdrive(d)[0].lower().endswith(drive)]
                 relative = drive_relative.group(2)
+            elif rooted:
+                directories = cwd_dirs
+                relative = path
             else:
-                if os.path.isabs(path) or path[:1] in ('/', '\\') or path.startswith('-') or ':' in path or not os.path.dirname(path):
+                if os.path.isabs(path) or path.startswith('-') or ':' in path or not os.path.dirname(path):
                     continue
                 directories = cwd_dirs
                 relative = path
@@ -2010,7 +2014,7 @@ def registered_runtime_files():
                     recorded_handlers.add(id(handler))
                     found += [('registered hook', t) for t in hooks] + [('registered interpreter', t) for t in interpreters] + [(ENTRY_LOG, t) for t in logs if os.path.isabs(t)]
             except LocaleQuote as e:
-                decoded = e.decoded or handler['command']
+                decoded = GETTEXT_QUOTE.sub('"', decode_ansi_c(handler['command'], locale_raises=False))
                 found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
                 hooks, interpreters, logs = ([], [], [])
                 if marked:
@@ -2020,7 +2024,20 @@ def registered_runtime_files():
                         pass
                 if os.name == 'nt':
                     entry_exclude = generated_set | set(hooks) | set(interpreters) | set(logs) | {'--log'}
-                    found += [(ENTRY_FILE, path) for _role, path in windows_literal_entries(decoded, env, set(), exclude=entry_exclude)]
+                    try:
+                        words = command_programs(decoded, list(generated) + [t for t in logs if os.path.isabs(t)], values=env, locale_raises=False)
+                    except ShadowedGuardFile as err:
+                        words = []
+                        found += [(UNSCANNED, f'{err}: {handler["command"][:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([err.path, *absent_in(err.search)])]
+                    except UnknownProgram as err:
+                        words = [path for _role, path in windows_literal_entries(decoded, env, set(), err.search, err.cwd, entry_exclude)]
+                    except ScanIncomplete as err:
+                        expand_globs = 'too many files to scan' not in str(err) and not any(m in handler['command'] for m in GLOB_MODES) and not any(s in handler['command'] for s in EXTGLOB_STARTS)
+                        expand_operators = 'trimming expression' not in str(err)
+                        words = [path for _role, path in windows_literal_entries(decoded, env, set(), cwd=err.cwd, exclude=entry_exclude, expand_globs=expand_globs, expand_operators=expand_operators)]
+                    except Exception:
+                        words = [path for _role, path in windows_literal_entries(decoded, env, set(), exclude=entry_exclude)]
+                    found += [(ENTRY_FILE, path) for path in words]
                 if marked and id(handler) not in recorded_handlers:
                     recorded_handlers.add(id(handler))
                     found += [('registered hook', t) for t in hooks] + [('registered interpreter', t) for t in interpreters] + [(ENTRY_LOG, t) for t in logs if os.path.isabs(t)]
@@ -2045,7 +2062,7 @@ def registered_runtime_files():
                     # nested `bash -c` holding one does not hide the words of the command around it, and the scan computes the cwd of a cd
                     # before a relative operand (e.decoded is the inner command only, when the quote is nested).
                     scan_text = GETTEXT_QUOTE.sub('"', decoded)
-                    found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env)]
+                    found += [(OTHER_PROGRAM, t) for t in command_programs(scan_text, values=env, locale_raises=False)]
             except ShadowedGuardFile as e:
                 found += [(UNSCANNED, f'{e}: {command[:60]}')] + [(SHADOWED, path) for path in dict.fromkeys([e.path, *absent_in(e.search)])]
             except UnknownProgram as e:
