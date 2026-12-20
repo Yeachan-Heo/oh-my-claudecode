@@ -149,11 +149,13 @@ Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667
 The exact canonical shipped script runs in the trusted Worker path; untrusted paths, event mismatches, and extra arguments retain the isolated child-process fallback.
 With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
 
+The agent-spawn preflight context gate (`evaluateAgentHeavyPreflight` in `scripts/lib/pre-tool-enforcer-preflight.mjs`) was removed. `Agent` calls were never blocked by it, and a `Task` call is no longer blocked from the transcript context percentage. `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` is retired and has no effect; a SessionStart with it set prints a notice. To guard context near the end of a session, set `OMC_CONTEXT_GUARD_THRESHOLD` for `context-guard-stop.mjs` (see [Stop](#stop)).
+
 ### Denial counter
 
 The variables for this section are in the [Jev environment variables](JEV.md#environment-variables) table of `docs/JEV.md`.
 
-Opt-in with `OMC_JEV_DENIAL_COUNTER=1`. Every refusal of `pre-tool-enforcer.mjs` (agent pool, agent type, plan write guard, shell checks, session handoff, `/goal` guard, skill-vs-agent, model routing, force delegation, read budget, agent-heavy preflight) passes through one counter. A model that repeats the same refused call gets an escalation instead of a bare refusal. The module is `scripts/lib/jev-denial-counter.mjs`. With the switch unset the refusal text is unchanged and no counter file is written.
+Opt-in with `OMC_JEV_DENIAL_COUNTER=1`. Every refusal of `pre-tool-enforcer.mjs` (agent pool, agent type, plan write guard, shell checks, session handoff, `/goal` guard, skill-vs-agent, model routing, force delegation, read budget) passes through one counter. A model that repeats the same refused call gets an escalation instead of a bare refusal. The module is `scripts/lib/jev-denial-counter.mjs`. With the switch unset the refusal text is unchanged and no counter file is written.
 
 - **Key.** The guard name and the normalized reason. UUIDs, timestamps, times of day, epoch milliseconds, temp paths and long hex values are replaced by placeholders, so one loop shares one key.
 - **Window.** `OMC_JEV_DENIAL_WINDOW_S` seconds (default 120). The windowed count of a key resets only after the window.
@@ -397,6 +399,11 @@ The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWar
 To disable only this guard, set `OMC_SKIP_HOOKS=context-guard-stop` or append `context-guard-stop` to your existing comma-separated `OMC_SKIP_HOOKS` list.
 
 `persistent-mode` injects a reinforcement message like "The boulder never stops" when an active execution mode is running, prompting continued work. A fresh unconfirmed ultragoal is exempt while Claude `/goal` confirmation is pending; confirmed runs remain fail-closed.
+
+Two more places read the context percentage. Both are silent when they find no value:
+
+- **Stop valve in `persistent-mode`.** Before any mode can block a stop, the hook reads the last 4 KB of the transcript. When the last `"context_window"` and `"input_tokens"` numbers there give 95 % or more, the stop is let through. It reads only the transcript, not the hook payload or the HUD cache.
+- **Context guard without HUD memory.** `context-guard-stop` (blocks the stop at 75 %, `OMC_CONTEXT_GUARD_THRESHOLD`, at most twice per session; lets it through at 95 %) and the context warning of `post-tool-verifier` take the percentage from the transcript, then from the hook payload's `context_window`, then from the HUD stdin cache (`hud-stdin-cache.json` in the session state, read through the plugin's built `dist/`). When none of the three has a value, the Stop guard counts 0 % and lets the stop through, and the warning is not shown. A session without HUD memory therefore gets no context warning from these hooks.
 
 #### Plan turn guard (`scripts/lib/plan-turn-guard.mjs`)
 

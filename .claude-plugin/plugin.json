@@ -17,6 +17,7 @@
   ],
   "skills": [
     "./skills/accounts/",
+    "./skills/actions-audit/",
     "./skills/agent-doc-discipline/",
     "./skills/agent-quality/",
     "./skills/agent-topology/",
