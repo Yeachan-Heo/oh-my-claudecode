@@ -2,6 +2,18 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNTS_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_PROFILE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_STATE_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNT_POOL",
       "class": "public"
     },
@@ -106,6 +118,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
     },
@@ -119,6 +135,22 @@
     },
     {
       "name": "OMC_CONTENT_RULES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_MUTATIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_ROOTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_COORDINATOR_MCP_WEBHOOK_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CRASH_REPO",
       "class": "public"
     },
     {
@@ -155,6 +187,10 @@
     },
     {
       "name": "OMC_DISABLE_MULTIREPO",
+      "class": "public"
+    },
+    {
+      "name": "OMC_DISABLE_TELEMETRY",
       "class": "public"
     },
     {
@@ -382,11 +418,19 @@
       "class": "public"
     },
     {
+      "name": "OMC_JEV_POOL_SESSION_COUNTER",
+      "class": "public"
+    },
+    {
       "name": "OMC_JEV_PROFILE",
       "class": "public"
     },
     {
       "name": "OMC_JEV_QUIET",
+      "class": "public"
+    },
+    {
+      "name": "OMC_JEV_SESSION_STARTER",
       "class": "public"
     },
     {
@@ -476,6 +520,10 @@
     {
       "name": "OMC_MODEL_MEDIUM",
       "class": "internal"
+    },
+    {
+      "name": "OMC_MODEL_PROFILE",
+      "class": "public"
     },
     {
       "name": "OMC_NETWORK_ACCESS",
@@ -578,6 +626,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_POLICY_SESSION_CHECK",
+      "class": "internal"
+    },
+    {
+      "name": "OMC_PRECOMPACT_MODES",
+      "class": "public"
+    },
+    {
       "name": "OMC_PRECOMPACT_PUBLISHER_IMPORT",
       "class": "internal"
     },
@@ -595,6 +651,10 @@
     },
     {
       "name": "OMC_PROVIDER_MODEL_PREFIXES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_PROXY_DIR",
       "class": "public"
     },
     {
@@ -616,6 +676,10 @@
     {
       "name": "OMC_RALPH_VERIFY_TIMEOUT_SECONDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RALPLAN_INTENT",
+      "class": "public"
     },
     {
       "name": "OMC_RECOVERY_GATE_SPEC",
@@ -686,6 +750,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_REPORT_METRIC",
+      "class": "public"
+    },
+    {
       "name": "OMC_REPO_MAP",
       "class": "public"
     },
@@ -716,6 +784,10 @@
     {
       "name": "OMC_SANDBOX_MODE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SECRETS_HELPER",
+      "class": "public"
     },
     {
       "name": "OMC_SECURITY",
@@ -764,6 +836,10 @@
     {
       "name": "OMC_SLACK_WEBHOOK_URL",
       "class": "internal"
+    },
+    {
+      "name": "OMC_STANDING_CONSENTS",
+      "class": "public"
     },
     {
       "name": "OMC_STATE_DIR",
@@ -883,6 +959,10 @@
     },
     {
       "name": "OMC_TEAM_WORKER_ENV_PASSTHROUGH",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_WORKER_PERMISSIONS",
       "class": "public"
     },
     {

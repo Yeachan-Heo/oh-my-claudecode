@@ -48,7 +48,7 @@ const DEFAULTS: SecurityConfig = {
   disableExternalLLM: false,
 };
 
-const TIGHTENING_FLAGS = [
+export const TIGHTENING_FLAGS = [
   "restrictToolPaths",
   "pythonSandbox",
   "disableProjectSkills",

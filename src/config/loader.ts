@@ -8,7 +8,7 @@
  */
 
 import { readFileSync, existsSync } from "fs";
-import { join, dirname } from "path";
+import { isAbsolute, join, dirname } from "path";
 import type {
   AutopilotWorkflowProfileV1,
   PluginConfig,
@@ -16,10 +16,13 @@ import type {
   DelegationProvider,
   TeamRoleAssignmentSpec,
   ModelType,
+  TeamRoleProvider,
 } from "../shared/types.js";
 import {
   CANONICAL_TEAM_ROLES,
+  CLI_HOME_VARIABLE_BY_PROVIDER,
   KNOWN_AGENT_NAMES,
+  TEAM_CLI_ACCOUNT_ID,
 } from "../shared/types.js";
 import { getConfigDir } from "../utils/paths.js";
 import { parseJsonc } from "../utils/jsonc.js";
@@ -30,6 +33,11 @@ import {
 } from "./models.js";
 import { normalizeDelegationRole } from "../features/delegation-routing/types.js";
 import { isDeprecatedMcpProvider } from "../features/delegation-routing/index.js";
+import {
+  listModelProfileNames,
+  pickModelProfileOverlay,
+  selectModelProfileName,
+} from "./model-profiles.js";
 
 /**
  * Default configuration.
@@ -524,11 +532,53 @@ const REASONING_EFFORT_BY_PROVIDER: Record<string, Set<string>> = {
   grok: new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
 };
 
+const TEAM_ACCOUNT_FIELDS = new Set(["id", "type", "key"]);
+
+/** Validates `team.accounts` (CLI accounts) and returns their ids. */
+function validateTeamAccounts(accounts: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (accounts === undefined) return ids;
+  if (!Array.isArray(accounts)) {
+    throw new Error(`[OMC] team.accounts: must be an array, got ${typeof accounts}`);
+  }
+  accounts.forEach((entry: unknown, index: number) => {
+    const at = `team.accounts.${index}`;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(`[OMC] ${at}: must be an object`);
+    }
+    const account = entry as Record<string, unknown>;
+    for (const key of Object.keys(account)) {
+      if (!TEAM_ACCOUNT_FIELDS.has(key)) {
+        throw new Error(`[OMC] ${at}.${key}: field is not allowed (allowed: id, type, key)`);
+      }
+    }
+    if (typeof account.id !== "string" || !TEAM_CLI_ACCOUNT_ID.test(account.id)) {
+      throw new Error(`[OMC] ${at}.id: must be an id of 1 to 64 letters, digits, _ or -`);
+    }
+    if (ids.has(account.id)) {
+      throw new Error(`[OMC] ${at}.id: duplicate account "${account.id}"`);
+    }
+    ids.add(account.id);
+    if (account.type !== "cli") {
+      throw new Error(`[OMC] ${at}.type: must be "cli"`);
+    }
+    const key = account.key as Record<string, unknown> | undefined;
+    if (!key || typeof key !== "object" || Array.isArray(key) || Object.keys(key).length !== 1 || !("dir" in key)) {
+      throw new Error(`[OMC] ${at}.key: must be an object with exactly the field dir`);
+    }
+    if (typeof key.dir !== "string" || !isAbsolute(key.dir)) {
+      throw new Error(`[OMC] ${at}.key.dir: must be an absolute path`);
+    }
+  });
+  return ids;
+}
+
 export function validateTeamConfig(config: PluginConfig): void {
   const team = (config as Record<string, unknown>).team as
     | Record<string, unknown>
     | undefined;
   if (!team || typeof team !== "object") return;
+  const accountIds = validateTeamAccounts(team.accounts);
 
   const ops = team.ops as Record<string, unknown> | undefined;
   if (ops && typeof ops === "object") {
@@ -609,6 +659,19 @@ export function validateTeamConfig(config: PluginConfig): void {
       throw new Error(
         `[OMC] team.roleRouting.${rawRoleKey}.model: must be a tier name (HIGH|MEDIUM|LOW) or a non-empty model ID string`,
       );
+    }
+
+    if (spec.account !== undefined) {
+      if (CLI_HOME_VARIABLE_BY_PROVIDER[provider as TeamRoleProvider] === undefined) {
+        throw new Error(
+          `[OMC] team.roleRouting.${rawRoleKey}.account: provider "${provider}" has no CLI home variable. Allowed providers: ${Object.keys(CLI_HOME_VARIABLE_BY_PROVIDER).join(", ")}`,
+        );
+      }
+      if (typeof spec.account !== "string" || !accountIds.has(spec.account)) {
+        throw new Error(
+          `[OMC] team.roleRouting.${rawRoleKey}.account: unknown account "${String(spec.account)}". Define it in team.accounts`,
+        );
+      }
     }
 
     if (spec.agent !== undefined) {
@@ -838,6 +901,40 @@ function parseTeamRoleOverridesFromEnv(): Record<string, TeamRoleAssignmentSpec>
   }
 }
 
+/**
+ * Layer the selected named model profile over the merged files config.
+ * Runs before env overrides, so OMC_TEAM_ROLE_OVERRIDES still wins.
+ */
+function applyModelProfile(config: PluginConfig, envName: string | undefined): PluginConfig {
+  if (config.activeModelProfile !== undefined && typeof config.activeModelProfile !== "string") {
+    throw new Error("activeModelProfile must be a profile name (string)");
+  }
+  const name = selectModelProfileName(config, envName);
+  if (!name) return config;
+
+  const profile = config.modelProfiles?.[name];
+  if (!profile) {
+    const known = listModelProfileNames(config).join(", ") || "none defined";
+    if (envName?.trim()) {
+      console.warn(`[OMC] OMC_MODEL_PROFILE: unknown profile "${name}" (defined: ${known}); continuing without a profile.`);
+      return config;
+    }
+    throw new Error(`activeModelProfile "${name}" is not defined in modelProfiles (defined: ${known})`);
+  }
+  return deepMerge(config, pickModelProfileOverlay(profile));
+}
+
+/**
+ * `team.accounts` names credential directories that become a worker's CODEX_HOME. The project file is part of the
+ * repository, so only the user config may define accounts.
+ */
+function rejectProjectTeamAccounts(projectConfig: PluginConfig): void {
+  const team = (projectConfig as Record<string, unknown>).team;
+  if (team && typeof team === "object" && (team as Record<string, unknown>).accounts !== undefined) {
+    throw new Error("[OMC] project team.accounts: not allowed in .claude/omc.jsonc; define CLI accounts in the user config");
+  }
+}
+
 export function loadConfig(workingDirectory?: string): PluginConfig {
   const paths = getConfigPaths(workingDirectory);
 
@@ -855,12 +952,16 @@ export function loadConfig(workingDirectory?: string): PluginConfig {
   const projectConfig = loadJsoncFile(paths.project);
   if (projectConfig) {
     validateAutopilotWorkflows(projectConfig, "project");
+    rejectProjectTeamAccounts(projectConfig);
     config = deepMerge(config, projectConfig);
   }
 
   // Workflow profiles are atomic definitions: project replaces a same-named user
   // profile instead of deep-merging its closed fields.
   config = composeAutopilotWorkflows(config, userConfig, projectConfig);
+
+  // Named model profile: layered over the files, under the environment overrides.
+  config = applyModelProfile(config, process.env.OMC_MODEL_PROFILE);
 
   // Merge environment variables (highest precedence); environment has no workflow
   // profile inputs and therefore cannot define or replace profiles.
