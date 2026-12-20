@@ -42,6 +42,7 @@ const TOUCHED_ENV = [
   'FAKE_GH_FAIL',
   'FAKE_GH_BODY_BYTES',
   'FAKE_GH_TOKEN',
+  'FAKE_GH_GHE_TOKEN',
   'FAKE_GH_AUTH_FAIL',
   'FAKE_GH_ISSUE_BODY',
   'FAKE_GH_ISSUE_DELAY_MS',
@@ -60,7 +61,10 @@ if (args[0] === 'auth' && args[1] === 'token') {
   if (args.includes('--no-refresh')) fail('gh: unknown flag: --no-refresh');
   if (args.length !== 4 || args[2] !== '--hostname') fail('gh: unexpected auth token arguments');
   if (process.env.FAKE_GH_AUTH_FAIL === '1') fail('gh: no active token');
-  process.stdout.write((process.env.FAKE_GH_TOKEN || 'keyring-token-one') + '\\n');
+  const token = args[3] === 'github.com'
+    ? (process.env.FAKE_GH_TOKEN || 'keyring-token-one')
+    : (process.env.FAKE_GH_GHE_TOKEN || 'ghe-keyring-one');
+  process.stdout.write(token + '\\n');
 } else if (args[0] === 'repo' && args[1] === 'view') {
   if (!fs.existsSync('repo.txt')) fail('gh: no default repository for this directory');
   const nameWithOwner = fs.readFileSync('repo.txt', 'utf8').trim();
@@ -144,6 +148,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       'FAKE_GH_FAIL',
       'FAKE_GH_BODY_BYTES',
       'FAKE_GH_TOKEN',
+      'FAKE_GH_GHE_TOKEN',
       'FAKE_GH_AUTH_FAIL',
       'FAKE_GH_ISSUE_BODY',
       'FAKE_GH_ISSUE_DELAY_MS',
@@ -298,6 +303,24 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     for (const file of cachedFiles()) {
       expect(readFileSync(join(cacheDir, file), 'utf8')).not.toContain('keyring');
     }
+  });
+
+  it('fingerprints the requested repository host token and ignores an unrelated GH_TOKEN', async () => {
+    process.env.GH_TOKEN = 'public-token-one';
+    process.env.FAKE_GH_GHE_TOKEN = 'ghe-keyring-one';
+    const enterpriseIssue = { kind: 'issue', number: 1, repo: 'ghe.example.com/a/b' } as const;
+    const first = await tool.handler(enterpriseIssue);
+    expect(firstLine(first)).toBe('Fetched live');
+    expect(callsOf('auth')[0]).toEqual(['auth', 'token', '--hostname', 'ghe.example.com']);
+    expect(firstLine(await tool.handler(enterpriseIssue))).toBe('Cached: 0s ago');
+
+    process.env.GH_TOKEN = 'public-token-two';
+    expect(firstLine(await tool.handler(enterpriseIssue))).toBe('Cached: 0s ago');
+
+    process.env.FAKE_GH_GHE_TOKEN = 'ghe-keyring-two';
+    const rotated = await tool.handler(enterpriseIssue);
+    expect(firstLine(rotated)).toBe('Fetched live');
+    expect(callsOf('issue')).toHaveLength(2);
   });
 
   it('disables the cache when the active token cannot be read', async () => {
@@ -491,6 +514,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(firstLine(first)).toBe('Fetched live');
     expect(calls()).toEqual([
       ['repo', 'view', '--json', 'nameWithOwner,url'],
+      ['auth', 'token', '--hostname', 'ghe.example.com'],
       ['pr', 'view', '2', '--repo', 'ghe.example.com/e/r', '--comments'],
       ['api', 'repos/e/r/pulls/2/comments', '--paginate', '--hostname', 'ghe.example.com'],
     ]);
@@ -502,7 +526,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     process.chdir(github);
     const second = await tool.handler(enterprisePr);
     expect(firstLine(second)).toBe('Fetched live');
-    expect(calls().slice(3)).toEqual([
+    expect(calls().slice(4)).toEqual([
       ['repo', 'view', '--json', 'nameWithOwner,url'],
       ['pr', 'view', '2', '--repo', 'github.com/e/r', '--comments'],
       ['api', 'repos/e/r/pulls/2/comments', '--paginate', '--hostname', 'github.com'],

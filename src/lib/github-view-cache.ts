@@ -47,7 +47,8 @@ const DEFAULT_SOFT_TTL_SEC = 300;
 const DEFAULT_HARD_TTL_SEC = 7 * 24 * 60 * 60;
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 const GH_TOKEN_TIMEOUT_MS = 5_000;
-const TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
+const PUBLIC_TOKEN_VARIABLES = ['GH_TOKEN', 'GITHUB_TOKEN'] as const;
+const ENTERPRISE_TOKEN_VARIABLES = ['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] as const;
 const VIEW_FILE = /^[0-9a-f]{64}\.json$/;
 
 let lastSweepAt: number | undefined;
@@ -95,8 +96,9 @@ function readHostsFile(): string | undefined {
 }
 
 /**
- * The token of the active gh account when no token environment variable is set. gh may keep the token in the system
- * keyring, so the hosts file alone does not identify the credential: a replaced token must change the fingerprint.
+ * The token of the active gh account when the target host has no token environment variable. gh may keep the token in
+ * the system keyring, so the hosts file alone does not identify the credential: a replaced token must change the
+ * fingerprint.
  */
 async function activeGhToken(host: string): Promise<string | undefined> {
   try {
@@ -111,22 +113,38 @@ async function activeGhToken(host: string): Promise<string | undefined> {
   }
 }
 
+/** The host of a `[HOST/]OWNER/REPO` repository, or gh's default host when none is given. */
+function targetHost(repo: string | undefined): string {
+  const parts = repo?.split('/') ?? [];
+  if (parts.length === 3 && parts[0]) return parts[0];
+  return process.env.GH_HOST || 'github.com';
+}
+
+/** gh treats github.com, its ghe.com subdomains and github.localhost as public hosts; all others are Enterprise. */
+function isPublicHost(host: string): boolean {
+  const lower = host.toLowerCase();
+  return lower === 'github.com' || lower === 'github.localhost' || lower === 'ghe.com' || lower.endsWith('.ghe.com');
+}
+
 /**
- * Fingerprint of the gh credentials in use, or undefined when there is none, and then nothing is stored. It hashes the
- * host, the token variables, the active token from gh when the token is not in the environment, and the gh hosts file,
- * so a stored view is handed out only to the same credentials. Without a token that can be included, reuse is disabled.
+ * Fingerprint of the gh credentials of the requested repository host, or undefined when there is none, and then
+ * nothing is stored. It hashes the target host, its effective token variable or active token from gh, and the gh hosts
+ * file, so a stored view is handed out only to the same credentials. Without a token that can be included, reuse is
+ * disabled.
  */
-export async function credentialAuthKey(): Promise<string | undefined> {
-  const host = process.env.GH_HOST || 'github.com';
+export async function credentialAuthKey(repo?: string): Promise<string | undefined> {
+  const host = targetHost(repo);
   const parts = [`host:${host}`];
   let found = false;
   let hasTokenVariable = false;
-  for (const name of TOKEN_VARIABLES) {
+  const variables = isPublicHost(host) ? PUBLIC_TOKEN_VARIABLES : ENTERPRISE_TOKEN_VARIABLES;
+  for (const name of variables) {
     const value = process.env[name];
     if (value) {
       found = true;
       hasTokenVariable = true;
       parts.push(`${name}=${value}`);
+      break;
     }
   }
   const hosts = readHostsFile();
@@ -256,7 +274,7 @@ export function formatFreshnessNote(status: ViewStatus, fetchedAt: number, now: 
  * from memory when `refresh` is set. A failed fetch rejects, and nothing is stored.
  */
 export async function getGithubView(request: ViewRequest): Promise<ViewResult> {
-  const authKey = await credentialAuthKey();
+  const authKey = await credentialAuthKey(request.repo);
   if (authKey === undefined) {
     return { text: await request.fetchView(), status: 'disabled', fetchedAt: Date.now() };
   }
