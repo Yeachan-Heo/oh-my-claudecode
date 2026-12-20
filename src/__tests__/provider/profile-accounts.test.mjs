@@ -55,6 +55,21 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     expect(profile.accountsOf(loaded)[1]).toMatchObject({ type: 'oauth-token', key: { file: b } });
   });
 
+  it('accountPool.transport takes gateway (default) or process, and another value is a bad_field error that names the field', () => {
+    const dir = join(tmp.dir, 'transport');
+    const k = fakeKeyFile(join(dir, 'k'));
+    const { file, env } = writeAccounts(join(dir, 'cfg'), [account('a', { file: k }, { type: 'oauth-token' })]);
+    const doc = JSON.parse(readFileSync(file, 'utf8'));
+    doc.profiles.acme.accountPool = { enabled: true, transport: 'process' };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    expect(profile.loadProfile(env).profile.accountPool.transport).toBe('process');
+    doc.profiles.acme.accountPool = { enabled: true, transport: 'tunnel' };
+    writeFileSync(file, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+    const result = codeOf(() => profile.loadProfile(env));
+    expect(result).toMatchObject({ code: 'bad_field', exit: 2 });
+    expect(result.message).toContain('accountPool.transport');
+  });
+
   it('a duplicate account id is a bad_field error with exit 2 that names the field', () => {
     const dir = join(tmp.dir, 'dup');
     const k = fakeKeyFile(join(dir, 'k'));
@@ -139,6 +154,7 @@ describe.skipIf(process.platform === 'win32')('provider profile accounts', () =>
     expect(profile.loadProfile(env).profile.accountPool).toEqual({
       enabled: false,
       transport: 'gateway',
+      ranking: 'balanced',
       quotaRetryAfterSeconds: 60,
       quotaBodyPatterns: [],
       throttleBenchAfter: 3,
