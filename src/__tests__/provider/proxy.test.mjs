@@ -837,7 +837,8 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     // The profile now names an unsendable header: start and status refuse it, but stop only needs the state directory.
     writeFileSync(file, doc({ extraHeaders: { 'x-team': 'ł' } }), { mode: 0o600 });
     expect((await run(['status', '--json', '--profile', 'acme'], { env })).code).toBe(2);
-    const stopped = await run(['stop', '--state-dir', join(dir, 'state')], { env });
+    // A profile starts its proxy in <stateDir>/proxy, so stop names that directory.
+    const stopped = await run(['stop', '--state-dir', join(dir, 'state', 'proxy')], { env });
     expect(stopped.code, stopped.err).toBe(0);
     expect(stopped.out).toContain(`stopped pid=${pid}`);
     expect(await waitFor(() => !processAlive(pid))).toBe(true);
