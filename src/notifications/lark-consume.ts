@@ -104,7 +104,12 @@ export function startLarkEventConsumer(options: {
       options.onError?.(new Error("lark-cli printed a line that is not JSON"));
       return;
     }
-    options.onEvent(event);
+    // A handler that throws must not end the reading: the error is reported and the next line is read
+    try {
+      options.onEvent(event);
+    } catch (error) {
+      options.onError?.(error);
+    }
   });
   child.on("error", (error) => options.onError?.(error));
   const closed = new Promise<number | null>((resolve) => {

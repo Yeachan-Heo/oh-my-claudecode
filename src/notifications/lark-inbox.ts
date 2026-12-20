@@ -131,6 +131,7 @@ export async function replyItem(options: {
   const { stateDir, route, messageId, domain, token, text } = options;
   const item = readItem(stateDir, route, messageId);
   if (item === null) throw new Error(`no inbox item ${messageId} on route ${route}`);
+  if (item.kind !== "message") throw new Error(`inbox item ${messageId} is a ${item.kind}; only message items get an IM reply`);
   if (item.state !== "processing") throw new Error(`inbox item ${messageId} is ${item.state}; reply needs processing`);
 
   const replyMessageId = await replyText({ domain, parentMessageId: messageId, text, token });
@@ -143,14 +144,16 @@ export async function replyItem(options: {
 export interface CatchUpResult {
   route: string;
   execute: boolean;
-  /** Messages on the page, oldest first */
+  /** Messages of the page that were kept: from authorized senders and not from the bot, oldest first */
   pageSize: number;
   /** Messages of the page that the inbox does not hold yet */
   newMessageIds: string[];
   /** Messages newly written by this call */
   captured: number;
-  /** Create time of the newest message of the page; the cursor moves here with `execute` */
+  /** Create time of the newest kept message; the route cursor file takes it with `execute`. Nothing reads that file yet: the command starts from --start. */
   cursorMs: number | null;
+  /** True when Lark reports more pages after this one; they are not read by this call */
+  hasMore: boolean;
 }
 
 function textOf(message: FeishuMessage): string {
@@ -175,21 +178,28 @@ export async function catchUpInbox(options: {
   domain: FeishuDomain;
   token: string;
   startTimeSec: number;
+  /** open_ids whose messages are kept, like the realtime path; other senders and app messages are skipped */
+  authorizedOpenIds: string[];
   execute: boolean;
 }): Promise<CatchUpResult> {
-  const { stateDir, route, chatId, domain, token, startTimeSec, execute } = options;
+  const { stateDir, route, chatId, domain, token, startTimeSec, authorizedOpenIds, execute } = options;
   const page = await listMessages({ domain, chatId, startTimeSec, token });
-  const events: CapturedLarkEvent[] = page.items.map((message) => ({
-    kind: "message",
-    messageId: message.message_id,
-    route,
-    chatId: message.chat_id || chatId,
-    senderId: message.sender?.id ?? "",
-    text: textOf(message),
-    createTimeMs: Number(message.create_time),
-  }));
+  const events: CapturedLarkEvent[] = page.items
+    .filter((message) => message.sender?.sender_type !== "app" && authorizedOpenIds.includes(message.sender?.id ?? ""))
+    .map((message) => ({
+      kind: "message",
+      messageId: message.message_id,
+      route,
+      chatId: message.chat_id || chatId,
+      senderId: message.sender?.id ?? "",
+      text: textOf(message),
+      createTimeMs: Number(message.create_time),
+    }));
   const fresh = events.filter((event) => readItem(stateDir, route, event.messageId) === null);
-  const newest = events.reduce<number | null>((max, event) => (max === null || event.createTimeMs > max ? event.createTimeMs : max), null);
+  const newest = events.reduce<number | null>(
+    (max, event) => (Number.isFinite(event.createTimeMs) && (max === null || event.createTimeMs > max) ? event.createTimeMs : max),
+    null,
+  );
   const result: CatchUpResult = {
     route,
     execute,
@@ -197,6 +207,7 @@ export async function catchUpInbox(options: {
     newMessageIds: fresh.map((event) => event.messageId),
     captured: 0,
     cursorMs: newest,
+    hasMore: page.hasMore,
   };
   if (!execute) return result;
 

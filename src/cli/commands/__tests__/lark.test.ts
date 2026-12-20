@@ -9,7 +9,7 @@ vi.mock("../../../team/state/tasks.js", async (importOriginal) => ({
 }));
 vi.mock("../../../notifications/lark-kanban.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../notifications/lark-kanban.js")>()),
-  syncKanban: vi.fn(async () => ({ created: 1, updated: 0, unchanged: 0 })),
+  syncKanban: vi.fn(async () => ({ created: 1, updated: 0, unchanged: 0, failed: 0 })),
 }));
 
 const SAVED_ENV = { ...process.env };

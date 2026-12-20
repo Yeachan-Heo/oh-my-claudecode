@@ -16,7 +16,7 @@ import { appendFileSync, mkdirSync, readFileSync, statSync } from "fs";
 import { dirname, join } from "path";
 import { lockPathFor, withFileLockSync } from "../../lib/file-lock.js";
 import { getOmcRoot } from "../../lib/worktree-paths.js";
-import { notificationApp, resolveLarkProfiles, type LarkAppCredentials } from "../../notifications/lark-profiles.js";
+import { larkProviderEnabled, notificationApp, resolveLarkProfiles, type LarkAppCredentials } from "../../notifications/lark-profiles.js";
 import {
   FeishuApiError,
   getTenantToken,
@@ -482,7 +482,8 @@ export function feishuSenderFromEnv(env: NodeJS.ProcessEnv): ReviewNotifyEnv["fe
   const assistant = assistantId && assistantSecret ? { appId: assistantId, appSecret: assistantSecret } : undefined;
   let sender: LarkAppCredentials | undefined;
   try {
-    sender = notificationApp(resolveLarkProfiles(env, assistant));
+    // The steward app belongs to the Lark provider: with the switch off the assistant app alone is read, as before
+    sender = notificationApp(larkProviderEnabled(env) ? resolveLarkProfiles(env, assistant) : { assistant });
   } catch (error) {
     throw new ReviewNotifyError(error instanceof Error ? error.message : String(error));
   }

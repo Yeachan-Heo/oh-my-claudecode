@@ -21,6 +21,8 @@ export interface KanbanSyncResult {
   created: number;
   updated: number;
   unchanged: number;
+  /** Tasks whose record could not be written; the next sync tries them again */
+  failed: number;
 }
 
 interface KanbanEntry {
@@ -71,24 +73,29 @@ export async function syncKanban(options: {
   const { stateDir, domain, token, appToken, tableId, tasks } = options;
   const path = statePath(stateDir, tableId);
   const state = readState(path);
-  const result: KanbanSyncResult = { created: 0, updated: 0, unchanged: 0 };
+  const result: KanbanSyncResult = { created: 0, updated: 0, unchanged: 0, failed: 0 };
 
   for (const task of tasks) {
-    const fields = kanbanFields(task);
-    const hash = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
-    const entry = state[task.id];
-    if (entry === undefined) {
-      const recordId = await createBaseRecord({ domain, token, appToken, tableId, fields });
-      state[task.id] = { recordId, hash };
-      writeState(path, state);
-      result.created++;
-    } else if (entry.hash !== hash) {
-      await updateBaseRecord({ domain, token, appToken, tableId, recordId: entry.recordId, fields });
-      state[task.id] = { recordId: entry.recordId, hash };
-      writeState(path, state);
-      result.updated++;
-    } else {
-      result.unchanged++;
+    try {
+      const fields = kanbanFields(task);
+      const hash = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+      const entry = state[task.id];
+      if (entry === undefined) {
+        const recordId = await createBaseRecord({ domain, token, appToken, tableId, fields });
+        state[task.id] = { recordId, hash };
+        writeState(path, state);
+        result.created++;
+      } else if (entry.hash !== hash) {
+        await updateBaseRecord({ domain, token, appToken, tableId, recordId: entry.recordId, fields });
+        state[task.id] = { recordId: entry.recordId, hash };
+        writeState(path, state);
+        result.updated++;
+      } else {
+        result.unchanged++;
+      }
+    } catch {
+      // One failing record must not stop the tasks after it; the count shows it and the next sync tries it again
+      result.failed++;
     }
   }
   return result;

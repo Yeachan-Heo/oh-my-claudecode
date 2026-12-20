@@ -192,13 +192,19 @@ export function handleCardAction(
     decided: decision,
     eventIds: [...card.eventIds, eventId].slice(-EVENT_ID_LIMIT),
   });
-  options.decide(card.approvalRef, decision);
+  try {
+    options.decide(card.approvalRef, decision);
+  } catch (error) {
+    // The gate was not decided: the card opens again, so a click with another event id can decide it
+    writeCard(options.stateDir, { ...card, eventIds: [...card.eventIds, eventId].slice(-EVENT_ID_LIMIT) });
+    throw error;
+  }
   return { status: "decided", decision, messageId };
 }
 
 /**
- * Replaces the approval card by the result card and reads the result back. True only when the readback finds the
- * same message.
+ * Replaces the approval card by the result card and reads the message back. True only when the readback finds the
+ * same message id; the content of the readback is not compared.
  */
 export async function patchResultCard(options: {
   domain: FeishuDomain;

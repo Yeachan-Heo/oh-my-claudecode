@@ -75,7 +75,6 @@ import {
   type LarkConsumerHandle,
 } from "./lark-consume.js";
 import { handleCardAction, patchResultCard, type ApprovalDecision } from "./lark-cards.js";
-import { getOmcRoot } from "../lib/worktree-paths.js";
 import { writeApprovalDecision } from "../graph/runtime/remote-approval.js";
 
 import type { ReplyConfig, XReplyConfig } from "./types.js";
@@ -635,7 +634,8 @@ export async function deliverRoutedMessages(
       if (success) {
         state.messagesInjected++;
         if (route.platform === "feishu" && route.appId !== undefined) {
-          await markLarkProcessing(config, route.appId, route.chat, batch.messages);
+          // Not awaited: the reaction request must not hold up the other routes of this poll tick
+          void markLarkProcessing(config, route.appId, route.chat, batch.messages);
         }
         setImmediate(() => nameSessionPane(paneId, batch.text));
       } else {
@@ -1676,7 +1676,8 @@ async function fetchFeishuMessages(
  */
 function recordRealtimeCursor(state: ReplyListenerState, msg: FeishuMessage): void {
   const createMs = Number(msg.create_time);
-  if (!Number.isFinite(createMs)) return;
+  // Number('') and Number('0') are finite: a create time of zero would start the polling at the beginning of the chat
+  if (!Number.isFinite(createMs) || createMs <= 0) return;
   const cursor = state.feishuLastCreateTimeMs;
   const seenIds = state.feishuLastMessageIds ?? [];
   if (cursor == null || createMs > cursor) {
@@ -1692,9 +1693,11 @@ function recordRealtimeCursor(state: ReplyListenerState, msg: FeishuMessage): vo
 
 /** The realtime consumer of the assistant app, while it runs pollFeishu does not poll */
 let larkRealtime: LarkConsumerHandle | null = null;
+/** The consumer of the approval card clicks, stopped with the message consumer */
+let larkCardConsumer: LarkConsumerHandle | null = null;
 
-/** Handlers of realtime Lark events that run at the same time, and the events that may wait */
-const LARK_CONSUME_CONCURRENCY = 4;
+/** Handlers of realtime Lark events that run at the same time, and the events that may wait. One handler at a time keeps the order of the chat. */
+const LARK_CONSUME_CONCURRENCY = 1;
 const LARK_CONSUME_CAPACITY = 64;
 
 /**
@@ -1740,7 +1743,7 @@ export function startLarkRealtime(config: ReplyListenerDaemonConfig, state: Repl
   });
 
   // Approval cards: a click is a card.action.trigger event of its own consumer
-  startLarkEventConsumer({
+  const cardConsumer = startLarkEventConsumer({
     command: process.env.OMC_LARK_CLI?.trim() || "lark-cli",
     args: ["event", "consume", "card.action.trigger"],
     onEvent: (event) => {
@@ -1759,6 +1762,19 @@ export function startLarkRealtime(config: ReplyListenerDaemonConfig, state: Repl
     },
     onError: (error) => log(`WARN: lark-cli card consumer: ${redactTokens(error instanceof Error ? error.message : String(error))}`),
   });
+  larkCardConsumer = cardConsumer;
+  void cardConsumer.closed.then((code) => {
+    larkCardConsumer = null;
+    log(`lark-cli card consumer exited with code ${code}`);
+  });
+}
+
+/** Stops the realtime consumers of the assistant app; the daemon calls it on shutdown. */
+export function stopLarkRealtime(): void {
+  larkRealtime?.stop();
+  larkRealtime = null;
+  larkCardConsumer?.stop();
+  larkCardConsumer = null;
 }
 
 /** Replaces the decided approval card by its result card; the readback is logged, not retried. */
@@ -1818,9 +1834,28 @@ async function routeFeishuMessage(
   if (!msg.parent_id || !resolveRoute(message, candidates, (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)) {
     return routeLark(message, msg, config);
   }
-  const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
-  const parent = await readFeishuMessage({ domain: target.domain, messageId: msg.parent_id, token });
-  return routeLark({ ...message, replyToBot: parent?.senderId === target.appId }, msg, config);
+  const replyToBot = await isReplyToBot(target, msg.parent_id).catch((error: unknown) => {
+    log(`WARN: Lark parent read failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
+    return false;
+  });
+  return routeLark({ ...message, replyToBot }, msg, config);
+}
+
+/** Whether the parent message was sent by the bot. A rejected token is refreshed and the read is repeated once. */
+async function isReplyToBot(target: FeishuTarget, parentId: string): Promise<boolean> {
+  const readParent = async () => {
+    const token = await getTenantToken({ fetch, appId: target.appId, appSecret: target.appSecret, domain: target.domain, now: Date.now() });
+    return readFeishuMessage({ domain: target.domain, messageId: parentId, token });
+  };
+  let parent: Awaited<ReturnType<typeof readParent>>;
+  try {
+    parent = await readParent();
+  } catch (error) {
+    if (!(error instanceof FeishuApiError) || !error.invalidToken) throw error;
+    invalidateTenantToken(target.appId, target.domain);
+    parent = await readParent();
+  }
+  return parent?.senderId === target.appId;
 }
 
 /**
@@ -1830,7 +1865,7 @@ async function routeFeishuMessage(
 function routeLark(message: InboundMessage, msg: FeishuMessage, config: ReplyListenerDaemonConfig): boolean {
   if (!resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId)) return false;
   if (larkProviderEnabled(process.env) && message.appId !== undefined) {
-    captureItem(getOmcRoot(), {
+    captureItem(getGlobalOmcStateRoot(), {
       kind: "message",
       messageId: msg.message_id,
       route: larkRouteName(message.appId, message.chat),
@@ -1850,7 +1885,7 @@ async function markLarkProcessing(config: ReplyListenerDaemonConfig, appId: stri
   try {
     const token = await getTenantToken({ fetch, appId: config.feishuAppId, appSecret: config.feishuAppSecret, domain, now: Date.now() });
     for (const message of messages) {
-      markProcessing(getOmcRoot(), larkRouteName(appId, chat), message.messageId);
+      markProcessing(getGlobalOmcStateRoot(), larkRouteName(appId, chat), message.messageId);
       await reactProcessing({ domain, messageId: message.messageId, token }).catch((error) => {
         log(`WARN: Lark reaction failed: ${redactTokens(error instanceof Error ? error.message : String(error))}`);
       });
@@ -2137,6 +2172,7 @@ async function pollLoop(): Promise<void> {
       slackSocket.stop();
       slackSocket = null;
     }
+    stopLarkRealtime();
     writeDaemonState(state);
     removePidFile();
     process.exit(0);

@@ -3,7 +3,7 @@
  * captured; the credentials are the assistant app of OMC_FEISHU_APP_ID and OMC_FEISHU_APP_SECRET.
  */
 
-import { getOmcRoot } from "../../lib/worktree-paths.js";
+import { getGlobalOmcStateRoot } from "../../utils/paths.js";
 import { getTenantToken, type FeishuDomain } from "../../notifications/feishu.js";
 import { replyDocCommentVerified, syncDocComments } from "../../notifications/lark-doc-comments.js";
 import { syncKanban } from "../../notifications/lark-kanban.js";
@@ -36,7 +36,8 @@ function larkRuntime(): LarkRuntime {
   const app = resolveLarkProfiles(process.env, assistant).assistant;
   if (!app) throw new LarkCliError("OMC_FEISHU_APP_ID and OMC_FEISHU_APP_SECRET are required");
   return {
-    stateDir: getOmcRoot(),
+    // The daemon writes the inbox under the global state root too, whatever the directory it was started in
+    stateDir: getGlobalOmcStateRoot(),
     appId: app.appId,
     appSecret: app.appSecret,
     domain: process.env.OMC_FEISHU_DOMAIN?.trim() === "lark" ? "lark" : "feishu",
@@ -119,6 +120,7 @@ export async function larkInboxCatchUpCommand(options: { route: string; chat: st
       domain: runtime.domain,
       token: await tokenOf(runtime),
       startTimeSec: Math.floor(startMs / 1000),
+      authorizedOpenIds: authorizedOpenIds(),
       execute: options.execute === true,
     });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
