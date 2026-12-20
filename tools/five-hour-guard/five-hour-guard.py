@@ -1943,10 +1943,11 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             resolved = grown
         return resolved
 
-    def is_output_candidate(token):
-        text = token.strip('\'"')
+    def output_candidate_rank(token):
+        """0 for a definite configured-output path/identity/glob match, 1 for a basename-only guess, 2 otherwise."""
+        text = token
         if not text:
-            return False
+            return 2
         resolved_candidates = []
         for resolved in token_literal_candidates(text):
             if '{' in resolved:
@@ -1962,40 +1963,65 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             if os.path.dirname(resolved):
                 for directory in cwd_dirs:
                     candidates.append(os.path.join(directory, resolved))
+        basename_match = False
         for candidate in candidates:
-            if '/' in candidate or '\\' in candidate:
-                for path in output_paths:
-                    try:
-                        if same_file(candidate, path):
-                            return True
-                    except (OSError, ValueError):
-                        pass
             for path in output_paths:
                 try:
                     normalized = os.path.normcase(os.path.normpath(msys_drive(candidate)))
                     normalized_path = os.path.normcase(os.path.normpath(path))
-                    if candidate == path or text == os.path.basename(path) or normalized == normalized_path:
-                        return True
-                    if os.path.basename(normalized) == os.path.basename(normalized_path):
-                        return True
+                    if candidate == path or normalized == normalized_path:
+                        return 0
                     if any(c in normalized for c in '*?[') and fnmatch.fnmatchcase(normalized_path, normalized):
-                        return True
+                        return 0
+                    if os.path.basename(normalized) == os.path.basename(normalized_path) or text == os.path.basename(path):
+                        basename_match = True
                 except (TypeError, ValueError):
                     pass
-        return False
+            if '/' in candidate or '\\' in candidate:
+                if any(c in candidate for c in '*?['):
+                    try:
+                        for expanded in itertools.islice(glob.iglob(candidate), MAX_COMMAND_PROGRAMS + 1):
+                            for probe in dict.fromkeys((expanded, expanded.replace('\\', '/'))):
+                                for path in output_paths:
+                                    try:
+                                        if same_file(probe, path):
+                                            return 0
+                                    except (OSError, ValueError):
+                                        pass
+                    except (OSError, ValueError):
+                        pass
+                else:
+                    for path in output_paths:
+                        try:
+                            if same_file(candidate, path):
+                                return 0
+                        except (OSError, ValueError):
+                            pass
+        return 1 if basename_match else 2
+
+    def is_output_candidate(token):
+        return output_candidate_rank(token) < 2
 
     def limited_indices(seq, limit):
-        """Indices of seq within limit, keeping configured output candidates before ordinary tokens."""
+        """Indices of seq within limit, keeping definite output candidates ahead of basename guesses and ordinary tokens."""
         if limit <= 0:
             return []
         if len(seq) <= limit:
             return list(range(len(seq)))
+        ranks = {}
+
+        def rank_of(i):
+            if i not in ranks:
+                ranks[i] = output_candidate_rank(seq[i])
+            return ranks[i]
+
         picked = set()
-        for i, token in enumerate(seq):
-            if len(picked) >= limit:
-                break
-            if is_output_candidate(token):
-                picked.add(i)
+        for desired in (0, 1):
+            for i in range(len(seq)):
+                if len(picked) >= limit:
+                    break
+                if rank_of(i) == desired:
+                    picked.add(i)
         for i in range(len(seq)):
             if len(picked) >= limit:
                 break
