@@ -126,11 +126,13 @@ describe('alias-retirement registry', () => {
     // directory; an addition, not an alias retirement.
     // Raised 101 -> 102 canonical when webchat shipped as a real skill
     // directory; an addition, not an alias retirement.
+    // Raised 102 -> 103 canonical when follow-through (manual skill) shipped as a real
+    // skill directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(104);
+    expect(all).toHaveLength(105);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(102);
+    expect(canonical).toHaveLength(103);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
