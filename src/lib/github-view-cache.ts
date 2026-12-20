@@ -153,8 +153,6 @@ function yamlTopLevelKey(line: string): string | undefined {
     index = separator + 1;
   }
   if (!key || key.startsWith('#')) return undefined;
-  const rest = line.slice(index).trim();
-  if (rest && !rest.startsWith('#')) return undefined;
   return key;
 }
 

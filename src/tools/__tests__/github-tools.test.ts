@@ -326,11 +326,13 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
     expect(callsOf('issue')).toHaveLength(2);
   });
 
-  it('uses gh default host for unqualified repositories when only an Enterprise login is configured', async () => {
-    writeFileSync(
-      join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'),
-      'ghe.example.com: # work\n  user: enterprise\n',
-    );
+  it.each([
+    ['block comment', 'ghe.example.com: # work\n  user: enterprise\n'],
+    ['inline flow map', 'ghe.example.com: {user: alice, oauth_token: token}\n'],
+    ['double-quoted key', '"ghe.example.com":\n  user: enterprise\n'],
+    ['single-quoted port key', "'ghe.example.com:8443':\n  user: enterprise\n"],
+  ])('uses gh default host for unqualified repositories with a %s hosts.yml', async (_label, hostsYml) => {
+    writeFileSync(join(process.env.GH_CONFIG_DIR as string, 'hosts.yml'), hostsYml);
     process.env.GH_TOKEN = 'public-token-one';
     process.env.GH_ENTERPRISE_TOKEN = 'enterprise-token-one';
     const unqualified = { kind: 'issue', number: 1, repo: 'a/b' } as const;
