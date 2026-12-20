@@ -1578,8 +1578,11 @@ process.exit(code);
       check(git('checkout', '-q', '-b', branch).status === 0, `${kind}: checkout branch failed`);
       writeFileSync(join(f.cwd, 'a.txt'), 'worker impl\n');
       check(git('commit', '-q', '-am', 'impl').status === 0, `${kind}: impl commit failed`);
+      const implSha = git('rev-parse', 'HEAD').stdout.trim();
       if (kind === 'rebased') {
-        check(git('rebase', '--force-rebase', baseSha).status === 0, `${kind}: rebase failed`);
+        const rb = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', 'rebase', '--force-rebase', baseSha], { encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z' } });
+        check(rb.status === 0, `${kind}: rebase failed`);
+        check(git('rev-parse', 'HEAD').stdout.trim() !== implSha, `${kind}: rebase rewrote the commit SHA`);
         check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
         check(git('merge', '-q', '--no-ff', '-m', 'merge impl', branch).status === 0, `${kind}: merge impl failed`);
         const merged = git('rev-parse', 'HEAD').stdout.trim();
@@ -1661,6 +1664,65 @@ process.exit(code);
     };
     await runCase('e0000084', 'inherited-rebase');
     await runCase('e0000085', 'worker-merge');
+  });
+  it('(L8an) result with upstream-only equal-tip rebase and rebased-ff cleanup: baselines, counts and persisted verdicts', async () => {
+    const runCase = async (id, kind) => {
+      const f = fixture();
+      const team = `ptask-${id}-x`;
+      const branch = `omc-team/${team}/executor`;
+      const git = (...args) => spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      check(git('init', '-q').status === 0, `${kind}: git init failed`);
+      writeFileSync(join(f.cwd, 'a.txt'), 'old\n');
+      check(git('add', 'a.txt').status === 0, `${kind}: git add failed`);
+      check(git('commit', '-q', '-m', 'base').status === 0, `${kind}: git commit base failed`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      let expectedBase = baseSha;
+      if (kind === 'upstream-only-rebase') {
+        check(git('branch', branch, baseSha).status === 0, `${kind}: branch failed`);
+        writeFileSync(join(f.cwd, 'a.txt'), 'upstream\n');
+        check(git('commit', '-q', '-am', 'leader').status === 0, `${kind}: leader commit failed`);
+        expectedBase = git('rev-parse', 'HEAD').stdout.trim();
+        check(git('checkout', '-q', branch).status === 0, `${kind}: checkout failed`);
+        const rb = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', 'rebase', '--force-rebase', main], { encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z' } });
+        check(rb.status === 0, `${kind}: rebase failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+      } else {
+        check(git('checkout', '-q', '-b', branch).status === 0, `${kind}: checkout branch failed`);
+        writeFileSync(join(f.cwd, 'a.txt'), 'worker impl\n');
+        check(git('commit', '-q', '-am', 'impl').status === 0, `${kind}: impl commit failed`);
+        const rb = spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', 'rebase', '--force-rebase', baseSha], { encoding: 'utf8', env: { ...process.env, GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z' } });
+        check(rb.status === 0, `${kind}: rebase failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main failed`);
+        check(git('merge', '-q', '--ff-only', branch).status === 0, `${kind}: leader ff failed`);
+        check(git('checkout', '-q', branch).status === 0, `${kind}: back branch failed`);
+        writeFileSync(join(f.cwd, 'debug.txt'), 'debug\n');
+        check(git('add', 'debug.txt').status === 0, `${kind}: add debug failed`);
+        check(git('commit', '-q', '-m', 'add debug').status === 0, `${kind}: commit add failed`);
+        check(git('rm', '-q', 'debug.txt').status === 0, `${kind}: rm debug failed`);
+        check(git('commit', '-q', '-m', 'remove debug').status === 0, `${kind}: commit remove failed`);
+        check(git('checkout', '-q', main).status === 0, `${kind}: back main 2 failed`);
+      }
+      f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: f.cwd, start_exit_code: 0 });
+      const metaDir = join(await teamDirOf(f), team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+      const rr = runSuccessResult(f, id, team);
+      check(rr.status === 0, `${kind}: result exit ${rr.status}`);
+      const w = JSON.parse(rr.stdout);
+      check(typeof w.header === 'string' && w.header.includes(`base ${expectedBase.slice(0, 12)}`), `${kind}: base ${js(w.header)}`);
+      if (kind === 'upstream-only-rebase') {
+        check(w.status === 'unknown' && w.handoff === true && w.errors.some((b) => b.startsWith('success_without_changes')), `${kind}: ${js(w)}`);
+        check(w.header.includes('changes: 0 file(s), +0/-0 lines'), `${kind}: changes ${js(w.header)}`);
+        check(f.task(id).verdict && f.task(id).verdict.status === 'unknown', `${kind}: verdict ${js(f.task(id).verdict)}`);
+      } else {
+        check(w.status === 'success' && !w.errors.some((b) => b.startsWith('success_without_changes')), `${kind}: ${js(w)}`);
+        check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `${kind}: changes ${js(w.header)}`);
+        check(f.task(id).verdict && f.task(id).verdict.status === 'success', `${kind}: verdict ${js(f.task(id).verdict)}`);
+      }
+    };
+    await runCase('e0000086', 'upstream-only-rebase');
+    await runCase('e0000087', 'rebased-ff-cleanup');
   });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();
