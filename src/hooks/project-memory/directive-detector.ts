@@ -46,10 +46,13 @@ export function detectDirectivesFromMessage(message: string): UserDirective[] {
   const lines = message.split('\n');
 
   for (const line of lines) {
-    // Keep the whole matched clause ("Never modify X"), not only its capture group
+    // Keep the whole matched clause ("Never modify X"), not only its capture group.
+    // The length check stays on the capture group, so the set of stored directives does not grow.
     const clauses = DIRECTIVE_PATTERNS.flatMap(pattern => {
       const match = line.match(pattern);
-      return match ? [match[0].trim()] : [];
+      if (!match) return [];
+      const captured = match[1]?.trim() || match[0].trim();
+      return captured.length > 5 ? [match[0].trim()] : [];
     });
 
     // Overlapping patterns match the same clause ("scope: X" inside "Out of scope: X"):
@@ -63,15 +66,13 @@ export function detectDirectivesFromMessage(message: string): UserDirective[] {
     );
 
     for (const directive of kept) {
-      if (directive.length > 5) {
-        directives.push({
-          timestamp: Date.now(),
-          directive: directive,
-          context: line.trim(),
-          source: 'explicit',
-          priority: isPriorityDirective(line) ? 'high' : 'normal',
-        });
-      }
+      directives.push({
+        timestamp: Date.now(),
+        directive: directive,
+        context: line.trim(),
+        source: 'explicit',
+        priority: isPriorityDirective(line) ? 'high' : 'normal',
+      });
     }
   }
 
