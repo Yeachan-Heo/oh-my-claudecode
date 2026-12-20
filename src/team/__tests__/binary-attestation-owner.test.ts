@@ -2,7 +2,12 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, w
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { attestBinary, BinaryAttestationRefusedError } from '../binary-attestation.js';
+import {
+  assertWorkerBinaryAttested,
+  attestBinary,
+  attestWorkerBinary,
+  BinaryAttestationRefusedError,
+} from '../binary-attestation.js';
 
 // Another user owns the selected path: a fabricated owner keeps the refusal testable without root, on any host.
 const otherUid = BigInt((process.getuid?.() ?? 0) + 4242);
@@ -102,5 +107,33 @@ describe.skipIf(process.platform === 'win32')('attestBinary owner refusals', () 
     const attestation = attestBinary(binary);
     expect(attestation.status).toBe('attested');
     expect(otherUid).not.toBe(0n);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('attestation verification after an owner change', () => {
+  const previous = process.env.OMC_WORKER_BINARY_ATTEST;
+  afterEach(() => {
+    if (previous === undefined) delete process.env.OMC_WORKER_BINARY_ATTEST;
+    else process.env.OMC_WORKER_BINARY_ATTEST = previous;
+  });
+
+  it('refuses a spawn when the binary owner changed after preflight', () => {
+    process.env.OMC_WORKER_BINARY_ATTEST = '1';
+    const { binary } = fixture();
+    const attestation = attestWorkerBinary('codex', binary);
+    ownerOverride.path = realpathSync(binary);
+    ownerOverride.uid = otherUid;
+    expect(() => assertWorkerBinaryAttested('codex', attestation))
+      .toThrow('worker_binary_attestation_failed:codex:owner_untrusted');
+  });
+
+  it('refuses a spawn when an ancestor owner changed after preflight', () => {
+    process.env.OMC_WORKER_BINARY_ATTEST = '1';
+    const { dir, binary } = fixture();
+    const attestation = attestWorkerBinary('codex', binary);
+    ownerOverride.path = dir;
+    ownerOverride.uid = otherUid;
+    expect(() => assertWorkerBinaryAttested('codex', attestation))
+      .toThrow('worker_binary_attestation_failed:codex:owner_untrusted');
   });
 });

@@ -5953,8 +5953,12 @@ describe('runtime v2 startup inbox dispatch', () => {
         // Runs after preflight attestation, before the lock body reserves any state.
         mocks.beforeLifecycleLock = replaceBinary;
       } else {
-        // Runs after preflight and before the first worker spawn: a same-path swap.
-        mocks.applyMainVerticalLayout.mockImplementationOnce(replaceBinary);
+        // Runs after preflight and after the lifecycle lock, on the split-target check that precedes the recheck: a
+        // same-path swap.
+        mocks.workerPaneBelongsToOwnedProviderTarget.mockImplementationOnce(async () => {
+          await replaceBinary();
+          return true;
+        });
       }
       const { startTeamV2 } = await import('../runtime-v2.js');
       try {
@@ -5983,50 +5987,14 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
-    it('reclaims the allocated pane when the binary recheck refuses the spawn', async () => {
+    it('refuses before the split allocates a pane, so no pane is left behind', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {
         const error = await startWithBinaryReplacedAfterPreflight();
         expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
-        // The split already allocated the pane and no launch started, so the refusal reclaims it here.
-        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(
-          expect.objectContaining({ paneId: '%2' }),
-        );
+        expect(mocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).not.toHaveBeenCalled();
         expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
-      } finally {
-        vi.unstubAllEnvs();
-      }
-    });
-
-    it('registers the refused pane for rollback when it cannot be proven gone', async () => {
-      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
-      mocks.getOwnedWorkerLiveness.mockResolvedValue('alive');
-      try {
-        const error = await startWithBinaryReplacedAfterPreflight();
-        expect(error?.message).toContain('worker_binary_attestation_failed:codex:binary_replaced');
-        // No launch receipt exists, so the pane is cleaned as a pane of the session and not as an unresolved launch.
-        expect(mocks.killTeamSession).toHaveBeenCalledWith(
-          'dispatch-session',
-          expect.arrayContaining(['%2']),
-          expect.anything(),
-          expect.anything(),
-        );
-        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
-      } finally {
-        vi.unstubAllEnvs();
-      }
-    });
-
-    it('keeps a retryable cleanup record, not a launch record, when the session cleanup fails', async () => {
-      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
-      mocks.getOwnedWorkerLiveness.mockResolvedValue('alive');
-      mocks.killTeamSession.mockResolvedValue(false as unknown as void);
-      try {
-        const error = await startWithBinaryReplacedAfterPreflight();
-        expect(error?.message).toContain('worker_cleanup_incomplete');
-        expect((error?.cause as Error).message).toContain('session_cleanup_unverified');
-        expect((error?.cause as Error).message).not.toContain('missing_launch_attempt_id');
-        expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(true);
       } finally {
         vi.unstubAllEnvs();
       }

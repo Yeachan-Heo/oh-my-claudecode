@@ -304,6 +304,24 @@ describe.skipIf(process.platform === 'win32')('worker binary attestation switch'
       .toThrow('worker_binary_attestation_failed:codex:attestation_missing');
   });
 
+  it('refuses a spawn when the binary became writable by others after preflight', () => {
+    process.env.OMC_WORKER_BINARY_ATTEST = '1';
+    const { binary } = fixture();
+    const attestation = attestWorkerBinary('codex', binary);
+    chmodSync(binary, 0o777);
+    expect(() => assertWorkerBinaryAttested('codex', attestation))
+      .toThrow('worker_binary_attestation_failed:codex:file_writable_by_others');
+  });
+
+  it('refuses a spawn when a directory above the binary became writable after preflight', () => {
+    process.env.OMC_WORKER_BINARY_ATTEST = '1';
+    const { dir, binary } = fixture();
+    const attestation = attestWorkerBinary('codex', binary);
+    chmodSync(dir, 0o777);
+    expect(() => assertWorkerBinaryAttested('codex', attestation))
+      .toThrow('worker_binary_attestation_failed:codex:ancestor_writable');
+  });
+
   it('refuses a spawn when the stored identity no longer matches', () => {
     process.env.OMC_WORKER_BINARY_ATTEST = '1';
     const { binary } = fixture();
