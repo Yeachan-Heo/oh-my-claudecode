@@ -2815,6 +2815,69 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
   });
 
+  it('recovers marked-entry script paths when locale tokenization fails and refuses to append to the empty log_file', () => {
+    const f = fixture('marked-entry-locale-quote');
+    const script = join(f.dir, 'audit.py');
+    writeFileSync(script, '', 'utf8');
+    const winScript = script.replace(/\\/g, '/');
+    const command = `python.exe ${winScript} $'\\u00e9.txt'; ${generatedCommand(f.pause, HOOK, PYBIN)}`;
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 21600 }] }] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, state_file: f.state, log_file: script }), 'utf8');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name = "nt"',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(settings), "audit.py")))',
+      'assert any(role == guard["ENTRY_FILE"] and os.path.normcase(os.path.realpath(p)) == expected for role, p in files), files',
+      'assert guard["log_is_program"]()',
+      'guard["log"]("must not be appended")',
+      'assert open(os.path.join(os.path.dirname(settings), "audit.py"), encoding="utf-8").read() == ""',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
+  });
+
+  it('preserves outer Windows operands before the nested token budget is exhausted', () => {
+    const f = fixture('nested-token-budget');
+    const args = Array.from({ length: 4090 }, (_, i) => `arg${i}`).join(' ');
+    const command = `bash.exe -c 'C:/Python/python.exe -W ignore::DeprecationWarning C:/hooks/other.py ${args}' C:/Python/python.exe C:/hooks/audit.py`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it.skipIf(IS_WINDOWS)('a pause_command path with non-ASCII letters loads from a UTF-8 config under a non-UTF-8 locale', () => {
+    const f = fixture('pause-command-utf8');
+    const dir = join(f.dir, 'caf\u00e9');
+    mkdirSync(dir, { recursive: true });
+    const program = join(dir, 'pause-program.sh');
+    writeFileSync(program, '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(program, 0o755);
+    writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, state_file: f.state, log_file: f.log, pause_command: [program, 'arg'] }), 'utf8');
+    const r = spawnSync(PYBIN, ['-X', 'utf8=0', '-I', GUARD, '--config', f.cfg, '--once'], { encoding: 'utf8', env: { ...ENV, LC_ALL: 'C' }, timeout: 60000 });
+    expect(r.status, `${r.stdout}${r.stderr}`).toBe(0);
+    expect(r.stderr, 'pause_command loaded').not.toMatch(/pause_command|Traceback/);
+  });
+
   it('retains unread records and the Windows interpreter after an unresolved gettext retry', () => {
     const f = fixture('gettext-retry');
     const result = runPyCode([

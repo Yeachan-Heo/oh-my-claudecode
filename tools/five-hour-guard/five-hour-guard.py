@@ -139,7 +139,10 @@ def load_json(f):
 def fs_text(value):
     """A string read from JSON as the file system of this platform spells it (what argv gives too): a path with non-ASCII letters is opened
     under a POSIX locale that is not UTF-8 (its UTF-8 bytes are read with the file system codec), a string the file system can encode is
-    kept as it is (a normal Unicode path of a legacy single-byte locale, and a surrogate-escaped byte of os.fsdecode)."""
+    kept as it is (a normal Unicode path of a legacy single-byte locale, and a surrogate-escaped byte of os.fsdecode). Lists are
+    normalized element by element (pause_command)."""
+    if isinstance(value, list):
+        return [fs_text(item) for item in value]
     if not isinstance(value, str):
         return value
     try:
@@ -1705,16 +1708,16 @@ def entry_roles(command):
     return after('-I', '--hook'), after('exec', '--python'), after('--log')
 
 
-def literal_parameter_variants(piece, assigned):
+def literal_parameter_variants(piece, assigned, operators=True):
     """Parameter values that Windows literal recovery can fill in: every supported expansion whose names are already known (the settings
-    env, the process env, or an assignment before the word). A name only the session can give, or an unmodeled form, is left to the
-    unread refusal of the scan."""
+    env, the process env, or an assignment before the word), or only the plain `$NAME` and `${NAME}` forms when `operators` is false. A
+    name only the session can give, or an unmodeled form, is left to the unread refusal of the scan."""
     matches = list(PARAMETER.finditer(piece))
     if not matches:
         return [piece]
     for m in matches:
         name = m.group(1) or m.group(2) or m.group(5)
-        if not (name in assigned or name in os.environ):
+        if (not operators and (m.group(3) is not None or m.group(5) is not None)) or not (name in assigned or name in os.environ):
             return [piece]
     try:
         return parameter_variants(piece, assigned)
@@ -1722,12 +1725,13 @@ def literal_parameter_variants(piece, assigned):
         return [piece]
 
 
-def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=()):
+def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=(), full=True):
     """Keep literal candidates outside the word that interrupted the scan, with bounded brace expansion of the literal pieces and
     normalization of `~` and known variables as word_files does. `cwd`: the directories that a cd of the command names, where a bare
     word or a relative path is looked up as a file too (an operand of a program, `python audit.py` or `python ./audit.py` after
     `cd DIR`, and a drive-relative `C:audit.py` against the cwd of its drive). Tokens in `exclude` (the generated words of an entry) are
-    not recovered as programs of another hook."""
+    not recovered as programs of another hook. `full=False` (a ScanIncomplete other than LocaleQuote) keeps patterns literal and only
+    fills plain parameters, so an unread refusal is not turned into a collision by guessing what the shell would expand."""
     tokens = []
     excluded = set(exclude)
 
@@ -1741,6 +1745,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 found = command_tokens(e.decoded)
         except ScanIncomplete:
             return
+        nested = []
         for token in found or []:
             if len(tokens) >= MAX_COMMAND_WORDS:
                 return
@@ -1748,7 +1753,11 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 continue
             tokens.append(token)
             if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
-                collect(token, depth + 1)
+                nested.append(token)
+        for token in nested:
+            if len(tokens) >= MAX_COMMAND_WORDS:
+                return
+            collect(token, depth + 1)
 
     collect(command, 0)
     # Spend the recovery budget on explicit paths before speculative PATH joins.
@@ -1766,7 +1775,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         for piece in literal_pieces(token):
             pieces.append(piece)
             if '$' in piece:
-                for variant in literal_parameter_variants(piece, assigned):
+                for variant in literal_parameter_variants(piece, assigned, full):
                     if variant != piece:
                         pieces.append(variant)
                         pieces.extend(variant.split())
@@ -1802,7 +1811,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     def glob_paths(path):
         """The path and, when it is a shell pattern, the existing files that glob.iglob expands it to, bounded as word_files bounds one."""
         yield path
-        if not any(c in path for c in '*?['):
+        if not full or not any(c in path for c in '*?['):
             return
         try:
             yield from itertools.islice(glob.iglob(path), MAX_COMMAND_PROGRAMS + 1)
@@ -1911,6 +1920,7 @@ def registered_runtime_files():
             try:   # one handler that cannot be read must not hide the ones after it
                 marked = ENTRY.has_marker(handler['command'])   # the roles of three words are read in the entry that `add` writes, not in a command found by its exact path
                 hooks, interpreters, logs = entry_roles(handler['command']) if marked else ([], [], [])
+                handler_exclude = generated_set | set(hooks) | set(interpreters) | set(logs) | {'--log'}
                 try:
                     words = command_programs(handler['command'], list(generated) + [t for t in logs if os.path.isabs(t)], values=env)   # the log is a file of its own below, so no other word of the entry may be it
                 except ShadowedGuardFile as e:
@@ -1920,14 +1930,29 @@ def registered_runtime_files():
                     words = []
                     found += unknown_entries(f'{e}: {handler["command"][:60]}', e)
                     if os.name == 'nt':
-                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), e.search, e.cwd, generated_set)]
+                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), e.search, e.cwd, handler_exclude)]
                 except ScanIncomplete as e:
                     words = []
                     found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
                     if os.name == 'nt':
-                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), cwd=e.cwd, exclude=generated_set)]
+                        words = [path for _role, path in windows_literal_entries(handler['command'], env, set(), cwd=e.cwd, exclude=handler_exclude, full=False)]
                 found += [(ENTRY_FILE, t) for t in words]
                 if marked and id(handler) not in recorded_handlers:   # also where the command is not read to its end: its hook, interpreter and log stay protected
+                    recorded_handlers.add(id(handler))
+                    found += [('registered hook', t) for t in hooks] + [('registered interpreter', t) for t in interpreters] + [(ENTRY_LOG, t) for t in logs if os.path.isabs(t)]
+            except LocaleQuote as e:
+                decoded = e.decoded or handler['command']
+                found += unread_entries(f'{e}: {handler["command"][:60]}', own_text(handler["command"]))
+                hooks, interpreters, logs = ([], [], [])
+                if marked:
+                    try:
+                        hooks, interpreters, logs = entry_roles(decoded)
+                    except Exception:
+                        pass
+                if os.name == 'nt':
+                    entry_exclude = generated_set | set(hooks) | set(interpreters) | set(logs) | {'--log'}
+                    found += [(ENTRY_FILE, path) for _role, path in windows_literal_entries(decoded, env, set(), exclude=entry_exclude)]
+                if marked and id(handler) not in recorded_handlers:
                     recorded_handlers.add(id(handler))
                     found += [('registered hook', t) for t in hooks] + [('registered interpreter', t) for t in interpreters] + [(ENTRY_LOG, t) for t in logs if os.path.isabs(t)]
             except ScanIncomplete as e:
@@ -1961,7 +1986,7 @@ def registered_runtime_files():
             except ScanIncomplete as e:
                 found += unread_entries(f'{e}: {command[:60]}', command)
                 if os.name == 'nt':
-                    found.extend(windows_literal_entries(scan_text, env, recovered, cwd=e.cwd))
+                    found.extend(windows_literal_entries(scan_text, env, recovered, cwd=e.cwd, full=False))
             except Exception:
                 continue   # one command that cannot be read must not hide the others
     except Exception as e:
