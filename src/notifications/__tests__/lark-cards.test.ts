@@ -95,6 +95,13 @@ describe("Lark approval cards", () => {
     expect(decide).toHaveBeenCalledWith(REF, "approved");
   });
 
+  it("decides the gate once when a second click with another event id arrives", () => {
+    expect(handle(click({ eventId: "ev-1", decision: "approve" }))).toEqual({ status: "decided", decision: "approved", messageId: CARD });
+    expect(handle(click({ eventId: "ev-2", decision: "deny" }))).toEqual({ status: "ignored", reason: "already decided" });
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(decide).toHaveBeenCalledWith(REF, "approved");
+  });
+
   it("refuses a click of another app, another chat, a changed digest, an expired card or an unknown button", () => {
     expect(handle(click({ appId: "cli_other" }))).toEqual({ status: "ignored", reason: "another app" });
     expect(handle(click({ chat: "oc_other" }))).toEqual({ status: "ignored", reason: "another chat" });

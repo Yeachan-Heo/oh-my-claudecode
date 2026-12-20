@@ -1,16 +1,33 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { SessionMapping } from "../session-registry.js";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 
-const { stateRoot } = await vi.hoisted(async () => {
+const { stateRoot, consumers } = await vi.hoisted(async () => {
   const { mkdtempSync } = await import("fs");
   const { tmpdir } = await import("os");
   const { join } = await import("path");
-  return { stateRoot: mkdtempSync(join(tmpdir(), "omc-feishu-test-")) };
+  return {
+    stateRoot: mkdtempSync(join(tmpdir(), "omc-feishu-test-")),
+    consumers: [] as Array<{ args: string[]; onEvent: (event: unknown) => void; exit: (code: number) => void; closed: Promise<number | null> }>,
+  };
 });
 
 vi.mock("../../utils/paths.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../utils/paths.js")>()),
   getGlobalOmcStateRoot: () => stateRoot,
+}));
+vi.mock("../lark-consume.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lark-consume.js")>()),
+  startLarkEventConsumer: vi.fn((options: { args: string[]; onEvent: (event: unknown) => void }) => {
+    let exit!: (code: number) => void;
+    const closed = new Promise<number | null>((resolve) => {
+      exit = resolve;
+    });
+    consumers.push({ args: options.args, onEvent: options.onEvent, exit, closed });
+    return { child: {} as never, closed, stop: () => exit(0) };
+  }),
 }));
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
@@ -25,6 +42,7 @@ vi.mock("../session-registry.js", async (importOriginal) => ({
 import {
   pollFeishu,
   sanitizeReplyInput,
+  startLarkRealtime,
   RateLimiter,
   type ReplyListenerDaemonConfig,
   type ReplyListenerState,
@@ -34,6 +52,7 @@ import { lookupByMessageId } from "../session-registry.js";
 import { sendFeishu } from "../dispatcher.js";
 import { buildConfigFromEnv, getReplyListenerPlatformConfig } from "../config.js";
 import { clearFeishuTokenCache, getTenantToken } from "../feishu.js";
+import { approvalDigest, handleCardAction } from "../lark-cards.js";
 import type { NotificationPayload } from "../types.js";
 
 const CHAT = "oc_chat1";
@@ -43,6 +62,8 @@ const ENV_KEYS = [
   "OMC_FEISHU_APP_SECRET",
   "OMC_FEISHU_CHAT_ID",
   "OMC_FEISHU_AUTHORIZED_OPEN_IDS",
+  "OMC_FEISHU_PROVIDER",
+  "OMC_FEISHU_CONSUME",
 ] as const;
 
 const base = {
@@ -293,6 +314,76 @@ describe("Feishu reply channel", () => {
     expect(api.sends[0].url).toContain("receive_id_type=chat_id");
     expect(api.sends[0].body.receive_id).toBe(CHAT);
     expect(api.sends[0].body.content).toBe(JSON.stringify({ text: 'a"b' }));
+  });
+
+  it("sends an approval card from another directory and reads its click back from the global state root", async () => {
+    process.env.OMC_FEISHU_PROVIDER = "1";
+    installFeishuFetch([]);
+    const ref = { runsRoot: "/runs", runId: "run-1", activationId: "act-1" };
+    const elsewhere = mkdtempSync(join(tmpdir(), "omc-feishu-cwd-"));
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(elsewhere);
+    let result: Awaited<ReturnType<typeof sendFeishu>>;
+    try {
+      result = await sendFeishu(
+        { enabled: true, appId: "cli_test", appSecret: "secret_test", chatId: CHAT, authorizedOpenIds: ["ou_alice"] },
+        { event: "approval-request", sessionId: "session-1", message: "Deploy?", timestamp: "2026-12-18T10:00:00.000Z", approval: ref },
+      );
+    } finally {
+      cwd.mockRestore();
+    }
+    expect(result).toEqual({ platform: "feishu", success: true, messageId: "om_sent_1" });
+
+    const decide = vi.fn();
+    const outcome = handleCardAction(
+      {
+        header: { event_id: "ev-1", app_id: "cli_test" },
+        event: {
+          operator: { open_id: "ou_alice" },
+          action: { value: { kind: "approval", decision: "approve", digest: approvalDigest(ref, "Approval requested") } },
+          context: { open_chat_id: CHAT, open_message_id: "om_sent_1" },
+        },
+      },
+      { stateDir: stateRoot, appId: "cli_test", nowMs: Date.now(), decide },
+    );
+    expect(outcome).toEqual({ status: "decided", decision: "approved", messageId: "om_sent_1" });
+    expect(decide).toHaveBeenCalledWith(ref, "approved");
+    rmSync(elsewhere, { recursive: true, force: true });
+  });
+
+  it("does not read again, when polling resumes, a message the realtime consumer already handled", async () => {
+    process.env.OMC_FEISHU_PROVIDER = "1";
+    process.env.OMC_FEISHU_CONSUME = "1";
+    consumers.length = 0;
+    installFeishuFetch([listPage([message()])]);
+    const state = freshState();
+    const limiter = new RateLimiter(10);
+
+    startLarkRealtime(config, state, limiter);
+    const realtime = consumers.find((consumer) => consumer.args[0] === "im.message.receive_v1");
+    if (!realtime) throw new Error("the realtime consumer did not start");
+    realtime.onEvent({
+      header: { event_type: "im.message.receive_v1" },
+      event: {
+        sender: { sender_id: { open_id: "ou_alice" }, sender_type: "user" },
+        message: {
+          message_id: "om_msg_1",
+          chat_id: CHAT,
+          message_type: "text",
+          content: JSON.stringify({ text: "use sqlite" }),
+          create_time: "1000500",
+          parent_id: "om_bot_1",
+          mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "bot" }],
+        },
+      },
+    });
+    await vi.waitFor(() => expect(sendToPane).toHaveBeenCalledTimes(1));
+
+    realtime.exit(1);
+    await realtime.closed;
+    await pollFeishu(config, state, limiter);
+
+    expect(sendToPane).toHaveBeenCalledTimes(1);
+    expect(state.feishuLastCreateTimeMs).toBe(1000500);
   });
 
   it("caches the tenant token until 300 seconds before its expiry", async () => {

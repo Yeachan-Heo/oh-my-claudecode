@@ -1680,8 +1680,10 @@ const LARK_CONSUME_CAPACITY = 64;
  * Start `lark-cli event consume im.message.receive_v1` for the assistant app instead of polling it. It needs
  * OMC_FEISHU_PROVIDER=1, OMC_FEISHU_CONSUME=1 and the Feishu chat; OMC_LARK_CLI names the binary (default lark-cli).
  * Each event goes to the same handler as a polled message, so the route and the inbox treat both alike.
+ *
+ * @internal Exported for testing only.
  */
-function startLarkRealtime(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): void {
+export function startLarkRealtime(config: ReplyListenerDaemonConfig, state: ReplyListenerState, rateLimiter: RateLimiter): void {
   if (larkRealtime !== null || !larkProviderEnabled(process.env) || process.env.OMC_FEISHU_CONSUME !== "1") return;
   if (!config.feishuAppId || !config.feishuAppSecret || !config.feishuChatId) return;
   const target: FeishuTarget = {
