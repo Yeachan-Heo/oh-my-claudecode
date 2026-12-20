@@ -187,6 +187,18 @@ describe('research_ledger claim and evidence', () => {
     expect(textOf(result)).toContain(message);
   });
 
+  it.each([
+    ['missing evidence', JSON.stringify({ claims: [] })],
+    ['non-array evidence', JSON.stringify({ claims: [], evidence: {} })],
+  ])('reports %s as a tool error on claim and leaves the ledger unchanged', async (_, content) => {
+    mkdirSync(dirname(researchLedgerPath('run-1')), { recursive: true });
+    writeFileSync(researchLedgerPath('run-1'), content);
+    const result = await call(claimArgs('run-1', 'first'));
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('ledger.json has an unexpected shape');
+    expect(readFileSync(researchLedgerPath('run-1'), 'utf-8')).toBe(content);
+  });
+
   it('reports a non-ENOENT ledger read failure and leaves the ledger unchanged', async () => {
     await call(claimArgs('run-1', 'first'));
     const before = readFileSync(researchLedgerPath('run-1'), 'utf-8');
