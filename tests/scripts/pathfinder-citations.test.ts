@@ -128,6 +128,22 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('ignores code-like text inside Mermaid edge labels', () => {
+    writeArtifacts({
+      flowchart: [
+        '```mermaid',
+        'flowchart TD',
+        '  A["Start<br/>src/a.ts:3"] -->|"parse(input)"| B["Next<br/>src/a.ts:10-10"]',
+        '  B -- transform(input) --> C["Done<br/>src/a.ts:10-10"]',
+        '```',
+        '',
+      ].join('\n'),
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it('accepts numeric Mermaid node identifiers when every node is cited', () => {
     writeArtifacts({
       flowchart: '```mermaid\nflowchart TD\n  1["Start<br/>src/a.ts:3"] --> 2["Next<br/>src/a.ts:10-10"]\n```\n',

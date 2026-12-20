@@ -139,12 +139,52 @@ function splitMermaidStatements(text) {
   return statements;
 }
 
+function stripEdgeLabels(text) {
+  let out = '';
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (quote !== null) {
+      out += char;
+      if (char === '\\' && i + 1 < text.length) out += text[++i];
+      else if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      out += char;
+      continue;
+    }
+    if (char === '[' || char === '(' || char === '{') {
+      depth += 1;
+      out += char;
+      continue;
+    }
+    if (char === ']' || char === ')' || char === '}') {
+      depth = Math.max(0, depth - 1);
+      out += char;
+      continue;
+    }
+    if (char === '|' && depth === 0) {
+      const end = text.indexOf('|', i + 1);
+      if (end !== -1) {
+        out += ' ';
+        i = end;
+        continue;
+      }
+    }
+    out += char;
+  }
+  return out.replace(/--\s+[^>-]+?\s+-->/g, ' --> ');
+}
+
 function parseMermaidLine(text, lineNo, block) {
   if (text.trim().startsWith('%%')) return;
   for (const statement of splitMermaidStatements(text)) {
     const trimmed = statement.trim();
     if (trimmed === '' || trimmed.startsWith('%%') || MERMAID_KEYWORD.test(trimmed)) continue;
-    const withoutClasses = trimmed.replace(/:::[\w-]+/g, '');
+    const withoutClasses = stripEdgeLabels(trimmed.replace(/:::[\w-]+/g, ''));
     for (const match of withoutClasses.matchAll(NODE_DEF)) {
       block.defs.push({ id: match[1], line: lineNo, cited: citations(match[2]).length > 0 });
     }

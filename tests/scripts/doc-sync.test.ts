@@ -254,6 +254,48 @@ describe('doc-sync scan', () => {
     expect(usage?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
   });
 
+  it('resolves reference-style link definitions from each document before matching renamed paths', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\nSee [source][impl].\n\n[impl]: ./src/old.ts\n');
+    write(cwd, 'docs/usage.md', '# Usage\n\nSee [source][impl].\n\n[impl]: ../src/old.ts\n');
+    git(cwd, ['add', '-A']);
+    git(cwd, ['commit', '-q', '-m', 'reference links']);
+
+    const result = scan(cwd);
+    const readme = result.docs.find((d) => d.path === 'README.md');
+    const usage = result.docs.find((d) => d.path === 'docs/usage.md');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+    expect(usage?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
+  it('tracks the opening fence delimiter so inner tilde lines do not hide later risky headings', () => {
+    const cwd = makeRepo();
+    write(
+      cwd,
+      'README.md',
+      [
+        '# Demo',
+        '',
+        '```markdown',
+        '~~~',
+        '## Why',
+        '```',
+        '',
+        '## Security',
+        '',
+        'Entry point: `src/old.ts`.',
+        '',
+      ].join('\n'),
+    );
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'fenced example']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.risky_sections).not.toContain('Why');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
   it('adds a warning when the diff against the base is empty, because the base is HEAD', () => {
     const cwd = makeRepo();
     git(cwd, ['checkout', '-q', 'main']);

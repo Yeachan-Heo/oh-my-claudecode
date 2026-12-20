@@ -171,14 +171,24 @@ function dirtyDocs() {
 function riskyHeadings(text) {
   const risky = [];
   const lines = text.split(/\r?\n/);
-  let inFence = false;
+  let fenceChar = null;
+  let fenceLength = 0;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (/^\s*(```|~~~)/.test(line)) {
-      inFence = !inFence;
+    const fence = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceChar === null) {
+      if (fence && !(fence[1][0] === '`' && fence[2].includes('`'))) {
+        fenceChar = fence[1][0];
+        fenceLength = fence[1].length;
+        continue;
+      }
+    } else {
+      if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLength && fence[2].trim() === '') {
+        fenceChar = null;
+        fenceLength = 0;
+      }
       continue;
     }
-    if (inFence) continue;
     const heading = line.match(/^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/);
     const setextUnderline = /^ {0,3}(?:=+|-+)[ \t]*$/;
     const next = lines[i + 1];
@@ -201,6 +211,9 @@ function markdownLinkTargets(text) {
     let target = match[1];
     if (target.startsWith('<') && target.endsWith('>')) target = target.slice(1, -1);
     targets.push(target);
+  }
+  for (const match of text.matchAll(/^ {0,3}\[[^\]]+\]:[ \t]*(?:<([^>]+)>|(\S+))(?:[ \t]+(?:"[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/gm)) {
+    targets.push(match[1] ?? match[2]);
   }
   return targets;
 }
