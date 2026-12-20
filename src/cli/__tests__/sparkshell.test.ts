@@ -84,6 +84,17 @@ describe('omc sparkshell', () => {
     expect(lines.filter((line) => /^line \d+$/.test(line))).toHaveLength(30);
   });
 
+  it('prints the usage for --help and starts nothing, without OMC_SPARKSHELL too', async () => {
+    const dir = fakeClaudeDir();
+    const env = envWith(dir, 'ok');
+    delete env.OMC_SPARKSHELL;
+    const result = await runSparkshell(['--help'], env);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout.startsWith('Usage: omc sparkshell')).toBe(true);
+    expect(existsSync(join(dir, 'argv.json'))).toBe(false);
+  });
+
   it('exits 2 without OMC_SPARKSHELL and starts nothing', async () => {
     const dir = fakeClaudeDir();
     const env = envWith(dir, 'ok');

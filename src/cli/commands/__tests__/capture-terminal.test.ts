@@ -136,6 +136,24 @@ describe('captureTerminalCommand --from-file', () => {
     expect(JSON.parse(readFileSync(join(out, 'metadata.json'), 'utf8'))).toMatchObject({ ansi: false });
   });
 
+  // The escape sequences split the text. The stripped text joins `Key` and the secret, which no rule masks; the text between the
+  // sequences shows the whole secret, which the masking finds. No evidence file may keep it.
+  it.each([['sk-123456789012'], ['ghp_1234567890abcd'], ['AKIAIOSFODNN7EXAMPLE']])(
+    'masks the secret %s that only the text between escape sequences shows, in every evidence file',
+    async (secret) => {
+      const dir = tempDir();
+      const fixture = join(dir, 'in.ans');
+      writeFileSync(fixture, `\x1b[1;1HKey\x1b[1;10H${secret}\n`);
+      const out = join(dir, 'out');
+
+      expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+      for (const file of EVIDENCE_FILES) {
+        expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+      }
+    },
+  );
+
   it('keeps the colour of a 30-character word that the masking leaves alone, and writes no masked escape for it', async () => {
     const dir = tempDir();
     const word = 'Ab3xQ9'.repeat(5); // 30 letters and digits: below the masking length in the plain text
@@ -289,5 +307,52 @@ describe('captureTerminalCommand --pane for herdr', () => {
     const out = join(tempDir(), 'out');
 
     expect(await captureTerminalCommand({ pane: 'w2FQ:p16', out })).toBe(1);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run for the raw pane stream', () => {
+  let savedPath: string | undefined;
+
+  beforeEach(() => {
+    savedPath = process.env.PATH;
+  });
+
+  afterEach(() => {
+    process.env.PATH = savedPath;
+    for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+    tempDirs = [];
+  });
+
+  it('masks a secret that only the text between escape sequences shows, in terminal-raw.ansi as well', async () => {
+    const secret = 'sk-123456789012';
+    const dir = tempDir();
+    const stream = join(dir, 'stream.ans');
+    const pipeCommand = join(dir, 'pipe-command');
+    writeFileSync(stream, `\x1b[1;1HKey\x1b[1;10H${secret}\n`);
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    // A fake tmux: when the command is respawned, the pane's output is the stream, written through the pipe-pane command.
+    writeFileSync(
+      join(bin, 'tmux'),
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  *display-message*) echo "80 24" ;;',
+        `  *"pipe-pane -o"*) for a do last="$a"; done; printf '%s' "$last" > '${pipeCommand}' ;;`,
+        `  *respawn-pane*) cat '${stream}' | sh -c "$(cat '${pipeCommand}')" ;;`,
+        `  *capture-pane*) echo "Key         ${secret}" ;;`,
+        'esac',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(join(bin, 'tmux'), 0o755);
+    process.env.PATH = `${bin}:${savedPath ?? ''}`;
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ run: 'unused', out, browser: false, dwellMs: 0 })).toBe(0);
+
+    for (const file of [...EVIDENCE_FILES, 'terminal-raw.ansi']) {
+      expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+    }
   });
 });
