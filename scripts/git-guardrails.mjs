@@ -49,9 +49,17 @@ const LABELS = {
 // Text beyond it is refused, not parsed.
 const MAX_SHELL_TEXT = 2_000_000;
 const MAX_SHELL_TEXTS = 150_000;
+// The cap on the words a pass copies while it scans a command's tail (a word after find or strace that names git or a shell copies the words after it).
+const MAX_SCAN_WORK = 10_000_000;
 let activeBudget = null;
 function freshBudget() {
-  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS };
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK };
+}
+// Charges the words a tail scan copies to the budget of the pass; false once it is spent, and the scan is refused rather than finished.
+function chargeScan(words) {
+  if (activeBudget === null) return true;
+  activeBudget.scan -= words;
+  return activeBudget.scan >= 0;
 }
 // A shell text that exceeds MAX_SHELL_TEXT: refused rather than allocated unboundedly.
 const OVERSIZED = '\u0003';
@@ -586,6 +594,7 @@ function gitInvocation(tokens) {
   if (index >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
   if (tokens[index].includes(UNDECODED)) return { label: UNDECODED_LABEL };
   if (command.xargs && isReplaced(tokens[index], command.replace)) return { label: XARGS_LABEL };
+  if (!chargeScan(tokens.length - index)) return { label: OVERSIZED_LABEL };
   return { subcommand: tokens[index], args: tokens.slice(index + 1), xargs: command.xargs, chdirs };
 }
 
@@ -598,6 +607,8 @@ function scanLabel(tokens, from) {
     const name = word.split(/[\\/]/).pop().toLowerCase();
     // su, runuser and sg take the command text as --command=TEXT or -cTEXT (one word once the quotes are removed): that text is a shell text.
     const attached = /^--command=/.test(word) ? word.slice('--command='.length) : /^-c./.test(word) ? word.slice(2) : null;
+    const copies = name === 'git' || name === 'git.exe' || SHELL_NAMES.has(name);
+    if (copies && !chargeScan(tokens.length - j)) return OVERSIZED_LABEL;
     const label =
       (name === 'git' || name === 'git.exe' ? destructiveLabel(tokens.slice(j)) : null) ??
       (SHELL_NAMES.has(name) ? shellLabel(tokens.slice(j)) : null) ??
