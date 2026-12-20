@@ -506,6 +506,60 @@ function lexShell(text) {
       pendingHeredocs.length = 0;
       return k;
     };
+    const skipArithmetic = (start, nesting) => {
+      let k = start;
+      while (k < end && nesting > 0) {
+        const b = text[k];
+        if (b === '\\') {
+          k += 2;
+          continue;
+        }
+        if (b === '$' && text[k + 1] === "'") {
+          k += 2;
+          while (k < end) {
+            if (text[k] === '\\') k += 2;
+            else if (text[k] === "'") {
+              k++;
+              break;
+            } else k++;
+          }
+          continue;
+        }
+        if (b === "'") {
+          k++;
+          while (k < end && text[k] !== "'") k++;
+          k++;
+          continue;
+        }
+        if (b === '"') {
+          k++;
+          while (k < end) {
+            if (text[k] === '\\') k += 2;
+            else if (text[k] === '"') {
+              k++;
+              break;
+            } else k++;
+          }
+          continue;
+        }
+        if (b === '`') {
+          k = Math.min(flatCloseBacktick(k, end, false) + 1, end);
+          continue;
+        }
+        if (b === '$' && text[k + 1] === '(' && text[k + 2] === '(') {
+          k = skipArithmetic(k + 3, 2);
+          continue;
+        }
+        if (b === '$' && text[k + 1] === '(') {
+          k = Math.min(flatCloseParen(k + 1, end) + 1, end);
+          continue;
+        }
+        if (b === '(') nesting++;
+        else if (b === ')') nesting--;
+        k++;
+      }
+      return k;
+    };
     while (j < end) {
       const c = text[j];
       if (c === '\\') {
@@ -556,6 +610,7 @@ function lexShell(text) {
         j++;
         while (j < end) {
           if (text[j] === '\\') j += 2;
+          else if (text[j] === '$' && text[j + 1] === '(' && text[j + 2] === '(') j = skipArithmetic(j + 3, 2);
           else if (text[j] === '$' && text[j + 1] === '(') j = Math.min(flatCloseParen(j + 1, end) + 1, end);
           else if (text[j] === '`') j = Math.min(flatCloseBacktick(j, end, false) + 1, end);
           else if (text[j] === '"') {
@@ -569,6 +624,7 @@ function lexShell(text) {
         j++;
         while (j < end && text[j] !== '\n' && text[j] !== '\r' && !(text[j] === '\\' && (text[j + 1] === 'n' || text[j + 1] === 'r'))) j++;
         if (j < end) j += text[j] === '\\' ? 2 : 1;
+        if (pendingHeredocs.length > 0) j = consumeHeredocs(j);
         commandStart = true;
         atWordStart = true;
         continue;
@@ -608,16 +664,7 @@ function lexShell(text) {
       }
       if ((c === '$' && text[j + 1] === '(' && text[j + 2] === '(') || (c === '(' && text[j + 1] === '(')) {
         atWordStart = false;
-        let nesting = 2;
-        j += c === '$' ? 3 : 2;
-        while (j < end && nesting > 0) {
-          if (text[j] === '\\') j += 2;
-          else {
-            if (text[j] === '(') nesting++;
-            else if (text[j] === ')') nesting--;
-            j++;
-          }
-        }
+        j = skipArithmetic(j + (c === '$' ? 3 : 2), 2);
         continue;
       }
       if (c === '<' && text[j + 1] === '<' && text[j + 2] === '<') {
@@ -633,10 +680,12 @@ function lexShell(text) {
         }
         while (k < end && (text[k] === ' ' || text[k] === '\t')) k++;
         let delim = '';
+        let hasDelim = false;
         while (k < end) {
           const d = text[k];
           if (/\s/.test(d) || /[;&|()<>]/.test(d)) break;
           if (d === '\\' && (text[k + 1] === 'n' || text[k + 1] === 'r')) break;
+          hasDelim = true;
           if (d === '\\' && k + 1 < end) {
             delim += text[k + 1];
             k += 2;
@@ -654,7 +703,7 @@ function lexShell(text) {
             k++;
           }
         }
-        if (delim.length > 0) {
+        if (hasDelim) {
           pendingHeredocs.push({ delim, stripTabs });
           j = k;
           atWordStart = false;

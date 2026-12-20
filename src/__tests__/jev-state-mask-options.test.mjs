@@ -237,6 +237,13 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     // leading tabs end a heredoc only for <<-
     [`bash -c 'curl $(cat <<EOF\n\tEOF\n(\nEOF\n) -U user:${SECRET}'`, `bash -c 'curl $(cat <<EOF\n\tEOF\n(\nEOF\n) -U user:***'`],
     [`bash -c 'curl $(cat <<-EOF\n\t(\n\tEOF\n) -U user:${SECRET}'`, `bash -c 'curl $(cat <<-EOF\n\t(\n\tEOF\n) -U user:***'`],
+    // a trailing comment does not prevent queued heredoc bodies from being consumed
+    [`bash -c $'curl $(cat <<EOF # note\\nhttps://example.com/(\\nEOF\\n) -U user:${SECRET}'`, `bash -c $'curl $(cat <<EOF # note\\nhttps://example.com/(\\nEOF\\n) -U user:***'`],
+    // an empty quoted delimiter is still a heredoc delimiter
+    [`bash -c $'curl $(cat <<""\\nhttps://example.com/(\\n\\n) -U user:${SECRET}'`, `bash -c $'curl $(cat <<""\\nhttps://example.com/(\\n\\n) -U user:***'`],
+    // quoted parentheses in arithmetic do not affect parity
+    [`bash -c 'curl $(declare -A x; (( x["("] = 0 )); printf https://example.com/) -U user:${SECRET}'`, `bash -c 'curl $(declare -A x; (( x["("] = 0 )); printf https://example.com/) -U user:***'`],
+    [`bash -c 'curl $(echo "$((1 << 2))") -U user:${SECRET}'`, `bash -c 'curl $(echo "$((1 << 2))") -U user:***'`],
     [`{"command":"bash -c 'echo $(curl x);curl -U user:${SECRET}'"}`, `{"command":"bash -c 'echo $(curl x);curl -U user:***"}`],
     // a line continuation between the login tool and its subcommand keeps them adjacent shell words
     [`docker \\\n  login -p ${SECRET}`, `docker \\\n  login -p ***`],
