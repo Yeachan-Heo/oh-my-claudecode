@@ -17,7 +17,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { recordTddFields, tddFieldsOfBash, tddFieldsOfWrite, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
+import { isTestCommand, recordTddBackgroundTest, recordTddFields, tddBackgroundTaskIdOfLaunch, tddFieldsOfBash, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, TDD_STATE_FILE, TDD_STATE_NAME, TDD_WRITE_TOOLS } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveContextPercent } from './lib/context-usage.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './lib/bounded-git-timeout.mjs';
@@ -1456,12 +1456,34 @@ async function main() {
     // PreToolUse guard. A failure marker in the output of a test run makes it red; without one it is green.
     if (tddStateOn()) {
       try {
-        const fields = toolName === 'Bash'
-          ? tddFieldsOfBash(toolInput.command, { failed: isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput) })
-          : TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse) ? tddFieldsOfWrite(data, directory) : [];
-        if (fields.length > 0) {
+        const isBashTool = /^bash$/i.test(toolName);
+        const isTaskOutputTool = /^taskoutput$/i.test(toolName);
+        let fields = [];
+        let backgroundLaunch = null;
+        let backgroundResult = null;
+        if (isBashTool) {
+          const command = typeof toolInput.command === 'string' ? toolInput.command : '';
+          if (isBackgroundToolInvocation(toolInput)) {
+            const taskId = tddBackgroundTaskIdOfLaunch(clippedToolOutput);
+            if (taskId && isTestCommand(command)) backgroundLaunch = { taskId, command };
+          } else {
+            fields = tddFieldsOfBash(toolInput.command, { failed: isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput) });
+          }
+        } else if (isTaskOutputTool) {
+          const taskId = tddTaskOutputTaskId(toolInput, toolOutput);
+          const status = tddTaskOutputStatus(toolOutput);
+          if (taskId && tddTaskOutputTerminal(status)) {
+            const failed = tddTaskOutputFailed(toolOutput, status) || isNonZeroExitWithOutput(toolOutput) || CLAUDE_FAILED_EXIT_LINE.test(toolOutput);
+            backgroundResult = { taskId, failed };
+          }
+        } else if (TDD_WRITE_TOOLS.has(toolName) && !hasStructuredWriteFailure(rawResponse)) {
+          fields = tddFieldsOfWrite(data, directory);
+        }
+        if (fields.length > 0 || backgroundLaunch || backgroundResult) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
-          recordTddFields(writePath, fields);
+          if (backgroundLaunch) recordTddBackgroundTest(writePath, backgroundLaunch.taskId, backgroundLaunch.command);
+          if (backgroundResult) fields = tddFieldsOfTaskOutput(writePath, backgroundResult.taskId, { failed: backgroundResult.failed });
+          if (fields.length > 0) recordTddFields(writePath, fields);
         }
       } catch { /* never breaks the hook */ }
     }

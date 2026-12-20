@@ -10,7 +10,7 @@ import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { recordTddFields, tddFieldsOfBash, tddStateOn, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
+import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputTaskId, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
@@ -433,13 +433,21 @@ async function main() {
     const isInterrupt = data.is_interrupt || false;
     const directory = data.cwd || data.directory || process.cwd();
 
-    // Opt-in TDD guard (OMC_TDD_GUARD): a failed test command is a red run. A user interrupt is not a run.
-    if (!isInterrupt && toolName === 'Bash' && tddStateOn(process.env)) {
+    // Opt-in TDD guard (OMC_TDD_GUARD): a failed test command is a red run. A background task keeps its mapping until its
+    // TaskOutput result is recorded. A user interrupt is not a run.
+    if (!isInterrupt && (toolName === 'Bash' || toolName === 'TaskOutput') && tddStateOn(process.env)) {
       try {
-        const fields = tddFieldsOfBash(data.tool_input?.command, { failed: true });
+        const fields = toolName === 'Bash' ? tddFieldsOfBash(data.tool_input?.command, { failed: true }) : [];
         if (fields.length > 0) {
           const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
           recordTddFields(writePath, fields);
+        } else if (toolName === 'TaskOutput') {
+          const taskId = tddTaskOutputTaskId(data.tool_input, error);
+          if (taskId) {
+            const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
+            const taskFields = tddFieldsOfTaskOutput(writePath, taskId, { failed: true });
+            if (taskFields.length > 0) recordTddFields(writePath, taskFields);
+          }
         }
       } catch { /* never breaks the hook */ }
     }

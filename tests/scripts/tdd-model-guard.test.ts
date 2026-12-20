@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
@@ -134,6 +134,35 @@ describe('claude launcher (scripts/provider/lib/claude-child.cjs)', () => {
     chmodSync(hang, 0o755);
     const result = await runClaudeChild({ binary: hang, prompt: '', timeoutMs: 300, env: { PATH: process.env.PATH ?? '' }, cwd: dir });
     expect(result.timedOut, 'the limit was hit').toBe(true);
+  });
+
+  it('skips generated provider shims on PATH and removes inherited team worker identity', async () => {
+    const { runClaudeChild } = require('../../scripts/provider/lib/claude-child.cjs');
+    const shimDir = join(dir, 'shims');
+    const realDir = join(dir, 'real-bin');
+    mkdirSync(shimDir, { recursive: true });
+    mkdirSync(realDir, { recursive: true });
+    const shimMark = join(dir, 'shim-called.txt');
+    const shim = join(shimDir, 'claude');
+    writeFileSync(shim, `#!/bin/sh\n# Generated provider shim "claude". Do not edit; rewritten on every start.\necho called > ${JSON.stringify(shimMark)}\nexit 9\n`);
+    chmodSync(shim, 0o755);
+    const real = join(realDir, 'claude');
+    writeFileSync(real, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ worker: process.env.OMC_TEAM_WORKER ?? null, role: process.env.OMC_TEAM_ROLE ?? null, cwd: process.env.OMC_TEAM_WORKER_CWD ?? null, path: process.env.PATH ?? null }));\n`);
+    chmodSync(real, 0o755);
+    const result = await runClaudeChild({
+      prompt: '',
+      timeoutMs: 5000,
+      env: {
+        PATH: `${shimDir}${delimiter}${realDir}`,
+        OMC_TEAM_WORKER: 'team/worker',
+        OMC_TEAM_ROLE: 'executor',
+        OMC_TEAM_WORKER_CWD: ws,
+      },
+    });
+    expect(result.error).toBeNull();
+    expect(result.code, result.stderr).toBe(0);
+    expect(existsSync(shimMark), 'the generated shim is skipped').toBe(false);
+    expect(JSON.parse(result.stdout)).toEqual({ worker: null, role: null, cwd: null, path: realDir });
   });
 
   it('gives the child no ANTHROPIC_* variables and DISABLE_OMC=1', async () => {

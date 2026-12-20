@@ -96,6 +96,29 @@ const POST_BASH = (command: string, response: string, env: Record<string, string
   tool_input: { command },
   tool_response: response,
 }, env);
+/** A PostToolUse of a background Bash call: the response announces the task id. */
+const START_BACKGROUND_BASH = (command: string, taskId: string, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
+  hook_event_name: 'PostToolUse',
+  tool_name: 'Bash',
+  tool_input: { command, run_in_background: true },
+  tool_response: `Command running in background with ID: ${taskId}. Output is being written to: /tmp/${taskId}.output.`,
+}, env);
+/** A PostToolUse of a TaskOutput call retrieving the background task result. */
+const READ_BACKGROUND_OUTPUT = (taskId: string, response: string, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
+  hook_event_name: 'PostToolUse',
+  tool_name: 'TaskOutput',
+  tool_input: { task_id: taskId },
+  tool_response: response,
+}, env);
+/** A PostToolUseFailure of a TaskOutput call. */
+const FAIL_BACKGROUND_OUTPUT = (taskId: string, error: string, env: Record<string, string>) => runHook('post-tool-use-failure.mjs', {
+  hook_event_name: 'PostToolUseFailure',
+  tool_name: 'TaskOutput',
+  tool_input: { task_id: taskId },
+  error,
+  is_interrupt: false,
+}, env);
+
 /** A PostToolUseFailure of a Bash command: Claude Code reports a non-zero exit this way. */
 const FAIL_BASH = (command: string, env: Record<string, string>) => runHook('post-tool-use-failure.mjs', {
   hook_event_name: 'PostToolUseFailure',
@@ -195,6 +218,34 @@ describe('TDD guard, green and red runs recorded by the PostToolUse hooks (order
     expect(run.reason).toContain(ORDER_REFUSAL);
   });
 
+  it('a background test launch alone records no green; the TaskOutput result records it', () => {
+    editTest();
+    const launch = START_BACKGROUND_BASH('npx vitest run', 'bg-pass', TDD_ALWAYS);
+    expect(launch.detail, `launch hook ends: ${launch.detail}`).toBe('');
+    expect(PRE_EDIT('src/a.ts').denied, 'the launch is not yet a result: the source file stays allowed').toBe(false);
+    READ_BACKGROUND_OUTPUT('bg-pass', 'Test Files 1 passed (1)\n Tests 6 passed (6)', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the completed green task refuses the source file').toBe(true);
+  });
+
+  it('a background TaskOutput failure records red and not green', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-fail', TDD_ALWAYS);
+    READ_BACKGROUND_OUTPUT('bg-fail', 'Error: Exit code 1\n FAIL  src/a.test.ts > a > adds', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the failed task is red, not green').toBe(false);
+  });
+
+  it('a background TaskOutput failure envelope records red, and a PostToolUseFailure does too', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-envelope', TDD_ALWAYS);
+    READ_BACKGROUND_OUTPUT('bg-envelope', '<task_id>bg-envelope</task_id>\n<status>failed</status>\n<result>Tests 1 failed</result>', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the failed task is red, not green').toBe(false);
+
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-error', TDD_ALWAYS);
+    FAIL_BACKGROUND_OUTPUT('bg-error', 'Error: Exit code 1', TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the failed task output is red, not green').toBe(false);
+  });
+
   it('the next test edit after a green run opens the way for the source file again', () => {
     editTest();
     POST_BASH('npx vitest run', PASS, TDD_ALWAYS);
@@ -292,6 +343,18 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     editTest();
     FAIL_BASH('npx vitest run', STRICT);
     expect(preEditSource().denied, 'the red run is newer than the test edit').toBe(false);
+  });
+
+  it('a background test launch does not turn a red state green; its failed TaskOutput keeps it red', () => {
+    editTest();
+    FAIL_BASH('npx vitest run', STRICT);
+    expect(preEditSource().denied, 'red: the source write passes').toBe(false);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-strict', STRICT);
+    expect(preEditSource().denied, 'the launch is not green yet: the source write still passes').toBe(false);
+    READ_BACKGROUND_OUTPUT('bg-strict', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the failed task records red: the source write passes').toBe(false);
+    editTest();
+    expect(preEditSource().denied, 'the new test edit needs a new red run').toBe(true);
   });
 
   it('a failure in the output of a PostToolUse test run is red as well', () => {

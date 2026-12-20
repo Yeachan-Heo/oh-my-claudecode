@@ -20,6 +20,15 @@ export const TDD_STATE_NAME = 'tdd-guard';
 export const TDD_STATE_FILE = 'tdd-guard.json';
 export const TDD_FIELDS = ['skillAt', 'lastTestEditAt', 'lastRedAt', 'lastGreenAt'];
 
+// Background test commands started with run_in_background are kept until the TaskOutput call reports their completion.
+// The map lives beside the stamps in tdd-guard.json and is bounded so a long session cannot grow it without limit.
+const BACKGROUND_TESTS_FIELD = 'backgroundTests';
+const BACKGROUND_TESTS_MAX = 20;
+const BACKGROUND_TASK_ID_PATTERN = /(?:background.*?\b(?:id|ID)\b|bash_id|task_id)[:=]\s*([a-zA-Z0-9_-]+)/i;
+const TASK_OUTPUT_TASK_ID_PATTERN = /<task[-_]id>\s*([^<\s]+)\s*<\/task[-_]id>/i;
+const TASK_OUTPUT_STATUS_PATTERN = /<status>\s*([^<\s]+)\s*<\/status>/i;
+const TASK_OUTPUT_NON_TERMINAL = new Set(['running', 'pending', 'in_progress', 'in-progress', 'queued', 'starting', 'created']);
+
 const MODES = new Map([
   ['1', { strict: false, needsSkill: true }],
   ['strict', { strict: true, needsSkill: true }],
@@ -170,6 +179,125 @@ export function isTestCommand(command) {
 export function tddFieldsOfBash(command, { failed }) {
   if (!isTestCommand(command)) return [];
   return failed ? ['lastRedAt'] : ['lastGreenAt'];
+}
+
+function taskIdValue(value) {
+  if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+function taskIdFromObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  for (const key of ['task_id', 'taskId', 'bash_id', 'bashId', 'id']) {
+    const id = taskIdValue(value[key]);
+    if (id) return id;
+  }
+  return null;
+}
+
+function parseObject(text) {
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The background task id announced by a Bash launch, or null when the output names none. */
+export function tddBackgroundTaskIdOfLaunch(output) {
+  const text = typeof output === 'string' ? output : '';
+  const match = text.match(BACKGROUND_TASK_ID_PATTERN);
+  if (match) return match[1];
+  const object = output && typeof output === 'object' ? output : parseObject(text);
+  if (!object) return null;
+  return taskIdFromObject(object) ?? taskIdFromObject(object.task);
+}
+
+/** The task id of a TaskOutput call: the tool input first, otherwise the task id tag of the result. */
+export function tddTaskOutputTaskId(input, output = '') {
+  const fromInput = taskIdFromObject(input);
+  if (fromInput) return fromInput;
+  const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
+  const match = text.match(TASK_OUTPUT_TASK_ID_PATTERN);
+  if (match) return match[1];
+  const object = output && typeof output === 'object' ? output : parseObject(text);
+  if (!object) return null;
+  return taskIdFromObject(object.task) ?? taskIdFromObject(object);
+}
+
+/** The lower-case status of a TaskOutput result, or null when it names none. */
+export function tddTaskOutputStatus(output) {
+  const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
+  const match = text.match(TASK_OUTPUT_STATUS_PATTERN);
+  if (match) return match[1].toLowerCase();
+  const object = output && typeof output === 'object' ? output : parseObject(text);
+  if (!object) return null;
+  const status = taskIdValue(object.status) ?? taskIdValue(object.state) ?? taskIdValue(object.task?.status);
+  return status ? status.toLowerCase() : null;
+}
+
+/** False while a TaskOutput poll reports a task that is still running. */
+export function tddTaskOutputTerminal(status) {
+  return !(status && TASK_OUTPUT_NON_TERMINAL.has(status));
+}
+
+/** True when a TaskOutput result reports a failed test command. */
+export function tddTaskOutputFailed(output, status) {
+  if (status && /^(?:fail(?:ed|ure)?|error|cancelled|canceled|timeout|timed_out|killed|aborted)$/.test(status)) return true;
+  const text = typeof output === 'string' ? output : output && typeof output === 'object' ? JSON.stringify(output) : '';
+  if (/^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(text)) return true;
+  const object = output && typeof output === 'object' ? output : parseObject(text);
+  if (!object) return false;
+  if (object.is_error === true || object.isError === true) return true;
+  const code = object.exit_code ?? object.exitCode ?? object.code;
+  if (typeof code === 'number' && code !== 0) return true;
+  const nestedStatus = taskIdValue(object.status) ?? taskIdValue(object.task?.status);
+  return Boolean(nestedStatus && /^(?:fail(?:ed|ure)?|error)$/i.test(nestedStatus));
+}
+
+/** Stores a background test command under its task id for the later TaskOutput call. */
+export function recordTddBackgroundTest(path, taskId, command) {
+  if (!taskId || !isTestCommand(command)) return false;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const locked = withStateFileLockSync(path, () => {
+      const state = readTddState(path);
+      const current = state[BACKGROUND_TESTS_FIELD];
+      const tests = current && typeof current === 'object' && !Array.isArray(current) ? { ...current } : {};
+      tests[taskId] = command;
+      const keys = Object.keys(tests);
+      for (const stale of keys.slice(0, Math.max(0, keys.length - BACKGROUND_TESTS_MAX))) delete tests[stale];
+      state[BACKGROUND_TESTS_FIELD] = tests;
+      atomicWriteFileSync(path, JSON.stringify(state, null, 2));
+    });
+    return locked.acquired === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The state fields of a terminal TaskOutput call for a mapped background test, and consumes the mapping. */
+export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
+  if (!taskId) return [];
+  try {
+    let command = null;
+    const locked = withStateFileLockSync(path, () => {
+      const state = readTddState(path);
+      const tests = state[BACKGROUND_TESTS_FIELD];
+      if (!tests || typeof tests !== 'object' || Array.isArray(tests) || typeof tests[taskId] !== 'string') return;
+      command = tests[taskId];
+      const rest = { ...tests };
+      delete rest[taskId];
+      if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];
+      else state[BACKGROUND_TESTS_FIELD] = rest;
+      atomicWriteFileSync(path, JSON.stringify(state, null, 2));
+    });
+    return locked.acquired && command ? tddFieldsOfBash(command, { failed }) : [];
+  } catch {
+    return [];
+  }
 }
 
 /** The parsed state file; a missing, unreadable or malformed file is an empty state. */

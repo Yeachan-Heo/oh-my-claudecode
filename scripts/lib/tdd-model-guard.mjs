@@ -3,7 +3,8 @@
 // call (scripts/provider/lib/claude-child.cjs) judges the change against three rules. It runs only while the tdd skill is armed
 // for the session (skillAt in tdd-guard.json). Fail-open: a failed or timed-out call, an answer that is neither ALLOW nor
 // DENY, or a missing binary lets the write through. Time limit 20 s. The binary is OMC_TDD_GUARD_CLAUDE_BIN when set (tests use a
-// stub), otherwise claude from PATH. The idea of a model check comes from tdd-guard (MIT); the text here is written for this guard.
+// stub), otherwise claude from PATH outside generated provider shim directories. The idea of a model check comes from
+// tdd-guard (MIT); the text here is written for this guard.
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -57,7 +58,7 @@ export async function modelTddRefusal({ rel, data, state, env = process.env }) {
       change,
     ].join('\n');
     const run = await runClaudeChild({
-      binary: env.OMC_TDD_GUARD_CLAUDE_BIN || 'claude',
+      ...(env.OMC_TDD_GUARD_CLAUDE_BIN ? { binary: env.OMC_TDD_GUARD_CLAUDE_BIN } : {}),
       role: SYSTEM_PROMPT,
       prompt,
       timeoutMs: MODEL_TIMEOUT_MS,

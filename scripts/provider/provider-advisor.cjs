@@ -197,6 +197,8 @@ if (isForeignProvider(env) && !ownSessionAddress()) finish(2, S.REFUSED_ENV, 'th
 
 // Env without the provider: the helpers of env.cjs plus every ANTHROPIC_*; PATH without the shim directories.
 const clean = childEnv(env);
+// The advisor child keeps the team worker context variables (the profile of the advisor reads them for the prompt).
+for (const [key, value] of Object.entries(env)) if (/^OMC_TEAM_/.test(key) && typeof value === 'string') clean[key] = value;
 clean.PATH = pathEntries.join(':');
 // Kill switches in the env of the advisor process: the advisor does not call the native advisor on its own transcript (double cost) and the OMC hooks do not load.
 // childEnv sets the same two switches for the other callers of the launcher; they stay here so the advisor's own guarantee reads in this file.
