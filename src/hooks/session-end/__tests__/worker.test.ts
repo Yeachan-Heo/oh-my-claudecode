@@ -33,6 +33,7 @@ const actionRunner = vi.hoisted(() => ({
 }));
 
 const releaseFaults = vi.hoisted(() => ({ remaining: 0, stallMs: 0, calls: 0 }));
+const reapHooks = vi.hoisted(() => ({ afterReap: null as null | (() => void) }));
 
 vi.mock('../index.js', () => actions);
 vi.mock('../cleanup-manifest.js', async (importOriginal) => {
@@ -43,6 +44,13 @@ vi.mock('../cleanup-manifest.js', async (importOriginal) => {
       releaseFaults.calls++;
       if (releaseFaults.remaining > 0) { releaseFaults.remaining--; if (releaseFaults.stallMs) vi.setSystemTime(Date.now() + releaseFaults.stallMs); return null; }
       return actual.releaseSessionEndJob(...args);
+    },
+    reapStaleSessionEndOwner: (...args: Parameters<typeof actual.reapStaleSessionEndOwner>) => {
+      const job = actual.reapStaleSessionEndOwner(...args);
+      const afterReap = reapHooks.afterReap;
+      reapHooks.afterReap = null;
+      afterReap?.();
+      return job;
     },
   };
 });
@@ -79,6 +87,7 @@ afterEach(() => {
   releaseFaults.remaining = 0;
   releaseFaults.stallMs = 0;
   releaseFaults.calls = 0;
+  reapHooks.afterReap = null;
   processIdentity.getProcessStartIdentity.mockResolvedValue('test-process-start');
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
   vi.useRealTimers();
@@ -577,6 +586,29 @@ describe('SessionEnd durable worker', () => {
       owner: null,
       actions: { 'team-cleanup': { status: 'completed', attempts: 2 }, callback: { status: 'completed' } },
     });
+  });
+
+  it('arms no retry when another worker takes a live lease between a dead owner reap and the claim', async () => {
+    vi.useFakeTimers();
+    const directory = project();
+    const sessionId = 'reaped-then-taken-by-live-owner';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: [] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    // The dead owner's 750 ms lease lapses with no runner in flight, so the reap succeeds.
+    expect(claimSessionEndJob(directory, sessionId, 'dead-owner', 'dead-identity', Date.now() + 5_000)).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(1_000);
+    // After this worker's reap and before its claim, worker C takes the job and starts a bounded runner.
+    reapHooks.afterReap = () => {
+      expect(claimSessionEndJob(directory, sessionId, 'worker-c', 'c-identity', Date.now() + 5_000)).not.toBeNull();
+      const claimed = claimSessionEndAction(directory, sessionId, 'worker-c', 'team-cleanup', Date.now() + 5_000)!;
+      expect(markSessionEndActionRunner(directory, sessionId, 'worker-c', 'team-cleanup', claimed.actions['team-cleanup'].runner!.runnerNonce, 'started')).not.toBeNull();
+    };
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(readSessionEndJob(directory, sessionId)).toMatchObject({ owner: { nonce: 'worker-c' } });
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   describe('workerEnvironment()', () => {
