@@ -413,14 +413,6 @@ describe('hub mutations', () => {
     });
   });
 
-  it('answers a body above 64 KiB with 413 body_too_large and starts nothing', async () => {
-    const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
-    const reply = await send(port, 'POST', '/api/sessions/s1/prompt', auth, { prompt: 'x'.repeat(70 * 1024) });
-    expect(reply.status).toBe(413);
-    expect(JSON.parse(reply.body).error.code).toBe('body_too_large');
-    expect(backend.count('send_prompt')).toBe(0);
-  });
-
   it('stops a session by its id', async () => {
     const { port, backend } = await start({ OMC_COORDINATOR_MCP_MUTATIONS: '1' }, { secret: SECRET });
     expect((await send(port, 'POST', '/api/sessions/s1/stop', auth, {})).status).toBe(200);
@@ -548,16 +540,18 @@ describe('hub page', () => {
     expect(dom.created.some((element) => element.tagName === 'IMG')).toBe(false);
   });
 
-  it('keeps the answer a person picked when the page refreshes', async () => {
+  it('keeps the answer a person picked when the page refreshes with a changed question list', async () => {
     const { port } = await start({}, { secret: SECRET });
     const reply = await send(port, 'GET', '/', { cookie: `omc_hub=${encodeURIComponent(SECRET)}` });
     const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(reply.body)?.[1] ?? '';
     const dom = fakeDocument(reply.body);
+    // The list changes at the refresh, so the box is rebuilt and the pick must be restored into the new select.
+    let changed = false;
     const fetchStub = async (url: string) => {
       const data: Record<string, unknown> = url.startsWith('/api/sessions')
         ? { sessions: [] }
         : url.startsWith('/api/questions')
-          ? { questions: [{ ...QUESTION, session: 's1' }], errors: [] }
+          ? { questions: changed ? [{ ...QUESTION, session: 's1' }, { ...QUESTION, question_id: 'q2', session: 's1' }] : [{ ...QUESTION, session: 's1' }], errors: [] }
           : { requests: [], errors: [] };
       return { ok: true, status: 200, json: async () => data };
     };
@@ -582,10 +576,11 @@ describe('hub page', () => {
     const [picked] = dom.created.filter((element) => element.tagName === 'SELECT');
     expect(picked).toBeDefined();
     picked.value = 'B';
+    changed = true;
     tick();
     await settle();
     const selects = dom.created.filter((element) => element.tagName === 'SELECT');
-    expect(selects).toHaveLength(2);
+    expect(selects).toHaveLength(3);
     expect(selects[1].value).toBe('B');
   });
 

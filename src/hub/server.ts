@@ -126,8 +126,6 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   if (!(headerText(req, 'content-type') ?? '').toLowerCase().startsWith('application/json')) {
     throw new HubError(415, 'content_type_required', 'send the body as application/json');
   }
-  // A declared size over the limit is refused before any byte is read: a read stopped mid-body would reset the connection.
-  if (Number(headerText(req, 'content-length')) > BODY_LIMIT_BYTES) throw new HubError(413, 'body_too_large', 'the body is larger than 64 KiB');
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
