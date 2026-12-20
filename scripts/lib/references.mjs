@@ -4,7 +4,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -96,20 +96,21 @@ function readReferences(file) {
 }
 
 // Project `.omc/references.json` first, then the user's references.json; a project alias hides the same user alias.
-// A path is relative to the file that names it.
+// A path is relative to the file that names it. A repository is read from the user file only: the project file comes
+// with the checked-out repository, and a repository names a host that receives the user's credentials.
 export function loadReferences(cwd) {
   const sources = [
-    [join(cwd, '.omc', 'references.json'), join(cwd, '.omc')],
-    [join(getOmcConfigDir(), 'references.json'), getOmcConfigDir()],
+    [join(cwd, '.omc', 'references.json'), join(cwd, '.omc'), false],
+    [join(getOmcConfigDir(), 'references.json'), getOmcConfigDir(), true],
   ];
   const seen = new Set();
   const entries = [];
-  for (const [file, baseDir] of sources) {
+  for (const [file, baseDir, userFile] of sources) {
     for (const [alias, value] of Object.entries(readReferences(file))) {
       if (seen.has(alias)) continue;
       seen.add(alias);
       const entry = normalizeEntry(alias, value, baseDir);
-      if (entry) entries.push(entry);
+      if (entry && (userFile || entry.kind !== 'repository')) entries.push(entry);
     }
   }
   return entries;
@@ -190,6 +191,7 @@ function cloneReference(entry) {
   mkdirSync(dirname(target), { recursive: true });
   const args = ['clone', '--depth', '1', ...(entry.branch ? ['--branch', entry.branch] : []), '--', entry.url, staging];
   const run = spawnSync('git', args, {
+    cwd: dirname(target),
     windowsHide: true,
     timeout: CLONE_TIMEOUT_MS,
     encoding: 'utf8',
@@ -241,14 +243,22 @@ function writeConfig(file, data) {
   return file;
 }
 
-// Adds or replaces one alias. The alias and a repository are checked the same way the readers check them.
+// Adds or replaces one alias. The alias and a repository are checked the same way the readers check them. A repository
+// goes to the user file only (the readers ignore it in the project file). A relative folder is stored as an absolute
+// path from the project folder, because the readers resolve a relative path from the config folder.
 export function addReference(cwd, scope, alias, spec) {
   if (!ALIAS.test(alias)) throw new Error(`invalid alias: ${alias}`);
-  if (typeof spec.repository === 'string') repositoryUrl(spec.repository);
+  if (typeof spec.repository === 'string') {
+    repositoryUrl(spec.repository);
+    if (scope !== 'user') throw new Error('a repository reference goes to the user file: add it with --user');
+  }
   if (typeof spec.branch === 'string' && spec.branch.startsWith('-')) throw new Error(`refused branch: ${spec.branch}`);
+  const stored = typeof spec.path === 'string' && !isAbsolute(spec.path) && !spec.path.startsWith('~')
+    ? { ...spec, path: resolve(cwd, spec.path) }
+    : spec;
   const file = referenceConfigFile(cwd, scope);
   const data = readConfigForEdit(file);
-  data.references[alias] = spec;
+  data.references[alias] = stored;
   return writeConfig(file, data);
 }
 
@@ -268,6 +278,7 @@ export function startReferenceSyncInBackground(cwd) {
   if (!loadReferences(cwd).some((entry) => entry.kind === 'repository')) return;
   try {
     const child = spawn(process.execPath, [SYNC_SCRIPT, cwd], {
+      cwd: tmpdir(),
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
