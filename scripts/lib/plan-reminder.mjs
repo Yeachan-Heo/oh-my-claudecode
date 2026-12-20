@@ -84,15 +84,22 @@ function isInside(directory, path) {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-// The real paths of the plan directories. A symlinked plan must resolve into one of them.
+function realpathOrNull(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+// The real paths of the plan directories that lie inside the project, its OMC state root or the Claude config dir. A plan directory
+// that resolves elsewhere (a symlink, or a plansDirectory setting) holds no plan. A missing plans directory holds no plan either.
 function realPlanDirectories(directory, omcRoot) {
+  const roots = [directory, omcRoot, getClaudeConfigDir()].map(realpathOrNull).filter((root) => root !== null);
   const dirs = [];
   for (const dir of planDirectories(directory, omcRoot)) {
-    try {
-      dirs.push(realpathSync(dir.path));
-    } catch {
-      // A missing plans directory holds no plan.
-    }
+    const real = realpathOrNull(dir.path);
+    if (real !== null && roots.some((root) => isInside(root, real))) dirs.push(real);
   }
   return dirs;
 }
