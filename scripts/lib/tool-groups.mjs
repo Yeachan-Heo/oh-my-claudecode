@@ -37,7 +37,10 @@ const DISABLE_TOOLS_GROUP_MAP = {
   'image': 'image',
   'acp': 'acp',
   'binary': 'binary',
+  'memory-directives': 'memory-directives',
   'artifact': 'artifact',
+  'testreport': 'testreport',
+  'web': 'web',
 };
 
 // Groups that are off until OMC_ENABLE_TOOLS names them.
@@ -55,7 +58,10 @@ const OPT_IN_GROUPS = [
   'image',
   'acp',
   'binary',
+  'memory-directives',
   'artifact',
+  'testreport',
+  'web',
 ];
 
 function parseGroupList(value) {
