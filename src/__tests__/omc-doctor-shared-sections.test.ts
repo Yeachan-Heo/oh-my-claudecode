@@ -852,6 +852,15 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         // A fence opened on an item's continuation line belongs to that item and ends at a sibling.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  ~~~\n  example\n- # **Rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // The host's closer starts with the opener's marker and may mix the two fence characters.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '```\ncode\n```~~\n\n**Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // Indented code is measured from the owning item's content column, so this is a heading, not code.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '1. notes\n\n    # **Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A comment opened on an item's continuation line belongs to that item and ends at a sibling.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '- notes\n\n  <!--\n- # **Rules** @omc.md\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // A heading inside a blockquote is a block boundary, so backticks on either side cannot pair across it.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '> intro `\n> # **Rules** @omc.md\n> outro `\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });

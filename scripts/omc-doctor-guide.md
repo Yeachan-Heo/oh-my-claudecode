@@ -167,10 +167,10 @@ const stripCode = (text) => {
   const defTitleRe = /^ {0,3}(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))[ \t]*$/;
   const fenceSource = (line) => line.replace(/^(?: {0,3}(?:>|[*+-](?=[ \t])|\d{1,9}[.)](?=[ \t]))[ \t]?)+/, '');
   const fenceCloser = (line, fence) => {
-    if (!fence.container) return line.match(/^ {0,3}(`+|~+)[ \t]*$/);
-    const source = fenceSource(line);
-    const indent = source.length - source.trimStart().length;
-    return source.slice(Math.min(indent, fence.column)).match(/^ {0,3}(`+|~+)[ \t]*$/);
+    const source = fence.container
+      ? (() => { const stripped = fenceSource(line); return stripped.slice(Math.min(stripped.length - stripped.trimStart().length, fence.column)); })()
+      : line;
+    return source.match(/^ {0,3}([~`]+)[ \t]*$/);
   };
   const inFenceContainer = (line, fence) => {
     if (/^[ \t]*$/.test(line)) return !fence.quoteDepth;
@@ -203,6 +203,17 @@ const stripCode = (text) => {
     const marker = body.match(/^( {0,3})(?:[*+-]|\d{1,9}[.)])[ \t]/);
     return marker ? marker[1].length : -1;
   };
+  const itemContentColumn = (line) => {
+    const body = line.replace(/^(?: {0,3}>[ \t]?)+/, '');
+    const marker = body.match(/^( {0,3}(?:[*+-]|\d{1,9}[.)]))([ \t]+)/);
+    return marker ? marker[1].length + marker[2].length : -1;
+  };
+  const indentWidth = (line) => {
+    let width = 0;
+    for (const character of line.match(/^[ \t]*/)[0]) width += character == '\t' ? 4 : 1;
+    return width;
+  };
+  const codeIndented = (line) => indentWidth(line) >= (currentItemCol >= 0 ? currentItemCol + 4 : 4);
   const openFence = (line) => {
     if (comment) return false;
     const fenceLine = fenceSource(line);
@@ -243,6 +254,7 @@ const stripCode = (text) => {
   let rawTag = null;
   let rawTagItem = -1;
   let currentItem = -1;
+  let currentItemCol = -1;
   let rawUntil = null;
   let rawBlock = false;
   let rawBlockItem = -1;
@@ -326,7 +338,7 @@ const stripCode = (text) => {
     if (fence) {
       const inContainer = !fence.container || (!fenceListBreak(line, fence) && inFenceContainer(line, fence));
       const close = inContainer ? fenceCloser(line, fence) : null;
-      if (close && close[1][0] === fence.marker[0] && close[1].length >= fence.marker.length) { fence = null; continue; }
+      if (close && close[1].startsWith(fence.marker)) { fence = null; continue; }
       // A line that leaves the fence's container ends the container and the fence; the line itself is read again below.
       if (inContainer) continue;
       fence = null;
@@ -350,13 +362,13 @@ const stripCode = (text) => {
       lastDepth = depth;
       lastKey = key;
     }
-    if (newItem) currentItem = itemMarkerIndent(line);
-    else if (!/^[ \t]*$/.test(line) && currentItem >= 0 && line.length - line.trimStart().length <= currentItem) currentItem = -1;
+    if (newItem) { currentItem = itemMarkerIndent(line); currentItemCol = itemContentColumn(line); }
+    else if (!/^[ \t]*$/.test(line) && currentItem >= 0 && line.length - line.trimStart().length <= currentItem) { currentItem = -1; currentItemCol = -1; }
     if (code && (/^[ \t]*$/.test(line) || blockLine || newItem)) code = 0;
     // A fenced code block interrupts a paragraph, so its opener is read before an open inline-code span suppresses blocks.
     if (openFence(line)) continue;
     const rawBlank = /^[ \t]*$/.test(line);
-    const rawIndented = /^(?: {4}| {0,3}\t)/.test(line);
+    const rawIndented = codeIndented(line);
     // HTML blocks of types 1-6 interrupt a paragraph, so they are read before an open inline-code span suppresses blocks.
     if (openRaw(line)) continue;
     // A block that ends mid-line leaves a suffix that can open another block of its own: read it again.
@@ -397,9 +409,9 @@ const stripCode = (text) => {
     }
     const hadComment = comment;
     const stripped = withoutComments(line);
-    if (!hadComment && comment && newItem) commentItem = true;
+    if (!hadComment && comment && (newItem || currentItem >= 0)) commentItem = true;
     const blank = /^[ \t]*$/.test(stripped);
-    const indented = /^(?: {4}| {0,3}\t)/.test(stripped);
+    const indented = codeIndented(stripped);
     if (inIndented) {
       if (blank || indented) continue;
       inIndented = false;
