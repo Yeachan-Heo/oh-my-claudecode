@@ -5,6 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
+import { getRuntimeDir, getSessionLockPath } from '../../../python-repl/paths.js';
 import { LSP_DAEMON_MAX_LINE_LENGTH, LineReader, type LspToolResult } from '../protocol.js';
 import { LspDaemonConnection, LspDaemonUnavailableError } from '../client.js';
 import { LSP_DAEMON_IDLE_MS, startLspDaemonServer, type LspDaemonServer, type LspDaemonTool } from '../server.js';
@@ -714,6 +715,20 @@ describe('LSP daemon ensure', () => {
     const defaultPath = resolveLspDaemonPaths().socketPath;
     process.env.OMC_PYTHON_LSP = 'basedpyright';
     expect(resolveLspDaemonPaths().socketPath).not.toBe(defaultPath);
+  });
+
+  it.runIf(process.platform === 'linux')('the fallback runtime root, daemon files and start lock are per user', () => {
+    delete process.env.XDG_RUNTIME_DIR;
+    const getuid = vi.spyOn(process, 'getuid').mockReturnValue(4242);
+    try {
+      const runtimeDir = getRuntimeDir();
+      expect(runtimeDir).toBe(path.join('/tmp', 'omc-4242', 'runtime'));
+      const paths = resolveLspDaemonPaths();
+      expect(paths.dir.startsWith(runtimeDir + path.sep)).toBe(true);
+      expect(getSessionLockPath(`lsp-daemon-${path.basename(paths.socketPath)}`).startsWith(runtimeDir + path.sep)).toBe(true);
+    } finally {
+      getuid.mockRestore();
+    }
   });
 });
 
