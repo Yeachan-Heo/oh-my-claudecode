@@ -710,7 +710,7 @@ function heredocAt(heredocs, start) {
   return index.get(start);
 }
 
-// The words xargs makes of its input: an unquoted blank or newline ends a word, quote characters and backslashes are removed (a backslash keeps the next character).
+// The words xargs makes of its input: an unquoted blank or newline ends a word, quote characters are removed, and a backslash outside quotes keeps the next character (inside quotes it is an ordinary character, as GNU xargs reads it).
 const xargsWords = (text) => {
   const words = [];
   let word = '';
@@ -721,7 +721,7 @@ const xargsWords = (text) => {
     if (quote === null && (c === ' ' || c === '\t' || c === '\n')) { if (inWord) words.push(word); word = ''; inWord = false; }
     else if (quote === null && (c === '"' || c === "'")) { quote = c; inWord = true; }
     else if (c === quote) quote = null;
-    else if (c === '\\' && quote !== "'") { word += text[++i] ?? ''; inWord = true; }
+    else if (c === '\\' && quote === null) { word += text[++i] ?? ''; inWord = true; }
     else { word += c; inWord = true; }
   }
   if (inWord) words.push(word);
