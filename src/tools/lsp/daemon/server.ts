@@ -6,7 +6,8 @@
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
-import { getCurrentProcessStartTime, isProcessAlive } from '../../python-repl/session-lock.js';
+import { createHash } from 'crypto';
+import { getCurrentProcessStartTime, isProcessAlive, SessionLock } from '../../python-repl/session-lock.js';
 import {
   LSP_DAEMON_PROTOCOL_VERSION,
   LineReader,
@@ -90,12 +91,21 @@ async function claimPidFile(pidPath: string, content: string): Promise<void> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }
-  const stale = readPidRecord(pidPath);
-  if (stale && (await isProcessAlive(stale.pid, stale.startTime))) {
-    throw new Error(`an LSP daemon is already running as pid ${stale.pid}`);
+  // Only one process may re-read, reject or replace an existing pid file at a time. Without this lock two processes
+  // recovering the same stale file can each unlink it after the other has already written the live record.
+  const lockId = createHash('sha256').update(pidPath).digest('hex').slice(0, 16);
+  const lock = new SessionLock(`lsp-daemon-pid-${lockId}`);
+  await lock.acquire();
+  try {
+    const current = readPidRecord(pidPath);
+    if (current && (await isProcessAlive(current.pid, current.startTime))) {
+      throw new Error(`an LSP daemon is already running as pid ${current.pid}`);
+    }
+    fs.rmSync(pidPath, { force: true });
+    fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
+  } finally {
+    await lock.release();
   }
-  fs.rmSync(pidPath, { force: true });
-  fs.writeFileSync(pidPath, content, { mode: 0o600, flag: 'wx' });
 }
 
 /**

@@ -56,6 +56,27 @@ describe('LSP daemon start and attach failures', () => {
     });
   });
 
+  it('concurrent starts reclaiming one stale pid file leave the winner pid file intact', async () => {
+    const paths = pathsIn('concurrent-crashed');
+    fs.writeFileSync(paths.pidPath, JSON.stringify({ pid: 2_000_000_000, startTime: 1, protocol: 1 }), { mode: 0o600 });
+
+    const results = await Promise.allSettled([
+      startLspDaemonServer({ socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
+      startLspDaemonServer({ socketPath: paths.socketPath, pidPath: paths.pidPath, tools: [hoverTool()] }),
+    ]);
+    for (const result of results) {
+      if (result.status === 'fulfilled') servers.push(result.value);
+    }
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
+    expect(JSON.parse(fs.readFileSync(paths.pidPath, 'utf8')).pid).toBe(process.pid);
+    const connection = await connect(paths);
+    await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'hover /work/a.ts' }],
+    });
+  });
+
   it('a start on a socket that still answers refuses, and does not remove the socket', async () => {
     const paths = pathsIn('live-socket');
     await serve(paths, [hoverTool()]);

@@ -1366,6 +1366,8 @@ export class LspClientManager {
       return null;
     }
 
+    const teardown = this.disconnecting;
+    if (teardown) await teardown;
     const generation = this.clientGeneration;
     const devContainerContext = await resolveDevContainerContext(workspaceRoot);
     this.assertNotSuperseded(generation);
@@ -1391,6 +1393,8 @@ export class LspClientManager {
       throw new Error(`No language server available for: ${filePath}`);
     }
 
+    const teardown = this.disconnecting;
+    if (teardown) await teardown;
     const generation = this.clientGeneration;
     const devContainerContext = await resolveDevContainerContext(workspaceRoot);
     this.assertNotSuperseded(generation);
