@@ -266,8 +266,13 @@ export function recordTddBackgroundTest(path, taskId, command) {
       const state = readTddState(path);
       const current = state[BACKGROUND_TESTS_FIELD];
       const tests = current && typeof current === 'object' && !Array.isArray(current) ? { ...current } : {};
-      // The revision of the latest test edit at launch: a completion after a newer test edit is stale.
-      tests[taskId] = { command, testRevision: isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null };
+      // The latest test edit and test-run stamps at launch: a completion after a newer edit or run is stale.
+      tests[taskId] = {
+        command,
+        testRevision: isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null,
+        redRevision: isStamp(state.lastRedAt) ? state.lastRedAt : null,
+        greenRevision: isStamp(state.lastGreenAt) ? state.lastGreenAt : null,
+      };
       const keys = Object.keys(tests);
       for (const stale of keys.slice(0, Math.max(0, keys.length - BACKGROUND_TESTS_MAX))) delete tests[stale];
       state[BACKGROUND_TESTS_FIELD] = tests;
@@ -292,10 +297,16 @@ export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
       const entry = tests[taskId];
       const storedCommand = typeof entry === 'string' ? entry : entry && typeof entry === 'object' && typeof entry.command === 'string' ? entry.command : null;
       if (!storedCommand) return;
-      const storedRevision = entry && typeof entry === 'object' && isStamp(entry.testRevision) ? entry.testRevision : null;
-      const currentRevision = isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null;
+      const storedTestRevision = entry && typeof entry === 'object' && isStamp(entry.testRevision) ? entry.testRevision : null;
+      const storedRedRevision = entry && typeof entry === 'object' && isStamp(entry.redRevision) ? entry.redRevision : null;
+      const storedGreenRevision = entry && typeof entry === 'object' && isStamp(entry.greenRevision) ? entry.greenRevision : null;
+      const currentTestRevision = isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null;
+      const currentRedRevision = isStamp(state.lastRedAt) ? state.lastRedAt : null;
+      const currentGreenRevision = isStamp(state.lastGreenAt) ? state.lastGreenAt : null;
       command = storedCommand;
-      fresh = storedRevision === currentRevision;
+      fresh = storedTestRevision === currentTestRevision
+        && storedRedRevision === currentRedRevision
+        && storedGreenRevision === currentGreenRevision;
       const rest = { ...tests };
       delete rest[taskId];
       if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];

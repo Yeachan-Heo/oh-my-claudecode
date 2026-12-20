@@ -10,7 +10,7 @@ import { join, sep, resolve } from 'path';
 import { readStdin } from './lib/stdin.mjs';
 import { atomicWriteFileSync, withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
-import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputTaskId, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
+import { recordTddFields, tddFieldsOfBash, tddFieldsOfTaskOutput, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 // Opt-in repeated-failure series helpers (OMC_JEV_FAILURE_SERIES=1): the series key, the nudge
 // and final thresholds. Unused while the switch is off.
 import { errorSeriesKey, finalThreshold, nudgeThreshold } from './lib/jev-failure-signature.mjs';
@@ -443,7 +443,9 @@ async function main() {
           recordTddFields(writePath, fields);
         } else if (toolName === 'TaskOutput') {
           const taskId = tddTaskOutputTaskId(data.tool_input, error);
-          if (taskId) {
+          const status = tddTaskOutputStatus(error);
+          // A failed poll (for example an unreadable output file) is not a failed test result: keep the mapping for a later poll.
+          if (taskId && tddTaskOutputTerminal(status) && tddTaskOutputFailed(error, status)) {
             const { writePath } = await resolveSessionStatePathsForHook(directory, TDD_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: TDD_STATE_FILE });
             const taskFields = tddFieldsOfTaskOutput(writePath, taskId, { failed: true });
             if (taskFields.length > 0) recordTddFields(writePath, taskFields);

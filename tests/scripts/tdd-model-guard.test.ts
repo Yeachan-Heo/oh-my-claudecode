@@ -5,7 +5,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -29,6 +29,7 @@ let input = '';
 process.stdin.on('data', (chunk) => { input += chunk; });
 process.stdin.on('end', () => {
   if (process.env.STUB_MARK) appendFileSync(process.env.STUB_MARK, 'called\\n');
+  if (process.env.STUB_PROMPT) appendFileSync(process.env.STUB_PROMPT, input);
   if (process.env.STUB_MODE === 'fail') process.exit(1);
   const answer = process.env.STUB_ANSWER || 'DENY: the test covers two behaviours';
   process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: answer }) + '\\n');
@@ -55,8 +56,8 @@ interface HookRun {
   detail: string;
 }
 
-function runHook(payload: Record<string, unknown>, env: Record<string, string>): HookRun {
-  const run = spawnSync(process.execPath, [RUN_CJS, join('scripts', 'pre-tool-enforcer.mjs')], {
+function runHookOn(script: string, payload: Record<string, unknown>, env: Record<string, string>): HookRun {
+  const run = spawnSync(process.execPath, [RUN_CJS, join('scripts', script)], {
     cwd: REPO,
     encoding: 'utf8',
     input: JSON.stringify({ session_id: SID, cwd: ws, ...payload }),
@@ -73,6 +74,9 @@ function runHook(payload: Record<string, unknown>, env: Record<string, string>):
   const specific = output.hookSpecificOutput;
   return { denied: specific?.permissionDecision === 'deny', reason: specific?.permissionDecisionReason ?? '', detail };
 }
+
+const runHook = (payload: Record<string, unknown>, env: Record<string, string>): HookRun =>
+  runHookOn('pre-tool-enforcer.mjs', payload, env);
 
 const MODEL_ON = { OMC_TDD_GUARD_MODEL: '1' };
 const SKILL_TDD = { tool_name: 'Skill', tool_input: { skill: 'tdd' } };
@@ -110,6 +114,28 @@ describe('TDD model check through the production hook entry (command variant, OM
     expect(existsSync(mark), 'the model was asked').toBe(true);
     expect(run.detail, 'the skipped check is visible on stderr').toContain('model check skipped');
     expect(run.detail, 'the exit code is named').toContain('exited with code 1');
+  });
+
+  it('describes the test state as not red when a green run is newer than the red run', () => {
+    runHook(SKILL_TDD, MODEL_ON);
+    runHookOn('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'npx vitest run' },
+      tool_response: 'Error: Exit code 1\n FAIL  src/a.test.ts',
+    }, MODEL_ON);
+    runHookOn('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'npx vitest run' },
+      tool_response: 'Test Files 1 passed (1)\n Tests 6 passed (6)',
+    }, MODEL_ON);
+    const promptFile = join(dir, 'prompt.txt');
+    const run = runHook(EDIT_SOURCE, { ...MODEL_ON, STUB_ANSWER: 'ALLOW', STUB_PROMPT: promptFile });
+    expect(run.denied, `allowed by the model: ${run.detail}`).toBe(false);
+    const prompt = readFileSync(promptFile, 'utf8');
+    expect(prompt).toContain('Test state: no red test run after the last test edit');
+    expect(prompt).not.toContain('Test state: the last test run was red after the last test edit');
   });
 
   it('without the tdd skill the model is not asked', () => {

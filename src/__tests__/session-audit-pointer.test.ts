@@ -29,7 +29,7 @@ function writeLatest(consumed: boolean): void {
   }));
 }
 
-function startSession(source: string | undefined): string {
+function startSession(source: string | undefined, extraEnv: Record<string, string> = {}): string {
   const payload: Record<string, unknown> = { hook_event_name: 'SessionStart', session_id: 'sess-next', cwd: project };
   if (source) payload.source = source;
   const stdout = execFileSync(process.execPath, [SESSION_START], {
@@ -42,6 +42,7 @@ function startSession(source: string | undefined): string {
       OMC_STATE_DIR: stateDir,
       OMC_NOTIFY: '0',
       OMC_HOOK_BACKGROUND_CHILD: '1',
+      ...extraEnv,
     },
     timeout: 20000,
   });
@@ -76,6 +77,16 @@ describe('session audit pointer after /clear', () => {
     const context = startSession('clear');
     expect(context).toContain('[SESSION AUDIT]');
     expect(context).toContain(join(auditsRoot, 'sess-audited', 'verdict.md'));
+    expect(JSON.parse(readFileSync(latestPath(), 'utf8')).consumed).toBe(true);
+  });
+
+  it('keeps the pointer unconsumed when the block does not survive the context budget', () => {
+    writeLatest(false);
+    const first = startSession('clear', { OMC_SESSION_START_CONTEXT_BUDGET: '100' });
+    expect(first).not.toContain('read it before continuing the work it judged');
+    expect(JSON.parse(readFileSync(latestPath(), 'utf8')).consumed).toBe(false);
+    const second = startSession('clear');
+    expect(second).toContain('[SESSION AUDIT]');
     expect(JSON.parse(readFileSync(latestPath(), 'utf8')).consumed).toBe(true);
   });
 

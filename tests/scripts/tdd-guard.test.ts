@@ -364,6 +364,23 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the red run is newer than the test edit').toBe(false);
   });
 
+  it('rejects a background failure superseded by a newer green run', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-superseded', STRICT);
+    POST_BASH('npx vitest run', PASS, STRICT);
+    READ_BACKGROUND_OUTPUT('bg-superseded', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the old failure cannot override the newer green run').toBe(true);
+  });
+
+  it('a TaskOutput read error records no red and keeps the background mapping', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-read-error', STRICT);
+    FAIL_BACKGROUND_OUTPUT('bg-read-error', 'Error: ENOENT: no such file or directory, open /tmp/bg-read-error.output', STRICT);
+    expect(preEditSource().denied, 'a retrieval error is not a failed test').toBe(true);
+    READ_BACKGROUND_OUTPUT('bg-read-error', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the mapping survived and the actual failure records red').toBe(false);
+  });
+
   it('a background test launch does not turn a red state green; its failed TaskOutput keeps it red', () => {
     editTest();
     FAIL_BASH('npx vitest run', STRICT);

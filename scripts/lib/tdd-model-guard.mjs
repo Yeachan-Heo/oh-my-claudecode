@@ -48,7 +48,9 @@ export function parseModelAnswer(stdout) {
 export async function modelTddRefusal({ rel, data, state, env = process.env }) {
   if (!isStamp(state.skillAt)) return null;
   try {
-    const redAfterEdit = isStamp(state.lastRedAt) && (!isStamp(state.lastTestEditAt) || state.lastRedAt > state.lastTestEditAt);
+    const redAfterEdit = isStamp(state.lastRedAt)
+      && (!isStamp(state.lastTestEditAt) || state.lastRedAt > state.lastTestEditAt)
+      && (!isStamp(state.lastGreenAt) || state.lastRedAt > state.lastGreenAt);
     const change = JSON.stringify(data?.tool_input ?? data?.toolInput ?? {}).slice(0, MAX_CHANGE_CHARS);
     const prompt = [
       `File: ${rel}`,

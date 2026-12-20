@@ -221,6 +221,23 @@ describe('session audit bundle', () => {
     expect(text).not.toContain('abcdefghijklmnop');
   });
 
+  it('keeps task notifications out of user requests and retains them as evidence', () => {
+    const sid = 'sess-notify';
+    const notification = '<task-notification>\n<task-id>bg1</task-id>\n<status>completed</status>\n<summary>Background agent finished.</summary>\n</task-notification>';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Pierwsza prosba.' } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(2), message: { role: 'user', content: notification } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(3), message: { role: 'user', content: 'Druga prosba.' } }),
+    ].join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', work], { env: { OMC_STATE_DIR: join(root, 'state-notify') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.userRequests.map((q) => textOf(q.text))).toEqual(['Pierwsza prosba.', 'Druga prosba.']);
+    expect(bundle.taskNotifications).toHaveLength(1);
+    expect(textOf(bundle.taskNotifications[0].text)).toContain('<task-id>bg1</task-id>');
+    expect(textOf(bundle.taskNotifications[0].text)).toContain('Background agent finished.');
+  });
+
   it('does not take the compact summary or a meta record for a user request', () => {
     const sid = 'sess-compact';
     writeSessionTranscript(sid, [

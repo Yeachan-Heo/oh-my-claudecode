@@ -53,6 +53,9 @@ export const LIMITS = Object.freeze({
   artifactSnapshots: 40,
   artifactSnapshotChars: 20000,
   artifactSnapshotFileChars: 8000,
+  notificationEntries: 40,
+  notificationChars: 4000,
+  notificationsTotal: 8000,
   focusChars: 2000,
   totalChars: 120000,
 });
@@ -241,6 +244,32 @@ function requestsOf(entries) {
   return { requests, dropped };
 }
 
+// Native background-task notifications are evidence, not user-authored requests; they get their own capped rows.
+function taskNotificationsOf(entries) {
+  const notifications = [];
+  let used = 0;
+  let dropped = 0;
+  for (const entry of entries) {
+    if (entry.kind !== 'notification') continue;
+    if (notifications.length >= LIMITS.notificationEntries) { dropped += 1; continue; }
+    const first = capped(entry.text, LIMITS.notificationChars);
+    let text = first.text;
+    let cut = first.truncatedChars;
+    if (!text.trim()) continue;
+    const room = LIMITS.notificationsTotal - used;
+    if (room <= 0) { dropped += 1; continue; }
+    if (text.length > room) { cut += text.length - room; text = text.slice(0, room); }
+    used += text.length;
+    notifications.push({
+      ts: entry.ts,
+      ...(entry.agent ? { agent: entry.agent } : {}),
+      text: chunks(text),
+      ...(cut ? { truncatedChars: cut } : {}),
+    });
+  }
+  return { notifications, dropped };
+}
+
 // Tool calls in time order, each with the result that answers it; compaction markers are kept as their own entries.
 function traceCandidates(entries) {
   const results = new Map();
@@ -300,8 +329,10 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
   const workspace = workspaceOf(cwd);
   const artifactPaths = artifactPathsOf(entries);
   const artifactSnapshots = artifactSnapshotsOf(cwd, entries, workspace);
+  const { notifications: taskNotifications, dropped: droppedTaskNotifications } = taskNotificationsOf(entries);
   const fixedChars = focusText.length
     + requests.reduce((sum, r) => sum + r.text.join('').length, 0)
+    + taskNotifications.reduce((sum, n) => sum + n.text.join('').length, 0)
     + (workspace.kind === 'git'
       ? workspace.status.join('').length + workspace.diff.join('').length
         + workspace.untracked.reduce((sum, f) => sum + f.path.join('').length + f.content.join('').length, 0)
@@ -316,6 +347,8 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
     focus: chunks(focusText),
     userRequests: requests,
     droppedRequests,
+    taskNotifications,
+    droppedTaskNotifications,
     trace,
     droppedEntries,
     skippedLines,
