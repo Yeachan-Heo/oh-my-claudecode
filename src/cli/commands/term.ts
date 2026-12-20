@@ -9,8 +9,9 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import type { Command } from 'commander';
+import { z } from 'zod';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { withStateFileMutationLock } from '../../lib/mode-state-io.js';
 import { getGlobalOmcStateRoot } from '../../utils/paths.js';
@@ -27,10 +28,25 @@ class TermUsageError extends Error {}
 /** The fields of `claude -p --output-format json` that omc term reads. */
 export interface TermAnswer {
   result: string;
+  is_error?: boolean;
   usage?: { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number };
   modelUsage?: Record<string, unknown>;
   total_cost_usd?: number;
 }
+
+const termAnswerSchema = z.object({
+  result: z.string(),
+  is_error: z.boolean().optional(),
+  usage: z
+    .object({
+      input_tokens: z.number().optional(),
+      cache_creation_input_tokens: z.number().optional(),
+      cache_read_input_tokens: z.number().optional(),
+    })
+    .optional(),
+  modelUsage: z.record(z.string(), z.unknown()).optional(),
+  total_cost_usd: z.number().optional(),
+});
 
 /** A named session: the conversation's UUID and the directory it was started in (claude keeps conversations per directory). */
 interface SessionEntry {
@@ -69,8 +85,16 @@ function readSessions(file: string): Record<string, SessionEntry> {
 
 /** The last lines of the shell history, without the zsh extended-history prefix. */
 function shellHistory(): string {
-  const candidates = [process.env.HISTFILE, join(homedir(), '.zsh_history'), join(homedir(), '.bash_history')];
-  const file = candidates.find((candidate): candidate is string => !!candidate && existsSync(candidate));
+  const candidates: string[] = [];
+  if (process.env.HISTFILE) candidates.push(process.env.HISTFILE);
+  const home = homedir();
+  const shell = basename(process.env.SHELL ?? '');
+  if (shell === 'zsh') {
+    candidates.push(join(home, '.zsh_history'), join(home, '.bash_history'));
+  } else {
+    candidates.push(join(home, '.bash_history'), join(home, '.zsh_history'));
+  }
+  const file = candidates.find((candidate) => existsSync(candidate));
   if (!file) return '';
   return readFileSync(file, 'utf8')
     .split('\n')
@@ -91,11 +115,13 @@ function askClaude(args: string[], cwd: string): Promise<string> {
     const child = spawn('claude', args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      stdout += chunk;
     });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      stderr += chunk;
     });
     child.on('error', reject);
     child.on('close', (code) => {
@@ -110,16 +136,20 @@ function askClaude(args: string[], cwd: string): Promise<string> {
 }
 
 function parseAnswer(stdout: string): TermAnswer {
-  let parsed: unknown = null;
+  let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    parsed = null;
-  }
-  if (!parsed || typeof parsed !== 'object' || typeof (parsed as { result?: unknown }).result !== 'string') {
     throw new Error('claude did not answer with a JSON object that has a result');
   }
-  return parsed as TermAnswer;
+  const validated = termAnswerSchema.safeParse(parsed);
+  if (!validated.success) {
+    throw new Error('claude did not answer with a JSON object that has a result');
+  }
+  if (validated.data.is_error) {
+    throw new Error(`claude returned an error: ${validated.data.result}`);
+  }
+  return validated.data;
 }
 
 /**

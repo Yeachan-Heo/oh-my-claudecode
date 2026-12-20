@@ -6,6 +6,17 @@ import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerTermCommand, renderTermSegment, termInitScript } from '../commands/term.js';
 
+vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteJsonSync: (...args: Parameters<typeof actual.atomicWriteJsonSync>) => {
+      if (process.env.TERM_TEST_FAIL_REGISTRY_WRITE) throw new Error('disk full');
+      return actual.atomicWriteJsonSync(...args);
+    },
+  };
+});
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const hasShell = (shell: string): boolean => spawnSync(shell, ['-c', 'exit 0']).status === 0;
 
@@ -37,6 +48,13 @@ const run = () => {
   if (process.env.TERM_TEST_CLAUDE_FAIL) {
     process.stderr.write('No conversation found with session ID\\n');
     process.exitCode = 1;
+    return;
+  }
+  if (process.env.TERM_TEST_CLAUDE_SPLIT_UTF8) {
+    const payload = Buffer.from(JSON.stringify({ result: '世界🙂', total_cost_usd: 0.01 }) + '\\n');
+    const split = payload.indexOf(Buffer.from('世')) + 1;
+    process.stdout.write(payload.subarray(0, split));
+    setTimeout(() => process.stdout.write(payload.subarray(split)), 10);
     return;
   }
   const answer = process.env.TERM_TEST_CLAUDE_OUTPUT ?? JSON.stringify({ result: 'ok', session_id: 'U', total_cost_usd: 0.01 });
@@ -162,11 +180,69 @@ describe.skipIf(process.platform === 'win32')('omc term run', () => {
     expect(sessions().rev.id).toMatch(UUID);
   });
 
+  it('keeps the answer and existing entries when the session registry lock cannot be acquired', async () => {
+    mkdirSync(join(root, 'state', 'term'), { recursive: true });
+    const file = join(root, 'state', 'term', 'sessions.json');
+    const keep = { id: '11111111-1111-4111-8111-111111111111', cwd: root };
+    writeFileSync(file, JSON.stringify({ keep }));
+    writeFileSync(`${file}.mutation.lock`, 'not a lock owner');
+    await omc('run', '--name', 'new', '--', 'x');
+    expect(process.exitCode).toBeUndefined();
+    expect(stdout).toBe('ok\n');
+    expect(stderr).toContain('could not lock');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ keep });
+  });
+
+  it('keeps the answer and existing entries when persisting the session registry fails', async () => {
+    mkdirSync(join(root, 'state', 'term'), { recursive: true });
+    const file = join(root, 'state', 'term', 'sessions.json');
+    const keep = { id: '22222222-2222-4222-8222-222222222222', cwd: root };
+    writeFileSync(file, JSON.stringify({ keep }));
+    vi.stubEnv('TERM_TEST_FAIL_REGISTRY_WRITE', '1');
+    await omc('run', '--name', 'new', '--', 'x');
+    expect(process.exitCode).toBeUndefined();
+    expect(stdout).toBe('ok\n');
+    expect(stderr).toContain('could not record "new"');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ keep });
+  });
+
   it('exits 1 and keeps sessions.json unchanged when claude does not answer with JSON', async () => {
     vi.stubEnv('TERM_TEST_CLAUDE_OUTPUT', 'not json');
     await omc('run', '--name', 'bad', '--', 'x');
     expect(process.exitCode).toBe(1);
     expect(existsSync(join(root, 'state', 'term', 'sessions.json'))).toBe(false);
+  });
+
+  it('exits 1 without printing or recording when claude returns an error result', async () => {
+    vi.stubEnv('TERM_TEST_CLAUDE_OUTPUT', JSON.stringify({ result: 'boom', is_error: true }));
+    await omc('run', '--name', 'err', '--', 'x');
+    expect(process.exitCode).toBe(1);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('claude returned an error: boom');
+    expect(existsSync(join(root, 'state', 'term', 'sessions.json'))).toBe(false);
+    expect(existsSync(join(root, 'state', 'term', 'err.seg'))).toBe(false);
+  });
+
+  it('decodes a UTF-8 answer split across stdout chunks', async () => {
+    vi.stubEnv('TERM_TEST_CLAUDE_SPLIT_UTF8', '1');
+    await omc('run', '--name', 'utf8', '--', 'x');
+    expect(process.exitCode).toBeUndefined();
+    expect(stdout).toBe('世界🙂\n');
+  });
+
+  it.each([
+    ['/bin/bash', 'echo from-bash', 'echo from-zsh'],
+    ['/bin/zsh', 'echo from-zsh', 'echo from-bash'],
+  ])('uses the active shell history (%s) when HISTFILE is not exported', async (shell, expected, other) => {
+    vi.stubEnv('HISTFILE', '');
+    vi.stubEnv('HOME', root);
+    vi.stubEnv('SHELL', shell);
+    writeFileSync(join(root, '.bash_history'), 'echo from-bash\n');
+    writeFileSync(join(root, '.zsh_history'), ': 1:0;echo from-zsh\n');
+    await omc('run', '--name', 'hist', '--include-history', '--', 'why?');
+    const prompt = calls()[0].argv.at(-1) ?? '';
+    expect(prompt).toContain(expected);
+    expect(prompt).not.toContain(other);
   });
 
   it('records the directory of the first run and resumes the session in that directory', async () => {
