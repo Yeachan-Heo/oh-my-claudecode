@@ -631,6 +631,9 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\nparagraph `\n***\n~~~\nopen\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // A fence that interrupts a paragraph needs no heading: the span ends with the paragraph either way.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '<!-- OMC:START -->\n<!-- OMC:END -->\n\nparagraph `\n~~~\nopen\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         rmSync(path.join(configDir, 'CLAUDE.md'));
         // User content outside the managed block, or a companion with no block, is refused before any mutation.
         writeFileSync(path.join(configDir, 'CLAUDE-omc.md'), '# mine\n');
@@ -767,6 +770,21 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // A stray backtick in an earlier paragraph does not carry past a heading: the tilde fence after it is a fence.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'paragraph `\n# Heading\n~~~\n@omc.md\n~~~\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        rmSync(path.join(configDir, 'omc.md'));
+        // A fence interrupts a paragraph even while an inline-code span is open, so the import inside it is inactive.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), 'paragraph `\n~~~\n@omc.md\n~~~\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        rmSync(path.join(configDir, 'omc.md'));
+        // A blank line without the blockquote prefix ends the quote and its fence, so the next quote's import is live.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '> ```\n> code\n\n> **Rules** @omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
+        // A prefixed blank line keeps the quote, so the import inside that fence stays inactive.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '> ```\n> code\n>\n> @omc.md\n> ```\n');
         writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         rmSync(path.join(configDir, 'omc.md'));

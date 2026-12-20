@@ -167,7 +167,10 @@ const stripCode = (text) => {
   const defTitleRe = /^ {0,3}(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\([^()]*\))[ \t]*$/;
   const fenceSource = (line) => line.replace(/^(?: {0,3}(?:>|[*+-]|\d{1,9}[.)])[ \t]?)+/, '');
   const fenceCloser = (line, container) => (container ? fenceSource(line) : line).match(/^ {0,3}(`+|~+) *$/);
-  const inFenceContainer = (line, fence) => /^[ \t]*$/.test(line) || fenceSource(line) != line || line.length - line.trimStart().length >= fence.column;
+  const inFenceContainer = (line, fence) => {
+    if (/^[ \t]*$/.test(line)) return !fence.quote;
+    return fenceSource(line) != line || line.length - line.trimStart().length >= fence.column;
+  };
   let inParagraph = false;
   let inIndented = false;
   let defLines = 0;
@@ -262,6 +265,16 @@ const stripCode = (text) => {
     // An inline-code span cannot continue across a blank line, a heading, or a thematic break.
     const blockLine = /^ {0,3}#{1,6}(?:[ \t]|$)/.test(line) || /^ {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|=+) *$/.test(line);
     if (code && (/^[ \t]*$/.test(line) || blockLine)) code = 0;
+    // A fenced code block interrupts a paragraph, so its opener is read before an open inline-code span suppresses blocks.
+    const fenceLine = fenceSource(line);
+    const open = fenceLine.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (!comment && open && (open[1][0] != '`' || !fenceLine.slice(open[0].length).includes('`'))) {
+      inParagraph = false;
+      code = 0;
+      fence = { marker: open[1], container: fenceLine != line, quote: line.slice(0, line.length - fenceLine.length).includes('>'), column: line.length - fenceLine.length + fenceLine.indexOf(open[1]) };
+      breakBlock();
+      continue;
+    }
     const rawBlank = /^[ \t]*$/.test(line);
     const rawIndented = /^(?: {4}| {0,3}\t)/.test(line);
     if (!comment && !code) {
@@ -313,9 +326,6 @@ const stripCode = (text) => {
       }
       if (/^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|meta|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?=[\s>]|\/?$)/i.test(line)) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
       if (!inParagraph && (/^ {0,3}<(?!script|pre|style|textarea)[a-z][\w-]*(?: +[a-zA-Z:_][\w.:-]*(?: *= *"[^"\n]*"| *= *'[^'\n]*'| *= *[^\s"'=<>`]+)?)*? *\/?>[ \t]*$/i.test(line) || /^ {0,3}<\/(?!script|pre|style|textarea)[a-z][\w-]*\s*>[ \t]*$/i.test(line))) { inParagraph = false; rawBlock = true; breakBlock(); continue; }
-      const fenceLine = fenceSource(line);
-      const open = fenceLine.match(/^ {0,3}(`{3,}|~{3,})/);
-      if (open && (open[1][0] != '`' || !fenceLine.slice(open[0].length).includes('`'))) { inParagraph = false; fence = { marker: open[1], container: fenceLine != line, column: line.length - fenceLine.length + fenceLine.indexOf(open[1]) }; breakBlock(); continue; }
     }
     const stripped = withoutComments(line);
     const blank = /^[ \t]*$/.test(stripped);
