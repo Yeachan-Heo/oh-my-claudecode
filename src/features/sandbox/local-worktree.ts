@@ -8,6 +8,7 @@ import { randomBytes } from 'crypto';
 import { existsSync, rmSync } from 'fs';
 import { isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
 import {
   PARENT_HOLDER,
@@ -32,6 +33,7 @@ import {
 
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 const CHECKPOINT_REF_PREFIX = 'refs/omc/checkpoints/';
+const REGISTRY_LOCK_TIMEOUT_MS = 10_000;
 
 /** The repository's own worktree: the only parent a local_worktree snapshot is taken from. */
 export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
@@ -83,6 +85,9 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
   const load = (): SandboxRegistry => readRegistry(registryPath);
   const save = (registry: SandboxRegistry): void => writeRegistry(registryPath, registry);
+  // Each registry read-change-write runs under one lock, so two processes cannot overwrite each other's holders.
+  const locked = <T>(change: () => T): T =>
+    withFileLockSync(lockPathFor(registryPath), change, { timeoutMs: REGISTRY_LOCK_TIMEOUT_MS });
 
   return {
     id: 'local_worktree',
@@ -100,76 +105,84 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         rootfs_digest: tree,
         byte_size: treeByteSize(root, tree),
       };
-      const registry = load();
-      registry.snapshots[nativeRef] = {
-        provider_id: 'local_worktree',
-        native_ref: nativeRef,
-        descriptor,
-        holders: [PARENT_HOLDER],
-      };
-      save(registry);
+      locked(() => {
+        const registry = load();
+        registry.snapshots[nativeRef] = {
+          provider_id: 'local_worktree',
+          native_ref: nativeRef,
+          descriptor,
+          holders: [PARENT_HOLDER],
+        };
+        save(registry);
+      });
       return descriptor;
     },
 
     fork(snapshotId: string): SandboxBranchHandle {
-      const registry = load();
-      const found = findSnapshot(registry, snapshotId);
-      if (!found) throw new SandboxError('snapshot_not_found', `unknown snapshot "${snapshotId}" (see: omc sandbox list)`);
+      return locked(() => {
+        const registry = load();
+        const found = findSnapshot(registry, snapshotId);
+        if (!found) throw new SandboxError('snapshot_not_found', `unknown snapshot "${snapshotId}" (see: omc sandbox list)`);
 
-      const branchIsolationId = randomBytes(6).toString('hex');
-      const location = join(sandboxesRoot, branchIsolationId);
-      git(root, ['worktree', 'add', '--detach', location, found.ref]);
+        const branchIsolationId = randomBytes(6).toString('hex');
+        const location = join(sandboxesRoot, branchIsolationId);
+        git(root, ['worktree', 'add', '--detach', location, found.ref]);
 
-      const achieved = 'filesystem_only' as const;
-      found.record.holders.push(branchHolder(branchIsolationId));
-      const snapshot_id = found.record.descriptor.snapshot_id;
-      registry.branches[branchIsolationId] = {
-        provider_id: 'local_worktree',
-        branch_isolation_id: branchIsolationId,
-        snapshot_id,
-        snapshot_ref: found.ref,
-        location,
-        egress_policy_id: null,
-        achieved_fidelity: achieved,
-      };
-      save(registry);
-      return {
-        branch_isolation_id: branchIsolationId,
-        snapshot_id,
-        provider_id: 'local_worktree',
-        location,
-        egress_policy_id: null,
-        achieved_fidelity: achieved,
-      };
+        const achieved = 'filesystem_only' as const;
+        found.record.holders.push(branchHolder(branchIsolationId));
+        const snapshot_id = found.record.descriptor.snapshot_id;
+        registry.branches[branchIsolationId] = {
+          provider_id: 'local_worktree',
+          branch_isolation_id: branchIsolationId,
+          snapshot_id,
+          snapshot_ref: found.ref,
+          location,
+          egress_policy_id: null,
+          achieved_fidelity: achieved,
+        };
+        save(registry);
+        return {
+          branch_isolation_id: branchIsolationId,
+          snapshot_id,
+          provider_id: 'local_worktree',
+          location,
+          egress_policy_id: null,
+          achieved_fidelity: achieved,
+        };
+      });
     },
 
     destroy(branchIsolationId: string): void {
-      const registry = load();
-      const branch = registry.branches[branchIsolationId];
-      if (!branch) return;
-      // The location comes from the registry file: never remove a path outside the sandboxes directory.
-      if (!isInside(sandboxesRoot, branch.location)) {
-        throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
-      }
-      if (existsSync(branch.location)) {
-        git(root, ['worktree', 'remove', '--force', branch.location]);
-      } else {
-        git(root, ['worktree', 'prune']);
-      }
-      rmSync(branch.location, { recursive: true, force: true });
-      delete registry.branches[branchIsolationId];
-      const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
-      save(registry);
-      if (gone) removeShadowRef(root, gone.native_ref);
+      locked(() => {
+        const registry = load();
+        const branch = registry.branches[branchIsolationId];
+        if (!branch) return;
+        // The location comes from the registry file: never remove a path outside the sandboxes directory.
+        if (!isInside(sandboxesRoot, branch.location)) {
+          throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
+        }
+        if (existsSync(branch.location)) {
+          git(root, ['worktree', 'remove', '--force', branch.location]);
+        } else {
+          git(root, ['worktree', 'prune']);
+        }
+        rmSync(branch.location, { recursive: true, force: true });
+        delete registry.branches[branchIsolationId];
+        const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
+        save(registry);
+        if (gone) removeShadowRef(root, gone.native_ref);
+      });
     },
 
     release(snapshotId: string): void {
-      const registry = load();
-      const found = findSnapshot(registry, snapshotId);
-      if (!found) return;
-      const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
-      save(registry);
-      if (gone) removeShadowRef(root, gone.native_ref);
+      locked(() => {
+        const registry = load();
+        const found = findSnapshot(registry, snapshotId);
+        if (!found) return;
+        const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
+        save(registry);
+        if (gone) removeShadowRef(root, gone.native_ref);
+      });
     },
 
     list(): SandboxListing {

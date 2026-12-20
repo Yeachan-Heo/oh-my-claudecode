@@ -26,6 +26,7 @@ export type EffectErrorCode =
   | 'invalid_input'
   | 'provider_not_configured'
   | 'provider_not_qualified'
+  | 'session_required'
   | 'binding_conflict'
   | 'outcome_unknown'
   | 'owner_decision_required'
@@ -69,6 +70,10 @@ export async function effectCommit(input: EffectCommitInput, options: EffectComm
   if (problem) return { ok: false, error: 'invalid_input', message: problem };
   if (!options.providerCommand) {
     return { ok: false, error: 'provider_not_configured', message: 'OMC_EFFECT_PROVIDER_CMD is not set' };
+  }
+  // The binding names the session, so an effect without one could not be told apart from another session's.
+  if (!options.sessionId) {
+    return { ok: false, error: 'session_required', message: 'no session id: set OMC_SESSION_ID; the effect was not sent' };
   }
 
   const binding = { effect_kind: input.effect_kind, args: input.args, session_id: options.sessionId ?? null };
