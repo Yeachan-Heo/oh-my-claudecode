@@ -6,6 +6,7 @@
 import * as fs from 'fs';
 import * as net from 'net';
 import * as path from 'path';
+import { randomBytes } from 'crypto';
 import { getCurrentProcessStartTime, isProcessAlive } from '../../python-repl/session-lock.js';
 import { withProcessIdentityFileLock } from '../../../team/process-identity-lock.js';
 import {
@@ -247,28 +248,42 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   await claimPidFile(options.pidPath, JSON.stringify({ pid: process.pid, startTime, protocol: LSP_DAEMON_PROTOCOL_VERSION }));
 
   const server = net.createServer(serveConnection);
+  const listen = (listenPath: string): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(listenPath, () => {
+        server.removeListener('error', reject);
+        resolve();
+      });
+    });
+  let stagedSocketPath: string | undefined;
+  let published = false;
   try {
     if (process.platform !== 'win32') {
       if (await socketAnswers(options.socketPath)) {
         throw new Error(`an LSP daemon already answers at ${options.socketPath}`);
       }
       fs.rmSync(options.socketPath, { force: true });
+      // Node unlinks the pathname passed to listen() when the server closes. Bind a private staging name and publish it
+      // only after setup, so closing this listener can never remove a replacement socket that another daemon published.
+      stagedSocketPath = path.join(path.dirname(options.socketPath), `.${randomBytes(6).toString('hex')}`);
+      await listen(stagedSocketPath);
+      server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
+      fs.chmodSync(stagedSocketPath, 0o600);
+      fs.renameSync(stagedSocketPath, options.socketPath);
+      stagedSocketPath = undefined;
+      published = true;
+    } else {
+      await listen(options.socketPath);
+      server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
     }
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(options.socketPath, () => {
-        server.removeListener('error', reject);
-        resolve();
-      });
-    });
-    server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
-    if (process.platform !== 'win32') fs.chmodSync(options.socketPath, 0o600);
   } catch (error) {
     const wasListening = server.listening;
     if (wasListening) {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-    if (wasListening && process.platform !== 'win32') fs.rmSync(options.socketPath, { force: true });
+    if (stagedSocketPath !== undefined) fs.rmSync(stagedSocketPath, { force: true });
+    if (published && process.platform !== 'win32') fs.rmSync(options.socketPath, { force: true });
     if (ownsPidFile(options.pidPath)) fs.rmSync(options.pidPath, { force: true });
     throw error;
   }

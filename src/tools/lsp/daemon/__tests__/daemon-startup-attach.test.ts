@@ -26,7 +26,7 @@ vi.mock('fs', async (importOriginal) => {
 });
 
 const harness = createDaemonTestHarness();
-const { servers, connections, pathsIn, listenWith, hoverTool, serve, connect } = harness;
+const { servers, connections, pathsIn, listenWith, hoverTool, serve, connect, rawConnect } = harness;
 
 beforeEach(() => {
   harness.setup();
@@ -409,6 +409,26 @@ describe('LSP daemon start and attach failures', () => {
       await stop();
     }
   }, 30_000);
+
+  it.skipIf(process.platform === 'win32')('closing preserves a replacement pid file and socket path', async () => {
+    const paths = pathsIn('replaced-ownership');
+    const server = await serve(paths, [hoverTool()]);
+    fs.rmSync(paths.socketPath);
+    const replacement = net.createServer();
+    await new Promise<void>((resolve) => replacement.listen(paths.socketPath, resolve));
+    const replacementPid = JSON.stringify({ pid: process.pid + 1, protocol: LSP_DAEMON_PROTOCOL_VERSION });
+    fs.writeFileSync(paths.pidPath, replacementPid, { mode: 0o600 });
+    try {
+      await server.close();
+
+      expect(fs.readFileSync(paths.pidPath, 'utf8')).toBe(replacementPid);
+      expect(fs.existsSync(paths.socketPath)).toBe(true);
+      const probe = await rawConnect(paths.socketPath);
+      probe.socket.destroy();
+    } finally {
+      await new Promise<void>((resolve) => replacement.close(() => resolve()));
+    }
+  });
 
   it.skipIf(process.platform === 'win32')('a chmod failure after listen closes the listener and removes pid artifacts', async () => {
     const paths = pathsIn('chmod-failure');
