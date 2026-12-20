@@ -24,7 +24,7 @@ function shouldSkipSubagentTracker(action) {
 // Opt-in agent pool (OMC_JEV_POOL=1, or a spend ceiling, whose reservations the stop releases): the pool module is imported only
 // when one of them is set, so with both unset this hook does no extra work. The pool is independent of the tracker skip
 // switches and fails open.
-const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1' || spendPolicy(process.env) !== null;
+const agentPoolEnabled = () => String(process.env.OMC_JEV_POOL ?? '').trim() === '1';
 
 // Time cap of the agent pool step (ms). SubagentStart and PostToolUseFailure have the shortest
 // manifest timeout of the hooks that run this step, 3 s. run.cjs stops a hook 1.5 s before its
