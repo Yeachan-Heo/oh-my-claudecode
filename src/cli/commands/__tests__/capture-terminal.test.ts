@@ -99,6 +99,29 @@ describe('captureTerminalCommand --from-file', () => {
     }
   });
 
+  // Each row lists the secret values that must be absent from every evidence file. A Digest header has several secret parameters,
+  // and each is checked on its own: a mask that keeps the username and masks only the response would otherwise pass.
+  it.each([
+    ['Bot', 'NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrSt', ['NTA1MjM4NTkz.mfa.AbCdEfGhIjKlMnOpQrSt']],
+    ['Token', 'tokenValueZ9xQ7wE5rT3yU1', ['tokenValueZ9xQ7wE5rT3yU1']],
+    ['Basic', 'dXNlcjpwYXNzd29yZDEyMzQ1', ['dXNlcjpwYXNzd29yZDEyMzQ1']],
+    ['Bearer', 'bearerValueZ9xQ7wE5rT3yU1', ['bearerValueZ9xQ7wE5rT3yU1']],
+    ['Digest', 'username="alice-Q7x", realm="r", nonce="n0ncE1", response="9f3c1a7e5b2d4f60a8c1e3b5d7f9a2c4"', ['alice-Q7x', 'n0ncE1', '9f3c1a7e5b2d4f60a8c1e3b5d7f9a2c4']],
+  ])('masks the credential of an Authorization: %s header in every evidence file', async (scheme, credential, secrets) => {
+    const dir = tempDir();
+    const fixture = join(dir, 'in.ans');
+    writeFileSync(fixture, `\x1b[33mAuthorization: ${scheme} ${credential}\x1b[0m\nAuthorization header is required for this call\n`);
+    const out = join(dir, 'out');
+
+    expect(await captureTerminalCommand({ fromFile: fixture, out })).toBe(0);
+
+    for (const file of EVIDENCE_FILES) {
+      for (const secret of secrets) expect(readFileSync(join(out, file), 'utf8'), file).not.toContain(secret);
+    }
+    // The control: a line that only names the header is not a credential and stays as it is.
+    expect(readFileSync(join(out, 'terminal.txt'), 'utf8')).toContain('Authorization header is required for this call');
+  });
+
   it('masks a secret that an escape sequence splits, and writes no colour for that capture', async () => {
     const dir = tempDir();
     const fixture = join(dir, 'in.ans');

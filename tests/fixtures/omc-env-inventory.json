@@ -10,6 +10,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_ACP_AGENT",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACP_MAX_MESSAGE_BYTES",
       "class": "public"
     },
@@ -606,6 +610,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_OBSERVER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_AGE_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_MSGS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_QUIET_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_SLACK_TOKEN",
+      "class": "public"
+    },
+    {
       "name": "OMC_OPENCLAW",
       "class": "public"
     },
@@ -848,6 +872,10 @@
     {
       "name": "OMC_SECURITY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_SERVE_TOKEN",
+      "class": "public"
     },
     {
       "name": "OMC_SESSIONEND_CLEANUP_BUDGET_MS",

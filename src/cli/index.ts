@@ -49,6 +49,7 @@ import {
 } from './commands/wait.js';
 import { doctorConflictsCommand } from './commands/doctor-conflicts.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
+import { serveCommand } from './commands/serve.js';
 import { ralphCommand } from './commands/ralph.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
@@ -110,6 +111,7 @@ import { cronCommand } from './commands/cron.js';
 import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
+import { observeCommand } from './commands/observe.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -2352,6 +2354,8 @@ program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
+program.addCommand(serveCommand());
+program.addCommand(observeCommand());
 
 /**
  * Returns the fully-configured commander program.
