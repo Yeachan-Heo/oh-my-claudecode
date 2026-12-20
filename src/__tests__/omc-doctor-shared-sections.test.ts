@@ -653,11 +653,19 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
         writeFileSync(path.join(configDir, 'omc.md'), '# oh-my-claudecode - Intelligent Multi-Agent Orchestration\nlegacy instructions\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         rmSync(path.join(configDir, 'omc.md'));
+        // A locally edited unmarked legacy guide in the root is not an exact corpus match and must be refused.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '# oh-my-claudecode - Intelligent Multi-Agent Orchestration\nYou really are an assistant.\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         // An inline-markup paragraph can hide an import from the host scanner, so the guard refuses it.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n**OMC rules** @omc.md\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n>@omc.md **instructions**\n');
         expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        // Indented code cannot interrupt a paragraph, so this is a live import.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n**instructions**\n    @omc.md\n');
+        writeFileSync(path.join(configDir, 'omc.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        rmSync(path.join(configDir, 'omc.md'));
         // An inline-code example alone is inactive and does not block the repair without a default companion.
         writeFileSync(path.join(configDir, 'CLAUDE.md'), 'Example: `cat @notes.md`.\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
@@ -679,6 +687,17 @@ describe('omc-doctor: a backup never replaces or nests into an earlier one', { t
           rmSync(path.join(configDir, 'rules'));
           rmSync(path.join(configDir, 'omc.md'));
         }
+        // An OMC-bearing import at hop four is loaded; hop five is beyond the host depth limit.
+        writeFileSync(path.join(configDir, 'CLAUDE.md'), '@hop1.md\n');
+        writeFileSync(path.join(configDir, 'hop1.md'), '@hop2.md\n');
+        writeFileSync(path.join(configDir, 'hop2.md'), '@hop3.md\n');
+        writeFileSync(path.join(configDir, 'hop3.md'), '@hop4.md\n');
+        writeFileSync(path.join(configDir, 'hop4.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 1, out: '', err: expect.stringContaining('Refusing CLAUDE.md') });
+        writeFileSync(path.join(configDir, 'hop4.md'), '@hop5.md\n');
+        writeFileSync(path.join(configDir, 'hop5.md'), '<!-- OMC:START -->\n<!-- OMC:VERSION:5.20.0 -->\n# old\n<!-- OMC:END -->\n');
+        expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
+        for (const hop of ['hop1.md', 'hop2.md', 'hop3.md', 'hop4.md', 'hop5.md']) rmSync(path.join(configDir, hop));
         writeFileSync(path.join(configDir, 'CLAUDE.md'), '@CLAUDE-omc.md\n');
         expect(styleOf()).toEqual({ status: 0, out: `${configDir}|global overwrite`, err: '' });
         // Prose that merely mentions a companion file name in a code span or at the end of a sentence is not an import.

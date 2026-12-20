@@ -143,17 +143,15 @@ if ! node - "$C" "$C/CLAUDE.md" "$S" <<'NODE'
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+(async () => {
 const [configDir, file, scriptPath] = process.argv.slice(2);
 const instructions = require(path.join(path.dirname(scriptPath), 'provider', 'lib', 'instructions.cjs'));
+const pluginRoot = path.dirname(path.dirname(scriptPath));
+const { analyzeLegacyClaudeMd } = await import(pathToFileURL(path.join(pluginRoot, 'dist', 'installer', 'claude-md-analysis.js')).href);
 let configDirReal = path.resolve(configDir);
 try { configDirReal = fs.realpathSync(configDir); } catch {}
 const defaultCompanion = path.resolve(configDirReal, 'CLAUDE-omc.md');
-const legacyOpenings = new Set([
-  '# oh-my-claudecode - Intelligent Multi-Agent Orchestration',
-  '# OMC Multi-Agent System',
-  '# Sisyphus Multi-Agent System',
-]);
-const isLegacyGuide = (text) => text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/).some((line) => legacyOpenings.has(line));
 const stripCode = (text) => {
   const lines = text.replace(/\r\n|\r/g, '\n').split('\n');
   const kept = [];
@@ -168,11 +166,30 @@ const stripCode = (text) => {
     if (open && (open[1][0] != '`' || !line.slice(open[0].length).includes('`'))) { fence = open[1]; continue; }
     kept.push(line);
   }
-  return kept.join('\n')
+  const active = [];
+  let inParagraph = false;
+  let inIndented = false;
+  for (const line of kept) {
+    const blank = /^[ \t]*$/.test(line);
+    const indented = /^(?: {4}| {0,3}\t)/.test(line);
+    if (inIndented) {
+      if (blank || indented) continue;
+      inIndented = false;
+      inParagraph = true;
+      active.push(line);
+      continue;
+    }
+    if (indented) {
+      if (inParagraph) active.push(line);
+      else inIndented = true;
+      continue;
+    }
+    if (blank) { inParagraph = false; active.push(line); continue; }
+    active.push(line);
+    inParagraph = !/^ {0,3}#{1,6}(?:[ \t]|$)/.test(line);
+  }
+  return active.join('\n')
     .replace(/<!--[\s\S]*?-->/g, '')
-    .split('\n')
-    .filter((line) => !/^(?: {4}| {0,3}\t)/.test(line))
-    .join('\n')
     .split(/\n[ \t]*\n/)
     .map((part) => part.replace(/(`+)[\s\S]*?\1/g, ''))
     .join('\n');
@@ -193,7 +210,13 @@ while (queue.length) {
     text = fs.readFileSync(item.file, 'utf8');
   } catch { continue; }
   const baseDir = path.dirname(real);
-  if (real != rootReal && path.resolve(item.file) != defaultCompanion && (/<!--\s*OMC:(?:START|END|VERSION)\b/i.test(text) || isLegacyGuide(text))) process.exit(1);
+  const analysis = analyzeLegacyClaudeMd(text);
+  const hasLegacy = analysis.exactMatches.length > 0 || analysis.manualFindings.length > 0;
+  if (real === rootReal) {
+    if (analysis.manualFindings.length > 0) process.exit(1);
+  } else if (path.resolve(item.file) != defaultCompanion && (/<!--\s*OMC:(?:START|END|VERSION)\b/i.test(text) || hasLegacy)) {
+    process.exit(1);
+  }
   const prose = stripCode(text);
   for (const raw of prose.match(/\S+/g) || []) {
     const token = raw.replace(/^[([{]+/, '').replace(/[()[\]{}.,;:!?'"?]+$/, '');
@@ -230,8 +253,9 @@ while (queue.length) {
     queue.push({ file: targetPath, depth: item.depth + 1 });
   }
 }
+})().catch(() => process.exit(1));
 NODE
-then echo "Refusing CLAUDE.md: it imports a CLAUDE-*.md companion other than the direct CLAUDE-omc.md of this directory, which this repair cannot migrate; an inline OMC block would load beside that companion. Move the import to CLAUDE-omc.md or remove it, then retry." >&2; exit 1; fi
+then echo "Refusing CLAUDE.md: it imports a CLAUDE-*.md companion other than the direct CLAUDE-omc.md of this directory or contains unmigrated legacy OMC instructions, which this repair cannot migrate safely; an inline OMC block would load beside that content. Move or remove the import or migrate the legacy guide to a managed OMC block, then retry." >&2; exit 1; fi
 STYLE=overwrite; if [ -e "$C/CLAUDE-omc.md" ] || [ -L "$C/CLAUDE-omc.md" ]; then STYLE=preserve; fi
 if [ -f "$C/CLAUDE-omc.md" ] && [ ! -L "$C/CLAUDE-omc.md" ] && ! awk '{ sub(/\r$/, ""); if ($0 ~ /^<!-- OMC:START -->$/) { if (inblock || seen) bad = 1; inblock = 1; seen = 1; next } if ($0 ~ /^<!-- OMC:END -->$/) { if (!inblock) bad = 1; inblock = 0; next } if (!inblock && $0 !~ /^[[:space:]]*$/) bad = 1 } END { if (inblock) bad = 1; exit bad ? 1 : 0 }' "$C/CLAUDE-omc.md"; then echo "Refusing CLAUDE-omc.md: it has content outside its OMC block (or no single managed block), so preserve mode would replace it; merge that content into CLAUDE.md or remove it, then retry." >&2; exit 1; fi
 export OMC_SETUP_DOCTOR_REPAIR=1
