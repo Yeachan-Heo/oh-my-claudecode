@@ -154,10 +154,11 @@ async function recordDecision(data, results, output) {
   try {
     const cwd = typeof data.cwd === 'string' && data.cwd ? data.cwd : process.cwd();
     const dir = join(await resolveOmcStateRoot(cwd), 'state', 'sessions', sessionId);
-    const blocking = results.filter((result) => result.output?.decision === 'block').map((result) => result.source);
+    // The outcome follows the same order as combineStopOutputs: a stop wins over a block.
+    const blocking = results.filter((result) => result.status === 'block').map((result) => result.source);
     const row = {
       at: new Date().toISOString(),
-      outcome: output.decision === 'block' ? 'block' : output.continue === false ? 'stop' : 'continue',
+      outcome: output.continue === false ? 'stop' : output.decision === 'block' ? 'block' : 'continue',
       sources: Object.fromEntries(results.map((result) => [result.source, result.status])),
     };
     if (row.outcome === 'block' && blocking.length > 0) {
