@@ -225,9 +225,9 @@ export function validatePathSegment(segment: string, name: string): void {
     throw new Error(`Invalid ${name}: contains null byte`);
   }
 
-  // Reject colons (drive-relative paths, NTFS alternate data streams, "CON:" style device names)
-  // and ASCII control characters
-  if ([...normalized].some((ch) => ch === ":" || ch.charCodeAt(0) < 0x20)) {
+  // On Windows, reject colons (drive-relative paths, NTFS alternate data streams, "CON:" style
+  // device names) and ASCII control characters; other platforms accept them as before
+  if (process.platform === "win32" && [...normalized].some((ch) => ch === ":" || ch.charCodeAt(0) < 0x20)) {
     throw new Error(`Invalid ${name}: contains colon or control character`);
   }
 
