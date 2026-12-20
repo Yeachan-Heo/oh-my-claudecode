@@ -762,6 +762,30 @@ def local_declaration(words, assigned):
     return names_one_of(names, {'local'})
 
 
+def function_local_declaration(words, assigned, in_function):
+    """Whether a declare/typeset in a function body creates a function-local variable (no -g option)."""
+    if not in_function:
+        return False
+    index = effective_builtin_index(words)
+    if index is None:
+        return False
+    try:
+        names = program_names(words[index], assigned)
+    except ScanIncomplete:
+        return False
+    if not names_one_of(names, {'declare', 'typeset'}):
+        return False
+    for word in words[index + 1:]:
+        if word == '--' or word == '-':
+            break
+        if word.startswith('-') or word.startswith('+'):
+            if word.startswith('-') and 'g' in word[1:]:
+                return False
+            continue
+        break
+    return True
+
+
 def has_unsettled(text, settled):
     """Whether the text holds a parameter that nothing gives a value to at its place (`settled`: the names that have one there), or a leading `~` (the
     HOME of the session): what it names is known only to the session."""
@@ -1692,6 +1716,23 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             raise ScanIncomplete('command runs a builtin that assigns to a variable it is given by name (printf -v, read, mapfile, readarray, getopts, let, declare -n), so what the variable holds cannot be known without running it')
         if unsafe_declaration(words, assigned):
             raise ScanIncomplete('command runs a declaration builtin with an unmodeled option (a value transform, name reference, or invalid flag), so what the variable holds cannot be known without running it')
+    function_token_indices = set()
+    function_brace_depth = 0
+    pending_function = False
+    for ti, token in enumerate(tokens):
+        if token in ('()', 'function'):
+            pending_function = True
+        if token == '{' and pending_function and function_brace_depth == 0:
+            pending_function = False
+            function_brace_depth = 1
+            function_token_indices.add(ti)
+            continue
+        if function_brace_depth:
+            function_token_indices.add(ti)
+            if token == '{':
+                function_brace_depth += 1
+            elif token == '}':
+                function_brace_depth -= 1
     settled_at = []   # for each simple command, for each word and once more after the last: the names that have a value for the whole command at that place, in the order of the words (the settings, an assignment that stands alone or after export, declare, typeset, readonly or local, and ${NAME:=word} count from the word after theirs on, but only in a simple command that stands first or after `;` or a new line, that no pipe or `&` follows and that no `then`, `else`, `elif`, `do` or `case` has come before in the command, `unset NAME` takes the name away from the next command on): `"$A"; A=/x` runs the A of the session, `A=/x; "$A"` does not, and neither does `false && A=/x; "$A"` or `if false; then A=/x; fi; "$A"`. The operators around the simple command and those five words are read, no other word of control flow and no reachability: from the first of them on nothing settles a name (the branch or the body may not run, and the command does not tell where it ends), so an assignment after the `fi` or `done` that closes it counts as not made too
     branch = False   # set at the first `then`, `else`, `elif`, `do` or `case` that starts a simple command, and for the rest of the command: it does not tell where the branch ends
     groups = []   # for each `{` group that is not closed yet: the names that have a value before it (a group that a pipe or `&` follows runs in a subshell, so what it sets is gone after it)
@@ -1699,7 +1740,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     for k, words in enumerate(simple):
         run = command_word(words)
         assignment_builtin = assignment_builtin_index(words)
-        display_only = display_declaration(words, assigned) or local_declaration(words, assigned)
+        in_function = any(ti in function_token_indices for ti in range(starts[k], starts[k] + len(words)))
+        has_redirection = bool(redirect_words(words))
+        display_only = display_declaration(words, assigned) or local_declaration(words, assigned) or function_local_declaration(words, assigned, in_function) or (assignment_builtin is not None and has_redirection)
         branch = branch or next((w for w in words if not is_operator(w)), None) in BRANCH_WORDS
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
         following = simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else ''
@@ -1708,10 +1751,10 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         if first == '{':
             groups.append(set(settled))
         row = []
-        for word in words:
+        for wi, word in enumerate(words):
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
-            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or (assignment_builtin is not None and not display_only)):
+            if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or (assignment_builtin is not None and not display_only and wi > run)):
                 if name not in readonly_names and not (name == 'PATH' and 'PATH' not in settled and any((m.group(1) or m.group(2) or m.group(5)) == 'PATH' for m in PARAMETER.finditer(_value))):   # a $PATH in the value is the PATH that the session has before this assignment: where no PATH is given before it, no PATH is known after it
                     settled.add(name)
             if own and not display_only:
@@ -2397,8 +2440,9 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         expanded = set()
         while True:
             pending = [index for index in selected if index not in expanded and is_nested(kept[index])]
-            pending.sort(key=lambda index: (nested_priority(kept[index], nested_contexts.get(index)), index))
-            needs = [2 if nested_has_children(kept[index]) else 1 for index in pending]
+            pending_needs = {index: (2 if nested_has_children(kept[index]) else 1) for index in pending}
+            pending.sort(key=lambda index: (nested_priority(kept[index], nested_contexts.get(index)), -pending_needs[index], index))
+            needs = [pending_needs[index] for index in pending]
             left_min = sum(needs)
             for pos, index in enumerate(pending):
                 token = kept[index]
@@ -2409,12 +2453,10 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 expanded.add(index)
                 if room <= 0:
                     continue
-                budget_here = room - left_min
-                if budget_here <= 0:
-                    share = 1
-                else:
-                    share = min(budget_here, max(minimum, room // (remaining + 1)))
-                words.extend(collect(token, depth + 1, min(room, share), nested_contexts.get(index)))
+                surplus = room - minimum - left_min
+                share = minimum + (surplus // (remaining + 1) if surplus > 0 else 0)
+                share = min(room, share)
+                words.extend(collect(token, depth + 1, max(1, share), nested_contexts.get(index)))
             # Reclaim the slots the nested commands left unused, and read any nested command the reclaimed prefix added.
             selected = limited_indices(kept, min(len(kept), budget - len(words)), is_nested, base_context, nested_contexts)
             if all(index in expanded or not is_nested(kept[index]) for index in selected):

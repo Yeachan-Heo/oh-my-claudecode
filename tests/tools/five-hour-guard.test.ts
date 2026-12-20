@@ -4952,6 +4952,31 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('preserves descendant capacity at the 255-operand nested budget boundary', () => {
+    const f = fixture('nested-descendant-boundary-output');
+    const data = Array.from({ length: 255 }, () => "'one two three'").join(' ');
+    const outerArgs = Array.from({ length: 3800 }, (_, i) => `arg${i}`).join(' ');
+    const inner = "C:/Git/bash.exe -c 'C:/Python/python.exe C:/hooks/audit.py; true'";
+    const command = `echo 12:30; echo ${data} ; C:/Git/bash.exe -c "${inner}" ${outerArgs}`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('recurses into a nested Windows command reclaimed from the trailing token budget', () => {
     const f = fixture('nested-reclaimed-budget');
     const args = Array.from({ length: 3900 }, (_, i) => `arg${i}`).join(' ');
@@ -6505,7 +6530,7 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const settingsEnv = { A: '/tmp/safe' };
     const refused = [`bash -c 'printf -v A "${hooks}/a\\x75dit"; python3 "$A"'`, `printf -v A "${hooks}/a\\x75dit"; python3 "$A"`, `printf -vA "${hooks}/a\\x75dit"; python3 "$A"`, `printf -- -v; read A; python3 "$A"`,
       `read A; python3 "$A"`, `read -r A < input.txt; python3 "$A"`, `command read A; python3 "$A"`, `mapfile A; python3 "$A"`, `readarray -t A; python3 "$A"`, `getopts ab A; python3 "$A"`, `let A=1+1; python3 "$A"`,
-      `declare -n R=A; R=${hooks}/audit; python3 "$A"`, `typeset -gn R=A; python3 "$A"`, `local -n R=A; python3 "$A"`, `builtin declare -n SCRIPT=TARGET; python3 "$SCRIPT"`, `command builtin declare -n R=A; python3 "$A"`, `builtin declare -l SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `builtin typeset -u SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `FLAGS=-l; builtin declare "$FLAGS" SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `builtin declare -[lu] SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `builtin declare +x -l SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `builtin declare -p SCRIPT=unused; python3 "$SCRIPT"`, `builtin declare -z SCRIPT=unused; python3 "$SCRIPT"`, `builtin export -z SCRIPT=unused; python3 "$SCRIPT"`, `builtin --help declare SCRIPT=unused; python3 "$SCRIPT"`, `command --help declare SCRIPT=unused; python3 "$SCRIPT"`, `builtin local SCRIPT=unused; python3 "$SCRIPT"`, `local SCRIPT=unused; python3 "$SCRIPT"`, `readonly SCRIPT; builtin declare SCRIPT=unused; python3 "$SCRIPT"`, `declare -r SCRIPT; declare SCRIPT=unused; python3 "$SCRIPT"`, `env builtin declare SCRIPT=unused; python3 "$SCRIPT"`, `true && read A`, `bash -c 'read A'`];
+      `declare -n R=A; R=${hooks}/audit; python3 "$A"`, `typeset -gn R=A; python3 "$A"`, `local -n R=A; python3 "$A"`, `builtin declare -n SCRIPT=TARGET; python3 "$SCRIPT"`, `command builtin declare -n R=A; python3 "$A"`, `builtin declare -l SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `builtin typeset -u SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `FLAGS=-l; builtin declare "$FLAGS" SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `builtin declare -[lu] SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `builtin declare +x -l SCRIPT=${audit.toUpperCase()}; python3 "$SCRIPT"`, `builtin declare -p SCRIPT=unused; python3 "$SCRIPT"`, `builtin declare -z SCRIPT=unused; python3 "$SCRIPT"`, `builtin export -z SCRIPT=unused; python3 "$SCRIPT"`, `builtin --help declare SCRIPT=unused; python3 "$SCRIPT"`, `command --help declare SCRIPT=unused; python3 "$SCRIPT"`, `builtin local SCRIPT=unused; python3 "$SCRIPT"`, `local SCRIPT=unused; python3 "$SCRIPT"`, `readonly SCRIPT; builtin declare SCRIPT=unused; python3 "$SCRIPT"`, `declare -r SCRIPT; declare SCRIPT=unused; python3 "$SCRIPT"`, `env builtin declare SCRIPT=unused; python3 "$SCRIPT"`, `f() { true; builtin declare SCRIPT=unused; }; f; python3 "$SCRIPT"`, `true; SCRIPT=unused builtin declare DUMMY=x; python3 "$SCRIPT"`, `builtin declare SCRIPT=unused 1>&9; python3 "$SCRIPT"`, `true && read A`, `bash -c 'read A'`];
     for (const command of refused) {
       const r = start(command, settingsEnv);
       expect(r.status, `${JSON.stringify(command)}: ${r.stdout}${r.stderr}`).toBe(2);
