@@ -3,16 +3,16 @@
  *
  * The branch is written only by this module, as the bot identity. Every push names the sha of the branch that this
  * run read (`--force-with-lease`), so a commit that someone else pushed in between is never overwritten; the push
- * fails instead. While a person's commit is on the branch and its PR is open, the branch is left as it is and the PR
- * gets one comment. Once that PR is closed or merged (also by squash or rebase), the branch is finished: the next run
- * rebuilds it from the base.
+ * fails instead. While a PR is open and a person's commit is on the branch, the branch is left as it is and the PR
+ * gets one comment. Without an open PR (closed, merged by merge commit, squash or rebase, or never opened), the next
+ * run starts the branch again from the base.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { checkInstructionBytes, InstructionsError, instructionBlockIds } from './file.js';
-import { commentOnPr, createPr, editPrBody, listPrComments, listPrNumbers } from './github.js';
+import { commentOnPr, createPr, editPrBody, listPrComments, listPrs } from './github.js';
 import {
   BOT_ENV,
   BOT_EMAIL,
@@ -90,9 +90,9 @@ function commitAndPush(root: string, startRef: string, target: string, content: 
 }
 
 /**
- * Write `rules` into `target` on the instruction branch and open or refresh its PR.
- * The content is the base branch's file with the rules block; it is committed on top of the branch when
- * the branch is not yet merged into the base and is not finished (a person's commit with no open PR).
+ * Write `rules` into `target` on the instruction branch and open or refresh its PR. While a PR is open the bot commits
+ * on top of the branch. Without one, the branch starts again from the base. A branch that already holds exactly these
+ * rules gets its PR opened only when no earlier run opened it and no closed PR went with that head.
  */
 export function proposeInstructions(root: string, target: string, rules: InstructionRule[]): ProposeResult {
   if (!hasOrigin(root)) throw new InstructionsError(2, 'no origin remote: the instruction branch is pushed there');
@@ -106,40 +106,43 @@ export function proposeInstructions(root: string, target: string, rules: Instruc
   const branchExists = fetchInstructionBranch(root);
   const branchRef = `origin/${INSTRUCTIONS_BRANCH}`;
   const readSha = branchExists ? runGit(root, ['rev-parse', branchRef]).stdout.trim() : null;
-  const open = listPrNumbers(root, 'open');
-  const personOnBranch = branchExists && personCommitted(root, baseRef, branchRef);
-  if (personOnBranch && open.length > 0) return handsOff(root, open[0]);
+  const open = listPrs(root, 'open');
+  if (open.length > 0 && branchExists && personCommitted(root, baseRef, branchRef)) return handsOff(root, open[0].number);
 
-  // Without an open PR, a person's commit on the branch belongs to a finished proposal: start again from the base.
   const merged = branchExists && isAncestor(root, branchRef, baseRef);
-  const startRef = branchExists && !merged && !personOnBranch ? branchRef : baseRef;
+  const onBranch = open.length > 0 && branchExists && !merged;
   const plan = planInstructionFile(baseContent, rules);
   checkInstructionBytes(Buffer.from(plan.after));
-  const startContent = showFile(root, startRef, target)?.toString('utf8') ?? '';
 
-  const baseIds = new Set(instructionBlockIds(baseContent));
-  const body = prBody(instructionBlockIds(plan.after).filter((id) => !baseIds.has(id)));
-
-  if (plan.after === startContent) {
-    // The branch already holds these rules. Without an open PR, an earlier run pushed the branch and failed to open
-    // its PR, so the PR is opened now. A branch with the base text has nothing to propose.
-    if (plan.after === baseContent || open.length > 0) return { status: 'unchanged', message: `Nothing to change in ${target}.` };
-    createPr(root, base, PR_TITLE, body);
-    return { status: 'pushed', message: `Opened a PR for ${INSTRUCTIONS_BRANCH}; its rules were pushed before.` };
-  }
-
-  // Without an open PR, a branch that would end up with the base text has nothing to propose: a PR for it would
-  // hold an empty diff (an old, closed proposal that the rules no longer produce).
+  // Without an open PR, a proposal that leaves the base text has nothing to propose: a PR for it would hold an empty diff.
   if (open.length === 0 && plan.after === baseContent) {
     return { status: 'unchanged', message: `Nothing to change in ${target}.` };
   }
 
-  const sha = commitAndPush(root, startRef, target, plan.after, baseSha, readSha);
+  const branchContent = branchExists ? (showFile(root, branchRef, target)?.toString('utf8') ?? '') : null;
+  if (onBranch && plan.after === branchContent) {
+    return { status: 'unchanged', message: `Nothing to change in ${target}.` };
+  }
+
+  const baseIds = new Set(instructionBlockIds(baseContent));
+  const body = prBody(instructionBlockIds(plan.after).filter((id) => !baseIds.has(id)));
+
+  if (open.length === 0 && branchExists && !merged && plan.after === branchContent) {
+    // The branch already holds these rules and no PR is open. Either the run that pushed it failed to open the PR, or a
+    // PR for this exact head was closed or merged; that ends the proposal, so no PR is opened again for it.
+    if (listPrs(root, 'closed').some((pr) => pr.headRefOid === readSha)) {
+      return { status: 'unchanged', message: `Nothing to change in ${target}.` };
+    }
+    createPr(root, base, PR_TITLE, body);
+    return { status: 'pushed', message: `Opened a PR for ${INSTRUCTIONS_BRANCH}; its rules were pushed before.` };
+  }
+
+  const sha = commitAndPush(root, onBranch ? branchRef : baseRef, target, plan.after, baseSha, readSha);
 
   if (open.length === 0) {
     createPr(root, base, PR_TITLE, body);
     return { status: 'pushed', message: `Pushed ${INSTRUCTIONS_BRANCH} (${sha}) and opened a PR.` };
   }
-  editPrBody(root, open[0], body);
-  return { status: 'pushed', message: `Pushed ${INSTRUCTIONS_BRANCH} (${sha}) and updated PR #${open[0]}.` };
+  editPrBody(root, open[0].number, body);
+  return { status: 'pushed', message: `Pushed ${INSTRUCTIONS_BRANCH} (${sha}) and updated PR #${open[0].number}.` };
 }

@@ -67,8 +67,8 @@ async function activeRules(root: string, target: string): Promise<InstructionRul
 }
 
 /**
- * Print the change the rules would make to the instruction file. Writes no instruction file; it refreshes
- * .omc/instructions-decisions.json from the branch and the closed PRs when a decline changed.
+ * Print the change the rules would make to the instruction file. Writes no instruction file; it refreshes the
+ * repository's decisions file in the omc state from the branch and the closed PRs when a decline changed.
  */
 export async function instructionsPlanCommand(options: InstructionsOptions, logger: LoggerLike = console): Promise<number> {
   if (!instructionsEnabled(logger)) return 2;

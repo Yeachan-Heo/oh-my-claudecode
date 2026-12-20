@@ -27,6 +27,7 @@ function expectNumbers(list, label) {
   for (const item of list) {
     if (!Number.isInteger(item?.number)) throw new Error(`${label}: item without an integer number`);
     if (typeof item.isCrossRepository !== 'boolean') throw new Error(`${label}: item without isCrossRepository`);
+    if (typeof item.headRefOid !== 'string') throw new Error(`${label}: item without headRefOid`);
   }
   return list.filter((item) => !item.isCrossRepository).map((item) => item.number);
 }
@@ -43,7 +44,7 @@ function expectComments(view, number) {
 }
 
 try {
-  const fields = 'number,isCrossRepository';
+  const fields = 'number,isCrossRepository,headRefOid';
   const open = expectNumbers(gh(['pr', 'list', '--head', BRANCH, '--state', 'open', '--json', fields]), 'open PRs');
   const closed = expectNumbers(gh(['pr', 'list', '--head', BRANCH, '--state', 'closed', '--json', fields]), 'closed PRs');
   let comments = 0;

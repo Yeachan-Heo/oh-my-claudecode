@@ -80,3 +80,26 @@ export function showFile(root: string, rev: string, path: string): Buffer | null
 export function isAncestor(root: string, ancestor: string, descendant: string): boolean {
   return runGit(root, ['merge-base', '--is-ancestor', ancestor, descendant], { allowFailure: true }).status === 0;
 }
+
+export interface BlameLine {
+  /** The author e-mail as git writes it, in angle brackets. */
+  authorMail: string;
+  /** The line's text, without the newline. */
+  text: string;
+}
+
+/**
+ * The lines of `path` at `rev` in file order, each with the author of the commit that last wrote it. Empty when the
+ * path does not exist at `rev`.
+ */
+export function blameLines(root: string, rev: string, path: string): BlameLine[] {
+  const result = runGit(root, ['blame', '--line-porcelain', rev, '--', path], { allowFailure: true });
+  if (result.status !== 0) return [];
+  const lines: BlameLine[] = [];
+  let authorMail = '';
+  for (const line of result.stdout.split('\n')) {
+    if (line.startsWith('author-mail ')) authorMail = line.slice('author-mail '.length);
+    else if (line.startsWith('\t')) lines.push({ authorMail, text: line.slice(1) });
+  }
+  return lines;
+}

@@ -14,7 +14,7 @@ Requirements: `OMC_INSTRUCTIONS=1`, a repository with an `origin` remote, and `g
 
 ## Steps
 
-1. `omc instructions plan [--target AGENTS.md|CLAUDE.md]` prints the change to the instruction file. It writes no instruction file, but it fetches `omc/instructions`, reads the closed PRs, and refreshes `.omc/instructions-decisions.json` when a decline changed. Read the `+` and `-` lines before going on.
+1. `omc instructions plan [--target AGENTS.md|CLAUDE.md]` prints the change to the instruction file. It writes no instruction file, but it fetches `omc/instructions`, reads the closed PRs, and refreshes the decisions file of this repository (`.omc/instructions-decisions-<hash>.json`) when a decline changed. Read the `+` and `-` lines before going on.
 2. `omc instructions propose [--target ...]` pushes `omc/instructions` as the bot, with the trailer `OMC-Instructions: plan <base sha>`, and opens the PR or refreshes its body. Its push names the sha of `omc/instructions` that it read, so a commit someone pushed meanwhile makes the push fail instead of being overwritten.
 3. Review the PR as described in `references/review-rules.md`.
 4. Once per repository, `omc instructions install-workflow` writes `.github/workflows/omc-instructions-closed.yml`. It records the rules a person declined by closing the PR. Commit that file yourself.
