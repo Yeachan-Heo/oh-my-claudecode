@@ -78,6 +78,24 @@ describe('research_ledger claim and evidence', () => {
     },
   );
 
+  it.each([
+    ['missing claim', (args: Record<string, unknown>) => delete args.claim, 'claim must be a non-empty string'],
+    ['blank claim', (args: Record<string, unknown>) => { args.claim = '   '; }, 'claim must be a non-empty string'],
+    ['blank unknowns element', (args: Record<string, unknown>) => { args.unknowns = ['ok', ' ']; }, 'unknowns[1] must be a non-empty string'],
+    ['blank evidenceNeeded element', (args: Record<string, unknown>) => { args.evidenceNeeded = ['']; }, 'evidenceNeeded[0] must be a non-empty string'],
+    ['blank counterexampleQueries element', (args: Record<string, unknown>) => { args.counterexampleQueries = [' ']; }, 'counterexampleQueries[0] must be a non-empty string'],
+    ['blank verifierChecks element', (args: Record<string, unknown>) => { args.verifierChecks = ['']; }, 'verifierChecks[0] must be a non-empty string'],
+  ])('refuses a claim with %s and leaves the ledger unchanged', async (_, mutate, message) => {
+    await call(claimArgs('run-1', 'first'));
+    const before = readFileSync(researchLedgerPath('run-1'), 'utf-8');
+    const args = claimArgs('run-1', 'second');
+    mutate(args);
+    const result = await call(args);
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain(message);
+    expect(readFileSync(researchLedgerPath('run-1'), 'utf-8')).toBe(before);
+  });
+
   it('refuses evidence for an unknown claimId', async () => {
     const result = await call(evidenceArgs('run-1', 'c9', 'a', 'support'));
     expect(result.isError).toBe(true);

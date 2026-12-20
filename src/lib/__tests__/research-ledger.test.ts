@@ -113,6 +113,21 @@ describe('validateResearchPlanItem', () => {
       expect(result.errors.some((error) => error.includes(field))).toBe(true);
     },
   );
+
+  it.each([
+    ['missing claim', (plan: Record<string, unknown>) => delete plan.claim, 'claim must be a non-empty string'],
+    ['blank claim', (plan: Record<string, unknown>) => { plan.claim = '   '; }, 'claim must be a non-empty string'],
+    ['blank unknowns element', (plan: Record<string, unknown>) => { plan.unknowns = ['ok', ' ']; }, 'unknowns[1] must be a non-empty string'],
+    ['blank evidenceNeeded element', (plan: Record<string, unknown>) => { plan.evidenceNeeded = ['']; }, 'evidenceNeeded[0] must be a non-empty string'],
+    ['blank counterexampleQueries element', (plan: Record<string, unknown>) => { plan.counterexampleQueries = [' ']; }, 'counterexampleQueries[0] must be a non-empty string'],
+    ['blank verifierChecks element', (plan: Record<string, unknown>) => { plan.verifierChecks = ['']; }, 'verifierChecks[0] must be a non-empty string'],
+  ])('rejects an item with %s', (_, mutate, message) => {
+    const incomplete = { ...item() } as Record<string, unknown>;
+    mutate(incomplete);
+    const result = validateResearchPlanItem(incomplete as Partial<ResearchPlanItem>);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain(message);
+  });
 });
 
 describe('validateResearchEvidenceEntry', () => {
