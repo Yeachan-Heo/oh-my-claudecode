@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import { startLspDaemonServer } from '../server.js';
@@ -64,8 +63,12 @@ function lockArtifacts(socketPath: string): string[] {
     // The directory may not exist in this test.
   }
   const digest = createHash('sha256').update(canonicalDirectory).digest('hex');
-  const prefix = `omc-lsp-start-${digest}`;
-  return fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(prefix));
+  const prefix = `.omc-lsp-start-${digest}`;
+  try {
+    return fs.readdirSync(canonicalDirectory).filter((name) => name.startsWith(prefix));
+  } catch {
+    return [];
+  }
 }
 
 beforeEach(() => {
@@ -257,6 +260,29 @@ describe.skipIf(process.platform === 'win32')('LSP daemon staging socket paths',
     await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
+  });
+
+  it('does not place startup locks under TMPDIR', async () => {
+    const paths = pathsIn('tmpdir-independent');
+    const envTmp = path.join(paths.dir, 'environment-tmp');
+    fs.mkdirSync(envTmp, { recursive: true });
+    const previousTmp = process.env.TMPDIR;
+    process.env.TMPDIR = envTmp;
+    try {
+      await serve({ dir: paths.dir, socketPath: path.join(paths.dir, 'jj'), pidPath: paths.pidPath }, [hoverTool()], undefined);
+      const connection = await connect({
+        dir: paths.dir,
+        socketPath: path.join(paths.dir, 'jj'),
+        pidPath: paths.pidPath,
+      });
+      await expect(connection.call('lsp_hover', { file: 'a.ts' }, { cwd: '/work' })).resolves.toEqual({
+        content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
+      });
+      expect(fs.readdirSync(envTmp)).toEqual([]);
+    } finally {
+      if (previousTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmp;
+    }
   });
 
   it('keeps a staging pathname reserved until its listener closes', async () => {

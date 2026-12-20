@@ -5,7 +5,6 @@
 
 import * as fs from 'fs';
 import * as net from 'net';
-import * as os from 'os';
 import * as path from 'path';
 import { createHash, randomBytes } from 'crypto';
 import { getCurrentProcessStartTime, isProcessAlive } from '../../python-repl/session-lock.js';
@@ -120,17 +119,16 @@ function removeOwnedEntry(entryPath: string | undefined, identity: SocketIdentit
   }
 }
 
-/** Serializes Unix startup by canonical socket directory across daemons that use different targets or pid files. */
-function startupLockPath(socketPath: string): string {
-  const directory = path.dirname(socketPath);
-  let canonicalDirectory = path.resolve(directory);
+/** Serializes Unix startup in the socket directory itself, independent of TMPDIR and pid-file paths. */
+function startupLockPath(socketPath: string): string | undefined {
+  let canonicalDirectory: string;
   try {
-    canonicalDirectory = fs.realpathSync(canonicalDirectory);
+    canonicalDirectory = fs.realpathSync(path.resolve(path.dirname(socketPath)));
   } catch {
-    // The directory may not exist yet; resolving its pathname still shares the lock for that target directory.
+    return undefined;
   }
   const digest = createHash('sha256').update(canonicalDirectory).digest('hex');
-  return path.join(os.tmpdir(), `omc-lsp-start-${digest}`);
+  return path.join(canonicalDirectory, `.omc-lsp-start-${digest}`);
 }
 
 /** Whether the pid file names this process, so this daemon may remove the files of its paths. */
@@ -342,11 +340,13 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
     fs.linkSync(stagingPath, options.socketPath);
   };
   try {
-    if (process.platform !== 'win32') {
-      await withProcessIdentityFileLock(startupLockPath(options.socketPath), startUnix);
-    } else {
+    if (process.platform === 'win32') {
       await listen(options.socketPath);
       server.on('error', (error: Error) => console.error(`LSP daemon server error: ${error.message}`));
+    } else {
+      const lockPath = startupLockPath(options.socketPath);
+      if (lockPath) await withProcessIdentityFileLock(lockPath, startUnix);
+      else await startUnix();
     }
   } catch (error) {
     const wasListening = server.listening;
