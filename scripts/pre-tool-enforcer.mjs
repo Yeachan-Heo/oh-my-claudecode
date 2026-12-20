@@ -3588,7 +3588,7 @@ function evaluateConsentLogGuard(toolName, data, directory) {
 // builds the path at run time is not seen.
 const REWARD_DECISIONS_FILE = /[\\/]\.omc[\\/]ultragoal[\\/](?:plans[\\/][^\\/]+[\\/])?decisions\.jsonl$/;
 const REWARD_APPLY_COMMAND = /\bultragoal\b[\s\S]*\breward\s+apply\b/;
-const REWARD_BASH_WRITE = /(?:^|[^<&\d])>>?|\btee\b|\bsed\b[^|;&\n]*\s-i|\b(?:cp|mv|dd|install|truncate|ln)\b|\bopen\s*\(|\b(?:writeFile|appendFile)\b/;
+const REWARD_BASH_WRITE = /(?:^|[^<&\d])>>?|\btee\b|\bsed\b[^|;&\n]*\s-i|\b(?:cp|mv|dd|install|truncate|ln)\b|\bopen\s*\(|\b(?:write|append)(?:File|_text|_bytes)\w*|\bcreateWriteStream\b/;
 function evaluateRewardRecordGuard(toolName, data, directory) {
   try {
     let hit = false;
