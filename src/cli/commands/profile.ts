@@ -35,17 +35,25 @@ const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$/;
 const ACTIVE_FILE = '.active';
 
 // Never copied, cloned, exported or imported: credentials, account state,
-// project history, sessions and notification tokens. `.omc-launch*` is the
-// runtime directory `omc launch` builds; it links to the credentials and projects.
+// project history, sessions, pasted text, backups of account state and notification
+// tokens. `.omc-launch*` is the runtime directory `omc launch` builds; it links to
+// the credentials and projects.
 const NEVER_COPIED = new Set([
   '.credentials.json',
   '.claude.json',
+  'backups',
   '.omc',
   '.omc-config.json',
   'projects',
   'history.jsonl',
   'sessions',
+  'session-env',
   'file-history',
+  'paste-cache',
+  'plans',
+  'tasks',
+  'image-cache',
+  'usage-data',
   'shell-snapshots',
   'todos',
   'debug',
@@ -62,7 +70,7 @@ const DEFAULT_CLONE = ['settings.json', 'CLAUDE.md', 'CLAUDE-omc.md', 'commands'
 const RESERVED_ALIAS_NAMES = new Set(['omc', 'claude', 'node', 'git']);
 
 // settings keys (env names, in particular) matching this pattern hold secrets; export removes them.
-const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH)$/i;
+const SECRET_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTH|HEADERS)$/i;
 
 export interface ProfileCommandDeps {
   /** Runs `omc setup` with CLAUDE_CONFIG_DIR set to the new profile; returns the exit code. */
@@ -134,13 +142,14 @@ export function resolveLaunchProfileDir(explicitName: string | undefined): strin
 }
 
 /**
- * Copies a file or directory tree. Symbolic links are refused rather than
+ * Copies a file or directory tree. Symbolic links are skipped rather than
  * followed, so a link cannot pull credentials, projects or other data into the copy.
  */
 function copyTree(src: string, dst: string): void {
   const stat = lstatSync(src);
   if (stat.isSymbolicLink()) {
-    throw new ProfileError(`Refusing to copy symbolic link ${src}: clone and export do not follow links.`, 1);
+    console.log(chalk.yellow(`Skipped symbolic link ${src}: clone and export do not follow links.`));
+    return;
   }
   if (stat.isDirectory()) {
     mkdirSync(dst);
@@ -426,7 +435,7 @@ export function profileCommand(deps: ProfileCommandDeps = {}): Command {
     .option('--clone <source>', 'Copy the default set of files from an existing profile')
     .option(
       '--clone-all',
-      'With --clone: copy everything except credentials, account state, projects, history, sessions and notification settings',
+      'With --clone: copy everything except the data that export leaves out (credentials, account state, projects, history, sessions, backups, pasted text, plans, tasks, caches and notification settings)',
     )
     .option('--no-plugins', 'Do not copy plugins/')
     .option('--alias', 'Write ~/.local/bin/<name> that launches omc with this profile')
@@ -482,7 +491,10 @@ export function profileCommand(deps: ProfileCommandDeps = {}): Command {
 
   command
     .command('export <name> <file>')
-    .description('Export a profile to a .tgz archive without credentials or secret settings values')
+    .description(
+      'Export a profile to a .tgz archive without credentials, account state, projects, history, sessions, backups or notification settings. ' +
+        'Settings lose apiKeyHelper and the env values whose names end in KEY, TOKEN, SECRET, PASSWORD, PASSWD, CREDENTIAL(S), AUTH or HEADERS',
+    )
     .action((name: string, file: string) => {
       run(() => exportProfile(profilesRoot(), name, file));
     });
