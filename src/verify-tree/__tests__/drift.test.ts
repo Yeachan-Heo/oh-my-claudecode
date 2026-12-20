@@ -17,9 +17,10 @@ function ownersOf(tree: VerifyTree): Set<string> {
   return new Set(tree.nodes.map((node) => node.owner));
 }
 
-/** Whether the file text declares a test with this title. */
+/** Whether the file text declares a test with this title: `it(` or `test(` followed by the quoted title. Skipped and todo tests do not count. */
 function declaresTest(text: string, title: string): boolean {
-  return text.includes(title);
+  const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`\\b(?:it|test)\\(\\s*(['"\`])${escaped}\\1`).test(text);
 }
 
 /**
