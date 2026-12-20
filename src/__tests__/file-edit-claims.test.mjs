@@ -238,6 +238,14 @@ describe('pre-tool hook (OMC_FILE_LOCKS=1)', () => {
     expect(reasonOf(denied)).toContain('src/x.ts');
   });
 
+  it('does not claim a pseudo device that a Bash redirect writes to, so two agents and the main thread are not denied', () => {
+    trackerState('s1', { a1: 'running', a2: 'running' });
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a1', tool_input: { command: 'npm test > /dev/null 2>&1' } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', agent_id: 'a2', tool_input: { command: 'make 2>/dev/null' } }))).toBeNull();
+    expect(decisionOf(hook({ tool_name: 'Bash', tool_input: { command: 'cmd >/dev/null' } }))).toBeNull();
+    expect(claimCount()).toBe(0);
+  });
+
   it('lets an agent edit a file that no other agent claimed', () => {
     trackerState('s1', { a1: 'running', a2: 'running' });
     hook(editOf('a1', 'src/x.ts'));
