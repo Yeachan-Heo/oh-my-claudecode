@@ -834,6 +834,13 @@ syncBuiltinESMExports();
     }
   });
 
+  it('reports no_checkpoints, not malformed, when only another session has a valid checkpoint', async () => {
+    writeCheckpoint(tempDir, new Date().toISOString(), { session_id: 'session-a' });
+
+    const other = await findLatestCheckpointForRestore(tempDir, 'session-b');
+    expect(other).toEqual({ ok: false, reason: 'no_checkpoints' });
+  });
+
   it('does not fall back to an older checkpoint after the newest was consumed', async () => {
     const t1 = new Date(Date.now() - 30_000).toISOString();
     const t2 = new Date(Date.now() - 1_000).toISOString();
