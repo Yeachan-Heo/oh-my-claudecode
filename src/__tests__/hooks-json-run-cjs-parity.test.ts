@@ -26,7 +26,7 @@ interface HookCommand {
 interface HooksJson {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookCommand[] }>>;
 }
-type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal';
+type Seed = 'project-memory' | 'rules' | 'learned' | 'update-cache' | 'accounts-journal' | 'media-job';
 interface Scenario {
   id: string;
   script: string;
@@ -65,7 +65,15 @@ const KNOWN_EXCEPTIONS: Record<string, { event: string; matcher: string; reason:
 // For these the static check replaces the empty-stdin check.
 const STATIC_STDIN_ONLY = new Set(['workflow-drift-guard.mjs', 'code-simplifier.mjs']);
 
+const MEDIA_JOB_ID = '33333333-4444-4555-8666-777777777777';
+
 const SEEDS: Record<Seed, (home: string, proj: string) => void> = {
+  // A finished video job that was not delivered yet: the wake hook reports it and marks it delivered.
+  'media-job': (_home, proj) =>
+    write(join(proj, '.omc', 'state', 'media-jobs', `${MEDIA_JOB_ID}.json`), JSON.stringify({
+      id: MEDIA_JOB_ID, kind: 'video', status: 'succeeded', prompt: 'a cat', candidates: [], provider: null, attempts: [],
+      outputPath: join(proj, 'out.mp4'), error: null, delivered: false, createdAt: 1766000000000, updatedAt: 1766000001000, finishedAt: 1766000001000,
+    })),
   // The pool journal of an account session: one change of this session, which the notice hooks show (their state directory is $HOME/acc).
   'accounts-journal': (home) =>
     write(join(home, 'acc', 'journal.jsonl'), `${JSON.stringify({ t: '2026-12-16T10:00:00.000Z', session: SESSION_ID, from: 'a', to: 'b', model: null, reason: 'benched', reset: null, source: 'select' })}\n`),
@@ -112,6 +120,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'pte-bash-ls', script: 'pre-tool-enforcer.mjs', payload: pre('Bash', { command: 'ls -la', description: 'list' }) },
   { id: 'pte-agent', script: 'pre-tool-enforcer.mjs', payload: pre('Agent', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
   { id: 'pte-task', script: 'pre-tool-enforcer.mjs', payload: pre('Task', { subagent_type: 'oh-my-claudecode:executor', description: 'fix', prompt: 'Fix src/a.ts' }) },
+  // A subagent call under OMC_AGENT_MAX_STEPS stays within the limit, so the hook prints nothing and writes its per-agent step counter into the state directory.
+  { id: 'bg-agent-steps', script: 'budget-gate.mjs', env: { OMC_AGENT_MAX_STEPS: '1' }, payload: { ...pre('Bash', { command: 'ls -la', description: 'list' }), agent_id: 'agent-abc123' } },
   { id: 'gg-forcepush', script: 'git-guardrails.mjs', env: { OMC_GIT_GUARDRAILS: '1' }, payload: pre('Bash', { command: 'git push --force origin main' }) },
   { id: 'gg-status', script: 'git-guardrails.mjs', env: { OMC_GIT_GUARDRAILS: '1' }, payload: pre('Bash', { command: 'git status' }) },
   { id: 'perm-gitstatus', script: 'permission-handler.mjs', payload: { hook_event_name: 'PermissionRequest', tool_name: 'Bash', tool_input: { command: 'git status' } } },
@@ -122,6 +132,8 @@ const SCENARIOS: Scenario[] = [
   { id: 'pm-read', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
   { id: 'pm-bash', script: 'project-memory-posttool.mjs', seed: ['project-memory'], payload: post('Bash', { command: 'python --version' }, { stdout: 'Python 3.12.1', stderr: '', interrupted: false, isImage: false }) },
   { id: 'rules-read', script: 'post-tool-rules-injector.mjs', seed: ['rules'], payload: post('Read', { file_path: '$PROJ/src/a.ts' }, readResponse('$PROJ/src/a.ts')) },
+  // media-wake waits for the job of a generate call; a finished job ends it at once with exit code 2 and the result on stderr.
+  { id: 'mw-succeeded', script: 'media-wake.mjs', seed: ['media-job'], payload: post('mcp__plugin_oh-my-claudecode_t__video_generate', { action: 'generate', prompt: 'a cat' }, { job_id: MEDIA_JOB_ID }) },
   { id: 'il-session-start', script: 'instructions-loaded-journal.mjs', payload: { hook_event_name: 'InstructionsLoaded', file_path: '$PROJ/src/a.ts', load_reason: 'session_start' } },
   { id: 'ptf-bash', script: 'post-tool-use-failure.mjs', payload: { hook_event_name: 'PostToolUseFailure', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_use_id: 'toolu_x1', error: 'Command failed with exit code 1', is_interrupt: false } },
   { id: 'sa-start', script: 'subagent-tracker.mjs', args: ['start'], payload: { hook_event_name: 'SubagentStart', agent_id: 'agent-abc123', agent_type: 'oh-my-claudecode:executor' } },

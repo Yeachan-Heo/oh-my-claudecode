@@ -22,6 +22,7 @@ import { codegraphTool } from './codegraph-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
 import { researchLedgerTool } from './research-ledger-tools.js';
 import { sshTools } from './ssh-tools.js';
+import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
 import { researchCompleteTool, researchExecTool, researchStartTool } from './research-notebook-tools.js';
 import { imageTools } from './image/tool.js';
 import { mediaToolsFor } from './media/tool.js';
