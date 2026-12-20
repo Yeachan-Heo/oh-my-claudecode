@@ -103,7 +103,13 @@ function fakeFleetGraphql(prs: FakePrForGraphql[]): GhRunner {
                 mergeable: pr.mergeable ?? 'MERGEABLE',
                 mergeStateStatus: pr.mergeStateStatus ?? 'CLEAN',
                 labels: { nodes: pr.labels ?? [{ name: FLEET_TAKEOVER_LABEL }] },
-                statusCheckRollup: { contexts: { nodes: pr.statusCheckRollup ?? [{ conclusion: 'SUCCESS' }] } },
+                commits: {
+                  nodes: [{
+                    commit: {
+                      statusCheckRollup: { contexts: { nodes: pr.statusCheckRollup ?? [{ conclusion: 'SUCCESS' }] } },
+                    },
+                  }],
+                },
               })),
             },
           },
@@ -178,6 +184,34 @@ describe('PR fleet record', () => {
     };
     record(gh, 8, 'progress');
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
+  });
+
+  it('does not commit a stale escalation when the PR is rearmed during the label edit', () => {
+    const fake = fakeGh();
+    const at = Date.now();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress', at);
+    let rearmed = false;
+    const gh: GhRunner = (args) => {
+      const result = fake.runner(args);
+      if (!rearmed && args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL)) {
+        rearmed = true;
+        rearmFleetPr(ctxWith(fake.runner, at + 1000), 'o/r', 12);
+      }
+      return result;
+    };
+    recordFleetRound(ctxWith(gh, at), { repo: 'o/r', pr: 12, round: 8, verdict: 'progress' });
+
+    expect(rearmed).toBe(true);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 0, takeover: true, needsHumanAt: null });
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+
+    // The rearmed PR can still escalate again once it really stops.
+    for (let round = 1; round <= 8; round++) {
+      recordFleetRound(ctxWith(fake.runner, at + 2000 + round), { repo: 'o/r', pr: 12, round, verdict: 'progress' });
+    }
+    expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
+    expect(fake.labels.get(12)?.has(FLEET_NEEDS_HUMAN_LABEL)).toBe(true);
   });
 
   it('refuses to record or rearm while the switch is off, before any gh call', () => {

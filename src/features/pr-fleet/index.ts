@@ -190,6 +190,17 @@ function editLabel(ctx: FleetContext, repo: string, pr: number, flag: '--add-lab
   run(ctx, ['pr', 'edit', String(pr), '--repo', repo, flag, label]);
 }
 
+function removeLabelToleratingMissing(ctx: FleetContext, repo: string, pr: number, label: string): void {
+  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', label]);
+  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
+    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
+  }
+}
+
+/** True when the entry still belongs to the same takeover arm and has not been reset by a rearm. */
+function escalationArmStillCurrent(entry: FleetEntry | undefined, expected: FleetEntry): entry is FleetEntry {
+  return entry !== undefined && entry.armedAt === expected.armedAt && entry.rounds >= expected.rounds;
+}
 /** True when a comment carrying the marker was written since `since` (the marker is the once-per-escalation key). */
 function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker: string, since: string): boolean {
   const view = parseJson<{ comments?: Array<{ body?: string; createdAt?: string }> }>(
@@ -200,17 +211,28 @@ function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker:
   return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
 }
 
-function escalate(ctx: FleetContext, entry: FleetEntry): FleetEntry {
+function escalate(ctx: FleetContext, entry: FleetEntry): { entry: FleetEntry; stale: boolean } {
+  const key = prKey(entry.repo, entry.pr);
+  const stillCurrent = () => escalationArmStillCurrent(readFleetState(ctx.stateDir).prs[key], entry);
+  const discardStaleSideEffects = () => {
+    removeLabelToleratingMissing(ctx, entry.repo, entry.pr, FLEET_NEEDS_HUMAN_LABEL);
+    return { entry, stale: true };
+  };
+
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
-  if (!markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt)) {
+  if (!stillCurrent()) return discardStaleSideEffects();
+  const commented = markerCommentSince(ctx, entry.repo, entry.pr, NEEDS_HUMAN_MARKER, entry.armedAt);
+  if (!stillCurrent()) return discardStaleSideEffects();
+  if (!commented) {
     const body = [
       NEEDS_HUMAN_MARKER,
       '',
       `Automated babysit stopped on this PR after ${entry.rounds} rounds, with ${entry.consecutiveFailures} failed rounds in a row. It is labelled \`${FLEET_NEEDS_HUMAN_LABEL}\` for a person to look at.`,
     ].join('\n');
     run(ctx, ['pr', 'comment', String(entry.pr), '--repo', entry.repo, '--body', body]);
+    if (!stillCurrent()) return discardStaleSideEffects();
   }
-  return { ...entry, needsHumanAt: iso(ctx.now) };
+  return { entry: { ...entry, needsHumanAt: iso(ctx.now) }, stale: false };
 }
 
 export interface RoundInput {
@@ -234,7 +256,7 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
     ensureFleetLabels(ctx, input.repo);
     editLabel(ctx, input.repo, input.pr, '--add-label', FLEET_TAKEOVER_LABEL);
   }
-  let entry = updateFleetState(ctx, (state) => {
+  const entry = updateFleetState(ctx, (state) => {
     const previous: FleetEntry = state.prs[key] ?? {
       repo: input.repo,
       pr: input.pr,
@@ -260,12 +282,25 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
 
   const stopped = entry.rounds >= ctx.settings.maxRounds || entry.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
   if (entry.needsHumanAt === null && stopped) {
-    entry = escalate(ctx, entry);
-    const escalated = entry;
-    updateFleetState(ctx, (state) => {
+    const expected = entry;
+    const escalation = escalate(ctx, expected);
+    if (escalation.stale) {
+      return readFleetState(ctx.stateDir).prs[key] ?? entry;
+    }
+    const committed = withFleetStateLock(ctx, () => {
+      const state = readFleetState(ctx.stateDir);
+      const current = state.prs[key];
+      if (!escalationArmStillCurrent(current, expected)) return { committed: false, entry: current };
       // Merge into the stored entry: a round recorded while escalate's gh calls ran must survive this write.
-      state.prs[key] = { ...state.prs[key], needsHumanAt: escalated.needsHumanAt };
+      current.needsHumanAt = escalation.entry.needsHumanAt;
+      writeFleetState(ctx.stateDir, state);
+      return { committed: true, entry: current };
     });
+    if (!committed.committed) {
+      removeLabelToleratingMissing(ctx, input.repo, input.pr, FLEET_NEEDS_HUMAN_LABEL);
+      return readFleetState(ctx.stateDir).prs[key] ?? entry;
+    }
+    return committed.entry ?? entry;
   }
   return entry;
 }
@@ -294,8 +329,14 @@ interface TakeoverPrNode {
   mergeable?: string;
   mergeStateStatus?: string;
   labels?: { nodes?: Array<{ name?: string }> } | null;
-  statusCheckRollup?: {
-    contexts?: { nodes?: Array<{ conclusion?: string | null; state?: string | null }> } | null;
+  commits?: {
+    nodes?: Array<{
+      commit?: {
+        statusCheckRollup?: {
+          contexts?: { nodes?: Array<{ conclusion?: string | null; state?: string | null }> } | null;
+        } | null;
+      } | null;
+    } | null> | null;
   } | null;
 }
 
@@ -319,7 +360,13 @@ function takeoverPrsQuery(includeListFields: boolean): string {
         mergeable
         mergeStateStatus
         labels(first: 100) { nodes { name } }
-        statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { conclusion } ... on StatusContext { state } } } }`
+        commits(last: 1) {
+          nodes {
+            commit {
+              statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { conclusion } ... on StatusContext { state } } } }
+            }
+          }
+        }`
     : `
         number
         labels(first: 100) { nodes { name } }`;
@@ -346,7 +393,7 @@ function splitRepo(repo: string): { owner: string; name: string } {
 }
 
 function toFleetPr(node: TakeoverPrNode): GhFleetPr {
-  const checks = node.statusCheckRollup?.contexts?.nodes ?? [];
+  const checks = node.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
   return {
     number: node.number,
     title: node.title ?? '',
@@ -552,10 +599,7 @@ export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): Fleet
   const entry = readFleetState(ctx.stateDir).prs[key];
   if (!entry) throw new FleetError(`no fleet record for ${key}`);
 
-  const removed = ctx.gh(['pr', 'edit', String(pr), '--repo', repo, '--remove-label', FLEET_NEEDS_HUMAN_LABEL]);
-  if (removed.status !== 0 && !/404|not found/i.test(removed.stderr)) {
-    throw new FleetError(`gh pr edit failed:\n${removed.stderr.trim().slice(0, 400)}`);
-  }
+  removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
   // Reset the registry before restoring the takeover label: a stale sweep checks this record after its label edit, so
   // writing it first makes the sweep see the rearm and put the takeover label back if its removal raced us.
   const rearmed = updateFleetState(ctx, (state) => {
