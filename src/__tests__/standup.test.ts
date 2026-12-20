@@ -167,6 +167,15 @@ const LOCK_PRELOAD = [
   "  }",
   "  return result;",
   "};",
+  "const realReaddir = fsp.readdir;",
+  "fsp.readdir = async function (p, options) {",
+  "  const result = await realReaddir.call(this, p, options);",
+  "  if (path.resolve(String(p)) === lock && Array.isArray(result) && result.length > 1 && result.every((name) => String(name).startsWith('owner-')) && process.env.STANDUP_TEST_READDIR_MARKER) {",
+  "    fs.writeFileSync(process.env.STANDUP_TEST_READDIR_MARKER, result.join(','));",
+  "    while (!fs.existsSync(process.env.STANDUP_TEST_READDIR_RELEASE)) await sleep(20);",
+  "  }",
+  "  return result;",
+  "};",
   "const realUnlink = fsp.unlink;",
   "fsp.unlink = async function (p) {",
   "  const result = await realUnlink.call(this, p);",
@@ -495,6 +504,65 @@ describe('standup skill: room protocol', () => {
     expect(doc).toContain('turn from original');
     expect(doc).toContain('turn from replacement');
     expect(readFileSync(unlinkLog, 'utf8')).not.toContain(replacementToken);
+    expect(existsSync(lock)).toBe(false);
+  }, 30_000);
+
+  it('removes the empty lock when two competing acquirers both reject ownership', async () => {
+    const { repo } = makeWorktreeRepo();
+    openRoom(repo);
+    const lock = `${roomPath(repo)}.lock`;
+    const root = tempRoot();
+    const preload = join(root, 'preload.cjs');
+    writeFileSync(preload, LOCK_PRELOAD);
+    const mkdirMarker = join(root, 'mkdir.marker');
+    const releaseA = join(root, 'releaseA');
+    const tokenMarkerB = join(root, 'tokenB.marker');
+    const releaseTokenB = join(root, 'releaseTokenB');
+    const readdirMarkerA = join(root, 'readdirA.marker');
+    const releaseReaddirA = join(root, 'releaseReaddirA');
+    const readdirMarkerB = join(root, 'readdirB.marker');
+    const releaseReaddirB = join(root, 'releaseReaddirB');
+    const startPost = (agent: string, message: string, extra: Record<string, string>) => {
+      const child = spawn(process.execPath, ['--require', preload, STANDUP, 'post', '--agent', agent, '--message', message], {
+        cwd: repo,
+        env: { ...childEnv({}), STANDUP_TEST_LOCK: lock, ...extra },
+        stdio: 'ignore',
+      });
+      const closed = new Promise<number>((resolve, reject) => {
+        child.on('error', reject);
+        child.on('close', (code) => resolve(code ?? -1));
+      });
+      return { closed };
+    };
+
+    const original = startPost('original', 'rejected original', {
+      STANDUP_TEST_MKDIR_MARKER: mkdirMarker,
+      STANDUP_TEST_RELEASE: releaseA,
+      STANDUP_TEST_READDIR_MARKER: readdirMarkerA,
+      STANDUP_TEST_READDIR_RELEASE: releaseReaddirA,
+    });
+    await waitFor(() => existsSync(mkdirMarker));
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    const replacement = startPost('replacement', 'rejected replacement', {
+      STANDUP_TEST_TOKEN_MARKER: tokenMarkerB,
+      STANDUP_TEST_TOKEN_RELEASE: releaseTokenB,
+      STANDUP_TEST_READDIR_MARKER: readdirMarkerB,
+      STANDUP_TEST_READDIR_RELEASE: releaseReaddirB,
+    });
+    await waitFor(() => existsSync(tokenMarkerB));
+    writeFileSync(releaseA, 'go');
+    await waitFor(() => existsSync(readdirMarkerA));
+    writeFileSync(releaseTokenB, 'go');
+    await waitFor(() => existsSync(readdirMarkerB));
+
+    writeFileSync(releaseReaddirA, 'go');
+    writeFileSync(releaseReaddirB, 'go');
+    expect(await original.closed).toBe(0);
+    expect(await replacement.closed).toBe(0);
+    const doc = readFileSync(roomPath(repo), 'utf8');
+    expect(doc).toContain('rejected original');
+    expect(doc).toContain('rejected replacement');
     expect(existsSync(lock)).toBe(false);
   }, 30_000);
 

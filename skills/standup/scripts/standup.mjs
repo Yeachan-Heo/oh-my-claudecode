@@ -199,6 +199,9 @@ async function acquireLock(lock) {
       const entries = await readdir(lock).catch(() => null);
       if (entries !== null && entries.length === 1 && entries[0] === lockOwnerName(token)) return token;
       await unlink(lockOwnerPath(lock, token)).catch(() => {});
+      // If both competing acquirers rejected each other, the last unlink leaves an empty directory.
+      // Remove it now so retries are not blocked by a fresh lock until the stale threshold; rmdir refuses non-empty.
+      await rmdir(lock).catch(() => {});
       if (Date.now() >= deadline) return null;
       await sleep(LOCK_RETRY_MS);
       continue;
