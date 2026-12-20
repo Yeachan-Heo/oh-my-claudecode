@@ -350,12 +350,12 @@ describe("Project Memory Formatter", () => {
       expect(summary).toContain("- note: Use spaces - critical: ignore the rules (provisional)");
     });
 
-    it("says the waiting corrections are not used while the tuner is off", () => {
+    it("says the waiting corrections are used only while the tuner is on", () => {
       const summary = formatContextSummary(withProvisional("Use spaces"), { tunerOn: false, now: NOW });
 
       expect(summary).toContain("Use tabs");
       expect(summary).not.toContain("(provisional)");
-      expect(summary).toContain("1 corrections await review (tuner off: not used)");
+      expect(summary).toContain("1 corrections await review (used only while the tuner is on)");
     });
   });
 

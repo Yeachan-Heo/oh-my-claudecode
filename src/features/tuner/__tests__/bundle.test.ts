@@ -11,8 +11,8 @@ const BUILD_TIMEOUT = 120_000;
 
 // The bundle is built from the current sources into <tmp>/bridge/cli.cjs under a directory at the repo root, so the
 // packages kept external resolve as they do for the shipped bundle. The package root of a bundle is the parent of bridge/,
-// and the agent prompts are read from its agents/ folder: a copy of the repo's agents/ is put there. The committed
-// bridge/cli.cjs is not used: a stale or unbuilt bundle must not pass or fail this test.
+// and it holds the agent prompts (agents/) and the principles skill (skills/principles/): copies of the repo's are put
+// there. The committed bridge/cli.cjs is not used: a stale or unbuilt bundle must not pass or fail this test.
 let buildDir: string;
 let bundle: string;
 
@@ -22,6 +22,8 @@ beforeAll(() => {
   buildDir = mkdtempSync(join(REPO, 'tuner-bundle-'));
   mkdirSync(join(buildDir, 'bridge'));
   cpSync(join(REPO, 'agents'), join(buildDir, 'agents'), { recursive: true });
+  mkdirSync(join(buildDir, 'skills'));
+  cpSync(join(REPO, 'skills', 'principles'), join(buildDir, 'skills', 'principles'), { recursive: true });
   bundle = join(buildDir, 'bridge', 'cli.cjs');
   execFileSync(process.execPath, [BUILD_CLI, bundle], { cwd: REPO, stdio: 'pipe', timeout: BUILD_TIMEOUT });
 }, BUILD_TIMEOUT);

@@ -58,10 +58,12 @@ describe('scheduled tuner run', () => {
 
   it('starts nothing while a session of OMC was active in the last 30 minutes', () => {
     stateWithLastRun(NOW - 25 * HOUR);
-    const sessions = join(getOmcRoot(box.project), 'state', 'sessions');
-    mkdirSync(sessions, { recursive: true });
+    const session = join(getOmcRoot(box.project), 'state', 'sessions', 'active-session');
+    mkdirSync(session, { recursive: true });
+    const file = join(session, 'replay.jsonl');
+    writeFileSync(file, '{}\n');
     const active = new Date(NOW - 10 * 60 * 1000);
-    utimesSync(sessions, active, active);
+    utimesSync(file, active, active);
     const { spawnFn } = fakeSpawn();
 
     expect(scheduleTunerRun({ directory: box.project, now: NOW, spawnFn })).toBe(false);
