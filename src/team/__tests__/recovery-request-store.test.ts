@@ -173,7 +173,8 @@ describe('global recovery request store', () => {
   });
 
   it('rejects a stored reservation whose team or worker name is not a safe path segment on read', () => {
-    for (const patch of [{ team_name: '../x' }, { worker_name: 'worker/../x' }]) {
+    const patches: Record<string, string>[] = [{ team_name: '../x' }, { worker_name: 'worker/../x' }];
+    for (const patch of patches) {
       reserveForFinal('request-a', 'recovery-a', 'team-a');
       forgeStoredReservation('request-a', patch);
       expect(readRecoveryRequestReservation(cwd, 'request-a'), JSON.stringify(patch)).toBeNull();
