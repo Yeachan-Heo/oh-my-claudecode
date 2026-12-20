@@ -21,6 +21,7 @@ let dir: string;
 let work: string;
 let omcLog: string;
 let stateEnv: NodeJS.ProcessEnv;
+let savedStateEnv: Record<string, string | undefined>;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'provider-task-names-'));
@@ -36,6 +37,7 @@ beforeEach(() => {
     defaultProfile: 'tests',
     profiles: { tests: { baseUrl: 'http://127.0.0.1:9/v1', apiKey: { file: join(dir, 'key') }, models: { opus: { id: 'opus-tests' }, sonnet: { id: 'sonnet-tests' } } } },
   }), 'utf8');
+  const stateDir = join(dir, 'omc-state');
   stateEnv = {
     ...process.env,
     ANTHROPIC_BASE_URL: '',
@@ -43,12 +45,21 @@ beforeEach(() => {
     OMC_PROVIDER: '',
     OMC_PROVIDER_PROFILES_FILE: profilesFile,
     OMC_PROVIDER_STATE_DIR: join(dir, 'provider'),
-    OMC_STATE_DIR: join(dir, 'omc-state'),
+    OMC_STATE_DIR: stateDir,
     OMC_PROVIDER_TASK_OMC_BIN: omcStub,
     OMC_PROVIDER_TASK_TEAM_BIN: teamStub,
   };
+  // resolveOmcStateRoot reads process.env, so the test resolves the team root the way the CLI child does: under the same
+  // OMC_STATE_DIR. Without it the test writes its team states under the home of the test run, where the child never looks.
+  savedStateEnv = { OMC_STATE_DIR: process.env.OMC_STATE_DIR, CLAUDE_PLUGIN_ROOT: process.env.CLAUDE_PLUGIN_ROOT };
+  process.env.OMC_STATE_DIR = stateDir;
+  process.env.CLAUDE_PLUGIN_ROOT = '';
 });
 afterEach(() => {
+  for (const [key, value] of Object.entries(savedStateEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   rmSync(dir, { recursive: true, force: true });
 });
 
