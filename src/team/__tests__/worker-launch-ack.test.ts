@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { chmodSync, existsSync, renameSync } from 'node:fs';
 import { copyFile, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -23,6 +23,7 @@ import {
   materializeWorkerLaunchTransport,
   runWorkerLaunchBootstrap,
   readAndConsumeWorkerLaunchDescriptor,
+  readWorkerLaunchBinaryAttestationFailure,
   retireWorkerLaunchAttempt,
   addToWorkerLaunchFencedCapture,
   discardWorkerLaunchFencedCapture,
@@ -46,6 +47,7 @@ import {
 } from '../../platform/process-utils.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getWorkerEnv } from '../model-contract.js';
+import { attestBinary } from '../binary-attestation.js';
 
 let cwd = '';
 const disposableProviders = new Set<ReturnType<typeof spawn>>();
@@ -2212,6 +2214,43 @@ describe('worker launch acknowledgement', () => {
       expect(isProcessAlive(pids.child)).toBe(false);
       expect(isProcessAlive(process.pid)).toBe(true);
     }, { timeout: 2_000, interval: 20 });
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses to execute a provider whose binary changed after acknowledgement', async () => {
+    const launchAttempt = await attempt();
+    const binDir = join(cwd, 'bin');
+    await mkdir(binDir);
+    const binary = join(binDir, 'codex');
+    await writeFile(binary, '#!/bin/sh\nexit 0\n');
+    chmodSync(binary, 0o755);
+    chmodSync(binDir, 0o755);
+    const attestation = attestBinary(binary);
+    const spec = buildWorkerLaunchBootstrapSpec(
+      launchAttempt,
+      [binary],
+      cwd,
+      { binaryAttestation: attestation },
+    );
+    const bootstrap = runWorkerLaunchBootstrap(spec);
+    await vi.waitFor(() => expect(existsSync(launchAttempt.ackPath)).toBe(true), { timeout: 2_000, interval: 5 });
+    await writeFile(`${binary}.new`, '#!/bin/sh\nexit 1\n');
+    chmodSync(`${binary}.new`, 0o755);
+    renameSync(`${binary}.new`, binary);
+    const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(launchAttempt.decisionPath, JSON.stringify({
+      ...expected,
+      kind: 'worker_launch_decision',
+      decision: 'accepted',
+      reason: 'fixture_provider_authority',
+      written_at: new Date().toISOString(),
+    }), 'utf8');
+
+    await expect(bootstrap).resolves.toMatchObject({
+      outcome: 'binary_attestation_failed',
+      error: expect.stringContaining('worker_binary_attestation_failed:codex:binary_replaced'),
+    });
+    expect(existsSync(launchAttempt.startedPath)).toBe(false);
+    await expect(readWorkerLaunchBinaryAttestationFailure(launchAttempt)).resolves.toContain('worker_binary_attestation_failed:codex:binary_replaced');
   });
 
   it('reloads an accepted attempt only for the exact pane and provider identity', async () => {

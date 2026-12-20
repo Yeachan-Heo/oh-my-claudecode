@@ -1341,6 +1341,7 @@ export async function runWorkerLaunchFromEnvironment(): Promise<void> {
   }
   const spec = await readAndConsumeWorkerLaunchDescriptor(descriptorPath);
   const result = await runWorkerLaunchBootstrap(spec);
+  if (result.outcome === 'binary_attestation_failed') throw new Error(result.error);
   if (result.outcome !== 'ran') throw new Error(`worker_launch_${result.outcome}`);
   if (result.signal) process.kill(process.pid, result.signal);
   process.exit(result.exitCode ?? 0);

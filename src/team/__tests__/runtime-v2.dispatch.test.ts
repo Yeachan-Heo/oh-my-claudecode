@@ -6164,6 +6164,24 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('handles a known attestation refusal before re-resolving a vanished binary', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture, deadPanes } = await setUpAttestedCodexRecovery('vanished-binary-marker');
+        const splitDir = absPath(cwd, TeamPaths.recoveryPaneSplits(fixture.teamName, fixture.recoveryId));
+        await mkdir(splitDir, { recursive: true });
+        await writeFile(join(splitDir, 'leftover.json'), JSON.stringify({ pane_id: '%2' }), 'utf8');
+        deadPanes.add('%2');
+        mocks.adoptWorkerPaneOwnership.mockResolvedValue({ ok: false, reason: 'pane_membership_unavailable' });
+        await rm(binaryPath);
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(await readdir(splitDir)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('refuses a provider whose binary fails attestation at the gate spawn and settles the adopted task', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {

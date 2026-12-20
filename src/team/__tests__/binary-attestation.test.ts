@@ -1,5 +1,28 @@
-import { describe, it, expect, afterEach } from 'vitest';
-import { chmodSync, chownSync, mkdtempSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { chmodSync, chownSync, mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+
+const ownershipMock = vi.hoisted(() => ({ uids: new Map<string, number>() }));
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>();
+  const wrap = <T extends typeof actual.statSync>(fn: T) => ((path: Parameters<T>[0], options?: Parameters<T>[1]) => {
+    const stat = fn(path, options as never);
+    const uid = ownershipMock.uids.get(String(path));
+    if (uid === undefined) return stat;
+    const bigint = typeof options === 'object' && options !== null && (options as { bigint?: boolean }).bigint === true;
+    return new Proxy(stat as object, {
+      get(target, prop) {
+        if (prop === 'uid') return bigint ? BigInt(uid) : uid;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  }) as T;
+  return {
+    ...actual,
+    statSync: wrap(actual.statSync),
+    lstatSync: wrap(actual.lstatSync),
+  };
+});
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -42,8 +65,18 @@ function refusalCode(run: () => unknown): string | undefined {
 }
 
 afterEach(() => {
+  ownershipMock.uids.clear();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
+
+function mockOwnerUid(path: string, uid: number): void {
+  ownershipMock.uids.set(path, uid);
+  try {
+    ownershipMock.uids.set(realpathSync(path), uid);
+  } catch {
+    // A removed path only needs its original key.
+  }
+}
 
 describe.skipIf(process.platform === 'win32')('attestBinary', () => {
   it('attests a 0755 binary in a 0755 directory and records dev:ino and the chain', () => {
@@ -78,6 +111,30 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     const { binary } = fixture();
     chmodSync(binary, 0o777);
     expect(refusalCode(() => attestBinary(binary))).toBe('file_writable_by_others');
+  });
+
+  it('refuses an executable owned by another user and reports owner_untrusted on revalidation', () => {
+    const foreignUid = ownUid === 4242 ? 4241 : 4242;
+    const first = fixture();
+    const attestation = attestBinary(first.binary);
+    mockOwnerUid(first.binary, foreignUid);
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('owner_untrusted');
+
+    const second = fixture();
+    mockOwnerUid(second.binary, foreignUid);
+    expect(refusalCode(() => attestBinary(second.binary))).toBe('owner_untrusted');
+  });
+
+  it('refuses an ancestor owned by another user and reports owner_untrusted on revalidation', () => {
+    const foreignUid = ownUid === 4242 ? 4241 : 4242;
+    const first = fixture();
+    const attestation = attestBinary(first.binary);
+    mockOwnerUid(first.dir, foreignUid);
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('owner_untrusted');
+
+    const second = fixture();
+    mockOwnerUid(second.dir, foreignUid);
+    expect(refusalCode(() => attestBinary(second.binary))).toBe('owner_untrusted');
   });
 
   it('reports binary_replaced when privilege bits are added after attestation', () => {

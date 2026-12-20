@@ -2294,6 +2294,10 @@ async function spawnV2Worker(
     launchBootstrapPath: resolveRuntimeCliPath(),
     launchStateCwd: opts.cwd,
     launchContext: { kind: "initial" },
+    ...(launchDescriptor.binary_attestation &&
+    isWorkerBinaryAttestEnabled()
+      ? { binaryAttestation: launchDescriptor.binary_attestation }
+      : {}),
     ...(tmuxServerIdentity ? { tmuxServerIdentity } : {}),
   };
   let startupContext: StartupPaneContext;
@@ -5707,19 +5711,6 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         }
 
         try {
-          const currentProviderPath = resolvePreflightBinaryPath(
-            launchDescriptor.provider,
-          ).path;
-          const sameProviderPath =
-            process.platform === "win32"
-              ? currentProviderPath.toLowerCase() ===
-                launchDescriptor.binary.toLowerCase()
-              : currentProviderPath === launchDescriptor.binary;
-          if (!sameProviderPath) throw new Error("provider path changed");
-        } catch {
-          return { ok: false, error: "launch_descriptor_unresolvable" };
-        }
-        try {
           assertWorkerBinaryAttested(
             launchDescriptor.provider,
             launchDescriptor.binary_attestation,
@@ -5759,6 +5750,19 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               (paneId) => configuredPaneOwnership(owner.config, { pane_id: paneId }),
             ),
           };
+        }
+        try {
+          const currentProviderPath = resolvePreflightBinaryPath(
+            launchDescriptor.provider,
+          ).path;
+          const sameProviderPath =
+            process.platform === "win32"
+              ? currentProviderPath.toLowerCase() ===
+                launchDescriptor.binary.toLowerCase()
+              : currentProviderPath === launchDescriptor.binary;
+          if (!sameProviderPath) throw new Error("provider path changed");
+        } catch {
+          return { ok: false, error: "launch_descriptor_unresolvable" };
         }
 
         const paneAttemptId = randomUUID();
