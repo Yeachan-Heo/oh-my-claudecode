@@ -27,12 +27,14 @@ const SCHEME_RULES: ReadonlyArray<TokenRule> = [
   [/(Bot\s+)\S+/gi, '$1****'],
 ];
 
-// Prose mode: the Bot and Bearer scheme words are a value only after an Authorization header names them
-// (`Authorization: Bot <token>`). Elsewhere `bot comment` or `robot arm` in text is not a credential. The standalone
-// Bearer rule is not run in prose mode; a caller that also runs maskSecrets still has `bearer <8+ chars>` masked anywhere
+// Prose mode (conversation text and replies): a Bot or Bearer value is masked only after an Authorization header names
+// the scheme (`Authorization: Bot <token>`), or when it has the shape of a token (20 or more token characters). Elsewhere
+// `bot comment`, `telegram bot handler` or `chatbot framework` are not credentials. The standalone Bearer rule is not run
+// in prose mode; a caller that also runs maskSecrets still has `bearer <8+ chars>` masked anywhere
 // (see features/session-import/redact.ts).
 const PROSE_SCHEME_RULES: ReadonlyArray<TokenRule> = [
   [/(authorization["']?\s*[:=]\s*["']?(?:bearer|bot)\s+)\S+/gi, '$1****'],
+  [/\b((?:Bearer|Bot)\s+)[A-Za-z0-9._+/=~-]{20,}/gi, '$1****'],
 ];
 
 const TOKEN_RULES_AFTER_SCHEME: ReadonlyArray<TokenRule> = [
@@ -76,7 +78,7 @@ type MaskRange = [start: number, end: number, mask: string];
  * - Bearer and Bot authorization values
  * - With OMC_REDACT_KEY_SHAPES=1 (opt-in): key shapes and NAME=value assignments
  *   (see keyShapeRanges). `options.keyShapes` sets it for one call (true or false) instead of the switch.
- *   `options.prose` matches the Bearer and Bot scheme words only inside an Authorization header, for conversation text.
+ *   `options.prose` (conversation text and replies) masks a Bearer or Bot value only inside an Authorization header or when it has the shape of a token.
  *
  * Without the switch the regex rules run one after the other on the text, as they always did. With it, the
  * rules and the key-shape scan all look at the ORIGINAL text: a rule that has masked a part of it cannot

@@ -42,6 +42,7 @@ const PROFILE_DEFAULTS = Object.freeze({
     mcp: 'none',
     disableJev: true,
     ruleFile: null,
+    baseUrl: null,
   }),
   launch: Object.freeze({ disableJevInPrintMode: false, jevWithoutCompaction: false }),
   envPassthrough: Object.freeze({ names: Object.freeze([]), prefixes: Object.freeze([]) }),
@@ -98,6 +99,7 @@ const PROFILE_DEFAULTS = Object.freeze({
   accountPool: Object.freeze({
     enabled: false,
     transport: 'gateway',
+    ranking: 'balanced',
     quotaRetryAfterSeconds: 60,
     quotaBodyPatterns: Object.freeze([]),
     throttleBenchAfter: 3,
@@ -241,6 +243,7 @@ const SCHEMA = {
     mcp: rule.oneOf('none', 'inherit'),
     disableJev: rule.bool,
     ruleFile: rule.nullableStr,
+    baseUrl: (v, p) => (v === null ? null : rule.url(v, p)),
   },
   launch: {
     disableJevInPrintMode: rule.bool,
@@ -328,7 +331,8 @@ const SCHEMA = {
   },
   accountPool: {
     enabled: rule.bool,
-    transport: rule.oneOf('gateway'),
+    transport: rule.oneOf('gateway', 'process'),
+    ranking: rule.oneOf('balanced', 'earliest-reset'),
     quotaRetryAfterSeconds: rule.int(0),
     quotaBodyPatterns: rule.regexes,
     throttleBenchAfter: rule.int(1),
