@@ -23,6 +23,7 @@ import { parseYamlMetadata } from "./parser.js";
 import { expandTriggers } from "./transliteration-map.js";
 import { stripLeadingUtf8Bom } from "../../utils/frontmatter.js";
 import { getGlobalOmcConfigPath, getGlobalOmcConfigCandidates } from "../../utils/paths.js";
+import { isSkillCuratorEnabled, recordSkillUsage } from "./curator.js";
 
 // Re-export constants
 export const USER_SKILLS_DIR = join(
@@ -334,6 +335,16 @@ export function markSkillsInjected(
   };
 
   writeSessionState(projectRoot, state);
+
+  // The usage counter counts a path once per session: only paths not yet injected in this session.
+  const freshPaths = [...new Set(paths)].filter((path) => !existing.includes(path));
+  if (freshPaths.length > 0 && isSkillCuratorEnabled()) {
+    try {
+      recordSkillUsage(freshPaths, now);
+    } catch {
+      // Usage counting is best-effort and must never break the injection hook.
+    }
+  }
 }
 
 // =============================================================================

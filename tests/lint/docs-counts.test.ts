@@ -21,8 +21,27 @@ function headingTotal(doc: string, title: string): number {
   return Number(match[1]);
 }
 
+// Names in the first column of the Skills section's tables. Slash-form rows
+// (`/oh-my-claudecode:<x>`) are usage lines, not skill names.
+function skillsTableNames(doc: string): string[] {
+  const start = doc.indexOf('\n## Skills (');
+  if (start < 0) {
+    throw new Error('no "## Skills (N Total)" heading in docs/REFERENCE.md');
+  }
+  const rest = doc.slice(start + 1);
+  const end = rest.indexOf('\n## ', 1);
+  const section = end < 0 ? rest : rest.slice(0, end);
+  return [...section.matchAll(/^\| `([^`/][^`]*)`/gm)].map((match) => match[1]);
+}
+
 describe('docs/REFERENCE.md count headings', () => {
   const doc = readFileSync(REFERENCE, 'utf8');
+
+  it('lists each skill once in the Skills table', () => {
+    const names = skillsTableNames(doc);
+    const duplicates = names.filter((name, index) => names.indexOf(name) !== index);
+    expect(duplicates).toEqual([]);
+  });
 
   it('Skills (N Total) equals the installed skills', () => {
     const installed = enumerateInstalledSurfaces(REPO_ROOT);

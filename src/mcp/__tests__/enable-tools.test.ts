@@ -86,6 +86,8 @@ const BUDGET_BYTES: Record<string, number> = {
   binary: 2500,
   edit: 2600,
   debug: 3800,
+  patch: 1700,
+  encoding: 2000,
   artifact: 1800,
 };
 

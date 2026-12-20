@@ -45,6 +45,7 @@ import { generatedFileMarker } from './lib/generated-file-guard.mjs';
 import { isAskContractOn, readDeepInterviewState, validateAsk } from './lib/ask-contract.mjs';
 import { isBroadDirectory } from './lib/broad-directory.mjs';
 import { editFileTargets, isEditFileTool } from './lib/edit-file-targets.mjs';
+import { skillCuratorLockDeny } from './lib/skill-curator-lock.mjs';
 
 // Inlined from src/config/models.ts — avoids a dist/ import so the hook works
 // before a build and stays consistent with the TypeScript source.
@@ -3196,9 +3197,12 @@ const wholeTexts = [];
 // plan-write-guard.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev, with decision allow or deny; a call without agent_type or
 // with another agent_type adds one row with decision allow and a reason.
 const PLAN_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
-// The write tools the guards judge: the host's file tools, and edit_file, whose paths are named in its input text.
+// The patch and text tools of the opt-in tool groups (MCP names). apply_patch names its files in the patch text.
+const PATCH_WRITE_TOOL = /(^|__)(apply_patch|text_edit)$/;
+const PATCH_PATH_LINE = /^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$/gm;
+// The write tools the guards judge: the host's file tools, edit_file, whose paths are named in its input text, and the patch and text tools.
 function isWriteTool(toolName) {
-  return PLAN_WRITE_TOOLS.has(toolName) || isEditFileTool(toolName);
+  return PLAN_WRITE_TOOLS.has(toolName) || isEditFileTool(toolName) || PATCH_WRITE_TOOL.test(toolName);
 }
 const PLAN_WRITE_DIR = join('.omc', 'plans');
 const PLAN_WRITE_EXT = '.md';
@@ -3335,8 +3339,8 @@ function evaluateReviewRecordsGuard(toolName, data, directory, stateDir) {
   };
 }
 
-// The path values that a write call names: the non-blank path fields (PLAN_WRITE_PATH_FIELDS) of tool_input and toolInput, and for
-// edit_file the paths of its sections. Empty for any other tool.
+// The path values that a write call names: the non-blank path fields (PLAN_WRITE_PATH_FIELDS) of tool_input and toolInput, for
+// edit_file the paths of its sections, and for apply_patch the files of its patch. Empty for any other tool.
 function writeTargetValues(toolName, data) {
   const values = [];
   for (const input of [data?.tool_input, data?.toolInput]) {
@@ -3345,6 +3349,9 @@ function writeTargetValues(toolName, data) {
       if (typeof input[field] === 'string' && input[field].trim() !== '') values.push(input[field]);
     }
     if (isEditFileTool(toolName) && typeof input.input === 'string') values.push(...editFileTargets(input.input));
+    if (PATCH_WRITE_TOOL.test(toolName) && typeof input.input === 'string') {
+      values.push(...[...input.input.matchAll(PATCH_PATH_LINE)].map((match) => match[1]));
+    }
   }
   return isWriteTool(toolName) ? values : [];
 }
@@ -3717,6 +3724,19 @@ async function main() {
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
           permissionDecisionReason: denialReasonWithCounter('content-rule', contentDecision.deny, data, stateDir),
+        },
+      }, data);
+      return;
+    }
+    // Skill curator lock (OMC_SKILL_CURATOR=1): a learned skill the user locked is changed only by the user.
+    const curatorLockReason = skillCuratorLockDeny(toolName, data.toolInput || data.tool_input || {}, directory);
+    if (curatorLockReason) {
+      emitPreToolUseOutput({
+        continue: true,
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: denialReasonWithCounter('skill-curator-lock', curatorLockReason, data, stateDir),
         },
       }, data);
       return;

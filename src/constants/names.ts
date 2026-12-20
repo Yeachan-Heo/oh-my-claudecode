@@ -37,6 +37,8 @@ export const TOOL_CATEGORIES = {
   BINARY: 'binary',
   EDIT: 'edit',
   DEBUG: 'debug',
+  PATCH: 'patch',
+  ENCODING: 'encoding',
   ARTIFACT: 'artifact',
 } as const;
 export type ToolCategory = typeof TOOL_CATEGORIES[keyof typeof TOOL_CATEGORIES];
