@@ -3,7 +3,7 @@
  * generate_music tool of the `music` group. `fetch` is replaced by a stub, so no request leaves the test. The keys used here
  * are made-up values.
  */
-import { mkdtempSync, readFileSync, rmSync, statSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, existsSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -71,6 +71,10 @@ function audioReply(bytes: Buffer, status = 200): Response {
 
 function jsonReply(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+}
+
+function timedReply(): Response {
+  return jsonReply({ audio_base64: Buffer.from('abc').toString('base64'), alignment: {}, normalized_alignment: {}, words: [] });
 }
 
 function chunk(index: number) {
@@ -170,6 +174,42 @@ describe('letta speech provider of tts', () => {
     expect(readFileSync(join(projectRoot, 'a.mp3'), 'utf8')).toBe('abc');
     expect(JSON.parse(readFileSync(join(projectRoot, 'a.json'), 'utf8')).words).toEqual(words);
     expect(existsSync(join(projectRoot, 'a.json'))).toBe(true);
+  });
+
+  it('refuses word timings whose .json file is a symbolic link, before any request, and writes through nothing', async () => {
+    const target = join(projectRoot, 'package.json');
+    writeFileSync(target, '{"name":"demo"}');
+    symlinkSync(target, join(projectRoot, 'a.json'));
+    fetchMock.mockResolvedValueOnce(timedReply());
+
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'a.mp3', voice_id: VOICE, with_timestamps: true });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('symbolic link');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(readFileSync(target, 'utf8')).toBe('{"name":"demo"}');
+  });
+
+  it('refuses word timings when the .json file already exists, so an existing package.json is not replaced', async () => {
+    writeFileSync(join(projectRoot, 'package.json'), '{"name":"demo"}');
+    fetchMock.mockResolvedValueOnce(timedReply());
+
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'package.mp3', voice_id: VOICE, with_timestamps: true });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('already exists');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(readFileSync(join(projectRoot, 'package.json'), 'utf8')).toBe('{"name":"demo"}');
+  });
+
+  it('refuses word timings when output_path is itself the .json file, which would overwrite the audio', async () => {
+    fetchMock.mockResolvedValueOnce(timedReply());
+    const result = await run(ttsTool, { text: 'Hello', output_path: 'a.json', voice_id: VOICE, with_timestamps: true });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('overwrite the audio');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(existsSync(join(projectRoot, 'a.json'))).toBe(false);
   });
 });
 
