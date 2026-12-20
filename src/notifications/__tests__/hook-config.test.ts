@@ -21,6 +21,7 @@ import {
   resolveEventTemplate,
   mergeHookConfigIntoNotificationConfig,
 } from "../hook-config.js";
+import { getEnabledPlatforms } from "../config.js";
 import type { HookNotificationConfig } from "../hook-config-types.js";
 import type { NotificationConfig } from "../types.js";
 
@@ -290,6 +291,92 @@ describe("hook-config reader", () => {
       );
       expect(merged.events?.["session-end"]?.telegram?.enabled).toBe(false);
       expect(merged.telegram?.botToken).toBe("tok-123");
+    });
+
+    it("writes only the enabled flag into the event entry, leaving credentials in the top-level config", () => {
+      const hookConfig: HookNotificationConfig = {
+        version: 1,
+        enabled: true,
+        events: {
+          "session-end": {
+            enabled: true,
+            platforms: { telegram: { enabled: false } },
+          },
+        },
+      };
+      const merged = mergeHookConfigIntoNotificationConfig(
+        hookConfig,
+        baseNotifConfig,
+      );
+      expect(merged.events?.["session-end"]?.telegram).toEqual({ enabled: false });
+      expect(merged.telegram?.botToken).toBe("tok-123");
+    });
+
+    it("lets the platform override win over event-level fields, which keep their values", () => {
+      const hookConfig: HookNotificationConfig = {
+        version: 1,
+        enabled: true,
+        events: {
+          "session-end": {
+            enabled: true,
+            platforms: { telegram: { enabled: false } },
+          },
+        },
+      };
+      const merged = mergeHookConfigIntoNotificationConfig(hookConfig, {
+        ...baseNotifConfig,
+        events: {
+          "session-end": {
+            enabled: true,
+            telegram: { enabled: true, botToken: "evt-tok", chatId: "evt-chat" },
+          },
+        },
+      });
+      expect(merged.events?.["session-end"]?.telegram).toEqual({
+        enabled: false,
+        botToken: "evt-tok",
+        chatId: "evt-chat",
+      });
+    });
+
+    it("skips a platform override when the platform has no top-level config", () => {
+      vi.stubEnv("OMC_DISCORD", "1");
+      const hookConfig: HookNotificationConfig = {
+        version: 1,
+        enabled: true,
+        events: {
+          "session-end": {
+            enabled: true,
+            platforms: { discord: { enabled: true } },
+          },
+        },
+      };
+      const merged = mergeHookConfigIntoNotificationConfig(
+        hookConfig,
+        baseNotifConfig,
+      );
+      expect(merged.events?.["session-end"]?.discord).toBeUndefined();
+      expect(getEnabledPlatforms(merged, "session-end")).not.toContain("discord");
+    });
+
+    it("does not select a platform that the hook override disables for the event", () => {
+      vi.stubEnv("OMC_TELEGRAM", "1");
+      const hookConfig: HookNotificationConfig = {
+        version: 1,
+        enabled: true,
+        events: {
+          "session-end": {
+            enabled: true,
+            platforms: { telegram: { enabled: false } },
+          },
+        },
+      };
+      const merged = mergeHookConfigIntoNotificationConfig(
+        hookConfig,
+        baseNotifConfig,
+      );
+      expect(getEnabledPlatforms(merged, "session-end")).not.toContain("telegram");
+      expect(getEnabledPlatforms(merged, "session-start")).toContain("telegram");
     });
 
     it("returns unmodified config when hookConfig has no events", () => {
