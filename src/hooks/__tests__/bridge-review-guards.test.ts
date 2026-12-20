@@ -323,6 +323,8 @@ describe('AskUserQuestion tolerates null question and option entries', () => {
 
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'bridge-review-askuser-'));
+    // A git root keeps worktree resolution quiet, so the console.error spy only sees hook failures.
+    execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
     process.env = { ...originalEnv };
     delete process.env.OMX_TEAM_WORKER;
     delete process.env.OMC_TEAM_WORKER;
