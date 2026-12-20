@@ -710,10 +710,27 @@ function heredocAt(heredocs, start) {
   return index.get(start);
 }
 
-// The first path under /dev among the words that here-strings and here-documents hand to xargs. xargs removes quotes and backslashes of its input,
-// so they split words here too: a quoted path is found, and a word read from the directory in force, as a feeder's word is.
+// The words xargs makes of its input: an unquoted blank or newline ends a word, quote characters and backslashes are removed (a backslash keeps the next character).
+const xargsWords = (text) => {
+  const words = [];
+  let word = '';
+  let inWord = false;
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quote === null && (c === ' ' || c === '\t' || c === '\n')) { if (inWord) words.push(word); word = ''; inWord = false; }
+    else if (quote === null && (c === '"' || c === "'")) { quote = c; inWord = true; }
+    else if (c === quote) quote = null;
+    else if (c === '\\' && quote !== "'") { word += text[++i] ?? ''; inWord = true; }
+    else { word += c; inWord = true; }
+  }
+  if (inWord) words.push(word);
+  return words;
+};
+
+// The first path under /dev among the words that here-strings and here-documents hand to xargs, read from the directory in force as a feeder's word is.
 const fedDevIn = (texts) => {
-  for (const text of texts) for (const word of text.split(/[\s"'\\]+/)) { const path = devChangedIn(word); if (path) return path; }
+  for (const text of texts) for (const word of xargsWords(text)) { const path = devChangedIn(word); if (path) return path; }
   return null;
 };
 
