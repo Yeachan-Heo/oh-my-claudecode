@@ -85,6 +85,8 @@ const BUDGET_BYTES: Record<string, number> = {
   acp: 900,
   binary: 2500,
   artifact: 1800,
+  mem: 2400,
+  sandbox: 2400,
 };
 
 let savedHome: string | undefined;

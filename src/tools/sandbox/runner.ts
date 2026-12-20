@@ -1,0 +1,79 @@
+/**
+ * Runs one program of the sandbox tools in a child process of the project. The program is written to stdin: python and
+ * node read it from `-`, bash with `-s`. The child leads a process group of its own, so a timeout ends everything it started.
+ */
+
+import { spawn } from 'node:child_process';
+import { killProcessTree } from '../../platform/process-utils.js';
+import { validateWorkingDirectory } from '../../lib/worktree-paths.js';
+
+export type SandboxLanguage = 'python' | 'node' | 'bash';
+
+export const RUN_TIMEOUT_MS = 30_000;
+// Each output stream keeps at most this many bytes in memory; a longer one is cut and marked.
+const STREAM_MAX_BYTES = 4 * 1024 * 1024;
+
+export interface RunResult {
+  stdout: string;
+  stderr: string;
+  /** null when the process ended on a signal. */
+  exitCode: number | null;
+  timedOut: boolean;
+  /** True when a stream was longer than STREAM_MAX_BYTES and was cut. */
+  cut: boolean;
+}
+
+const INTERPRETERS: Record<SandboxLanguage, { command: string; args: string[] }> = {
+  python: { command: process.platform === 'win32' ? 'python' : 'python3', args: ['-'] },
+  node: { command: process.execPath, args: ['-'] },
+  bash: { command: 'bash', args: ['-s'] },
+};
+
+/** Runs `code` in the project directory and resolves with its output, or rejects when the process cannot start. */
+export function runProgram(language: SandboxLanguage, code: string): Promise<RunResult> {
+  const { command, args } = INTERPRETERS[language];
+  return new Promise((resolve, reject) => {
+    const cwd = validateWorkingDirectory();
+    const child = spawn(command, args, { cwd, env: process.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let outSize = 0;
+    let errSize = 0;
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (child.pid !== undefined) void killProcessTree(child.pid, 'SIGKILL');
+    }, RUN_TIMEOUT_MS);
+
+    // Keeps the bytes that fit under the cap; the size counts every byte, so a cut is known.
+    const keep = (chunks: Buffer[], size: number, chunk: Buffer): number => {
+      const room = STREAM_MAX_BYTES - size;
+      if (room > 0) chunks.push(chunk.subarray(0, room));
+      return size + chunk.length;
+    };
+    child.stdout.on('data', (chunk: Buffer) => {
+      outSize = keep(out, outSize, chunk);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      errSize = keep(err, errSize, chunk);
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (exitCode) => {
+      clearTimeout(timer);
+      resolve({
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: Buffer.concat(err).toString('utf8'),
+        exitCode,
+        timedOut,
+        cut: outSize > STREAM_MAX_BYTES || errSize > STREAM_MAX_BYTES,
+      });
+    });
+    // The program may exit before it reads its stdin; that write error is not a failure of the run.
+    child.stdin.on('error', () => {});
+    child.stdin.end(code);
+  });
+}
