@@ -671,11 +671,20 @@ export function advanceWorkerWorktreeToBase(
   if (!localBranchExists(repoRoot, baseBranch)) fail(`base branch ${baseBranch} does not exist`);
   if (isAncestorCommit(wtPath, baseBranch, 'HEAD')) return;
   if (!isAncestorCommit(wtPath, 'HEAD', baseBranch)) fail(`HEAD of ${workerName} has diverged from ${baseBranch}`);
-  // A file in the overlay that the base changes would block the fast-forward: restore the original before merging.
-  if (backup && git(repoRoot, ['diff', '--name-only', 'HEAD', baseBranch], wtPath).split('\n').includes('AGENTS.md')) {
+  // A root AGENTS.md change in the base would block the fast-forward over the overlay: restore the original before
+  // merging, then reinstall the overlay over the base's AGENTS.md, whether the merge succeeds or throws.
+  const baseChangesAgents = backup !== null
+    && git(repoRoot, ['diff', '--name-only', 'HEAD', baseBranch, '--'], wtPath).split('\n').includes('AGENTS.md');
+  if (backup && baseChangesAgents) {
     if (!restoreWorktreeRootAgents(teamName, workerName, repoRoot, wtPath).restored) {
       fail(`agents_dirty: ${workerName} edited the managed root AGENTS.md`);
     }
+    try {
+      git(repoRoot, ['merge', '--ff-only', baseBranch], wtPath);
+    } finally {
+      installWorktreeRootAgents(teamName, workerName, repoRoot, wtPath, backup.installedContent);
+    }
+    return;
   }
   git(repoRoot, ['merge', '--ff-only', baseBranch], wtPath);
 }

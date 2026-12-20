@@ -15,6 +15,10 @@ export const REMOTE_SLOT_LIMIT = 16;
 const PENDING_SLOT_MS = 60_000;
 /** A takeover lock older than this was left by a crashed taker and is removed. The lock is held for a few file operations. */
 const TAKEOVER_LOCK_STALE_MS = 10_000;
+/** A taker that finds the takeover lock held by another taker waits this long, checking every TAKEOVER_LOCK_RETRY_MS, before it skips the slot. */
+const TAKEOVER_LOCK_WAIT_MS = 1_500;
+const TAKEOVER_LOCK_RETRY_MS = 25;
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
 export const GRANT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Permission modes, least permissive first. A request above the ceiling is lowered to it. */
@@ -228,11 +232,31 @@ function removeIfUnchanged(path, text) {
   if (text !== null && readSlotText(path) === text) removeQuietly(path);
 }
 
+/** Blocks the process for `ms`. acquireSlot is synchronous, so a wait for a takeover lock cannot use the event loop. */
+function sleepSync(ms) {
+  Atomics.wait(sleepCell, 0, 0, ms);
+}
+
 /**
- * Takes the takeover lock of a grant, an exclusive file created with `wx`. Returns false when another taker holds it.
- * A lock older than TAKEOVER_LOCK_STALE_MS is removed first, since its taker crashed.
+ * Removes a stale takeover lock only while it is still the file that was seen as stale. A lock that another taker
+ * replaced since then is kept.
  */
-function takeTakeoverLock(dir) {
+function removeStaleLock(lock, seen) {
+  let current;
+  try {
+    current = statSync(lock);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (current.ino === seen.ino && current.mtimeMs === seen.mtimeMs) removeQuietly(lock);
+}
+
+/**
+ * One attempt at the takeover lock of a grant, an exclusive file created with `wx`. Returns false when another taker
+ * holds a fresh lock. A lock older than TAKEOVER_LOCK_STALE_MS is removed first, since its taker crashed.
+ */
+function tryTakeTakeoverLock(dir) {
   const lock = join(dir, 'takeover.lock');
   for (let tries = 0; tries < 2; tries += 1) {
     try {
@@ -240,35 +264,46 @@ function takeTakeoverLock(dir) {
       return true;
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      let age;
+      let seen;
       try {
-        age = Date.now() - statSync(lock).mtimeMs;
+        seen = statSync(lock);
       } catch (statError) {
         if (statError.code === 'ENOENT') continue;
         throw statError;
       }
-      if (age < TAKEOVER_LOCK_STALE_MS) return false;
-      removeQuietly(lock);
+      if (Date.now() - seen.mtimeMs < TAKEOVER_LOCK_STALE_MS) return false;
+      removeStaleLock(lock, seen);
     }
   }
   return false;
+}
+
+/** Takes the takeover lock of a grant. While another taker holds it, retries until `deadline`; false when the wait ends first. */
+function takeTakeoverLock(dir, deadline) {
+  for (;;) {
+    if (tryTakeTakeoverLock(dir)) return true;
+    if (Date.now() >= deadline) return false;
+    sleepSync(TAKEOVER_LOCK_RETRY_MS);
+  }
 }
 
 /**
  * Takes the first free slot of the grant and writes `record` into it, with the start time of its pid. Returns the slot
  * path, or undefined when every slot is held by a live run. A slot whose run has died is taken over under the grant's
  * takeover lock: the read, the check, the removal and the new link happen while no other taker can take the same slot.
- * A slot whose lock is held by another taker is skipped.
+ * A takeover lock held by another taker is waited for, up to TAKEOVER_LOCK_WAIT_MS in all; a slot whose lock is still
+ * held when the wait ends is skipped.
  */
 export function acquireSlot(grant, record) {
   const dir = runsDir(grant);
   mkdirSync(dir, { recursive: true });
   const text = JSON.stringify({ ...record, pidStart: processStart(record.pid) });
+  const deadline = Date.now() + TAKEOVER_LOCK_WAIT_MS;
   for (let index = 0; index < REMOTE_SLOT_LIMIT; index += 1) {
     const path = join(dir, `slot-${index}.json`);
     if (createSlot(path, text)) return path;
     if (slotHeld(readSlot(path))) continue;
-    if (!takeTakeoverLock(dir)) continue;
+    if (!takeTakeoverLock(dir, deadline)) continue;
     try {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const currentText = readSlotText(path);
