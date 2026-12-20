@@ -510,6 +510,26 @@
       "class": "internal"
     },
     {
+      "name": "OMC_OBSERVER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_AGE_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_MAX_MSGS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_QUIET_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_OBSERVER_SLACK_TOKEN",
+      "class": "public"
+    },
+    {
       "name": "OMC_OPENCLAW",
       "class": "public"
     },
