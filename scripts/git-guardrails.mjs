@@ -619,7 +619,8 @@ function gitInvocation(tokens) {
   if (command.executable === 'omc') return omcInvocation(tokens, command);
   if (command.executable !== 'git') return null;
   let index = command.index + 1;
-  // The directory options in the order git reads them: -C and --work-tree, each with its value.
+  // The directory options in the order git reads them: each -C with its value. --work-tree is not one: it moves the work tree, while the
+  // repository that runs is still the one found from the directory (or named by --git-dir, which makes the target uncertain below).
   const chdirs = [];
   // --git-dir names a repository apart from the directory: the directory read for the target is not the repository that runs.
   let gitDir = false;
@@ -630,10 +631,9 @@ function gitInvocation(tokens) {
     if (GIT_GLOBAL_VALUE_OPTIONS.has(tokens[index])) {
       // Under xargs the value and the subcommand after it can be the input: `git -C` with the input `. push` is `git -C . push`.
       if (index + 1 >= tokens.length) return command.xargs ? { label: XARGS_LABEL } : null;
-      if (tokens[index] === '-C' || tokens[index] === '--work-tree') chdirs.push(tokens[index + 1]);
+      if (tokens[index] === '-C') chdirs.push(tokens[index + 1]);
       index += 2;
     } else {
-      if (tokens[index].startsWith('--work-tree=')) chdirs.push(tokens[index].slice('--work-tree='.length));
       index += 1;
     }
   }
@@ -1110,13 +1110,17 @@ export const MERGE_LABEL = 'gh pr merge';
 // gh options that take the repository as the next word (or with =): -R and --repo.
 const GH_VALUE_OPTIONS = new Set(['-R', '--repo']);
 
-// `gh pr merge` behind the wrappers (env, sudo, time, command) and before gh's global options (-R o/r, --repo=o/r).
+// `gh pr merge` behind the wrappers (env, sudo, time, command), with gh's options (-R o/r, --repo=o/r) before pr and between pr and merge.
 function isGhPrMerge(tokens) {
   const command = commandStart(tokens);
   if (!command || (command.executable !== 'gh' && command.executable !== 'gh.exe')) return false;
-  let index = command.index + 1;
-  while (index < tokens.length && tokens[index].startsWith('-')) index += GH_VALUE_OPTIONS.has(tokens[index]) ? 2 : 1;
-  return tokens[index] === 'pr' && tokens[index + 1] === 'merge';
+  const skipOptions = (from) => {
+    let index = from;
+    while (index < tokens.length && tokens[index].startsWith('-')) index += GH_VALUE_OPTIONS.has(tokens[index]) ? 2 : 1;
+    return index;
+  };
+  const pr = skipOptions(command.index + 1);
+  return tokens[pr] === 'pr' && tokens[skipOptions(pr + 1)] === 'merge';
 }
 
 export function commandLabels(command) {

@@ -163,6 +163,12 @@ async function defaultAction() {
     return;
   }
 
+  // `refine` is registered only with OMC_REFINE=1, and then the command parser takes it before this action. Here it is an unknown command, not a prompt for Claude.
+  if (args[0] === 'refine') {
+    console.error("error: unknown command 'refine'");
+    process.exit(1);
+  }
+
   await launchCommand(args);
 }
 

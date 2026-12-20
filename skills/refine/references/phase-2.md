@@ -1,5 +1,7 @@
 # Phase 2: baseline judging
 
+`OMC_REFINE=1` registers `omc refine`; without it the command is unknown and the controller is not available (run steps 0-4 of the skill instead).
+
 Read this phase when a run has been created and no round-0 row exists yet. The controller is `omc refine`; every
 number comes from its files, and the model never adds weights or decides acceptance.
 
