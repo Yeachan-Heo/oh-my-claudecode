@@ -147,9 +147,9 @@ describe('msgraph source, end to end on fakes', () => {
 
     const params = received[0].params as { content: string; meta: Record<string, string> };
     expect(params.meta).toMatchObject({ meeting_id: 'MEET-1', event_id: 'note-1' });
-    expect(params.meta.transcript_path).toBe(join(dir, 'msgraph', 'MEET-1', 'transcript.vtt'));
+    expect(params.meta.transcript_path).toBe(join(dir, 'msgraph', 'MEET-1', 'TR-1', 'transcript.vtt'));
     expect(params.content).toContain('hello team');
-    expect(readFileSync(join(dir, 'msgraph', 'MEET-1', 'transcript.vtt'), 'utf8')).toBe(VTT);
+    expect(readFileSync(join(dir, 'msgraph', 'MEET-1', 'TR-1', 'transcript.vtt'), 'utf8')).toBe(VTT);
     expect(readFileSync(join(dir, 'msgraph', 'jobs.json'), 'utf8')).toContain('"delivered"');
     expect(readFileSync(join(dir, 'state', 'channel', 'msgraph', 'pending.jsonl'), 'utf8')).toContain('note-1');
 

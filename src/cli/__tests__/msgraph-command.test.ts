@@ -93,8 +93,16 @@ describe('omc msgraph', () => {
         return new Response(
           JSON.stringify({
             value: [
-              { id: 'soon', expirationDateTime: new Date(NOW + 10 * HOUR).toISOString() },
-              { id: 'later', expirationDateTime: new Date(NOW + 60 * HOUR).toISOString() },
+              {
+                id: 'soon',
+                resource: 'communications/onlineMeetings/getAllTranscripts',
+                expirationDateTime: new Date(NOW + 10 * HOUR).toISOString(),
+              },
+              {
+                id: 'later',
+                resource: 'communications/onlineMeetings/getAllTranscripts',
+                expirationDateTime: new Date(NOW + 60 * HOUR).toISOString(),
+              },
             ],
           }),
           { status: 200 },
