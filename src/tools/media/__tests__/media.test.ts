@@ -5,7 +5,7 @@
  */
 import { fork, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createServer, type RequestListener, type Server } from 'node:http';
+import { createServer, type RequestListener, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -121,6 +121,13 @@ describe('media jobs: the job store (08.1)', () => {
     expect(findReusableJob(omcRoot, 'video', 'k', now, 'key-1')?.id).toBe(job.id);
     expect(findReusableJob(omcRoot, 'video', 'k', now, 'key-2')).toBeUndefined();
     expect(findReusableJob(omcRoot, 'video', 'k', now)).toBeUndefined();
+  });
+
+  it('a keyed request does not reuse a failed or cancelled job, so a retry after a failure starts a new job', () => {
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'k', candidates: [], idempotencyKey: 'key-3' }, 1_000);
+    updateJob(omcRoot, job.id, { status: 'failed', finishedAt: 1_000, error: 'cancelled' });
+
+    expect(findReusableJob(omcRoot, 'video', 'k', 1_000, 'key-3')).toBeUndefined();
   });
 
   it('does not read a job whose id is not a UUID, so an id cannot point outside the jobs directory', () => {
@@ -332,6 +339,37 @@ describe('media providers: settings, chain and adapters (08.2)', () => {
     expect(own.path).toBe(join(mediaDir, 'own.mp4'));
     expect(own.mimeType).toBe('video/mp4');
     expect(own.sizeBytes).toBe(8);
+  });
+
+  it('a redirect is followed only when its target passes the guard again: same origin is saved, another origin is refused', async () => {
+    const hits: string[] = [];
+    const target = await localServer((req, res) => {
+      hits.push(req.url ?? '');
+      res.writeHead(200, { 'content-type': 'video/mp4' });
+      res.end(Buffer.alloc(8, 1));
+    });
+    const ref = { base: '' };
+    ref.base = await localServer((req, res) => {
+      if (req.url === '/same') {
+        res.writeHead(302, { location: `${ref.base}/b.mp4` }).end();
+      } else if (req.url === '/foreign') {
+        res.writeHead(302, { location: `${target}/b.mp4` }).end();
+      } else {
+        res.writeHead(200, { 'content-type': 'video/mp4' });
+        res.end(Buffer.alloc(8, 2));
+      }
+    });
+    const mediaDir = join(omcRoot, 'media');
+
+    const same = await saveDownload({ url: `${ref.base}/same`, trustedBase: ref.base }, join(mediaDir, 'same'), 1024);
+    expect(same.path).toBe(join(mediaDir, 'same.mp4'));
+    expect(same.sizeBytes).toBe(8);
+
+    await expect(
+      saveDownload({ url: `${ref.base}/foreign`, trustedBase: ref.base }, join(mediaDir, 'foreign'), 1024),
+    ).rejects.toThrow('The output URL is not allowed.');
+    expect(hits).toEqual([]);
+    expect(readdirSync(mediaDir).filter((name) => name.startsWith('foreign'))).toEqual([]);
   });
 });
 
@@ -590,6 +628,65 @@ describe('media gateway: start, poll, download, retries and cancel', { timeout: 
     expect(gateway.requests).toContain('DELETE /videos/v1');
     expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'cancelled' });
     expect(readJob(omcRoot, job.id)?.attempts).toMatchObject([{ provider: 'gateway', status: 'failed', error: 'cancelled' }]);
+  });
+
+  it('SIGTERM aborts a start request that the gateway never answers, and the job fails with cancelled', async () => {
+    const held: ServerResponse[] = [];
+    const gateway = await localServer((req, res) => {
+      if (req.method === 'POST') {
+        held.push(res);
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const configDir = configDirWith({ media: { gatewayBaseUrl: gateway, models: { video: { gateway: 'm' } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'h', candidates: ['gateway'] });
+    const child = spawnWorker(job.id, configDir);
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+
+    try {
+      await waitUntil(() => held.length > 0);
+      child.kill('SIGTERM');
+      await Promise.race([exited, pause(5_000).then(() => Promise.reject(new Error('the worker did not stop on SIGTERM')))]);
+      expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'cancelled' });
+    } finally {
+      for (const res of held) res.destroy();
+    }
+  });
+
+  it('a 429 start waits for the Retry-After of the reply before the repeat', async () => {
+    const stamps: number[] = [];
+    const gateway = await localServer((req, res) => {
+      if (req.method === 'POST') {
+        stamps.push(Date.now());
+        res.writeHead(429, { 'retry-after': '1' }).end('{}');
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    const configDir = configDirWith({ media: { gatewayBaseUrl: gateway, models: { video: { gateway: 'm', retries: 1 } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'w', candidates: ['gateway'] });
+
+    await runWorker(job.id, configDir);
+
+    expect(stamps).toHaveLength(2);
+    expect(stamps[1] - stamps[0]).toBeGreaterThanOrEqual(950);
+    expect(readJob(omcRoot, job.id)?.attempts).toHaveLength(2);
+  });
+
+  it('a fal start answered 503 is not repeated, since the request may already be accepted', async () => {
+    const posts: string[] = [];
+    const fal = await localServer((req, res) => {
+      if (req.method === 'POST') posts.push(req.url ?? '');
+      res.writeHead(503).end('{}');
+    });
+    const configDir = configDirWith({ media: { falBaseUrl: fal, models: { video: { fal: 'm', retries: 1 } } } });
+    const job = createJob(omcRoot, { kind: 'video', prompt: 'f', candidates: ['fal'] });
+
+    await runWorker(job.id, configDir);
+
+    expect(posts).toHaveLength(1);
+    expect(readJob(omcRoot, job.id)).toMatchObject({ status: 'failed', error: 'provider_error' });
   });
 
 });
