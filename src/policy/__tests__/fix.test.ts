@@ -60,6 +60,27 @@ describe('policy fix planning', () => {
     expect(result.manual).toEqual([]);
   });
 
+  it('leaves a permission mode set by managed settings to the user, because a local file cannot override it', () => {
+    write(join(managed, 'managed-settings.json'), { permissions: { defaultMode: 'bypassPermissions' } });
+    const result = plan({ permissions: { allowModes: ['default'] } });
+    expect(result.changes).toEqual([]);
+    expect(result.manual.map((finding) => finding.ocPath)).toEqual(['settings.managed:permissions.defaultMode']);
+  });
+
+  it('gives no automatic mode repair for an empty allowModes list, and names the finding as manual', () => {
+    write(join(cwd, '.claude', 'settings.local.json'), { permissions: { defaultMode: 'bypassPermissions' } });
+    const result = plan({ permissions: { allowModes: [] } });
+    expect(result.changes).toEqual([]);
+    expect(result.manual.map((finding) => finding.checkId)).toEqual(['policy/permissions-mode-unapproved']);
+  });
+
+  it('never moves the mode to a wider approved one, and names the finding as manual', () => {
+    write(join(cwd, '.claude', 'settings.local.json'), { permissions: { defaultMode: 'plan' } });
+    const result = plan({ permissions: { allowModes: ['acceptEdits'] } });
+    expect(result.changes).toEqual([]);
+    expect(result.manual.map((finding) => finding.checkId)).toEqual(['policy/permissions-mode-unapproved']);
+  });
+
   it('adds only the missing required deny rules to permissions.deny', () => {
     write(join(cwd, '.claude', 'settings.json'), { permissions: { deny: ['Bash(curl *)'] } });
     const result = plan({ permissions: { requireDeny: ['Bash(curl *)', 'Bash(rm -rf *)'] } });
