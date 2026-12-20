@@ -1512,6 +1512,50 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     plain = True   # every word so far is a plain word or an allowed boundary
     prev_known = False   # the simple command before is a cd that is known: only then may a `&&` before the next cd count
     src_dir, seen_definer, src_at = None, code_later, []   # for each simple command, `src_at`: the literal absolute directory that the shell is known to be in where a bare name that a `source` or `.` of that command runs is looked up (the one a cd right before it names, see `src_dir`), or None; `seen_definer`: a simple command before it defines code or runs a command the scan cannot read (a `defines` word or an unknown program), so the directory may be moved by it (a loop or a function in the whole command counts from the start, as `code_later`)
+    def nested_cwd_moves(text, depth):
+        """Absolute directories that a quoted command moves its shell to (cd, pushd, wrapper -C), up to two levels deep."""
+        if depth >= 2 or not isinstance(text, str) or not re.search(r'[ \t\n]', text) or is_operator(text):
+            return []
+        try:
+            try:
+                found = command_tokens(text, True)
+            except LocaleQuote as e:
+                found = command_tokens(e.decoded, True)
+        except Exception:
+            return []
+        simple, words = [], []
+        for token in found or []:
+            if is_operator(token):
+                if '<' not in token and '>' not in token:
+                    simple.append(words)
+                    words = []
+            words.append(token)
+        simple.append(words)
+        moves = []
+        for words in simple:
+            run = command_word(words)
+            before = run if run is not None else 0
+            if run is not None and words[run] in ('cd', 'pushd'):
+                after = run + 1
+                while after < len(words) and re.fullmatch(r'-[LP]+', words[after]):
+                    after += 1
+                if after < len(words) and words[after] == '--':
+                    after += 1
+                bad = after < len(words) and words[after].startswith('-') and len(words[after]) > 1
+                operands = [after] if after < len(words) and not bad else []
+                if after + 1 < len(words) and operands:
+                    operands = [after, after + 1]
+                if len(operands) == 1 and not (words[run] == 'pushd' and any(w.startswith('-') and not w.startswith('--') and 'n' in w for w in words[run + 1:])):
+                    target = words[operands[0]]
+                    if is_directory(target, assigned) and not re.search(r'[$`~{}*?\[\\]', target):
+                        moves.append(msys_drive(target))
+            for j, w in enumerate(words[:before]):
+                target = words[j + 1] if w in CHDIR_WORDS and j + 1 < len(words) else w.partition('=')[2] if w.startswith(('--directory=', '--chdir=')) else None
+                if target is not None and is_directory(target, assigned) and not re.search(r'[$`~{}*?\[\\]', target):
+                    moves.append(msys_drive(target))
+            for word in words:
+                moves.extend(nested_cwd_moves(word, depth + 1))
+        return moves
     chain, moved_at, entered = moved and not defines, [], []   # for each simple command: `entered`, whether the directory of the shell is known where its words are expanded (before -C, which moves only the program it runs); whether it moves its own working directory (-C, --directory, --chdir) or a cd stands before it in its chain, or the command it is quoted in moved: the shell runs a relative path from there
     moved_dirs = []   # the known absolute directories that each simple command moves to (cd, pushd, wrapper -C): later commands may name a relative operand there
     for k, words in enumerate(simple):
@@ -1575,6 +1619,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                 if os.path.isabs(target) and not re.search(r'[$`~{}*?\[\\]', target):
                     cmd_moves.append(target)
         moved_at.append(not unknown_dir and (chain or known_dir))
+        for nested_word in words:
+            cmd_moves.extend(nested_cwd_moves(nested_word, depth))
         moved_dirs.append(cmd_moves)
     named = list(inherited)   # the directories that a word of the command names (cd DIR, env -C DIR, --directory DIR) and of the command it is quoted in: the shell may run a later word from there
     for words in simple:
@@ -1758,16 +1804,21 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         kept = [token for token in found or [] if token not in excluded and token.strip('\'"') not in excluded]
         is_nested = lambda token: depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token)
         outer = kept[:budget - 256 if depth == 0 and any(is_nested(token) for token in kept) else budget]
-        nested_room = budget - len(outer)
         words = []
-        for token in outer:
-            if nested_room - len(words) <= 0:
-                break
-            if is_nested(token):
-                words.extend(collect(token, depth + 1, nested_room - len(words)))
-        # Reclaim the slots the nested commands left unused.
-        outer = kept[:budget - len(words)]
-        return outer + words
+        expanded = set()
+        while True:
+            for index, token in enumerate(outer):
+                if index in expanded or not is_nested(token):
+                    continue
+                expanded.add(index)
+                room = budget - len(outer) - len(words)
+                if room <= 0:
+                    continue
+                words.extend(collect(token, depth + 1, room))
+            # Reclaim the slots the nested commands left unused, and read any nested command the reclaimed prefix added.
+            outer = kept[:min(len(kept), budget - len(words))]
+            if all(index in expanded or not is_nested(token) for index, token in enumerate(outer)):
+                return outer + words
 
     tokens = collect(command, 0, MAX_COMMAND_WORDS)
     # Spend the recovery budget on explicit paths before speculative PATH joins.
@@ -1953,10 +2004,11 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     # Check output joins directly: unrelated arguments can consume the entire
     # budget before the script name is reached in the Cartesian product.
     bare = {os.path.normcase(w) for w in words if w and not os.path.dirname(w) and not is_operator(w)}
+    bare_globs = [w for w in bare if expand_globs and any(c in w for c in '*?[')]
     roots = {os.path.normcase(os.path.normpath(d)) for d in directories}
     for _, path in written_files():
         directory, name = os.path.split(os.path.normcase(os.path.normpath(path)))
-        if name in bare and directory in roots and path not in recovered:
+        if (name in bare or any(fnmatch.fnmatchcase(name, pattern) for pattern in bare_globs)) and directory in roots and path not in recovered:
             recovered.add(path)
             yield OTHER_PROGRAM, path
             if len(recovered) >= MAX_COMMAND_PROGRAMS:

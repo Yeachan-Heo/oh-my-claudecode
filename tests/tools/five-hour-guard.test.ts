@@ -3281,6 +3281,37 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('recovers nested cwd moves after an earlier stream refusal and refuses to append to the empty log_file', () => {
+    const f = fixture('stream-nested-cwd-recovery');
+    const hooks = join(f.dir, 'hooks');
+    mkdirSync(hooks);
+    const script = join(hooks, 'audit.py');
+    writeFileSync(script, '', 'utf8');
+    const winDir = hooks.replace(/\\/g, '/');
+    const command = `echo 12:30; C:/Git/bash.exe -c "cd ${winDir} && C:/Python/python.exe ./audit.py"`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ pause_file: f.pause, state_file: f.state, log_file: script }), 'utf8');
+    const result = runPyCode([
+      'import os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name = "nt"',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'expected = os.path.normcase(os.path.realpath(os.path.join(os.path.dirname(settings), "hooks", "audit.py")))',
+      'assert any(role == guard["OTHER_PROGRAM"] and os.path.normcase(os.path.realpath(p)) == expected for role, p in files), files',
+      'assert guard["log_is_program"]()',
+      'guard["log"]("must not be appended")',
+      'assert open(os.path.join(os.path.dirname(settings), "hooks", "audit.py"), encoding="utf-8").read() == ""',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(script, 'utf8'), 'the empty script is not appended to').toBe('');
+  });
+
   it('recovers a relative Windows script from a later command PATH assignment after an earlier stream refusal', () => {
     const f = fixture('later-path-stream-recovery');
     const command = 'echo 12:30; PATH=//server/share/hooks . audit.py';
@@ -3298,6 +3329,29 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'files = scan()',
       'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
       'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("//server/share/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('prioritizes a globbed Windows output name before speculative PATH joins exhaust recovery', () => {
+    const f = fixture('glob-output-priority');
+    const path = [...Array.from({ length: 99 }, (_, i) => `C:/path${i}`), 'C:/hooks'].join(';');
+    const filters = Array.from({ length: 60 }, (_, i) => `-W ignore::DeprecationWarning:pkg${i}`).join(' ');
+    const command = `C:/Python/python.exe ${filters} audit*.py`;
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH: path }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.py")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
     ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
@@ -3327,6 +3381,27 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     const f = fixture('flat-recovery-budget');
     const args = Array.from({ length: 3900 }, (_, i) => `arg${i}`).join(' ');
     const command = `echo 12:30 ${args} ; C:/Python/python.exe C:/hooks/audit.py`;
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('recurses into a nested Windows command reclaimed from the trailing token budget', () => {
+    const f = fixture('nested-reclaimed-budget');
+    const args = Array.from({ length: 3900 }, (_, i) => `arg${i}`).join(' ');
+    const command = `echo 12:30 ${args} ; C:/Git/bash.exe -c "C:/Python/python.exe C:/hooks/audit.py"`;
     writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
     const result = runPyCode([
       'import ntpath, os, runpy, sys',
