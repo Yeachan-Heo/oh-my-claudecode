@@ -151,8 +151,19 @@ function readOption(wrapper, textOptions, words, index) {
   return { next: index + 1 };
 }
 
+// True for an option word that makes the words after the options a shell text (sudo -s, -i, --login, --shell), read as git-guardrails.mjs
+// reads it: a short cluster ends at the first letter that takes a value.
+function isShellOption(wrapper, shellOptions, word) {
+  if (word.startsWith('--')) return shellOptions.includes(word.split('=')[0]);
+  for (const letter of word.slice(1)) {
+    if (shellOptions.includes(`-${letter}`)) return true;
+    if (wrapper.val.includes(`-${letter}`)) return false;
+  }
+  return false;
+}
+
 // The wrappers in front of a command (sudo -u root, env A=1, timeout 5), the assignments and the reserved words before it are skipped.
-// Returns { words } (the command and its arguments), or { script } when a wrapper runs a shell text (env -S): the text and the words after it.
+// Returns { words } (the command and its arguments), or { script } when a wrapper runs a shell text (env -S, sudo -s): the text and the words after it.
 function unwrap(words) {
   let index = 0;
   while (index < words.length) {
@@ -165,8 +176,10 @@ function unwrap(words) {
     if (!Object.hasOwn(DEV_WRAPPERS, name)) break;
     const wrapper = DEV_WRAPPERS[name];
     const textOptions = GIT_WRAPPERS[name].text ?? [];
+    const shellOptions = GIT_WRAPPERS[name].shell ?? [];
     index += 1;
     while (index < words.length && readValue(words[index]).startsWith('-')) {
+      if (isShellOption(wrapper, shellOptions, readValue(words[index]))) return { script: words.slice(index + 1).map(readValue).join(' ') };
       const option = readOption(wrapper, textOptions, words, index);
       if (option.text !== undefined) return { script: [option.text, ...words.slice(option.next).map(readValue)].join(' ') };
       index = option.next;
@@ -219,6 +232,8 @@ function classify(words, heredocs) {
   }
   if (name === 'git') return gitLabel(args);
   if (SQL_CLIENTS.has(name)) {
+    // An ANSI-C SQL text that does not decode (a \n or a \t) is unreadable, as it is for rm and git: its text is not the one the client gets.
+    if (argWords.some((word) => word.value === null)) return UNREADABLE_LABEL;
     return [...argWords.map(readValue), ...heredocs].some(sqlDestructive) ? 'SQL DROP, TRUNCATE or DELETE without WHERE' : null;
   }
   if (SHELLS.has(name)) {
