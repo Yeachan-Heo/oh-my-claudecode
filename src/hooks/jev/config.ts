@@ -134,7 +134,7 @@ export type JevCoreConfig = Pick<
 
 export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfig {
   const raw = env.OMC_JEV?.trim();
-  const masterOff = raw === 'off';
+  const masterOff = raw?.toLowerCase() === 'off';
   const points = new Set<string>();
   const activatedPoints = new Set<string>();
   const offPoints = new Set<string>();
@@ -145,16 +145,19 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
   const profile = env.OMC_JEV_PROFILE?.trim() || null;
   const profileNames = profile === null ? undefined : profilePoints(profile);
   if (!masterOff) for (const name of profileNames ?? []) points.add(name);
-  if (raw && raw !== 'off') {
+  if (raw && !masterOff) {
     for (const entry of raw.split(',')) {
       const token = entry.trim();
       if (!token) continue;
       const colon = token.lastIndexOf(':');
       const name = colon === -1 ? token : token.slice(0, colon);
+      const modifier = colon === -1 ? '' : token.slice(colon + 1).trim().toLowerCase();
+      // Only active, shadow and off are modifiers: an entry with any other suffix is ignored.
+      if (colon !== -1 && !['active', 'shadow', 'off'].includes(modifier)) continue;
       if (name === 'intent') continue;
-      const isActive = colon !== -1 && token.slice(colon + 1) === 'active';
-      const isOff = colon !== -1 && token.slice(colon + 1).trim().toLowerCase() === 'off';
-      const isShadow = colon !== -1 && token.slice(colon + 1) === 'shadow';
+      const isActive = modifier === 'active';
+      const isOff = modifier === 'off';
+      const isShadow = modifier === 'shadow';
       if (name === 'all') {
         if (isOff) {
           // `all:off` withdraws the wildcard instead of enabling it.
@@ -162,7 +165,8 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
           activateAll = false;
         } else {
           allPoints = true;
-          if (isActive) activateAll = true;
+          // The last `all` entry decides: a bare `all` or `all:shadow` clears an earlier `all:active`.
+          activateAll = isActive;
         }
       } else if (isOff) {
         points.delete(name);
@@ -172,8 +176,10 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
       } else {
         offPoints.delete(name);
         points.add(name);
+        // The last entry of the name wins: a bare or `point:shadow` entry as the last one clears an earlier activation,
+        // and only a `point:shadow` entry as the last one pins it to shadow.
         if (isActive) activatedPoints.add(name);
-        // The last entry of the name wins: only a `point:shadow` entry as the last one pins it to shadow.
+        else activatedPoints.delete(name);
         if (isShadow) shadowPoints.add(name);
         else shadowPoints.delete(name);
       }
