@@ -188,6 +188,27 @@ describe.skipIf(process.platform === 'win32')('provider quota reads', () => {
     }
   }, 60_000);
 
+  it('(16g) a TOKENS_LIMIT without a unit code is classed by reset time as in parseZaiResponse: alone it is the 5 h window, of two the earlier reset is the 5 h window and the later one the week; the gate refuses at the thresholds', async () => {
+    const unitless = (percentage, nextResetTime) => ({ type: 'TOKENS_LIMIT', percentage, nextResetTime });
+    const cases = [
+      [[unitless(100, Date.now() + 3600_000)], { refuse: true, level: 'STOP', limit: 'window', percent: 100 }],
+      [[unitless(96, Date.now() + 3600_000)], { refuse: true, level: 'PAUSE', limit: 'window', percent: 96 }],
+      [[unitless(12, Date.now() + 3600_000), unitless(99, Date.now() + 3 * 86400_000)], { refuse: true, level: 'STOP', limit: 'week', percent: 99 }],
+      [[unitless(12, Date.now() + 3600_000)], { refuse: false }],
+    ];
+    for (const [index, [limits, expected]] of cases.entries()) {
+      const srv = await serve((req, res) => answer(res, 200, { success: true, data: { level: 'lite', limits } }));
+      try {
+        const p = profileIn(`q16g-${index}`);
+        const env = { ...p.env, OMC_PROVIDER_QUOTA_URL: srv.origin };
+        const profile = loadProfile(env).profile;
+        expect(await gate(profile, env, PLACEHOLDER_KEY), `case ${index}`).toMatchObject(expected);
+      } finally {
+        await srv.close();
+      }
+    }
+  }, 60_000);
+
   it('(opt-in) profile without a quota adapter (the default): the gate refuses nothing, reads nothing and writes no breaker or cache file', async () => {
     const srv = await serve((req, res) => answer(res, 200, { success: true, data: { level: 'lite', limits: [limit5h(100), limitWeek(100)] } }));
     try {
