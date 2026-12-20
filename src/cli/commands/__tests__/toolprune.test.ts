@@ -6,13 +6,13 @@ import { join } from 'path';
 import { toolpruneCommand } from '../toolprune.js';
 import { TOOLPRUNE_CANDIDATES } from '../../../../scripts/lib/toolprune.mjs';
 
-const SESSION_SEARCH = 'mcp__plugin_oh-my-claudecode_t__session_search';
+const LSP_RENAME = 'mcp__plugin_oh-my-claudecode_t__lsp_rename';
 const NOW = Math.floor(Date.now() / 1000);
 
-// Every candidate is used by the sessions except NotebookEdit and session_search.
+// Every candidate is used by the sessions except NotebookEdit and lsp_rename.
 const USAGE: Record<string, number> = Object.fromEntries([
   ['Read', 20],
-  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== SESSION_SEARCH).map((tool) => [tool, 1]),
+  ...TOOLPRUNE_CANDIDATES.filter((tool) => tool !== 'NotebookEdit' && tool !== LSP_RENAME).map((tool) => [tool, 1]),
 ]);
 
 function statsFor(project: string, count: number, updatedAgo: number) {
@@ -68,7 +68,7 @@ describe('omc toolprune', () => {
     expect(await run(['propose'], { OMC_TOOLPRUNE: 'propose' })).toBe(0);
     const printed = logs.join('\n');
     expect(printed).toContain('NotebookEdit');
-    expect(printed).toContain(SESSION_SEARCH);
+    expect(printed).toContain(LSP_RENAME);
     expect(printed).not.toContain('Read');
     expect(printed).not.toContain('Bash');
   });
@@ -100,9 +100,9 @@ describe('omc toolprune', () => {
     writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['WebFetch'] } }));
 
     expect(await run(['apply'], { OMC_TOOLPRUNE: 'apply' })).toBe(0);
-    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', SESSION_SEARCH]);
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).permissions.deny).toEqual(['WebFetch', 'NotebookEdit', LSP_RENAME]);
     const state = JSON.parse(readFileSync(join(project, '.omc', 'state', 'toolprune.json'), 'utf8'));
-    expect(state.tools).toEqual(['NotebookEdit', SESSION_SEARCH]);
+    expect(state.tools).toEqual(['NotebookEdit', LSP_RENAME]);
 
     // restore needs no switch: it only undoes what apply added.
     expect(await run(['restore'], {})).toBe(0);

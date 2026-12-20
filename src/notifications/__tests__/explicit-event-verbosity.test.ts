@@ -22,6 +22,7 @@ vi.mock("../config.js", () => ({
   getTmuxTailLines: () => 15,
   isEventAllowedByVerbosity: (verbosity: unknown, event: unknown) =>
     mockIsEventAllowedByVerbosity(verbosity, event),
+  isCompactionEventSwitchedOn: () => false,
   shouldIncludeTmuxTail: () => false,
 }));
 
@@ -113,7 +114,6 @@ describe("explicit event notification verbosity", () => {
         sessionId: "sess-explicit-ask",
         question: "Which option?",
       }),
-      undefined,
       undefined,
     );
   });
