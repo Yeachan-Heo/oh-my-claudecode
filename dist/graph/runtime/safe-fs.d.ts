@@ -44,6 +44,10 @@ export declare function readContainedFileNoFollow(runDir: RunDirHandle, fileName
  */
 export declare function withContainedOperations<T>(runDir: RunDirHandle, operation: (operations: DirectoryOperations) => T): T;
 export declare function readOperationFileNoFollow(operations: DirectoryOperations, name: string): string;
+/** Binary-safe read of a regular file through a directory handle (no symlink at the final name). */
+export declare function readOperationBytesNoFollow(operations: DirectoryOperations, name: string): Buffer;
+/** True for the temp name `writeOperationFileAtomically` gives a file while it is being written. */
+export declare function isTemporaryFileName(name: string): boolean;
 /**
  * Publish one contained artifact atomically through directory-relative
  * operations only: the temp file is created, written, and fsynced through the
@@ -51,7 +55,14 @@ export declare function readOperationFileNoFollow(operations: DirectoryOperation
  * ever re-resolved between validation and use, so a component swapped for a
  * symlink mid-flight cannot redirect the artifact out of the directory.
  */
-export declare function writeOperationFileAtomically(operations: DirectoryOperations, name: string, contents: string): void;
+export declare function writeOperationFileAtomically(operations: DirectoryOperations, name: string, contents: string | Buffer): void;
+/**
+ * Create one contained artifact so that it appears complete or not at all: the contents are written and
+ * fsynced under a temp name, then hard-linked to `name`. The link fails with EEXIST when `name` exists, so of
+ * two racing writers exactly one lands, and a reader never sees a partial file under `name`. Nothing is ever
+ * unlinked at `name`: an existing file of any content is kept.
+ */
+export declare function linkOperationFileExclusively(operations: DirectoryOperations, name: string, contents: string | Buffer): void;
 export interface ContainedSubdirectoryOptions {
     /** Create missing components (descriptor-relative). Default: false. */
     readonly create?: boolean;
