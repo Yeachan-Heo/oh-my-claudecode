@@ -50,7 +50,7 @@ Each dispatch has a 10 minute limit; the process is killed after it.
 - `stderr/<seat>.log`: stderr of each failed dispatch, prefixed with its phase.
 - `chair.txt`: the chair's text, when a chair answer was accepted.
 - `answers/<seat>.md`: panel runs only. The final answer of each seat.
-- `state.json`, `rounds/<rNNN>_<seat>.md`, `retries/<rNNN>_<seat>/response.md`: debate runs only. `state.json` lists each round with its `status`, `accepted`, `excluded` and `flagged` seats.
+- `state.json`, `rounds/<rNNN>_<seat>.md`, `retries/<rNNN>_<seat>/response.md`: debate runs only. `retries/` holds every elaboration that came back, including one that stayed under the gate; only the seats in `state.json` `accepted` count, and `summary.json` `seats[].answer` names the answer to quote. `state.json` lists each round with its `status`, `accepted`, `excluded` and `flagged` seats.
 - `summary.json`: written last, atomically. It is the signal `omc council wait` waits for.
 
 ## summary.json
@@ -62,7 +62,7 @@ Each dispatch has a 10 minute limit; the process is killed after it.
 - `chair`: `seat`, `status` (the grounding status of the chair answer, or `failed`), `attempts`.
 - `usage`: `dispatches`, `bytes_in`, `bytes_out`, `ms` summed over `usage.jsonl`.
 - Debate runs add `mode: "debate"`, `rounds_completed`, and each seat's `flagged` and `answer` (the path of its accepted answer).
-- Panel runs add `goal`, `depth` and `vetoes[]` (`seat`, `persona`, `reason`).
+- Panel runs add `goal`, `depth`, `vetoes[]` (`seat`, `persona`, `reason`) and `ratified[]` (`seat`, `persona`, `verdict`, `chair`, `blind`): one record per veto-role seat, with `verdict` `none` when its call failed or no VERDICT line exists. Only a `reject` verdict from a seat that is neither the chair nor blind is in `vetoes[]`.
 
 Token counts are not reported: provider CLIs in this path do not return them.
 

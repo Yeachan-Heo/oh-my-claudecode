@@ -27,7 +27,7 @@ Ask several models the same question, let them critique each other, check their 
    - `quorum`: `met`, `valid`, `blind_seats`.
    - `seats[]`: each seat's `provider`, `status` (`valid`, `blind`, `failed`), `grounding`, and for a panel its `persona` and `answer`.
    - `chair`: the synthesizing seat and its grounding status.
-   - `vetoes[]` (panel only): each veto with its `persona` and `reason`.
+   - `vetoes[]` (panel only): each veto with its `persona` and `reason`. `ratified[]` (panel only) lists every veto-role seat with its `verdict` (`approve`, `reject`, another word from its answer, or `none` when the call failed or no VERDICT line exists); the chair seat and a blind seat are marked and never veto.
 5. Read the synthesis in `<dir>/chair.txt`. Stderr of failed dispatches is in `<dir>/stderr/<seat>.log`. Per-dispatch bytes and time are in `<dir>/usage.jsonl`.
 
 `omc council status --run-dir <dir>` prints `running` or `done` with the status, without blocking.
@@ -39,7 +39,7 @@ Ask several models the same question, let them critique each other, check their 
 - `--members 3|5|7`: number of seats. Default 3. Seats cycle through the providers given.
 - `--persona <name>`: persona for the next seats, repeatable or comma-separated. Veto roles are `verifier`, `red-team`, `security`, `legal`, `finance` and `medical`; each ratifies the chair synthesis.
 - `--providers <list>`: comma-separated providers for the seats, overriding the roster.
-- `--max-calls N`: refuse a panel whose provider calls exceed N before any call is made. Default 20.
+- `--max-calls N`: refuse a panel whose planned provider calls exceed N before any call is made. Chair fallbacks (`OMC_COUNCIL_CHAIR_FALLBACK_MAX`, default 1) are not counted, so a run can make that many calls more. Default 20.
 - `--research-first`: the first seat lists the facts to check before the advice phase; those notes go to every seat.
 - `--dry-run`: stop after the preflight. Exit 0 with the call count; no provider is called.
 - `--style quick|thorough|adversarial|collaborative`: shapes the advice. Personas and styles are in `references/personas.md`.

@@ -11,6 +11,7 @@ import { STYLES, debatePrompt, elaboratePrompt, roundTag, seatLabel } from './de
 import { sourceFromFile, verifyGrounding } from './grounding.mjs';
 import { GOALS, PERSONAS, VETO_ROLES } from './panel.mjs';
 import { FLAG_SCORE, PASS_SCORE, qualityScore } from './quality.mjs';
+import { verdictWordOf } from './verdict.mjs';
 
 const SEAT_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 const QUORUM_MIN = 2;
@@ -189,7 +190,6 @@ function chairPrompt(task, answers) {
 }
 
 const REJECTED = new Set(['invalid-ungrounded', 'blind']);
-const VETO_VERDICT = /VERDICT:\s*REJECT\b/i;
 
 // The first line of a ratification answer that is not the verdict; it names the reason of a veto.
 function reasonOf(text) {
@@ -304,10 +304,13 @@ export async function runCouncil(request) {
   if (chair.text !== null) writeFileSync(join(runDir, 'chair.txt'), `${chair.text}\n`);
 
   // Ratification: veto roles answer the chair synthesis. A REJECT verdict is a veto and is recorded with its reason.
+  // Every veto role gets a record: a failed call or an answer with no verdict line is 'none'. The chair seat and a
+  // blind seat are recorded but never veto.
   const vetoes = [];
+  const ratified = [];
   if (panel !== null && chair.text !== null) {
     const ratifiers = active.filter((seat) => VETO_ROLES.has(seat.persona));
-    const ratified = await phase('ratify', ratifiers, (seat) => seatPrompt(
+    const results = await phase('ratify', ratifiers, (seat) => seatPrompt(
       seat.seat,
       task,
       evidence,
@@ -315,8 +318,12 @@ export async function runCouncil(request) {
       seat.persona,
     ));
     ratifiers.forEach((seat, i) => {
-      const text = answerOf(ratified[i]);
-      if (text !== null && VETO_VERDICT.test(text)) vetoes.push({ seat: seat.seat, persona: seat.persona, reason: reasonOf(text) });
+      const text = answerOf(results[i]);
+      const verdict = (text === null ? '' : verdictWordOf(text)).toLowerCase() || 'none';
+      const isChair = seat.seat === chair.seat;
+      const blind = REJECTED.has(grades.get(seat.seat).status);
+      ratified.push({ seat: seat.seat, persona: seat.persona, verdict, chair: isChair, blind });
+      if (verdict === 'reject' && !isChair && !blind) vetoes.push({ seat: seat.seat, persona: seat.persona, reason: reasonOf(text) });
     });
   }
 
@@ -347,7 +354,7 @@ export async function runCouncil(request) {
       status: chair.grounding ? chair.grounding.status : 'failed',
       attempts: chair.attempts,
     },
-    ...(panel ? { goal: panel.goal, depth: panel.depth, vetoes } : {}),
+    ...(panel ? { goal: panel.goal, depth: panel.depth, vetoes, ratified } : {}),
     usage: usageOf(usage),
   };
   writeJson(join(runDir, 'summary.json'), summary);

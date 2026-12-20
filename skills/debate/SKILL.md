@@ -39,13 +39,13 @@ Put one decision to models from different labs. Each seat argues, answers the ot
 
 ## Seats
 
-The seats are the providers in `OMC_COUNCIL_ROSTER`; the runner needs at least two. Model families: claude is anthropic, codex is openai, gemini and antigravity are google, grok is xai. Cursor and muse have no known family. A panel whose voters share one family is reported as not independent.
+The seats are the providers in `OMC_COUNCIL_ROSTER`, or the installed ones among codex, gemini and claude when it is unset; the runner needs at least two and dispatches only those three. Model families: claude is anthropic, codex is openai, gemini is google. A panel whose voters share one family is reported as not independent, and only a tally with at least two families supports a recommendation.
 
 ## Steps
 
 1. **Thesis.** Restate the decision as one sentence to defend and to refute. Settle it from context; do not interrogate the user.
 2. **Questions.** Unless the flags already answer them, ask four questions with AskUserQuestion before the start: the round-2 view (`cross` or `blinded`), the number of rounds (1, 2 or 3), the style, and whether to write `deliverable.md` (`--synthesize`). Never ask about a setting the flags already fix.
-3. **Cost.** Count the calls: seats times rounds, plus at most one elaboration per answer that scores under 50. Show the count and the providers, and ask for consent with AskUserQuestion. Without consent, stop.
+3. **Cost.** First check the families of the roster: with fewer than two, the tally would report `invalid_panel` after the calls are paid, so stop and tell the user. Then count the calls: seats times rounds, plus at most one elaboration per answer that scores under 50. Show the count and the providers, and ask for consent with AskUserQuestion. Without consent, stop.
 4. **Start.** Run the runner with the settings:
 
    ```bash
@@ -54,19 +54,19 @@ The seats are the providers in `OMC_COUNCIL_ROSTER`; the runner needs at least t
 
    It prints the run directory and returns at once. Repeat `--context-file` for each artifact the seats must read.
 5. **Wait.** `omc council wait --run-dir <dir> --timeout 570`. Exit 2 means the debate is still running; wait again.
-6. **Read the gate.** `<dir>/state.json` lists each round with `status` (`complete` or `incomplete`), `accepted`, `excluded` and `flagged` seats. `<dir>/summary.json` gives `status`, `quorum` and each seat's `answer`. Answers are in `<dir>/rounds/`; elaborations that passed the gate are in `<dir>/retries/`. A seat that scores 50 to 74 is accepted and flagged. An `incomplete` round means fewer than two seats passed: report no decision and stop.
+6. **Read the gate.** `<dir>/state.json` lists each round with `status` (`complete` or `incomplete`), `accepted`, `excluded` and `flagged` seats. `<dir>/summary.json` gives `status`, `quorum` and each seat's `answer`. Answers are in `<dir>/rounds/`; `<dir>/retries/` holds every elaboration that came back, including one that stayed under the gate; only the seats in `accepted` count, and quote only the answers named in `summary.json` `seats[].answer`. A seat that scores 50 to 74 is accepted and flagged. An `incomplete` round means fewer than two seats passed: report no decision and stop.
 7. **Tally.**
 
    ```bash
    node "${CLAUDE_PLUGIN_ROOT}/scripts/debate-tally.mjs" --summary <dir>/summary.json
    ```
 
-   The script reads the first `VERDICT:` line of each seat's answer; a missing or malformed line counts as ABSTAIN. Quorum needs at least two non-ABSTAIN votes and at least half of the seats. Exit codes: 0 ok, 1 no quorum or an invalid summary, 2 input error, 3 one family only, 4 a voter of unknown family. The output has `line`, `recommendation`, `strongest_dissent` and `warnings`.
+   The script reads the last `VERDICT:` line of each seat's answer; a missing or malformed line counts as ABSTAIN, and an answer with no such line adds a warning. Quorum needs at least two non-ABSTAIN votes and at least half of the seats. Exit codes: 0 ok, 1 no quorum or an invalid summary, 2 input error, 3 one family only, 4 a voter of unknown family. The output has `line`, `recommendation`, `strongest_dissent` and `warnings`.
 8. **Synthesis.** Write `<dir>/synthesis.md` as the host moderator: where the seats agree, where they disagree, which answers the gate flagged, which seats were excluded or failed, the recommendation, and the strongest dissent quoted verbatim. Follow the tally recommendation:
    - `act`: every voter approved. Report that as the panel's recommendation.
    - `act-with-note`: an approve majority with dissent. Report the dissent next to it.
    - `do-not-act`: a reject majority. Report it and do not recommend the change.
-   - `inconclusive`: no majority or no quorum. Settle the disputed fact, then run the debate again.
+   - `inconclusive`: no majority, no quorum, or a status other than `ok` (one family only, or a voter of unknown family). Settle the disputed fact or add a second family, then run the debate again.
 
    Never invent a seat's position. A seat that failed or was excluded is reported as such.
 9. **Deliverable.** With `--synthesize`, write `<dir>/deliverable.md` as a proposal: the change, the reasons, the risks, and the seats that support it. Present it; do not apply it.

@@ -8,8 +8,9 @@
 //
 // Usage: node scripts/debate-tally.mjs --summary <summary.json>
 // summary.json: the summary of a council debate run. Each seat with an answer file contributes the verdict of the
-// first VERDICT: line of that answer; a missing or malformed line is ABSTAIN. The result adds a tally line, a
-// recommendation and the strongest dissenting sentence, quoted verbatim. The verdict never changes code.
+// last VERDICT: line of that answer; a missing or malformed line is ABSTAIN and an answer without a line adds a
+// warning. The result adds a tally line, a recommendation and the strongest dissenting sentence, quoted verbatim.
+// The verdict never changes code.
 //
 // stdout: JSON result. Exit: 0 ok, 1 no_quorum (or an invalid council summary), 2 input error,
 // 3 invalid_panel, 4 unverified_panel.
@@ -18,6 +19,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import process from 'node:process';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { verdictWordOf } from './lib/council/verdict.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -97,19 +99,26 @@ export function tallyDebate(seats) {
   };
 }
 
-// The verdict word of the first VERDICT: line of an answer; '' when there is none.
-function verdictOf(text) {
-  const match = /^\s*VERDICT:\s*(\S+)/im.exec(text);
-  return match ? match[1].replace(/[.,;:]+$/, '').toUpperCase() : '';
-}
-
-// An answer file inside the run directory; null when the path leaves it or the file is missing.
+// An answer file inside the run directory, read through its real path; null when the file is missing. A path that
+// leaves the run directory, lexically or through a symlink, is an input error and is never read.
 function readAnswer(runDir, answer) {
   const path = resolve(runDir, answer);
   const inside = relative(runDir, path);
-  if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) return null;
+  if (inside === '' || inside.startsWith('..') || isAbsolute(inside)) {
+    throw new TypeError(`answer path leaves the run directory: ${answer}`);
+  }
+  let real;
   try {
-    return readFileSync(path, 'utf8');
+    real = realpathSync(path);
+  } catch {
+    return null;
+  }
+  const realInside = relative(realpathSync(runDir), real);
+  if (realInside === '' || realInside.startsWith('..') || isAbsolute(realInside)) {
+    throw new TypeError(`answer path leaves the run directory through a link: ${answer}`);
+  }
+  try {
+    return readFileSync(real, 'utf8');
   } catch {
     return null;
   }
@@ -165,24 +174,34 @@ function strongestDissent(recommendation, seats, texts) {
 export function tallyDebateSummary(summary, runDir) {
   checkSummary(summary);
   const texts = new Map();
+  const unparsed = [];
   const seats = summary.seats.map((seat, index) => {
     if (!seat || typeof seat !== 'object' || typeof seat.seat !== 'string' || typeof seat.provider !== 'string') {
       throw new InvalidSummary(`Invalid council summary: seats[${index}] needs "seat" and "provider"`);
     }
     const text = typeof seat.answer === 'string' ? readAnswer(runDir, seat.answer) : null;
     texts.set(seat.seat, text);
-    return { seat: seat.seat, provider: seat.provider, verdict: text === null ? '' : verdictOf(text) };
+    const verdict = text === null ? '' : verdictWordOf(text);
+    if (text !== null && verdict === '') unparsed.push(seat.seat);
+    return { seat: seat.seat, provider: seat.provider, verdict };
   });
 
   const tally = tallyDebate(seats);
   const quorumMet = summary.quorum.met === true;
-  const recommendation = recommend(tally.counts, tally.voting, quorumMet && tally.quorum.met);
+  const status = quorumMet ? tally.status : 'no_quorum';
+  // Only a tally with quorum from known families, at least two of them, supports a recommendation.
+  const recommendation = recommend(tally.counts, tally.voting, status === 'ok');
   const line = VERDICTS.filter((verdict) => verdict !== 'REVISE' || tally.counts.REVISE > 0)
     .map((verdict) => `${verdict} ${tally.counts[verdict]}`)
     .join(', ');
+  const warnings = [
+    ...tally.warnings,
+    ...unparsed.map((seat) => `seat ${seat}: the answer has no parsable VERDICT line; counted as ABSTAIN`),
+  ];
   return {
     ...tally,
-    status: quorumMet ? tally.status : 'no_quorum',
+    status,
+    warnings,
     line,
     recommendation,
     strongest_dissent: strongestDissent(recommendation, tally.seats, texts),

@@ -155,12 +155,20 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
     return fail(1, '[council] omc council is off. Set OMC_COUNCIL=1 to run a council round.');
   }
 
-  const roster = resolveRoster(settings.rosterSpec, env);
-  if (typeof roster === 'string') return fail(2, `[council] ${roster}`);
   const flags = options.flags ?? {};
+  const panelRequested = PANEL_FLAG_KEYS.some((key) => flags[key] !== undefined);
+  // --providers names the panel seats, so the roster is not needed for them.
+  const roster = panelRequested && flags.providers !== undefined ? [] : resolveRoster(settings.rosterSpec, env);
+  if (typeof roster === 'string') return fail(2, `[council] ${roster}`);
   const resolved = resolveMode(flags, roster.length);
   if (typeof resolved === 'string') return fail(2, `[council] ${resolved}`);
-  const panelRequested = PANEL_FLAG_KEYS.some((key) => flags[key] !== undefined);
+  // Debate values sent to a council or panel run would be ignored without a message, so they are refused instead.
+  if (resolved.mode !== 'debate') {
+    if (flags.rounds !== undefined || flags.critique !== undefined || flags.words !== undefined) {
+      return fail(2, '[council] --rounds, --critique and --words apply to --mode debate.');
+    }
+    if (flags.style !== undefined && !panelRequested) return fail(2, '[council] --style applies to --mode debate or to a panel.');
+  }
   if (panelRequested && resolved.mode === 'debate') {
     return fail(2, '[council] --goal, --depth, --members, --persona, --providers, --max-calls, --research-first and --dry-run do not apply to --mode debate.');
   }
@@ -174,6 +182,9 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
     const providers = flags.providers ?? roster;
     const unknownProvider = providers.filter((provider) => !COUNCIL_PROVIDERS.includes(provider));
     if (unknownProvider.length > 0) return fail(2, `[council] unknown council provider: ${unknownProvider.join(', ')}. Expected: ${COUNCIL_PROVIDERS.join(', ')}.`);
+    // Each seat named by --providers needs its CLI installed; the roster probe does not cover these names.
+    const notInstalled = (flags.providers ?? []).filter((provider) => spawnSync(provider, ['--version'], { env, stdio: 'ignore', windowsHide: true }).status !== 0);
+    if (notInstalled.length > 0) return fail(2, `[council] provider not installed: ${notInstalled.join(', ')}. Install it or drop it from --providers.`);
     plan = planPanel({
       goal: flags.goal ?? 'advice',
       depth: flags.depth ?? 'standard',
@@ -185,7 +196,7 @@ export function startCouncilRun(options: CouncilStartOptions): CouncilStartResul
     });
     if (plan.issues.length > 0) return fail(2, `[council] ${plan.issues.join(' ')}`);
     if (plan.exceeded && flags.dryRun !== true) {
-      return fail(2, `[council] preflight: ${plan.totalCalls} provider calls exceed --max-calls ${plan.maxCalls}. Raise --max-calls, or lower --members or --depth.`);
+      return fail(2, `[council] preflight: ${plan.totalCalls} planned provider calls exceed --max-calls ${plan.maxCalls}; chair fallbacks are not counted. Raise --max-calls, or lower --members or --depth.`);
     }
   }
   // The seats a panel runs are the planned providers; a council run uses the roster.
@@ -345,7 +356,7 @@ export function councilCommand(): Command {
     .option('--members <n>', 'panel size: 3, 5 or 7', parseIntegerOption)
     .option('--persona <name>', 'panel persona for the next seats, repeatable or comma-separated', parseListOption)
     .option('--providers <list>', 'comma-separated providers for the panel seats', parseListOption)
-    .option('--max-calls <n>', `refuse a panel whose provider calls exceed this count (default ${DEFAULT_MAX_CALLS})`, parseIntegerOption)
+    .option('--max-calls <n>', `refuse a panel whose planned provider calls exceed this count, not counting chair fallbacks (default ${DEFAULT_MAX_CALLS})`, parseIntegerOption)
     .option('--research-first', 'the first seat lists the facts to check before the advice phase')
     .option('--dry-run', 'stop after the preflight: print the call count and call no provider')
     .action((task: string, options: CouncilRunOptions) => {

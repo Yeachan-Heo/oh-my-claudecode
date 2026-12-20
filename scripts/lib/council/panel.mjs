@@ -33,7 +33,8 @@ export function quorumFor(depth) {
 }
 
 // Plans the seats and counts the provider calls of a panel run before any call is made.
-// issues lists the settings that cannot run at all; exceeded means the call count is above maxCalls.
+// issues lists the settings that cannot run at all; exceeded means the planned call count is above maxCalls. Chair
+// fallbacks are not planned, so a run can make up to chairFallbackMax calls more.
 export function planPanel({ goal, depth, members, personas, providers, maxCalls, researchFirst }) {
   const issues = [];
   if (!Object.hasOwn(GOALS, goal)) issues.push(`unknown goal: ${goal}. Expected: ${Object.keys(GOALS).join(', ')}.`);
