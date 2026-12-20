@@ -650,7 +650,12 @@ describe('resolveLiveData - multi-line scripts', () => {
   });
 
   it('blocks a script whose interpreter is denied by pattern before it runs', () => {
-    setupPolicy({ denied_patterns: ['python'] });
+    mockedExistsSync.mockImplementation((p: fs.PathLike) => String(p).includes('live-data-policy.json'));
+    mockedReadFileSync.mockImplementation((p: fs.PathOrFileDescriptor) => {
+      if (String(p).includes('live-data-policy.json')) return JSON.stringify({ denied_patterns: ['python'] });
+      throw new Error('not found');
+    });
+    resetSecurityPolicy();
     const result = resolveLiveData('!begin-script python\nprint("hi")\n!end-script');
     expect(result).toContain('error="true"');
     expect(result).toContain('denied by pattern: python');
@@ -658,7 +663,12 @@ describe('resolveLiveData - multi-line scripts', () => {
   });
 
   it('blocks a script whose interpreter is a denied Windows path with an extension', () => {
-    setupPolicy({ denied_commands: ['python'] });
+    mockedExistsSync.mockImplementation((p: fs.PathLike) => String(p).includes('live-data-policy.json'));
+    mockedReadFileSync.mockImplementation((p: fs.PathOrFileDescriptor) => {
+      if (String(p).includes('live-data-policy.json')) return JSON.stringify({ denied_commands: ['python'] });
+      throw new Error('not found');
+    });
+    resetSecurityPolicy();
     const result = resolveLiveData('!begin-script C:\\Python\\python.exe\nprint("hi")\n!end-script');
     expect(result).toContain('error="true"');
     expect(result).toContain('is denied');
