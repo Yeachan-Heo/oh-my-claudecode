@@ -1468,6 +1468,7 @@ export async function verifyTeamTargetOwnership(
       // Issue #4261: cmux new-split may return surface by ref (e.g., surface:1000060015)
       // while list-pane-surfaces returns both id (UUID) and ref.
       let surfaceList: { id: string; ref?: string }[] | null = null;
+      let skippedEntries = 0;
       try {
         const parsed = JSON.parse(surfacesOutput) as unknown;
         const entries = Array.isArray(parsed)
@@ -1480,8 +1481,10 @@ export async function verifyTeamTargetOwnership(
         if (entries && Array.isArray(entries)) {
           surfaceList = [];
           for (const entry of entries) {
-            if (!entry || typeof entry !== "object" || Array.isArray(entry))
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+              skippedEntries += 1;
               continue;
+            }
             const id = (entry as Record<string, unknown>).id;
             const ref = (entry as Record<string, unknown>).ref;
             if (isExactOpaqueCmuxIdentifier(id)) {
@@ -1491,6 +1494,8 @@ export async function verifyTeamTargetOwnership(
                   ? (ref as string)
                   : undefined,
               });
+            } else {
+              skippedEntries += 1;
             }
           }
         }
@@ -1498,8 +1503,10 @@ export async function verifyTeamTargetOwnership(
         // JSON parse error
       }
 
-      // An unreadable pane listing proves nothing, but an empty one only means
-      // the target is not in that pane: keep checking the remaining panes.
+      // An unreadable pane listing proves nothing. Neither does an empty one or
+      // one with entries that could not be read: the target may sit in one of
+      // those. Keep checking the remaining panes; without a match, only a
+      // fully readable listing from every pane proves the target is foreign.
       if (!surfaceList) {
         unparsedPane = true;
         continue;
@@ -1519,6 +1526,7 @@ export async function verifyTeamTargetOwnership(
           paneId: target.paneId,
         };
       }
+      if (surfaceList.length === 0 || skippedEntries > 0) unparsedPane = true;
     }
     return unparsedPane ? { kind: "unavailable" } : { kind: "foreign" };
   } catch {
@@ -1960,11 +1968,11 @@ export function redactBoundedDiagnostic(
   const redacted = raw
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 <redacted>")
     .replace(
-      /("--?[A-Za-z0-9_-]*(?:api[-_]?key|token|secret|password|credential|auth)[A-Za-z0-9_-]*"\s*,\s*)"[^"]*"/gi,
+      /("--?[A-Za-z0-9_-]*(?:api[-_]?key|token|secret|password|credential|auth)[A-Za-z0-9_-]*"\s*,\s*)"(?:[^"\\]|\\.)*"/gi,
       '$1"<redacted>"',
     )
     .replace(
-      /("[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIALS?)[A-Za-z0-9_]*"\s*:\s*)"[^"]*"/gi,
+      /("[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIALS?)[A-Za-z0-9_]*"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
       '$1"<redacted>"',
     )
     .replace(
@@ -1972,7 +1980,10 @@ export function redactBoundedDiagnostic(
       "$1=<redacted>",
     )
     .replace(
-      /\b[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIALS?)[A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|[^\s;]+)/gi,
+      // Shell-quoted runs can nest (`'"'"'`), so consume quoted segments and
+      // plain characters until the token ends; a quoted alternative alone
+      // stops at the first closing quote and leaks the rest of the value.
+      /\b[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|CREDENTIALS?)[A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|[^\s;])+/gi,
       "<redacted>",
     )
     .replace(/\s+/g, " ")
