@@ -90,6 +90,7 @@ import { lookoutCommand } from './lookout.js';
 import { intakeCommand } from './commands/intake.js';
 import { goalCommand } from './commands/goal.js';
 import { cronCommand } from './commands/cron.js';
+import { councilCommand } from './commands/council.js';
 import { factoryCommand } from './commands/factory.js';
 import { sshCommand } from './commands/ssh.js';
 import { mcpCommand } from './commands/mcp-registry.js';
@@ -1937,6 +1938,7 @@ program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
 program.addCommand(sshCommand());
 program.addCommand(mcpCommand());
+program.addCommand(councilCommand());
 
 /**
  * Returns the fully-configured commander program.
