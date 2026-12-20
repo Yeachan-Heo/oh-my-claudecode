@@ -13,7 +13,7 @@ import { validateUrlForSSRF } from '../../utils/ssrf-guard.js';
 import { REFRESH_INTERVAL_MS, type GeoipConfig } from './config.js';
 
 export type MaxmindModule = typeof import('maxmind');
-export type FetchLike = (url: string, init: { signal: AbortSignal }) => Promise<Response>;
+export type FetchLike = (url: string, init: { signal: AbortSignal; redirect?: 'manual' }) => Promise<Response>;
 
 export interface GeoipStoreOptions {
   readonly storeDir: () => string;
@@ -26,6 +26,10 @@ const DOWNLOAD_TIMEOUT_MS = 300_000;
 /** A failed refresh of a stale copy is not retried for this long, so lookups do not wait on a broken network. */
 const REFRESH_RETRY_MS = 60 * 60 * 1000;
 const MAX_DATABASE_BYTES = 512 * 1024 * 1024;
+const DOWNLOAD_TOO_LARGE = 'the download is larger than the allowed size';
+/** The redirects fetch follows on its own by default; the download follows them by hand, with the same limit. */
+const MAX_REDIRECTS = 20;
+const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 /** The reader is dropped this long after the last lookup; the next lookup reopens the file. */
 const READER_IDLE_MS = 60_000;
 
@@ -47,6 +51,27 @@ export function releaseUrls(template: string, nowMs: number): string[] {
 /** One cache file per release template, so a changed OMC_GEOIP_DB_URL never reuses another source's copy. */
 function cacheFileName(template: string): string {
   return `ip-city-${createHash('sha256').update(template).digest('hex').slice(0, 12)}.mmdb`;
+}
+
+/** Reads a download body, and stops with an error as soon as it is larger than the cap, so the rest is never buffered. */
+async function readBodyCapped(response: Response): Promise<Buffer> {
+  const declared = response.headers.get('content-length');
+  if (declared !== null && Number(declared) > MAX_DATABASE_BYTES) throw new Error(DOWNLOAD_TOO_LARGE);
+  const reader = response.body?.getReader();
+  if (reader === undefined) return Buffer.alloc(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_DATABASE_BYTES) {
+      await reader.cancel();
+      throw new Error(DOWNLOAD_TOO_LARGE);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total);
 }
 
 function isGzip(bytes: Buffer): boolean {
@@ -156,12 +181,10 @@ export class GeoipDatabaseStore {
     await this.loadMaxmind();
     let body: Buffer | undefined;
     for (const url of releaseUrls(config.databaseUrl, this.options.now())) {
-      const check = validateUrlForSSRF(url);
-      if (!check.allowed) throw new Error(`the download URL is refused (${check.reason ?? 'not allowed'})`);
-      const response = await this.options.fetchImpl(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+      const response = await this.fetchRelease(url);
       if (response.status === 404) continue;
       if (!response.ok) throw new Error(`HTTP ${response.status} from the download URL`);
-      body = Buffer.from(await response.arrayBuffer());
+      body = await readBodyCapped(response);
       break;
     }
     if (body === undefined) throw new Error('no release is published for the current or the previous month');
@@ -177,6 +200,24 @@ export class GeoipDatabaseStore {
       throw error;
     }
     this.setReader(file, reader);
+  }
+
+  /** Requests one release URL. Redirects are followed here, so every Location passes the SSRF guard before it is requested. */
+  private async fetchRelease(url: string): Promise<Response> {
+    let target = url;
+    for (let hop = 0; ; hop++) {
+      const check = validateUrlForSSRF(target);
+      if (!check.allowed) throw new Error(`the download URL is refused (${check.reason ?? 'not allowed'})`);
+      const response = await this.options.fetchImpl(target, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+      });
+      const location = response.headers.get('location');
+      if (!REDIRECT_STATUSES.includes(response.status) || location === null) return response;
+      await response.body?.cancel();
+      if (hop === MAX_REDIRECTS) throw new Error('the download URL redirects too many times');
+      target = new URL(location, target).href;
+    }
   }
 
   private scheduleRelease(): void {
