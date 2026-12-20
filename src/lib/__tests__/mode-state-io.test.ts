@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'crypto';
 import { execFileSync, execSync, spawn } from 'child_process';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { cpSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, writeFileSync, mkdtempSync, unlinkSync } from 'fs';
+import { cpSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdtempSync, unlinkSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { tmpdir } from 'os';
 
@@ -19,6 +19,15 @@ async function installedAtomicHelper() {
   cpSync(join(process.cwd(), 'templates', 'hooks'), hooks, { recursive: true });
   provisionStandaloneStateLockBridge(process.cwd(), join(hooks, 'lib', 'state-lock.mjs'));
   return import(pathToFileURL(join(hooks, 'lib', 'atomic-write.mjs')).href);
+}
+
+async function recoveryHelpers(): Promise<Array<{ name: string; recover: typeof recoverEmergencyStateFile }>> {
+  return [
+    { name: 'typescript', recover: recoverEmergencyStateFile },
+    // @ts-expect-error shipped JavaScript helper intentionally has no TypeScript declaration
+    { name: 'plugin', recover: (await import('../../../scripts/lib/atomic-write.mjs')).recoverEmergencyStateFile as typeof recoverEmergencyStateFile },
+    { name: 'template', recover: (await installedAtomicHelper()).recoverEmergencyStateFile as typeof recoverEmergencyStateFile },
+  ];
 }
 
 
@@ -714,8 +723,10 @@ describe('mode-state-io', () => {
     });
 
     it('keeps the historical cleanup when a foreign session owns the target state', () => {
-      // Historical behaviour: a refused session clear is recorded as failure,
-      // and runtime artifacts plus the session's own ghost legacy state are still cleared.
+      // Historical behaviour, kept from dev: a refused session clear is recorded as failure,
+      // while the mode's runtime artifacts (shared under the state root, not scoped to one
+      // session) and the session's own ghost legacy state are still removed. The owning
+      // session's state file stays, which the assertions below pin.
       const stateDir = join(tempDir, '.omc', 'state');
       const sessionDir = join(stateDir, 'sessions', 'session-foreign-clear');
       mkdirSync(sessionDir, { recursive: true });
@@ -1118,36 +1129,63 @@ expect(existsSync(claimPath)).toBe(false);
         rmSync(journal.quarantinePath, { force: true });
         expect(recover(path)).toBe(true);
         expect(existsSync(`${path}.emergency-journal.json`)).toBe(false);
+        expect(existsSync(`${journal.quarantinePath}.payload`)).toBe(false);
         expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ active: false, run: 'published-owner' });
       }
     });
 
-    it('does not finalize a prepared journal whose primary is unreadable', () => {
-      const path = join(tempDir, '.omc', 'state', 'autopilot-unreadable-primary.json');
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, JSON.stringify({ active: true, run: 'unreadable' }));
-      process.env.OMC_TEST_EMERGENCY_CRASH_PHASE = 'before-rename';
-      expect(emergencyMutateStateFileIf(path, (state) => state.run === 'unreadable', (state) => ({ ...state, active: false }))).toBe(false);
-      delete process.env.OMC_TEST_EMERGENCY_CRASH_PHASE;
+    it('does not finalize a prepared journal whose primary is unreadable, in TypeScript and shipped helpers', async () => {
+      for (const { name, recover } of await recoveryHelpers()) {
+        const path = join(tempDir, '.omc', 'state', `autopilot-unreadable-primary-${name}.json`);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, JSON.stringify({ active: true, run: 'unreadable' }));
+        process.env.OMC_TEST_EMERGENCY_CRASH_PHASE = 'before-rename';
+        expect(emergencyMutateStateFileIf(path, (state) => state.run === 'unreadable', (state) => ({ ...state, active: false }))).toBe(false);
+        delete process.env.OMC_TEST_EMERGENCY_CRASH_PHASE;
 
-      // A directory at the primary path: it exists, but cannot be read as a state file.
-      rmSync(path, { force: true });
-      mkdirSync(path);
-      expect(recoverEmergencyStateFile(path)).toBe(false);
-      expect(existsSync(`${path}.emergency-journal.json`)).toBe(true);
+        // A directory at the primary path: it exists, but cannot be read as a state file.
+        rmSync(path, { force: true });
+        mkdirSync(path);
+        const before = readdirSync(dirname(path)).sort();
+        expect(recover(path)).toBe(false);
+        expect(readdirSync(dirname(path)).sort()).toEqual(before);
+        expect(statSync(path).isDirectory()).toBe(true);
+        expect(existsSync(`${path}.emergency-journal.json`)).toBe(true);
+      }
     });
 
-    it('completes a prepared journal whose primary still matches the original, instead of finalizing it', () => {
-      const path = join(tempDir, '.omc', 'state', 'autopilot-prepared-original.json');
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, JSON.stringify({ active: true, run: 'prepared-original' }));
-      process.env.OMC_TEST_EMERGENCY_CRASH_PHASE = 'before-rename';
-      expect(emergencyMutateStateFileIf(path, (state) => state.run === 'prepared-original', (state) => ({ ...state, active: false }))).toBe(false);
-      delete process.env.OMC_TEST_EMERGENCY_CRASH_PHASE;
+    it('completes a prepared journal whose primary still matches the original, in TypeScript and shipped helpers', async () => {
+      for (const { name, recover } of await recoveryHelpers()) {
+        const path = join(tempDir, '.omc', 'state', `autopilot-prepared-original-${name}.json`);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, JSON.stringify({ active: true, run: 'prepared-original' }));
+        process.env.OMC_TEST_EMERGENCY_CRASH_PHASE = 'before-rename';
+        expect(emergencyMutateStateFileIf(path, (state) => state.run === 'prepared-original', (state) => ({ ...state, active: false }))).toBe(false);
+        delete process.env.OMC_TEST_EMERGENCY_CRASH_PHASE;
 
-      expect(JSON.parse(readFileSync(`${path}.emergency-journal.json`, 'utf8')).phase).toBe('prepared');
-      expect(recoverEmergencyStateFile(path)).toBe(true);
-      expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ active: false, run: 'prepared-original' });
+        expect(JSON.parse(readFileSync(`${path}.emergency-journal.json`, 'utf8')).phase).toBe('prepared');
+        expect(recover(path)).toBe(true);
+        expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ active: false, run: 'prepared-original' });
+      }
+    });
+
+    it('finalizes a prepared journal whose primary was replaced by a readable unrelated state, in TypeScript and shipped helpers', async () => {
+      for (const { name, recover } of await recoveryHelpers()) {
+        const path = join(tempDir, '.omc', 'state', `autopilot-prepared-replaced-${name}.json`);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, JSON.stringify({ active: true, run: 'prepared-original' }));
+        process.env.OMC_TEST_EMERGENCY_CRASH_PHASE = 'before-rename';
+        expect(emergencyMutateStateFileIf(path, (state) => state.run === 'prepared-original', (state) => ({ ...state, active: false }))).toBe(false);
+        delete process.env.OMC_TEST_EMERGENCY_CRASH_PHASE;
+
+        const journal = JSON.parse(readFileSync(`${path}.emergency-journal.json`, 'utf8'));
+        expect(journal.phase).toBe('prepared');
+        writeFileSync(path, JSON.stringify({ active: true, run: 'replacement' }));
+        expect(recover(path)).toBe(true);
+        expect(existsSync(`${path}.emergency-journal.json`)).toBe(false);
+        expect(existsSync(`${journal.quarantinePath}.payload`)).toBe(false);
+        expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ active: true, run: 'replacement' });
+      }
     });
 
     it('skips an absent state file without creating its directory or taking the lock', () => {
@@ -1155,6 +1193,8 @@ expect(existsSync(claimPath)).toBe(false);
 
       expect(writeStateFileLockedIf(path, () => true, (state) => ({ ...state, active: true }))).toBe('skipped');
       expect(existsSync(dirname(path))).toBe(false);
+      expect(existsSync(`${path}.mutation.lock`)).toBe(false);
+      expect(existsSync(join(tempDir, '.omc', 'state', '.state-mutation-locks.db'))).toBe(false);
     });
 
     it('skips an absent state file even when a stale lock artifact beside it is not a lock owner', () => {

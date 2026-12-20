@@ -169,13 +169,19 @@ describe('state mutation lock fallback', () => {
     const statePath = join(directory, 'state.json');
     const lockPath = `${statePath}.mutation.lock`;
 
-    const result = withStateFileMutationLock(statePath, () => {
-      rmSync(lockPath, { force: true });
-      return 'mutated';
-    });
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const result = withStateFileMutationLock(statePath, () => {
+        rmSync(lockPath, { force: true });
+        return 'mutated';
+      });
 
-    expect(result).toEqual({ acquired: true, value: 'mutated' });
-    expect(existsSync(lockPath)).toBe(false);
+      expect(result).toEqual({ acquired: true, value: 'mutated' });
+      expect(existsSync(lockPath)).toBe(false);
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('state_mutation_lock_absent_on_release'));
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   it('retries a dead SQLite-backed owner whose artifact vanishes during the liveness probe', () => {
