@@ -226,6 +226,25 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     });
   }
 
+  function startAndAbort(c, { body, headers = {} } = {}) {
+    const payload = JSON.stringify(body);
+    const req = http.request({
+      host: '127.0.0.1',
+      port: proxyPort(c),
+      method: 'POST',
+      path: '/v1/messages',
+      headers: {
+        authorization: `Bearer ${CLIENT_CREDENTIAL}`,
+        'content-type': 'application/json',
+        ...headers,
+        'content-length': Buffer.byteLength(payload),
+      },
+    }, (res) => res.resume());
+    req.on('error', () => {});
+    req.end(payload);
+    return () => req.destroy();
+  }
+
   // Reference answers name the conversation they were asked for, so an aggregator request shows which advice it got.
   function tagAnswers(fake, tagOf) {
     fake.override = (req, json) => {
@@ -532,6 +551,92 @@ describe.skipIf(process.platform === 'win32')('provider proxy: mixture-of-agents
     const secondAdvice = c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text;
     expect(secondAdvice).toContain('context B');
     expect(secondAdvice).not.toContain('context A');
+  });
+
+  it('(35) an aborted initiating client does not cancel a shared reference run for a live waiter', async () => {
+    const c = await startMoa('m35');
+    c.fake.delayMs = (json) => (['ref-a', 'ref-b'].includes(json.model) ? 600 : 0);
+    tagAnswers(c.fake, () => 'shared');
+    const body = moaBody('claude-moa-duo', [user('shared plan')]);
+
+    const abortFirst = startAndAbort(c, { headers: SESSION, body });
+    expect(await waitFor(() => c.fake.requests.filter(isRef).length >= 2)).toBe(true);
+    const second = request(c, { headers: SESSION, body });
+    await sleep(200);
+    abortFirst();
+    const response = await second;
+
+    expect(response.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(2);
+    const advised = c.fake.requests.filter(isAgg).filter((r) => JSON.stringify(r.json.messages).includes('<moa-advice>'));
+    expect(advised).toHaveLength(1);
+    expect(JSON.stringify(advised[0].json.messages)).toContain('answer from ref-a for shared');
+  });
+
+  it('(36) a retry after the sole client aborts runs references again instead of caching aborted advice', async () => {
+    const c = await startMoa('m36');
+    c.fake.delayMs = (json) => (['ref-a', 'ref-b'].includes(json.model) ? 300 : 0);
+    tagAnswers(c.fake, () => 'retried');
+    const body = moaBody('claude-moa-duo', [user('aborted plan')]);
+
+    const abortFirst = startAndAbort(c, { headers: SESSION, body });
+    expect(await waitFor(() => c.fake.requests.filter(isRef).length >= 2)).toBe(true);
+    abortFirst();
+    await sleep(150);
+    const retry = await request(c, { headers: SESSION, body });
+
+    expect(retry.status).toBe(200);
+    expect(c.fake.requests.filter(isRef)).toHaveLength(4);
+    const advised = c.fake.requests.filter(isAgg).filter((r) => JSON.stringify(r.json.messages).includes('<moa-advice>'));
+    expect(advised).toHaveLength(1);
+    expect(JSON.stringify(advised[0].json.messages)).toContain('answer from ref-a for retried');
+  });
+
+  it('(37) an older overlapping fanout cannot overwrite newer cached advice', async () => {
+    const presets = {
+      ...PRESETS,
+      pair: {
+        reference_models: [{ model: 'ref-a' }, { model: 'ref-b' }],
+        aggregator: { model: 'agg' },
+        fanout: 'every_n:2',
+      },
+    };
+    const c = await startMoa('m37', { moa: { presets } });
+    let slowRefs = 2;
+    c.fake.delayMs = (json) => {
+      if (!['ref-a', 'ref-b'].includes(json.model)) return 0;
+      if (slowRefs > 0) {
+        slowRefs--;
+        return 1200;
+      }
+      return 0;
+    };
+    c.fake.override = (req, json) => {
+      if (!['ref-a', 'ref-b'].includes(json.model)) return null;
+      const newer = json.messages.some((m) => typeof m.content === 'string' && m.content.includes('[tool result'));
+      const label = newer ? 'newer' : 'older';
+      return {
+        status: 200,
+        body: { ...message(json.model), content: [{ type: 'text', text: `answer from ${json.model} for ${label}` }] },
+      };
+    };
+    const firstBody = moaBody('claude-moa-pair', [user('opening')]);
+    const toolBody = moaBody('claude-moa-pair', [user('opening'), toolUse('t1'), toolResult('t1')]);
+
+    const first = request(c, { headers: SESSION, body: firstBody });
+    expect(await waitFor(() => c.fake.requests.filter(isRef).length >= 2)).toBe(true);
+    const second = request(c, { headers: SESSION, body: firstBody });
+    await sleep(250);
+    const third = await request(c, { headers: SESSION, body: toolBody });
+    expect(third.status).toBe(200);
+    expect(c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text).toContain('for newer');
+
+    expect((await first).status).toBe(200);
+    await second;
+    const fourth = await request(c, { headers: SESSION, body: toolBody });
+    expect(fourth.status).toBe(200);
+    expect(c.fake.requests.filter(isAgg).at(-1).json.messages.at(-1).content.at(-1).text).toContain('for newer');
+    expect(c.fake.requests.filter(isRef)).toHaveLength(4);
   });
 
   it('(7) a model without the claude-moa- prefix is passed through unchanged, one upstream request', async () => {

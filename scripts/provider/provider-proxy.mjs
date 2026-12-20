@@ -1063,6 +1063,74 @@ function startServer(opts, auth, clientToken, onReady) {
     return { parsed, name, preset };
   }
 
+  // One shared reference run for an advice cache entry. The controller belongs to the run, not to a single
+  // client: waiter signals subscribe independently, and the run aborts only when every waiter is gone.
+  function startReferenceRun(entry, req, parsed, preset) {
+    const run = {
+      generation: entry.generation + 1,
+      controller: new AbortController(),
+      waiters: new Set(),
+      aborted: false,
+      settled: false,
+      advice: null,
+    };
+    entry.generation = run.generation;
+    entry.latestRun = run;
+    run.promise = referenceAdvice(req, parsed, preset, run.controller.signal).then(
+      (advice) => {
+        run.settled = true;
+        run.advice = advice;
+        if (!run.aborted) {
+          entry.hasCompletedRun = true;
+          if (run.generation > entry.blockGeneration) {
+            entry.block = advice;
+            entry.blockGeneration = run.generation;
+          }
+        }
+        return advice;
+      },
+      (error) => {
+        run.settled = true;
+        throw error;
+      },
+    );
+    run.promise.catch(() => {});
+    return run;
+  }
+
+  function subscribeToRun(run, signal) {
+    if (!run || run.aborted) return Promise.resolve(null);
+    if (run.settled) return Promise.resolve(run.advice);
+    return new Promise((resolve) => {
+      const waiter = {};
+      const finish = (value) => {
+        if (!run.waiters.delete(waiter)) return;
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      };
+      const onAbort = () => {
+        if (!run.waiters.delete(waiter)) return;
+        if (run.waiters.size === 0 && !run.settled) {
+          run.aborted = true;
+          run.controller.abort();
+        }
+        resolve(null);
+      };
+      run.waiters.add(waiter);
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      run.promise.then(
+        (value) => finish(value),
+        () => finish(null),
+      );
+    });
+  }
+
   // The body to send for a claude-moa-<preset> request: the aggregator's body, or an error answer for the client.
   // Requests for other models return null and go on unchanged.
   async function prepareMoa(req, raw, signal) {
@@ -1081,25 +1149,35 @@ function startServer(opts, auth, clientToken, onReady) {
       messages,
     });
     const cached = key === null ? undefined : advice.get(key);
-    const entry = cached ?? { count: 0, block: null, pending: null };
+    const entry = cached ?? {
+      count: 0,
+      block: null,
+      blockGeneration: 0,
+      generation: 0,
+      latestRun: null,
+      hasCompletedRun: false,
+    };
     if (key !== null && cached === undefined) advice.set(key, entry);
     entry.count++;
     const runReferences = key !== null || (session === null && moa.hasUserTurn(messages));
     let block = entry.block;
-    if (runReferences && moa.runsReferences(preset.fanout, entry.count, messages)) {
-      // Publish the in-flight run before awaiting so overlapping requests of this key increment the
-      // same counter and await its advice instead of starting duplicate paid reference calls.
-      const pending = referenceAdvice(req, parsed, preset, signal);
-      if (key !== null) entry.pending = pending;
-      try {
-        block = await pending;
-        if (key !== null) entry.block = block;
-      } finally {
-        if (key !== null && entry.pending === pending) entry.pending = null;
-      }
-    } else if (key !== null && entry.pending) {
-      block = await entry.pending.catch(() => entry.block);
-      if (block !== null && entry.block === null) entry.block = block;
+    let scheduled = runReferences && moa.runsReferences(preset.fanout, entry.count, messages);
+    // An aborted shared run (every waiter gone) is not completed advice: let the next eligible request retry.
+    if (
+      !scheduled
+      && runReferences
+      && !entry.hasCompletedRun
+      && entry.latestRun?.aborted
+      && moa.runsReferences(preset.fanout, 1, messages)
+    ) {
+      scheduled = true;
+    }
+    if (scheduled) {
+      const run = startReferenceRun(entry, req, parsed, preset);
+      block = await subscribeToRun(run, signal);
+    } else if (key !== null) {
+      const run = entry.latestRun;
+      if (run && !run.aborted && !run.settled) block = await subscribeToRun(run, signal);
     }
     return { body: Buffer.from(JSON.stringify(moa.aggregatorBody(parsed, preset, block))) };
   }

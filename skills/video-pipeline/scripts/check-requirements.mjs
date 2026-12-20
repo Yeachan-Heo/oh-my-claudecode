@@ -43,9 +43,10 @@ function parseRequires(text) {
   let key = null;
   for (let index = start + 1; index < lines.length; index++) {
     const raw = lines[index];
-    if (raw.trim() === '') continue;
+    const trimmed = raw.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) continue;
     if (!/^\s/.test(raw)) break;
-    const line = raw.trim();
+    const line = trimmed;
     const field = /^(env|bin):\s*(.*)$/.exec(line);
     if (field) {
       key = field[1];

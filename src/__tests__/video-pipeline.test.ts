@@ -165,6 +165,27 @@ describe('video-pipeline requirement check', () => {
     expect(result.stdout).not.toContain('missing bin: ffmpeg');
   });
 
+  it('skips comment-only lines between requires: and indented entries', () => {
+    const brief = BLOCK_BRIEF
+      .replace('  env:', '# credential names\n  env:')
+      .replace('  bin:', '  # binary names\n  bin:');
+    const missing = runCheckerWithBrief(brief, binDirWithBinaries(['ffmpeg']), {
+      ELEVENLABS_API_KEY: 'x',
+      OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'ELEVENLABS_API_KEY',
+    });
+    expect(missing.status, missing.stderr).toBe(1);
+    expect(missing.stdout).toContain('missing env: OPENAI_API_KEY');
+    expect(missing.stdout).toContain('missing bin: ffprobe');
+    expect(missing.stdout).not.toContain('requirements ok');
+
+    const ready = runCheckerWithBrief(brief, binDirWithBinaries(['ffmpeg', 'ffprobe']), {
+      ELEVENLABS_API_KEY: 'x', OPENAI_API_KEY: 'y',
+      OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'ELEVENLABS_API_KEY,OPENAI_API_KEY',
+    });
+    expect(ready.status, ready.stderr).toBe(0);
+    expect(ready.stdout).toContain('requirements ok');
+  });
+
   it('rejects malformed block-list entries with exit 2', () => {
     const malformed = [
       [BLOCK_BRIEF.replace('    - OPENAI_API_KEY', '    - 9BAD'), 'env entry 2 is not a variable name'],
