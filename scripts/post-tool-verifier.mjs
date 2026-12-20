@@ -535,6 +535,8 @@ const TDD_BACKGROUND_READ_FAILURE_PATTERNS = [
   /^\s*(?:FAIL|FAILED)\b/m,
   /^\s*not ok\b/m,
   /#\s+fail\s+[1-9]\d*\b/i,
+  /\btest result:\s*failed\b/i,
+  /^\s*test\s+.+\s+FAILED\s*$/m,
 ];
 const TDD_BACKGROUND_READ_SUCCESS_PATTERNS = [
   /\b(?:Test Files|Tests?|Spec Files|Test Suites?|Suites?)\s*:?\s*\d+\s+passed\b/i,

@@ -421,6 +421,24 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     expect(preEditSource().denied, 'the explicit failed test summary records red').toBe(false);
   });
 
+  it('recognizes completed Rust test failures in background output', () => {
+    editTest();
+    START_BACKGROUND_BASH('cargo test', 'bg-rust-fail', STRICT);
+    runHook('post-tool-verifier.mjs', {
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: '/tmp/bg-rust-fail.output' },
+      tool_response: {
+        type: 'text',
+        file: {
+          filePath: '/tmp/bg-rust-fail.output',
+          content: 'running 1 test\ntest sample ... FAILED\n\nfailures:\n\n---- sample stdout ----\nassertion failed\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s',
+        },
+      },
+    }, STRICT);
+    expect(preEditSource().denied, 'the Rust terminal failure summary records red').toBe(false);
+  });
+
   it('classifies TAP failures before accepting a pass-count summary', () => {
     editTest();
     START_BACKGROUND_BASH('node --test', 'bg-tap-fail', STRICT);
