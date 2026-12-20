@@ -155,7 +155,8 @@ describe('OMC_ENABLE_TOOLS budget', () => {
   });
 
   it('keeps the server instructions within 1000 bytes with every group enabled', () => {
-    // The line names only the groups with a registered tool. Where no opt-in group registers a tool yet, it is absent and this measures 0 bytes.
+    // The line names only groups with a registered tool. Where no opt-in group registers one yet, the line is absent
+    // and this measures 0 bytes.
     const instructions = optInInstructions(buildAllTools(ALL_GATES));
     expect(Buffer.byteLength(instructions ?? '')).toBeLessThanOrEqual(1000);
   });
