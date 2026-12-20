@@ -392,9 +392,11 @@ export function readReplayEvents(directory: string, sessionId: string): ReplayEv
 /**
  * Detect repeating cycles in an agent type sequence.
  * E.g., [planner, critic, planner, critic] → 2 cycles of "planner/critic"
- * Tries pattern lengths from 2 up to half the sequence length.
+ * Tries pattern lengths from 2 up to half the sequence length, over the last 200 entries only:
+ * every start offset costs O(n^3) in total, so a long session would otherwise stall the hook.
  */
-export function detectCycles(sequence: string[]): { cycles: number; pattern: string } {
+export function detectCycles(fullSequence: string[]): { cycles: number; pattern: string } {
+  const sequence = fullSequence.slice(-200);
   if (sequence.length < 2) return { cycles: 0, pattern: '' };
 
   // Try pattern lengths from 2 to half the sequence, starting at every offset
