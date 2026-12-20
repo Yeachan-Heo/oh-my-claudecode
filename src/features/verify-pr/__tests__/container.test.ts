@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -126,5 +126,37 @@ describe('verify-pr container', () => {
   it('passes clean artifacts', () => {
     writeFileSync(join(roundDir, 'report.md'), 'no secrets here\n');
     expect(scanArtifacts(roundDir)).toEqual([]);
+  });
+
+  it('flags a container-nonce line whose value is not the gate nonce', () => {
+    writeFileSync(join(roundDir, 'boundary-gate.json'), JSON.stringify({ nonceSha256: 'a'.repeat(64) }));
+    writeFileSync(join(roundDir, 'report.md'), 'container-nonce: sk-ant-abcdef1234567890XYZ\n');
+    expect(scanArtifacts(roundDir)).toEqual(['report.md']);
+  });
+
+  it('scans the string values of assertions.json and not its keys', () => {
+    writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify({ pass: 1, fail: 0, total: 1, failures: [], note: 'token sk-ant-abcdef1234567890XYZ' }));
+    expect(scanArtifacts(roundDir)).toEqual(['assertions.json']);
+  });
+
+  it('times a command out inside the container and records exit 124', () => {
+    startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    const result = execInContainer({ roundDir, timeoutSec: 1, argv: ['node', '-e', 'setTimeout(() => {}, 60000)'] });
+    expect(result.exitCode).toBe(124);
+    const log = readFileSync(join(roundDir, 'logs', result.logFile), 'utf8');
+    expect(log).toContain('timed out after 1s');
+  });
+
+  it('reports a missing container runtime as a start failure', () => {
+    expect(() => startContainer({ context: context(), runtime: 'omc-no-such-runtime' as unknown as 'podman', uid: 1000, gid: 1000 }))
+      .toThrow(/container start failed/);
+  });
+
+  it('removes the container when the nonce cannot be written', () => {
+    rmSync(containerHome, { recursive: true, force: true });
+    writeFileSync(containerHome, 'not a directory');
+    expect(() => startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 })).toThrow(/nonce write failed/);
+    expect(readDockerCalls(binDir).some((call) => call.args[0] === 'rm')).toBe(true);
+    expect(existsSync(join(roundDir, 'boundary-gate.json'))).toBe(false);
   });
 });

@@ -1,15 +1,19 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { prepareRound } from '../prepare.js';
-import { ensureWatchState } from '../watch.js';
-import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GitOrigin } from './fakes.js';
+import { ensureWatchState, loadWatchState } from '../watch.js';
+import { installFakeTools, makeOrigin, prependPath, prViewJson, setGhRules, type GhRule, type GitOrigin } from './fakes.js';
 
 let root: string;
 let binDir: string;
 let origin: GitOrigin;
 let restorePath: () => void;
+
+const ISSUE_URL = 'https://api.github.com/repos/octo/repo/issues/7';
+const APPROVAL = 'https://github.com/octo/repo/pull/7#issuecomment-99';
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'verify-prepare-'));
@@ -20,6 +24,7 @@ beforeEach(() => {
   setGhRules(binDir, [
     { match: 'pr view', stdout: prViewJson(origin) },
     { match: 'api user', stdout: 'alice\n' },
+    { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
     { match: 'issues/7/comments', stdout: '11\n12\n' },
   ]);
 });
@@ -40,6 +45,40 @@ function options(overrides: Partial<Parameters<typeof prepareRound>[0]> = {}) {
     cacheRoot: join(root, 'cache'),
     ...overrides,
   };
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+/** Adds a side commit and a merge of it on top of the fixture head, and points refs/pull/7/head at the merge. */
+function mergeAboveHead(): { head: GitOrigin; sideSha: string } {
+  git(origin.url, ['checkout', '-q', '-b', 'side', origin.baseSha]);
+  writeFileSync(join(origin.url, 'side.txt'), 'side\n');
+  git(origin.url, ['add', 'side.txt']);
+  git(origin.url, ['commit', '-q', '-m', 'side']);
+  const sideSha = git(origin.url, ['rev-parse', 'HEAD']);
+  git(origin.url, ['checkout', '-q', 'feature']);
+  git(origin.url, ['merge', '-q', '--no-ff', '-m', 'merge side', 'side']);
+  const mergeSha = git(origin.url, ['rev-parse', 'HEAD']);
+  git(origin.url, ['update-ref', 'refs/pull/7/head', mergeSha]);
+  git(origin.url, ['checkout', '-q', 'main']);
+  return { head: { ...origin, headSha: mergeSha }, sideSha };
+}
+
+/** The approval comment rules for PR 7: the marker body and the issue it is posted on. */
+function approvalRules(body: string, issueUrl = ISSUE_URL): GhRule[] {
+  return [
+    { match: 'pr view', stdout: prViewJson(origin) },
+    { match: 'api user', stdout: 'alice\n' },
+    { match: 'issues/7/comments', stdout: '11\n' },
+    { match: 'collaborators/bob/permission', stdout: '{"permission":"write"}\n' },
+    { match: 'issues/comments/99', stdout: JSON.stringify({ body, user: { login: 'bob' }, issue_url: issueUrl }) },
+  ];
 }
 
 describe('verify-pr prepare', () => {
@@ -71,6 +110,30 @@ describe('verify-pr prepare', () => {
     expect(context.productionCommits).toEqual([origin.headSha]);
   });
 
+  it('records the list git makes of base..head, with the merge commit left out', () => {
+    const merged = mergeAboveHead();
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(merged.head) },
+      { match: 'api user', stdout: 'alice\n' },
+      { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
+      { match: 'issues/7/comments', stdout: '11\n12\n' },
+    ]);
+    prepareRound(options({ trustPrHead: true }));
+    const context = JSON.parse(readFileSync(join(root, 'context.json'), 'utf8'));
+    expect(context.productionCommits).toEqual([merged.sideSha, merged.head.headSha].sort());
+  });
+
+  it('records null, not an error, when git cannot list base..head', () => {
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(origin, { baseRefOid: 'd'.repeat(40) }) },
+      { match: 'api user', stdout: 'alice\n' },
+      { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
+      { match: 'issues/7/comments', stdout: '11\n' },
+    ]);
+    const result = prepareRound(options({ trustPrHead: true }));
+    expect(result.context.productionCommits).toBeNull();
+  });
+
   it('checks out the PR head in the round clone', () => {
     const result = prepareRound(options({ trustPrHead: true }));
     const clone = join(result.roundDir, 'clone');
@@ -84,41 +147,73 @@ describe('verify-pr prepare', () => {
     expect(snapshot.ids).toEqual([11, 12]);
   });
 
-  it('accepts an approval comment that carries the marker and a writer as its author', () => {
-    const state = ensureWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7);
+  it('refuses --trust-pr-head when the operator has no write permission on the repository', () => {
     setGhRules(binDir, [
       { match: 'pr view', stdout: prViewJson(origin) },
       { match: 'api user', stdout: 'alice\n' },
+      { match: 'collaborators/alice/permission', stdout: '{"permission":"read"}\n' },
       { match: 'issues/7/comments', stdout: '11\n' },
-      { match: 'collaborators/bob/permission', stdout: '{"permission":"write"}\n' },
-      {
-        match: 'issues/comments/99',
-        stdout: JSON.stringify({
-          body: `Approved.\n<!-- omc-verify-approval mode=host head=${origin.headSha} round=1 nonce=${state.registrationNonce} -->`,
-          user: { login: 'bob' },
-        }),
-      },
     ]);
-    const result = prepareRound(options({ approval: 'https://github.com/octo/repo/pull/7#issuecomment-99' }));
-    expect(result.context.executionApproval.approval).toBe('https://github.com/octo/repo/pull/7#issuecomment-99');
+    expect(() => prepareRound(options({ trustPrHead: true }))).toThrow(/no write permission/);
+    expect(existsSync(join(root, 'context.json'))).toBe(false);
+  });
+
+  it.each([
+    ['an option for git', '--upload-pack=touch /tmp/omc-x'],
+    ['an ext helper', 'ext::sh -c touch /tmp/omc-x'],
+    ['a file URL', 'file:///etc'],
+  ])('refuses a clone URL that is %s', (_label, cloneUrl) => {
+    expect(() => prepareRound(options({ trustPrHead: true, cloneUrl }))).toThrow(/clone URL/);
+    expect(existsSync(join(root, 'omc'))).toBe(false);
+  });
+
+  it('does not consume a watch round when the approval is refused', () => {
+    expect(() => prepareRound(options({ watch: true }))).toThrow(/needs an approval/);
+    expect(loadWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7)?.seq).toBe(0);
+  });
+
+  it('numbers a watch round from the registration and stores that number in the context', () => {
+    const result = prepareRound(options({ watch: true, trustPrHead: true }));
+    expect(result.context.round).toBe(1);
+    expect(loadWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7)?.seq).toBe(1);
+  });
+
+  it('accepts an approval comment that carries the marker and a writer as its author', () => {
+    const state = ensureWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7);
+    setGhRules(binDir, approvalRules(`Approved.\n<!-- omc-verify-approval mode=host head=${origin.headSha} round=1 nonce=${state.registrationNonce} -->`));
+    const result = prepareRound(options({ approval: APPROVAL }));
+    expect(result.context.executionApproval.approval).toBe(APPROVAL);
     expect(result.context.executionApproval.by).toBe('bob');
   });
 
   it('refuses an approval comment whose author has no write permission', () => {
     const state = ensureWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7);
     setGhRules(binDir, [
-      { match: 'pr view', stdout: prViewJson(origin) },
-      { match: 'api user', stdout: 'alice\n' },
-      { match: 'issues/7/comments', stdout: '11\n' },
-      { match: 'collaborators/bob/permission', stdout: '{"permission":"read"}\n' },
-      {
-        match: 'issues/comments/99',
-        stdout: JSON.stringify({
-          body: `<!-- omc-verify-approval mode=host head=${origin.headSha} round=1 nonce=${state.registrationNonce} -->`,
-          user: { login: 'bob' },
-        }),
-      },
-    ]);
-    expect(() => prepareRound(options({ approval: 'https://github.com/octo/repo/pull/7#issuecomment-99' }))).toThrow(/permission/);
+      ...approvalRules(`<!-- omc-verify-approval mode=host head=${origin.headSha} round=1 nonce=${state.registrationNonce} -->`),
+    ].map((rule) => (rule.match === 'collaborators/bob/permission' ? { ...rule, stdout: '{"permission":"read"}\n' } : rule)));
+    expect(() => prepareRound(options({ approval: APPROVAL }))).toThrow(/permission/);
+  });
+
+  it.each(['head', 'round', 'nonce', 'mode'])('refuses an approval whose marker carries another %s', (field) => {
+    const state = ensureWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7);
+    const expected: Record<string, string | number> = { mode: 'host', head: origin.headSha, round: 1, nonce: state.registrationNonce };
+    const other: Record<string, string | number> = { mode: 'vm', head: 'f'.repeat(40), round: 2, nonce: 'e'.repeat(64) };
+    const marker = { ...expected, [field]: other[field] };
+    setGhRules(binDir, approvalRules(`<!-- omc-verify-approval mode=${marker.mode} head=${marker.head} round=${marker.round} nonce=${marker.nonce} -->`));
+    expect(() => prepareRound(options({ approval: APPROVAL }))).toThrow(
+      new RegExp(`approval marker does not match: expected mode=host head=${origin.headSha} round=1 nonce=${state.registrationNonce}`),
+    );
+  });
+
+  it('refuses an approval comment that carries no marker', () => {
+    setGhRules(binDir, approvalRules('Looks good.'));
+    expect(() => prepareRound(options({ approval: APPROVAL }))).toThrow(/has no omc-verify-approval marker/);
+  });
+
+  it('refuses an approval comment that sits on another issue of the repository', () => {
+    const state = ensureWatchState(join(root, 'omc', 'state', 'verify-pr-watch'), 7);
+    const body = `<!-- omc-verify-approval mode=host head=${origin.headSha} round=1 nonce=${state.registrationNonce} -->`;
+    setGhRules(binDir, approvalRules(body, 'https://api.github.com/repos/octo/repo/issues/8'));
+    expect(() => prepareRound(options({ approval: APPROVAL }))).toThrow(/is not on octo\/repo PR 7/);
   });
 });

@@ -14,11 +14,12 @@ import {
   releaseWatch,
   runWatchGate,
   WATCH_FAILED_EXIT_CODE,
+  WATCH_MAX_FAILURES,
+  type PrFacts,
 } from '../watch.js';
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
-const C = 'c'.repeat(40);
 
 let stateDir: string;
 
@@ -68,7 +69,7 @@ describe('verify-pr watch gate', () => {
     releaseWatch(stateDir, 7);
     expect(pollWatchGate(stateDir, 7, open(A))).toBeUndefined();
     releaseWatch(stateDir, 7, { resetCursor: true });
-    expect(pollWatchGate(stateDir, 7, open(C))).toBe(`resync ${C}`);
+    expect(pollWatchGate(stateDir, 7, open(A))).toBe(`resync ${A}`);
   });
 
   it('refuses a second gate for the same PR with exit code 3', async () => {
@@ -139,5 +140,90 @@ describe('verify-pr watch gate', () => {
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(join(stateDir, '5.json'), JSON.stringify({ pr: 5 }));
     expect(() => loadWatchState(stateDir, 5)).toThrow(/invalid shape/);
+  });
+
+  it('gives up after exactly WATCH_MAX_FAILURES failed polls in a row, with a stop line on stdout', async () => {
+    const lines: string[] = [];
+    let calls = 0;
+    const code = await runWatchGate({
+      stateDir,
+      pr: 7,
+      repo: 'octo/repo',
+      intervalMs: 0,
+      readFacts: () => {
+        calls += 1;
+        throw new Error('gh: rate limited');
+      },
+      print: (line) => lines.push(line),
+    });
+    expect(code).toBe(WATCH_FAILED_EXIT_CODE);
+    expect(calls).toBe(WATCH_MAX_FAILURES);
+    expect(lines[lines.length - 1]).toMatch(/^stop failed/);
+  });
+
+  it('starts the failure count again after a good poll', async () => {
+    const lines: string[] = [];
+    const fail = 'fail';
+    const script: Array<typeof fail | PrFacts> = [
+      ...Array<typeof fail>(WATCH_MAX_FAILURES - 1).fill(fail),
+      open(A),
+      ...Array<typeof fail>(WATCH_MAX_FAILURES - 1).fill(fail),
+      { state: 'MERGED', headRefOid: A },
+    ];
+    let calls = 0;
+    const code = await runWatchGate({
+      stateDir,
+      pr: 7,
+      repo: 'octo/repo',
+      intervalMs: 0,
+      readFacts: () => {
+        const step = script[calls];
+        calls += 1;
+        if (step === fail) throw new Error('gh: connection reset');
+        return step;
+      },
+      print: (line) => lines.push(line),
+    });
+    expect(code).toBe(0);
+    expect(calls).toBe(script.length);
+    expect(lines).toEqual([`resync ${A}`, 'stop merged']);
+  });
+
+  it('exits at once with WATCH_FAILED_EXIT_CODE when a --once poll fails', async () => {
+    let calls = 0;
+    const code = await runWatchGate({
+      stateDir,
+      pr: 7,
+      repo: 'octo/repo',
+      once: true,
+      readFacts: () => {
+        calls += 1;
+        throw new Error('gh: rate limited');
+      },
+      print: () => undefined,
+    });
+    expect(code).toBe(WATCH_FAILED_EXIT_CODE);
+    expect(calls).toBe(1);
+  });
+
+  it('gives up at once on a state file of the wrong shape instead of retrying it', async () => {
+    mkdirSync(stateDir, { recursive: true });
+    writeFileSync(join(stateDir, '7.json'), JSON.stringify({ pr: 7 }));
+    const lines: string[] = [];
+    let calls = 0;
+    const code = await runWatchGate({
+      stateDir,
+      pr: 7,
+      repo: 'octo/repo',
+      intervalMs: 0,
+      readFacts: () => {
+        calls += 1;
+        return open(A);
+      },
+      print: (line) => lines.push(line),
+    });
+    expect(code).toBe(WATCH_FAILED_EXIT_CODE);
+    expect(calls).toBe(1);
+    expect(lines[lines.length - 1]).toMatch(/^stop failed.*invalid shape/);
   });
 });

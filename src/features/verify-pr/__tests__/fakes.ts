@@ -11,6 +11,7 @@ export interface GhRule {
   /** Matched as a substring of the joined gh argv; the first matching rule answers. */
   match: string;
   stdout?: string;
+  stderr?: string;
   code?: number;
 }
 
@@ -30,6 +31,7 @@ if (!rule) {
   process.exit(1);
 }
 process.stdout.write(rule.stdout ?? '');
+process.stderr.write(rule.stderr ?? '');
 process.exit(rule.code ?? 0);
 `;
 

@@ -53,12 +53,13 @@ function writeRound(options: RoundOptions = {}) {
   const contextPath = join(root, 'context.json');
   writeFileSync(contextPath, JSON.stringify(context, null, 2));
   const verdict = options.verdict ?? 'merge-ready';
+  const counts = options.assertions ?? { pass: 1, fail: 0, total: 1 };
   writeFileSync(join(roundDir, 'verdict.txt'), `${verdict}\n`);
   writeFileSync(
     join(roundDir, 'report.md'),
-    `PR 7 round 1 verification — **Verdict: ${verdict}** — 1/1 scripted assertions passed, 0 failed. Verified head: \`${HEAD}\`\n`,
+    `PR 7 round 1 verification — **Verdict: ${verdict}** — ${counts.pass}/${counts.total} scripted assertions passed, ${counts.fail} failed. Verified head: \`${HEAD}\`\n`,
   );
-  writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify(options.assertions ?? { pass: 1, fail: 0, total: 1 }));
+  writeFileSync(join(roundDir, 'assertions.json'), JSON.stringify(counts));
   if (mode === 'container') {
     writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify({ mode: 'container', detail: 'boundary-gate.json' }));
     writeFileSync(
@@ -205,5 +206,86 @@ describe('verify-pr checker', () => {
     // A replace ref written by PR code in the clone would make `git log base..head` list nothing.
     execFileSync('git', ['-C', join(fixture.roundDir, 'clone'), 'update-ref', `refs/replace/${fixture.headSha}`, fixture.baseSha]);
     expect(check(fixture).code).toBe(1);
+  });
+
+  it.each<[string, unknown]>([
+    ['null', null],
+    ['missing', undefined],
+    ['not all strings', [1]],
+  ])('refuses per-commit coverage when the context commit list is %s', (_label, value) => {
+    const fixture = writeCommitRound({ productionCommits: [] });
+    const context = JSON.parse(readFileSync(fixture.contextPath, 'utf8'));
+    if (value === undefined) delete context.productionCommits;
+    else context.productionCommits = value;
+    writeFileSync(fixture.contextPath, JSON.stringify(context, null, 2));
+    const result = check({ ...fixture, digest: sha256(readFileSync(fixture.contextPath, 'utf8')) });
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('needs the commit list');
+  });
+
+  it('refuses per-commit coverage that lists an extra commit beyond base..head', () => {
+    const fixture = writeCommitRound({ productionCommits: [] });
+    writeFileSync(join(fixture.roundDir, 'mutations.json'), JSON.stringify({
+      coverageClaim: 'per-commit',
+      productionCommits: [fixture.headSha, 'e'.repeat(40)],
+      rows: [{ commit: fixture.headSha, mutation: 'm1', caught: true }],
+    }));
+    expect(check(fixture).code).toBe(1);
+  });
+
+  it('refuses a mutation row that names a commit outside base..head', () => {
+    const fixture = writeCommitRound({ productionCommits: [] });
+    writeFileSync(join(fixture.roundDir, 'mutations.json'), JSON.stringify({
+      coverageClaim: 'per-commit',
+      productionCommits: [fixture.headSha],
+      rows: [{ commit: 'f'.repeat(40), mutation: 'm1', caught: true }],
+    }));
+    const result = check(fixture);
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('outside base..head');
+  });
+
+  it('refuses a container round with no container-nonce line in its logs', () => {
+    const result = check(writeRound({ mode: 'container' }));
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('no container-nonce line');
+  });
+
+  it('does not take a container-nonce line that is not the first line of a log', () => {
+    const result = check(writeRound({
+      mode: 'container',
+      logs: { 'exec-1.log': `exit 0\ncontainer-nonce: ${NONCE}\n` },
+    }));
+    expect(result.code).toBe(1);
+  });
+
+  it('refuses a boundary.json in container form for a host round', () => {
+    const fixture = writeRound();
+    writeFileSync(join(fixture.roundDir, 'boundary.json'), JSON.stringify({ mode: 'container', detail: 'boundary-gate.json' }));
+    expect(check(fixture).code).toBe(1);
+  });
+
+  it('refuses assertions whose pass and fail do not add up to total', () => {
+    expect(check(writeRound({ assertions: { pass: 1, fail: 0, total: 2 } })).code).toBe(1);
+  });
+
+  it('refuses a verdict.txt that disagrees with the verdict on the first line of report.md', () => {
+    const fixture = writeRound();
+    writeFileSync(join(fixture.roundDir, 'verdict.txt'), 'findings\n');
+    const result = check(fixture);
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('first line of report.md');
+  });
+
+  it('refuses merge-ready when the round ran no assertions', () => {
+    expect(check(writeRound({ assertions: { pass: 0, fail: 0, total: 0 } })).code).toBe(1);
+  });
+
+  it('refuses a first line whose counts differ from assertions.json', () => {
+    const fixture = writeRound();
+    writeFileSync(join(fixture.roundDir, 'report.md'), `**Verdict: merge-ready** — 5/5 scripted assertions passed, 0 failed. Verified head: \`${HEAD}\`\n`);
+    const result = check(fixture);
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toContain('counts of assertions.json');
   });
 });

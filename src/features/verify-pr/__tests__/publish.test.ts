@@ -22,6 +22,7 @@ beforeEach(() => {
   setGhRules(binDir, [
     { match: 'pr view', stdout: prViewJson(origin) },
     { match: 'api user', stdout: 'alice\n' },
+    { match: 'collaborators/alice/permission', stdout: '{"permission":"admin"}\n' },
     { match: 'issues/7/comments', stdout: '11\n12\n' },
     { match: 'pr comment', stdout: '' },
   ]);
@@ -92,9 +93,47 @@ describe('verify-pr publish', () => {
     expect(entries[0]).toMatchObject({ kind: 'verify-pr', ref: '7', sha: origin.headSha, verdict: 'unit-test-verified' });
   });
 
-  it('refuses a round whose context digest does not match', async () => {
+  it('refuses a round whose context digest does not match, posts nothing and records nothing', async () => {
     const round = preparedRound();
     const result = await publishRound({ ...publishOptions(round), digest: 'f'.repeat(64) });
     expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toMatch(/context digest does not match/);
+    expect(readGhCalls(binDir).some((call) => call.args.includes('comment'))).toBe(false);
+    expect(await readLedger(round.ledgerPath)).toEqual([]);
+  });
+
+  it('refuses a round whose checked artifacts no longer pass, and posts nothing', async () => {
+    const round = preparedRound();
+    writeFileSync(join(round.roundDir, 'assertions.json'), JSON.stringify({ pass: 0, fail: 1, total: 1, failures: [{ id: 'x', attribution: 'pr' }] }));
+    const result = await publishRound(publishOptions(round));
+    expect(result.code).toBe(1);
+    expect(result.lines[result.lines.length - 1]).toBe('publish: refused');
+    expect(readGhCalls(binDir).some((call) => call.args.includes('comment'))).toBe(false);
+  });
+
+  it('refuses when the PR head moved after the round, and posts nothing', async () => {
+    const round = preparedRound();
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(origin, { headRefOid: 'd'.repeat(40) }) },
+      { match: 'issues/7/comments', stdout: '11\n12\n' },
+      { match: 'pr comment', stdout: '' },
+    ]);
+    const result = await publishRound(publishOptions(round));
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toMatch(/head moved since the round/);
+    expect(readGhCalls(binDir).some((call) => call.args.includes('comment'))).toBe(false);
+  });
+
+  it('refuses when the PR is no longer open', async () => {
+    const round = preparedRound();
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(origin, { state: 'MERGED' }) },
+      { match: 'issues/7/comments', stdout: '11\n12\n' },
+      { match: 'pr comment', stdout: '' },
+    ]);
+    const result = await publishRound(publishOptions(round));
+    expect(result.code).toBe(1);
+    expect(result.lines.join('\n')).toMatch(/is MERGED, not OPEN/);
+    expect(readGhCalls(binDir).some((call) => call.args.includes('comment'))).toBe(false);
   });
 });

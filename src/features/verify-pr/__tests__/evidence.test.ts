@@ -103,4 +103,40 @@ describe('verify-pr evidence', () => {
     expect(markdown).toContain('01-ab.png');
     expect(markdown).not.toContain('![');
   });
+
+  it('fences output that holds a run of five backticks in a six-backtick fence, with the output unchanged', () => {
+    const block = renderTerminalDetails('exec-2.log', 'before\n`````\nafter\n');
+    expect(block.endsWith('\n``````\n</details>\n')).toBe(true);
+    expect(block).toContain('\n`````\nafter\n');
+  });
+
+  it('renders output with very many backtick runs without throwing', () => {
+    const block = renderTerminalDetails('big', 'a`'.repeat(500_000));
+    expect(block.endsWith('\n```\n</details>\n')).toBe(true);
+  });
+
+  it('keeps the safe PNG names with a target and without one, and counts the skipped name', () => {
+    const roundDir = join(root, 'pr7-verify-20261218-000003');
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    writeFileSync(join(roundDir, 'evidence', 'ok.png'), Buffer.from([0x89]));
+    writeFileSync(join(roundDir, 'evidence', 'bad](x).png'), Buffer.from([0x89]));
+    const withTarget = renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } });
+    const uploads = readGhCalls(binDir).filter((call) => call.args.some((arg) => arg.startsWith('repos/dobry/repo/contents/')));
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].args.join(' ')).toContain('evidence/ok.png');
+    expect(withTarget).toContain('1 evidence file(s) skipped');
+    expect(withTarget).not.toContain('bad');
+    const withoutTarget = renderEvidence({ roundDir, pr: 7, target: undefined });
+    expect(withoutTarget).toContain('ok.png');
+    expect(withoutTarget).toContain('1 evidence file(s) skipped');
+  });
+
+  it('treats a 422 from the contents API as a file that is already uploaded', () => {
+    setGhRules(binDir, [{ match: 'contents/', code: 1, stderr: 'gh: Invalid request. (HTTP 422)\n' }]);
+    const roundDir = join(root, 'pr7-verify-20261218-000004');
+    mkdirSync(join(roundDir, 'evidence'), { recursive: true });
+    writeFileSync(join(roundDir, 'evidence', '01-ab.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const markdown = renderEvidence({ roundDir, pr: 7, target: { repo: 'dobry/repo', branch: 'assets' } });
+    expect(markdown).toContain(`raw.githubusercontent.com/dobry/repo/assets/verify-pr/pr7/${basename(roundDir)}/evidence/01-ab.png`);
+  });
 });
