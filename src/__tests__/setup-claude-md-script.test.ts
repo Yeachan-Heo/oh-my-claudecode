@@ -2369,6 +2369,78 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
       expect(installed).toContain('Issue 3743 fixture');
       expect(installed).not.toContain('Profile cache');
     });
+
+    it('refuses a newer incomplete profile cache version during a rootless doctor repair', () => {
+      const fixture = createIssue3743Fixture();
+      writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '9.9.9' }));
+      createCacheVersion(fixture, '9.9.10');
+
+      const configDir = join(fixture.homeRoot, '.claude');
+      const incomplete = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.9.12');
+      mkdirSync(join(incomplete, 'docs'), { recursive: true });
+      installSetupSurface(incomplete);
+      writeFileSync(join(incomplete, 'docs', 'CLAUDE.md'), `<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.12 -->\n# Incomplete\n<!-- OMC:END -->\n`);
+      writeFileSync(join(incomplete, 'package.json'), JSON.stringify({ version: '9.9.12' }));
+
+      const claudeMd = join(configDir, 'CLAUDE.md');
+      const companion = join(configDir, 'CLAUDE-omc.md');
+      writeFileSync(claudeMd, 'keep me\n');
+      writeFileSync(companion, 'keep companion\n');
+
+      const { result, installed } = runRepair(fixture, true);
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain('Rootless doctor repair version lacks the required coordinator surface');
+      expect(installed).toBe('keep me\n');
+      expect(readFileSync(companion, 'utf-8')).toBe('keep companion\n');
+    });
+
+    if (process.platform !== 'win32') {
+      const manifestKinds = ['fifo', 'symlink-to-fifo'] as const;
+      const makeNonRegularPackageJson = (root: string, kind: (typeof manifestKinds)[number]) => {
+        const manifest = join(root, 'package.json');
+        if (existsSync(manifest)) rmSync(manifest);
+        if (kind === 'fifo') {
+          expect(spawnSync('mkfifo', [manifest]).status).toBe(0);
+        } else {
+          const fifo = join(root, 'manifest.fifo');
+          expect(spawnSync('mkfifo', [fifo]).status).toBe(0);
+          symlinkSync(fifo, manifest);
+        }
+      };
+
+      for (const kind of manifestKinds) {
+        it(`skips a non-regular newer cache manifest (${kind}) during a rootless doctor repair`, () => {
+          const fixture = createIssue3743Fixture();
+          writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '9.9.9' }));
+          createCacheVersion(fixture, '9.9.10');
+          createCacheVersion(fixture, '9.9.12');
+          const badRoot = join(fixture.homeRoot, '.claude', 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.9.12');
+          makeNonRegularPackageJson(badRoot, kind);
+
+          const { result, installed } = runRepair(fixture, true);
+
+          expect(result.error).toBeUndefined();
+          expect(result.stderr).toBe('');
+          expect(result.status).toBe(0);
+          expect(installed).toContain('9.9.10');
+          expect(installed).not.toContain('9.9.12');
+        });
+
+        it(`ignores a non-regular script manifest (${kind}) during a rootless doctor repair`, () => {
+          const fixture = createIssue3743Fixture();
+          createCacheVersion(fixture, '9.9.10');
+          makeNonRegularPackageJson(fixture.checkoutRoot, kind);
+
+          const { result, installed } = runRepair(fixture, true);
+
+          expect(result.error).toBeUndefined();
+          expect(result.stderr).toBe('');
+          expect(result.status).toBe(0);
+          expect(installed).toContain('9.9.10');
+        });
+      }
+    }
   });
 
   it('classifies a symlinked managed-cache doctor root lexically instead of by its target', () => {

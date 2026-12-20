@@ -76,7 +76,7 @@ resolve_active_plugin_root() {
   }
 
   read_package_version() {
-    node -e 'try { process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1] + "/package.json", "utf8")).version || "")); } catch {}' "$1" 2>/dev/null || true
+    node -e 'const fs = require("fs"); try { const file = process.argv[1] + "/package.json"; if (!fs.statSync(file).isFile()) process.exit(0); process.stdout.write(String(JSON.parse(fs.readFileSync(file, "utf8")).version || "")); } catch {}' "$1" 2>/dev/null || true
   }
 
   local config_dir installed_plugins cache_base active_path latest newest
@@ -196,18 +196,25 @@ NODE
   # by the diagnostics with the current profile's cache, so a newer complete version there
   # wins over the script's own package (for example an npm-global install).
   if [ -n "${OMC_SETUP_DOCTOR_REPAIR:-}" ]; then
-    local profile_cache profile_latest script_version
+    local profile_cache profile_latest script_version profile_choice newest
     profile_cache="${config_dir}/plugins/cache/omc/oh-my-claudecode"
     profile_latest=$(list_cache_versions "$profile_cache" | while IFS= read -r version; do
-      is_valid_plugin_root "${profile_cache}/${version}" && [ "$(read_package_version "${profile_cache}/${version}")" = "$version" ] && printf '%s\n' "$version"
+      [ "$(read_package_version "${profile_cache}/${version}")" = "$version" ] && printf '%s\n' "$version"
     done | select_latest_semver)
     script_version="$(read_package_version "$SCRIPT_PLUGIN_ROOT")"
-    if [ -n "$profile_latest" ] && [ "$script_version" != "$profile_latest" ]; then
+    if [ -n "$profile_latest" ]; then
       newest=$(printf '%s\n%s\n' "$script_version" "$profile_latest" | select_latest_semver)
-      if [ "$newest" = "$profile_latest" ]; then
-        printf '%s\n' "${profile_cache}/${profile_latest}"
-        return 0
+      if [ -n "$script_version" ] && [ "$newest" = "$script_version" ] && [ "$script_version" != "$profile_latest" ]; then
+        profile_choice="$SCRIPT_PLUGIN_ROOT"
+      else
+        profile_choice="${profile_cache}/${profile_latest}"
       fi
+      if ! is_valid_plugin_root "$profile_choice"; then
+        echo "ERROR: Rootless doctor repair version lacks the required coordinator surface: ${profile_choice}; refusing setup." >&2
+        return 1
+      fi
+      printf '%s\n' "$profile_choice"
+      return 0
     fi
   fi
 
