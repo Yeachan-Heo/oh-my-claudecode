@@ -146,4 +146,29 @@ describe('fetchAgentCard checks the signature of the card it uses', () => {
       fetchAgentCard(entry({ agentCardUrl: `http://127.0.0.1:${address.port}/card.json` }), trusted()),
     ).rejects.toThrow('No valid signature');
   });
+
+  it('does not follow a redirect of an authenticated card request, so the key is not sent to the target', async () => {
+    let movedRequests = 0;
+    server = createServer((req, res) => {
+      if (req.url === '/moved.json') {
+        movedRequests += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(card('es-streaming-true')));
+        return;
+      }
+      if (req.headers['x-api-key'] !== 'KEY') {
+        res.writeHead(401);
+        res.end();
+        return;
+      }
+      res.writeHead(302, { location: '/moved.json' });
+      res.end();
+    });
+    await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('no port');
+    const agent = entry({ agentCardUrl: `http://127.0.0.1:${address.port}/card.json`, auth: { type: 'apiKey', key: 'KEY' } });
+    await expect(fetchAgentCard(agent, {})).rejects.toThrow('HTTP 302');
+    expect(movedRequests).toBe(0);
+  });
 });
