@@ -33,4 +33,18 @@ describe('matchesOmcCliSubcommand with a redirection', () => {
   it('refuses a chained command', () => {
     expect(matchesOmcCliSubcommand('omc cancel && echo hi', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(false);
   });
+
+  it('lets a quoted > or < through as the text of an argument', () => {
+    expect(matchesOmcCliSubcommand('omc ultragoal checkpoint --evidence "tests: 12 -> 0 failures"', ULTRAGOAL_CLI_SUBCOMMAND_PATTERN)).toBe(true);
+    expect(matchesOmcCliSubcommand("omc ultragoal status --note 'build > 0 errors'", ULTRAGOAL_CLI_SUBCOMMAND_PATTERN)).toBe(true);
+    expect(matchesOmcCliSubcommand('omc cancel --reason "a < b"', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(true);
+  });
+
+  it('refuses a redirection outside the quotes, also next to a quoted one', () => {
+    expect(matchesOmcCliSubcommand('omc cancel --reason "a > b" > /tmp/out', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(false);
+    expect(matchesOmcCliSubcommand('omc cancel 2>/dev/null', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(false);
+    expect(matchesOmcCliSubcommand('omc cancel \\" > /tmp/out "a"', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(false);
+    expect(matchesOmcCliSubcommand(`omc cancel $'\\'' > /tmp/out 'x'`, CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(false);
+    expect(matchesOmcCliSubcommand('omc cancel "unterminated > /tmp/out', CANCEL_CLI_SUBCOMMAND_PATTERN)).toBe(false);
+  });
 });
