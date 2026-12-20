@@ -46,7 +46,10 @@ const viewInput = z.object({
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-const fail = (text: string): ToolResult => ({ content: [{ type: 'text', text }], isError: true });
+const fail = (text: string): ToolResult => ({
+  content: [{ type: 'text', text: capToolText(text, RESULT_MAX_BYTES) }],
+  isError: true,
+});
 
 function ghEnv(credential: ViewCredential | undefined, machine: boolean): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };

@@ -46,6 +46,13 @@ function terminateTree(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+const activeChildren = new Set<ChildProcess>();
+
+/** Kill every active gh process group, for the MCP server's shutdown path. */
+export function terminateActiveGhProcesses(): void {
+  for (const child of activeChildren) terminateTree(child, 'SIGKILL');
+}
+
 export function runGhProcess(args: string[], options: GhProcessOptions): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn('gh', args, {
@@ -61,8 +68,10 @@ export function runGhProcess(args: string[], options: GhProcessOptions): Promise
     let settled = false;
     let stopped: 'timeout' | 'output-limit' | undefined;
     const graceMs = options.killGraceMs ?? 200;
+    activeChildren.add(child);
 
     const cleanup = (): void => {
+      activeChildren.delete(child);
       clearTimeout(timer);
       child.stdout?.destroy();
       child.stderr?.destroy();
@@ -92,26 +101,26 @@ export function runGhProcess(args: string[], options: GhProcessOptions): Promise
             ? `gh ${label} timed out after ${options.timeoutMs} ms`
             : `gh ${label} output exceeded ${options.maxBufferBytes} bytes`,
         );
-        (error as Error & { stderr?: string }).stderr = stderr;
         fail(error);
       }, graceMs);
     };
     const timer = setTimeout(() => stop('timeout'), options.timeoutMs);
-    const append = (chunk: Buffer, toStderr: boolean): void => {
+    const append = (chunk: string, toStderr: boolean): void => {
       if (stopped !== undefined) return;
-      const text = chunk.toString('utf8');
-      const size = Buffer.byteLength(text);
+      const size = Buffer.byteLength(chunk);
       if (bytes + size > options.maxBufferBytes) {
         stop('output-limit');
         return;
       }
       bytes += size;
-      if (toStderr) stderr += text;
-      else stdout += text;
+      if (toStderr) stderr += chunk;
+      else stdout += chunk;
     };
 
-    child.stdout?.on('data', (chunk: Buffer) => append(chunk, false));
-    child.stderr?.on('data', (chunk: Buffer) => append(chunk, true));
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => append(chunk, false));
+    child.stderr?.on('data', (chunk: string) => append(chunk, true));
     child.on('error', (error) => {
       if (stopped === undefined) fail(error);
     });

@@ -71,6 +71,7 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
       'AppData',
       'APPDATA',
       'FAKE_GH_FAIL',
+      'FAKE_GH_STDERR_BYTES',
       'FAKE_GH_BODY_BYTES',
       'FAKE_GH_TOKEN',
       'FAKE_GH_GHE_TOKEN',
@@ -181,6 +182,31 @@ describe.skipIf(IS_WINDOWS)('github_view host and JSON handling', () => {
     expect(firstLine(disabled)).toBe('Cache disabled; fetched live');
     expect(textOf(disabled)).toContain('ghForceTty=');
     expect(textOf(disabled)).not.toContain('ghForceTty=80');
+  });
+
+  it('rejects stdout and stderr overflows without publishing cache', async () => {
+    process.env.FAKE_GH_BODY_BYTES = String(33 * 1024 * 1024);
+    const stdoutOverflow = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    expect(stdoutOverflow.isError).toBe(true);
+    expect(textOf(stdoutOverflow)).toMatch(/output exceeded/);
+    expect(cachedFiles()).toEqual([]);
+
+    delete process.env.FAKE_GH_BODY_BYTES;
+    process.env.FAKE_GH_FAIL = '1';
+    process.env.FAKE_GH_STDERR_BYTES = String(33 * 1024 * 1024);
+    const stderrOverflow = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    expect(stderrOverflow.isError).toBe(true);
+    expect(textOf(stderrOverflow)).toMatch(/output exceeded/);
+    expect(cachedFiles()).toEqual([]);
+  }, 20_000);
+
+  it('caps large failed gh diagnostics to the result budget', async () => {
+    process.env.FAKE_GH_FAIL = '1';
+    process.env.FAKE_GH_STDERR_BYTES = '100000';
+    const result = await tool.handler({ kind: 'issue', number: 1, repo: 'a/b' });
+    expect(result.isError).toBe(true);
+    expect(Buffer.byteLength(textOf(result))).toBeLessThanOrEqual(40 * 1024);
+    expect(textOf(result)).toContain('bytes cut');
   });
 
   it('rejects malformed and invalid repository JSON with a diagnostic and no cache publication', async () => {

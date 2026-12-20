@@ -33,6 +33,7 @@ export const TOUCHED_ENV = [
   'APPDATA',
   'FAKE_GH_LOG',
   'FAKE_GH_FAIL',
+  'FAKE_GH_STDERR_BYTES',
   'FAKE_GH_BODY_BYTES',
   'FAKE_GH_TOKEN',
   'FAKE_GH_GHE_TOKEN',
@@ -66,7 +67,24 @@ const paint = (text) => {
     : text;
 };
 fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\\n');
-const fail = (text) => { process.stderr.write(text + '\\n'); process.exit(1); };
+const fail = (text) => {
+  const extra = Number(process.env.FAKE_GH_STDERR_BYTES || 0);
+  process.stderr.write(text + '\\n');
+  if (extra <= 0) process.exit(1);
+  let remaining = extra;
+  const pump = () => {
+    while (remaining > 0) {
+      const piece = 'e'.repeat(Math.min(65536, remaining));
+      remaining -= piece.length;
+      if (!process.stderr.write(piece)) {
+        process.stderr.once('drain', pump);
+        return;
+      }
+    }
+    process.exit(1);
+  };
+  pump();
+};
 if (process.env.FAKE_GH_FAIL === '1' && args[0] !== 'repo') fail('gh: simulated failure');
 const mode = args[0] + (args[1] ? ' ' + args[1] : '');
 if (process.env.FAKE_GH_HANG === mode) {

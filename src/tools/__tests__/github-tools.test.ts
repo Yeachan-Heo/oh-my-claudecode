@@ -74,6 +74,7 @@ describe.skipIf(IS_WINDOWS)('github_view', () => {
       'AppData',
       'APPDATA',
       'FAKE_GH_FAIL',
+      'FAKE_GH_STDERR_BYTES',
       'FAKE_GH_BODY_BYTES',
       'FAKE_GH_TOKEN',
       'FAKE_GH_GHE_TOKEN',
