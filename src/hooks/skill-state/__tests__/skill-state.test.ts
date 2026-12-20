@@ -1234,6 +1234,32 @@ describe('skill-state', () => {
       expect(resolveAuthoritativeWorkflowSkill(state)?.skill_name).toBe('autopilot');
     });
 
+    it('resolves a parent_skill that was persisted without normalization', () => {
+      // A ledger written before the write-side fix, or by another writer, can hold a raw parent_skill.
+      const slot = (name: string, startedAt: string, parent: string | null): ActiveSkillSlot => ({
+        skill_name: name,
+        started_at: startedAt,
+        parent_skill: parent,
+        session_id: 's1',
+        mode_state_path: `${name}-state.json`,
+        initialized_mode: name,
+        initialized_state_path: '',
+        initialized_session_state_path: '',
+      });
+      const withParent = (parent: string): SkillActiveStateV2 => ({
+        version: 2,
+        active_skills: {
+          autopilot: slot('autopilot', '2026-01-01T00:00:00.000Z', null),
+          ralph: slot('ralph', '2026-01-01T00:01:00.000Z', parent),
+        },
+      });
+
+      expect(resolveAuthoritativeWorkflowSkill(withParent('oh-my-claudecode:autopilot'))?.skill_name).toBe('autopilot');
+      expect(resolveAuthoritativeWorkflowSkill(withParent('Autopilot'))?.skill_name).toBe('autopilot');
+      // Object.prototype names are not live ancestors, so the newer ralph stays the root.
+      expect(resolveAuthoritativeWorkflowSkill(withParent('constructor'))?.skill_name).toBe('ralph');
+    });
+
     it('heals an unparsable root copy instead of failing the write', () => {
       const rootFile = join(tempDir, '.omc', 'state', 'skill-active-state.json');
       mkdirSync(join(tempDir, '.omc', 'state'), { recursive: true });

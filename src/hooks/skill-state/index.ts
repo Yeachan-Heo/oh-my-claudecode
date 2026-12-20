@@ -441,8 +441,7 @@ export function resolveAuthoritativeWorkflowSkill(
 
   const isLiveAncestor = (name: string | null | undefined): boolean => {
     if (!name) return false;
-    const key = name.toLowerCase().replace(/^oh-my-claudecode:/, '');
-    const parent = Object.hasOwn(state.active_skills, key) ? state.active_skills[key] : undefined;
+    const parent = state.active_skills[name];
     return !!parent && !parent.completed_at;
   };
 
