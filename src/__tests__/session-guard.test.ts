@@ -203,6 +203,75 @@ describe('session guard: careful mode for Bash', () => {
     expect(decisionOf(callTool('Bash', { command: 'if [ -d x ]; then rm -rf x; fi' }))).toBe('ask');
   });
 
+  // The shell decodes a $'...' text before it runs the command, so the guard judges the decoded text, not the escapes.
+  it.each([
+    "rm $'\\x2drf' dir",
+    "git $'\\x70ush' --force origin main",
+    "git push $'\\x2df' origin main",
+    "bash -c $'\\x72m -rf dir'",
+  ])('asks before an ANSI-C argument that decodes to a destructive command: %j', (command) => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+  });
+
+  it.each([
+    "rm $'\\x2dv' dir",
+    "git $'\\x73tatus' --short",
+    "git commit -m $'first\\nsecond'",
+    "echo $'\\x2drf'",
+  ])('gives no decision for an ANSI-C argument that is harmless: %j', (command) => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
+  });
+
+  it.each([
+    "rm $'\\u002drf' dir",
+    "git push $'\\u002df' origin main",
+  ])('asks before an ANSI-C argument it cannot decode where it could be a flag: %j', (command) => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+  });
+
+  it.each([
+    'env -iu PATH rm -rf dir',
+    'sudo -nu root rm -rf dir',
+    'sudo --us root rm -rf dir',
+    'timeout --s TERM 1 rm -rf dir',
+    'nice --a 10 rm -rf dir',
+  ])('asks before the command a wrapper option cluster or long prefix hides: %j', (command) => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+  });
+
+  it.each(['env -iu PATH echo hi', 'timeout --s TERM 1 echo hi', 'nice --a 10 echo hi'])(
+    'gives no decision for a harmless command behind a wrapper option: %j',
+    (command) => {
+      setState(SESSION, { careful: true, freeze: null });
+      expect(decisionOf(callTool('Bash', { command }))).toBe('allow');
+    },
+  );
+
+  it.each([
+    "env -S 'rm -rf dir'",
+    "env --split-string 'rm -rf dir'",
+    "env --split-string='rm -rf dir'",
+    "env -S'rm -rf dir'",
+  ])('asks before the shell text that env -S runs: %j', (command) => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command }))).toBe('ask');
+  });
+
+  it('gives no decision for a harmless env -S text', () => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command: "env -S 'echo hi'" }))).toBe('allow');
+  });
+
+  it('skips the value of git --config-env, so push stays the subcommand', () => {
+    setState(SESSION, { careful: true, freeze: null });
+    expect(decisionOf(callTool('Bash', { command: 'git --config-env user.email=PATH push --force' }))).toBe('ask');
+    expect(decisionOf(callTool('Bash', { command: 'git --config-env user.email=PATH status' }))).toBe('allow');
+  });
+
   it('lets a deny of another guard win over the careful ask', () => {
     setState(SESSION, { careful: true, freeze: null });
     const result = callTool('Bash', { command: 'rm -rf x' }, { agentType: 'oh-my-claudecode:explore', env: { OMC_ROLE_BASH_GUARD: 'deny' } });
@@ -303,6 +372,37 @@ describe('session guard CLI', () => {
     expect(readGuardState(guardStateDir, CLI_SESSION)).toEqual(before);
   });
 
+  describe('a directory path with a space', () => {
+    beforeAll(() => {
+      mkdirSync(join(projectDir, 'My'), { recursive: true });
+      mkdirSync(join(projectDir, 'My Projects'), { recursive: true });
+    });
+
+    it.each([['guard'], ['freeze']])('%s exits 2 and writes no state when the path is split into two arguments', (command) => {
+      rmSync(join(guardStateDir, 'guard', `${CLI_SESSION}.json`), { force: true });
+      const result = runCli([command, 'My', 'Projects']);
+      expect(result.status).toBe(2);
+      expect(readGuardState(guardStateDir, CLI_SESSION)).toBeNull();
+    });
+
+    it('freezes the whole path when it is one argument, and the hook judges that directory', () => {
+      rmSync(join(guardStateDir, 'guard', `${CLI_SESSION}.json`), { force: true });
+      const result = runCli(['guard', 'My Projects']);
+      expect(result.status, result.stderr).toBe(0);
+      expect(readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ careful: true, freeze: join(projectDir, 'My Projects') });
+      expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'My Projects', 'x') }, { sessionId: CLI_SESSION }))).toBe('allow');
+      expect(decisionOf(callTool('Write', { file_path: join(projectDir, 'My', 'x') }, { sessionId: CLI_SESSION }))).toBe('deny');
+    });
+
+    it('takes a bare path with a space as one argument and exits 2 for the split bare form', () => {
+      rmSync(join(guardStateDir, 'guard', `${CLI_SESSION}.json`), { force: true });
+      expect(runCli(['My', 'Projects']).status).toBe(2);
+      expect(readGuardState(guardStateDir, CLI_SESSION)).toBeNull();
+      expect(runCli(['My Projects']).status).toBe(0);
+      expect(readGuardState(guardStateDir, CLI_SESSION)).toMatchObject({ freeze: join(projectDir, 'My Projects') });
+    });
+  });
+
   it('exits 2 and writes no state without CLAUDE_CODE_SESSION_ID', () => {
     const result = runCli(['guard', 'src'], null);
     expect(result.status).toBe(2);
@@ -363,6 +463,10 @@ describe('guard skill resolves the CLI', () => {
     const resolved = resolveCli({ PATH: `${stubBin}:/usr/bin:/bin`, CLAUDE_PLUGIN_ROOT: '', OMC_PLUGIN_ROOT: '' });
 
     expect(resolved).toBe(join(root, 'oh-my-claude-sisyphus', 'scripts', 'session-guard-cli.mjs'));
+  });
+
+  it('tells the model to pass the directory as one shell word', () => {
+    expect(readFileSync(SKILL_PATH, 'utf8')).toMatch(/Quote the directory as one shell word/);
   });
 
   it('uses CLAUDE_PLUGIN_ROOT when it is set', () => {
