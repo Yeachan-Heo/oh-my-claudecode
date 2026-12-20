@@ -461,6 +461,20 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     for (const code of ['EACCES', 'EIO']) expect(() => guard.canonicalPath('/a/b', { lstat: failing(code) }), code).toThrow(code);
     for (const code of ['ENOENT', 'ENOTDIR']) expect(guard.canonicalPath('/a/b', { lstat: failing(code) }), code).toBe('/a/b');
   });
+  it('(22e-sed-operands) a sed -i expression is not resolved as a filesystem path, while a protected target or -f script file is still refused', () => {
+    const dir = join(tmp.dir, 'sed-operands');
+    const home = join(tmp.dir, 'home-sed');
+    const target = join(dir, 'target.txt');
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(join(home, '.claude'), { recursive: true });
+    writeFileSync(target, 'x');
+    const longScript = `s,a,${'b'.repeat(300)},`;
+    const sp = (command) => run({ tool_name: 'Bash', tool_input: { command } }, { ...ENV, HOME: home });
+    const allowed = [`sed -i -e '${longScript}' ${target}`, `sed -i '${longScript}' ${target}`, `sed -i --expression='${longScript}' ${target}`];
+    expect(allowed.filter((c) => sp(c).stdout !== ''), 'a long substitution expression is data, not a path').toEqual([]);
+    expect(deniedRun(sp(`sed -i -e 's/a/b/' ${join(home, '.claude', 'settings.json')}`)), 'a protected write target is still refused').toBe(true);
+    expect(deniedRun(sp(`sed -i -f ${join(home, '.claude', 'settings.json')} ${target}`)), 'a protected -f script file is still refused').toBe(true);
+  });
   it('(22f) guard: a protected key directory without a slash and credential globs refused; a write to a .git component through Bash refused (command and redirect), reading .gitignore passes; kill/pkill/killall aimed at the proxy and `provider-proxy stop` refused, kill 12345 passes; git commit -m with a blocked name in the body passes, cat of a binary path passes', () => {
     // relative key directory and globs
     expect(denied(respond('cd /home/user && cat .acme-keys/api.key')), 'relative key directory after cd').toBe(true);

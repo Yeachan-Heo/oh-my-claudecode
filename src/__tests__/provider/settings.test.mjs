@@ -11,6 +11,7 @@ import { makeTmp, writeProfile, PLACEHOLDER_KEY } from './_helpers.mjs';
 const require = createRequire(import.meta.url);
 const settings = require('../../../scripts/provider/lib/settings.cjs');
 const { loadProfile } = require('../../../scripts/provider/lib/profile.cjs');
+const guard = require('../../../scripts/provider/provider-bash-guard.cjs');
 
 const DAY_MS = 86400_000;
 
@@ -173,18 +174,47 @@ describe.skipIf(process.platform === 'win32')('provider settings', () => {
     expect('apiKeyHelper' in withKey).toBe(false);
   });
 
-  it('addProvider pins the canonical task root of the session when the task directory is configured', () => {
+  it('addProvider pins the canonical task root of the session from the effective file-root override', () => {
     const dir = join(tmp.dir, 'add-provider-pin');
     const real = join(dir, 'real-wt');
     const alias = join(dir, 'alias-wt');
+    const override = join(dir, 'real-override');
+    const overrideAlias = join(dir, 'alias-override');
     mkdirSync(real, { recursive: true });
+    mkdirSync(override, { recursive: true });
     symlinkSync(real, alias);
+    symlinkSync(override, overrideAlias);
+    writeFileSync(join(real, 'other.txt'), 'x');
+    writeFileSync(join(override, 'inside.txt'), 'x');
     const target = join(dir, 'worker-target');
     writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
     const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
     const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_TEAM_WORKTREE_PATH: alias };
-    const out = settings.addProvider({}, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
-    expect(out.env.OMC_PROVIDER_FILE_ROOT_REAL).toBe(realpathSync(real));
+    const out = settings.addProvider({ env: { OMC_PROVIDER_FILE_ROOT: overrideAlias } }, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect(out.env.OMC_PROVIDER_FILE_ROOT).toBe(overrideAlias);
+    expect(out.env.OMC_PROVIDER_FILE_ROOT_REAL).toBe(realpathSync(override));
+    const effective = { ...env, ...out.env };
+    const readOutside = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(real, 'other.txt') } }, effective);
+    expect(readOutside?.hookSpecificOutput?.permissionDecision, 'the broader parent root does not allow a file outside the settings override').toBe('deny');
+    expect(readOutside.hookSpecificOutput.permissionDecisionReason).toMatch(/path outside the task directory/);
+    expect(guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: join(override, 'inside.txt') } }, effective), 'a file inside the pinned override passes').toBe(null);
+  });
+  it('addProvider omits the pin when the task directory cannot be resolved and the guard still denies an outside path', () => {
+    const dir = join(tmp.dir, 'add-provider-unresolved');
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, 'worker-target');
+    writeFileSync(target, '#!/bin/sh\n', { mode: 0o755 });
+    const outside = join(dir, 'outside.txt');
+    writeFileSync(outside, 'x');
+    const { profile } = loadProfile(writeProfile(join(dir, 'profile'), { shimNames: [] }).env);
+    const missingRoot = join(dir, 'missing-wt');
+    const env = { PATH: '/fixture/bin', HOME: tmp.home, OMC_PROVIDER_SHIM_DIR: join(dir, 'shims'), OMC_TEAM_WORKTREE_PATH: missingRoot };
+    const out = settings.addProvider({ env: { OMC_PROVIDER_FILE_ROOT_REAL: '/stale/pin' } }, { profile, env, file: join(dir, 'copy.json'), target, guardPath: join(dir, 'guard'), executor: true });
+    expect('OMC_PROVIDER_FILE_ROOT_REAL' in out.env, 'a stale pin is removed when the root cannot be resolved').toBe(false);
+    const effective = { ...env, ...out.env };
+    const r = guard.guardResponse({ tool_name: 'Read', tool_input: { file_path: outside } }, effective);
+    expect(r?.hookSpecificOutput?.permissionDecision, 'the guard keeps the configured root as the boundary').toBe('deny');
+    expect(r?.hookSpecificOutput?.permissionDecisionReason).toMatch(/path outside the task directory/);
   });
   it('(13) jevWithoutCompaction: compaction:active becomes off; bare compaction becomes off; a missing entry is appended; off and empty stay; the rest keeps its order', () => {
     const cases = [

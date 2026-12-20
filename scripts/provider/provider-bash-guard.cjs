@@ -691,6 +691,36 @@ function inExtraPaths(path, config, home = homedir()) {
     return forms.some((p) => dirs.some((d) => p === d || p.startsWith(`${d}/`)));
   } catch { return true; } // an unparsable path or a link that cannot be followed: denial (fail-closed)
 }
+// The path operands of sed: the -f script file and the target files; the -e expression and the script text (the first non-option when no -e/-f
+// is given) are not filesystem paths, so a long substitution script is not passed to the fail-closed path resolver.
+function sedPathOperands(args) {
+  const operands = [];
+  let hasScript = false;
+  let afterOptions = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!afterOptions && arg === '--') { afterOptions = true; continue; }
+    if (!afterOptions && arg.startsWith('--')) {
+      if (arg === '--expression') { hasScript = true; i++; continue; }
+      if (arg.startsWith('--expression=')) { hasScript = true; continue; }
+      if (arg === '--file') { hasScript = true; if (i + 1 < args.length) operands.push(args[++i]); continue; }
+      if (arg.startsWith('--file=')) { hasScript = true; operands.push(arg.slice('--file='.length)); continue; }
+      continue;
+    }
+    if (!afterOptions && arg.startsWith('-') && arg.length > 1) {
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j];
+        if (ch === 'e') { hasScript = true; if (j + 1 === arg.length && i + 1 < args.length) i++; break; }
+        if (ch === 'f') { hasScript = true; if (j + 1 < arg.length) operands.push(arg.slice(j + 1)); else if (i + 1 < args.length) operands.push(args[++i]); break; }
+        if (ch === 'i') break; // an optional suffix attached to -i is not an option
+      }
+      continue;
+    }
+    if (!hasScript) { hasScript = true; continue; } // the script text when no -e/-f was given
+    operands.push(arg);
+  }
+  return operands;
+}
 // A Bash command that writes to the supervision or to a .git component: a write command (or sed -i) with a protected path among the arguments, or a redirect (>, >>) with a protected target.
 // A heuristic like the parser above: interpreters (python -c, node -e), scripts and variables are not seen.
 function bashWritesSupervision(command, config = guardConfig()) {
@@ -701,9 +731,11 @@ function bashWritesSupervision(command, config = guardConfig()) {
     const t = segment.trim().split(/\s+/).filter(Boolean);
     if (!t.length) continue;
     const name = base(t[0]);
-    const writes = WRITE_COMMANDS.has(name) || (name === 'sed' && t.some((x) => /^-{1,2}i/.test(x)));
-    if (writes && t.slice(1).some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
-    if (writes && t.slice(1).some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
+    const args = t.slice(1);
+    const writes = WRITE_COMMANDS.has(name) || (name === 'sed' && args.some((x) => /^-{1,2}i/.test(x)));
+    const pathArgs = name === 'sed' ? sedPathOperands(args) : args;
+    if (writes && pathArgs.some((x) => isProtected(x))) return `write to the supervision configuration (command ${name})`;
+    if (writes && pathArgs.some((x) => writesGit(x))) return `write to a .git component of the repository (command ${name}); a hook written by the worker would run at the lead's next commit`;
     for (let i = 0; i < t.length; i++) {
       const m = t[i].match(/^(\d*)(>>|>)(.*)$/);
       if (m) {
