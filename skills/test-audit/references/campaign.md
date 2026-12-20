@@ -32,7 +32,7 @@ Done when every lane plan is applied and each lane's keepers pass.
 
 Assign one independent reviewer per boundary group. Compare deletions with keepers for lost contracts, unreachable paths, and assertions that cannot fail.
 
-For each restored contract that SKILL.md's mutation rule covers, make one deliberate **mutation** of the production owner and confirm the keeper goes red, using the backup, restore and digest steps in SKILL.md. Reviewers share one working tree, so each takes the `.omc/test-audit/mutation.lock` in SKILL.md before its backup and holds it until its restore digest passes; no two mutations overlap. Then restore the source byte for byte and check its sha256 digest against the digest recorded before the mutation.
+For each restored contract that SKILL.md's mutation rule covers, make one deliberate **mutation** of the production owner and confirm the keeper goes red, using the backup, restore and digest steps in [the mutation procedure](mutation.md). Reviewers share one working tree, so each takes the `.omc/test-audit/mutation.lock` in [the mutation procedure](mutation.md) before its backup and holds it until its restore digest passes; no two mutations overlap. Then restore the source byte for byte and check its sha256 digest against the digest recorded before the mutation.
 
 Done when every reported gap is restored or rejected with source evidence, and every restored contract has a caught mutation.
 

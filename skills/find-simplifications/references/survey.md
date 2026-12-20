@@ -69,6 +69,12 @@ rm -rf "$root/.omc/audit/survey" && git -C "$root" worktree prune
 
 Do not create a branch, edit code, or open a PR. Landing needs an approval and `references/land.md`.
 
+## Stop-loss
+
+An empty run is a successful run. Say which slice was searched and that it was clean. Open nothing, and leave `git status --short` clean.
+
+Switch the sweep off when two of the first three PRs close unmerged on the finding's merits, or when three runs in a row file nothing landable. The easy surface is gone; what remains is a design decision, not a sweep.
+
 ## Worked examples
 
 A clean kill: a component whose only consumers are its own test and snapshot, first added more than 90 days ago. File it as landable.

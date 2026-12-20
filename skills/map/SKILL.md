@@ -59,7 +59,7 @@ Read the selected recipe before following it. Report its named unavailable-host 
 | The codebase is getting harder to change | `architecture-survey`; run `/oh-my-claudecode:architecture-survey` manually |
 | Runnable behavior needs hostile end-to-end QA before it ships | `adversarial-qa`; run `/oh-my-claudecode:adversarial-qa` manually |
 | The repo has accumulated debt and needs a ranked, cited audit | `tech-debt-audit`; run `/oh-my-claudecode:tech-debt-audit` manually |
-| Code or exports nothing consumes is piling up | `find-simplifications` (maintainer-only: it targets this repository's `dev` branch); run `/oh-my-claudecode:find-simplifications` manually |
+| Code or exports nothing consumes is piling up | `find-simplifications` (maintainer-only: it targets this repository's dev branch); run `/oh-my-claudecode:find-simplifications` manually |
 | The repo needs a sweep for defects provable from its own code | `repo-hygiene`; the CI example workflow runs `/oh-my-claudecode:repo-hygiene` (no local mode) |
 | A reference agent's behavior must be reproduced or compared | `agent-reproduce-feature` (capture), then `agent-reproduce-align` (parity); run `/oh-my-claudecode:agent-reproduce-feature` and `/oh-my-claudecode:agent-reproduce-align` manually |
 | AI-generated slop needs cleanup | `ai-slop-cleaner` |
