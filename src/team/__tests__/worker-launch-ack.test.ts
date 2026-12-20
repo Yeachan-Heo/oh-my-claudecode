@@ -2725,6 +2725,24 @@ describe('worker launch acknowledgement', () => {
       .toThrow('worker_launch_provider_env_value_invalid');
     expect(() => buildProviderEnvironment(undefined, { PATH: '/usr/bin:/bin', FOO: 'a\u0000b' }, 'linux', ['FOO']))
       .toThrow('worker_launch_env_passthrough_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, {
+      PATH: 'C:\\Windows\\System32\u0000_OMC_PROVIDER_LINE=calc.exe & rem ', SystemRoot: 'C:\\Windows',
+    }, 'win32')).toThrow('worker_launch_env_baseline_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, { PATH: '/usr/bin:/bin', HOME: '/home/a\u0000b' }, 'linux'))
+      .toThrow('worker_launch_env_baseline_value_invalid');
+    expect(() => buildProviderEnvironment(undefined, {
+      PATH: 'C:\\Windows\\System32', SystemRoot: 'C:\\Windows\u0000x',
+    }, 'win32')).toThrow('worker_launch_env_baseline_value_invalid');
+  });
+
+  it('refuses a stored launch spec whose provider environment carries a NUL byte', async () => {
+    const launchAttempt = await attempt();
+    const materialized = await materializeWorkerLaunchTransport({ attempt: launchAttempt, providerArgv: ['codex'], cwd });
+    const descriptor = JSON.parse(await readFile(materialized.bootstrapDescriptorPath, 'utf8')) as Record<string, unknown>;
+    descriptor.provider_env = { PROVIDER_TOKEN: 'x\u0000_OMC_PROVIDER_LINE=calc.exe & rem ' };
+    await writeFile(materialized.bootstrapDescriptorPath, JSON.stringify(descriptor), 'utf8');
+    await expect(readAndConsumeWorkerLaunchDescriptor(materialized.bootstrapDescriptorPath))
+      .rejects.toThrow('worker_launch_descriptor_invalid');
   });
 
   it('keeps one win32 environment entry per case-insensitive key when passthrough or provider values overlap', () => {
