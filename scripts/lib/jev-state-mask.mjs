@@ -380,10 +380,21 @@ function lexShell(text) {
   const marks = [];
   let tooDeep = -1;
   let rawDepth = 0;
+  let flatDepth = 0;
   const skipContinuations = (at, limit = n) => {
     let p = at;
     while (p < limit && text[p] === '\\' && (text[p + 1] === '\n' || text[p + 1] === '\r')) {
       p += text[p + 1] === '\r' && text[p + 2] === '\n' ? 3 : 2;
+    }
+    return p;
+  };
+  const previousLogicalIndex = (at, idx) => {
+    let p = idx - 1;
+    while (p >= at) {
+      if (text[p] === '\n' && p - 2 >= at && text[p - 1] === '\r' && text[p - 2] === '\\') { p -= 3; continue; }
+      if (text[p] === '\n' && p - 1 >= at && text[p - 1] === '\\') { p -= 2; continue; }
+      if (text[p] === '\r' && p - 1 >= at && text[p - 1] === '\\') { p -= 2; continue; }
+      break;
     }
     return p;
   };
@@ -660,6 +671,7 @@ function lexShell(text) {
       break;
     }
     if (p < at) return true;
+    if (wordJoinAt[p + 1]) return false;
     if (!/[\s;&|()<>]/.test(text[p])) return false;
     let backslashes = 0;
     for (let q = p - 1; q >= at && text[q] === '\\'; q--) backslashes++;
@@ -851,6 +863,10 @@ function lexShell(text) {
         continue;
       }
       if (ch === '`') { k = skipRawBacktick(k, end, true); continue; }
+      if (ch === '#' && isLogicalWordBoundary(start, k)) {
+        while (k < end && text[k] !== '\n' && text[k] !== '\r') k++;
+        continue;
+      }
       if (ch === '<' || ch === '>') {
         const p = skipContinuations(k + 1, end);
         if (p < end && text[p] === '(') {
@@ -997,8 +1013,11 @@ function lexShell(text) {
   const wordWithContinuationsEnd = (at, limit = n) => {
     let k = at;
     while (k < limit) {
-      if (text[k] === '\\' && (text[k + 1] === '\n' || text[k + 1] === '\r')) {
-        k += text[k + 1] === '\r' && text[k + 2] === '\n' ? 3 : 2;
+      if (text[k] === '\\') {
+        if (text[k + 1] === '\n') { k += 2; continue; }
+        if (text[k + 1] === '\r') { k += text[k + 2] === '\n' ? 3 : 2; continue; }
+        if (k + 1 >= limit) return limit;
+        k += 2;
         continue;
       }
       if (/[\s;&|()<>]/.test(text[k])) break;
@@ -1393,7 +1412,8 @@ function lexShell(text) {
         continue;
       }
     }
-    if (c === '[' && i > 0 && /[A-Za-z0-9_\]}]/.test(text[i - 1])) {
+    const subscriptPrev = c === '[' ? previousLogicalIndex(0, i) : -1;
+    if (c === '[' && subscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[subscriptPrev])) {
       const after = skipRawSubscript(i + 1, n, false);
       if (after < n && (text[after] === '=' || (text[after] === '+' && text[after + 1] === '='))) {
         state.atWordStart = false;
@@ -1432,17 +1452,21 @@ function lexShell(text) {
     }
     if (c === '$') {
       dollar = i;
-      if (text[i + 1] === '(' && text[i + 2] === '(') {
+      const p = skipContinuations(i + 1, n);
+      if (p < n && text[p] === '(') {
+        const q = skipContinuations(p + 1, n);
+        if (q < n && text[q] === '(') {
+          consumeWord(state);
+          i = skipRawArithmetic(q + 1);
+          wordJoinAt[i] = 1;
+        } else {
+          open(SUB, p);
+          pushShellState(true);
+          i = p + 1;
+        }
+      } else if (p < n && text[p] === '{') {
         consumeWord(state);
-        i = skipRawArithmetic(i + 3);
-        wordJoinAt[i] = 1;
-      } else if (text[i + 1] === '(') {
-        open(SUB, i + 1);
-        pushShellState(true);
-        i += 2;
-      } else if (text[i + 1] === '{') {
-        consumeWord(state);
-        i = skipRawParameter(i + 2);
+        i = skipRawParameter(p + 1);
       } else {
         consumeWord(state);
         i++;
@@ -1499,21 +1523,25 @@ function lexShell(text) {
       i++;
       continue;
     }
-    if (c === '(' && text[i - 1] === '=') {
+    const parenPrev = c === '(' ? previousLogicalIndex(0, i) : -1;
+    if (c === '(' && parenPrev >= 0 && text[parenPrev] === '=') {
       open(GROUP, i);
       pushShellState(false, i, true);
       state.atWordStart = false;
       i++;
       continue;
     }
-    if (c === '(' && text[i + 1] === '(') {
-      consumeWord(state);
-      state.atWordStart = false;
-      i = skipRawArithmetic(i + 2);
-      continue;
+    if (c === '(') {
+      const second = skipContinuations(i + 1, n);
+      if (second < n && text[second] === '(') {
+        consumeWord(state);
+        state.atWordStart = false;
+        i = skipRawArithmetic(second + 1);
+        continue;
+      }
     }
     if (c === '(') {
-      const dataGroup = state.arrayData || (i > 0 && /[?*+@!]/.test(text[i - 1]));
+      const dataGroup = state.arrayData || (parenPrev >= 0 && /[?*+@!]/.test(text[parenPrev]));
       open(GROUP, i);
       pushShellState(false, i, dataGroup);
       i++;
@@ -1577,15 +1605,21 @@ function lexShell(text) {
       i++;
       continue;
     }
-    if (c === '{' && state.commandStart && (i + 1 >= n || /[\s;&|(){}<>]/.test(text[i + 1]))) {
-      state.atWordStart = false;
-      i++;
-      continue;
+    if (c === '{' && state.commandStart) {
+      const p = skipContinuations(i + 1, n);
+      if (p >= n || /[\s;&|(){}<>]/.test(text[p])) {
+        state.atWordStart = false;
+        i++;
+        continue;
+      }
     }
-    if (c === '!' && state.commandStart && (i + 1 >= n || /[\s;&|()<>]/.test(text[i + 1]))) {
-      state.atWordStart = false;
-      i++;
-      continue;
+    if (c === '!' && state.commandStart) {
+      const p = skipContinuations(i + 1, n);
+      if (p >= n || /[\s;&|()<>]/.test(text[p])) {
+        state.atWordStart = false;
+        i++;
+        continue;
+      }
     }
     if (!state.arrayData && /[A-Za-z_]/.test(c) && isLogicalWordBoundary(0, i)) {
       const scanned = scanReservedToken(i);
@@ -1699,7 +1733,7 @@ function lexShell(text) {
     }
     return end;
   }
-  function flatCloseParen(open, end, escapedQuotes = false, serializedNewlines = false, cache = null) {
+  function flatCloseParenImpl(open, end, escapedQuotes = false, serializedNewlines = false, cache = null) {
     let depth = 1;
     let j = open + 1;
     const cases = [];
@@ -1746,7 +1780,7 @@ function lexShell(text) {
       currentHeredocs().length = 0;
       return k;
     };
-    const skipArithmetic = (start, nesting) => {
+    const skipArithmeticImpl = (start, nesting) => {
       let k = start;
       while (k < end && nesting > 0) {
         const b = text[k];
@@ -1797,7 +1831,7 @@ function lexShell(text) {
       }
       return k;
     };
-    const skipParameter = (at) => {
+    const skipParameterImpl = (at) => {
       let k = at;
       let braces = 1;
       while (k < end && braces > 0) {
@@ -1844,7 +1878,7 @@ function lexShell(text) {
       }
       return k;
     };
-    const skipDoubleQuote = (at) => {
+    const skipDoubleQuoteImpl = (at) => {
       let k = at;
       while (k < end) {
         const b = text[k];
@@ -1874,6 +1908,23 @@ function lexShell(text) {
       }
       return end;
     };
+    let localDepth = 0;
+    const withLocalDepth = (at, run) => {
+      if (tooDeep >= 0) return end;
+      if (localDepth >= LEX_MAX_DEPTH) {
+        tooDeep = at;
+        return end;
+      }
+      localDepth++;
+      try {
+        return run();
+      } finally {
+        localDepth--;
+      }
+    };
+    const skipArithmetic = (start, nesting) => withLocalDepth(start, () => skipArithmeticImpl(start, nesting));
+    const skipParameter = (at) => withLocalDepth(at, () => skipParameterImpl(at));
+    const skipDoubleQuote = (at) => withLocalDepth(at, () => skipDoubleQuoteImpl(at));
     if (open > 0 && text[open - 1] === '$' && text[open + 1] === '(') {
       // Arithmetic expansion `$((...))` is not a command substitution: skip its content without shell parsing.
       return Math.min(Math.max(open + 1, skipArithmetic(open + 2, 2) - 1), end);
@@ -1966,7 +2017,8 @@ function lexShell(text) {
           continue;
         }
       }
-      if (c === '[' && j > 0 && /[A-Za-z0-9_\]}]/.test(text[j - 1])) {
+      const flatSubscriptPrev = c === '[' ? previousLogicalIndex(open + 1, j) : -1;
+      if (c === '[' && flatSubscriptPrev >= 0 && /[A-Za-z0-9_\]}]/.test(text[flatSubscriptPrev])) {
         const after = skipRawSubscript(j + 1, end, false);
         if (after < end && (text[after] === '=' || (text[after] === '+' && text[after + 1] === '='))) {
           atWordStart = false;
@@ -2018,18 +2070,34 @@ function lexShell(text) {
         atWordStart = true;
         continue;
       }
-      if (c === '$' && text[j + 1] === '{') {
-        atWordStart = false;
-        commandStart = false;
-        j = Math.min(skipParameter(j + 2), end);
-        continue;
+      if (c === '$') {
+        const p = skipContinuations(j + 1, end);
+        if (p < end && text[p] === '{') {
+          atWordStart = false;
+          commandStart = false;
+          j = Math.min(skipParameter(p + 1), end);
+          continue;
+        }
+        if (p < end && text[p] === '(') {
+          const q = skipContinuations(p + 1, end);
+          if (q < end && text[q] === '(') {
+            atWordStart = false;
+            commandStart = false;
+            j = skipArithmetic(q + 1, 2);
+            wordJoinAt[j] = 1;
+            continue;
+          }
+        }
       }
-      if ((c === '$' && text[j + 1] === '(' && text[j + 2] === '(') || (c === '(' && text[j + 1] === '(')) {
-        atWordStart = false;
-        commandStart = false;
-        j = skipArithmetic(j + (c === '$' ? 3 : 2), 2);
-        wordJoinAt[j] = 1;
-        continue;
+      if (c === '(') {
+        const p = skipContinuations(j + 1, end);
+        if (p < end && text[p] === '(') {
+          atWordStart = false;
+          commandStart = false;
+          j = skipArithmetic(p + 1, 2);
+          wordJoinAt[j] = 1;
+          continue;
+        }
       }
       if (c === '<') {
         const hp = skipContinuations(j + 1, end);
@@ -2332,11 +2400,22 @@ function lexShell(text) {
         j += terminatorLength;
         continue;
       }
-      if (c === '{' && commandStart && (j + 1 >= end || /[\s;&|(){}<>]/.test(text[j + 1]))) {
-        // A standalone `{` opens a brace group: the next word is still in command position.
-        atWordStart = false;
-        j++;
-        continue;
+      if (c === '{' && commandStart) {
+        const p = skipContinuations(j + 1, end);
+        if (p >= end || /[\s;&|(){}<>]/.test(text[p])) {
+          // A standalone `{` opens a brace group: the next word is still in command position.
+          atWordStart = false;
+          j++;
+          continue;
+        }
+      }
+      if (c === '!' && commandStart) {
+        const p = skipContinuations(j + 1, end);
+        if (p >= end || /[\s;&|()<>]/.test(text[p])) {
+          atWordStart = false;
+          j++;
+          continue;
+        }
       }
       if (c === '<' || c === '>') {
         const p = skipContinuations(j + 1, end);
@@ -2360,45 +2439,51 @@ function lexShell(text) {
         j = next === '&' || next === '|' || (c === '<' && next === '>') || (c === '>' && next === '>') ? p + 1 : j + 1;
         continue;
       }
-      if (c === '!' && commandStart && (j + 1 >= end || /[\s;&|()<>]/.test(text[j + 1]))) {
-        atWordStart = false;
-        j++;
-        continue;
-      }
-      if (c === '(' || (c === '$' && text[j + 1] === '(')) {
-        const substitution = c === '$';
-        const arrayEntry = !substitution && text[j - 1] === '=';
-        const patternGroup = !substitution && !arrayEntry && cases.length > 0 && cases[cases.length - 1].state === 'pattern' && cases[cases.length - 1].depth === depth;
-        const extglobGroup = !substitution && !arrayEntry && j > 0 && /[?*+@!]/.test(text[j - 1]);
-        const dataGroup = patternGroup || extglobGroup;
-        parenStates.push({ commandStart, atWordStart, substitution, arrayEntry, dataGroup, openAt: substitution ? j + 1 : j, parentArrayData: inArrayData });
-        depth++;
-        // Only a command substitution opens its own heredoc parsing level; an ordinary `(` group consumes
-        // pending heredocs at a newline in the enclosing level.
-        if (substitution) pendingHeredocs.push([]);
-        if (substitution) {
-          commandStart = true;
-          inArrayData = false;
-        } else if (arrayEntry) {
-          commandStart = false;
-          inArrayData = true;
-        } else if (dataGroup) {
-          commandStart = false;
-          inArrayData = true;
-        } else if (inArrayData) {
-          commandStart = false;
-        } else {
-          commandStart = true;
+      if (c === '(' || c === '$') {
+        let substitution = false;
+        let openParen = -1;
+        if (c === '$') {
+          const p = skipContinuations(j + 1, end);
+          if (p < end && text[p] === '(') {
+            substitution = true;
+            openParen = p;
+          }
+        } else openParen = j;
+        if (openParen >= 0) {
+          const prevParen = previousLogicalIndex(open + 1, openParen);
+          const arrayEntry = !substitution && prevParen >= 0 && text[prevParen] === '=';
+          const patternGroup = !substitution && !arrayEntry && cases.length > 0 && cases[cases.length - 1].state === 'pattern' && cases[cases.length - 1].depth === depth;
+          const extglobGroup = !substitution && !arrayEntry && prevParen >= 0 && /[?*+@!]/.test(text[prevParen]);
+          const dataGroup = patternGroup || extglobGroup;
+          parenStates.push({ commandStart, atWordStart, substitution, arrayEntry, dataGroup, openAt: substitution ? openParen : j, parentArrayData: inArrayData });
+          depth++;
+          // Only a command substitution opens its own heredoc parsing level; an ordinary `(` group consumes
+          // pending heredocs at a newline in the enclosing level.
+          if (substitution) pendingHeredocs.push([]);
+          if (substitution) {
+            commandStart = true;
+            inArrayData = false;
+          } else if (arrayEntry) {
+            commandStart = false;
+            inArrayData = true;
+          } else if (dataGroup) {
+            commandStart = false;
+            inArrayData = true;
+          } else if (inArrayData) {
+            commandStart = false;
+          } else {
+            commandStart = true;
+          }
+          atWordStart = true;
+          j = (substitution ? openParen : j) + 1;
+          continue;
         }
-        atWordStart = true;
-        j += substitution ? 2 : 1;
-        continue;
       }
       if (c === ')') {
         depth--;
         const saved = parenStates.pop();
         if (cache && saved?.substitution && saved.openAt >= 0) cache[saved.openAt] = j + 1;
-        if (saved?.substitution) wordJoinAt[j + 1] = 1;
+        if (saved?.substitution || saved?.dataGroup) wordJoinAt[j + 1] = 1;
         inArrayData = saved ? Boolean(saved.parentArrayData) : false;
         if (saved?.substitution && pendingHeredocs.length > 1) pendingHeredocs.pop();
         if (depth === 0) return j;
@@ -2450,6 +2535,19 @@ function lexShell(text) {
       j++;
     }
     return end;
+  }
+  function flatCloseParen(open, end, escapedQuotes = false, serializedNewlines = false, cache = null) {
+    if (tooDeep >= 0) return end;
+    if (flatDepth >= LEX_MAX_DEPTH * 2) {
+      tooDeep = open;
+      return end;
+    }
+    flatDepth++;
+    try {
+      return flatCloseParenImpl(open, end, escapedQuotes, serializedNewlines, cache);
+    } finally {
+      flatDepth--;
+    }
   }
   function flatCloseBacktick(open, end, escaped) {
     let j = open + 1;

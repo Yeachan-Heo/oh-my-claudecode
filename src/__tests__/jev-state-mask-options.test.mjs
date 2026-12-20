@@ -1187,6 +1187,61 @@ describe('maskJevState: the decisions of the table, one by one', () => {
     ]) expect(asText(input)).not.toContain(SECRET);
   });
 
+  it('skips shell comments when recording skipped-body boundaries', () => {
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `echo \${x:-$(docker login --help >/dev/null # '${newline}command -p redis-cli -a ${SECRET})}`,
+      `bash -c 'echo \${x:-$(docker login --help >/dev/null # '${newline}command -p redis-cli -a ${SECRET})}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('recognizes continued arithmetic-command and subscript openers', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $( (${slash}${newline}(1 << 2${newline})); printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $( (${slash}${newline}(1 << 2${newline})); printf https://example.com/) -U user:${SECRET}'`,
+      `curl $(a${slash}${newline}[1<<2]=4${newline}printf https://example.com/) -U user:${SECRET}`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('recognizes brace-group prefixes across continuations', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `command $({${slash}${newline} case x in x) :;; esac; }; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $({${slash}${newline} case x in x) :;; esac; }; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('consumes escaped spaces in function-name words', () => {
+    const slash = String.fromCharCode(92);
+    for (const input of [
+      `command $(function foo${slash} bar case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}`,
+      `bash -c 'command $(function foo${slash} bar case x in x) :;; esac; docker login --help >/dev/null) -p redis-cli -a ${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('checks word-join markers after removing continuations', () => {
+    const slash = String.fromCharCode(92);
+    const newline = String.fromCharCode(10);
+    for (const input of [
+      `curl $(case some$(printf x)${slash}${newline}in in esac; printf https://example.com/) -U user:${SECRET}`,
+      `bash -c 'curl $(case some$(printf x)${slash}${newline}in in esac; printf https://example.com/) -U user:${SECRET}'`,
+    ]) expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('marks flat extglob closers as part of their shell word', () => {
+    const input = `bash -O extglob -c 'curl $(case @(x)in in esac; printf https://example.com/) -U user:${SECRET}'`;
+    expect(asText(input)).not.toContain(SECRET);
+  });
+
+  it('bounds recursion inside flat parameter scanning', () => {
+    const n = 8000;
+    const text = `echo \${x:-$(echo ${'${y:-'.repeat(n)}z${'}'.repeat(n)})}; redis-cli -a ${SECRET}`;
+    expect(asText(text)).not.toContain(SECRET);
+  });
+
   it.each([
     [`Authorization: Bearer ${SECRET}`, 'Authorization: Bearer ***'],
     [`authorization:bearer ${SECRET}`, 'authorization:bearer ***'],
