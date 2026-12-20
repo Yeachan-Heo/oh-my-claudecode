@@ -1535,6 +1535,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         moves = []
         for words in simple:
             run = command_word(words)
+            redirected = redirect_words(words)
             before = run if run is not None else 0
             if run is not None and words[run] in ('cd', 'pushd'):
                 after = run + 1
@@ -1573,9 +1574,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         pass
             for word in words:
                 moves.extend(nested_cwd_moves(word, depth + 1, nested_current))
-            plain_words = [w for w in words if not is_operator(w)]
+            plain_words = [w for i, w in enumerate(words) if not is_operator(w) and i not in redirected]
             if run is not None and words[run] in ASSIGNMENT_BUILTINS:
-                assignment_words = [w for w in words[run + 1:] if not is_operator(w) and w not in SHELL_KEYWORDS]
+                assignment_words = [w for i, w in enumerate(words) if i > run and not is_operator(w) and i not in redirected and w not in SHELL_KEYWORDS]
             else:
                 candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
                 assignment_words = candidates if candidates and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in candidates) else []
@@ -1903,7 +1904,8 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         simple.append(words)
         hits = []
         for words in simple:
-            index = source_operand_index(words, command_word(words), redirect_words(words))
+            redirected = redirect_words(words)
+            index = source_operand_index(words, command_word(words), redirected)
             if index is not None:
                 for variant in literal_parameter_variants(words[index], current):
                     try:
@@ -1929,10 +1931,10 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             for token in words:
                 if depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token):
                     hits.extend(source_candidates(token, depth + 1, nested_current))
-            plain_words = [w for w in words if not is_operator(w)]
+            plain_words = [w for i, w in enumerate(words) if not is_operator(w) and i not in redirected]
             run = command_word(words)
             if run is not None and words[run] in ASSIGNMENT_BUILTINS:
-                assignment_words = [w for w in words[run + 1:] if not is_operator(w) and w not in SHELL_KEYWORDS]
+                assignment_words = [w for i, w in enumerate(words) if i > run and not is_operator(w) and i not in redirected and w not in SHELL_KEYWORDS]
             else:
                 candidates = [w for w in plain_words if w not in SHELL_KEYWORDS]
                 assignment_words = candidates if candidates and all(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', w, re.DOTALL) for w in candidates) else []
@@ -2087,6 +2089,27 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         return dict.fromkeys((msys_drive(expanded), expanded, msys_drive(word), word))
 
     cwd_dirs = list(dict.fromkeys(d for d in cwd if os.path.isabs(d)))
+
+    def resolved_path_entries(value):
+        out = []
+        for d in path_entries(value):
+            if os.path.isabs(d):
+                out.append(d)
+            elif d:
+                for c in cwd_dirs:
+                    out.append(os.path.join(c, d))
+        return out
+
+    early_path_dirs = []
+    early_path_values = env.get('PATH', [])
+    for value in ([early_path_values] if isinstance(early_path_values, str) else early_path_values if isinstance(early_path_values, (list, tuple)) else []):
+        if isinstance(value, str):
+            early_path_dirs.extend(resolved_path_entries(value))
+    for value in assigned.get('PATH', []):
+        if isinstance(value, str):
+            for variant in literal_parameter_variants(value, assigned):
+                early_path_dirs.extend(resolved_path_entries(variant))
+    early_path_dirs = list(dict.fromkeys(early_path_dirs))
     outputs = {}
     for _label, out in written_files():
         try:
@@ -2145,7 +2168,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             else:
                 if os.path.isabs(path) or path.startswith('-') or ':' in path:
                     continue
-                directories = cwd_dirs
+                directories = list(dict.fromkeys([*cwd_dirs, *early_path_dirs])) if not os.path.dirname(path) else cwd_dirs
                 relative = path
             for directory in directories:
                 joined = os.path.join(directory, relative)
@@ -2205,17 +2228,6 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                         if len(recovered) >= MAX_COMMAND_PROGRAMS:
                             return
     directories = dict.fromkeys(search)
-
-    def resolved_path_entries(value):
-        out = []
-        for d in path_entries(value):
-            if os.path.isabs(d):
-                out.append(d)
-            elif d:
-                for c in cwd_dirs:
-                    out.append(os.path.join(c, d))
-        return out
-
     path_values = env.get('PATH', [])
     for value in ([path_values] if isinstance(path_values, str) else path_values if isinstance(path_values, (list, tuple)) else []):
         if isinstance(value, str):

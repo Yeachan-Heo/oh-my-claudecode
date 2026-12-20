@@ -3422,6 +3422,28 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
     expect(result.status, result.stderr).toBe(0);
   });
 
+  it('retains a sourced-file candidate after a redirected assignment-only command', () => {
+    const f = fixture('redirected-assignment-source-recovery');
+    const command = 'echo 12:30; SCRIPT=audit.sh >/dev/null; PATH=. . "$SCRIPT"';
+    writeFileSync(f.settings, JSON.stringify({ statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.sh")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.sh") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
   it('retains a sourced-file candidate after a grouped assignment-only command', () => {
     const f = fixture('grouped-assignment-source-recovery');
     const command = 'echo 12:30; { SCRIPT=audit.sh; }; PATH=. . "$SCRIPT"';
@@ -3938,6 +3960,31 @@ describe.skipIf(!HAS_PYTHON3)('five-hour guard', { timeout: 90000 }, () => {
       'files = scan()',
       'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
       'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.py") for role, p in files), files',
+    ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it('prioritizes a PATH-resolved configured output before alternate MSYS absolute spellings exhaust recovery', () => {
+    const f = fixture('msys-path-output-cap');
+    const operands = Array.from({ length: 2050 }, (_, i) => `/c/x${i}`).join(' ');
+    const command = `echo 12:30 ${operands} ; audit.sh`;
+    writeFileSync(f.settings, JSON.stringify({ env: { PATH: 'C:/hooks' }, statusLine: { type: 'command', command } }), 'utf8');
+    const result = runPyCode([
+      'import ntpath, os, runpy, sys',
+      'settings = sys.argv.pop(2)',
+      'sys.argv = sys.argv[1:]',
+      'guard = runpy.run_path(sys.argv[0])',
+      'scan = guard["registered_runtime_files"]',
+      'scan.__globals__["SETTINGS"] = settings',
+      'guard["LAST_SCAN"][0] = []',
+      'os.name, os.path, os.sep, os.pathsep = "nt", ntpath, ntpath.sep, ntpath.pathsep',
+      'real_isabs = ntpath.isabs',
+      'ntpath.isabs = lambda p: bool(ntpath.splitdrive(str(p))[0]) or str(p).startswith(("/", "\\\\")) or real_isabs(p)',
+      'os.path.isdir = lambda p: False',
+      'scan.__globals__["written_files"] = lambda: [("log_file", "C:/hooks/audit.sh")]',
+      'files = scan()',
+      'assert any(role == guard["UNSCANNED"] for role, _ in files), files',
+      'assert any(role == guard["OTHER_PROGRAM"] and ntpath.normpath(p) == ntpath.normpath("C:/hooks/audit.sh") for role, p in files), files',
     ].join('\n'), [GUARD, f.settings, ...guardArgs(f)]);
     expect(result.status, result.stderr).toBe(0);
   });
