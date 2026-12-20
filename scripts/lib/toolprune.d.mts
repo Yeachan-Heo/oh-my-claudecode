@@ -34,6 +34,9 @@ export function toolPruneMode(env?: Record<string, string | undefined>): ToolPru
 
 export function toolPruneThresholds(env?: Record<string, string | undefined>): ToolPruneThresholds;
 
+/** The project of a directory: its workspace root, else its git top level, else the directory (the key of the statistics and of every file). */
+export function toolPruneProjectOf(directory: string): string;
+
 /** The statistics written by the PostToolUse verifier; a missing or broken file reads as no sessions. */
 export function readStats(statsFile?: string): ToolPruneStats;
 
