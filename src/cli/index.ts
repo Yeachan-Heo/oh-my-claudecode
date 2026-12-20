@@ -60,6 +60,7 @@ import { capabilitiesCheckCommand, capabilitiesLockCommand } from './commands/ca
 import { publicCheckCommand } from './commands/public-check.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { secretsCheckCommand } from './commands/secrets.js';
+import { buildPolicyCommand } from './commands/policy.js';
 import { sessionSearchCommand } from './commands/session-search.js';
 import { sessionFrictionReportCommand } from './commands/session-friction-report.js';
 import { captureTerminalCommand } from './commands/capture-terminal.js';
@@ -2053,6 +2054,7 @@ if (process.env.OMC_CRON === '1') program.addCommand(cronCommand());
 program.addCommand(factoryCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+program.addCommand(buildPolicyCommand());
 
 /**
  * Returns the fully-configured commander program.

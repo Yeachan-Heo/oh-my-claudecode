@@ -1664,6 +1664,21 @@ async function jevRetiredIntentAtSessionStart() {
 }
 
 /**
+ * Policy drift notice (dist/policy/session-drift.js). Loaded only when OMC_POLICY_SESSION_CHECK is 1: the notice names a
+ * configuration that differs from the accepted policy state. It goes to the user (systemMessage), not to the model.
+ * Any failure leaves session start unchanged.
+ */
+async function policyDriftAtSessionStart(directory) {
+  if (process.env.OMC_POLICY_SESSION_CHECK !== '1') return null;
+  try {
+    const { policyDriftNotice } = await import(pathToFileURL(join(__dirname, '..', 'dist', 'policy', 'session-drift.js')).href);
+    return policyDriftNotice(directory);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Jev delivery guard (scripts/lib/jev-delivery-guard.mjs). Loaded only when OMC_JEV_GUARD is 1 or
  * true; records the session's baseline and returns a message when the pre-tool-enforcer timeout is
  * too short for Jev. Any failure leaves session start unchanged.
@@ -1939,6 +1954,9 @@ async function main() {
     if (guardMessage) userMessages.push(cleanBlock(guardMessage));
     const retiredIntent = await jevRetiredIntentAtSessionStart();
     if (retiredIntent) userMessages.push(retiredIntent);
+    // Policy drift notice (OMC_POLICY_SESSION_CHECK=1): the configuration differs from the accepted policy state.
+    const policyDrift = await policyDriftAtSessionStart(directory);
+    if (policyDrift) userMessages.push(policyDrift);
 
     // On-request handoff (opt-in OMC_HANDOFF=1): a clear in the same host process injects the handoff file the session recorded.
     // The block is fitted after the other messages, and claimed only once the final context carries it (see below).
