@@ -384,6 +384,11 @@ class FdWord(str):
     Digits with a blank before the operator, or quoted or escaped, are a word (see is_descriptor); a word that is a FdWord is equal to the same text."""
 
 
+class QuotedWord(str):
+    """A word that the shell reads as text though it is made only of operator characters (`python3 ';'`, `printf '%s' ')'`): shlex removes
+    the quotes, so the lexer marks it here; it is no operator (see is_operator). A word that is a QuotedWord is equal to the same text."""
+
+
 def takes_operand(word):
     """Whether the option `word` of a wrapper takes the next word as its operand: the words of ENV_TAKES, and a cluster of short options whose
     first option that takes an operand is its last letter (`-iu NAME`). `-uPATH`, `-ui` and `-Cu` take the rest of their word, so the next word is a program."""
@@ -611,6 +616,22 @@ def runs_enable(words, assigned, functions=()):
     except ScanIncomplete:
         return False
     return names_one_of(names, {'enable'})
+
+
+def defines_alias(words, assigned, functions=()):
+    """Whether a simple command runs Bash's alias builtin with a NAME=value word: what a later word of the command runs may then be changed by
+    an alias (`alias builtin=:; builtin declare SCRIPT=x`), which the scan does not model."""
+    index = effective_builtin_index(words, functions)
+    if index is None:
+        return False
+    try:
+        names = program_names(words[index], assigned)
+    except ScanIncomplete:
+        return False
+    if not names_one_of(names, {'alias'}):
+        return False
+    redirected = redirect_words(words)
+    return any(i > index and i not in redirected and not is_operator(word) and not word.startswith('-') and '=' in word for i, word in enumerate(words))
 
 
 def standalone_assignment_words(plain_words):
@@ -1245,7 +1266,53 @@ def is_operator(token):
     """Whether shlex returned the token as a shell operator: it is made of operator characters only. It splits a command into simple commands
     and names no program, but it is still a candidate for a file (`python3 ';'` runs the script `;`): a quoted word that merely starts with one
     (`';audit'`, `'>out'`) is a word, and a file name."""
-    return bool(token) and all(c in PUNCTUATION for c in token)
+    return not isinstance(token, QuotedWord) and bool(token) and all(c in PUNCTUATION for c in token)
+
+
+def unquoted_mask(text):
+    """For each character of text, whether the shell reads it as an unquoted, unescaped character (outside single and double quotes and not
+    after a backslash). Used to tell an operator token (`;`) from a quoted or escaped word that shlex returns as the same text (`';'`)."""
+    mask = [False] * len(text)
+    quote, i = None, 0
+    while i < len(text):
+        c = text[i]
+        if quote is None:
+            if c == '\\':
+                i += 2
+                continue
+            if c in ('\'', '"'):
+                quote = c
+                i += 1
+                continue
+            mask[i] = True
+            i += 1
+        elif quote == "'":
+            if c == "'":
+                quote = None
+            i += 1
+        else:
+            if c == '\\':
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+            i += 1
+    return mask
+
+
+def is_unquoted_operator(text, token, end, mask=None):
+    """Whether the token that the lexer returned from text is the operator characters themselves, not a quoted or escaped word that looks like
+    one (`python3 ';'`, `printf '%s' ')'`): a raw occurrence of the token before `end` (shlex's position, which may include one lookahead
+    character) is unquoted and unescaped."""
+    if not token or not all(c in PUNCTUATION for c in token):
+        return False
+    if mask is None:
+        mask = unquoted_mask(text)
+    for end0 in (end, end - 1):
+        start = end0 - len(token)
+        if start >= 0 and text[start:end0] == token and all(mask[start:end0]):
+            return True
+    return False
 
 
 SUBSTITUTION_STARTS = ('$(', '$[', '$?', '$$', '$!', '$#', '$*', '$@', '$-')   # a command substitution, an arithmetic expansion, and the special parameters without braces (the status of the last command, the PID of the shell, the PID of the last job, the number of arguments, the arguments, the options)
@@ -1432,10 +1499,14 @@ def command_tokens(command, quoted=False, locale_raises=True):
             text = ENTRY.strip_comments(text)
         try:
             lex = shell_lexer(text)
+            mask = unquoted_mask(text)
             found = []
             for token in lex:
-                if is_descriptor(text, token, lex.instream.tell()):   # (in the decoded text too: a number that a quote gives is quoted there, so it is no descriptor)
-                    token = FdWord(token)   # (tell() is the end of the token: the lexer reads nothing past the character that ends it)
+                end = lex.instream.tell()   # (tell() is the end of the token: the lexer reads nothing past the character that ends it)
+                if is_descriptor(text, token, end):   # (in the decoded text too: a number that a quote gives is quoted there, so it is no descriptor)
+                    token = FdWord(token)
+                elif token and all(c in PUNCTUATION for c in token) and not is_unquoted_operator(text, token, end, mask):
+                    token = QuotedWord(token)   # a quoted or escaped word of operator characters is a word, no delimiter of a scope or a pipe
                 found.append(token)
                 if len(found) > MAX_COMMAND_WORDS:
                     raise ScanIncomplete('command has too many words to scan')
@@ -1785,8 +1856,9 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
     subshell_groups = []
     readonly_names = set()
     builtins_disabled = False
+    alias_seen = False
     for k, words in enumerate(simple):
-        if heredoc_at is not None and starts[k] + len(words) > heredoc_at:   # a here-document or what follows it: no command of it settles a name
+        if (heredoc_at is not None and starts[k] + len(words) > heredoc_at) or alias_seen:   # a here-document or an alias definition or what follows either: no command of it settles a name
             settled_at.append([frozenset(settled) for _ in range(len(words) + 1)])
             continue
         run = command_word(words, functions)
@@ -1797,12 +1869,11 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         branch = branch or next((w for w in words if not is_operator(w)), None) in BRANCH_WORDS
         join = (words[0] if words and is_operator(words[0]) else '').strip('\n')   # the operator in front of this simple command, and in front of the next one: an assignment is the shell's own only where the command stands first or after `;` or a new line and no pipe or `&` follows it (not after `&&` or `||`, in a subshell, in a pipeline or in the background)
         following = (simple[k + 1][0] if k + 1 < len(simple) and simple[k + 1] and is_operator(simple[k + 1][0]) else '').strip('\n')   # a multiline pipeline operator is written `|\n`, `|&\n` or `&\n`
-        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1])
         first = next((w for w in words if not is_operator(w)), None)
-        if first == '{':
-            groups.append(set(settled))
-            group_conditional.append(not own)
+        is_coproc = first == 'coproc'
+        own = join in ('', ';') and following not in ('|', '|&', '&') and not branch and not (group_conditional and group_conditional[-1]) and not is_coproc
         row = []
+        at_command_start = True
         for wi, word in enumerate(words):
             events = subshell_events.get(starts[k] + wi)
             if events:
@@ -1811,6 +1882,22 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                         subshell_groups.append(set(settled))
                     elif subshell_groups:
                         settled = subshell_groups.pop()
+            if not is_operator(word):
+                if word == '{' and at_command_start:
+                    groups.append(set(settled))
+                    group_conditional.append((not own) or is_coproc or bool(group_conditional and group_conditional[-1]))
+                elif word == '}' and at_command_start and groups:
+                    before = groups.pop()
+                    group_conditional.pop()
+                    if following in ('|', '|&', '&'):   # the group ran in a subshell: the commands after it see the names they saw before it
+                        settled = before
+                    at_command_start = False
+                elif word == 'coproc' and at_command_start:
+                    pass
+                elif word in SHELL_KEYWORDS:
+                    pass
+                else:
+                    at_command_start = False
             row.append(frozenset(settled))
             name, equals, _value = word.partition('=')
             if own and equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) and (run is None or (assignment_builtin is not None and not display_only and wi > run)):
@@ -1827,11 +1914,8 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
         readonly_names.update(readonly_declared_names(words, assigned, functions))
         if runs_enable(words, assigned, functions):
             builtins_disabled = True
-        if first == '}' and groups:
-            before = groups.pop()
-            group_conditional.pop()
-            if following in ('|', '|&', '&'):   # the group ran in a subshell: the commands after it see the names they saw before it
-                settled = before
+        if defines_alias(words, assigned, functions):
+            alias_seen = True
     code_later = defined or heredoc or any(token in ('while', 'until', 'for', 'select') for token in tokens) or any('()' in token or token in ('function', 'trap', 'alias') for token in tokens) or any(a == '(' and b == ')' for a, b in zip(tokens, tokens[1:]))   # code that the shell runs at a later point than its place in the text (a function body, a trap, an alias, a here-document's text): a bare name in such a command is looked up on a PATH that the text does not show; a loop (`while`, `until`, `for`, `select`) runs its text again, where a PATH or a directory that one pass changes is not the one of the next
     defines = code_later or any(token in DEFINERS for token in tokens) or any(unknown_run(words) for words in simple)   # a function, a trap, an alias, eval or source of the command (a `()` in a word too, `( )` as two words), or a program that the scan cannot read: one of them may cd or define a function that cds at any later point, so no cd of the command counts
     # The cd rule is an allow-list. A cd moves the directory of the scan as a known one only when every word before it is a plain simple
@@ -2115,7 +2199,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
             for piece in word_piece_list:
                 program = piece in names
                 cwd_hits = source_hits(piece, src_at[k]) if index == source_index else []   # a bare name or a glob that `source` or `.` runs: the shell looks it up on the PATH and then in its working directory (see source_hits)
-                if session_dependent(piece, run is not None and not is_operator(word) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled, path_assignment):
+                if session_dependent(piece, run is not None and not is_operator(word) and not isinstance(word, QuotedWord) and (piece == word or '$' in word or index == prog or program), program, directories, named, here, shell, settled_at[k][index], path_values, path_unknown, search_dirs, operand, unsettled, path_assignment):
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
                     # an operand of a program with a known path (`/usr/bin/python audit.py`) is a file in the directory that a cd of the command names: the literal recovery looks it up there
@@ -2214,47 +2298,20 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         matches = list(PARAMETER.finditer(text))
         if not matches:
             return [text], False
-        if any(m.group(3) is not None or m.group(5) is not None for m in matches):
-            if not expand_operators:
-                return [text], False
-            snapshot = {name: list(values) for name, values in source.items()}
-            for m in matches:
-                name = m.group(1) or m.group(2) or m.group(5)
-                if name and name not in snapshot and name in os.environ:
-                    try:
-                        snapshot[name] = [own_value(name, os.environ[name])]
-                    except Exception:
-                        snapshot[name] = [os.environ[name]]
-            try:
-                return literal_parameter_variants(text, snapshot, expand_operators), False
-            except ScanIncomplete:
-                return [text], False
-        resolved = [text]
-        truncated = False
+        snapshot = {name: list(values) for name, values in source.items()}
         for m in matches:
-            name = m.group(1) or m.group(2)
-            values = source.get(name)
-            if values is None and name in os.environ:
+            name = m.group(1) or m.group(2) or m.group(5)
+            if name and name not in snapshot and name in os.environ:
                 try:
-                    values = [own_value(name, os.environ[name])]
+                    snapshot[name] = [own_value(name, os.environ[name])]
                 except Exception:
-                    values = [os.environ[name]]
-            if not values:
-                return [text], False
-            token = m.group(0)
-            grown = []
-            for base in resolved:
-                for value in values:
-                    if len(grown) >= MAX_COMMAND_PROGRAMS:
-                        truncated = True
-                        break
-                    grown.append(base.replace(token, value, 1))
-                if truncated:
-                    break
-            resolved = grown
-            if truncated:
-                break
-        return resolved, truncated
+                    snapshot[name] = [os.environ[name]]
+        if not expand_operators and any(m.group(3) is not None or m.group(5) is not None for m in matches):
+            return [text], False
+        try:
+            return literal_parameter_variants(text, snapshot, expand_operators), False   # fills in chains of parameters before ranking (`DIR=$ROOT`, `FILE=$NAME`)
+        except ScanIncomplete:
+            return [text], False
 
     path_dir_cache = {}
 
