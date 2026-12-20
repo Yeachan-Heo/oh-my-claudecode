@@ -18,9 +18,7 @@
 import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import {
-  validateWorkingDirectory,
-} from '../../lib/worktree-paths.js';
+import { fileURLToPath } from 'url';
 import { createHookDispatcher } from './dispatcher.js';
 import { buildHookRegistry } from './registry.js';
 import type {
@@ -36,6 +34,20 @@ import type {
 export const SHADOW_LOG_MAX_RECORDS = 500;
 /** Hard cap on time spent observing; the legacy path is never delayed beyond this. */
 const SHADOW_OBSERVATION_BUDGET_MS = 200;
+/** Installed plugin root (this file lives in src/hooks/registry or dist/hooks/registry). */
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+
+/**
+ * Bridge hook types whose installed entrypoint is not named `<hookType>.mjs`.
+ * `arg` picks one event out of a script registered for several (subagent-tracker).
+ */
+const ENTRYPOINT_BY_HOOK_TYPE: ReadonlyMap<string, { entrypoint: string; arg?: string }> = new Map([
+  ['pre-tool-use', { entrypoint: 'pre-tool-enforcer.mjs' }],
+  ['permission-request', { entrypoint: 'permission-handler.mjs' }],
+  ['post-tool-use', { entrypoint: 'post-tool-verifier.mjs' }],
+  ['subagent-start', { entrypoint: 'subagent-tracker.mjs', arg: 'start' }],
+  ['subagent-stop', { entrypoint: 'subagent-tracker.mjs', arg: 'stop' }],
+]);
 
 let cachedRegistry: readonly HookRegistryEntry[] | null = null;
 const shadowBuffer: ShadowComparisonRecord[] = [];
@@ -64,10 +76,7 @@ export function decisionDigest(output: ShadowDecisionInput | undefined): string 
 
 function loadHooksJson(): HooksJson | null {
   try {
-    const raw = fs.readFileSync(
-      path.join(validateWorkingDirectory(), 'hooks', 'hooks.json'),
-      'utf-8',
-    );
+    const raw = fs.readFileSync(path.join(PLUGIN_ROOT, 'hooks', 'hooks.json'), 'utf-8');
     const parsed = JSON.parse(raw) as { hooks?: HooksJson };
     return parsed.hooks ?? null;
   } catch {
@@ -93,9 +102,27 @@ function entriesForHookType(
   registry: readonly HookRegistryEntry[],
   hookType: string,
 ): HookRegistryEntry[] {
+  const mapped = ENTRYPOINT_BY_HOOK_TYPE.get(hookType);
+  if (mapped) {
+    return registry.filter(
+      (e) =>
+        e.entrypoint === mapped.entrypoint &&
+        (mapped.arg === undefined || e.args.includes(mapped.arg)),
+    );
+  }
   return registry.filter(
     (e) => e.entrypoint === `${hookType}.mjs` || e.args.includes(hookType),
   );
+}
+
+/**
+ * Dispatch input that selects the given entry: the dispatcher reads only the
+ * field its event uses, so the matcher token is carried in each field.
+ */
+function shadowInputFor(entry: HookRegistryEntry): Record<string, string> {
+  if (entry.matcher === '*') return {};
+  const token = entry.matcher.split('|')[0];
+  return { source: token, matcher: token, tool_name: token };
 }
 
 /**
@@ -194,7 +221,7 @@ export async function runShadowObservation(
     if (event !== null) {
       const dispatcher = createHookDispatcher(registry, {});
       const dispatchResult = await Promise.race([
-        dispatcher.dispatch(event, {}),
+        dispatcher.dispatch(event, shadowInputFor(entries[0])),
         new Promise<null>((resolve) =>
           setTimeout(() => resolve(null), SHADOW_OBSERVATION_BUDGET_MS),
         ),
