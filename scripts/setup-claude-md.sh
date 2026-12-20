@@ -86,20 +86,22 @@ resolve_active_plugin_root() {
       echo "ERROR: Doctor plugin root is not a complete OMC plugin install: ${doctor_root}; refusing setup." >&2
       return 1
     fi
-    local doctor_root_normalized cache_root_normalized doctor_root_slashes managed=0
-    doctor_root_normalized="$(normalize_plugin_root "$doctor_root")"
-    cache_root_normalized="$(normalize_plugin_root "${config_dir}/plugins/cache/omc/oh-my-claudecode")"
-    case "${doctor_root_normalized}/" in
-      "${cache_root_normalized}/"*) managed=1 ;;
-    esac
-    # Match the doctor's lexicallyManaged fallback: a root whose text ends at a
-    # semver under any profile's omc plugin cache is managed even after a profile move.
-    doctor_root_slashes="$(printf '%s' "$doctor_root_normalized" | tr '\\' '/')"
-    if printf '%s\n' "$doctor_root_slashes" | grep -Eq '/plugins/cache/omc/oh-my-claudecode/[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-      managed=1
-    fi
-    if [ "$managed" -eq 0 ]; then
-      printf '%s\n' "$doctor_root_normalized"
+    # Match the doctor's lexicallyManaged classification on the original path
+    # text (never through a link): a root inside this profile's omc cache, or
+    # any text ending at a semver under plugins/cache/omc/oh-my-claudecode, is
+    # managed even after a profile move. Canonicalize only for execution.
+    local managed
+    managed=$(node - "$config_dir" "$doctor_root" <<'NODE'
+const path = require('node:path');
+const [configDir, root] = process.argv.slice(2);
+const text = root.replace(/[\\/]+$/, '');
+const inside = path.relative(path.resolve(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode'), path.resolve(text));
+const managed = inside === '' || (inside && !inside.startsWith('..') && !path.isAbsolute(inside)) || /\/plugins\/cache\/omc\/oh-my-claudecode\/\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(text.replace(/\\/g, '/'));
+process.stdout.write(managed ? '1' : '0');
+NODE
+)
+    if [ "$managed" = "0" ]; then
+      printf '%s\n' "$(normalize_plugin_root "$doctor_root")"
       return 0
     fi
   fi
