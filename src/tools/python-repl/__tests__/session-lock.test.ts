@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'fs/promises';
+import * as os from 'os';
 import * as path from 'path';
 
 import { SessionLock } from '../session-lock.js';
 
+const TWO_MINUTES_MS = 2 * 60 * 1000;
 const TEN_MINUTES_MS = 10 * 60 * 1000;
 
 // Each test uses its own session, so its lock file lives in its own session directory.
@@ -75,5 +77,63 @@ describe('SessionLock with an unusable lock file', () => {
     expect(result.acquired).toBe(false);
     expect(result.reason).toBe('held_by_other');
     expect(lock.isHeld()).toBe(false);
+  });
+
+  it('keeps an empty lock file younger than five minutes', async () => {
+    const lock = new SessionLock(newTestSessionId('empty-two-minutes'));
+    await writeLockFile(lock.getLockPath(), '', TWO_MINUTES_MS);
+
+    const result = await lock.tryAcquire();
+
+    expect(result.acquired).toBe(false);
+    expect(result.reason).toBe('held_by_other');
+  });
+
+  it('keeps a stale lock file without a hostname while its holder is alive', async () => {
+    const lock = new SessionLock(newTestSessionId('no-host-alive'));
+    const content = JSON.stringify({
+      lockId: 'live-lock-without-host',
+      pid: process.pid,
+      hostname: '',
+      acquiredAt: new Date().toISOString(),
+    });
+    await writeLockFile(lock.getLockPath(), content, TEN_MINUTES_MS);
+
+    const result = await lock.tryAcquire();
+
+    expect(result.acquired).toBe(false);
+    expect(result.reason).toBe('held_by_other');
+  });
+
+  it('keeps a stale lock file with an unparseable acquiredAt while its holder is alive', async () => {
+    const lock = new SessionLock(newTestSessionId('bad-date-alive'));
+    const content = JSON.stringify({
+      lockId: 'live-lock-with-bad-date',
+      pid: process.pid,
+      hostname: os.hostname(),
+      acquiredAt: 'not-a-date',
+    });
+    await writeLockFile(lock.getLockPath(), content, TEN_MINUTES_MS);
+
+    const result = await lock.tryAcquire();
+
+    expect(result.acquired).toBe(false);
+    expect(result.reason).toBe('held_by_other');
+  });
+
+  it('keeps a remote lock file with an unparseable acquiredAt until it is five minutes old', async () => {
+    const lock = new SessionLock(newTestSessionId('bad-date-remote-two-minutes'));
+    const content = JSON.stringify({
+      lockId: 'remote-lock-with-bad-date',
+      pid: 999999,
+      hostname: 'some-other-host',
+      acquiredAt: 'not-a-date',
+    });
+    await writeLockFile(lock.getLockPath(), content, TWO_MINUTES_MS);
+
+    const result = await lock.tryAcquire();
+
+    expect(result.acquired).toBe(false);
+    expect(result.reason).toBe('held_by_other');
   });
 });
