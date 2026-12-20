@@ -37,3 +37,32 @@ describe('workspace edits with resource operations', () => {
     expect(formatWorkspaceEdit(edit)).toContain(`create: ${uriToPath('file:///n.ts')}`);
   });
 });
+
+describe('malformed workspace edit entries are refused', () => {
+  const asEdit = (documentChanges: unknown[]) => ({ documentChanges }) as unknown as WorkspaceEdit;
+
+  it('refuses a rename without newUri', () => {
+    const edit = asEdit([{ kind: 'rename', oldUri: 'file:///a.ts' }]);
+    expect(() => formatWorkspaceEdit(edit)).toThrow(/malformed rename/);
+  });
+
+  it('refuses a rename without oldUri', () => {
+    const edit = asEdit([{ kind: 'rename', newUri: 'file:///b.ts' }]);
+    expect(() => formatWorkspaceEdit(edit)).toThrow(/malformed rename/);
+  });
+
+  it('refuses a create without uri', () => {
+    const edit = asEdit([{ kind: 'create' }]);
+    expect(() => formatWorkspaceEdit(edit)).toThrow(/malformed create/);
+  });
+
+  it('refuses a text entry without textDocument', () => {
+    const edit = asEdit([{ edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, newText: 'y' }] }]);
+    expect(() => formatWorkspaceEdit(edit)).toThrow(/malformed document change/);
+  });
+
+  it('refuses a text entry without edits when counting', () => {
+    const edit = asEdit([{ textDocument: { uri: 'file:///x.ts' } }]);
+    expect(() => countEdits(edit)).toThrow(/malformed document change/);
+  });
+});
