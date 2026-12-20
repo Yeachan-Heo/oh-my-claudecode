@@ -96,6 +96,13 @@ const POST_BASH = (command: string, response: string, env: Record<string, string
   tool_input: { command },
   tool_response: response,
 }, env);
+/** A PostToolUse of a Bash command with a structured Claude Code result object. */
+const POST_BASH_STRUCTURED = (command: string, response: Record<string, unknown>, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
+  hook_event_name: 'PostToolUse',
+  tool_name: 'Bash',
+  tool_input: { command },
+  tool_response: response,
+}, env);
 /** A PostToolUse of a background Bash call: the response announces the task id. */
 const START_BACKGROUND_BASH = (command: string, taskId: string, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
   hook_event_name: 'PostToolUse',
@@ -276,6 +283,18 @@ describe('TDD guard, green and red runs recorded by the PostToolUse hooks (order
     expect(PRE_EDIT('src/a.ts').denied, 'no green run: the source file is still allowed').toBe(false);
   });
 
+  it('a structured Bash failure object records red, not green', () => {
+    editTest();
+    POST_BASH_STRUCTURED('npx vitest run', { stdout: '', stderr: FAILED_OUTPUT, interrupted: false }, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'the failure in stderr is red, not green').toBe(false);
+  });
+
+  it('a structured interrupted Bash result records no green', () => {
+    editTest();
+    POST_BASH_STRUCTURED('npx vitest run', { stdout: PASS, stderr: '', interrupted: true }, TDD_ALWAYS);
+    expect(PRE_EDIT('src/a.ts').denied, 'an interrupted run does not mark green').toBe(false);
+  });
+
   it('a failed test run (PostToolUseFailure) records red, not green', () => {
     editTest();
     FAIL_BASH('npx vitest run', TDD_ALWAYS);
@@ -361,6 +380,23 @@ describe('TDD guard, strict mode (OMC_TDD_GUARD=always-strict) through the produ
     editTest();
     POST_BASH('npx vitest run', FAILED_OUTPUT, STRICT);
     expect(preEditSource().denied, 'the red run from the output is newer than the test edit').toBe(false);
+  });
+
+  it('a structured Bash failure object records red rather than green', () => {
+    editTest();
+    POST_BASH_STRUCTURED('npx vitest run', { stdout: '', stderr: FAILED_OUTPUT, interrupted: false }, STRICT);
+    expect(preEditSource().denied, 'the failure inside stderr is recorded as red').toBe(false);
+  });
+
+  it('rejects a background TaskOutput result that predates a newer test edit', () => {
+    editTest();
+    START_BACKGROUND_BASH('npx vitest run', 'bg-stale', STRICT);
+    editTest();
+    READ_BACKGROUND_OUTPUT('bg-stale', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'the stale red result does not satisfy the newer test edit').toBe(true);
+    START_BACKGROUND_BASH('npx vitest run', 'bg-fresh', STRICT);
+    READ_BACKGROUND_OUTPUT('bg-fresh', 'Error: Exit code 1\n FAIL  src/a.test.ts', STRICT);
+    expect(preEditSource().denied, 'a red result launched after the latest test edit lets the source write pass').toBe(false);
   });
 
   it('a piped failing run is not a red run: the source write stays refused', () => {

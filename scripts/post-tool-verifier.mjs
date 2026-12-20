@@ -474,6 +474,29 @@ export function detectBashFailure(output) {
     .some(line => linePatterns.some(pattern => pattern.test(line)));
 }
 
+// Result of a Bash PostToolUse call for the TDD guard: structured Claude Code responses carry stdout, stderr and
+// `interrupted`; a failed exit code is inside stderr rather than in one JSON-stringified line.
+function tddBashOutcome(rawResponse, fallbackText) {
+  const object = rawResponse && typeof rawResponse === 'object' && !Array.isArray(rawResponse) ? rawResponse : null;
+  if (!object) {
+    return { interrupted: false, failed: isNonZeroExitWithOutput(fallbackText) || CLAUDE_FAILED_EXIT_LINE.test(fallbackText) };
+  }
+  if (object.interrupted === true || object.is_interrupt === true) return { interrupted: true, failed: false };
+  const text = ['stdout', 'stderr', 'output', 'error']
+    .filter((key) => typeof object[key] === 'string')
+    .map((key) => object[key])
+    .join('\n');
+  const rawCode = object.exitCode ?? object.exit_code ?? object.exit_status;
+  const code = typeof rawCode === 'number' ? rawCode : typeof rawCode === 'string' && /^-?\d+$/.test(rawCode.trim()) ? Number(rawCode) : null;
+  const failed = (code !== null && code !== 0)
+    || object.is_error === true
+    || object.isError === true
+    || isNonZeroExitWithOutput(text)
+    || CLAUDE_FAILED_EXIT_LINE.test(text)
+    || /^(?:Error: )?Exit code [1-9]\d*\s*$/m.test(text);
+  return { interrupted: false, failed };
+}
+
 // Detect whether a tool call was actually backgrounded.
 //
 // The PostToolUse payload carries the tool's own `tool_input`, and Bash/Task
@@ -1467,7 +1490,8 @@ async function main() {
             const taskId = tddBackgroundTaskIdOfLaunch(clippedToolOutput);
             if (taskId && isTestCommand(command)) backgroundLaunch = { taskId, command };
           } else {
-            fields = tddFieldsOfBash(toolInput.command, { failed: isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput) });
+            const outcome = tddBashOutcome(rawResponse, clippedToolOutput);
+            if (!outcome.interrupted) fields = tddFieldsOfBash(toolInput.command, { failed: outcome.failed });
           }
         } else if (isTaskOutputTool) {
           const taskId = tddTaskOutputTaskId(toolInput, toolOutput);

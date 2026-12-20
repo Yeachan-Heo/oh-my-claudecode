@@ -21,7 +21,7 @@ import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import { readTranscript } from './lib/transcript-reader.mjs';
@@ -50,6 +50,9 @@ export const LIMITS = Object.freeze({
   untrackedFileChars: 8000,
   untrackedFiles: 40,
   artifactPaths: 40,
+  artifactSnapshots: 40,
+  artifactSnapshotChars: 20000,
+  artifactSnapshotFileChars: 8000,
   focusChars: 2000,
   totalChars: 120000,
 });
@@ -146,6 +149,57 @@ function untrackedOf(cwd) {
     files.push(entry);
   }
   return { files, droppedFiles };
+}
+
+// Session-written files that are tracked (and so no longer appear in `git diff HEAD` / untracked files after a commit).
+// The current contents are captured, capped and masked; untracked files are already captured by workspaceOf().
+function artifactCandidate(cwd, target) {
+  const full = isAbsolute(target) ? resolve(target) : resolve(cwd, target);
+  const rel = relative(resolve(cwd), full);
+  const parts = rel.split(/[\\/]/);
+  if (!rel || isAbsolute(rel) || parts[0] === '..') return null;
+  return { full, rel: parts.join('/') };
+}
+
+function artifactSnapshotsOf(cwd, entries, workspace) {
+  const seen = new Set();
+  const candidates = [];
+  for (const entry of entries) {
+    if (entry.kind !== 'tool_use' || !WRITE_TOOLS.has(entry.tool) || !entry.target) continue;
+    const candidate = artifactCandidate(cwd, entry.target);
+    if (!candidate || seen.has(candidate.rel)) continue;
+    seen.add(candidate.rel);
+    candidates.push(candidate);
+    if (candidates.length >= LIMITS.artifactSnapshots) break;
+  }
+  if (candidates.length === 0) return [];
+  let tracked = null;
+  if (workspace.kind === 'git') {
+    const listed = gitOut(cwd, ['ls-files', '-z', '--', ...candidates.map((c) => c.rel)]);
+    tracked = new Set((listed ?? '').split('\0').filter(Boolean).map((p) => p.split('\\').join('/')));
+  }
+  const snapshots = [];
+  let used = 0;
+  for (const candidate of candidates) {
+    if (snapshots.length >= LIMITS.artifactSnapshots || used >= LIMITS.artifactSnapshotChars) break;
+    if (tracked && !tracked.has(candidate.rel)) continue;
+    let info;
+    try { info = lstatSync(candidate.full); } catch { continue; }
+    if (!info.isFile()) continue;
+    const remaining = Math.min(LIMITS.artifactSnapshotFileChars, LIMITS.artifactSnapshotChars - used);
+    const maxBytes = Math.min(info.size, remaining * 4);
+    let raw;
+    try { raw = readPrefix(candidate.full, maxBytes); } catch { continue; }
+    const path = capped(candidate.rel, LIMITS.targetChars);
+    const content = capped(raw, remaining);
+    const snapshot = { path: chunks(path.text), content: chunks(content.text) };
+    if (path.truncatedChars) snapshot.pathTruncatedChars = path.truncatedChars;
+    const truncatedChars = Math.max(content.truncatedChars, info.size > maxBytes ? 1 : 0);
+    if (truncatedChars) snapshot.truncatedChars = truncatedChars;
+    used += content.text.length;
+    snapshots.push(snapshot);
+  }
+  return snapshots;
 }
 
 // Git state of the workspace: `git status --porcelain`, `git diff HEAD` and the contents of untracked files, all limited.
@@ -245,13 +299,15 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
   const { requests, dropped: droppedRequests } = requestsOf(entries);
   const workspace = workspaceOf(cwd);
   const artifactPaths = artifactPathsOf(entries);
+  const artifactSnapshots = artifactSnapshotsOf(cwd, entries, workspace);
   const fixedChars = focusText.length
     + requests.reduce((sum, r) => sum + r.text.join('').length, 0)
     + (workspace.kind === 'git'
       ? workspace.status.join('').length + workspace.diff.join('').length
         + workspace.untracked.reduce((sum, f) => sum + f.path.join('').length + f.content.join('').length, 0)
       : 0)
-    + artifactPaths.reduce((sum, p) => sum + p.length, 0);
+    + artifactPaths.reduce((sum, p) => sum + p.length, 0)
+    + artifactSnapshots.reduce((sum, s) => sum + s.path.join('').length + s.content.join('').length, 0);
   const traceBudget = Math.max(0, Math.min(LIMITS.traceChars, LIMITS.totalChars - fixedChars));
   const { trace, dropped: droppedEntries } = traceOf(traceCandidates(entries), traceBudget);
   const body = {
@@ -265,6 +321,7 @@ export function buildBundle({ entries, skippedLines = 0, sessionId, cwd, focus =
     skippedLines,
     workspace,
     artifactPaths,
+    artifactSnapshots,
     controlToken: token,
   };
   const bundleHash = createHash('sha256').update(JSON.stringify(body)).digest('hex');

@@ -266,7 +266,8 @@ export function recordTddBackgroundTest(path, taskId, command) {
       const state = readTddState(path);
       const current = state[BACKGROUND_TESTS_FIELD];
       const tests = current && typeof current === 'object' && !Array.isArray(current) ? { ...current } : {};
-      tests[taskId] = command;
+      // The revision of the latest test edit at launch: a completion after a newer test edit is stale.
+      tests[taskId] = { command, testRevision: isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null };
       const keys = Object.keys(tests);
       for (const stale of keys.slice(0, Math.max(0, keys.length - BACKGROUND_TESTS_MAX))) delete tests[stale];
       state[BACKGROUND_TESTS_FIELD] = tests;
@@ -283,18 +284,25 @@ export function tddFieldsOfTaskOutput(path, taskId, { failed }) {
   if (!taskId) return [];
   try {
     let command = null;
+    let fresh = false;
     const locked = withStateFileLockSync(path, () => {
       const state = readTddState(path);
       const tests = state[BACKGROUND_TESTS_FIELD];
-      if (!tests || typeof tests !== 'object' || Array.isArray(tests) || typeof tests[taskId] !== 'string') return;
-      command = tests[taskId];
+      if (!tests || typeof tests !== 'object' || Array.isArray(tests) || !(taskId in tests)) return;
+      const entry = tests[taskId];
+      const storedCommand = typeof entry === 'string' ? entry : entry && typeof entry === 'object' && typeof entry.command === 'string' ? entry.command : null;
+      if (!storedCommand) return;
+      const storedRevision = entry && typeof entry === 'object' && isStamp(entry.testRevision) ? entry.testRevision : null;
+      const currentRevision = isStamp(state.lastTestEditAt) ? state.lastTestEditAt : null;
+      command = storedCommand;
+      fresh = storedRevision === currentRevision;
       const rest = { ...tests };
       delete rest[taskId];
       if (Object.keys(rest).length === 0) delete state[BACKGROUND_TESTS_FIELD];
       else state[BACKGROUND_TESTS_FIELD] = rest;
       atomicWriteFileSync(path, JSON.stringify(state, null, 2));
     });
-    return locked.acquired && command ? tddFieldsOfBash(command, { failed }) : [];
+    return locked.acquired && command && fresh ? tddFieldsOfBash(command, { failed }) : [];
   } catch {
     return [];
   }

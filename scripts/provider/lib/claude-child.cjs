@@ -12,7 +12,7 @@
 // Test seam: OMC_CLAUDE_CHILD_BIN names the binary instead of `claude` from PATH (the caller passes the environment);
 // a caller that passes `binary` to runClaudeChild uses that path instead.
 const { spawn } = require('node:child_process');
-const { existsSync, mkdtempSync, readFileSync, rmSync } = require('node:fs');
+const { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { delimiter, join } = require('node:path');
 const { stripOverrides, stripProviderEnv } = require('./env.cjs');
@@ -25,9 +25,20 @@ function safeCallArgs({ model, role }) {
   return ['-p', ...(model ? ['--model', model] : []), '--tools', '', '--setting-sources', '', '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json', '--permission-mode', 'plan', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...(role ? ['--system-prompt', role] : [])];
 }
 
-// A generated provider shim is never the real claude binary, wherever its directory is on PATH.
+// A generated provider shim is never the real claude binary, wherever its directory is on PATH. Read only the header, so
+// checking a large native executable does not load the whole file.
 function isShimFile(file) {
-  try { return readFileSync(file, 'utf8').slice(0, 200).includes('Generated provider shim'); } catch { return false; }
+  let fd;
+  try {
+    fd = openSync(file, 'r');
+    const buffer = Buffer.alloc(200);
+    const count = readSync(fd, buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, count).toString('utf8').includes('Generated provider shim');
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 // PATH entries without a generated provider shim in `claude`.

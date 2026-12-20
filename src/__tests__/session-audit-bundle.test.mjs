@@ -192,6 +192,35 @@ describe('session audit bundle', () => {
     for (const l of text.split('\n')) expect(l.length).toBeLessThan(2000);
   });
 
+  it('includes capped, masked snapshots of session-written tracked files after they are committed', () => {
+    const repo = join(root, 'repo-committed');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd: repo, stdio: 'ignore' });
+    git('init', '-q');
+    writeFileSync(join(repo, 'base.txt'), 'base\n');
+    git('add', 'base.txt');
+    git('commit', '-q', '-m', 'base');
+    const sid = 'sess-committed';
+    writeSessionTranscript(sid, [
+      line({ type: 'user', sessionId: sid, timestamp: ts(1), message: { role: 'user', content: 'Dodaj plik i zatwierdz.' } }),
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: 'committed.js' } }] } }),
+    ].join('\n') + '\n');
+    writeFileSync(join(repo, 'committed.js'), 'export const committedMarker = 7;\nconst api_key = "sk-ant-api03-abcdefghijklmnop";\n');
+    git('add', 'committed.js');
+    git('commit', '-q', '-m', 'session work');
+    const r = run(['--session', sid, '--cwd', repo], { env: { OMC_STATE_DIR: join(root, 'state-committed') } });
+    expect(r.status, r.stderr).toBe(0);
+    const text = readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8');
+    const bundle = JSON.parse(text);
+    expect(textOf(bundle.workspace.diff)).toBe('');
+    expect(bundle.workspace.untracked).toEqual([]);
+    const snapshot = bundle.artifactSnapshots.find((entry) => textOf(entry.path) === 'committed.js');
+    expect(snapshot).toBeDefined();
+    expect(textOf(snapshot.content)).toContain('committedMarker = 7');
+    expect(textOf(snapshot.content)).toContain('sk-ant-[REDACTED]');
+    expect(text).not.toContain('abcdefghijklmnop');
+  });
+
   it('does not take the compact summary or a meta record for a user request', () => {
     const sid = 'sess-compact';
     writeSessionTranscript(sid, [
