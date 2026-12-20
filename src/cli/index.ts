@@ -118,6 +118,7 @@ import { mcpCommand } from './commands/mcp-registry.js';
 import { webchatCommand } from './commands/webchat.js';
 import { watchCommand } from './commands/watch.js';
 import { channelCommand } from './commands/channel.js';
+import { commitmentsCommand } from './commands/commitments.js';
 import { warnIfWin32 } from './win32-warning.js';
 import { autoresearchCommand } from './autoresearch.js';
 import { parseHudWatchInterval, runHudWatchLoop } from './hud-watch.js';
@@ -2503,6 +2504,7 @@ program.addCommand(mcpCommand());
 program.addCommand(webchatCommand());
 program.addCommand(watchCommand());
 program.addCommand(channelCommand());
+program.addCommand(commitmentsCommand());
 
 /**
  * Returns the fully-configured commander program.
