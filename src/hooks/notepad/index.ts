@@ -365,10 +365,12 @@ export function pruneOldEntries(
       const { body } = section;
 
       // Match visible timestamps outside comments, but keep offsets into the original text.
+      // A comment cannot run across an entry heading, so an unclosed `<!--` in an old note
+      // cannot hide the newer entries after it.
       const entryHeading = /^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2})$/;
       const entries: Array<{ timestamp: string; start: number }> = [];
       let start = 0;
-      for (const token of body.matchAll(/<!--[\s\S]*?-->|\r?\n|$/g)) {
+      for (const token of body.matchAll(/<!--(?:(?!\r?\n### \d{4}-\d{2}-\d{2} \d{2}:\d{2}(?=\r?\n|$))[\s\S])*?-->|\r?\n|$/g)) {
         if (token[0].startsWith("<!--")) continue;
         const line = body.slice(start, token.index);
         const heading = entryHeading.exec(line.replace(HTML_COMMENTS, ""));
