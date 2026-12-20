@@ -149,6 +149,8 @@ Denies Task/Agent calls whose `subagent_type` names a bundled skill (issue #3667
 The exact canonical shipped script runs in the trusted Worker path; untrusted paths, event mismatches, and extra arguments retain the isolated child-process fallback.
 With `OMC_SHELL_CHECKS=1` it also checks Bash and PowerShell commands, and `Write`, `Edit`, `MultiEdit` and `NotebookEdit` calls aimed at a path under `/dev`, before they run (see [Shell Checks](#shell-checks-scriptslibshell-checksmjs)).
 
+The agent-spawn preflight context gate (`evaluateAgentHeavyPreflight` in `scripts/lib/pre-tool-enforcer-preflight.mjs`) was removed. `Agent` calls were never blocked by it, and a `Task` call is no longer blocked from the transcript context percentage. `OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD` is retired and has no effect; a SessionStart with it set prints a notice. To guard context near the end of a session, set `OMC_CONTEXT_GUARD_THRESHOLD` for `context-guard-stop.mjs` (see [Stop](#stop)).
+
 ### Denial counter
 
 The variables for this section are in the [Jev environment variables](JEV.md#environment-variables) table of `docs/JEV.md`.

@@ -1236,6 +1236,30 @@ describe('pre-tool-enforcer fallback gating (issue #970)', () => {
     expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).toBeUndefined();
   });
 
+  it('ignores OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD after the preflight gate removal', () => {
+    const transcriptPath = join(tempDir, 'transcript.jsonl');
+    writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%
+
+    const output = runPreToolEnforcerWithEnv(
+      {
+        tool_name: 'Task',
+        toolInput: {
+          subagent_type: 'oh-my-claudecode:executor',
+          description: 'Implement feature',
+          prompt: 'Add a small helper.',
+        },
+        cwd: tempDir,
+        transcript_path: transcriptPath,
+        session_id: 'session-retired-preflight-env',
+      },
+      { OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '10' },
+    );
+
+    expect(output.decision).toBeUndefined();
+    expect(output.continue).toBe(true);
+    expect((output.hookSpecificOutput as Record<string, unknown> | undefined)?.permissionDecision).toBeUndefined();
+  });
+
   it('allows a Read when transcript context is high', () => {
     const transcriptPath = join(tempDir, 'transcript.jsonl');
     writeTranscriptWithContext(transcriptPath, 1000, 900); // 90%

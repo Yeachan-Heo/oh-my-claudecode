@@ -2859,7 +2859,7 @@ let contentRuleContext = null;
 function withContentRuleContext(output) {
   if (!contentRuleContext || !output || typeof output !== 'object') return output;
   const hookOutput = output.hookSpecificOutput && typeof output.hookSpecificOutput === 'object' ? output.hookSpecificOutput : {};
-  // A refusal in any form (a deny, the `decision: block` of the agent-heavy preflight, a stop) keeps the rules for the next call.
+  // A refusal in any form (a deny, a stop) keeps the rules for the next call.
   if (hookOutput.permissionDecision === 'deny' || output.decision === 'block' || output.continue === false) return output;
   const { text, commit } = contentRuleContext;
   contentRuleContext = null;
