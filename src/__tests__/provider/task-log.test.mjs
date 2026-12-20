@@ -539,4 +539,33 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     runCase('valid start_sha, unmerged branch', 'valid');
     runCase('unresolvable start_sha, unmerged branch', 'invalid');
   });
+
+  it('(23) diff.relative=true with a task cwd in a subdirectory: a worker change outside that subdirectory still counts, so a valid success is not downgraded', () => {
+    const f = fixture();
+    const { taskRow } = logModule();
+    const repo = join(f.dir, 'repo');
+    const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, 'git init');
+    mkdirSync(join(repo, 'sub'), { recursive: true });
+    writeFileSync(join(repo, 'sub', 'in.txt'), 'in\n');
+    writeFileSync(join(repo, 'sibling.txt'), 'base\n');
+    assert.equal(git('add', '.').status, 0, 'git add');
+    assert.equal(git('commit', '-q', '-m', 'base').status, 0, 'git commit base');
+    assert.equal(git('config', 'diff.relative', 'true').status, 0, 'git config diff.relative');
+    const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    const z = buildTask(f, {});
+    const branch = `omc-team/${z.team}/executor`;
+    assert.equal(git('checkout', '-q', '-b', branch).status, 0, 'checkout branch');
+    writeFileSync(join(repo, 'sibling.txt'), 'worker work\n');
+    assert.equal(git('commit', '-q', '-am', 'worker').status, 0, 'worker commit');
+    assert.equal(git('checkout', '-q', main).status, 0, 'back to main');
+    const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+    writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: join(repo, 'sub') }));
+    const w = taskRow(z.id, { env: f.env });
+    assert.equal(w.branch, branch);
+    assert.equal(w.files_changed, 1, 'a change outside the task cwd is counted, not filtered by diff.relative');
+    assert.equal(w.added, 1);
+    assert.equal(w.removed, 1);
+    assert.ok(!w.warnings.includes('success_without_changes'), 'a valid success with work outside the cwd is not downgraded');
+  });
 });
