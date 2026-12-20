@@ -193,4 +193,26 @@ describe("session-end OpenClaw behavior (issue #1456)", () => {
       expect.objectContaining({ sessionId: 'session-claw-off' }),
     );
   });
+
+  it('sends no OpenClaw wake from a child that lacks the switch, for a session that was off-record when it ended', async () => {
+    vi.stubEnv('OMC_OPENCLAW', '1');
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    vi.stubEnv('OMC_JEV_LOG_DIR', path.join(tmpDir, 'jev-logs'));
+    setOffRecord({ sessionId: 'session-claw-off-child', offRecord: true });
+
+    await processSessionEnd({
+      session_id: 'session-claw-off-child',
+      transcript_path: transcriptPath,
+      cwd: tmpDir,
+      permission_mode: 'default',
+      hook_event_name: 'SessionEnd',
+      reason: 'clear',
+    });
+    // The worker and the action runner start with an allowlisted environment: no OMC_OFF_RECORD, no OMC_JEV_LOG_DIR.
+    vi.stubEnv('OMC_OFF_RECORD', '');
+    vi.stubEnv('OMC_JEV_LOG_DIR', '');
+    await runSessionEndOpenClaw(tmpDir, 'session-claw-off-child');
+
+    expect(wakeOpenClaw).not.toHaveBeenCalled();
+  });
 });
