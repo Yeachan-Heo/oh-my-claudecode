@@ -43,6 +43,7 @@ describe('secret tools', () => {
     const names = (env: Record<string, string>) => buildAllTools(env).map((t) => t.name);
     for (const name of ['secret_request', 'secret_list', 'secret_delete']) expect(names({})).not.toContain(name);
     expect(buildAllTools({}).filter((t) => t.category === 'secrets')).toEqual([]);
+    expect(buildAllTools({ OMC_ENABLE_TOOLS: 'secrets' }).filter((t) => t.category === 'secrets')).toHaveLength(3);
     expect(names({ OMC_ENABLE_TOOLS: 'secrets' })).toEqual(expect.arrayContaining(['secret_request', 'secret_list', 'secret_delete']));
     const listed = buildListToolsResponse('', buildAllTools({ OMC_ENABLE_TOOLS: 'secrets' }).filter((t) => t.category === 'secrets')).tools;
     expect(listed.map((t) => t.name).sort()).toEqual(['secret_delete', 'secret_list', 'secret_request']);

@@ -192,7 +192,7 @@ describe('protected secrets through the egress proxy', () => {
     expect(log).not.toContain(VALUE);
   });
 
-  it('keeps the CA, the log and the command output free of the value', async () => {
+  it('keeps the CA, the log and the command output free of the value when the service does not echo the request', async () => {
     let denied = { status: 0, stdout: '' };
     let quiet = { status: 0, stdout: '' };
     await withProxy(async (env) => {
@@ -215,7 +215,7 @@ describe('the rewrite of a protected marker', () => {
     const result = rewriteSecretCommand(`curl -H "Authorization: Bearer {{omc-secret:${KEY}}}" https://api.test/x`, { dir });
     expect(result?.deny).toBeUndefined();
     expect(result?.command).toMatch(new RegExp(`^omc secret proxy --names ${KEY} -- bash -c '`));
-    expect(result?.command).toContain(`$${KEY}`);
+    expect(result?.command).toContain('${' + KEY + '}');
     expect(result?.command).not.toContain(VALUE);
     expect(result?.command).not.toContain('{{omc-secret');
   });

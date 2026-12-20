@@ -9,6 +9,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ToolDef } from '../../../mcp/tool-registry.js';
 import { toolsCommand } from '../tools-serve.js';
 
+// A read-only tool that ran and succeeded, for the allow-list test: the exit code is about the tool's own result.
+const okTool: ToolDef = {
+  name: 'fake_ok',
+  description: 'answers a plain result',
+  schema: {},
+  annotations: { readOnlyHint: true },
+  handler: async () => ({ content: [{ type: 'text', text: 'fine' }] }),
+};
+
 // A read-only tool that ran and reported an error: the handler answers isError instead of throwing.
 const failingTool: ToolDef = {
   name: 'fake_failing',
@@ -70,11 +79,14 @@ describe('omc tools call', () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it('honours OMC_TOOLS_HTTP_ALLOW', async () => {
-    await toolsCommand({ env: { OMC_TOOLS_HTTP_ALLOW: 'state_clear' } }).parseAsync(
-      ['call', 'state_clear', '--args', JSON.stringify({ mode: 'ralph', workingDirectory: dir })],
+  it('runs a tool named in OMC_TOOLS_HTTP_ALLOW and exits 0 for its success', async () => {
+    await toolsCommand({ env: { OMC_TOOLS_HTTP_ALLOW: 'fake_ok' }, tools: [okTool] }).parseAsync(
+      ['call', 'fake_ok', '--args', '{}'],
       { from: 'user' },
     );
+    const body = JSON.parse(logs.join('\n')) as { ok: boolean; result: { isError?: boolean } };
+    expect(body.ok).toBe(true);
+    expect(body.result.isError).not.toBe(true);
     expect(process.exitCode ?? 0).toBe(0);
   });
 
