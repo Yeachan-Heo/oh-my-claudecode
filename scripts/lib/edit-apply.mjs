@@ -19,7 +19,7 @@ const CUT_RANGE = /^CUT (\d+)\.=(\d+)$/;
 const PUT_BLOCK = /^PUT (\d+)\*:$/;
 const CUT_BLOCK = /^CUT (\d+)\*$/;
 const MV = /^MV (.+)$/;
-const BODY_ROW = /^\+(.*)$/;
+const BODY_ROW = /^\+(.*)$/s;
 const ESCAPED_HEADER = /^\\+(?:@@:|\[)/;
 const BARE_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const FIND_ACTIONS = new Set(['@@:rep', '@@:repn', '@@:before', '@@:after']);
@@ -272,7 +272,7 @@ function substitute(body, captured) {
 // @@:repn on a bare identifier: every whole-word occurrence on every line becomes the one replacement line.
 function bareIdentifierRepn(lines, word, body) {
   if (body.length !== 1) fail('parse', '@@:repn on an identifier takes one replacement line');
-  const pattern = new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExp(word)}(?![A-Za-z0-9_$])`, 'g');
+  const pattern = new RegExp(`(?<![\\p{ID_Continue}$])${escapeRegExp(word)}(?![\\p{ID_Continue}$])`, 'gu');
   const ops = [];
   let matched = 0;
   lines.forEach((line, i) => {
@@ -348,9 +348,20 @@ export function applyOps(lines, ops) {
     if (ranges[k - 1].b > ranges[k].a) fail('overlap', 'two operations change the same line');
   }
   for (const gap of gaps.keys()) {
-    for (const range of ranges) {
-      if (range.a < gap && gap < range.b) fail('overlap', 'an insert falls inside a changed range');
+    // Ranges are sorted and disjoint, so only the last range that starts before the gap can contain it.
+    let lo = 0;
+    let hi = ranges.length - 1;
+    let before = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (ranges[mid].a < gap) {
+        before = ranges[mid];
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
     }
+    if (before && gap < before.b) fail('overlap', 'an insert falls inside a changed range');
   }
   const starts = new Map(ranges.map((range) => [range.a, range]));
   const out = [];

@@ -107,6 +107,23 @@ describe('hashline operations', () => {
     expect(out[200_000]).toBe('r0');
   });
 
+  it('validates many insert boundaries without an all-pairs scan', () => {
+    const count = 50_000;
+    const lines = Array.from({ length: count }, (_, index) => `l${index}`);
+    const ops = Array.from({ length: count }, (_, index) => [
+      { type: 'range' as const, a: index, b: index + 1, body: ['x'] },
+      { type: 'insert' as const, gap: index + 1, body: ['y'] },
+    ]).flat();
+    expect(applyOps(lines, ops)).toHaveLength(2 * count);
+  });
+
+  it('reads a + body that contains a Unicode line separator', () => {
+    const lineSeparator = String.fromCharCode(0x2028);
+    const paragraphSeparator = String.fromCharCode(0x2029);
+    expect(hashlineOps('a\n', ['PUT 1.=1:', `+${lineSeparator}x`])).toBe(`${lineSeparator}x\n`);
+    expect(hashlineOps('a\n', ['PUT 1.=1:', `+x${paragraphSeparator}y`])).toBe(`x${paragraphSeparator}y\n`);
+  });
+
   it('parses a block operation but refuses it in applyOps until the caller resolves it', () => {
     expect(parseHashline(['CUT 2*']).ops).toEqual([{ type: 'block', line: 2, cut: true, body: [] }]);
     expect(parseHashline(['PUT 2*:', '+x']).ops).toEqual([{ type: 'block', line: 2, cut: false, body: ['x'] }]);
@@ -156,6 +173,20 @@ describe('find operations', () => {
     expect(
       findEdit('foo\nbar\n', '@@:open a\n@@:find\nfoo\n@@:repn\nfoo\n@@:find\nbar\n@@:rep\nbaz'),
     ).toBe('foo\nbaz\n');
+  });
+
+  it('keeps Unicode identifier neighbors out of a bare-identifier replacement', () => {
+    const file = `foo\u00e9\n\u03b1foo\nfoo\n`;
+    expect(findEdit(file, '@@:open a\n@@:find\nfoo\n@@:repn\nbar')).toBe(`foo\u00e9\n\u03b1foo\nbar\n`);
+  });
+
+  it('refuses a bare-identifier repn with no replacement line or more than one', () => {
+    expect(errorCode(() => findEdit('foo\n', '@@:open a\n@@:find\nfoo\n@@:repn'))).toBe('parse');
+    expect(errorCode(() => findEdit('foo\n', '@@:open a\n@@:find\nfoo\n@@:repn\nx\ny'))).toBe('parse');
+  });
+
+  it('refuses a bare-identifier repn with no whole-word match with no_match', () => {
+    expect(errorCode(() => findEdit('x\n', '@@:open a\n@@:find\nfoo\n@@:repn\nbar'))).toBe('no_match');
   });
 
   it('replaces every match of a multi-line block with @@:repn', () => {
