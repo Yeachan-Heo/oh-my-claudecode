@@ -1108,9 +1108,12 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     const second = await pidNow();
     expect(second).not.toBe(first);
 
-    // A tier that moves to the chat-completions wire.
-    write({ ...plain, opus: { id: 'beta-xl', wireApi: 'chat-completions' } });
-    expect((await boot()).out).not.toContain('already running');
+    // The fallback moves to the chat-completions wire: a profile translates all of its tiers or none, so every tier names it.
+    const translated = (tiers) => ({ ...tiers, ...Object.fromEntries(['opus', 'sonnet', 'haiku'].map((tier) => [tier, { ...tiers[tier], wireApi: 'chat-completions' }])) });
+    write(translated({ ...plain, opus: { id: 'beta-xl' } }));
+    const replaced = await boot();
+    expect(replaced.code, replaced.err).toBe(0);
+    expect(replaced.out).not.toContain('already running');
     expect(await pidNow()).not.toBe(second);
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
