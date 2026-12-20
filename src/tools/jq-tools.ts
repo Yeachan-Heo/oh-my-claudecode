@@ -21,9 +21,13 @@ export const JQ_OUTPUT_MAX_BYTES = 64 * 1024;
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** Reads a JSON file for jq. The size is checked before the file is read. */
+/** Reads a JSON file for jq. The file must be a regular file and its size is checked before it is read. */
 export function readJqFile(path: string): string {
-  if (statSync(path).size > JQ_MAX_FILE_BYTES) {
+  const stat = statSync(path);
+  if (!stat.isFile()) {
+    throw new Error(`not a regular file: ${path}`);
+  }
+  if (stat.size > JQ_MAX_FILE_BYTES) {
     throw new Error(`file is larger than ${JQ_MAX_FILE_BYTES} bytes: ${path}`);
   }
   return readFileSync(path, 'utf8');

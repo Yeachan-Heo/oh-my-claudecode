@@ -33,13 +33,22 @@ export function toolWorkerScriptPath(): string {
 }
 
 /**
+ * Heap limit of a tool worker, in MB. A task that reaches it ends its own worker, not the MCP server. It bounds the JS
+ * heap only; WebAssembly memory is not counted here.
+ */
+const TOOL_WORKER_MAX_OLD_GENERATION_MB = 1024;
+
+/**
  * Runs `task` with `payload` in a worker and resolves with its result. A run that is still going after `timeoutMs` is
  * stopped (the worker is terminated) and the promise rejects; the next call starts a new worker.
  */
 export async function runInWorker(task: string, payload: unknown, timeoutMs: number): Promise<unknown> {
   const script = toolWorkerScriptPath();
   return new Promise((resolve, reject) => {
-    const worker = new Worker(script, { workerData: { task, payload } });
+    const worker = new Worker(script, {
+      workerData: { task, payload },
+      resourceLimits: { maxOldGenerationSizeMb: TOOL_WORKER_MAX_OLD_GENERATION_MB },
+    });
     const timer = setTimeout(() => {
       void worker.terminate();
       reject(new ToolTaskTimeoutError(task, timeoutMs));
