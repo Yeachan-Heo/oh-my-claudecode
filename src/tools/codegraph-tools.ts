@@ -4,7 +4,7 @@
  * never edits files. Opt-in group `codegraph` (OMC_ENABLE_TOOLS). Ported from gajae-code docs/codegraph-custom-tool.md (MIT).
  */
 
-import { execFile, type ChildProcess } from 'child_process';
+import { spawn, type ChildProcess } from 'child_process';
 import { statSync } from 'fs';
 import { isAbsolute } from 'path';
 import { z } from 'zod';
@@ -71,9 +71,30 @@ interface CodeNode extends CodeRef {
 /** Children of running queries, so the MCP shutdown can kill them instead of orphaning them. */
 const activeChildren = new Set<ChildProcess>();
 
+/**
+ * Kills the child and its descendants. On POSIX the CLI runs in its own process group (detached), so the group is
+ * killed: a launcher that spawns the CLI instead of replacing itself with it must not leave the CLI behind.
+ */
+function killChildTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (pid === undefined) return;
+  if (process.platform === 'win32') {
+    // Windows has no process groups: taskkill ends the tree.
+    const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    killer.on('error', () => child.kill('SIGKILL'));
+    return;
+  }
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    // The group may already be gone; kill the direct child anyway.
+    child.kill('SIGKILL');
+  }
+}
+
 /** Kills the children of running queries; the standalone MCP server calls this on shutdown. */
 export function killActiveCodegraphChildren(): void {
-  for (const child of activeChildren) child.kill('SIGKILL');
+  for (const child of activeChildren) killChildTree(child);
   activeChildren.clear();
 }
 
@@ -109,47 +130,70 @@ export function runCodegraphCli(
 ): Promise<CodegraphRun> {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const child = execFile(
-      file,
-      args,
-      { cwd, maxBuffer: CLI_STDOUT_MAX_BYTES, encoding: 'utf8', windowsHide: true },
-      (error, stdout, stderr) => {
-        if (settled) return;
-        settled = true;
-        activeChildren.delete(child);
-        clearTimeout(deadline);
-        if (!error) {
-          resolve({ code: 0, stdout, stderr });
-          return;
-        }
-        if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-          reject(new Error('codegraph output is too large.'));
-          return;
-        }
-        if (typeof error.code === 'number') {
-          resolve({ code: error.code, stdout, stderr });
-          return;
-        }
-        // A signal termination carries its diagnostics in the error message, so it is routed through the same bounded,
-        // untrusted diagnostic path as a nonzero exit (a crash must not escape the frame or the output cap).
-        if (error.signal) {
-          const signal = `codegraph was terminated by signal ${error.signal}.`;
-          // The signal note comes first, so the cap cannot cut it away from the diagnostics.
-          resolve({ code: 1, stdout, stderr: [signal, stderr.trim()].filter(Boolean).join('\n') });
-          return;
-        }
-        reject(error);
-      },
-    );
-    activeChildren.add(child);
-    // The deadline is enforced here, not by execFile's timeout: that timeout only sends a signal, so a CLI that ignores
-    // SIGTERM would keep the request and its child alive. SIGKILL cannot be ignored, and the promise settles on time.
-    const deadline = setTimeout(() => {
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    // A process group of its own (POSIX), so the deadline settles even when the CLI is a launcher with descendants.
+    const child = spawn(file, args, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+    });
+    const settle = (finish: () => void): void => {
       if (settled) return;
       settled = true;
       activeChildren.delete(child);
-      child.kill('SIGKILL');
-      reject(new Error(`codegraph timed out after ${Math.round(timeoutMs / 1000)} s.`));
+      clearTimeout(deadline);
+      finish();
+    };
+    const outputTooLarge = (): void =>
+      settle(() => {
+        killChildTree(child);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        reject(new Error('codegraph output is too large.'));
+      });
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > CLI_STDOUT_MAX_BYTES) outputTooLarge();
+      else stdoutChunks.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      stderrBytes += chunk.length;
+      if (stderrBytes > CLI_STDOUT_MAX_BYTES) outputTooLarge();
+      else stderrChunks.push(chunk);
+    });
+    // A spawn failure (ENOENT, EACCES) has no exit code; reject it so the handler's install advice still applies.
+    child.on('error', (error) => settle(() => reject(error)));
+    child.on('close', (code, signal) => {
+      settle(() => {
+        const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+        const stderr = Buffer.concat(stderrChunks).toString('utf8');
+        // A signal termination carries its diagnostics in the error message, so it is routed through the same bounded,
+        // untrusted diagnostic path as a nonzero exit (a crash must not escape the frame or the output cap).
+        if (signal) {
+          const signalNote = `codegraph was terminated by signal ${signal}.`;
+          // The signal note comes first, so the cap cannot cut it away from the diagnostics.
+          resolve({ code: 1, stdout, stderr: [signalNote, stderr.trim()].filter(Boolean).join('\n') });
+          return;
+        }
+        resolve({ code: code ?? 1, stdout, stderr });
+      });
+    });
+    activeChildren.add(child);
+    // The deadline is enforced here: SIGKILL cannot be ignored, and the promise settles on time even when a launcher
+    // keeps running.
+    const deadline = setTimeout(() => {
+      settle(() => {
+        killChildTree(child);
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        reject(new Error(`codegraph timed out after ${Math.round(timeoutMs / 1000)} s.`));
+      });
     }, timeoutMs);
   });
 }

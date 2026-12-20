@@ -69,6 +69,28 @@ if (${options.sleepMs ?? 0} > 0) setTimeout(finish, ${options.sleepMs ?? 0}); el
   return argvFile;
 }
 
+/**
+ * A launcher CLI: it spawns a SIGTERM-ignoring descendant and then waits, like a wrapper that does not replace itself
+ * with the CLI. Killing only the launcher leaves the descendant behind.
+ */
+function launcherCli(label: string): { file: string; descendantPidFile: string } {
+  const file = join(dir, `launcher-${label}`);
+  const descendantPidFile = join(dir, `launcher-${label}.descendant.pid`);
+  writeFileSync(
+    file,
+    `#!/usr/bin/env node
+const { spawn } = require('child_process');
+const fs = require('fs');
+const descendant = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+fs.writeFileSync(${JSON.stringify(descendantPidFile)}, String(descendant.pid));
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);
+`,
+  );
+  chmodSync(file, 0o755);
+  return { file, descendantPidFile };
+}
+
 function calledWith(argvFile: string): string[] | undefined {
   return existsSync(argvFile) ? (JSON.parse(readFileSync(argvFile, 'utf8')) as string[]) : undefined;
 }
@@ -248,6 +270,41 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     expect(result.content[0].text).not.toContain('codegraph init');
   });
 
+  it('reports an empty answer as no output', async () => {
+    fakeCli({ stdout: '' });
+    const result = await run({ op: 'callers', target: 'foo' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('returned no output');
+  });
+
+  it('reports a search answer that is not a list of symbols', async () => {
+    fakeCli({ stdout: JSON.stringify({ node: { name: 'foo' } }) });
+    const result = await run({ op: 'search', target: 'foo' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('search returned no list of symbols');
+  });
+
+  it('reports a callers answer that has no callers list', async () => {
+    fakeCli({ stdout: JSON.stringify({ symbol: 'foo' }) });
+    const result = await run({ op: 'callers', target: 'foo' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('has no list "callers"');
+  });
+
+  it('reports a null answer as no object', async () => {
+    fakeCli({ stdout: 'null' });
+    const result = await run({ op: 'callees', target: 'foo' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('returned no object');
+  });
+
+  it('reports a scalar answer as no object', async () => {
+    fakeCli({ stdout: '42' });
+    const result = await run({ op: 'status' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('returned no object');
+  });
+
   it('passes the requested limit to callers and callees', async () => {
     const argvFile = fakeCli({ stdout: JSON.stringify({ symbol: 'foo', callers: [] }) });
     await run({ op: 'callers', target: 'foo', limit: 5 });
@@ -353,6 +410,25 @@ describe.skipIf(!POSIX)('codegraph CLI calls', () => {
     const result = await run({ op: 'status' });
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('npm i -g @colbymchenry/codegraph');
+  });
+
+  it('kills the descendants of a launcher at the deadline, not only the launcher', async () => {
+    if (!POSIX) return;
+    const { file, descendantPidFile } = launcherCli('deadline');
+    await expect(runCodegraphCli(file, [], dir, 300)).rejects.toThrow(/timed out/);
+    const pid = Number(readFileSync(descendantPidFile, 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
+  });
+
+  it('kills the descendants of a launcher on MCP shutdown', async () => {
+    if (!POSIX) return;
+    const { file, descendantPidFile } = launcherCli('shutdown');
+    const running = runCodegraphCli(file, [], dir);
+    await vi.waitFor(() => expect(existsSync(descendantPidFile)).toBe(true));
+    killActiveCodegraphChildren();
+    await running;
+    const pid = Number(readFileSync(descendantPidFile, 'utf8'));
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
   });
 
   it('kills a running query on MCP shutdown, so no CLI is orphaned', async () => {
