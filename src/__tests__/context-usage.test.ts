@@ -489,4 +489,56 @@ describe('resolveAutoCompactAnchor', () => {
       windowTokens: 200000,
     });
   });
+
+  it('takes the window from OMC_PRESSURE_WINDOW_TOKENS, not from context_window_size', async () => {
+    const sessionId = 'anchor-window-source';
+    writeHudCache(sessionId, makeHudPayload({
+      context_window: {
+        context_window_size: 1000000,
+        total_input_tokens: 0,
+        current_usage: { input_tokens: 1000, cache_creation_input_tokens: 200, cache_read_input_tokens: 300 },
+      },
+    }));
+
+    expect(await withWindow(() => resolveAutoCompactAnchor({ session_id: sessionId }, tempDir))).toEqual({
+      totalInputTokens: 1500,
+      windowTokens: 200000,
+    });
+  });
+
+  it('returns null without a HUD cache', async () => {
+    expect(await withWindow(() => resolveAutoCompactAnchor({ session_id: 'anchor-no-cache' }, tempDir))).toBeNull();
+  });
+
+  it('returns null without OMC_PRESSURE_WINDOW_TOKENS', async () => {
+    const sessionId = 'anchor-no-window';
+    writeHudCache(sessionId, makeHudPayload({
+      context_window: {
+        context_window_size: 200000,
+        total_input_tokens: 90000,
+        current_usage: { input_tokens: 1000, cache_creation_input_tokens: 200, cache_read_input_tokens: 300 },
+      },
+    }));
+
+    const previous = process.env.OMC_PRESSURE_WINDOW_TOKENS;
+    delete process.env.OMC_PRESSURE_WINDOW_TOKENS;
+    try {
+      expect(await resolveAutoCompactAnchor({ session_id: sessionId }, tempDir)).toBeNull();
+    } finally {
+      if (previous !== undefined) process.env.OMC_PRESSURE_WINDOW_TOKENS = previous;
+    }
+  });
+
+  it('returns null when a usage part is negative instead of summing it', async () => {
+    const sessionId = 'anchor-negative-part';
+    writeHudCache(sessionId, makeHudPayload({
+      context_window: {
+        context_window_size: 200000,
+        total_input_tokens: 90000,
+        current_usage: { input_tokens: -100, cache_creation_input_tokens: 0, cache_read_input_tokens: 500 },
+      },
+    }));
+
+    expect(await withWindow(() => resolveAutoCompactAnchor({ session_id: sessionId }, tempDir))).toBeNull();
+  });
 });

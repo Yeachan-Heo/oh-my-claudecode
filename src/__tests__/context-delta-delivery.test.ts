@@ -111,7 +111,9 @@ describe('deliverContext', () => {
 /* The Stop and SessionStart hooks as subprocesses: the wiring of the delta delivery, not only the module. */
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const RALPH_FIXED = 'Work is NOT done. Continue working.\nWhen FULLY complete (after Architect verification), run /oh-my-claudecode:cancel to cleanly exit ralph mode and clean up all state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.';
+const RALPH_IMPERATIVE = 'Work is NOT done. Continue working.';
+const RALPH_CANCEL = 'When FULLY complete (after Architect verification), run /oh-my-claudecode:cancel to cleanly exit ralph mode and clean up all state files. If cancel fails, retry with /oh-my-claudecode:cancel --force.';
+const RALPH_FIXED = `${RALPH_IMPERATIVE}\n${RALPH_CANCEL}`;
 const RALPH_PROMPT = 'finish the phase';
 const ON = { OMC_CONTEXT_DELTA: '1' };
 const OFF = {};
@@ -180,8 +182,9 @@ describe('OMC_CONTEXT_DELTA wiring in the Stop and SessionStart hooks', () => {
     runHook('session-start.mjs', { hook_event_name: 'SessionStart', session_id: sessionId, source }, env);
   };
 
+  // The imperative line always goes out in full; the reminder covers the exit sentence only.
   const reminderOf = (fixed: string) => new RegExp(
-    `^\\[RALPH LOOP - ITERATION \\d+/100\\] \\[ralph unchanged since the last turn, sha ${sha256(fixed).slice(0, 8)}; full text: [^\\]]+\\]\\nTask: ${RALPH_PROMPT}$`,
+    `^\\[RALPH LOOP - ITERATION \\d+/100\\] Work is NOT done\\. Continue working\\.\\n\\[ralph unchanged since the last turn, sha ${sha256(fixed).slice(0, 8)}; full text: [^\\]]+\\]\\nTask: ${RALPH_PROMPT}$`,
   );
 
   it('keeps the ralph Stop text byte for byte with the switch unset', () => {
@@ -193,16 +196,31 @@ describe('OMC_CONTEXT_DELTA wiring in the Stop and SessionStart hooks', () => {
   it('sends the ralph text in full first and a reminder on the next Stop, with the switch on', () => {
     writeRalphState('delta-on');
     expect(stopReason('delta-on', ON)).toBe(`[RALPH LOOP - ITERATION 2/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
-    expect(stopReason('delta-on', ON)).toMatch(reminderOf(RALPH_FIXED));
+    expect(stopReason('delta-on', ON)).toMatch(reminderOf(RALPH_CANCEL));
   });
 
   it('sends the ralph text in full again after a SessionStart compact, and keeps the reminder after startup', () => {
     writeRalphState('delta-epoch');
     stopReason('delta-epoch', ON);
-    expect(stopReason('delta-epoch', ON)).toMatch(reminderOf(RALPH_FIXED));
+    expect(stopReason('delta-epoch', ON)).toMatch(reminderOf(RALPH_CANCEL));
     sessionStart('delta-epoch', 'startup', ON);
-    expect(stopReason('delta-epoch', ON)).toMatch(reminderOf(RALPH_FIXED));
+    expect(stopReason('delta-epoch', ON)).toMatch(reminderOf(RALPH_CANCEL));
     sessionStart('delta-epoch', 'compact', ON);
     expect(stopReason('delta-epoch', ON)).toBe(`[RALPH LOOP - ITERATION 5/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
+  });
+
+  it('raises the epoch of the Stop state root at a SessionStart compact, and only with the switch on', () => {
+    const epochFile = join(omcStateDir, 'non-git', 'state', 'context-delivery', 'delta-bump', 'state.json');
+    sessionStart('delta-bump', 'compact', OFF);
+    expect(existsSync(epochFile)).toBe(false);
+    sessionStart('delta-bump', 'compact', ON);
+    expect(JSON.parse(readFileSync(epochFile, 'utf8')).epoch).toBe(1);
+  });
+
+  it('sends the full ralph text when the delta state cannot be written, so the Stop still continues the loop', () => {
+    writeRalphState('delta-broken');
+    // A file where the delta directory belongs: the delivery throws, and the Stop answers with the full text.
+    writeFileSync(join(omcStateDir, 'non-git', 'state', 'context-delivery'), 'not a directory');
+    expect(stopReason('delta-broken', ON)).toBe(`[RALPH LOOP - ITERATION 2/100] ${RALPH_FIXED}\nTask: ${RALPH_PROMPT}`);
   });
 });

@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 // @ts-expect-error Standalone hook runtime source is intentionally JavaScript-only.
 import { composeToolOutput } from '../../scripts/post-tool-verifier.mjs';
@@ -101,6 +102,14 @@ describe('fitToBudget', () => {
     expect(out.length).toBeLessThanOrEqual(200);
     expect(out).toContain('/stored/original.txt');
   });
+
+  it('never cuts the path of the pointer, and keeps a text that a longer pointer would replace', () => {
+    const path = `/${'r'.repeat(80)}/state/compress/0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d/ab12cd34ef56.txt`;
+    const out = fitToBudget(distinctText(40000), 300, path);
+    expect(out.startsWith('Tool output omitted by OMC pressure budget (40000 chars), full output: ')).toBe(true);
+    expect(out.endsWith(path)).toBe(true);
+    expect(fitToBudget('x'.repeat(60), 0, path)).toBe('x'.repeat(60));
+  });
 });
 
 describe('pressure stage in composeToolOutput', () => {
@@ -136,6 +145,29 @@ describe('pressure stage in composeToolOutput', () => {
     expect(switchOff.updatedToolOutput).toBeUndefined();
   });
 
+  it('stores and shows only masked text when redaction is off', () => {
+    const token = `ghp_${'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'}`;
+    const composed = pressureCall('pressure-masked', `${token}\n${distinctText(40000, 'm')}`, 176000, { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' });
+    const out = composed.updatedToolOutput;
+    expect(out.stdout).toContain(MARKER);
+    expect(out.stdout).not.toContain(token);
+    const path = out.stdout.split('full output: ')[1].replace(/]$/, '');
+    expect(readFileSync(path, 'utf8')).not.toContain(token);
+  });
+
+  it('cuts only the stdout of a Bash result and leaves a large stderr whole and uncounted', () => {
+    const stderr = distinctText(100000, 'e');
+    const composed = withEnv({ OMC_PRESSURE_OUTPUT: '1', CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90' }, () =>
+      composeToolOutput(
+        { tool_name: 'Bash', tool_response: { stdout: distinctText(40000, 'o'), stderr, interrupted: false, isImage: false }, session_id: 'pressure-stderr' },
+        '',
+        { stateRoot, pressure: anchor(176000) },
+      ),
+    );
+    expect(composed.updatedToolOutput.stdout).toContain(MARKER);
+    expect(composed.updatedToolOutput.stderr).toBe(stderr);
+  });
+
   it('shares the budget across the results of one session through the stored accepted count', () => {
     const session = 'pressure-shared';
     const outputs: string[] = [];
@@ -152,5 +184,54 @@ describe('pressure stage in composeToolOutput', () => {
     const total = outputs.reduce((sum, out) => sum + out.length, 0);
     expect(total).toBeLessThanOrEqual(40000 + 8 * 200);
     expect(outputs.at(-1)!.length).toBeLessThanOrEqual(200);
+  });
+});
+
+describe('pressure stage through the PostToolUse hook', () => {
+  it('cuts and masks a Bash stdout with the window from the HUD cache, and stores the masked original', () => {
+    const session = 'pressure-hook-spawn';
+    const token = `ghp_${'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2'}`;
+    const cacheDir = join(stateRoot, 'state', 'sessions', session);
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(join(cacheDir, 'hud-stdin-cache.json'), JSON.stringify({
+      cwd: home,
+      context_window: {
+        context_window_size: 200000,
+        total_input_tokens: 175000,
+        current_usage: { input_tokens: 175000, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      },
+    }));
+    const payload = {
+      session_id: session,
+      cwd: home,
+      hook_event_name: 'PostToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'cat big.log' },
+      tool_response: { stdout: `${token}\n${distinctText(40000, 'h')}`, stderr: 'warn: slow', interrupted: false, isImage: false },
+    };
+    const repoRoot = resolve(process.cwd());
+    const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(OMC_|CLAUDE|ANTHROPIC_|CODEX|DISABLE_OMC)/i.test(key)));
+    const stdout = execFileSync(process.execPath, [join(repoRoot, 'scripts', 'post-tool-verifier.mjs')], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      input: JSON.stringify(payload),
+      env: {
+        ...inherited,
+        HOME: home,
+        USERPROFILE: home,
+        OMC_STATE_DIR: stateDir,
+        CLAUDE_PLUGIN_ROOT: repoRoot,
+        OMC_PRESSURE_OUTPUT: '1',
+        OMC_PRESSURE_WINDOW_TOKENS: '200000',
+        CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '90',
+        OMC_REDACT_TOOL_OUTPUT: '1',
+      },
+    });
+    const out = JSON.parse(stdout.trim()).hookSpecificOutput.updatedToolOutput;
+    expect(out.stdout).toContain(MARKER);
+    expect(out.stdout).not.toContain(token);
+    expect(out.stderr).toBe('warn: slow');
+    const path = out.stdout.split('full output: ')[1].replace(/]$/, '');
+    expect(readFileSync(path, 'utf8')).not.toContain(token);
   });
 });
