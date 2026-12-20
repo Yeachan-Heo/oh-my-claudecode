@@ -1296,7 +1296,7 @@ function startServer(opts, auth, clientToken, onReady) {
           logger.line(`held status=${heldStatus} attempt=${attempts} transport failure`);
         }
 
-        const permanent = (held && isPermanentFailure(heldBuffer, held.upstreamRes.headers['content-encoding'], opts.patterns));
+        const permanent = result.failure === 'invalid' || (held && isPermanentFailure(heldBuffer, held.upstreamRes.headers['content-encoding'], opts.patterns));
         const exhausted = opts.retryMaxAttempts !== 0 && retries >= opts.retryMaxAttempts;
         if (permanent || exhausted) {
           status = heldStatus;
@@ -1350,7 +1350,7 @@ function startServer(opts, auth, clientToken, onReady) {
     if (!result.res) {
       const timedOut = result.failure === 'timeout';
       logger.line(`held status=${timedOut ? 504 : 502} account=${account} transport failure`);
-      return { kind: 'infra', status: timedOut ? 504 : 502, held: null, timedOut };
+      return { kind: 'infra', status: timedOut ? 504 : 502, held: null, timedOut, invalid: result.failure === 'invalid' };
     }
     const upstreamRes = result.res;
     const code = upstreamRes.statusCode;
@@ -1589,10 +1589,11 @@ function startServer(opts, auth, clientToken, onReady) {
         if (!(await sleep(retryDelay(count.throttle - 1), abort.signal))) return { status: '-', attempts };
         continue;
       }
-      // infra: one attempt and two retries on the first account of the request, one attempt on the next account
+      // infra: one attempt and two retries on the first account of the request, one attempt on the next account.
+      // A header value Node refuses (this account's key) fails the same way on a retry, so it goes straight to the next account.
       infraFirst = infraFirst ?? account;
       count.infra += 1;
-      if (count.infra < (account === infraFirst ? 3 : 1)) {
+      if (!outcome.invalid && count.infra < (account === infraFirst ? 3 : 1)) {
         drop();
         counters.retry_attempts += 1;
         if (!(await sleep(retryDelay(count.infra - 1), abort.signal))) return { status: '-', attempts };
@@ -1980,6 +1981,7 @@ async function commandStart(opts, env) {
       return false;
     }
     if (health && (health.values ?? '') !== valuesOf(opts)) {
+      await stopServer(dir, state);
       return false;
     }
     const limit = health ? health.limit : '?';
