@@ -171,6 +171,19 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     expect(refusalCode(() => attestBinary(loopB))).toBe('symlink_limit');
   });
 
+  it('reports binary_replaced when only a link of the path is replaced', () => {
+    const { dir, binary } = fixture();
+    const link = join(dir, 'codex-link');
+    symlinkSync(binary, link);
+    const attestation = attestBinary(link);
+    // A second link to the same target lives while the first does, so the rename cannot reuse its inode:
+    // the executable and every directory keep their identity and only the link of the path is new.
+    const replacement = join(dir, 'codex-link-replacement');
+    symlinkSync(binary, replacement);
+    renameSync(replacement, link);
+    expect(refusalCode(() => verifyAttestation(attestation))).toBe('binary_replaced');
+  });
+
   it('reports binary_replaced when only an ancestor directory is replaced', () => {
     const { dir, binary } = fixture();
     const attestation = attestBinary(binary);
