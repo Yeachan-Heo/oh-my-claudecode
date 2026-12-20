@@ -277,6 +277,37 @@ The `PostModelSwitch` hook is not in `hooks/hooks.json`. It needs host version 2
 
 Without this registration the overlay still applies from SessionStart, and a model change takes effect at the next SessionStart.
 
+### Tool pruning (`scripts/lib/toolprune.mjs`)
+
+Off unless `OMC_TOOLPRUNE` is `propose` or `apply`. With the switch on, the `PostToolUse` verifier records the project root (`cwd`) with each session's tool counts in the session statistics file; with it off, no project path is written. A candidate is `NotebookEdit` or an MCP tool of the OMC server (full name with the plugin prefix `mcp__plugin_oh-my-claudecode_t__`; a call under `mcp__t__` counts as the same tool) that no skill, agent, command and no `AGENTS.md` names. The tools that are never pruned are `Read`, `Edit`, `Write`, `Bash`, `Grep`, `Glob`, `Agent`, `Task`, `AskUserQuestion`, `TodoWrite`, the task-list tools, `WebSearch` and `WebFetch` (named by the external-context skill), the MCP tools that the skills, the agents, the commands or `AGENTS.md` name (LSP including `lsp_goto_definition`, AST-grep, `python_repl` which the scientist agent runs Python through, trace, wiki), and the state, notepad, project-memory and skill-loader tools that modes call.
+
+A candidate is proposed when none of the last `OMC_TOOLPRUNE_SESSIONS` sessions of the project, each with at least `OMC_TOOLPRUNE_MIN_CALLS` calls, used it. Fewer qualifying sessions propose nothing.
+
+- `omc toolprune status` shows the mode and whether the project is quiet (read only).
+- `omc toolprune propose` lists the proposal (needs `propose` or `apply`).
+- `omc toolprune apply` writes the proposal as `permissions.deny` into `.claude/settings.local.json` of the project (needs `apply`). It is refused while a session of the project was active within `OMC_TOOLPRUNE_QUIET_MINUTES`, and it refuses a settings file that is not valid JSON, leaving the file unchanged.
+- `omc toolprune restore` removes only the deny rules that `apply` added, recorded in `.omc/state/toolprune.json`. It is not sticky: with `OMC_TOOLPRUNE=apply` still set, the next quiet `SessionStart` writes the same rules again. Unset `OMC_TOOLPRUNE` to keep them off.
+- At `SessionStart`, mode `apply` writes the proposal once the project has been quiet for the window, and adds one line that names the number of tools and the restore command. Mode `propose` and unset write nothing.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `OMC_TOOLPRUNE` | (unset, off) | `propose` lists the unused tools; `apply` also writes them at `SessionStart`. Any other value is off. |
+| `OMC_TOOLPRUNE_SESSIONS` | `5` | Sessions of the project looked back over (positive integer; other values use the default). |
+| `OMC_TOOLPRUNE_MIN_CALLS` | `20` | Calls a session needs to count (positive integer; other values use the default). |
+| `OMC_TOOLPRUNE_QUIET_MINUTES` | `60` | Minutes with no active session of the project before `SessionStart` writes (positive integer; other values use the default). |
+
+The thresholds come from the TokenEconomizer README (MIT). The probe of the token saving (`scripts/probe-toolprune.mjs`) needs a logged-in Claude Code session and is run by the owner before `apply` is recommended.
+
+### Temp file tracking (`OMC_TEMP_CLEANUP`)
+
+Off unless `OMC_TEMP_CLEANUP` is `track` or `clean`. The `PostToolUse` verifier records a file when a `Write` call created it (the response is of type `create`; an overwrite is not tracked) or when a `Bash` `mktemp` call printed its path, and the file lies under `os.tmpdir()` and is named like a test (`test_*`, `*.test.*`) or a temp file (`tmp_*`, `*.tmp`, `scratch_*`). A default `mktemp` name (`tmp.XXXXXXXXXX`) matches none of these names, so it is not tracked; a template with a `tmp_` prefix (`mktemp /tmp/tmp_name.XXXX`) is. Never tracked: a file in the project (the hook's `cwd`, or a directory with a `.git` entry on the way up to the temp directory), in the scratchpad, under a `claude-*` directory, or a symlink. The tracking state is `<project>/.omc/state/sessions/<session>/temp-tracked.json`; decisions are appended to `temp-cleanup.log` in the same directory.
+
+- `track` only records.
+- `clean` also deletes at `SessionEnd`: the tracked test files of the ending session, the test files of sessions that ended with files left, and the tracked temp files older than seven days (at most 200 per run).
+- `omc tmp status`, `omc tmp dry-run` and `omc tmp clean` show or delete the tracked files on demand; `omc tmp forget <path>` stops tracking a file and keeps it.
+
+With the switch unset, nothing is tracked and the session-end outcome has no `tempCleanup` entry.
+
 ### InstructionsLoaded
 
 Fires when Claude Code loads a rule or instruction file natively. The load reason is `path_glob_match`, `nested_traversal`, `session_start` or `compact`. `scripts/instructions-loaded-journal.mjs` (matcher `*`, asynchronous, 3s) appends one line per load to a journal of the session, `<OMC state>/rules-injector/<session_id>.instructions-loaded.jsonl`, with the realpath of the file, the load reason and a timestamp. The journal writes no context.
@@ -346,7 +377,7 @@ Fires when Claude finishes a response.
 | Script | Role | Timeout |
 |--------|------|---------|
 | `context-guard-stop.mjs` | Blocks Stop to suggest `/compact` at `OMC_CONTEXT_GUARD_THRESHOLD` (default 75%) | 5s |
-| `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift | 3s |
+| `workflow-drift-guard.mjs` | Blocks narrow structured-question and fake-completion drift, and with `OMC_PLAN_TURN_GUARD=1` a plan-mode turn that ends with neither AskUserQuestion nor ExitPlanMode | 3s |
 | `persistent-mode.mjs` | Maintains active mode state (ralph, team, etc.) | 20s |
 | `code-simplifier.mjs` | Auto-simplifies modified files (opt-in) | 10s |
 
@@ -355,6 +386,16 @@ The Stop guard is independent of `omcHud.thresholds` and `omcHud.contextLimitWar
 To disable only this guard, set `OMC_SKIP_HOOKS=context-guard-stop` or append `context-guard-stop` to your existing comma-separated `OMC_SKIP_HOOKS` list.
 
 `persistent-mode` injects a reinforcement message like "The boulder never stops" when an active execution mode is running, prompting continued work. A fresh unconfirmed ultragoal is exempt while Claude `/goal` confirmation is pending; confirmed runs remain fail-closed.
+
+#### Plan turn guard (`scripts/lib/plan-turn-guard.mjs`)
+
+Opt-in with `OMC_PLAN_TURN_GUARD=1` (off by default; with it unset nothing is recorded and the Stop output is unchanged). A plan-mode turn of the main thread should end with a question through AskUserQuestion or with a plan through ExitPlanMode. `keyword-detector.mjs` records the prompt id and whether the prompt ends with `?`, `pre-tool-enforcer.mjs` records the last main-thread tool call of each plan-mode turn, and `workflow-drift-guard.mjs` blocks a Stop that follows neither. Subagent tool calls are not recorded. A Stop with `stop_hook_active: true` is never blocked and does not count. Each prompt is blocked at most twice; the count is kept per prompt id, not per run of consecutive Stops.
+
+The state is `<state root>/state/sessions/<session>/plan-turn.json`, one entry for the latest prompt. A new prompt replaces it. The standalone hook templates (`templates/hooks/keyword-detector.mjs`, `templates/hooks/pre-tool-use.mjs`) do not record the prompt or the tool, so the guard does not block with them.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_PLAN_TURN_GUARD` | (unset) | Only `1` enables the guard. Any other value leaves it off. |
 
 ### SessionEnd
 
@@ -675,6 +716,48 @@ The rewrites are not made for a multi-line command, a command with `pipefail` al
 Risk of the `tail` rewrite: after `pipefail` a command whose producer fails returns as a failed result. Claude Code keeps only the start and the end of a failed result, up to 10 000 characters. A script that relies on the exit code 0 of a pipeline despite a failing producer will see the failure. This is the intended signal.
 
 The `readonly` role summary (`[ROLE BASH]` message) leaves out the commands that the active `cat` or `search` rule refuses: `cat`, `head` and `tail` with `cat`, and `grep`, `rg` and `find` with `search`.
+
+#### Content Rules (`OMC_CONTENT_RULES`)
+
+Opt-in rule files that match the text of a tool call, a tool response or the final assistant message. Default off: `OMC_CONTENT_RULES=1` turns them on. The hooks read the rules from `dist/hooks/rules-injector`, so a build is needed; without `dist/` there are no content rules and one `dist-missing` row per agent and session.
+
+Where the rules are: `.omc/rules/` in the project, `~/.omc/rules/`, `.github/instructions` and `.cursor/rules`. A rule file has a `condition`. A file in `.claude/rules`, or in the rules directory of `CLAUDE_CONFIG_DIR` (`~/.claude/rules` by default), with a `condition` is skipped (the host loads those directories itself; the row says `host-loaded-dir`). Project `.omc/rules/` is ignored by git in repositories that ignore `.omc/`: put a rule that the team must share in `.github/instructions` or `.cursor/rules`.
+
+```markdown
+---
+condition: 'git\s+push\s+.*--force'
+action: deny
+on: tool-input
+tools: [Bash]
+---
+Never force push. Ask the user first.
+```
+
+Fields:
+
+- `condition`: a regular expression, matched case-insensitively (`conditionFlags` sets the flags: letters `i`, `m`, `s`; default `i`), or a list of `- pattern` lines (any one matches). A value without quotes or in single quotes is taken literally; in double quotes `\\` is a backslash and `\"` a quote. A pattern is never split on commas. An unquoted value that starts with `[` or `{`, or is a block scalar indicator (`|`, `>`), is not a pattern: the rule is skipped (row `invalid-field`), so such a pattern must be quoted.
+- `on`: `tool-input` (default; the text is every string value of the tool input, nested ones too, such as the `edits` of `MultiEdit` and the `new_source` of `NotebookEdit`, one per line; the JSON of the input when it has no string value), `tool-output` (the tool response, PostToolUse: the `stdout`, `stderr` and `result` fields of an object response, each matched on its own, or the text blocks of a list; key names and flags are not text) or `final-text` (the last assistant message, Stop and SubagentStop).
+- `tools`: tool names the rule applies to (default: all).
+- `globs`, `paths` or the Copilot `applyTo`: optional; they filter only a call that names a `file_path`, which must match one of them. A call without a `file_path` (Bash, final-text) is not filtered by them, so such a rule applies to it unless `tools` or `on` leave it out. An empty value is no filter. Use `tools` to scope a rule to a tool.
+- `action`: `deny` refuses the call with `[RULE <path>] <text>` as the reason (`on: tool-input` only); `remind` (default) adds the text to the context of the call and lets it pass.
+- `repeat`: `once` (default) adds a remind text once per session and agent; `always` adds it on every match.
+
+A rule with `on: final-text` blocks the stop with its text, once per session; a turn gets one block with the texts of all matching rules. A stop is never blocked when `stop_hook_active` is set, on a context-limit stop, on a user abort or on an authentication error. A SubagentStop content block is decided before the subagent tracker records the stop: the agent stays running and its completion gate is not counted for that stop.
+
+The Stop content block runs inside `context-guard-stop.mjs`: `OMC_SKIP_HOOKS=context-guard-stop` switches off that block only, and it runs only when the context check lets the stop continue. The SubagentStop block runs in `subagent-tracker.mjs`: `OMC_SKIP_HOOKS=subagent-stop` or `OMC_SKIP_HOOKS=subagent-tracker` switches it off, and so does `DISABLE_OMC=1`. When the verdict gate (`OMC_VERDICT_GATE=1`) blocks the same stop, the content block is not decided, so its rule is not used up unseen.
+
+Limits: the text is cut to 65 536 characters before matching. Each condition may take 100 ms on its own, and all conditions of one call together 500 ms. A condition that runs past its own 100 ms disables its rule for the rest of the agent's session (row `timeout`). A condition cut short by the 500 ms of the call, or a rule not reached before it ran out, is not disabled: the rule is skipped for that call (row `call-budget`). When the text is cut, a rule that does not match the cut text is skipped too (row `text-truncated`). A deny rule that is skipped refuses the call, with a reason that says the rule could not check it (fail closed); a long input to a deny rule is therefore refused, not passed.
+
+The state of the disabled and the fired rules is kept per agent and per session (`content-rules-<agent>.json`), so a timeout disables the rule for that agent only, and each agent logs its own `dist-missing` row once. A rule is identified by its file and its metadata and body, so two files with the same body do not share state.
+
+`safe-regex` refuses a pattern that can take exponential time when the rule loads (row `unsafe-condition`). It is found from the plugin root: without the `safe-regex` package there (for example a plugin install without `node_modules`) only the time limit applies. A pattern that does not compile is skipped (row `invalid-condition`); an unknown value of a field skips the rule (row `invalid-field`). A rule text is cut to 2 000 bytes, and the remind texts of one call to 4 000 bytes.
+
+With `OMC_CONTENT_RULES=1` a rule with `condition` is never a path rule: the path injector does not inject it. With the switch off such a file is a path rule, with its globs and `alwaysApply`, as before the content rules.
+
+The rules are found from the working directory up to the git root (outside git, up to the nearest project marker), and in the user rule directories. A project rule's globs are relative to the directory that holds its rule folder, so a rule in the repository root matches the same files from a sub-package session.
+
+The log `content-rules.jsonl` (in `OMC_JEV_LOG_DIR`, or the `jev` state directory) holds the rule path, the reason and the session: no rule text, no matched text. Reasons: `host-loaded-dir`, `invalid-field`, `invalid-condition`, `unsafe-condition`, `unreadable`, `timeout`, `call-budget`, `text-truncated` and `dist-missing`.
+
 #### Generated File Guard (`pre-tool-enforcer.mjs`)
 
 Opt-in guard against editing generated files by hand. With `OMC_GENERATED_FILE_GUARD=1`, a `Write`, `Edit`, `MultiEdit` or `NotebookEdit` call is denied when its target is a generated file. The target is the first non-blank path field of the call (`file_path`, `filePath`, `notebook_path`, `path` or `file`), resolved against the call's `cwd`. A file is generated when its name matches a known generator output (for example `*.pb.go`, `*_pb2.py`, `*.g.dart`, `zz_generated*.go`), or when a comment in its leading header carries a generator marker such as `DO NOT EDIT`, `@generated` or `auto-generated`. The header is the comment lines before the first code line, within the first 1024 bytes and 40 lines; a shebang line does not end it. A marker on a later line, or after code, does not count. A file that is missing or cannot be read is not refused.
@@ -750,7 +833,7 @@ Hooks of sessions and `omc team` workers that run on an alternative provider (se
 - **Named residuals** (not refused; the guard does not read the syntax): a program name taken from a variable or a substitution (`$CMD -9 -1`); a program after a wrapper option that takes an argument; a body built by an expansion and run by a nested shell, an interpreter, `xargs` or `find` (`bash -c "$T go"`, `python3 "$f"`, `xargs bash -c`); a pipe into a shell whose text is built from pieces (`printf '%s%s\n' pri ntenv | xargs -I % sh -c %`); an extglob group that spells a stop word (`k@(ill) -9 -1` run under `bash -O extglob -c` or after `shopt -s extglob`, and `/bin/k@(ill) 1`): the guard reads no extglob operator (`@(...)`, `?(...)`, `*(...)`, `+(...)`, `!(...)`) and splits the text on the parentheses before any glob reading, so the word holds no stop word and Bash expands it to `kill`; a glob member outside the group is read by the glob rule and may still be refused.
 - **Error text out of the rescue command**: the guard reads stop and environment words anywhere in a command, quotes included, so the error line of a check run must not stand in the consultation command: a line such as `Cannot set properties of undefined` would make the guard refuse the prescribed command, the consultation would not run, and the gate would keep denying check runs. The rescue hook therefore writes the question of the consultation (the redacted error line included) to `<state dir>/rescue/<signature>.question.txt`, and the prescribed command is `provider-advisor < "<that file>"`: the advisor reads its question from stdin when it gets no argument. The command holds only the advisor name, the flags of the session and the file path; the guard's rules are unchanged. If the file cannot be written, the question goes in the command without the error line (`no error text`), so the consultation still runs.
 - **Variables the hooks read from the session env block**: `OMC_PROVIDER`, `OMC_PROVIDER_GUARD`, `OMC_PROVIDER_STATE_DIR`, `OMC_PROVIDER_TASK_ID`, `OMC_PROVIDER_MAX_TOOL_CALLS`, `OMC_PROVIDER_RESCUE`, `OMC_PROVIDER_RESCUE_THRESHOLD`, `OMC_PROVIDER_RESCUE_ADVISOR_LIMIT`, `OMC_PROVIDER_ADVISOR_COMMAND`, `OMC_PROVIDER_ADVISOR_MODEL`, `OMC_PROVIDER_PROFILES_FILE` (the rescue hook loads the profile to check the advisor model), `OMC_PROVIDER_ADVISOR_JOURNAL` and `OMC_PROVIDER_ADVISOR_INPUT` (the rescue hook builds the consultation command from them), `OMC_PROVIDER_FILE_ROOT` (base for the file tools, otherwise `OMC_TEAM_WORKTREE_PATH`).
-- **Related opt-in variables outside the provider hooks**: `OMC_PROVIDER_MODEL_PREFIXES` (read by `pre-tool-enforcer.mjs`: model ids with a listed prefix and a context suffix such as `[1m]` pass the forceInherit model gate for a non-Claude provider; unset = unchanged) and `OMC_ALLOW_LOOPBACK_PROXY_PORT` (read by `src/config/models.ts`: one explicit loopback port accepted as `ANTHROPIC_BASE_URL`; unset = unchanged). The provider session settings set both; see `docs/PROVIDER-WORKERS.md`.
+- **Related opt-in variables outside the provider hooks**: `OMC_PROVIDER_MODEL_PREFIXES` (read by `pre-tool-enforcer.mjs`: model ids with a listed prefix and a context suffix such as `[1m]` pass the forceInherit model gate for a non-Claude provider; unset = unchanged) and `OMC_ALLOW_LOOPBACK_PROXY_PORT` (read by `src/config/models.ts`: one explicit loopback port accepted as `ANTHROPIC_BASE_URL`; unset = unchanged). The provider session settings set both; see `docs/PROVIDER-WORKERS.md`. `OMC_ACCOUNT_POOL` is set by the account session launcher: with the loopback port it marks the gateway as Anthropic, and without `OMC_PROVIDER` it turns the Bash guard on in its credential-only scope (`OMC_ACCOUNTS_GUARD`).
 - **Advisor command called by the rescue hook**: `provider-advisor.cjs` is a command, not a hook. Its behaviour changes only through opt-in switches that are off by default: `OMC_PROVIDER_ADVISOR_INPUT=1` (shaped input and verdict mode with `OMC_PROVIDER_ADVISOR_PROTOCOL`), `OMC_PROVIDER_ADVISOR_JOURNAL=1` (consultation journal, with the required `--event` parameter) and `OMC_PROVIDER_ADVISOR_LIMIT=1` (consultation limit and top-model queue). Without them a consultation is a plain call that prints the answer of the advisor model; with the journal on, the command printed in the rescue package carries `--event test-failure --failure-no N`, and with the shaped input on its question is written with the `DECISION` field. See `docs/PROVIDER-WORKERS.md`.
 
 ---
@@ -1105,3 +1188,16 @@ The graph runtime (`omc graph`) reads these variables. None of them changes beha
 **What `omc graph gc` does to a run.** The scan records the identity (device and inode) of every run directory. The removal takes ownership of the run through the fence on that same directory, so a run replaced by a new run with the same id after the scan is refused, and it decides the run again under the lock by the rules of the scan, reading the files through the open directory (a run that was resumed and finished after the scan is fresh again and stays, and so does a run that another process locked and released after the scan, changing nothing: its lock epoch moved); it then moves the directory with one rename to `.moving-<run id>-<time>-<random>` under the runs root, relative to the runs root held open from before the last check (a root swapped for a link cannot redirect the staging, the promotion or the put-back; a resume of that run id from then on starts a new directory), checks that the moved directory is the scanned one, renames it to `.deleted-<run id>-<time>-<random>-<dev>-<ino>`, which ends with the identity of the checked directory, and deletes it. A pass never deletes a `.moving-` name (it lists it as not a run id), so a process that ends between the move and the check leaves a directory for the operator instead of one that the next pass would delete unchecked. A directory left behind by an interrupted removal is deleted by the next pass, unless its lock names a live process or it is not the directory whose identity its name carries: a quarantine name without that identity, or with another directory's, is kept and reported as `quarantine-identity-unverified`, because the name alone does not say that what is under it was checked. One window cannot be closed by name: another process of the same user can replace the directory under its staging name, or an interrupted pass can be killed between the identity check and the final rename; the replacement then carries the checked directory's identity in a name it does not match and is kept for the operator, never deleted. On every platform that has directory-relative operations (Linux, and macOS with the native contained-fs module; the platform is never told by its name) every directory of the tree is opened without following links and its entries are removed relative to that descriptor, so a directory swapped for a symbolic link during the walk is refused; the top directory is opened and finally removed relative to its parent directory, which is held open, so a parent component swapped for a link cannot redirect the removal. On macOS, whose native module has no directory-relative `rmdir`, a run tree that has a subdirectory is refused before anything in it is removed (the run stays under its quarantine name and is reported as failed), and the final `rmdir` of the top directory is by name after the parent is checked to be the one held open; a swapped-in directory is removed there only if it is empty. Where the fence cannot run (Windows, or macOS without the native contained-fs module) removal and repair fail closed and the run stays. A torn journal is repaired under the same ownership, and only when the journal is a regular file with a single name. After ownership is taken every file of the run is reached through the open run directory (the runtime's directory-relative operations, which open without following a link), whose identity is the scanned one: the journal, the torn copy `journal.jsonl.torn-<stamp>` and the directory sync all go through that handle, and the name of the run is checked again before the copy and before the shortened journal is put in place, so a name swapped for a link or for another directory is neither read nor written. The journal is shortened by writing the complete lines through the atomic writer (a new private file in the run directory, renamed over the journal relative to the open directory, with the written file checked to be the one that took the name; while it is published the journal has a second name `journal.jsonl.before-repair-<stamp>`, which is put back over the name when the file that took it is not the one that was written, and removed after a success; a process that ends in between leaves that name, and a later repair of the run is then refused because the journal has two names, until the operator removes it), never by truncating the inode that was checked, so a name added to that inode in the meantime cannot carry the change to another file and a replaced temporary file cannot become the journal. The directory itself can only be renamed by name, so the name is checked right before the move and the moved directory right after it; the moves go through the runs root held open, and a directory that is not the scanned one is put back and nothing is deleted, and when the name was taken again and it cannot be put back it stays under its `.moving-` name, which no pass deletes. The reads that decide the removal under the lock, the age of the run as well as its state, go through the same handle on every platform that has directory-relative operations and are refused when the name no longer leads to the directory that was read; a platform without them takes no ownership, so it makes no such decision. A lock that cannot be released after a repair (the name was swapped) is reported with the result of the repair.
 
 **Signals without the switch.** With `OMC_GRAPH_SIGNAL_CLEANUP` unset, the graph code installs no SIGINT or SIGTERM handler, and a running step is not stopped. The CLI still does not exit on SIGTERM: the LSP client manager (`src/tools/lsp/client.ts`) registers SIGTERM, SIGINT and SIGHUP listeners at startup that stop the language servers and do not exit, so SIGTERM ends neither the run nor its step. The SIGTERM behavior is covered by a test (`command-signal-process.test.ts`, switch off).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_GRAPH_WAITS` | (unset) | `1` enables `human-ask` nodes: a node that waits for a person's answer without blocking its sibling branches. Descriptors with such a node are refused without it. With `omc graph run --suspend-when-blocked`, a run whose only remaining work is an open question exits 22; rerun it with the same run id to resume. A run interrupted before its first committed step is refused on rerun (exit 20). |
+
+## Scripted Cron and Plan Switches
+
+Both features are off unless their variable is set; the command is not registered otherwise.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OMC_CRON` | (unset) | `1` registers `omc cron`. `omc cron add` writes `OMC_CRON=1` into the scheduled command (crontab line, or the `cmd /c` task on Windows), so the host scheduler runs the job without the switch in its own environment. |
+| `OMC_PLANS` | (unset) | `1` registers `omc plans`, which lists saved planner and ultragoal plans and moves them to and from their archive folders. |

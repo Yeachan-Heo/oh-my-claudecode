@@ -119,6 +119,51 @@ describe("notify() -> session-registry integration", () => {
     rmSync(fixtureHome, { recursive: true, force: true });
   });
 
+  it("registers no pane for a human-ask question sent with an empty pane, so a chat reply is not typed into the pane", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: "discord-msg-ask" }),
+      }),
+    );
+
+    const asked = await notify("human-ask", {
+      sessionId: "run-ask-1",
+      message: "Deploy now?",
+      projectPath: "/test/project",
+      tmuxPaneId: "",
+      tmuxSession: "",
+    });
+    expect(asked!.anySuccess).toBe(true);
+    expect(mockRegisterMessage).not.toHaveBeenCalled();
+
+    // Control: without the empty pane, the current pane (%42 in this suite) is registered.
+    await notify("human-ask", { sessionId: "run-ask-2", message: "Deploy now?", projectPath: "/test/project" });
+    expect(mockRegisterMessage).toHaveBeenCalledWith(expect.objectContaining({ tmuxPaneId: "%42" }));
+  });
+
+  it("registers no pane for a cron output, even when the current tmux pane is known, so no chat reply reaches that shell", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ id: "discord-msg-cron" }),
+      }),
+    );
+
+    const sent = await notify("cron-output", {
+      sessionId: "cron:disk",
+      projectPath: "/test/project",
+      cronOutput: "disk 91%",
+    });
+
+    expect(sent!.anySuccess).toBe(true);
+    expect(mockRegisterMessage).not.toHaveBeenCalled();
+  });
+
   it("registers discord-bot messageId in session registry after dispatch", async () => {
     vi.stubGlobal(
       "fetch",

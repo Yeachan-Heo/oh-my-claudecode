@@ -19,7 +19,7 @@
  *   rpm-<YYYYMMDDHHmm>      one line "<token> <threshold>" per reservation in
  *                           that UTC minute, "-<token> 0" per release (see
  *                           foldMinute)
- *   noresp-<YYYYMMDDHHmm>   one line (epoch ms) per request that got no HTTP
+ *   noresp-<YYYYMMDDHHmm>   one line per request that got no HTTP: epoch ms first, then an optional token
  *                           response in that UTC minute
  *   noresp-imp-<YYYYMMDDHHmm>  with OMC_JEV_BREAKER_TIMEOUT_LOW=1, the same for
  *                           requests of points of medium or high priority only
@@ -790,7 +790,7 @@ function noteNoResponse(settings, now, important) {
           continue;
         }
         for (const line of text.split("\n")) {
-          const time = Number(line);
+          const time = Number(line.split(" ")[0]);
           if (line && Number.isFinite(time) && time <= now + NO_RESPONSE_SKEW_MS) times.push(time);
         }
       }
