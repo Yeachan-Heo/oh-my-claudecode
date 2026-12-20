@@ -59,8 +59,8 @@ function hookEnv(extra: Record<string, string | undefined> = {}): NodeJS.Process
   return env;
 }
 
-function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string } = {}) {
-  const { agentType = null, strict = '1' } = options;
+function callTool(tool: string, path: string, options: { agentType?: string | null; strict?: string; env?: Record<string, string> } = {}) {
+  const { agentType = null, strict = '1', env = {} } = options;
   const field = tool === 'NotebookEdit' ? 'notebook_path' : 'file_path';
   const payload: Record<string, unknown> = {
     hook_event_name: 'PreToolUse',
@@ -76,7 +76,7 @@ function callTool(tool: string, path: string, options: { agentType?: string | nu
   }
   return spawnSync(process.execPath, [SCRIPT_PATH], {
     input: JSON.stringify(payload),
-    env: hookEnv({ OMC_ULTRAGOAL_STRICT_GATE: strict === '' ? undefined : strict }),
+    env: hookEnv({ OMC_ULTRAGOAL_STRICT_GATE: strict === '' ? undefined : strict, ...env }),
     encoding: 'utf8',
     timeout: 60000,
     windowsHide: true,
@@ -124,6 +124,14 @@ describe('review records guard (OMC_ULTRAGOAL_STRICT_GATE=1)', () => {
 
   it('allows the ledger and other ultragoal files under the same strict gate', () => {
     expect(decisionOf(callTool('Write', join(projectDir, '.omc', 'ultragoal', 'ledger.jsonl'), { agentType: EXECUTOR }))).toBe('allow');
+  });
+
+  it('denies writes to the records file when only the boundary review is on', () => {
+    expect(decisionOf(callTool('Write', RECORDS, { strict: '', env: { OMC_ULTRAGOAL_BOUNDARY_REVIEW: '1' } }))).toBe('deny');
+  });
+
+  it('denies writes to the records file when only the reviewer list is set', () => {
+    expect(decisionOf(callTool('Write', RECORDS, { strict: '', env: { OMC_ULTRAGOAL_STRICT_REVIEWERS: 'critic' } }))).toBe('deny');
   });
 
   it('allows writes to the records file when the strict gate is off', () => {

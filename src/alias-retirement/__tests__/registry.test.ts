@@ -112,12 +112,13 @@ describe('alias-retirement registry', () => {
     // Raised 94 -> 95 canonical when ui-design-qa shipped as a real skill directory; an addition, not an alias retirement.
     // Raised 95 -> 96 canonical when import-session shipped as a real skill directory; an addition, not an alias retirement.
     // Raised 96 -> 97 canonical when migrate-config shipped as a real skill directory; an addition, not an alias retirement.
-    // Raised 97 -> 98 canonical when guard shipped as a real skill directory; an addition, not an alias retirement.
+    // Raised 97 -> 99 canonical when guard shipped as a real skill directory; an addition, not an alias retirement.
+    // Raised 98 -> 99 canonical when extragoal (external review gate) shipped as a real skill directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(100);
+    expect(all).toHaveLength(101);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(98);
+    expect(canonical).toHaveLength(99);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });
