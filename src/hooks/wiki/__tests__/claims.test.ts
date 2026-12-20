@@ -209,10 +209,11 @@ describe('wiki claims (OMC_WIKI_CLAIMS=1)', () => {
     }))).toThrow(/ontology_fingerprint_mismatch/);
     expect(() => runClaimWrite(tempDir, addInput({ claimKind: 'incident' })))
       .toThrow(/ontology_fingerprint_required/);
+    // 'rumour' is in neither the built-in dictionary nor ontology.json: the kind check refuses it.
     expect(() => runClaimWrite(tempDir, addInput({
-      claimKind: 'fact',
+      claimKind: 'rumour',
       expectedOntologyFingerprint: fingerprint ?? '',
-    }))).toThrow();
+    }))).toThrow(/claim_kind_unknown/);
     const outcome = runClaimWrite(tempDir, addInput({
       claimKind: 'incident',
       expectedOntologyFingerprint: fingerprint ?? '',
