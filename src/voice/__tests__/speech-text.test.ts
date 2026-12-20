@@ -8,6 +8,31 @@ import { SPEECH_REWRITE_PROMPT, buildClaudeSpawn, speechText, toSpeech } from ".
 // assert failure against a deletion that actually succeeds under root.
 const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat[stat.lastIndexOf(")") + 2] !== "Z";
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function waitForProcessGone(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (processAlive(pid) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return !processAlive(pid);
+}
+
 describe("toSpeech", () => {
   it("turns paths, links, code blocks and list items into spoken sentences", () => {
     expect(
@@ -56,6 +81,13 @@ describe("toSpeech", () => {
     );
     expect(toSpeech("Tabela:\n| a |\n|---|\n| 1 |\n| 2 |\n| 3 |\n| 4 |\n| 5 |", "pl")).toBe(
       "Tabela. Tabela, 5 wierszy.",
+    );
+  });
+
+  it("recognizes indented code blocks instead of reciting them as prose", () => {
+    expect(toSpeech("    const a = 1;", "en")).toBe("");
+    expect(toSpeech("Before.\n\n    const a = 1;\n    const b = 2;\n\nAfter.", "en")).toBe(
+      "Before. Code block, 2 lines. After.",
     );
   });
 
@@ -198,17 +230,7 @@ describe("speechText with OMC_VOICE_REWRITE=model", () => {
     });
     expect(out).toBe("Changed c.ts.");
     const pid = Number(readFileSync(grandchild, "utf8"));
-    const deadline = Date.now() + 3000;
-    let alive = true;
-    while (alive && Date.now() < deadline) {
-      try {
-        process.kill(pid, 0);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      } catch {
-        alive = false;
-      }
-    }
-    expect(alive).toBe(false);
+    expect(await waitForProcessGone(pid, 3000)).toBe(true);
   });
 
   it("falls back to the deterministic text when claude exits 0 with no output", async () => {
@@ -256,17 +278,7 @@ describe("speechText with OMC_VOICE_REWRITE=model", () => {
     });
     expect(out).toBe("Changed c.ts. Code block, 100000 lines.");
     const pid = Number(readFileSync(pidFile, "utf8"));
-    const deadline = Date.now() + 3000;
-    let alive = true;
-    while (alive && Date.now() < deadline) {
-      try {
-        process.kill(pid, 0);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      } catch {
-        alive = false;
-      }
-    }
-    expect(alive).toBe(false);
+    expect(await waitForProcessGone(pid, 3000)).toBe(true);
   });
 
   it.skipIf(isRoot)("returns the reply when the temporary directory cannot be removed", async () => {

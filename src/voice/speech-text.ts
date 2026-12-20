@@ -99,6 +99,10 @@ function isTableSeparator(line: string): boolean {
   return cells !== null && cells.length > 0 && cells.every((cell) => /^:?-+:?$/.test(cell));
 }
 
+function isIndentedCode(line: string): boolean {
+  return line.trim() !== "" && /^(?: {4}|\t)/.test(line);
+}
+
 /** Adds the sentence end a line needs before it is joined with the next one. */
 function sentence(text: string): string {
   const trimmed = text.trim();
@@ -164,6 +168,19 @@ export function toSpeech(text: string, lang: string): string {
       }
       i++; // closing fence, or the end of the text when it is missing
       out.push(phrases.code(fence[2], body.length));
+      continue;
+    }
+
+    if (isIndentedCode(lines[i]) && (i === 0 || lines[i - 1].trim() === "")) {
+      const body: string[] = [];
+      let end = i;
+      while (end < lines.length && (isIndentedCode(lines[end]) || lines[end].trim() === "")) {
+        body.push(lines[end]);
+        end++;
+      }
+      while (body.length > 0 && body[body.length - 1].trim() === "") body.pop();
+      out.push(phrases.code("", body.length));
+      i = end;
       continue;
     }
 

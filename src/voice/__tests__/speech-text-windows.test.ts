@@ -1,4 +1,6 @@
 import { EventEmitter } from "events";
+import * as fs from "fs";
+import { dirname } from "path";
 import { PassThrough } from "stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -6,6 +8,14 @@ const { spawnMock, execFileSyncMock } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
   execFileSyncMock: vi.fn(),
 }));
+
+vi.mock("fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("fs")>();
+  return {
+    ...actual,
+    writeFileSync: vi.fn(actual.writeFileSync),
+  };
+});
 
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>();
@@ -39,13 +49,13 @@ describe("speechText Windows rewrite lifecycle", () => {
     child = new FakeChild();
     spawnMock.mockReset();
     execFileSyncMock.mockReset();
+    vi.mocked(fs.writeFileSync).mockClear();
     spawnMock.mockReturnValue(child);
     setPlatform("win32");
   });
 
   afterEach(() => {
     setPlatform(originalPlatform);
-    vi.restoreAllMocks();
   });
 
   function env(): NodeJS.ProcessEnv {
@@ -77,5 +87,17 @@ describe("speechText Windows rewrite lifecycle", () => {
       ["/F", "/T", "/PID", "4321"],
       expect.objectContaining({ stdio: "ignore", windowsHide: true }),
     );
+  });
+
+  it("returns deterministic text and removes the temp directory when the prompt file cannot be written", async () => {
+    vi.mocked(fs.writeFileSync).mockImplementationOnce(() => {
+      throw new Error("ENOSPC");
+    });
+    const out = await speechText("Changed `src/a/b/c.ts`.", "en", { env: env() });
+    expect(out).toBe("Changed c.ts.");
+    expect(spawnMock).not.toHaveBeenCalled();
+    const promptPath = String(vi.mocked(fs.writeFileSync).mock.calls[0][0]);
+    expect(vi.mocked(fs.writeFileSync)).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(dirname(promptPath))).toBe(false);
   });
 });
