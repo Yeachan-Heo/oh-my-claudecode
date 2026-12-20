@@ -35,6 +35,7 @@
     "./skills/cancel/",
     "./skills/co-change/",
     "./skills/configure-notifications/",
+    "./skills/content-anatomy/",
     "./skills/correct/",
     "./skills/create-formal-verification-skill/",
     "./skills/create-verification-skill/",

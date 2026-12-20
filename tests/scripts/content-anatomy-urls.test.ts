@@ -1,0 +1,164 @@
+// Tests of skills/content-anatomy/scripts/validate-urls.mjs. DNS is a fake resolver passed in as a
+// parameter; no test performs a real lookup. The command-line cases stop at the usage check or use
+// IP literals and non-https URLs, so they never reach DNS.
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import { validateUrl, validateUrls } from '../../skills/content-anatomy/scripts/validate-urls.mjs';
+
+const SCRIPT = join(fileURLToPath(new URL('.', import.meta.url)), '..', '..', 'skills', 'content-anatomy', 'scripts', 'validate-urls.mjs');
+const PUBLIC_ANSWER = ['93.184.216.34'];
+
+function fakeResolver(answer: string[]) {
+  const calls: string[] = [];
+  const resolveHost = async (host: string) => {
+    calls.push(host);
+    return answer;
+  };
+  return { resolveHost, calls };
+}
+
+const noLookup = async (host: string): Promise<string[]> => {
+  throw new Error(`unexpected DNS lookup: ${host}`);
+};
+
+function runCli(args: string[]) {
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+describe('content-anatomy URL validation', () => {
+  it('accepts https only', async () => {
+    const r = await validateUrl('http://example.com/a', { resolveHost: noLookup });
+    expect(r).toMatchObject({ url: 'http://example.com/a', ok: false, reason: 'https-only', fetch_url: null });
+  });
+
+  it('rejects localhost, private IPv4 literals and numeric host forms without a lookup', async () => {
+    const cases: Record<string, string> = {
+      'https://localhost/x': 'localhost',
+      'https://10.0.0.5/': 'private-address',
+      'https://172.20.1.1/': 'private-address',
+      'https://192.168.0.1/': 'private-address',
+      'https://169.254.169.254/latest': 'private-address',
+      'https://127.0.0.1/': 'private-address',
+      'https://0x7f000001/': 'ip-literal-form',
+      'https://2130706433/': 'ip-literal-form',
+      'https://0177.0.0.1/': 'ip-literal-form',
+    };
+    for (const [url, reason] of Object.entries(cases)) {
+      const r = await validateUrl(url, { resolveHost: noLookup });
+      expect(r, url).toMatchObject({ ok: false, reason, fetch_url: null });
+    }
+  });
+
+  it('rejects userinfo in the URL', async () => {
+    const r = await validateUrl('https://user:p@example.com/', { resolveHost: noLookup });
+    expect(r).toMatchObject({ ok: false, reason: 'credentials' });
+  });
+
+  it('rejects loopback, link-local, unique-local and mapped IPv6 literals and accepts a public one', async () => {
+    for (const url of ['https://[::1]/', 'https://[fe80::1]/', 'https://[fc00::1]/', 'https://[fd12:3456::1]/', 'https://[::ffff:7f00:1]/', 'https://[::]/']) {
+      const r = await validateUrl(url, { resolveHost: noLookup });
+      expect(r, url).toMatchObject({ ok: false, reason: 'private-address' });
+    }
+    const pub = await validateUrl('https://[2606:4700:4700::1111]/', { resolveHost: noLookup });
+    expect(pub).toMatchObject({ ok: true, reason: null, fetch_url: 'https://[2606:4700:4700::1111]/' });
+  });
+
+  it('accepts a public IPv4 literal without a lookup', async () => {
+    const r = await validateUrl('https://93.184.216.34/', { resolveHost: noLookup });
+    expect(r).toMatchObject({ ok: true, fetch_url: 'https://93.184.216.34/' });
+  });
+
+  it('resolves a name once and accepts public answers', async () => {
+    const dns = fakeResolver(PUBLIC_ANSWER);
+    const r = await validateUrl('https://example.com/', { resolveHost: dns.resolveHost });
+    expect(r).toMatchObject({ url: 'https://example.com/', ok: true, reason: null, fetch_url: 'https://example.com/' });
+    expect(dns.calls).toEqual(['example.com']);
+  });
+
+  it('rejects a name whose DNS answer is private', async () => {
+    const r = await validateUrl('https://example.com/', { resolveHost: fakeResolver(['192.168.1.9']).resolveHost });
+    expect(r).toMatchObject({ ok: false, reason: 'dns-private', fetch_url: null });
+  });
+
+  it('rejects a name when any answer is private, including IPv6 answers', async () => {
+    const mixed = await validateUrl('https://example.com/', { resolveHost: fakeResolver(['93.184.216.34', '10.0.0.1']).resolveHost });
+    expect(mixed).toMatchObject({ ok: false, reason: 'dns-private' });
+    const v6 = await validateUrl('https://example.com/', { resolveHost: fakeResolver(['fe80::1']).resolveHost });
+    expect(v6).toMatchObject({ ok: false, reason: 'dns-private' });
+  });
+
+  it('fails closed when the lookup throws or answers nothing', async () => {
+    const failing = await validateUrl('https://example.com/', {
+      resolveHost: async () => {
+        throw new Error('ENOTFOUND');
+      },
+    });
+    expect(failing).toMatchObject({ ok: false, reason: 'dns-failed' });
+    const empty = await validateUrl('https://example.com/', { resolveHost: fakeResolver([]).resolveHost });
+    expect(empty).toMatchObject({ ok: false, reason: 'dns-failed' });
+  });
+
+  it('rejects a name without a dot and the GCP metadata host without a lookup', async () => {
+    const single = await validateUrl('https://intranet/', { resolveHost: noLookup });
+    expect(single).toMatchObject({ ok: false, reason: 'single-label-host' });
+    const meta = await validateUrl('https://metadata.google.internal/computeMetadata/v1/', { resolveHost: noLookup });
+    expect(meta).toMatchObject({ ok: false, reason: 'metadata-host' });
+  });
+
+  it('maps an X or Twitter status URL to FxTwitter without a lookup', async () => {
+    for (const url of ['https://x.com/jan/status/123', 'https://twitter.com/jan/status/123', 'https://www.x.com/jan/status/123']) {
+      const r = await validateUrl(url, { resolveHost: noLookup });
+      expect(r, url).toMatchObject({ url, ok: true, fetch_url: 'https://api.fxtwitter.com/jan/status/123' });
+    }
+  });
+
+  it('treats lookalike hosts and X URLs without a status as ordinary names', async () => {
+    const lookalike = await validateUrl('https://x.com.evil.example/jan/status/123', { resolveHost: fakeResolver(PUBLIC_ANSWER).resolveHost });
+    expect(lookalike).toMatchObject({ ok: true, fetch_url: 'https://x.com.evil.example/jan/status/123' });
+    const profile = await validateUrl('https://x.com/jan', { resolveHost: fakeResolver(PUBLIC_ANSWER).resolveHost });
+    expect(profile).toMatchObject({ ok: true, fetch_url: 'https://x.com/jan' });
+  });
+
+  it('limits the URL length to 2000 characters', async () => {
+    const atLimit = `https://example.com/${'a'.repeat(1980)}`;
+    expect(atLimit.length).toBe(2000);
+    expect(await validateUrl(atLimit, { resolveHost: fakeResolver(PUBLIC_ANSWER).resolveHost })).toMatchObject({ ok: true });
+    const over = `https://example.com/${'a'.repeat(1981)}`;
+    expect(over.length).toBe(2001);
+    expect(await validateUrl(over, { resolveHost: noLookup })).toMatchObject({ ok: false, reason: 'too-long' });
+  });
+
+  it('rejects text that is not a URL', async () => {
+    expect(await validateUrl('not a url', { resolveHost: noLookup })).toMatchObject({ ok: false, reason: 'invalid-url' });
+  });
+
+  it('validates a list and keeps the input order', async () => {
+    const out = await validateUrls(['https://93.184.216.34/', 'http://example.com/'], { resolveHost: noLookup });
+    expect(out.map((r) => [r.url, r.ok])).toEqual([
+      ['https://93.184.216.34/', true],
+      ['http://example.com/', false],
+    ]);
+  });
+});
+
+describe('content-anatomy URL validation command line', () => {
+  it('exits 1 with no URL and with more than five', () => {
+    expect(runCli([]).status).toBe(1);
+    const six = Array.from({ length: 6 }, (_, i) => `https://93.184.216.${i + 1}/`);
+    const r = runCli(six);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('give 1 to 5 URLs');
+  });
+
+  it('prints one JSON record per URL and exits 0 when the input is valid to read', () => {
+    const r = runCli(['https://93.184.216.34/', 'http://example.com/']);
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual([
+      { url: 'https://93.184.216.34/', ok: true, reason: null, fetch_url: 'https://93.184.216.34/' },
+      { url: 'http://example.com/', ok: false, reason: 'https-only', fetch_url: null },
+    ]);
+  });
+});
