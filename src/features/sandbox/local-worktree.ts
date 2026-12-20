@@ -5,8 +5,8 @@
 
 import { execFileSync } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { existsSync, rmSync } from 'fs';
-import { dirname, isAbsolute, join, relative, sep } from 'path';
+import { existsSync, realpathSync, rmSync } from 'fs';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'path';
 import { createCheckpoint } from '../checkpoint/index.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { resolveOmcPath } from '../../lib/worktree-paths.js';
@@ -46,15 +46,32 @@ export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
  * The registry of one repository. Sub-repositories that share a workspace `.omc/` each keep their own, so one never
  * lists, resolves or removes another's snapshots and branches.
  */
+function registryKeyFor(root: string): string {
+  return createHash('sha256').update(root).digest('hex').slice(0, 16);
+}
+
 export function registryPathFor(root: string): string {
-  const key = createHash('sha256').update(root).digest('hex').slice(0, 16);
-  return resolveOmcPath(`state/sandbox/registry-${key}.json`, root);
+  return resolveOmcPath(`state/sandbox/registry-${registryKeyFor(root)}.json`, root);
 }
 
 /** Whether `path` is strictly below `parent`. */
 function isInside(parent: string, path: string): boolean {
   const rel = relative(parent, path);
   return rel !== '' && !isAbsolute(rel) && rel.split(sep)[0] !== '..';
+}
+
+/** Resolves symlinks in the existing prefix of `path`, keeping the non-existing tail as it was given. */
+function canonicalPath(path: string): string {
+  let current = path;
+  const tail: string[] = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    tail.unshift(basename(current));
+    current = parent;
+  }
+  const base = existsSync(current) ? realpathSync(current) : current;
+  return tail.length > 0 ? join(base, ...tail) : base;
 }
 
 function git(cwd: string, args: readonly string[]): string {
@@ -97,6 +114,7 @@ function removeBranchWorktree(root: string, location: string): void {
 
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const root = repoToplevel(cwd);
+  const registryKey = registryKeyFor(root);
   const registryPath = registryPathFor(root);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
   // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch.
@@ -116,17 +134,19 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
     snapshot(handle: SandboxHandle, request: SnapshotRequest): SandboxSnapshotDescriptor {
       assertSnapshotRequest(handle, request.target_tier, 'filesystem_only');
-      const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths });
-      const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
-      const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
-      const descriptor: SandboxSnapshotDescriptor = {
-        snapshot_id: shortId,
-        parent_sandbox_id: handle.sandbox_id,
-        fidelity_tier: 'filesystem_only',
-        rootfs_digest: tree,
-        byte_size: treeByteSize(root, tree),
-      };
-      update((registry) => {
+      return update((registry) => {
+        // Include the registry key in the label: linked worktrees share refs/omc/checkpoints/, and the label keeps
+        // their otherwise identical commits (same tree, parent, and second) on separate refs.
+        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}:${registryKey}`, { exclude: ownPaths });
+        const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
+        const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
+        const descriptor: SandboxSnapshotDescriptor = {
+          snapshot_id: shortId,
+          parent_sandbox_id: handle.sandbox_id,
+          fidelity_tier: 'filesystem_only',
+          rootfs_digest: tree,
+          byte_size: treeByteSize(root, tree),
+        };
         // An unchanged tree gives the same shadow commit, so the record may already exist with its branch holders.
         const existing = registry.snapshots[nativeRef];
         if (existing) {
@@ -140,8 +160,8 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           };
         }
         save(registry);
+        return descriptor;
       });
-      return descriptor;
     },
 
     fork(snapshotId: string): SandboxBranchHandle {
@@ -151,11 +171,12 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
         const branchIsolationId = randomBytes(6).toString('hex');
         const location = join(sandboxesRoot, branchIsolationId);
-        git(root, ['worktree', 'add', '--detach', location, found.ref]);
+        const locationExisted = existsSync(location);
 
         const achieved = 'filesystem_only' as const;
         const snapshot_id = found.record.descriptor.snapshot_id;
         try {
+          git(root, ['worktree', 'add', '--detach', location, found.ref]);
           found.record.holders.push(branchHolder(branchIsolationId));
           registry.branches[branchIsolationId] = {
             provider_id: 'local_worktree',
@@ -168,11 +189,14 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           };
           save(registry);
         } catch (error) {
-          // The branch never reached the registry, so nothing else would ever remove its worktree.
-          try {
-            removeBranchWorktree(root, location);
-          } catch {
-            // The save error is the one to report.
+          // The branch never reached the registry, so nothing else would ever remove its worktree, including one
+          // that git registered before a checkout hook failed.
+          if (!locationExisted) {
+            try {
+              removeBranchWorktree(root, location);
+            } catch {
+              // The original error is the one to report.
+            }
           }
           throw error;
         }
@@ -192,8 +216,12 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         // hasOwn: an id such as `__proto__` must not resolve to an inherited property.
         const branch = Object.hasOwn(registry.branches, branchIsolationId) ? registry.branches[branchIsolationId] : undefined;
         if (!branch) return false;
-        // The location comes from the registry file: never remove a path outside the sandboxes directory.
-        if (!isInside(sandboxesRoot, branch.location)) {
+        // The location comes from the registry file: never remove a path outside the sandboxes directory, and
+        // check the canonical path too so a symlink inside it cannot reach an outside worktree.
+        if (
+          !isInside(sandboxesRoot, branch.location) ||
+          !isInside(canonicalPath(sandboxesRoot), canonicalPath(branch.location))
+        ) {
           throw new SandboxError('unsafe_branch_location', `branch ${branchIsolationId} is recorded at ${branch.location}, outside ${sandboxesRoot}; not removing it`);
         }
         removeBranchWorktree(root, branch.location);

@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -114,6 +114,75 @@ describe('local_worktree sandbox provider', () => {
     expect(git(repo, ['worktree', 'list', '--porcelain'])).not.toContain(branch.location);
     expect(provider.list().branches).toEqual([]);
     expect(provider.list().snapshots.map((item) => item.snapshot_id)).toEqual([snapshot.snapshot_id]);
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses to destroy a branch whose location reaches outside through a symlink', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const branch = provider.fork(snapshot.snapshot_id);
+    const sandboxesRoot = join(branch.location, '..');
+    const outside = mkdtempSync(join(tmpdir(), 'omc-sandbox-symlink-'));
+    const outsideCheckout = join(outside, 'checkout');
+    git(repo, ['worktree', 'add', '--detach', outsideCheckout, 'HEAD']);
+    writeFileSync(join(outsideCheckout, 'keep.txt'), 'keep\n');
+    const link = join(sandboxesRoot, 'link');
+    symlinkSync(outside, link);
+    const registryPath = registryPathFor(repo);
+    const registry = JSON.parse(readFileSync(registryPath, 'utf8')) as { branches: Record<string, { location: string }> };
+    registry.branches[branch.branch_isolation_id]!.location = join(link, 'checkout');
+    writeFileSync(registryPath, JSON.stringify(registry));
+
+    try {
+      expect(codeOf(() => provider.destroy(branch.branch_isolation_id))).toBe('unsafe_branch_location');
+      expect(existsSync(join(outsideCheckout, 'keep.txt'))).toBe(true);
+    } finally {
+      unlinkSync(link);
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('removes the worktree when git worktree add fails in a checkout hook', () => {
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const hook = join(repo, '.git', 'hooks', 'post-checkout');
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+    chmodSync(hook, 0o755);
+    try {
+      expect(codeOf(() => provider.fork(snapshot.snapshot_id))).toBe('git_failed');
+    } finally {
+      rmSync(hook, { force: true });
+    }
+
+    expect(git(repo, ['worktree', 'list', '--porcelain']).split('\n').filter((line) => line.startsWith('worktree '))).toHaveLength(1);
+    expect(provider.list().branches).toEqual([]);
+  });
+
+  it('keeps the shadow ref of another linked worktree when a snapshot is released', () => {
+    const linkedParent = mkdtempSync(join(tmpdir(), 'omc-sandbox-linked-'));
+    const linked = join(linkedParent, 'linked');
+    writeFileSync(join(repo, 'b.txt'), 'untracked\n');
+    git(repo, ['worktree', 'add', '--detach', linked, 'HEAD']);
+    writeFileSync(join(linked, 'b.txt'), 'untracked\n');
+    try {
+      const mainProvider = createLocalWorktreeProvider(repo);
+      const linkedProvider = createLocalWorktreeProvider(linked);
+      let mainSnapshot!: ReturnType<typeof mainProvider.snapshot>;
+      let linkedSnapshot!: ReturnType<typeof linkedProvider.snapshot>;
+      withFixedCommitClock(() => {
+        mainSnapshot = mainProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        linkedSnapshot = linkedProvider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+      });
+
+      mainProvider.release(mainSnapshot.snapshot_id);
+
+      expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toContain(linkedSnapshot.snapshot_id);
+      const branch = linkedProvider.fork(linkedSnapshot.snapshot_id);
+      expect(readFileSync(join(branch.location, 'a.txt'), 'utf8')).toBe('original\n');
+      linkedProvider.destroy(branch.branch_isolation_id);
+      linkedProvider.release(linkedSnapshot.snapshot_id);
+    } finally {
+      rmSync(linkedParent, { recursive: true, force: true });
+    }
   });
 
   it('refuses to destroy a branch whose registry location is outside the sandboxes directory', () => {

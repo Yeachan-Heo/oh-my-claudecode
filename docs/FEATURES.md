@@ -566,10 +566,10 @@ Provider-neutral sandbox snapshot/fork SPI (`src/features/sandbox/spi.ts`) and t
 ### `local_worktree` provider
 
 - `createLocalWorktreeProvider(cwd)`: builds the provider for the repository at `cwd`; throws `git_failed` outside a git repository. Use `LOCAL_WORKTREE_HANDLE` as the parent handle.
-- A snapshot is an OMC checkpoint (`createCheckpoint`): a git shadow commit under `refs/omc/checkpoints/` holding tracked, modified, and untracked non-ignored files. The sandbox's own paths `.omc/sandboxes/` and `.omc/state/sandbox/` are left out, so a fork never restores them into a branch.
+- A snapshot is an OMC checkpoint (`createCheckpoint`): a git shadow commit under `refs/omc/checkpoints/` holding tracked, modified, and untracked non-ignored files. The sandbox's own paths `.omc/sandboxes/` and `.omc/state/sandbox/` are left out, so a fork never restores them into a branch. The checkpoint label includes the registry key, so linked worktrees of the same repository publish distinct shadow refs and releasing one never deletes another's ref.
 - A branch is a detached git worktree under `.omc/sandboxes/<branch_isolation_id>`. Filesystem only (`peakTier: 'filesystem_only'`): no process state is captured and no egress policy is enforced.
 - Snapshots are held by holder tokens: `PARENT_HOLDER` (`'parent'`) while the parent holds the snapshot and `branchHolder(branchIsolationId)` while a branch lives. A snapshot record and its shadow ref are removed only when the last holder is dropped.
-- `destroy` refuses with `unsafe_branch_location` when the registry records a branch location outside `.omc/sandboxes/`; registry branch locations are never trusted without that check.
+- `destroy` refuses with `unsafe_branch_location` when the registry records a branch location outside `.omc/sandboxes/`, including a location that reaches outside through a symlink; both the lexical path and its canonical path are checked before removal.
 
 ### Registry
 
