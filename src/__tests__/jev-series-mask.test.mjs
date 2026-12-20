@@ -205,3 +205,25 @@ describe('series mask: the check of what is left and long texts', () => {
     expect(fileText(text)).toBe('first\n*** [line with a possible secret replaced]\nlast');
   });
 });
+
+describe('series mask: a password in an address with an empty user or a slash in the password', () => {
+  it.each([
+    ['a password with an empty user', 'redis://:plainwordvalue@127.0.0.1:6379/0', 'redis://:***@127.0.0.1:6379/0'],
+    ['a password with an empty user over https', 'https://:plainwordvalue@example.com/x', 'https://:***@example.com/x'],
+    ['a password with an empty user over socks5', 'socks5://:plainwordvalue@127.0.0.1:1080', 'socks5://:***@127.0.0.1:1080'],
+    ['a password with a slash inside', 'https://ada:plain/wordvalue@example.com', 'https://ada:***@example.com'],
+  ])('%s', (_, text, asked) => {
+    expect(cleanForJevLong(text)).toBe(asked);
+    expect(fileText(text)).toBe(asked);
+  });
+});
+
+describe('series mask: a lone backslash after a name is no value', () => {
+  it.each([
+    ['a line continuation after an assignment', 'API_TOKEN=\\\nplainwordvalue', 'API_TOKEN=\\\n***'],
+    ['a CRLF line continuation after an assignment', 'API_KEY=\\\r\nplainwordvalue', 'API_KEY=\\\r\n***'],
+  ])('%s', (_, text, asked) => {
+    expect(cleanForJevLong(text)).toBe(asked);
+    expect(fileText(text)).toBe(asked);
+  });
+});
