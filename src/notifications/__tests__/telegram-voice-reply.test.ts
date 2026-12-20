@@ -111,7 +111,7 @@ beforeAll(async () => {
     "tts",
     `const fs = require("fs");
 const [text, audio] = process.argv.slice(2);
-fs.appendFileSync(process.env.FAKE_TTS_LOG, JSON.stringify(process.argv.slice(2)) + "\n");
+fs.appendFileSync(process.env.FAKE_TTS_LOG, JSON.stringify(process.argv.slice(2)) + "\\n");
 fs.copyFileSync(text, audio);
 `,
   );
