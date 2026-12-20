@@ -65,9 +65,16 @@ export declare function getTmuxTailLines(config: NotificationConfig): number;
  * - minimal: session-start, session-end, session-idle
  * - session: same as minimal (tmux tail handled separately)
  * - agent:   session events + agent-call
- * - verbose: all events
+ * - verbose: all events except compaction events
+ * - compaction events at every level: only when isCompactionEventSwitchedOn is true
  */
 export declare function isEventAllowedByVerbosity(verbosity: VerbosityLevel, event: NotificationEvent): boolean;
+/**
+ * Whether a compaction notice is switched on: OMC_NOTIFY_COMPACTION=1, or events.<event>.enabled in the
+ * notification config. Off by default. Hooks call this before they spawn the notification child, so with
+ * the switch off nothing is spawned.
+ */
+export declare function isCompactionEventSwitchedOn(config: NotificationConfig | null, event: NotificationEvent): boolean;
 /**
  * Check if tmux tail content should be included at the given verbosity level.
  *

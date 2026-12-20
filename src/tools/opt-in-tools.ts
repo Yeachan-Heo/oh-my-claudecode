@@ -9,6 +9,9 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
 import { sandboxTools } from './sandbox-tools.js';
 import { effectTools } from './effect-tools.js';
+import { isAcpEnabled } from '../acp/config.js';
+import { acpTools } from './acp-tools.js';
+import { binaryTools } from './binary/tools.js';
 import { artifactTools } from './artifact-tools.js';
 import { artifactProviders } from './artifact/providers.js';
 
@@ -24,12 +27,14 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph answers questions about the code index.',
-  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
-  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, research_ledger, research_exec, research_complete.',
+  [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain, _reflect memory tools.',
+  [TOOL_CATEGORIES.RESEARCH]: 'research: research_start, _ledger, _exec, _complete.',
   [TOOL_CATEGORIES.SSH]: 'ssh: ssh_exec runs a command on a registered host.',
   [TOOL_CATEGORIES.IMAGE]: 'image: generate_image creates and edits images.',
-  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: sandbox_snapshot, _fork, _destroy and _list fork the working tree into worktrees.',
-  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect to the provider command.',
+  [TOOL_CATEGORIES.SANDBOX]: 'sandbox: fork the working tree into isolated worktree snapshots.',
+  [TOOL_CATEGORIES.EFFECT]: 'effect: effect_commit sends a protected effect to the provider.',
+  [TOOL_CATEGORIES.ACP]: 'acp: acp_run sends one prompt to an external coding agent and returns its reply.',
+  [TOOL_CATEGORIES.BINARY]: 'binary: binary_open analyzes a binary with Ghidra.',
   [TOOL_CATEGORIES.ARTIFACT]: 'artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL.',
 };
 
@@ -45,10 +50,19 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(sandboxTools as unknown as ToolDef[], TOOL_CATEGORIES.SANDBOX) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.EFFECT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? (tagCategory(effectTools, TOOL_CATEGORIES.EFFECT) as ToolDef[]) : []),
+    ...(groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : []),
+    ...(isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
+      ? tagCategory(binaryTools as unknown as ToolDef[], TOOL_CATEGORIES.BINARY) : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT)
       : []),
   ];
+}
+
+/** Named in OMC_ENABLE_TOOLS and not disabled; the acp group also needs the ACP switch OMC_ACP=1. */
+function groupOn(group: string, env: OptInEnv = process.env): boolean {
+  if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
+  return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
 }
 
 /**
@@ -56,8 +70,6 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
  * undefined when no opt-in group is enabled, so the default server sends no instructions.
  */
 export function optInInstructions(env: OptInEnv = process.env): string | undefined {
-  const lines = OPT_IN_GROUPS.filter((group) =>
-    isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS),
-  ).map((group) => GROUP_INSTRUCTIONS[group]);
+  const lines = OPT_IN_GROUPS.filter((group) => groupOn(group, env)).map((group) => GROUP_INSTRUCTIONS[group]);
   return lines.length > 0 ? lines.join('\n') : undefined;
 }
