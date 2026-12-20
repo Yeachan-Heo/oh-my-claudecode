@@ -6,7 +6,7 @@ import { LspDaemonUnavailableError } from '../client.js';
 import { createDaemonTestHarness } from './daemon-test-helpers.js';
 
 const harness = createDaemonTestHarness();
-const { pathsIn, serve, connect } = harness;
+const { pathsIn, serve, connect, rawConnect, until } = harness;
 
 beforeEach(() => {
   harness.setup();
@@ -55,6 +55,49 @@ describe('LSP daemon client call handling', () => {
       content: [{ type: 'text', text: `hover ${path.resolve('/work', 'a.ts')}` }],
     });
     expect(calls).toBe(1);
+  });
+
+  it('a cancelled invocation cannot complete a replacement that reuses its id', async () => {
+    const paths = pathsIn('reused-cancelled-id');
+    let releaseOld!: (result: LspToolResult) => void;
+    let releaseNew!: (result: LspToolResult) => void;
+    const oldGate = new Promise<LspToolResult>((resolve) => {
+      releaseOld = resolve;
+    });
+    const newGate = new Promise<LspToolResult>((resolve) => {
+      releaseNew = resolve;
+    });
+    let invocations = 0;
+    await serve(paths, [
+      {
+        name: 'lsp_hover',
+        handler: async (args: Record<string, unknown>): Promise<LspToolResult> => {
+          invocations += 1;
+          return args.which === 'old' ? oldGate : newGate;
+        },
+      },
+    ]);
+    const raw = await rawConnect(paths.socketPath);
+    try {
+      raw.send({ id: 'attach-1', method: 'attach' });
+      expect((await raw.next()).id).toBe('attach-1');
+      raw.send({ id: 'reuse-1', method: 'call', tool: 'lsp_hover', args: { which: 'old' } });
+      await until(() => invocations === 1);
+      raw.send({ id: 'reuse-1', method: 'cancel' });
+      raw.send({ id: 'reuse-1', method: 'call', tool: 'lsp_hover', args: { which: 'new' } });
+      await until(() => invocations === 2);
+
+      releaseOld({ content: [{ type: 'text', text: 'old result' }] });
+      for (let tick = 0; tick < 5; tick++) await new Promise<void>((resolve) => setImmediate(resolve));
+      releaseNew({ content: [{ type: 'text', text: 'new result' }] });
+
+      expect(await raw.next()).toEqual({
+        id: 'reuse-1',
+        result: { content: [{ type: 'text', text: 'new result' }] },
+      });
+    } finally {
+      raw.socket.destroy();
+    }
   });
 
   it('a synchronous write failure rejects one call as unavailable and keeps other calls working', async () => {

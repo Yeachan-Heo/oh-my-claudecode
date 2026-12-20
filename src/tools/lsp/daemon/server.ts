@@ -164,15 +164,18 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
   const serveConnection = (socket: net.Socket): void => {
     sockets.add(socket);
     const reader = new LineReader();
-    const inFlight = new Set<string>();
+    // A cancelled invocation can leave its handler running, and a peer may reuse that id for a new call before it ends.
+    // The token keeps an older invocation from completing or deleting the replacement call.
+    const inFlight = new Map<string, symbol>();
 
     const reply = (response: LspDaemonResponse): void => {
       if (!socket.destroyed) socket.write(encodeMessage(response));
     };
 
-    // Answers a call that is still in flight. A call cancelled earlier has left inFlight, so its late result is dropped.
-    const finish = (id: string, outcome: { result: unknown } | { error: string }): void => {
-      if (inFlight.delete(id) && !socket.destroyed) socket.write(encodeCallReply(id, outcome));
+    const finish = (id: string, token: symbol, outcome: { result: unknown } | { error: string }): void => {
+      if (inFlight.get(id) !== token) return;
+      inFlight.delete(id);
+      if (!socket.destroyed) socket.write(encodeCallReply(id, outcome));
     };
 
     const handle = (line: string): void => {
@@ -201,12 +204,13 @@ export async function startLspDaemonServer(options: LspDaemonServerOptions): Pro
         reply({ id: request.id, error: `Unknown LSP tool: ${request.tool}` });
         return;
       }
-      inFlight.add(request.id);
+      const token = Symbol(request.id);
+      inFlight.set(request.id, token);
       Promise.resolve()
         .then(() => tool.handler(request.args))
         .then(
-          (result) => finish(request.id, { result }),
-          (error: unknown) => finish(request.id, { error: errorMessage(error) }),
+          (result) => finish(request.id, token, { result }),
+          (error: unknown) => finish(request.id, token, { error: errorMessage(error) }),
         );
     };
 
