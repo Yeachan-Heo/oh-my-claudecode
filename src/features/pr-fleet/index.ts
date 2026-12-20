@@ -274,7 +274,7 @@ function escalate(ctx: FleetContext, entry: FleetEntry): boolean {
   return false;
 }
 
-function recoverPendingEscalation(ctx: FleetContext, repo: string, pr: number, key: string): FleetEntry | undefined {
+function recoverPendingEscalation(ctx: FleetContext, repo: string, pr: number, key: string, preserveOnError = false): FleetEntry | undefined {
   const snapshot = readFleetState(ctx.stateDir).prs[key];
   if (!snapshot?.escalationPending || escalationOwnerAlive(snapshot)) return undefined;
   const claimed = withFleetStateLock(ctx, () => {
@@ -286,10 +286,10 @@ function recoverPendingEscalation(ctx: FleetContext, repo: string, pr: number, k
     return current;
   });
   if (!claimed) return undefined;
-  return runEscalation(ctx, repo, pr, key, claimed);
+  return runEscalation(ctx, repo, pr, key, claimed, preserveOnError);
 }
 
-function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string, entry: FleetEntry): FleetEntry {
+function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string, entry: FleetEntry, preserveOnError = false): FleetEntry {
   try {
     const stale = escalate(ctx, entry);
     if (stale) return readFleetState(ctx.stateDir).prs[key] ?? entry;
@@ -317,12 +317,16 @@ function runEscalation(ctx: FleetContext, repo: string, pr: number, key: string,
       const state = readFleetState(ctx.stateDir);
       const current = state.prs[key];
       if (current && escalationArmStillCurrent(current, entry) && current.escalationPending === true && current.needsHumanAt === null) {
-        delete current.escalationPending;
-        delete current.escalationOwnerPid;
-        delete current.escalationPendingAt;
+        if (preserveOnError) {
+          delete current.escalationOwnerPid;
+        } else {
+          delete current.escalationPending;
+          delete current.escalationOwnerPid;
+          delete current.escalationPendingAt;
+          cleanupLabel = true;
+        }
         writeFleetState(ctx.stateDir, state);
-        cleanupLabel = true;
-      } else if (current && !hasActiveEscalation(current)) {
+      } else if (!preserveOnError && current && !hasActiveEscalation(current)) {
         cleanupLabel = true;
       }
     });
@@ -622,7 +626,7 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
     const entry = state.prs[key];
     if (entry?.escalationPending && !escalationOwnerAlive(entry)) {
       try {
-        if (recoverPendingEscalation(ctx, repo, pr.number, key)) recoveredAny = true;
+        if (recoverPendingEscalation(ctx, repo, pr.number, key, true)) recoveredAny = true;
       } catch (error) {
         if (!(error instanceof FleetError)) throw error;
       }
@@ -714,11 +718,12 @@ export function sweepFleetPrs(ctx: FleetContext, repo: string): SweepOutcome[] {
  * omc:takeover and starts the round counts again. The marker comments written
  * before the rearm no longer count, so the next escalation comments again.
  */
-function clearRearmPending(ctx: FleetContext, key: string): void {
+function clearRearmPending(ctx: FleetContext, key: string, armedAt?: string): void {
   withFleetStateLock(ctx, () => {
     const state = readFleetState(ctx.stateDir);
     const current = state.prs[key];
     if (!current?.rearmPending) return;
+    if (armedAt !== undefined && current.armedAt !== armedAt) return;
     delete current.rearmPending;
     writeFleetState(ctx.stateDir, state);
   });
@@ -726,6 +731,7 @@ function clearRearmPending(ctx: FleetContext, key: string): void {
 
 function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key: string): void {
   const before = readFleetState(ctx.stateDir).prs[key];
+  const rearmArm = before?.armedAt;
   if (!hasActiveEscalation(before)) {
     removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
   }
@@ -734,8 +740,20 @@ function reconcilePendingRearm(ctx: FleetContext, repo: string, pr: number, key:
   if (hasActiveEscalation(after)) {
     // An escalation claimed or completed while this removal was in flight; keep its stop label in place.
     editLabel(ctx, repo, pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
+    const current = readFleetState(ctx.stateDir).prs[key];
+    if (!hasActiveEscalation(current)) {
+      // A rearm superseded that escalation while the restoration was in flight: durably undo the stale label.
+      let markedHere = false;
+      if (current && !current.rearmPending) {
+        markRearmPending(ctx, key);
+        markedHere = true;
+      }
+      removeLabelToleratingMissing(ctx, repo, pr, FLEET_NEEDS_HUMAN_LABEL);
+      if (markedHere) clearRearmPending(ctx, key);
+    }
   }
-  clearRearmPending(ctx, key);
+  if (rearmArm !== undefined) clearRearmPending(ctx, key, rearmArm);
+  else clearRearmPending(ctx, key);
 }
 
 export function rearmFleetPr(ctx: FleetContext, repo: string, pr: number): FleetEntry {

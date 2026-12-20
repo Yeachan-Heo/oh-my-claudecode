@@ -541,6 +541,42 @@ describe('PR fleet rearm', () => {
     expect(readFleetState(stateDir).prs['o/r#12'].needsHumanAt).not.toBeNull();
   });
 
+  it('revalidates the arm after restoring a stop label when a second rearm lands', () => {
+    const fake = fakeGh();
+    const settings = { maxRounds: 1, autoReleaseDays: 3 };
+    const at = Date.now();
+    recordFleetRound({ stateDir, gh: fake.runner, settings, now: at, enabled: true }, { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' });
+    let firstRace = false;
+    let secondRace = false;
+    const runner: GhRunner = (args) => {
+      const isRemoval = args[0] === 'pr' && args[1] === 'edit' && args.includes('--remove-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL);
+      const isRestoreAdd = args[0] === 'pr' && args[1] === 'edit' && args.includes('--add-label')
+        && args.includes(FLEET_NEEDS_HUMAN_LABEL);
+      if (!firstRace && isRemoval) {
+        firstRace = true;
+        recordFleetRound(
+          { stateDir, gh: fake.runner, settings, now: at + 1000, enabled: true },
+          { repo: 'o/r', pr: 12, round: 1, verdict: 'progress' },
+        );
+      }
+      if (!secondRace && isRestoreAdd) {
+        secondRace = true;
+        rearmFleetPr({ stateDir, gh: runner, settings, now: at + 3000, enabled: true }, 'o/r', 12);
+      }
+      return fake.runner(args);
+    };
+
+    rearmFleetPr({ stateDir, gh: runner, settings, now: at + 2000, enabled: true }, 'o/r', 12);
+
+    expect(firstRace).toBe(true);
+    expect(secondRace).toBe(true);
+    expect(fake.labels.get(12)).toEqual(new Set([FLEET_TAKEOVER_LABEL]));
+    const entry = readFleetState(stateDir).prs['o/r#12'];
+    expect(entry).toMatchObject({ rounds: 0, takeover: true, needsHumanAt: null });
+    expect(entry.rearmPending).toBeUndefined();
+  });
+
   it('recovers a failed takeover-label edit on the next round', () => {
     const fake = fakeGh();
     const at = Date.now();
@@ -886,22 +922,53 @@ describe('PR fleet sweep', () => {
     expect(run(new Map([[40, BOTH]]), live).outcomes).toEqual([]);
   });
 
-  it('reconciles an abandoned pending escalation during a sweep', () => {
+  function writePendingEscalation(pr: number, pendingDaysAgo: number): void {
     mkdirSync(stateDir, { recursive: true });
     writeFileSync(join(stateDir, 'pr-fleet.json'), JSON.stringify({ version: 1, prs: {
-      'o/r#95': {
-        repo: 'o/r', pr: 95, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
+      [`o/r#${pr}`]: {
+        repo: 'o/r', pr, rounds: 8, lastRound: 8, lastVerdict: 'progress', consecutiveFailures: 0,
         takeover: true, armedAt: new Date(NOW - 30 * DAY).toISOString(), needsHumanAt: null, releasedAt: null,
         escalationPending: true, escalationOwnerPid: 2_147_483_647,
-        escalationPendingAt: new Date(NOW - 4 * DAY).toISOString(),
+        escalationPendingAt: new Date(NOW - pendingDaysAgo * DAY).toISOString(),
       },
     } }));
+  }
+
+  it('reconciles an abandoned pending escalation during a sweep', () => {
+    writePendingEscalation(95, 4);
     const live = new Map([[95, new Set(BOTH)]]);
     const { outcomes } = run(new Map([[95, BOTH]]), live);
 
     expect(outcomes).toEqual([expect.objectContaining({ pr: 95, action: 'released' })]);
     expect([...(live.get(95) ?? [])]).toEqual([FLEET_NEEDS_HUMAN_LABEL]);
     expect(readFleetState(stateDir).prs['o/r#95']).toMatchObject({ takeover: false, needsHumanAt: new Date(NOW - 4 * DAY).toISOString() });
+  });
+
+  it('keeps an abandoned escalation pending when sweep recovery fails', () => {
+    writePendingEscalation(96, 4);
+    const live = new Map([[96, new Set(BOTH)]]);
+    const base = sweepRunner(new Map([[96, BOTH]]), live, []);
+    let failOnce = true;
+    const flaky: GhRunner = (args) => {
+      if (failOnce && args[0] === 'pr' && args[1] === 'view') {
+        failOnce = false;
+        return { status: 1, stdout: '', stderr: 'transient comment lookup failure' };
+      }
+      return base(args);
+    };
+
+    const first = sweepFleetPrs({ stateDir, gh: flaky, settings: SETTINGS, now: NOW, enabled: true }, 'o/r');
+    expect(first).toEqual([]);
+    expect(readFleetState(stateDir).prs['o/r#96']).toMatchObject({
+      needsHumanAt: null,
+      escalationPending: true,
+      escalationPendingAt: new Date(NOW - 4 * DAY).toISOString(),
+    });
+    expect(live.get(96)?.has(FLEET_TAKEOVER_LABEL)).toBe(true);
+
+    const second = sweepFleetPrs({ stateDir, gh: base, settings: SETTINGS, now: NOW + 1000, enabled: true }, 'o/r');
+    expect(second).toEqual([expect.objectContaining({ pr: 96, action: 'released' })]);
+    expect([...(live.get(96) ?? [])]).toEqual([FLEET_NEEDS_HUMAN_LABEL]);
   });
 
   it('persists rearm reconciliation when stale sweep label restoration fails', () => {
