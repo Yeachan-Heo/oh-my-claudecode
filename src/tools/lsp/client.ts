@@ -281,7 +281,7 @@ export class LspClient {
   private documentOpenPromises = new Map<string, Promise<void>>();
   private documentOperationTails = new Map<string, Promise<void>>();
   // Document keys whose queue slot the current async operation holds (see queueDocumentOperation).
-  private heldDocumentKeys = new AsyncLocalStorage<ReadonlySet<string>>();
+  private heldDocumentKeys = new AsyncLocalStorage<ReadonlyMap<string, { connectionGeneration: number; held: boolean }>>();
   private documentQueueCancellation = createCancellationSignal();
   private diagnostics = new Map<string, Diagnostic[]>();
   private diagnosticWaiters = new Map<string, Array<(error?: Error) => void>>();
@@ -1008,9 +1008,13 @@ export class LspClient {
 
   private async queueDocumentOperation<T>(key: string, operation: () => Promise<T>): Promise<T> {
     // An operation on this document may call back into it (hover runs openDocument). That call already holds the
-    // queue slot through the outer operation, so waiting for the slot would wait for the caller: run it now.
-    const heldKeys = this.heldDocumentKeys.getStore();
-    if (heldKeys?.has(key)) {
+    // queue slot through the outer operation, so waiting for the slot would wait for the caller: run it now. The slot
+    // stops counting as held once its operation releases it, so detached work started inside the operation queues.
+    const heldSlot = this.heldDocumentKeys.getStore()?.get(key);
+    if (heldSlot?.held) {
+      if (this.connectionGeneration !== heldSlot.connectionGeneration) {
+        throw this.terminalError ?? new Error('LSP connection was replaced');
+      }
       this.throwIfTerminal();
       return operation();
     }
@@ -1029,13 +1033,17 @@ export class LspClient {
       cancellation.then(() => false)
     ]);
 
+    const heldSlots = new Map(this.heldDocumentKeys.getStore());
+    const slot = { connectionGeneration, held: true };
+    heldSlots.set(key, slot);
     try {
       if (!predecessorCompleted || this.connectionGeneration !== connectionGeneration) {
         throw this.terminalError ?? new Error('LSP connection was replaced');
       }
       this.throwIfTerminal();
-      return await this.heldDocumentKeys.run(new Set(heldKeys).add(key), operation);
+      return await this.heldDocumentKeys.run(heldSlots, operation);
     } finally {
+      slot.held = false;
       release();
       if (this.documentOperationTails.get(key) === tail) {
         this.documentOperationTails.delete(key);
