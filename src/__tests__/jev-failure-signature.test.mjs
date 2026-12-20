@@ -173,6 +173,20 @@ describe('errorSeriesKey', () => {
       .toBe(exit('test -f "$(case case in case)   pwd ;; esac)"/missing'));
   });
 
+  it('handles case pattern alternatives and newlines after in', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    const alternatives = `test -f "$(case x in x|y) echo 'a  b' ;; esac)"/missing`;
+    expect(exit(alternatives))
+      .toBe(exit(`test -f "$(case x in x|y)   echo 'a  b' ;; esac)"/missing`));
+    expect(exit(alternatives))
+      .not.toBe(exit(`test -f "$(case x in x|y) echo 'a b' ;; esac)"/missing`));
+    const newlineAfterIn = `test -f "$(case x in\nx) echo 'a  b' ;; esac)"/missing`;
+    expect(exit(newlineAfterIn))
+      .toBe(exit(`test -f "$(case x in\nx)   echo 'a  b' ;; esac)"/missing`));
+    expect(exit(newlineAfterIn))
+      .not.toBe(exit(`test -f "$(case x in\nx) echo 'a b' ;; esac)"/missing`));
+  });
+
   it('handles contextual case keywords in compound commands and nested cases', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     const compound = `test -f "$(if true; then case x in x) echo 'a  b' ;; esac; fi)"/missing`;
@@ -207,6 +221,13 @@ describe('errorSeriesKey', () => {
       .toBe(exit('test -f "$(true\ncase x in x)   pwd ;; esac)"/missing'));
   });
 
+  it('preserves whitespace inside parameter-expansion operands', () => {
+    const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
+    expect(exit("s='a  b'; echo ${s//  /_}")).not.toBe(exit("s='a  b'; echo ${s// /_}"));
+    expect(exit("s='a  b'; echo ${s//  /_}")).toBe(exit("s='a  b';   echo   ${s//  /_}"));
+    expect(exit("s='a  b'; echo ${s:-  }")).not.toBe(exit("s='a  b'; echo ${s:- }"));
+  });
+
   it('normalizes leading and trailing whitespace inside unquoted substitutions', () => {
     const exit = (command) => errorSeriesKey('Bash', { command }, 'Exit code 1').key;
     expect(exit('test -f $(pwd)/missing')).toBe(exit('test -f $( pwd)/missing'));
@@ -235,8 +256,10 @@ describe('errorSeriesKey', () => {
     expect(exit('echo one\n\necho two')).toBe(exit('echo one\necho two'));
     // Terminal separator newlines (LF and CRLF) are not part of the command.
     expect(exit('test -f /missing\n')).toBe(exit('test -f /missing'));
-    expect(exit('test -f /missing\r\n')).toBe(exit('test -f /missing'));
     expect(exit('test -f /missing\n\n')).toBe(exit('test -f /missing'));
+    // In Bash an unescaped CR before LF is data, not part of a line ending.
+    expect(exit('x=foo\r\n')).not.toBe(exit('x=foo\n'));
+    expect(exit('test -f /missing\r\n')).not.toBe(exit('test -f /missing'));
   });
 
   it('treats Bash backtick substitutions as their own shell context', () => {
@@ -247,6 +270,9 @@ describe('errorSeriesKey', () => {
     // An unquoted opening backtick still has the argument separator before it.
     expect(exit('grep -q -- absent `printf /dev/null` </dev/null'))
       .not.toBe(exit('grep -q -- absent`printf /dev/null` </dev/null'));
+    // Case delimiters inside a backtick use backtick-local offsets in the tokenizer.
+    expect(exit('test -f "`echo "$(case x in x) pwd ;; esac)"`"/missing'))
+      .toBe(exit('test -f "`echo "$(case x in x)   pwd ;; esac)"`"/missing'));
   });
 
   it('ignores shell comments when tracking quotes', () => {
@@ -302,6 +328,12 @@ describe('errorSeriesKey', () => {
     expect(exit('Write-Output foo` bar')).not.toBe(exit('Write-Output foo bar'));
     expect(exit('Write-Output foo`  bar')).not.toBe(exit('Write-Output foo` bar'));
     expect(exit('Get-Item dir\\ sub')).toBe(exit('Get-Item dir\\  sub'));
+    expect(exit('Get-ChildItem C:\\repo\r\n')).toBe(exit('Get-ChildItem C:\\repo'));
+    // PowerShell here-strings are literal spans, including quotes and spacing inside them.
+    const hereString = '$query = @"\nSELECT "a  b"\n"@\nexit 1';
+    expect(exit(hereString)).toBe(exit('$query   =   @"\nSELECT "a  b"\n"@\nexit 1'));
+    expect(exit(hereString)).not.toBe(exit('$query = @"\nSELECT "a b"\n"@\nexit 1'));
+    expect(exit("$q = @'\nA  B\n'@\nexit 1")).not.toBe(exit("$q = @'\nA B\n'@\nexit 1"));
   });
 
   it('keys a non-bare Exit code failure by the command too, so a shared banner does not join commands', () => {

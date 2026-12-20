@@ -14,7 +14,7 @@
 // Hashes are 16 hex characters of sha256; neither the error text nor the path ever reaches the
 // state file (privacy: only hashes are persisted).
 import { createHash } from 'node:crypto';
-import { tokenizeBash } from './shell-parse.mjs';
+import { tokenizeBash, tokenizePowerShell } from './shell-parse.mjs';
 
 export const SIGNATURE_MAX = 200; // cut length of the masked signature
 export const DEFAULT_NUDGE_THRESHOLD = 3; // series repetition that fires the nudge
@@ -41,26 +41,38 @@ const commandText = (toolInput) => {
 const collapseShellWhitespace = (command, shell = 'Bash') => {
   const escapeChar = shell === 'PowerShell' ? '`' : '\\';
   const stack = [{ quote: 'none', paren: false, start: 0 }]; // `$(` opens a plain shell context until `)`
-  const heredocBodies = new Map();
+  const literalSpans = new Map();
   const casePatternOpens = new Set();
   const caseArmClosers = new Set();
-  if (shell !== 'PowerShell') {
+  if (shell === 'PowerShell') {
+    try {
+      for (const segment of tokenizePowerShell(command)) {
+        if ((segment.kind === 'here-single' || segment.kind === 'here-double') && segment.end > segment.start) {
+          literalSpans.set(segment.start, segment.end);
+        }
+      }
+    } catch {
+      // Unreadable shell text is still normalized as plain words.
+    }
+  } else {
     try {
       const parsed = tokenizeBash(command);
       for (const heredoc of parsed.heredocs) {
-        if (heredoc.end > heredoc.start) heredocBodies.set(heredoc.start, heredoc.end);
+        if (heredoc.end > heredoc.start) literalSpans.set(heredoc.start, heredoc.end);
       }
       const literalWord = (token) => (token.type === 'word'
         && token.parts?.length === 1 && token.parts[0].kind === 'lit' ? token.parts[0].text : null);
       const separatorOps = new Set([';', '&', '&&', '||', '|', '|&', '(', ')', '\n']);
       const commandPrefixWords = new Set(['if', 'then', 'elif', 'else', 'do', 'while', 'until', '!', 'time', '{']);
-      const scanList = (list) => {
+      const scanList = (list, toCommand) => {
         const cases = [];
         let atCommandStart = true;
         let prevEnd = -1;
         for (const token of list) {
-          if (prevEnd >= 0 && token.start > prevEnd && command.slice(prevEnd, token.start).includes('\n')) atCommandStart = true;
-          prevEnd = token.end;
+          const startAbs = toCommand(token.start);
+          const endAbs = toCommand(token.end);
+          if (prevEnd >= 0 && startAbs > prevEnd && command.slice(prevEnd, startAbs).includes('\n')) atCommandStart = true;
+          prevEnd = endAbs;
           const open = cases[cases.length - 1];
           if (token.type === 'word') {
             const lit = literalWord(token);
@@ -84,12 +96,13 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
             } else {
               atCommandStart = false;
             }
-            for (const part of token.parts ?? []) visitPart(part);
+            for (const part of token.parts ?? []) visitPart(part, toCommand);
           } else if (token.type === 'op') {
+            const opIndex = toCommand(token.start);
             if (open?.phase === 'pattern') {
-              if (token.value === '(') casePatternOpens.add(token.start);
+              if (token.value === '(') casePatternOpens.add(opIndex);
               else if (token.value === ')') {
-                caseArmClosers.add(token.start);
+                caseArmClosers.add(opIndex);
                 open.phase = 'body';
                 atCommandStart = true;
               } else {
@@ -104,16 +117,33 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
               atCommandStart = false;
             }
           } else {
-            visitPart(token);
+            visitPart(token, toCommand);
           }
         }
       };
-      const visitPart = (part) => {
+      const visitPart = (part, toCommand) => {
         if (!part || typeof part !== 'object') return;
-        if (Array.isArray(part.tokens)) scanList(part.tokens);
-        if (Array.isArray(part.parts)) for (const nested of part.parts) visitPart(nested);
+        if (part.kind === 'backtick' && Array.isArray(part.tokens)) {
+          const text = part.text ?? '';
+          const map = new Array(text.length + 1);
+          let outLength = 0;
+          for (let k = 0; k < text.length; k++) {
+            if (text[k] === '\\' && k + 1 < text.length && '`\\$'.includes(text[k + 1])) {
+              map[outLength++] = toCommand(part.start + 1 + k + 1);
+              k++;
+            } else {
+              map[outLength++] = toCommand(part.start + 1 + k);
+            }
+          }
+          map[outLength] = toCommand(part.start + 1 + text.length);
+          const childToCommand = (pos) => map[Math.min(Math.max(pos, 0), outLength)];
+          scanList(part.tokens, childToCommand);
+        } else if (Array.isArray(part.tokens)) {
+          scanList(part.tokens, toCommand);
+        }
+        if (Array.isArray(part.parts)) for (const nested of part.parts) visitPart(nested, toCommand);
       };
-      scanList(parsed.tokens);
+      scanList(parsed.tokens, (pos) => pos);
     } catch {
       // Unreadable shell text is still normalized as plain words.
     }
@@ -132,14 +162,23 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   for (let i = 0; i < command.length; i++) {
     const top = stack[stack.length - 1];
     const ch = command[i];
-    if (heredocBodies.has(i)) {
-      const end = heredocBodies.get(i);
-      out += command.slice(i, end);
-      i = end - 1;
-      pendingSpace = false;
-      top.start = out.length; // the delimiter line starts a fresh line
-      wordStart = true;
-      afterListOperator = false;
+    if (literalSpans.has(i)) {
+      const end = literalSpans.get(i);
+      if (shell === 'PowerShell') {
+        flushSpace();
+        out += command.slice(i, end);
+        i = end - 1;
+        pendingSpace = false;
+        wordStart = false;
+        afterListOperator = false;
+      } else {
+        out += command.slice(i, end);
+        i = end - 1;
+        pendingSpace = false;
+        top.start = out.length; // the delimiter line starts a fresh line
+        wordStart = true;
+        afterListOperator = false;
+      }
       continue;
     }
     if (top.quote === 'single') {
@@ -154,6 +193,20 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       }
       out += ch;
       if (ch === "'") stack.pop();
+      continue;
+    }
+    if (top.quote === 'param') {
+      out += ch;
+      if (ch === '{') {
+        top.depth++;
+      } else if (ch === '}') {
+        top.depth--;
+        if (top.depth === 0) {
+          stack.pop();
+          wordStart = false;
+          afterListOperator = false;
+        }
+      }
       continue;
     }
     if (ch === escapeChar) {
@@ -175,6 +228,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         stack.pop();
         out += ch;
         afterListOperator = false;
+      } else if (ch === '$' && command[i + 1] === '{') {
+        out += '${';
+        i++;
+        stack.push({ quote: 'param', depth: 1 });
       } else if (ch === '$' && command[i + 1] === '(') {
         out += '$(';
         i++;
@@ -210,6 +267,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       pendingSpace = false; // a comment ends at the newline and has no effect on the command
       const newline = command.indexOf('\n', i);
       i = newline === -1 ? command.length : newline - 1;
+    } else if (ch === '$' && command[i + 1] === '{') {
+      flushSpace();
+      out += '${';
+      i++;
+      stack.push({ quote: 'param', depth: 1 });
+      wordStart = false;
     } else if (ch === '$' && command[i + 1] === '(') {
       flushSpace();
       out += '$(';
@@ -250,7 +313,12 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         wordStart = false;
         afterListOperator = false;
       }
-    } else if (ch === '\n' || (ch === '\r' && command[i + 1] === '\n')) {
+    } else if (ch === '\r' && shell !== 'PowerShell') {
+      flushSpace();
+      out += ch; // an unescaped CR in Bash is word data, not a line break
+      wordStart = false;
+      afterListOperator = false;
+    } else if (ch === '\n' || (shell === 'PowerShell' && ch === '\r' && command[i + 1] === '\n')) {
       if (ch === '\r') i++;
       pendingSpace = false;
       if (afterListOperator) {
