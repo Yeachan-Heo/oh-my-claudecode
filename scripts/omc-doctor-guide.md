@@ -216,7 +216,9 @@ while (queue.length) {
   }
   for (const importPath of imports) {
     const targetPath = path.resolve(importPath);
-    const base = targetPath.split(/[\\/]/).pop();
+    let resolvedTarget = targetPath;
+    try { resolvedTarget = fs.realpathSync(targetPath); } catch {}
+    const base = resolvedTarget.split(/[\\/]/).pop();
     if (/^CLAUDE-.*\.md$/i.test(base)) {
       if (targetPath === defaultCompanion && base === 'CLAUDE-omc.md') {
         queue.push({ file: targetPath, depth: item.depth + 1 });
@@ -224,7 +226,7 @@ while (queue.length) {
       }
       process.exit(1);
     }
-    if (!/\.(?:md|markdown|txt)$/i.test(targetPath)) continue;
+    if (!/\.(?:md|markdown|txt)$/i.test(resolvedTarget)) continue;
     queue.push({ file: targetPath, depth: item.depth + 1 });
   }
 }
