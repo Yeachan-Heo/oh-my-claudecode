@@ -1096,6 +1096,15 @@ async function main() {
         // Legacy-state cleanup is best-effort on the no-workspace fast path.
       }
       refreshUpdateCacheInBackground();
+      const beadsContext = await beadsDetectMessage({ cwd: rawDirectory, env: process.env }).catch(() => null);
+      if (beadsContext) {
+        const additionalContext = buildSessionStartAdditionalContext([beadsContext]);
+        console.log(JSON.stringify({
+          continue: true,
+          ...(additionalContext ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } } : {}),
+        }));
+        return;
+      }
       console.log(JSON.stringify({ continue: true }));
       return;
     }

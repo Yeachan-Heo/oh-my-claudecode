@@ -156,7 +156,7 @@ function riskyHeadings(text) {
       continue;
     }
     if (inFence) continue;
-    const heading = line.match(/^#{1,6}\s+(.*?)\s*#*\s*$/);
+    const heading = line.match(/^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/);
     const setextUnderline = /^ {0,3}(?:=+|-+)[ \t]*$/;
     const next = lines[i + 1];
     const title = heading

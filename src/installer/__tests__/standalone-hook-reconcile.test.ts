@@ -163,7 +163,7 @@ describe('install() standalone hook reconciliation', () => {
     }
   });
 
-  it('wires the opt-in beads hint into the standalone SessionStart hook', async () => {
+  it('wires the opt-in beads hint into the standalone SessionStart hook with and without a workspace marker', async () => {
     const { install } = await loadInstaller();
     const result = install({ force: true, skipClaudeCheck: true, skipHud: true });
     expect(result.success).toBe(true);
@@ -173,12 +173,12 @@ describe('install() standalone hook reconciliation', () => {
     try {
       mkdirSync(join(repo, '.beads'));
       execFileSync('git', ['init', '-q'], { cwd: repo });
-      const runHook = (extraEnv: Record<string, string> = {}) => spawnSync(
+      const runHook = (hookCwd: string, extraEnv: Record<string, string> = {}) => spawnSync(
         process.execPath,
         [join(testClaudeDir, 'hooks', 'session-start.mjs')],
         {
-          cwd: repo,
-          input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'standalone-beads', cwd: repo }),
+          cwd: hookCwd,
+          input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'standalone-beads', cwd: hookCwd }),
           encoding: 'utf8',
           timeout: 15_000,
           env: {
@@ -194,15 +194,26 @@ describe('install() standalone hook reconciliation', () => {
         },
       );
 
-      const on = runHook({ OMC_BEADS_DETECT: '1' });
+      const on = runHook(repo, { OMC_BEADS_DETECT: '1' });
       expect(on.status, on.stderr).toBe(0);
       const onOutput = JSON.parse(on.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
       expect(onOutput.hookSpecificOutput?.additionalContext ?? '').toContain('bd prime');
 
-      const off = runHook();
+      const off = runHook(repo);
       expect(off.status, off.stderr).toBe(0);
       const offOutput = JSON.parse(off.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
       expect(offOutput.hookSpecificOutput?.additionalContext ?? '').not.toContain('bd prime');
+
+      const noWorkspace = mkdtempSync(join(tmpdir(), 'omc-standalone-beads-noworkspace-'));
+      try {
+        mkdirSync(join(noWorkspace, '.beads'));
+        const noWorkspaceRun = runHook(noWorkspace, { OMC_BEADS_DETECT: '1' });
+        expect(noWorkspaceRun.status, noWorkspaceRun.stderr).toBe(0);
+        const noWorkspaceOutput = JSON.parse(noWorkspaceRun.stdout.trim()) as { hookSpecificOutput?: { additionalContext?: string } };
+        expect(noWorkspaceOutput.hookSpecificOutput?.additionalContext ?? '').toContain('bd prime');
+      } finally {
+        rmSync(noWorkspace, { recursive: true, force: true });
+      }
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

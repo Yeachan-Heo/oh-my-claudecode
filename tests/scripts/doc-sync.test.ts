@@ -133,6 +133,17 @@ describe('doc-sync scan', () => {
     expect(readme?.stale).toContainEqual({ kind: 'version', old: '1.2.3', new: '1.2.4' });
   });
 
+  it('recognizes risky ATX headings indented by up to three spaces', () => {
+    const cwd = makeRepo();
+    write(cwd, 'README.md', '# Demo\n\n  ## Security\n\nEntry point: `src/old.ts`.\n');
+    git(cwd, ['add', 'README.md']);
+    git(cwd, ['commit', '-q', '-m', 'indented security heading']);
+
+    const readme = scan(cwd).docs.find((d) => d.path === 'README.md');
+    expect(readme?.risky_sections).toContain('Security');
+    expect(readme?.stale).toContainEqual({ kind: 'path', old: 'src/old.ts', new: 'src/new.ts' });
+  });
+
   it('marks a README with an unstaged edit as dirty', () => {
     const cwd = makeRepo();
     appendFileSync(join(cwd, 'README.md'), '\nUnreviewed local note.\n');

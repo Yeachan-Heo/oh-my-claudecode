@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { nextDelay } from '../../skills/release-watch/scripts/release-watch.mjs';
+import { nextDelay, probeNpm } from '../../skills/release-watch/scripts/release-watch.mjs';
 
 const SCRIPT = join(import.meta.dirname, '..', '..', 'skills', 'release-watch', 'scripts', 'release-watch.mjs');
 const GATE = join(import.meta.dirname, '..', '..', 'scripts', 'ci', 'check-multirepo-paths.mjs');
@@ -633,6 +633,53 @@ describe('release-watch SKILL.md', () => {
     expect(example).toBeDefined();
     const argv = JSON.parse(example!) as string[];
     expect(argv[1].startsWith('/')).toBe(true);
+  });
+});
+
+describe('probeNpm Windows shell mode', () => {
+  it('runs both registry lookups through a shell and accepts the published latest version', async () => {
+    const calls: Array<{ file: string; args: string[]; options: { shell?: boolean } }> = [];
+    const execute = async (file: string, args: string[], options: { shell?: boolean }) => {
+      calls.push({ file, args, options });
+      if (args.includes('dist-tags')) return JSON.stringify({ latest: '1.2.3' });
+      return JSON.stringify({ version: '1.2.3', 'dist.integrity': 'sha512-example' });
+    };
+
+    const result = await probeNpm({ package: 'example-pkg', version: '1.2.3' }, { platform: 'win32', execute });
+
+    expect(result).toMatchObject({ name: 'npm', status: 'ok' });
+    expect(calls).toHaveLength(2);
+    expect(calls.every((call) => call.file === 'npm' && call.options.shell === true)).toBe(true);
+  });
+
+  it.each([
+    {
+      lookup: 'version',
+      failOn: (args: string[]) => !args.includes('dist-tags'),
+      error: Object.assign(new Error('npm ERR! code E404'), { stderr: 'npm ERR! code E404' }),
+      status: 'pending',
+      evidence: 'is not visible (E404: not in the registry yet)',
+    },
+    {
+      lookup: 'dist-tags',
+      failOn: (args: string[]) => args.includes('dist-tags'),
+      error: Object.assign(new Error('getaddrinfo ENOTFOUND registry.npmjs.org'), { stderr: 'npm ERR! code ENOTFOUND' }),
+      status: 'unavailable',
+      evidence: 'dist-tags of example-pkg are not visible',
+    },
+  ])('classifies a failed Windows $lookup registry lookup with shell enabled', async ({ failOn, error, status, evidence }) => {
+    const calls: Array<{ file: string; args: string[]; options: { shell?: boolean } }> = [];
+    const execute = async (file: string, args: string[], options: { shell?: boolean }) => {
+      calls.push({ file, args, options });
+      if (failOn(args)) throw error;
+      return JSON.stringify({ version: '1.2.3', 'dist.integrity': 'sha512-example' });
+    };
+
+    const result = await probeNpm({ package: 'example-pkg', version: '1.2.3' }, { platform: 'win32', execute });
+
+    expect(result).toMatchObject({ name: 'npm', status });
+    expect(result.evidence).toContain(evidence);
+    expect(calls.every((call) => call.file === 'npm' && call.options.shell === true)).toBe(true);
   });
 });
 

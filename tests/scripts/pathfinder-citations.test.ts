@@ -110,6 +110,15 @@ describe('pathfinder check-citations.mjs', () => {
     expect(report).toEqual({ ok: true, problems: [] });
   });
 
+  it('accepts semicolon-separated Mermaid statements when every node is cited', () => {
+    writeArtifacts({
+      flowchart: '```mermaid\nflowchart TD; A["Start<br/>src/a.ts:3"] --> B["Next<br/>src/a.ts:10-10"]\n```\n',
+    });
+    const { status, report } = run();
+    expect(status).toBe(0);
+    expect(report).toEqual({ ok: true, problems: [] });
+  });
+
   it.each(['src/app/[slug]/page.tsx', 'src/app/(auth)/page.tsx', '.github/workflows/ci.yml', './src/a.ts'])(
     'accepts a citation containing route or leading-dot path segments: %s',
     (routePath) => {
@@ -162,6 +171,14 @@ describe('pathfinder check-citations.mjs', () => {
       name: 'an EOF-terminated final flowchart node without a citation',
       overrides: {
         flowchart: '```mermaid\nflowchart TD\n  A["Start<br/>src/a.ts:3"] --> B["Bez cytatu"]\n',
+      },
+      file: join('01-flowcharts', 'main.md'),
+      kind: 'node-no-citation',
+    },
+    {
+      name: 'a Mermaid header sharing a line with an uncited node definition',
+      overrides: {
+        flowchart: '```mermaid\nflowchart TD; A["Start<br/>src/a.ts:3"] --> B["Uncited"]\n```\n',
       },
       file: join('01-flowcharts', 'main.md'),
       kind: 'node-no-citation',

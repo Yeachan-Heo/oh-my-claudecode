@@ -93,21 +93,65 @@ function checkCitations(ctx, file, lines, problems) {
   return valid;
 }
 
-function parseMermaidLine(text, lineNo, block) {
-  const trimmed = text.trim();
-  if (trimmed === '' || trimmed.startsWith('%%') || MERMAID_KEYWORD.test(trimmed)) return;
-  const withoutClasses = trimmed.replace(/:::[\w-]+/g, '');
-  for (const match of withoutClasses.matchAll(NODE_DEF)) {
-    block.defs.push({ id: match[1], line: lineNo, cited: citations(match[2]).length > 0 });
+function splitMermaidStatements(text) {
+  const statements = [];
+  let current = '';
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i];
+    if (quote !== null) {
+      current += char;
+      if (char === '\\' && i + 1 < text.length) {
+        current += text[++i];
+      } else if (char === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === '[' || char === '(' || char === '{') {
+      depth += 1;
+      current += char;
+      continue;
+    }
+    if (char === ']' || char === ')' || char === '}') {
+      depth = Math.max(0, depth - 1);
+      current += char;
+      continue;
+    }
+    if (char === ';' && depth === 0) {
+      statements.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
   }
-  // Drop node labels and edge labels, then read the node ids between the arrows.
-  const edges = withoutClasses
-    .replace(NODE_DEF, ' ')
-    .replace(/\|[^|]*\|/g, ' ')
-    .replace(/--\s+[^>-]+?\s+-->/g, ' --> ');
-  for (const part of edges.split(ARROW)) {
-    const id = part.trim();
-    if (NODE_ID.test(id)) block.refs.push({ id, line: lineNo });
+  statements.push(current);
+  return statements;
+}
+
+function parseMermaidLine(text, lineNo, block) {
+  for (const statement of splitMermaidStatements(text)) {
+    const trimmed = statement.trim();
+    if (trimmed === '' || trimmed.startsWith('%%') || MERMAID_KEYWORD.test(trimmed)) continue;
+    const withoutClasses = trimmed.replace(/:::[\w-]+/g, '');
+    for (const match of withoutClasses.matchAll(NODE_DEF)) {
+      block.defs.push({ id: match[1], line: lineNo, cited: citations(match[2]).length > 0 });
+    }
+    // Drop node labels and edge labels, then read the node ids between the arrows.
+    const edges = withoutClasses
+      .replace(NODE_DEF, ' ')
+      .replace(/\|[^|]*\|/g, ' ')
+      .replace(/--\s+[^>-]+?\s+-->/g, ' --> ');
+    for (const part of edges.split(ARROW)) {
+      const id = part.trim();
+      if (NODE_ID.test(id)) block.refs.push({ id, line: lineNo });
+    }
   }
 }
 

@@ -347,13 +347,13 @@ function npmFailure(name, what, error) {
 }
 
 /** npm: the exact version must be visible and the latest dist-tag must point to it. */
-async function probeNpm(state) {
+export async function probeNpm(state, { platform = process.platform, execute = run } = {}) {
   const name = 'npm';
   const spec = `${state.package}@${state.version}`;
-  const shell = process.platform === 'win32';
+  const shell = platform === 'win32';
   let view;
   try {
-    view = JSON.parse(await run('npm', ['view', spec, 'version', 'dist.integrity', '--json'], { shell }));
+    view = JSON.parse(await execute('npm', ['view', spec, 'version', 'dist.integrity', '--json'], { shell }));
   } catch (error) {
     return npmFailure(name, `${spec} is not visible`, error);
   }
@@ -365,7 +365,7 @@ async function probeNpm(state) {
   }
   let tags;
   try {
-    tags = JSON.parse(await run('npm', ['view', state.package, 'dist-tags', '--json'], { shell }));
+    tags = JSON.parse(await execute('npm', ['view', state.package, 'dist-tags', '--json'], { shell }));
   } catch (error) {
     return npmFailure(name, `dist-tags of ${state.package} are not visible`, error);
   }
