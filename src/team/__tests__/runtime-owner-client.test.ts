@@ -1076,4 +1076,24 @@ describe('recovery owner bootstrap candidates', () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+
+  it('does not let a dead bootstrap candidate of another request block the same epoch', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-bootstrap-other-request-'));
+    try {
+      const teamName = 'recovery-team';
+      const first = { teamName, cwd, workerName: 'worker-1', requestId: 'other-request-first', instanceId: INSTANCE_ID };
+      const second = { teamName, cwd, workerName: 'worker-2', requestId: 'other-request-second', instanceId: INSTANCE_ID };
+      await recoveryOwnerBootstrapTestHooks.publishCandidate(first, 'other-request-first-recovery', 1, 'dead-first-child',
+        2_147_483_647, hostValidDeadProcessStartIdentity(2_147_483_647), null);
+      expect(recoveryOwnerBootstrapTestHooks.hasLiveOrUnknownCandidate(second, 'other-request-second-recovery', 1, null)).toBe(false);
+
+      const processStartedAt = currentProcessStartIdentity();
+      expect(processStartedAt).toBeTruthy();
+      await recoveryOwnerBootstrapTestHooks.publishCandidate(first, 'other-request-first-recovery', 1, 'live-first-child',
+        process.pid, processStartedAt!, null);
+      expect(recoveryOwnerBootstrapTestHooks.hasLiveOrUnknownCandidate(second, 'other-request-second-recovery', 1, null)).toBe(true);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });
