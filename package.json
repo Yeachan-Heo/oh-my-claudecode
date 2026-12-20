@@ -101,7 +101,7 @@
     "verify:skill-entitlements": "node scripts/generate-skill-entitlements.mjs --verify",
     "generate:prompt-projections": "node scripts/generate-prompt-projections.mjs",
     "verify:prompt-projections": "node scripts/generate-prompt-projections.mjs --verify",
-    "eval:plugin": "npm run build && claude plugin eval .",
+    "eval:plugin": "npm run build && claude plugin eval . --allow-tools Write Edit",
     "build:contained-fs": "node scripts/build-contained-fs.mjs",
     "postinstall": "node scripts/postinstall-contained-fs.mjs"
   },
@@ -127,6 +127,7 @@
     "@typescript-eslint/eslint-plugin": "^8.18.2",
     "@typescript-eslint/parser": "^8.18.2",
     "@vitest/ui": "^4.1.11",
+    "beautiful-mermaid": "^1.1.3",
     "concurrently": "^9.2.1",
     "esbuild": "^0.27.2",
     "eslint": "^9.17.0",

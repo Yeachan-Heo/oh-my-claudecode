@@ -2,6 +2,18 @@
   "about": "OMC_* environment variables read by production code under src/ (literal process.env reads including through local aliases, defaulted bindings, typed environment parameters, local readers, constants and iterated literal lists). class: public when README.md or docs/ mention the name, internal otherwise. Review the class per name; the test tests/lint/omc-env-inventory.test.ts fails on any read missing from this list and on any listed name that is no longer read.",
   "variables": [
     {
+      "name": "OMC_ACCOUNTS_GUARD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_PROFILE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ACCOUNTS_STATE_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNT_POOL",
       "class": "public"
     },
@@ -106,8 +118,16 @@
       "class": "public"
     },
     {
+      "name": "OMC_CLAUDE_CONFIG_DIR",
+      "class": "public"
+    },
+    {
       "name": "OMC_CLI_SKIP_PARSE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_CODEGRAPH_BIN",
+      "class": "public"
     },
     {
       "name": "OMC_CODEX_DEFAULT_MODEL",
@@ -182,6 +202,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_EGRESS_TUNNEL",
+      "class": "public"
+    },
+    {
       "name": "OMC_ENABLE_TOOLS",
       "class": "public"
     },
@@ -254,6 +278,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_GITHUB_CACHE_HARD_TTL_SEC",
+      "class": "public"
+    },
+    {
+      "name": "OMC_GITHUB_CACHE_SOFT_TTL_SEC",
+      "class": "public"
+    },
+    {
       "name": "OMC_GRAPH_GC",
       "class": "public"
     },
@@ -287,6 +319,22 @@
     },
     {
       "name": "OMC_GROUPED_OUTPUT",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_API_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_BANK",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_TIMEOUT_MS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_HINDSIGHT_URL",
       "class": "public"
     },
     {
@@ -332,6 +380,14 @@
     {
       "name": "OMC_HUD_UNBUILT_VERSION",
       "class": "internal"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_INSTRUCTIONS_BOT",
+      "class": "public"
     },
     {
       "name": "OMC_INTEROP_TOOLS_ENABLED",
@@ -442,6 +498,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MCP_CALL",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_REGISTRY_PATH",
       "class": "internal"
     },
@@ -487,6 +547,10 @@
     },
     {
       "name": "OMC_NOTIFY_COMPACTION",
+      "class": "public"
+    },
+    {
+      "name": "OMC_NOTIFY_LAST_REPLY",
       "class": "public"
     },
     {
@@ -595,6 +659,10 @@
     },
     {
       "name": "OMC_PROVIDER_MODEL_PREFIXES",
+      "class": "public"
+    },
+    {
+      "name": "OMC_PROVIDER_PROXY_DIR",
       "class": "public"
     },
     {
@@ -766,6 +834,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_SMITHERY_API_KEY",
+      "class": "public"
+    },
+    {
       "name": "OMC_STATE_DIR",
       "class": "public"
     },
@@ -796,6 +868,10 @@
     {
       "name": "OMC_TEAM_AUTO_INTERRUPT_RETRY",
       "class": "internal"
+    },
+    {
+      "name": "OMC_TEAM_CUSTOM_PROVIDERS",
+      "class": "public"
     },
     {
       "name": "OMC_TEAM_DISPATCH_LOCK_TIMEOUT_MS",
@@ -990,6 +1066,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEST_NODE_SQLITE_LOAD_FAILURE",
+      "class": "internal"
+    },
+    {
       "name": "OMC_TEST_REGISTRY_DIR",
       "class": "internal"
     },
@@ -1003,6 +1083,10 @@
     },
     {
       "name": "OMC_TRUSTED_CLI_DIRS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TRUST_PROJECT_SKILLS",
       "class": "public"
     },
     {

@@ -9,3 +9,8 @@ aider (https://github.com/Aider-AI/aider), Apache License 2.0
 hermes-agent (https://github.com/NousResearch/hermes-agent), MIT License
   The agent-quality skill (skills/agent-quality/SKILL.md) is adapted from the
   troubleshooting guide in hermes-agent, rewritten for Claude Code and OMC commands.
+
+LoopX (https://github.com/huangruiteng), Apache License 2.0
+  The egress proxy and supervisor (src/lib/egress/proxy.ts and src/lib/egress/supervisor.ts) are a port of
+  examples/ssh_reverse_proxy_supervisor.py by huangruiteng, copyright 2026 LoopX contributors. They are
+  rewritten in TypeScript on the Node.js network API; the sudo branch of the stale-listener cleanup is left out.

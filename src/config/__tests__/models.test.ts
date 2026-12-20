@@ -673,12 +673,14 @@ describe('isAltProviderModelId()', () => {
 // OMC_ALLOW_LOOPBACK_PROXY_PORT
 // ---------------------------------------------------------------------------
 describe('OMC_ALLOW_LOOPBACK_PROXY_PORT', () => {
-  const KEYS = [...ALL_KEYS, 'OMC_ALLOW_LOOPBACK_PROXY_PORT'] as const;
+  const KEYS = [...ALL_KEYS, 'OMC_ALLOW_LOOPBACK_PROXY_PORT', 'OMC_ACCOUNT_POOL'] as const;
   const PORT = '33177';
   let saved: Record<string, string | undefined>;
   let errors: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
+    // The host of an account session has OMC_ACCOUNT_POOL in its environment (the launcher's settings env block): these cases must not depend on it.
+    process.env.OMC_ACCOUNT_POOL = 'anthropic';
     saved = saveAndClear(KEYS);
     process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${PORT}`;
     errors = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -686,6 +688,7 @@ describe('OMC_ALLOW_LOOPBACK_PROXY_PORT', () => {
   afterEach(() => {
     errors.mockRestore();
     restore(saved);
+    delete process.env.OMC_ACCOUNT_POOL;
   });
 
   const guardLines = () => errors.mock.calls.filter((call: unknown[]) => String(call[0]).includes('[SSRF Guard]'));
