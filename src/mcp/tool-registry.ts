@@ -91,6 +91,7 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     // Opt-in: the agent_yield tool is registered only when OMC_AGENT_YIELD=1 is set when the server starts.
     ...(env.OMC_AGENT_YIELD === '1'
       ? [{ ...(agentYieldTool as unknown as ToolDef), category: TOOL_CATEGORIES.AGENT }]
+      : []),
     // Opt-in: the report_metric tool is registered only when OMC_REPORT_METRIC=1 is set when the server starts.
     ...(env.OMC_REPORT_METRIC === '1'
       ? [{ ...(reportMetricTool as unknown as ToolDef), category: TOOL_CATEGORIES.REPORT_METRIC }]
