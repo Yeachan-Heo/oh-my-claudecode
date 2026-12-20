@@ -9,7 +9,7 @@
  * Every function here reads and writes files only; the hook and the CLI decide when to call them.
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
+import { mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync, existsSync, unlinkSync } from 'fs';
 import { dirname, join } from 'path';
 import { getClaudeConfigDir } from './config-dir.mjs';
 
@@ -76,11 +76,23 @@ export function toolPruneMode(env = process.env) {
 }
 
 /**
- * The project key that a session's statistics and deny rules belong to. Claude Code names the project in CLAUDE_PROJECT_DIR; the
- * directory of a hook call moves with a `cd`, so it is the key only when the variable is unset.
+ * The project key that a session's statistics and deny rules belong to: CLAUDE_PROJECT_DIR when Claude Code sets it (hooks), else the
+ * working directory of the Claude Code process (CLAUDE_PID, see claudeProcessDir), else `directory`. The Bash tool gets CLAUDE_PID but
+ * not CLAUDE_PROJECT_DIR, and a `cd` moves the directory of a call but not the one of that process.
  */
 export function toolPruneProjectKey(directory, env = process.env) {
-  return env.CLAUDE_PROJECT_DIR || directory;
+  return env.CLAUDE_PROJECT_DIR || claudeProcessDir(env) || directory;
+}
+
+// The working directory of the Claude Code process named by CLAUDE_PID (Linux procfs only); null when it is not known.
+function claudeProcessDir(env) {
+  if (process.platform !== 'linux' || !/^[1-9]\d*$/.test(String(env.CLAUDE_PID || ''))) return null;
+  try {
+    const target = readlinkSync(`/proc/${env.CLAUDE_PID}/cwd`);
+    return target.endsWith(' (deleted)') ? null : target;
+  } catch {
+    return null; // no such process, no access: the next link of the chain
+  }
 }
 
 /** Sessions to look back over, calls a session needs to count, and the quiet window before SessionStart writes. */

@@ -138,6 +138,12 @@ describe('omc toolprune', () => {
     expect(existsSync(join(project, '.claude'))).toBe(false);
   });
 
+  it('names the project by CLAUDE_PROJECT_DIR when the call comes from a subdirectory', () => {
+    writeFileSync(statsFile, JSON.stringify(statsFor(project, 6, 600)));
+    expect(toolpruneCommand(['status'], { env: { CLAUDE_PROJECT_DIR: project }, cwd: join(project, 'sub'), statsFile })).toBe(0);
+    expect(logs.join('\n')).toContain('quiet: no');
+  });
+
   it.skipIf(process.platform !== 'linux')('names the project by the working directory of CLAUDE_PID when CLAUDE_PROJECT_DIR is unset, so a cd in the shell does not move it', async () => {
     // The session process keeps its directory when the Bash tool runs `cd`; the CLI call inherits CLAUDE_PID from the session.
     const repo = realpathSync(project);

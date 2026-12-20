@@ -15,10 +15,9 @@ Run the session guard CLI for the current Claude Code session. It sets a state t
 
    ```bash
    cli="${CLAUDE_PLUGIN_ROOT:-${OMC_PLUGIN_ROOT:-}}/scripts/session-guard-cli.mjs"
-   if [ ! -f "$cli" ] && omc_bin="$(command -v omc 2>/dev/null)"; then
-     # Portable realpath: BSD readlink has no -f, so resolve through cd/pwd -P.
+   if [ ! -f "$cli" ] && omc_bin="$(command -v omc 2>/dev/null)" && omc_bin="$(node -e 'process.stdout.write(require("fs").realpathSync(process.argv[1]))' "$omc_bin" 2>/dev/null)"; then
+     # The omc entry is usually a symlink into the package's bin directory; node resolves the link itself (no readlink -f: BSD has none).
      bin_dir="$(dirname "$omc_bin")"
-     bin_dir="$(cd "$bin_dir" && pwd -P)"
      for d in "$bin_dir" "$bin_dir/.." "$bin_dir/../.." "$bin_dir/../../.."; do
        if [ -f "$d/scripts/session-guard-cli.mjs" ]; then cli="$d/scripts/session-guard-cli.mjs"; break; fi
      done
