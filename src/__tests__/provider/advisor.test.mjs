@@ -365,6 +365,100 @@ d.on('exit', (code) => { console.log(JSON.stringify({ advisorPgid: d.pid, code }
     check(w1.refusal && w1.refusal.includes('credential pattern'), js(w1));
   });
 
+  it('(verify-path) a Windows path: containment and the forbidden components use both separators, so a worktree file is not refused', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const check1 = (raw) => verifyPath(raw, 'C:\\proj', { realpathFn: (p) => p, env: {}, platform: 'win32' });
+    const inside = check1('C:\\proj\\src\\a.txt');
+    check(inside.real === 'C:\\proj\\src\\a.txt', js(inside));
+    check(check1('D:\\other\\a.txt').refusal?.startsWith('outside the worktree'), js(check1('D:\\other\\a.txt')));
+    check(check1('C:\\proj\\..\\other\\a.txt').refusal?.startsWith('outside the worktree'), js(check1('C:\\proj\\..\\other\\a.txt')));
+    check(check1('C:\\proj\\.git\\config').refusal?.includes('component'), js(check1('C:\\proj\\.git\\config')));
+    check(check1('C:\\proj\\sub\\.omc\\state.json').refusal?.includes('component'), js(check1('C:\\proj\\sub\\.omc\\state.json')));
+    check(check1('C:\\proj\\.env').refusal?.includes('key file'), js(check1('C:\\proj\\.env')));
+  });
+
+  it('(verify-path fs) the default path API and the real realpath: a sibling that starts with the base, a symlink out, a `..foo` directory, the base itself and a parent of it', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const root = join(TMP, 'verify-path-fs');
+    const base = join(root, 'proj');
+    mkdirSync(join(base, '..foo'), { recursive: true });
+    mkdirSync(join(root, 'proj-evil'));
+    mkdirSync(join(base, '.git'));
+    writeFileSync(join(base, 'a.txt'), 'a');
+    writeFileSync(join(base, '..foo', 'b.txt'), 'b');
+    writeFileSync(join(base, '.git', 'config'), 'c');
+    writeFileSync(join(base, '.env'), 'E=1');
+    writeFileSync(join(root, 'proj-evil', 'x.txt'), 'x');
+    writeFileSync(join(root, 'outside.txt'), 'o');
+    symlinkSync(join(root, 'outside.txt'), join(base, 'link.txt'));
+    const baseReal = realpathSync(base);
+    const check2 = (raw) => verifyPath(raw, base, { env: {} });
+    check(check2('a.txt').real === join(baseReal, 'a.txt'), js(check2('a.txt')));
+    check(check2('..foo/b.txt').real === join(baseReal, '..foo', 'b.txt'), js(check2('..foo/b.txt')));
+    check(check2(join(root, 'proj-evil', 'x.txt')).refusal?.startsWith('outside the worktree'), js(check2(join(root, 'proj-evil', 'x.txt'))));
+    check(check2('../proj-evil/x.txt').refusal?.startsWith('outside the worktree'), js(check2('../proj-evil/x.txt')));
+    check(check2('link.txt').refusal?.startsWith('outside the worktree'), js(check2('link.txt')));
+    check(check2('..').refusal?.startsWith('outside the worktree'), js(check2('..')));
+    check(js(check2(base)) === js({ real: baseReal }), js(check2(base)));
+    check(check2('.git/config').refusal?.includes('component'), js(check2('.git/config')));
+    check(check2('.env').refusal?.includes('key file'), js(check2('.env')));
+  });
+
+  it('(verify-path case) the forbidden components, the key files and the credential pattern ignore case, on every platform', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    const refusal = (raw, base, platform) => verifyPath(raw, base, { realpathFn: (p) => p, env: {}, platform }).refusal ?? '';
+    // Windows and macOS open `.GIT` as `.git`: the spelling the caller typed is refused in any case.
+    const win = 'win32';
+    check(refusal('C:\\proj\\.GIT\\config', 'C:\\proj', win).includes('component'), 'uppercase .GIT under a win32 base');
+    check(refusal('C:\\proj\\.Omc\\x', 'C:\\proj', win).includes('component'), 'mixed-case .Omc under a win32 base');
+    check(refusal('C:\\proj\\.Claude\\settings.json', 'C:\\proj', win).includes('component'), 'mixed-case .Claude under a win32 base');
+    check(refusal('C:\\proj\\.ENV', 'C:\\proj', win).includes('key file'), 'upper-case .ENV under a win32 base');
+    check(refusal('C:\\proj\\A.PEM', 'C:\\proj', win).includes('key file'), 'upper-case A.PEM under a win32 base');
+    // Windows drops trailing dots and spaces from a name: `.git.` is `.git`, and `.env ` is `.env`.
+    check(refusal('C:\\proj\\.git.\\config', 'C:\\proj', win).includes('component'), 'trailing dot on .git under a win32 base');
+    check(refusal('C:\\proj\\.env ', 'C:\\proj', win).includes('key file'), 'trailing space on .env under a win32 base');
+    check(refusal('C:\\proj\\x.pem ', 'C:\\proj', win).includes('key file'), 'trailing space on x.pem under a win32 base');
+    // The same names on a POSIX base: the checks do not depend on the host file system.
+    const posix = 'linux';
+    check(refusal('/proj/.GIT/config', '/proj', posix).includes('component'), 'uppercase .GIT on a posix base');
+    check(refusal('/proj/ID_RSA', '/proj', posix).includes('key file'), 'upper-case ID_RSA on a posix base');
+    check(refusal('.CREDENTIALS.JSON', '/proj', posix).includes('credential pattern'), 'upper-case credential file name');
+  });
+
+  it('(verify-path credential) a credential file reached through an in-worktree symlink is refused by its resolved path, whatever its contents', () => {
+    const { verifyPath } = require('../../../scripts/provider/lib/advisor-input.cjs');
+    // A real symlink: the link spelling hides the protected name, so only the resolved target can refuse it. The content is
+    // an ordinary sentence, which the content scan of the embedding (secretsInText) does not recognise as a secret.
+    const root = join(TMP, 'verify-path-cred');
+    const base = join(root, 'proj');
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, '.credentials.json'), '{"note":"an ordinary sentence, not a pattern of the content scan"}');
+    symlinkSync(join(base, '.credentials.json'), join(base, 'alias.txt'));
+    const linked = verifyPath('alias.txt', base, { env: {} });
+    check(linked.refusal?.includes('credential pattern'), js(linked));
+    // The same alias on a win32 path, where the target is known only to realpath (the long name behind an 8.3 alias too).
+    const winBase = 'C:\\proj';
+    const targets = new Map([
+      [winBase, winBase],
+      [winBase + '\\alias.txt', winBase + '\\.credentials.json'],
+      [winBase + '\\CREDEN~1.JSO', winBase + '\\.credentials.json'],
+    ]);
+    const realpathFn = (p) => {
+      const hit = targets.get(p);
+      if (hit === undefined) throw new Error(`unexpected realpath input: ${p}`);
+      return hit;
+    };
+    for (const raw of ['alias.txt', 'CREDEN~1.JSO']) {
+      const r = verifyPath(raw, winBase, { realpathFn, env: {}, platform: 'win32' });
+      check(r.refusal?.includes('credential pattern'), `${raw}: ${js(r)}`);
+    }
+    // A link to an ordinary file in the worktree is accepted, so the refusal above is the resolved name, not the link.
+    writeFileSync(join(base, 'plain.txt'), 'plain');
+    symlinkSync(join(base, 'plain.txt'), join(base, 'plain-alias.txt'));
+    const plain = verifyPath('plain-alias.txt', base, { env: {} });
+    check(plain.real === join(realpathSync(base), 'plain.txt'), js(plain));
+  });
+
   // ===== Journal of explicit advice and cost (OMC_PROVIDER_ADVISOR_JOURNAL=1; off by default) =====
   const journalOn = (extra = {}) => ({ OMC_TEAM_WORKER: 'job-0002', OMC_PROVIDER_ADVISOR_JOURNAL: '1', ...extra });
   it('(J1) off (no OMC_PROVIDER_ADVISOR_JOURNAL): the old behaviour: argv stays the question in full (the --event flag does not exist with the journal off, so nothing is taken off), the old row shape, no protocol fields', () => {
