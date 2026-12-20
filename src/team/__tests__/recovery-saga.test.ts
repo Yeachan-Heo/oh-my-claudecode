@@ -175,6 +175,48 @@ describe('recovery saga ordering and rollback contract', () => {
     expect(order).toEqual(['liveness']);
   });
 
+  it('keeps a partial reservation release transient and settles it on retry', async () => {
+    const task2 = { ...task, id: '2', subject: 'Continue second task' } as TeamTask;
+    const reservations = new Set<string>();
+    const released: string[] = [];
+    let failSecondRelease = true;
+    const deps = dependencies([], {
+      listOwnedInProgressTasks: async () => [task, task2],
+      validateCheckpoint: async (_teamName, candidate) => ({ ok: true, sequence: Number(candidate.id) + 3 }),
+      requeue: async (_sagaInput, taskId) => {
+        reservations.add(taskId);
+        return { ok: true, sequence: Number(taskId) + 3 };
+      },
+      spawnGatedPane: async () => ({ ok: false, error: 'worker_binary_attestation_failed' }),
+      releaseReservation: async (_sagaInput, taskId) => {
+        if (taskId === '2' && failSecondRelease) {
+          failSecondRelease = false;
+          return false;
+        }
+        reservations.delete(taskId);
+        released.push(taskId);
+        return true;
+      },
+    });
+
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({
+      outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete',
+    });
+    expect(reservations).toEqual(new Set(['2']));
+    expect(released).toEqual(['1']);
+    expect(readRecoveryOutcome(cwd, input.requestId)).toMatchObject({
+      kind: 'phase', phase: 'requeued', continuation: 'reserved',
+    });
+
+    await expect(runRecoverySaga(input, deps)).resolves.toMatchObject({
+      outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed',
+    });
+    expect(reservations).toEqual(new Set());
+    expect(readRecoveryOutcome(cwd, input.requestId)).toMatchObject({
+      kind: 'phase', phase: 'reserved', continuation: 'none',
+    });
+  });
+
   it('clears a stale reserved continuation before returning a pre-reservation refusal', async () => {
     writeRecoveryPhase(cwd, {
       schema_version: 1, kind: 'phase', request_id: input.requestId, recovery_id: input.recoveryId,

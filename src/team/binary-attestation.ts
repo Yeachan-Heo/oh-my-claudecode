@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync, statSync, type BigIntStats } from 'fs';
 import { dirname } from 'path';
+import { z } from 'zod';
 
 /**
  * Identity attestation for a resolved worker CLI binary.
@@ -41,6 +42,22 @@ export interface AttestedBinary {
 }
 
 export type WorkerBinaryAttestation = AttestedBinary | { status: 'skipped_platform' };
+
+export const workerBinaryAttestationSchema: z.ZodType<WorkerBinaryAttestation> = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('attested'),
+    path: z.string(),
+    realpath: z.string(),
+    dev: z.string(),
+    ino: z.string(),
+    uid: z.number(),
+    mode: z.number(),
+    size: z.string(),
+    mtimeMs: z.string(),
+    chain: z.array(z.object({ path: z.string(), dev: z.string(), ino: z.string() })),
+  }),
+  z.object({ status: z.literal('skipped_platform') }),
+]);
 
 export class BinaryAttestationRefusedError extends Error {
   constructor(readonly code: BinaryAttestationCode) {
@@ -164,23 +181,7 @@ export function verifyAttestation(attestation: WorkerBinaryAttestation): void {
 }
 
 export function isWorkerBinaryAttestation(value: unknown): value is WorkerBinaryAttestation {
-  if (!value || typeof value !== 'object') return false;
-  const record = value as Record<string, unknown>;
-  if (record.status === 'skipped_platform') return true;
-  return record.status === 'attested'
-    && typeof record.path === 'string'
-    && typeof record.realpath === 'string'
-    && typeof record.dev === 'string'
-    && typeof record.ino === 'string'
-    && typeof record.uid === 'number'
-    && typeof record.mode === 'number'
-    && typeof record.size === 'string'
-    && typeof record.mtimeMs === 'string'
-    && Array.isArray(record.chain)
-    && record.chain.every(entry => {
-      const link = entry as Record<string, unknown> | null;
-      return !!link && typeof link.path === 'string' && typeof link.dev === 'string' && typeof link.ino === 'string';
-    });
+  return workerBinaryAttestationSchema.safeParse(value).success;
 }
 
 export function isWorkerBinaryAttestEnabled(env: NodeJS.ProcessEnv = process.env): boolean {

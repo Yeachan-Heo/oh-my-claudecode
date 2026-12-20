@@ -2251,6 +2251,10 @@ describe('worker launch acknowledgement', () => {
     });
     expect(existsSync(launchAttempt.startedPath)).toBe(false);
     await expect(readWorkerLaunchBinaryAttestationFailure(launchAttempt)).resolves.toContain('worker_binary_attestation_failed:codex:binary_replaced');
+    const failedCleanup = vi.fn(async () => false);
+    await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'launch_failed', failedCleanup)).resolves.toBe(false);
+    expect(failedCleanup).toHaveBeenCalledOnce();
+    await expect(observeWorkerLaunchProvider(launchAttempt)).resolves.toBe('dead');
     const cleanup = vi.fn(async () => true);
     await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'launch_failed', cleanup)).resolves.toBe(true);
     expect(cleanup).toHaveBeenCalledOnce();

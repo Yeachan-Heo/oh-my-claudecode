@@ -30,6 +30,7 @@ import {
   attestBinary,
   attestWorkerBinary,
   BinaryAttestationRefusedError,
+  isWorkerBinaryAttestation,
   isWritableAncestor,
   verifyAttestation,
   type WorkerBinaryAttestation,
@@ -111,6 +112,16 @@ describe.skipIf(process.platform === 'win32')('attestBinary', () => {
     const { binary } = fixture();
     chmodSync(binary, 0o777);
     expect(refusalCode(() => attestBinary(binary))).toBe('file_writable_by_others');
+  });
+
+  it('validates stored attestation payloads with the shared schema', () => {
+    expect(isWorkerBinaryAttestation({ status: 'skipped_platform' })).toBe(true);
+    expect(isWorkerBinaryAttestation({ status: 'attested', path: '/x', realpath: '/x', dev: '1', ino: '2', uid: 1,
+      mode: 493, size: '3', mtimeMs: '4', chain: [{ path: '/', dev: '1', ino: '2' }] })).toBe(true);
+    expect(isWorkerBinaryAttestation({ status: 'attested', path: '/x' })).toBe(false);
+    expect(isWorkerBinaryAttestation({ status: 'attested', path: '/x', realpath: '/x', dev: '1', ino: '2', uid: 1,
+      mode: 493, size: '3', mtimeMs: '4', chain: [{ path: '/', dev: 1, ino: '2' }] })).toBe(false);
+    expect(isWorkerBinaryAttestation(null)).toBe(false);
   });
 
   it('refuses an executable owned by another user and reports owner_untrusted on revalidation', () => {
