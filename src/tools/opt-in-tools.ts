@@ -14,6 +14,7 @@ import { sqliteTools } from './sqlite-tools.js';
 import { createRenderMermaidTool } from './mermaid-tools.js';
 import { archiveTools } from './archive-tools.js';
 import { githubTools } from './github-tools.js';
+import { githubPublishTools } from './github-publish.js';
 import { telegramTools } from './telegram-tools.js';
 import { codegraphTool } from './codegraph-tools.js';
 import { hindsightTools } from './hindsight-tools.js';
@@ -35,7 +36,8 @@ const GROUP_INSTRUCTIONS: Record<string, string> = {
   [TOOL_CATEGORIES.MERMAID]: 'mermaid: render_mermaid renders Mermaid diagrams to text.',
   [TOOL_CATEGORIES.ARCHIVE]: 'archive: archive_read lists and reads zip, tar and tar.gz files.',
   [TOOL_CATEGORIES.CONFLICT]: 'conflict: conflict_list and conflict_resolve handle merge conflicts.',
-  [TOOL_CATEGORIES.GITHUB]: 'github: github_view shows issues, pull requests and diffs.',
+  [TOOL_CATEGORIES.GITHUB]:
+    'github: github_view shows issues, pull requests and diffs; github_publish writes as the configured identity.',
   [TOOL_CATEGORIES.TELEGRAM]: 'telegram: telegram_send_file sends a project file to a chat.',
   [TOOL_CATEGORIES.CODEGRAPH]: 'codegraph: codegraph answers questions about the code index.',
   [TOOL_CATEGORIES.HINDSIGHT]: 'hindsight: hindsight_recall, _retain and _reflect use a memory server.',
@@ -71,7 +73,7 @@ export function buildOptInTools(env: OptInEnv = process.env): ToolDef[] {
       ? tagCategory(archiveTools as unknown as ToolDef[], TOOL_CATEGORIES.ARCHIVE)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.GITHUB, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-      ? tagCategory(githubTools as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
+      ? tagCategory([...githubTools, ...githubPublishTools] as unknown as ToolDef[], TOOL_CATEGORIES.GITHUB)
       : []),
     ...(isToolGroupEnabled(TOOL_CATEGORIES.TELEGRAM, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
       ? tagCategory(telegramTools, TOOL_CATEGORIES.TELEGRAM)

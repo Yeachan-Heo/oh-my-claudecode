@@ -75,7 +75,7 @@ const BUDGET_BYTES: Record<string, number> = {
   mermaid: 700,
   archive: 900,
   conflict: 1300,
-  github: 900,
+  github: 2250,
   telegram: 650, // 626 bytes on the merged tree; the C2 step measured 600 before the current dev
   codegraph: 900,
   hindsight: 1200,

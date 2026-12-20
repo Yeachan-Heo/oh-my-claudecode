@@ -1,0 +1,53 @@
+/**
+ * The gh environment of a github_view read under the configured identity, and the key that names its view in the view
+ * cache. Without a profile the reads keep the caller's login. An app-installation profile mints its token only when the
+ * view is fetched, so a stored view costs no token.
+ */
+
+import { credentialAuthKey } from '../lib/github-view-cache.js';
+import { secretsEnvironment } from '../notifications/secrets-helper.js';
+import { mintInstallationToken } from './app-token.js';
+import { identityEnv, identityProcessEnv, loadGithubProfile } from './profile.js';
+
+export interface ReadIdentity {
+  /** Names whose credentials fetched the view; undefined turns the view cache off for this read. */
+  authKey: string | undefined;
+  /** The environment for a gh fetch. An app profile mints its installation token here, once per fetch. */
+  env: () => Promise<NodeJS.ProcessEnv>;
+}
+
+/** A private key may arrive with its line breaks written as the two characters backslash and n. */
+function pemFrom(value: string): string {
+  return value.includes('\n') ? value : value.replace(/\\n/g, '\n');
+}
+
+/** The read identity for `repo`. Throws when a configured profile is invalid or its token is not set. */
+export function readIdentity(repo: string): ReadIdentity {
+  const profile = loadGithubProfile();
+  if (!profile) {
+    return { authKey: credentialAuthKey(process.env), env: async () => process.env };
+  }
+  if (profile.kind !== 'app-installation') {
+    const env = identityProcessEnv(identityEnv(profile));
+    return { authKey: credentialAuthKey(env), env: async () => env };
+  }
+  return {
+    authKey: `app:${profile.appId}:${profile.installationId}`,
+    env: async () => {
+      const privateKey = secretsEnvironment().OMC_GITHUB_APP_PRIVATE_KEY;
+      if (!privateKey) {
+        throw new Error(`githubIdentity: OMC_GITHUB_APP_PRIVATE_KEY is not set, so the app profile "${profile.profileId}" cannot read`);
+      }
+      const token = await mintInstallationToken({
+        appId: profile.appId,
+        installationId: profile.installationId,
+        repo,
+        permissions: profile.permissions,
+        privateKeyPem: pemFrom(privateKey),
+        apiBaseUrl: profile.apiBaseUrl,
+      });
+      const { GH_CONFIG_DIR } = identityEnv(profile);
+      return identityProcessEnv({ GH_CONFIG_DIR, GH_TOKEN: token });
+    },
+  };
+}

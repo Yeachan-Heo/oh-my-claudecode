@@ -7,6 +7,9 @@ export class GitHubProvider implements GitProvider {
   readonly prTerminology = 'PR' as const;
   readonly prRefspec = 'pull/{number}/head:{branch}';
 
+  /** The environment of the gh runs. undefined runs gh with the caller's environment. */
+  constructor(private readonly env?: NodeJS.ProcessEnv) {}
+
   detectFromRemote(url: string): boolean {
     return url.includes('github.com');
   }
@@ -21,6 +24,7 @@ export class GitHubProvider implements GitProvider {
         encoding: 'utf-8',
         timeout: 10000,
         stdio: ['pipe', 'pipe', 'pipe'],
+        env: this.env,
       });
       const data = JSON.parse(raw);
       return {
@@ -46,6 +50,7 @@ export class GitHubProvider implements GitProvider {
         encoding: 'utf-8',
         timeout: 10000,
         stdio: ['pipe', 'pipe', 'pipe'],
+        env: this.env,
       });
       const data = JSON.parse(raw);
       return {
@@ -65,6 +70,7 @@ export class GitHubProvider implements GitProvider {
         encoding: 'utf-8',
         timeout: 10000,
         stdio: ['pipe', 'pipe', 'pipe'],
+        env: this.env,
       });
       return true;
     } catch {
