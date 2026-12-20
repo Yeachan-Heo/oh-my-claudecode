@@ -102,7 +102,8 @@ function claimsCompletion(message) {
   // Strip emphasis at word edges without splitting snake_case identifiers.
   const plain = folded.replace(/(?<![\p{L}\p{N}_])(\*{1,3}|_{1,3})([^*_\r\n]+)\1(?![\p{L}\p{N}_])/gu, '$2');
   // A question may extend beyond the matched phrase. Keep separate assertions.
-  for (const [clause] of plain.matchAll(/[^.!?;\r\n]+\??/gu)) {
+  // A sentence ends at . ! ? ; only before a space or the end, so `index.ts` stays whole.
+  for (const clause of plain.split(/[\r\n]|(?<=[.!?;])(?=\s|$)/u)) {
     if (!clause.endsWith('?') && (ENGLISH_COMPLETION_RE.test(clause) || RUSSIAN_COMPLETION_RE.test(clause))) return true;
   }
   return false;
@@ -231,15 +232,19 @@ function stripQuotedAndRegexLiterals(line) {
   return result;
 }
 
-// A slash opens a regex literal only where an operand can start: after an
-// operator or an opening bracket, after a keyword such as return, or at the start
-// of the line. Whitespace before the slash does not count, so `a / b` divides.
+// A slash divides only after an operand: an identifier, a number, a closing
+// bracket or brace, a closed string, the * that ends a block comment, or the <
+// of a JSX closing tag. Everywhere else it opens a regex literal, so an operator
+// such as =>, && or ! is covered without listing each one. A keyword such as
+// return is not an operand, and whitespace before the slash does not count, so
+// `a / b` divides while `return /x/` and `l => /x/` open a regex.
 function startsRegexLiteral(line, index) {
   let end = index - 1;
   while (end >= 0 && /\s/.test(line[end])) end -= 1;
   if (end < 0) return true;
   const tail = line.slice(Math.max(0, end - 16), end + 1);
-  return /[=(:,\[]$/.test(tail) || /(?:^|[^\p{L}\p{N}_$.])(?:return|typeof|case|void|throw|await|yield|else|do)$/u.test(tail);
+  if (/(?:^|[^\p{L}\p{N}_$.])(?:return|typeof|case|void|throw|await|yield|else|do)$/u.test(tail)) return true;
+  return !/[\p{L}\p{N}_$)\]}'"`*<]$/u.test(tail);
 }
 
 // One `git diff` for all changed code files instead of one spawn per path
