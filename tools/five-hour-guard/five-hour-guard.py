@@ -585,10 +585,15 @@ def transforms_declared_value(words, assigned):
     if not names_one_of(names, {'declare', 'typeset', 'local'}):
         return False
     for word in words[index + 1:]:
-        if word == '--' or not word.startswith('-') or word == '-':
+        if word == '--' or word == '-':
             break
-        if re.fullmatch(r'-[A-Za-z]*[lui][A-Za-z]*', word):
+        if word.startswith('-'):
+            if re.fullmatch(r'-[A-Za-z]*[lui][A-Za-z]*', word) or PARAMETER.search(word) or any(c in word for c in '$`{}*?'):
+                return True
+            continue
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', word, re.DOTALL) and (PARAMETER.search(word) or any(c in word for c in '$`{}*?')):
             return True
+        break
     return False
 
 
@@ -2188,7 +2193,21 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             return []
         kept = [token for token in found or [] if token not in excluded and token.strip('\'"') not in excluded]
         is_nested = lambda token: depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token)
-        outer_budget = budget - 256 if depth < 2 and budget > 256 and any(is_nested(token) for token in kept) else budget
+        has_nested = any(is_nested(token) for token in kept)
+        outer_budget = budget - (256 if budget > 256 else 1) if depth < 2 and has_nested and budget > 1 else budget
+
+        def nested_has_children(token):
+            if depth + 1 >= 2:
+                return False
+            try:
+                try:
+                    parts = command_tokens(token)
+                except LocaleQuote as e:
+                    parts = command_tokens(e.decoded)
+            except ScanIncomplete:
+                return False
+            return any(re.search(r'[ \t\n]', part) and not is_operator(part) for part in parts or [])
+
         nested_contexts = {}
         selected = limited_indices(kept, outer_budget, is_nested, base_context, nested_contexts)
         words = []
@@ -2196,14 +2215,22 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         while True:
             pending = [index for index in selected if index not in expanded and is_nested(kept[index])]
             pending.sort(key=lambda index: (nested_priority(kept[index], nested_contexts.get(index)), index))
+            needs = [2 if nested_has_children(kept[index]) else 1 for index in pending]
+            left_min = sum(needs)
             for pos, index in enumerate(pending):
                 token = kept[index]
+                minimum = needs[pos]
+                left_min -= minimum
                 room = budget - len(selected) - len(words)
                 remaining = len(pending) - pos - 1
                 expanded.add(index)
                 if room <= 0:
                     continue
-                share = max(1, room // (remaining + 1))
+                budget_here = room - left_min
+                if budget_here <= 0:
+                    share = 1
+                else:
+                    share = min(budget_here, max(minimum, room // (remaining + 1)))
                 words.extend(collect(token, depth + 1, min(room, share), nested_contexts.get(index)))
             # Reclaim the slots the nested commands left unused, and read any nested command the reclaimed prefix added.
             selected = limited_indices(kept, min(len(kept), budget - len(words)), is_nested, base_context, nested_contexts)
