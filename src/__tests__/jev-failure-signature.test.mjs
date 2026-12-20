@@ -190,6 +190,9 @@ describe('errorSeriesKey', () => {
     expect(exit(array)).toBe(exit('a=( /__omc_missing__ ); test -f "${a[0]}"'));
     expect(exit('a=(x  y)')).toBe(exit('a=(x y)'));
     expect(exit('a=("a  b")')).not.toBe(exit('a=("a b")'));
+    const arrayGlob = 'a=(/__omc_missing__/@(a  b)); test -f "${a[0]}"';
+    expect(exit(arrayGlob)).not.toBe(exit(arrayGlob.replace('@(a  b)', '@(a b)')));
+    expect(exit(arrayGlob)).toBe(exit(arrayGlob.replace('a=(/', 'a=( /')));
   });
 
   it('handles case pattern alternatives and newlines after in', () => {
@@ -256,6 +259,12 @@ describe('errorSeriesKey', () => {
     const quotedParamCmdsub = "x=${v:-\"$(printf '%s' '/__omc_missing__}')a  b\"}; test -f \"$x\"";
     expect(exit(quotedParamCmdsub)).not.toBe(exit(quotedParamCmdsub.replace('a  b', 'a b')));
     expect(exit(quotedParamCmdsub)).toBe(exit(quotedParamCmdsub.replace('; test', ';   test')));
+    const quotedNestedParam = 'x=${v:-"${w:-a  b}"}; test -f "$x"';
+    expect(exit(quotedNestedParam)).not.toBe(exit(quotedNestedParam.replace('a  b', 'a b')));
+    expect(exit(quotedNestedParam)).toBe(exit(quotedNestedParam.replace('; test', ';   test')));
+    const paramBacktick = "x=${v:-`printf %s '/__omc_missing__}'`a  b}; test -f \"$x\"";
+    expect(exit(paramBacktick)).not.toBe(exit(paramBacktick.replace('a  b', 'a b')));
+    expect(exit(paramBacktick)).toBe(exit(paramBacktick.replace('; test', ';   test')));
     expect(exit("echo ${v:-'a  b'}")).not.toBe(exit("echo ${v:-'a b'}"));
     expect(exit('echo ${v:-"a  b"}')).not.toBe(exit('echo ${v:-"a b"}'));
     // Escaped quotes and braces inside the operand are retained, including at EOF.
@@ -411,6 +420,17 @@ describe('errorSeriesKey', () => {
     expect(exit('Write-Output foo`  bar')).not.toBe(exit('Write-Output foo` bar'));
     expect(exit('Get-Item dir\\ sub')).toBe(exit('Get-Item dir\\  sub'));
     expect(exit('Get-ChildItem C:\\repo\r\n')).toBe(exit('Get-ChildItem C:\\repo'));
+    // Joined subexpression openers work with backtick LF and CRLF continuations.
+    const joinedLf = '$x = "$`\n(Write-Output "a  b")"';
+    expect(exit(joinedLf)).toBe(exit('$x = "$(Write-Output "a  b")"'));
+    expect(exit(joinedLf)).not.toBe(exit(joinedLf.replace('a  b', 'a b')));
+    const joinedCrlf = '$x = "$`\r\n(Write-Output "a  b")"';
+    expect(exit(joinedCrlf)).toBe(exit('$x = "$(Write-Output "a  b")"'));
+    expect(exit(joinedCrlf)).not.toBe(exit(joinedCrlf.replace('a  b', 'a b')));
+    // PowerShell comments are skipped before quote handling.
+    const psComment = '# "\nbanner\n"a  b"\nexit 1';
+    expect(exit(psComment)).not.toBe(exit('# "\nbanner\n"a b"\nexit 1'));
+    expect(exit(psComment)).toBe(exit('# ignored comment\nbanner\n"a  b"\nexit 1'));
     // PowerShell here-strings are literal spans, including quotes and spacing inside them.
     const hereString = '$query = @"\nSELECT "a  b"\n"@\nexit 1';
     expect(exit(hereString)).toBe(exit('$query   =   @"\nSELECT "a  b"\n"@\nexit 1'));

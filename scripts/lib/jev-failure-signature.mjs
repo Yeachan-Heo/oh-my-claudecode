@@ -43,6 +43,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
   const stack = [{ quote: 'none', paren: false, start: 0 }]; // `$(` opens a plain shell context until `)`
   const literalSpans = new Map();
   const globSpans = new Map();
+  const commentSpans = new Map();
   const arrayAssignmentOpens = new Map();
   const casePatternOpens = new Set();
   const caseArmClosers = new Set();
@@ -51,6 +52,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
       for (const segment of tokenizePowerShell(command)) {
         if ((segment.kind === 'here-single' || segment.kind === 'here-double') && segment.end > segment.start) {
           literalSpans.set(segment.start, segment.end);
+        } else if (segment.kind === 'comment' && segment.end > segment.start) {
+          commentSpans.set(segment.start, segment.end);
         }
       }
     } catch {
@@ -184,6 +187,11 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     afterListOperator = false;
   };
   const isHorizontalBlank = (c) => c === ' ' || c === '\t' || (shell === 'PowerShell' && /\s/.test(c));
+  const isEscapedIndex = (index) => {
+    let count = 0;
+    for (let k = index - 1; k >= 0 && command[k] === '\\'; k--) count++;
+    return count % 2 === 1;
+  };
   const joinedOpener = (start) => {
     let j = start;
     while (j < command.length && command[j] === escapeChar) {
@@ -203,6 +211,28 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     const ch = command[i];
     const hadLeadingSpace = top.leadingSpace === true;
     if (!isHorizontalBlank(ch)) top.leadingSpace = false;
+    if (top.quote === 'glob') {
+      out += ch;
+      if (ch === '\\' && shell === 'Bash' && i + 1 < command.length) {
+        out += command[++i];
+        continue;
+      }
+      if (ch === '(') {
+        top.depth++;
+      } else if (ch === ')') {
+        top.depth--;
+        if (top.depth === 0) {
+          stack.pop();
+          wordStart = false;
+          afterListOperator = false;
+        }
+      }
+      continue;
+    }
+    if (commentSpans.has(i)) {
+      i = commentSpans.get(i) - 1;
+      continue;
+    }
     if (globSpans.has(i)) {
       const end = globSpans.get(i);
       out += command.slice(i, end);
@@ -215,7 +245,7 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     if (arrayAssignmentOpens.has(i)) {
       flushSpace();
       out += ch;
-      stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false, arrayClose: arrayAssignmentOpens.get(i) });
+      stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false, arrayClose: arrayAssignmentOpens.get(i), arrayGroup: true });
       wordStart = true;
       continue;
     }
@@ -268,6 +298,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           out += command[++i];
         } else if (ch === '"') {
           top.paramQuote = null;
+        } else if (ch === '`' && escapeChar === '\\') {
+          stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
+          backtickDepth++;
+          wordStart = true;
         } else if (ch === '$') {
           const opener = joinedOpener(i + 1);
           if (opener?.ch === '{') {
@@ -305,6 +339,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           stack.push({ quote: 'none', paren: true, depth: 0, savedStarts: [], start: out.length, leadingSpace: false });
           wordStart = true;
         }
+      } else if (ch === '`' && escapeChar === '\\') {
+        stack.push({ quote: 'none', paren: false, backtick: true, start: out.length });
+        backtickDepth++;
+        wordStart = true;
       } else if (ch === '}') {
         stack.pop();
         wordStart = false;
@@ -425,6 +463,14 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         afterListOperator = false;
       }
     } else if (ch === '(' && top.paren) {
+      if (shell === 'Bash' && top.arrayGroup && top.depth === 0 && i > 0
+        && /[?*+@!]/.test(command[i - 1]) && !isEscapedIndex(i - 1)) {
+        flushSpace();
+        out += ch;
+        stack.push({ quote: 'glob', depth: 1 });
+        wordStart = false;
+        continue;
+      }
       if (hadLeadingSpace) out += ' '; // `$( (` is a subshell, while `$((` is arithmetic
       flushSpace();
       out += ch;
