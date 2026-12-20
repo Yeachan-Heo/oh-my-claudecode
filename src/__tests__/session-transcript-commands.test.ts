@@ -543,7 +543,7 @@ describe('session history command surface', () => {
     vi.unstubAllEnvs();
     const session = buildProgram().commands.find((command) => command.name() === 'session');
     expect(session?.commands.map((command) => command.name()).sort()).toEqual(
-      ['compare', 'export', 'friction', 'search', 'timeline', 'turns', 'usage'],
+      ['compare', 'export', 'friction', 'import', 'search', 'timeline', 'turns', 'usage'],
     );
   });
 

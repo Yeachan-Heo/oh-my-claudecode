@@ -46,7 +46,7 @@ describe('tool pruning: one project key and the state under the git root', () =>
     try {
       const statsFile = join(root, 'stats.json');
       // Six quiet sessions of the repository (updated more than the quiet window ago), none of which used NotebookEdit.
-      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', SESSION_SEARCH]), 7200 + n));
+      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(repo, usageExcept(['NotebookEdit', LSP_RENAME]), 7200 + n));
       writeFileSync(statsFile, JSON.stringify(statsOf(sessions)));
 
       const notice = applyToolPruneAtSessionStart(sub, { env: APPLY, statsFile, nowSec: NOW });
@@ -100,7 +100,7 @@ describe('tool pruning: one project key and the state under the git root', () =>
       const statsFile = join(dir, 'stats.json');
       const project = join(dir, 'project');
       mkdirSync(project, { recursive: true });
-      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(project, usageExcept(['NotebookEdit', SESSION_SEARCH]), 7200 + n));
+      const sessions = [1, 2, 3, 4, 5, 6].map((n) => session(project, usageExcept(['NotebookEdit', LSP_RENAME]), 7200 + n));
       writeFileSync(statsFile, JSON.stringify(statsOf(sessions)));
 
       expect(applyToolPruneAtSessionStart(project, { env: APPLY, statsFile, nowSec: NOW })).not.toBeNull();
