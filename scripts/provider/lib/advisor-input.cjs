@@ -68,7 +68,8 @@ const MARKER_RESERVE = 64;
 function verifyPath(raw, base, { realpathFn, env = process.env, platform = process.platform } = {}) {
   const pathApi = platform === 'win32' ? win32Path : posixPath;
   const resolveReal = realpathFn || realpathFor(platform);
-  if (credentialPatterns(env).some((re) => caseless(re).test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
+  const credentials = credentialPatterns(env);
+  if (credentials.some((re) => caseless(re).test(raw))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
   const absolute = pathApi.isAbsolute(raw) ? raw : pathApi.join(base, raw);
   let real;
   try { real = resolveReal(absolute); } catch { return { refusal: 'inaccessible (missing file, permissions or a broken symlink)' }; }
@@ -76,6 +77,8 @@ function verifyPath(raw, base, { realpathFn, env = process.env, platform = proce
   try { baseReal = resolveReal(base); } catch { return { refusal: 'base directory inaccessible' }; }
   // Containment is separator- and case-aware the way the platform names paths (native Windows realpath returns backslashes).
   if (!pathWithin(real, baseReal, platform)) return { refusal: `outside the worktree (${base})` };
+  // The resolved path can spell a credential name that the raw form hid (a Windows 8.3 alias, a symlink target).
+  if (credentials.some((re) => caseless(re).test(real))) return { refusal: 'credential pattern (login of the host, copies of the session settings, provider key and profile files)' };
   const rel = pathApi.relative(baseReal, real);
   // A case-insensitive Windows file system opens `.ENV.LOCAL` and `sub/.OMC/state` via the same paths, and realpath keeps the
   // requested casing, so fold the components and basename before the sensitive-name checks. NTFS also opens `.env::$DATA`

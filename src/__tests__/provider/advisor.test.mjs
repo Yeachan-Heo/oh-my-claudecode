@@ -867,13 +867,14 @@ describe('provider advisor verifyPath path handling', () => {
     const plain = verify('notes.txt::$DATA');
     check(plain.real && !plain.refusal, js(plain));
   });
-  it('(P5) Windows 8.3 short-name aliases are resolved through native realpath before key-name checks', () => {
+  it('(P5) Windows 8.3 short-name aliases are resolved through native realpath before key-name and credential checks', () => {
     const fsLib = require('node:fs');
     const base = 'C:\\Users\\worker\\worktree';
     const win = (...parts) => win32Path.join(...parts);
     const paths = new Map([
       [base.toLowerCase(), base],
       [win(base, 'ENVPRO~1.LOC').toLowerCase(), win(base, '.env.production.local')],
+      [win(base, 'CREDEN~1.JSO').toLowerCase(), win(base, '.credentials.json')],
     ]);
     const fakeNative = (p) => {
       const hit = paths.get(String(p).toLowerCase());
@@ -885,6 +886,8 @@ describe('provider advisor verifyPath path handling', () => {
     try {
       const r = inputLib.verifyPath('ENVPRO~1.LOC', base, { env: {}, platform: 'win32' });
       check(r.refusal && r.refusal.includes('key file'), js(r));
+      const cred = inputLib.verifyPath('CREDEN~1.JSO', base, { env: {}, platform: 'win32' });
+      check(cred.refusal && cred.refusal.includes('credential pattern'), js(cred));
     } finally {
       fsLib.realpathSync.native = originalNative;
     }
