@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
@@ -89,6 +89,63 @@ describe('merge-coordinator', () => {
 
       expect(checkMergeConflicts(wt.branch, main, repoDir)).toEqual(['foo.txt']);
     });
+
+    it('returns the path left in the tree for rename/delete conflicts', () => {
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+
+      execFileSync('git', ['mv', 'file1.ts', 'renamed.ts'], { cwd: wt.path, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Worker renames file1'], { cwd: wt.path, stdio: 'pipe' });
+
+      execFileSync('git', ['rm', '-q', 'file1.ts'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Main deletes file1'], { cwd: repoDir, stdio: 'pipe' });
+
+      expect(checkMergeConflicts(wt.branch, main, repoDir)).toEqual(['renamed.ts']);
+    });
+
+    it('returns both new paths for rename/rename conflicts', () => {
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+
+      execFileSync('git', ['mv', 'file1.ts', 'worker-name.ts'], { cwd: wt.path, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Worker renames file1'], { cwd: wt.path, stdio: 'pipe' });
+
+      execFileSync('git', ['mv', 'file1.ts', 'main-name.ts'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Main renames file1'], { cwd: repoDir, stdio: 'pipe' });
+
+      expect(checkMergeConflicts(wt.branch, main, repoDir).sort()).toEqual(['main-name.ts', 'worker-name.ts']);
+    });
+
+    it('returns the directory path for file/directory conflicts', () => {
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+
+      writeFileSync(join(wt.path, 'dir1'), 'worker file\n');
+      execFileSync('git', ['add', '.'], { cwd: wt.path, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Worker adds file dir1'], { cwd: wt.path, stdio: 'pipe' });
+
+      mkdirSync(join(repoDir, 'dir1'));
+      writeFileSync(join(repoDir, 'dir1', 'inner.ts'), 'export const z = 3;\n');
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Main adds directory dir1'], { cwd: repoDir, stdio: 'pipe' });
+
+      expect(checkMergeConflicts(wt.branch, main, repoDir)).toContain('dir1');
+    });
+
+    it('returns every conflicting path of a mixed conflict set', () => {
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker1', repoDir);
+
+      execFileSync('git', ['mv', 'file1.ts', 'worker-name.ts'], { cwd: wt.path, stdio: 'pipe' });
+      writeFileSync(join(wt.path, 'README.md'), '# Worker\n');
+      execFileSync('git', ['commit', '-am', 'Worker renames file1 and edits README'], { cwd: wt.path, stdio: 'pipe' });
+
+      execFileSync('git', ['mv', 'file1.ts', 'main-name.ts'], { cwd: repoDir, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'README.md'), '# Main\n');
+      execFileSync('git', ['commit', '-am', 'Main renames file1 and edits README'], { cwd: repoDir, stdio: 'pipe' });
+
+      expect(checkMergeConflicts(wt.branch, main, repoDir).sort()).toEqual(['README.md', 'main-name.ts', 'worker-name.ts']);
+    });
   });
 
   describe('mergeWorkerBranch', () => {
@@ -146,6 +203,27 @@ describe('merge-coordinator', () => {
 
       execFileSync('git', ['branch', 'wkr-clean', 'user-side'], { cwd: repoDir, stdio: 'pipe' });
       const result = mergeWorkerBranch('wkr-clean', main, repoDir);
+
+      expect(result.success).toBe(false);
+      expect(existsSync(mergeHead)).toBe(true);
+    });
+
+    it('does not abort a no-commit merge the user has in progress when git refuses a new merge', () => {
+      const main = getMainBranch();
+      execFileSync('git', ['checkout', '-q', '-b', 'user-side'], { cwd: repoDir, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'file1.ts'), 'export const x = 4;\n');
+      execFileSync('git', ['commit', '-am', 'User side change'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['checkout', '-q', main], { cwd: repoDir, stdio: 'pipe' });
+      writeFileSync(join(repoDir, 'file1.ts'), 'export const x = 4;\n');
+      execFileSync('git', ['commit', '-am', 'Same change on main'], { cwd: repoDir, stdio: 'pipe' });
+
+      // The user's no-commit merge has nothing left to change: the index equals HEAD and MERGE_HEAD exists.
+      execFileSync('git', ['merge', '--no-commit', '--no-ff', 'user-side'], { cwd: repoDir, stdio: 'pipe' });
+      const mergeHead = join(repoDir, '.git', 'MERGE_HEAD');
+      expect(existsSync(mergeHead)).toBe(true);
+
+      execFileSync('git', ['branch', 'wkr-same', 'user-side'], { cwd: repoDir, stdio: 'pipe' });
+      const result = mergeWorkerBranch('wkr-same', main, repoDir);
 
       expect(result.success).toBe(false);
       expect(existsSync(mergeHead)).toBe(true);
