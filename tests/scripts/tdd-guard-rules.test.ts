@@ -194,6 +194,23 @@ describe('TDD guard rules outside git: each directory reads its own rules, and n
 });
 
 describe('omc tdd-guard init', () => {
+  it('creates the missing instructions.md and keeps the rules.json that exists, with one printed line per file', async () => {
+    const { tddGuardInitCommand } = await import('../../src/cli/commands/tdd-guard.js');
+    const { DEFAULT_TDD_INSTRUCTIONS } = await import('../../scripts/lib/tdd-guard.mjs');
+    writeRules(JSON.stringify({ ignore: ['gen/**'] }));
+    const rulesPath = join(ws, '.omc', 'tdd-guard', 'rules.json');
+    const instructionsPath = join(ws, '.omc', 'tdd-guard', 'instructions.md');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      expect(await tddGuardInitCommand({ cwd: ws })).toBe(0);
+      expect(log.mock.calls.map((call) => String(call[0]))).toEqual([`kept    ${rulesPath}`, `created ${instructionsPath}`]);
+    } finally {
+      log.mockRestore();
+    }
+    expect(readFileSync(rulesPath, 'utf8'), 'the existing rules.json is kept byte for byte').toBe(JSON.stringify({ ignore: ['gen/**'] }));
+    expect(readFileSync(instructionsPath, 'utf8'), 'the missing instructions.md gets the defaults').toBe(DEFAULT_TDD_INSTRUCTIONS);
+  });
+
   it('writes both files with the defaults and leaves them byte for byte the same on a second run', async () => {
     const { tddGuardInitCommand } = await import('../../src/cli/commands/tdd-guard.js');
     const { DEFAULT_TDD_RULES, DEFAULT_TDD_INSTRUCTIONS } = await import('../../scripts/lib/tdd-guard.mjs');
@@ -267,6 +284,8 @@ describe('TDD guard, Bash writes (OMC_TDD_GUARD=always): a write to a source fil
     ['install', 'install -m 644 new.ts src/a.ts'],
     ['rsync onto the file', 'rsync new.ts src/a.ts'],
     ['a write in an if body', 'if true; then echo x > src/a.ts; fi'],
+    ['a sed -i in an if body (the command after then is the write, the keyword is skipped)', 'if true; then sed -i s/a/b/ src/a.ts; fi'],
+    ['a cp in an else body (the command after else is the write)', 'if false; then echo; else cp new.ts src/a.ts; fi'],
     ['rm of the file', 'rm src/a.ts'],
     ['xargs fed by echo', 'echo src/a.ts | xargs sed -i s/a/b/'],
   ])('refuses %s to a source file before any test edit', (_label, command) => {
@@ -292,6 +311,18 @@ describe('TDD guard, Bash writes (OMC_TDD_GUARD=always): a write to a source fil
     ['a path under the home directory (not expanded)', 'echo x > ~/proj/src/a.ts'],
   ])('passes %s', (_label, command) => {
     expect(PRE_BASH(command).denied, `${command} passes`).toBe(false);
+  });
+
+  it('a Bash command that writes a test file and then fails records the test edit (PostToolUseFailure)', () => {
+    // The command writes the test and runs it in one compound command: it is not a test command, and it fails.
+    runHook('post-tool-use-failure.mjs', {
+      hook_event_name: 'PostToolUseFailure',
+      tool_name: 'Bash',
+      tool_input: { command: "printf 'x' > src/a.test.ts && npx vitest run src/a.test.ts" },
+      error: 'Command exited with non-zero status code 1',
+    }, TDD_ALWAYS);
+    const run = PRE_EDIT('src/a.ts');
+    expect(run.denied, `the test file the failed command wrote opens the way; ${run.reason}`).toBe(false);
   });
 
   it('a source write by a command passes after a test edit', () => {
@@ -415,6 +446,47 @@ describe('TDD guard state hardening (OMC_TDD_GUARD_HARDEN=1): the state and the 
     const run = PRE_BASH(command, HARDEN);
     expect(run.denied, `${command} is refused; ${run.detail}`).toBe(true);
     expect(run.reason).toContain(HARDEN_TEXT);
+  });
+
+  it.each([
+    ['a copy into the project root', 'cp /tmp/notes.txt .'],
+    ['an rsync into the project root', 'rsync -a tmpl/ ./'],
+    ['a tar extraction into the project root', 'tar xf release.tar'],
+    ['an unzip into the project root', 'unzip a.zip'],
+    ['a removal of a source directory', 'rm -rf src/old'],
+    ['a removal of a glob that names no guard path', 'rm -f *.log'],
+  ])('under hardening, %s passes: the scanner names a directory or a path that is no guard path', (_label, command) => {
+    const run = PRE_BASH(command, HARDEN);
+    expect(run.denied, `${command} passes; ${run.detail}`).toBe(false);
+  });
+
+  it.each([
+    ['a find -delete at the project root (it removes below its start directory)', "find . -name '*.pyc' -delete"],
+    ['a mv into the project root (mv is judged as a move of the directory it names)', 'mv x.txt .'],
+    ['chmod of the rules file (a metadata change of a guard file)', 'chmod 000 .omc/tdd-guard/rules.json'],
+    ['chmod of a session state file', `chmod 000 .omc/state/sessions/${SID}/tdd-guard.json`],
+    ['touch of the rules file', 'touch .omc/tdd-guard/rules.json'],
+    ['rm of a glob that names the rules directory', 'rm -rf .omc/tdd-g*'],
+    ['rm of every entry of the project root (a glob that names .omc)', 'rm -rf *'],
+  ])('under hardening, %s is refused', (_label, command) => {
+    const run = PRE_BASH(command, HARDEN);
+    expect(run.denied, `${command} is refused; ${run.detail}`).toBe(true);
+    expect(run.reason).toContain(HARDEN_TEXT);
+  });
+
+  it('outside git, a write to the rules of the project from a subdirectory is refused under hardening', () => {
+    // Outside git the rules root is the .omc of the hook directory: a cd into a subdirectory must not open the rules of the project.
+    const plain = join(dir, 'plain');
+    const cwd = join(plain, 'sub');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(join(plain, '.omc', 'tdd-guard'), { recursive: true });
+    writeFileSync(join(plain, '.omc', 'tdd-guard', 'rules.json'), '{}');
+    const write = PRE_BASH("echo '{\"ignore\":[\"**\"]}' > ../.omc/tdd-guard/rules.json", HARDEN, cwd);
+    expect(write.denied, `the rules of the project are refused from sub; ${write.detail}`).toBe(true);
+    expect(write.reason).toContain(HARDEN_TEXT);
+    const remove = PRE_BASH('rm -rf ../.omc', HARDEN, cwd);
+    expect(remove.denied, `the .omc of the project is refused from sub; ${remove.detail}`).toBe(true);
+    expect(remove.reason).toContain(HARDEN_TEXT);
   });
 
   it('a Read of the state file passes: the model must know the rule', () => {
