@@ -33,6 +33,9 @@ import {
   releaseBrowser,
   resolveAttachEndpoint,
 } from './lib/browser-session.mjs';
+import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+
+hardenWindowsExeSearch();
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const SERVER_NAME = 'omc-browser';
@@ -86,7 +89,7 @@ async function runSession({ profile, cwd, env }) {
   });
 
   if (guard) await guard.close();
-  await releaseBrowser({ profile, omcRoot, ownerPid });
+  await releaseBrowser({ profile, omcRoot });
   return code;
 }
 
@@ -125,7 +128,7 @@ async function deepCheck({ profile, cwd, env, out }) {
     out(`ok tools/list: ${tools.length} tools, ${total} bytes of input schemas`);
   } finally {
     await client.close().catch(() => {});
-    await releaseBrowser({ profile, omcRoot, ownerPid });
+    await releaseBrowser({ profile, omcRoot });
   }
 }
 

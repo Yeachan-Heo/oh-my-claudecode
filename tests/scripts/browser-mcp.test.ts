@@ -118,7 +118,7 @@ function launcher(sb: Sandbox, args: string[], extra: Record<string, string> = {
   });
 }
 
-// A long-lived `run` session. The sh wrapper gives every session its own parent pid, which is the lease key.
+// A long-lived `run` session. The sh wrapper gives every session its own parent pid, which its lease records.
 function startSession(sb: Sandbox, extra: Record<string, string>) {
   const child = spawn('/bin/sh', ['-c', '"$0" "$@"; exit $?', process.execPath, SCRIPT, 'run'], {
     cwd: sb.root,

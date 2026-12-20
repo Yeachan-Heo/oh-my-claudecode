@@ -3,12 +3,14 @@
  * Shared browser sessions for the controlled browser launcher.
  *
  * The first session of a managed profile starts Chrome and records it in
- * <omcRoot>/state/browser/<profile>.json. Later sessions attach to that Chrome. Each session holds a lease
- * named after its parent pid; when the last lease is gone (kill -0 fails), the launcher stops Chrome.
- * All state changes run under a lock directory, so two launchers cannot both start Chrome.
+ * <omcRoot>/state/browser/<profile>.json, with the process start time so a recycled pid is never signalled.
+ * Later sessions attach to that Chrome. Each run holds a lease named after its own pid and recording its
+ * parent pid; when the last lease is gone (kill -0 fails), the launcher stops Chrome.
+ * All state changes run under a lock directory, so two launchers cannot both start Chrome. Port choice and
+ * Chrome startup run under one more lock shared by all profiles, so two profiles cannot pick the same port.
  */
 import { spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { browserDataDir, buildChromeArgs, findFreePort, parseCdpUrl, redactUrl, resolveExecutable } from './browser-profiles.mjs';
@@ -16,6 +18,7 @@ import { browserDataDir, buildChromeArgs, findFreePort, parseCdpUrl, redactUrl, 
 const START_TIMEOUT_MS = 20_000;
 const LOCK_TIMEOUT_MS = 30_000;
 const PROBE_TIMEOUT_MS = 2_000;
+const OWNERLESS_LOCK_MS = 5_000;
 
 /** A process is alive when kill -0 succeeds and it is not a zombie (Linux reports zombies to kill -0). */
 export function isAlive(pid) {
@@ -31,6 +34,21 @@ export function isAlive(pid) {
   } catch {
     return true;
   }
+}
+
+/** Start time of a process (field 22 of /proc/<pid>/stat), or null without /proc. Tells a recycled pid apart. */
+function processStartTime(pid) {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** True when `pid` is alive and is still the process that was recorded with `startTime`. */
+function isRecordedProcess(pid, startTime) {
+  return Boolean(startTime) && isAlive(pid) && processStartTime(pid) === startTime;
 }
 
 const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
@@ -98,24 +116,71 @@ function leaseDir(stateRoot, profileName) {
 function writeLease(stateRoot, profileName, ownerPid) {
   const dir = leaseDir(stateRoot, profileName);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${ownerPid}.json`), JSON.stringify({ pid: ownerPid, runPid: process.pid, createdAt: new Date().toISOString() }));
+  // Named after this run's pid, so two runs under one parent keep separate leases.
+  writeFileSync(join(dir, `${process.pid}.json`), JSON.stringify({ pid: ownerPid, runPid: process.pid, createdAt: new Date().toISOString() }));
 }
 
-function removeLease(stateRoot, profileName, ownerPid) {
-  rmSync(join(leaseDir(stateRoot, profileName), `${ownerPid}.json`), { force: true });
+function removeLease(stateRoot, profileName) {
+  rmSync(join(leaseDir(stateRoot, profileName), `${process.pid}.json`), { force: true });
 }
 
-/** Drop leases whose owner is gone and return the live ones. */
+function leaseOwnerPid(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')).pid;
+  } catch {
+    return 0;
+  }
+}
+
+/** Drop leases whose run or parent is gone and return the live run pids. */
 function liveLeases(stateRoot, profileName) {
   const dir = leaseDir(stateRoot, profileName);
   if (!existsSync(dir)) return [];
   const live = [];
   for (const name of readdirSync(dir)) {
-    const pid = Number(name.replace(/\.json$/, ''));
-    if (isAlive(pid)) live.push(pid);
-    else unlinkSync(join(dir, name));
+    const path = join(dir, name);
+    const runPid = Number(name.replace(/\.json$/, ''));
+    if (isAlive(runPid) && isAlive(leaseOwnerPid(path))) live.push(runPid);
+    else unlinkSync(path);
   }
   return live;
+}
+
+/**
+ * A lock is stale when its owner pid is dead. A lock with no owner file is stale once it is older than
+ * OWNERLESS_LOCK_MS: the owner file is written right after mkdir, so a younger one may be starting.
+ */
+function isStaleLock(lockPath, owner) {
+  const pid = Number(owner);
+  if (pid) return !isAlive(pid);
+  try {
+    return Date.now() - statSync(lockPath).mtimeMs > OWNERLESS_LOCK_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Move a stale lock aside under a unique name, so one waiter takes it. When the name held a live lock by then
+ * (another waiter had already replaced the stale one), that lock goes back to its path.
+ */
+function removeStaleLock(lockPath) {
+  const parked = `${lockPath}.stale-${process.pid}-${Date.now()}`;
+  try {
+    renameSync(lockPath, parked);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (isStaleLock(parked, readOwner(parked))) {
+    rmSync(parked, { recursive: true, force: true });
+    return;
+  }
+  try {
+    renameSync(parked, lockPath);
+  } catch {
+    // Another lock holds the path again; the parked copy stays where it is.
+  }
 }
 
 async function withLock(lockPath, fn) {
@@ -127,9 +192,8 @@ async function withLock(lockPath, fn) {
       break;
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      const owner = Number(readOwner(lockPath));
-      if (owner && !isAlive(owner)) {
-        rmSync(lockPath, { recursive: true, force: true });
+      if (isStaleLock(lockPath, readOwner(lockPath))) {
+        removeStaleLock(lockPath);
         continue;
       }
       if (Date.now() > deadline) throw new Error(`browser profile lock is held: ${lockPath}`);
@@ -183,12 +247,12 @@ async function startChrome(profile, env) {
   child.on('error', (error) => startErrors.push(error));
   child.unref();
   const webSocketDebuggerUrl = await waitForVersion(`http://127.0.0.1:${port}`, child, startErrors);
-  return { chromePid: child.pid, port, webSocketDebuggerUrl, startedAt: new Date().toISOString() };
+  return { chromePid: child.pid, port, webSocketDebuggerUrl, startedAt: new Date().toISOString(), startTime: processStartTime(child.pid) };
 }
 
-/** A recorded managed Chrome is reusable when its process lives and its DevTools endpoint answers. */
+/** A recorded managed Chrome is reusable when its process is still the recorded one and its DevTools endpoint answers. */
 async function managedReusable(state) {
-  if (!state || !isAlive(state.chromePid)) return false;
+  if (!state || !isRecordedProcess(state.chromePid, state.startTime)) return false;
   try {
     await discoverWebSocket(`http://127.0.0.1:${state.port}`);
     return true;
@@ -221,7 +285,8 @@ export async function acquireBrowser({ profile, omcRoot, ownerPid, env }) {
     }
     let state = readState(stateRoot, profile.name);
     if (!(await managedReusable(state))) {
-      state = await startChrome(profile, env);
+      // Shared by all profiles: the port probe and the Chrome start cannot interleave with another profile's.
+      state = await withLock(join(stateRoot, '-ports.lock'), () => startChrome(profile, env));
       writeState(stateRoot, profile.name, state);
     }
     writeLease(stateRoot, profile.name, ownerPid);
@@ -230,15 +295,15 @@ export async function acquireBrowser({ profile, omcRoot, ownerPid, env }) {
 }
 
 /** Remove this session's lease. When no live lease remains, stop the managed Chrome and clear its state. */
-export async function releaseBrowser({ profile, omcRoot, ownerPid }) {
+export async function releaseBrowser({ profile, omcRoot }) {
   const stateRoot = join(omcRoot, 'state', 'browser');
   mkdirSync(stateRoot, { recursive: true });
   return withLock(join(stateRoot, `${profile.name}.lock`), async () => {
-    removeLease(stateRoot, profile.name, ownerPid);
+    removeLease(stateRoot, profile.name);
     if (liveLeases(stateRoot, profile.name).length > 0) return { stopped: false };
     if (profile.mode === 'managed') {
       const state = readState(stateRoot, profile.name);
-      if (state && isAlive(state.chromePid)) stopPid(state.chromePid);
+      if (state && isRecordedProcess(state.chromePid, state.startTime)) stopPid(state.chromePid);
       rmSync(statePath(stateRoot, profile.name), { force: true });
     }
     rmSync(join(stateRoot, profile.name), { recursive: true, force: true });

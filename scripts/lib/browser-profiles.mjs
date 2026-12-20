@@ -19,7 +19,7 @@ export const DIALOG_POLICIES = ['must_respond', 'auto_dismiss', 'auto_accept'];
 
 const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const CHROME_NAMES = ['google-chrome', 'chromium', 'chromium-browser'];
-const SECRET_QUERY = /([?&](?:token|key|secret|password|auth)=)[^&#\s]*/gi;
+const SECRET_QUERY = /([?&][\w-]*(?:token|key|secret|password|auth)[\w-]*=)[^&#\s]*/gi;
 const USERINFO = /\/\/([^/@\s]+)@/;
 
 function normalizeProfile(name, raw) {
