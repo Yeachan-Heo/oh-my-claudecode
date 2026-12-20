@@ -5,7 +5,7 @@ import { cpSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, write
 import { basename, dirname, join } from 'path';
 import { tmpdir } from 'os';
 
-import { emergencyMutateStateFileIf, recoverEmergencyStateFile, captureModeStateCleanup, findSessionOwnedStateCandidates, getStateMutationLockDiagnostic, writeModeState, readModeState, readModeStateWithMeta, clearModeStateFile, withStateFileMutationLock } from '../mode-state-io.js';
+import { emergencyMutateStateFileIf, recoverEmergencyStateFile, captureModeStateCleanup, findSessionOwnedStateCandidates, getStateMutationLockDiagnostic, writeModeState, readModeState, readModeStateWithMeta, clearModeStateFile, withStateFileMutationLock, writeStateFileLockedIf } from '../mode-state-io.js';
 import { atomicWriteJsonSync } from '../atomic-write.js';
 import { clearWorktreeCache, getOmcRoot, getProjectIdentifier } from '../worktree-paths.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
@@ -713,6 +713,22 @@ describe('mode-state-io', () => {
       expect(existsSync(join(stateDir, 'ralph-continue-steer.lock'))).toBe(false);
     });
 
+    it('does not clear runtime artifacts when a foreign session owns the target state', () => {
+      const stateDir = join(tempDir, '.omc', 'state');
+      const sessionDir = join(stateDir, 'sessions', 'session-foreign-clear');
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(join(sessionDir, 'ralph-state.json'), JSON.stringify({ active: true, session_id: 'other-session' }));
+      writeFileSync(join(stateDir, 'ralph-stop-breaker.json'), JSON.stringify({ count: 2 }));
+      writeFileSync(join(stateDir, 'ralph-last-steer-at'), new Date().toISOString());
+
+      const result = clearModeStateFile('ralph', tempDir, 'session-foreign-clear');
+
+      expect(result).toBe(false);
+      expect(existsSync(join(sessionDir, 'ralph-state.json'))).toBe(true);
+      expect(existsSync(join(stateDir, 'ralph-stop-breaker.json'))).toBe(true);
+      expect(existsSync(join(stateDir, 'ralph-last-steer-at'))).toBe(true);
+    });
+
     it('should return true when file does not exist (already absent)', () => {
       const result = clearModeStateFile('ralph', tempDir);
       expect(result).toBe(true);
@@ -1074,6 +1090,31 @@ expect(existsSync(claimPath)).toBe(false);
       expect(recoverEmergencyStateFile(path)).toBe(true);
       expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ active: false, run: 'abandoned-owner' });
     });
+    it('finalizes a dead published journal whose quarantine was already removed', () => {
+      const path = join(tempDir, '.omc', 'state', 'autopilot-published-owner.json');
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, JSON.stringify({ active: true, run: 'published-owner' }));
+      process.env.OMC_TEST_EMERGENCY_CRASH_PHASE = 'before-cleanup';
+      expect(emergencyMutateStateFileIf(path, (state) => state.run === 'published-owner', (state) => ({ ...state, active: false }))).toBe(false);
+      delete process.env.OMC_TEST_EMERGENCY_CRASH_PHASE;
+
+      const journal = JSON.parse(readFileSync(`${path}.emergency-journal.json`, 'utf8'));
+      expect(journal.phase).toBe('published');
+      rmSync(journal.quarantinePath, { force: true });
+      expect(recoverEmergencyStateFile(path)).toBe(true);
+      expect(existsSync(`${path}.emergency-journal.json`)).toBe(false);
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ active: false, run: 'published-owner' });
+    });
+
+    it('judges an unverifiable lock before an absent state file is reported as skipped', () => {
+      const path = join(tempDir, '.omc', 'state', 'absent-state.json');
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(`${path}.mutation.lock`, 'not a lock owner');
+
+      expect(writeStateFileLockedIf(path, () => true, (state) => ({ ...state, active: true }))).toBe('failed');
+      expect(existsSync(path)).toBe(false);
+    });
+
     it('discards a dead preparing transaction with a partial payload without touching the original primary', () => {
       const path = join(tempDir, '.omc', 'state', 'autopilot-partial-payload.json');
       const raw = JSON.stringify({ active: true, run: 'original' });
