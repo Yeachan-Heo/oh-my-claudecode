@@ -15,9 +15,9 @@ import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs'
 import { sanitizeCrashText } from '../../../scripts/lib/crash-sanitize.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { arch, homedir, platform, release } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 hardenWindowsExeSearch();
@@ -28,12 +28,16 @@ const SECTIONS_BY_TYPE = {
   bug: ['Summary', 'Environment', 'Reproduction', 'Expected', 'Actual'],
   feature: ['Summary', 'Environment'],
 };
-// Fragments a draft may hold: a GitHub link to an issue, pull request or release, an OMC slash command, and the shell path that
-// the environment report prints. Each is replaced by a plain word before the sanitizer runs, so only the rest of the line is checked.
+// Fragments a draft may hold: a GitHub link to an issue, pull request (with its files) or release, an OMC slash command, the shell
+// path that the environment report prints, and a git commit hash (full 40 or 64 hex, as keepGitHashes keeps it). Each is replaced by a
+// plain word before the sanitizer runs, so only the rest of the text is checked. A fragment starts at a token boundary, so a host or
+// a directory inside a longer path (http://host:8080, /srv/x/bin/y) is not cut out.
+const TOKEN_START = '(?<![\\w/:.@~-])';
 const ALLOWED_FRAGMENTS = [
-  [/https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\/(?:issues|pull|releases)\/[\w.-]+)?(?![\w/-])/g, 'link'],
-  [/\/[a-z][\w-]*:[\w-]+(?![\w/-])/gi, 'command'],
-  [/\/(?:usr\/)?(?:local\/)?s?bin\/[\w.+-]+(?![\w/.+-])/g, 'shell'],
+  [/https:\/\/github\.com\/[\w.-]+\/[\w.-]+(?:\/(?:issues|pull)\/\d+(?:\/files)?|\/releases\/(?:tag\/[\w.+-]+|latest))?(?![\w/-])/g, 'link'],
+  [new RegExp(`${TOKEN_START}\\/[a-z][\\w-]*:[\\w-]+(?![\\w/-])`, 'gi'), 'command'],
+  [new RegExp(`${TOKEN_START}\\/(?:usr\\/)?(?:local\\/)?s?bin\\/[\\w.+-]+(?![\\w/.+-])`, 'g'), 'shell'],
+  [/\b(?:[0-9a-f]{40}|[0-9a-f]{64})\b/g, 'hash'],
 ];
 
 function defaultRun(command, args) {
@@ -70,6 +74,12 @@ function readField(read) {
   }
 }
 
+// A value that the sanitizer would change or refuse is reported as Unavailable, with the sanitizer's reason.
+function sanitized(text) {
+  const clean = sanitizeCrashText(text);
+  return clean.refused ? `Unavailable: ${clean.reason}` : clean.text;
+}
+
 function installedPluginNames(text) {
   const raw = JSON.parse(text);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('registry is not an object');
@@ -90,11 +100,11 @@ export function collect({ run = defaultRun, env = process.env, fs = { readFileSy
     terminal: env.TERM
       ? `${env.TERM}${env.TERM_PROGRAM ? ` (${env.TERM_PROGRAM})` : ''}`
       : 'Unavailable: TERM is not set',
-    shell: env.SHELL || 'Unavailable: SHELL is not set',
+    shell: env.SHELL ? basename(env.SHELL) : 'Unavailable: SHELL is not set',
     node: process.version,
     plugins: readField(() => {
       const names = installedPluginNames(fs.readFileSync(join(configDir, 'plugins', 'installed_plugins.json'), 'utf-8'));
-      return names.length ? names.join(', ') : 'none';
+      return names.length ? sanitized(names.join(', ')) : 'none';
     }),
   };
 }
@@ -114,18 +124,32 @@ export function excerpt(text, around) {
   return clean.text;
 }
 
-// A text the sanitizer would change, or refuse, or a line holding a secret the masks would hide.
+// A text the sanitizer would change, or refuse, or a text holding a secret the masks would hide.
 function unredacted(text) {
   let masked = text;
   for (const [pattern, word] of ALLOWED_FRAGMENTS) masked = masked.replace(pattern, word);
   const clean = sanitizeCrashText(masked);
-  return clean.refused || clean.text !== masked || maskSecrets(text) !== text;
+  return clean.refused || clean.text !== masked || maskSecrets(text, { keepGitHashes: true }) !== text;
+}
+
+// The first line at which the draft, read up to that line, is no longer clean: the line that completes a fragment no single line holds.
+function firstFlaggedLine(lines) {
+  return lines.findIndex((_, index) => unredacted(lines.slice(0, index + 1).join('\n')));
+}
+
+// The part of a flagged line that the problem names. A secret is shown masked, in the context of the lines above it, so a value
+// that starts on an earlier line is not printed.
+function shownFragment(lines, index) {
+  const masked = maskSecrets(lines.slice(0, index + 1).join('\n')).split('\n');
+  const line = masked.length === index + 1 ? masked[index] : '***';
+  return line.split(/\s+/).find((part) => unredacted(part)) ?? line.trim();
 }
 
 /**
  * Problems of a draft, as short strings; an empty list means the draft may go to the user for agreement.
- * A bug needs the five sections and a feature request the two common ones. Each line must come through the sanitizer
- * unchanged, apart from the allowed fragments; a problem names the line and the fragment. The draft must not hold the home directory or TODO.
+ * A bug needs the five sections and a feature request the two common ones. The text must come through the sanitizer
+ * unchanged, apart from the allowed fragments, both line by line and as a whole (a secret can be split over two lines);
+ * a problem names the first line of the flagged part and the fragment, with a secret masked. The draft must not hold the home directory or TODO.
  */
 export function lintDraft(text, type = 'bug') {
   if (!Object.hasOwn(SECTIONS_BY_TYPE, type)) throw new Error(`unknown type: ${type}`);
@@ -134,11 +158,12 @@ export function lintDraft(text, type = 'bug') {
   for (const section of SECTIONS_BY_TYPE[type]) {
     if (!new RegExp(`^#{1,6}\\s+${section}\\b`, 'mi').test(draft)) problems.push(`missing: ${section}`);
   }
-  draft.split('\n').forEach((line, index) => {
-    if (!unredacted(line)) return;
-    const fragment = line.split(/\s+/).find((part) => unredacted(part)) ?? line.trim();
-    problems.push(`unredacted: line ${index + 1}: ${fragment}`);
-  });
+  const lines = draft.split('\n');
+  const flagged = new Set(lines.flatMap((line, index) => (unredacted(line) ? [index] : [])));
+  if (unredacted(draft)) flagged.add(firstFlaggedLine(lines));
+  for (const index of [...flagged].sort((a, b) => a - b)) {
+    problems.push(`unredacted: line ${index + 1}: ${shownFragment(lines, index)}`);
+  }
   const home = homedir();
   if (home.length >= 2 && draft.includes(home)) problems.push('home-directory');
   if (/\bTODO\b/.test(draft)) problems.push('todo');
@@ -174,7 +199,8 @@ function main(argv) {
   return 0;
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+// import.meta.url is the real path of this file, so the script path is resolved too: a symbolic link to it runs the main code.
+if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
   try {
     process.exitCode = main(process.argv.slice(2));
   } catch (error) {
