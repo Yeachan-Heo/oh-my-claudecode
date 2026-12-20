@@ -103,6 +103,12 @@ export function add(store: FtsStore | null, entry: AddEntry): AddResult | null;
 /** Chunks matching the query, best first; [] for an empty query, a null store or a damaged index. */
 export function search(store: FtsStore | null, query: string, options?: SearchOptions): SearchHit[];
 
+/** The newest sources of one session (null matches sources stored without one), newest first; [] for a null store. */
+export function listSources(
+  store: FtsStore | null,
+  options?: { session?: string | null; limit?: number },
+): { sha: string; kind: string; tool: string | null; created: number; bytes: number }[];
+
 /**
  * Reads a stored source by its sha prefix. Returns null for an unknown sha, a null store or a damaged index. Throws a TypeError
  * for a malformed sha or option, and a SyntaxError for an invalid `pattern`.
