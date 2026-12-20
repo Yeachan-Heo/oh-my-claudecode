@@ -511,7 +511,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   // After the child ends the signal handlers are removed (default action): classifying a failure (the quota read up to 15 s, the transcript, the .git digest) no longer swallows SIGTERM/SIGINT/SIGHUP.
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeAllListeners(signal);
   // Failure class of a provider worker after `claude` ends: a final row with the field `class` (next to the `result` of the start row). Observations: the error field of the session transcript
-  // (the last record with isApiErrorMessage true; its text carries the prefix "API Error:", provider codes, authentication_failed, billing_error) and a quota read after the failure (`provider-quota --json`; an element of the breaker).
+  // (the last record with isApiErrorMessage true, or with an error field authentication_failed or billing_error; its text carries the prefix "API Error:", provider codes, authentication_failed, billing_error) and a quota read after the failure (`provider-quota --json`; an element of the breaker).
   // The output of the commands of the worker is not read (stdio inherit), so it cannot change the class (the text "429" of a test run by the worker gives no throttle). No transcript or no quota read: classification without them.
   if (onProvider && !result.error && (result.status ?? (result.signal ? 1 : 0)) !== 0) {
     const exitCode = result.status ?? (result.signal ? 1 : 0);
@@ -524,7 +524,8 @@ if (!direct && !env.OMC_TEAM_WORKER) {
         for (let i = lines.length - 1; i >= 0; i--) {
           let row = null;
           try { row = JSON.parse(lines[i]); } catch { /* a truncated or non-JSON line is no API error record */ }
-          if (row?.isApiErrorMessage === true) { text = lines[i]; break; }
+          // A record with an error code in its error field counts too, as the old line match did (the flag is set on the real records).
+          if (row?.isApiErrorMessage === true || ['authentication_failed', 'billing_error'].includes(row?.error)) { text = lines[i]; break; }
         }
         break;
       }
