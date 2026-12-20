@@ -288,6 +288,32 @@ describe('applyTools and restoreTools', () => {
     });
   });
 
+  it('keeps the record under the state root and the settings at the project root, and restores from a subdirectory', () => {
+    withTempDir((sandbox) => {
+      const repo = join(sandbox, 'repo');
+      const src = join(repo, 'src');
+      const stateRoot = join(sandbox, 'state');
+      mkdirSync(src, { recursive: true });
+      mkdirSync(join(repo, '.git'));
+      expect(applyTools(src, ['NotebookEdit'], { stateRoot })).toMatchObject({ ok: true, added: ['NotebookEdit'] });
+      expect(JSON.parse(readFileSync(join(repo, '.claude', 'settings.local.json'), 'utf8')).permissions.deny).toEqual(['NotebookEdit']);
+      expect(existsSync(join(src, '.claude'))).toBe(false);
+      expect(existsSync(join(src, '.omc'))).toBe(false);
+      expect(restoreTools(src, { stateRoot })).toMatchObject({ ok: true, removed: ['NotebookEdit'] });
+    });
+  });
+
+  it('writes the record before the settings, so a record that cannot be written leaves the settings unchanged', () => {
+    withTempDir((repo) => {
+      const stateRoot = join(repo, 'state-root');
+      mkdirSync(stateRoot);
+      writeFileSync(join(stateRoot, 'state'), 'a file where the state directory belongs');
+      const result = applyTools(repo, ['NotebookEdit'], { stateRoot });
+      expect(result.ok).toBe(false);
+      expect(existsSync(join(repo, '.claude', 'settings.local.json'))).toBe(false);
+    });
+  });
+
   it('applies nothing when there is nothing new to add', () => {
     withTempDir((repo) => {
       expect(applyTools(repo, [])).toMatchObject({ ok: true, added: [] });

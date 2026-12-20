@@ -1029,6 +1029,45 @@ describe.skipIf(process.platform === 'win32')('provider proxy', () => {
     expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
   });
 
+  it('a running server is replaced when the extraBody of the fallback profile changes; the same values leave it alone', async () => {
+    const dir = join(tmp.dir, 'fallback-restart');
+    mkdirSync(dir, { recursive: true });
+    const fake = await makeFake();
+    const file = join(dir, 'providers.jsonc');
+    const models = (id, small) => ({ opus: { id }, sonnet: { id }, haiku: { id: small }, default: 'sonnet' });
+    const write = (backupBody) => writeFileSync(file, `${JSON.stringify({
+      defaultProfile: 'acme',
+      profiles: {
+        acme: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state'), models: models('acme-large', 'acme-small'), proxy: { clientToken: 'none' },
+          accounts: [{ id: 'alpha', label: 'alpha label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'alpha'), 'FAKE-KEY-ALPHA-0001') } }],
+          accountPool: { enabled: true, fallbackProfile: 'backup' }, extraBody: { top_k: 20 },
+        },
+        backup: {
+          baseUrl: fake.url, shimNames: [], stateDir: join(dir, 'state-backup'), models: models('beta-large', 'beta-small'),
+          accounts: [{ id: 'gamma', label: 'gamma label', type: 'api-key', key: { file: fakeKeyFile(join(dir, 'gamma'), 'FAKE-KEY-GAMMA-0003') } }],
+          accountPool: { enabled: true }, extraBody: backupBody,
+        },
+      },
+    })}\n`, { mode: 0o600 });
+    const env = { OMC_PROVIDER_PROFILES_FILE: file };
+    const boot = () => run(['start', '--profile', 'acme', '--port', '0'], { env });
+    const pidNow = async () => JSON.parse((await run(['status', '--json', '--profile', 'acme'], { env })).out).pid;
+
+    write({ min_p: 0.1 });
+    expect((await boot()).code).toBe(0);
+    const first = await pidNow();
+
+    write({ min_p: 0.1 });
+    expect((await boot()).out).toContain('already running');
+    expect(await pidNow()).toBe(first);
+
+    write({ min_p: 0.2 });
+    expect((await boot()).out).not.toContain('already running');
+    expect(await pidNow()).not.toBe(first);
+    expect((await run(['stop', '--profile', 'acme'], { env })).code).toBe(0);
+  });
+
   it('(37) the owner probe script parses, and the proxy accepts the option set its start line passes', async () => {
     const c = newCase('t37');
     const script = fileURLToPath(new URL('../../../scripts/provider/probe-foreign-token.sh', import.meta.url));

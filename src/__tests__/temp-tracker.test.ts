@@ -84,7 +84,13 @@ describe('classifyTempFile', () => {
     const inScratch = makeFile('test_s.py', scratch);
     expect(classifyTempFile(inScratch, { scratchpadDir: scratch })).toBeNull();
 
-    expect(classifyTempFile(makeFile('test_d.py'), { tmpRoot: join(root, 'elsewhere') })).toBeNull();
+    // The alternative root exists, so the rejection is the path rule's doing and not a missing directory.
+    const other = join(root, 'elsewhere');
+    mkdirSync(other);
+    const file = makeFile('test_d.py');
+    expect(classifyTempFile(file, { tmpRoot: other })).toBeNull();
+    // Control: the same file under its own temp root is tracked.
+    expect(classifyTempFile(file, { tmpRoot: root })?.category).toBe('test');
   });
 
   it('rejects a file in the project directory under the temp root, and a file below a .git directory', () => {

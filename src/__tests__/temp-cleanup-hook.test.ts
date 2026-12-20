@@ -138,6 +138,16 @@ describe('PostToolUse temp tracking (OMC_TEMP_CLEANUP=track)', () => {
     expect(trackedEntries('hook-control').map((entry) => entry.path)).toEqual([realpathSync(control)]);
   });
 
+  it('does not track a test file that a Write call created outside the temp dir, and tracks the same name under it', () => {
+    // The outside directory has no .git entry, so only the temp-root rule refuses the file.
+    const outside = file(join(root, 'docs'), 'test_notes.py');
+    created('hook-outside', outside);
+    const inside = file(work, 'test_notes.py');
+    created('hook-outside', inside);
+
+    expect(trackedEntries('hook-outside').map((entry) => entry.path)).toEqual([realpathSync(inside)]);
+  });
+
   it('does not track a test file in a project without git under the temp dir', () => {
     // A project without .git keeps its state under HOME (no project .omc). The tracked control shows where that state is.
     const plain = join(work, 'plain-app');
