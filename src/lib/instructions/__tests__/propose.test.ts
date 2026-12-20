@@ -9,9 +9,11 @@ import {
   directiveFixture,
   git,
   humanCommit,
+  humanEdit,
   INSTRUCTIONS_BRANCH,
   NOTE_STYLE,
   noteFixture,
+  personPushesFirst,
   RULE_PNPM,
   RULE_TESTS,
   type Sandbox,
@@ -19,6 +21,7 @@ import {
 } from './helpers.js';
 
 const RULE_LINT = 'Run lint before push';
+const CLOSED_PR = '[{"number":1,"isCrossRepository":false}]';
 
 async function seedMemory(sandbox: Sandbox): Promise<void> {
   await writeMemory(
@@ -26,6 +29,24 @@ async function seedMemory(sandbox: Sandbox): Promise<void> {
     [directiveFixture(RULE_PNPM, 'dir-1a2b3c4d'), directiveFixture(RULE_TESTS, 'dir-aaaaaaaa')],
     [noteFixture(NOTE_STYLE)],
   );
+}
+
+/** The memory after the pnpm rule was removed on the branch and a lint rule was added. */
+async function seedMemoryWithLint(sandbox: Sandbox): Promise<void> {
+  await writeMemory(
+    sandbox.root,
+    [
+      directiveFixture(RULE_PNPM, 'dir-1a2b3c4d'),
+      directiveFixture(RULE_TESTS, 'dir-aaaaaaaa'),
+      directiveFixture(RULE_LINT, 'dir-bbbbbbbb'),
+    ],
+    [noteFixture(NOTE_STYLE)],
+  );
+}
+
+/** Removes the pnpm rule line, as a reviewer does to decline it. */
+function dropPnpm(text: string): string {
+  return text.split('\n').filter((line) => !line.includes('Use pnpm')).join('\n');
 }
 
 /** Commits a change to AGENTS.md on main as a person and pushes it. */
@@ -67,9 +88,10 @@ describe('omc instructions propose', () => {
     expect(sandbox.ghCalls().some((call) => call.startsWith('pr create ') && call.includes(`--head ${INSTRUCTIONS_BRANCH}`))).toBe(true);
   });
 
-  it('leaves the branch alone when nothing changed', async () => {
+  it('leaves the branch alone when nothing changed while its PR is open', async () => {
     await seedMemory(sandbox);
     await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger());
+    sandbox.setGh('open.json', '[{"number":1,"isCrossRepository":false}]');
     const tip = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
     const logger = captureLogger();
 
@@ -80,10 +102,10 @@ describe('omc instructions propose', () => {
     expect(git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH])).toBe(tip);
   });
 
-  it('does not touch the branch after a person committed to it, and comments once', async () => {
+  it('does not touch the branch after a person committed to it while the PR is open, and comments once', async () => {
     await seedMemory(sandbox);
     await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger());
-    humanCommit(sandbox, (text) => text.split('\n').filter((line) => !line.includes('Use pnpm')).join('\n'), 'Drop a rule');
+    humanCommit(sandbox, dropPnpm, 'Drop a rule');
     sandbox.setGh('open.json', '[{"number":1,"isCrossRepository":false}]');
     const tipAfterPerson = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
     const logger = captureLogger();
@@ -101,16 +123,116 @@ describe('omc instructions propose', () => {
     expect(comments).toHaveLength(1);
   });
 
-  it('exits 2 when there is no origin to push to', async () => {
+  it('starts fresh from the base when the PR was closed after a person committed', async () => {
     await seedMemory(sandbox);
-    git(sandbox.root, ['remote', 'remove', 'origin']);
+    await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger());
+    humanCommit(sandbox, dropPnpm, 'Drop a rule');
+    sandbox.setGh('closed.json', CLOSED_PR);
+    await seedMemoryWithLint(sandbox);
+    const mainSha = git(sandbox.origin, ['rev-parse', 'main']);
     const logger = captureLogger();
 
     const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
 
-    expect(code).toBe(2);
-    expect(logger.errors.join('\n')).toMatch(/origin/);
-    expect(existsSync(join(sandbox.root, '.omc', 'instructions-decisions.json'))).toBe(false);
+    expect(code).toBe(0);
+    expect(logger.logs.join('\n')).toMatch(/Pushed omc\/instructions/);
+    expect(git(sandbox.origin, ['rev-parse', `${INSTRUCTIONS_BRANCH}^`])).toBe(mainSha);
+    expect(git(sandbox.origin, ['rev-list', '--count', `main..${INSTRUCTIONS_BRANCH}`])).toBe('1');
+    const onBranch = git(sandbox.origin, ['show', `${INSTRUCTIONS_BRANCH}:AGENTS.md`]);
+    expect(onBranch).toContain(`- ${RULE_LINT} <!-- omc:dir-bbbbbbbb -->`);
+    expect(onBranch).not.toContain('Use pnpm');
+  });
+
+  it('starts fresh from the base when the PR was squash-merged after a person committed', async () => {
+    await seedMemory(sandbox);
+    await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger());
+    humanCommit(sandbox, dropPnpm, 'Drop a rule');
+    // The squash merge puts the branch's text on main as one new commit; the branch is not an ancestor of main.
+    pushMain(sandbox, git(sandbox.origin, ['show', `${INSTRUCTIONS_BRANCH}:AGENTS.md`]), 'Squash-merge the rules PR');
+    sandbox.setGh('closed.json', CLOSED_PR);
+    await seedMemoryWithLint(sandbox);
+    const mainSha = git(sandbox.origin, ['rev-parse', 'main']);
+    const logger = captureLogger();
+
+    const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.logs.join('\n')).toMatch(/Pushed omc\/instructions/);
+    expect(git(sandbox.origin, ['rev-parse', `${INSTRUCTIONS_BRANCH}^`])).toBe(mainSha);
+    expect(git(sandbox.origin, ['rev-list', '--count', `main..${INSTRUCTIONS_BRANCH}`])).toBe('1');
+    const onBranch = git(sandbox.origin, ['show', `${INSTRUCTIONS_BRANCH}:AGENTS.md`]);
+    expect(onBranch).toContain(`- ${RULE_LINT} <!-- omc:dir-bbbbbbbb -->`);
+    expect(onBranch).not.toContain('Use pnpm');
+  });
+
+  it('fails without overwriting when the remote moved after the read', async () => {
+    await seedMemory(sandbox);
+    await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger());
+    humanCommit(sandbox, dropPnpm, 'Drop a rule');
+    sandbox.setGh('closed.json', CLOSED_PR);
+    await seedMemoryWithLint(sandbox);
+    // A second person commit, pushed to a side ref so its object is on origin, lands on the branch after propose
+    // has read it and before propose pushes.
+    const personTip = humanEdit(
+      sandbox,
+      (text) => text.replace('Keep the build green.', 'Keep the build green. Ask before merging.'),
+      'human-next',
+      'Second person commit',
+    );
+    const callsBefore = sandbox.ghCalls().length;
+    const logger = captureLogger();
+
+    const code = await personPushesFirst(sandbox, personTip, () => instructionsProposeCommand({ cwd: sandbox.root }, logger));
+
+    expect(code).toBe(1);
+    expect(logger.errors.join('\n')).toMatch(/git push failed/);
+    expect(git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH])).toBe(personTip);
+    expect(sandbox.ghCalls().slice(callsBefore).some((call) => call.startsWith('pr create '))).toBe(false);
+  });
+
+  it('pushes nothing and opens no PR when the proposal was closed and the rules are gone', async () => {
+    await seedMemory(sandbox);
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
+    const tip = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
+    sandbox.setGh('closed.json', CLOSED_PR);
+    await writeMemory(sandbox.root, []);
+    const logger = captureLogger();
+
+    const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
+
+    expect(code).toBe(0);
+    expect(logger.logs.join('\n')).toMatch(/Nothing to change/);
+    expect(git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH])).toBe(tip);
+    expect(sandbox.ghCalls().filter((call) => call.startsWith('pr create '))).toHaveLength(1);
+  });
+
+  it('opens the PR on the next run when the branch was pushed but PR creation failed', async () => {
+    await seedMemory(sandbox);
+    sandbox.failNextPrCreate();
+    const failed = captureLogger();
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, failed)).toBe(1);
+    expect(failed.errors.join('\n')).toMatch(/gh pr create failed/);
+    const pushed = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
+    const callsBefore = sandbox.ghCalls().length;
+    const logger = captureLogger();
+
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, logger)).toBe(0);
+
+    expect(git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH])).toBe(pushed);
+    expect(logger.logs.join('\n')).not.toMatch(/Nothing to change/);
+    expect(logger.logs.join('\n')).toMatch(/Opened a PR/);
+    expect(sandbox.ghCalls().slice(callsBefore).filter((call) => call.startsWith('pr create '))).toHaveLength(1);
+  });
+
+  it('ignores an open PR from a fork that uses the same branch name', async () => {
+    await seedMemory(sandbox);
+    sandbox.setGh('open.json', '[{"number":9,"isCrossRepository":true}]');
+
+    expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
+
+    const calls = sandbox.ghCalls();
+    expect(calls.some((call) => call.startsWith('pr create '))).toBe(true);
+    expect(calls.some((call) => call.startsWith('pr edit 9 ') || call.startsWith('pr comment 9 '))).toBe(false);
   });
 
   it('marks in the PR only the rules it adds, not the rules the base file already holds', async () => {
@@ -126,48 +248,6 @@ describe('omc instructions propose', () => {
     const calls = sandbox.ghCalls().join('\n');
     expect(calls).toContain('<!-- omc-instructions:rules dir-aaaaaaaa -->');
     expect(calls).not.toMatch(/omc-instructions:rules[^\n]*dir-1a2b3c4d/);
-  });
-
-  it('pushes nothing and opens no PR when the proposal was closed and the rules are gone', async () => {
-    await seedMemory(sandbox);
-    expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
-    const tip = git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH]);
-    sandbox.setGh('closed.json', '[{"number":1,"isCrossRepository":false}]');
-    await writeMemory(sandbox.root, []);
-    const logger = captureLogger();
-
-    const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
-
-    expect(code).toBe(0);
-    expect(logger.logs.join('\n')).toMatch(/Nothing to change/);
-    expect(git(sandbox.origin, ['rev-parse', INSTRUCTIONS_BRANCH])).toBe(tip);
-    expect(sandbox.ghCalls().filter((call) => call.startsWith('pr create '))).toHaveLength(1);
-  });
-
-  it('says how to start again when a person committed and no PR is open', async () => {
-    await seedMemory(sandbox);
-    expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
-    humanCommit(sandbox, (text) => text.split('\n').filter((line) => !line.includes('Use pnpm')).join('\n'), 'Drop a rule');
-    sandbox.setGh('closed.json', '[{"number":1,"isCrossRepository":false}]');
-    const logger = captureLogger();
-
-    const code = await instructionsProposeCommand({ cwd: sandbox.root }, logger);
-
-    expect(code).toBe(0);
-    expect(logger.logs.join('\n')).toMatch(/someone else and no open PR/);
-    expect(logger.logs.join('\n')).toMatch(/Delete omc\/instructions on origin/);
-    expect(sandbox.ghCalls().some((call) => call.startsWith('pr comment '))).toBe(false);
-  });
-
-  it('ignores an open PR from a fork that uses the same branch name', async () => {
-    await seedMemory(sandbox);
-    sandbox.setGh('open.json', '[{"number":9,"isCrossRepository":true}]');
-
-    expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
-
-    const calls = sandbox.ghCalls();
-    expect(calls.some((call) => call.startsWith('pr create '))).toBe(true);
-    expect(calls.some((call) => call.startsWith('pr edit 9 ') || call.startsWith('pr comment 9 '))).toBe(false);
   });
 
   it('refuses a base file that is not UTF-8 with exit 3, and pushes nothing', async () => {
@@ -187,11 +267,7 @@ describe('omc instructions propose', () => {
     await seedMemory(sandbox);
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
     sandbox.setGh('open.json', '[{"number":1,"isCrossRepository":false}]');
-    await writeMemory(sandbox.root, [
-      directiveFixture(RULE_PNPM, 'dir-1a2b3c4d'),
-      directiveFixture(RULE_TESTS, 'dir-aaaaaaaa'),
-      directiveFixture(RULE_LINT, 'dir-bbbbbbbb'),
-    ]);
+    await seedMemoryWithLint(sandbox);
     const logger = captureLogger();
 
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, logger)).toBe(0);
@@ -208,11 +284,7 @@ describe('omc instructions propose', () => {
     // The PR was merged with a merge commit: main now contains the branch.
     git(sandbox.origin, ['update-ref', 'refs/heads/main', `refs/heads/${INSTRUCTIONS_BRANCH}`]);
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
-    await writeMemory(sandbox.root, [
-      directiveFixture(RULE_PNPM, 'dir-1a2b3c4d'),
-      directiveFixture(RULE_TESTS, 'dir-aaaaaaaa'),
-      directiveFixture(RULE_LINT, 'dir-bbbbbbbb'),
-    ]);
+    await seedMemoryWithLint(sandbox);
     const logger = captureLogger();
 
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, logger)).toBe(0);
@@ -225,11 +297,7 @@ describe('omc instructions propose', () => {
     await seedMemory(sandbox);
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
     pushMain(sandbox, '# Project\n\nKeep the build green.\nTeam note: release on Fridays.\n', 'Team note');
-    await writeMemory(sandbox.root, [
-      directiveFixture(RULE_PNPM, 'dir-1a2b3c4d'),
-      directiveFixture(RULE_TESTS, 'dir-aaaaaaaa'),
-      directiveFixture(RULE_LINT, 'dir-bbbbbbbb'),
-    ]);
+    await seedMemoryWithLint(sandbox);
 
     expect(await instructionsProposeCommand({ cwd: sandbox.root }, captureLogger())).toBe(0);
 
