@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -7,6 +7,8 @@ import { ChannelStream, createDaemonChannelStream, typingIntervalMs } from '../c
 import { discordDestination, slackDestination, telegramDestination, type HttpRequest, type HttpResponse } from '../channel-transports.js';
 
 const SAVED: Record<string, string | undefined> = {};
+/** Ten minutes without a progress row ends the typing action. */
+const TYPING_SILENCE_MS = 10 * 60 * 1000;
 const KEYS = ['OMC_CHANNEL_STREAM', 'OMC_HOME', 'OMC_STATE_DIR', 'TMUX_PANE'];
 
 let base: string;
@@ -207,6 +209,29 @@ describe('channel stream typing indicator over Telegram', () => {
     recordChannelStreamRow('UserPromptSubmit', { session_id: 't2', cwd: proj }, proj);
     for (let at = 0; at <= 30000; at += 500) await stream.tick(at);
     expect(typingCalls()).toHaveLength(5);
+  });
+
+  it('stops the action after ten minutes without a row, and the turn still ends normally', async () => {
+    const stream = typingStream();
+    const t0 = Date.now();
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 't5', cwd: proj }, proj);
+    await stream.tick(t0);
+    for (let at = t0 + 4000; at < t0 + TYPING_SILENCE_MS; at += 4000) await stream.tick(at);
+    const before = typingCalls().length;
+    for (let at = t0 + TYPING_SILENCE_MS + 4000; at <= t0 + TYPING_SILENCE_MS + 20000; at += 4000) await stream.tick(at);
+    expect(typingCalls()).toHaveLength(before);
+  });
+
+  it('does not start the action for a turn whose progress file has been silent for ten minutes', async () => {
+    const stream = typingStream();
+    const t0 = Date.now();
+    recordChannelStreamRow('UserPromptSubmit', { session_id: 't6', cwd: proj }, proj);
+    const progressPath = JSON.parse(readFileSync(pointerPath('t6'), 'utf8')).progressPath as string;
+    const old = (t0 - TYPING_SILENCE_MS - 1000) / 1000;
+    utimesSync(progressPath, old, old);
+    await stream.tick(t0);
+    await stream.tick(t0 + 4000);
+    expect(typingCalls()).toHaveLength(0);
   });
 
   it('stops at an interrupt and at an error', async () => {

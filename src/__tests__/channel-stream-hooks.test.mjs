@@ -170,3 +170,19 @@ describe('channel stream hook entry', () => {
     expect(existsSync(join(globalRoot, 'channel-stream'))).toBe(false);
   });
 });
+
+describe('channel stream hook registration', () => {
+  const HOOKS_DOC = new URL('../../docs/HOOKS.md', import.meta.url);
+
+  it('registers the channel stream hook under Interrupt and StopFailure, both documented Claude Code events', () => {
+    const hooks = JSON.parse(readFileSync(new URL('../../hooks/hooks.json', import.meta.url), 'utf8')).hooks;
+    for (const event of ['Interrupt', 'StopFailure']) {
+      const commands = hooks[event].flatMap((entry) => entry.hooks.map((hook) => hook.args.join(' ')));
+      expect(commands.some((command) => command.endsWith('channel-stream-hook.mjs'))).toBe(true);
+    }
+  });
+
+  it('does not say the repository lacks a StopFailure event; the hooks reference documents it', () => {
+    expect(readFileSync(HOOKS_DOC, 'utf8')).not.toContain('this repository does not document a `StopFailure` hook event');
+  });
+});
