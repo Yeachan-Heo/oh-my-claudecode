@@ -8,6 +8,7 @@
  * entry for Interrupt and StopFailure run as a subprocess.
  */
 import { spawnSync } from 'node:child_process';
+import { Buffer } from 'node:buffer';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
