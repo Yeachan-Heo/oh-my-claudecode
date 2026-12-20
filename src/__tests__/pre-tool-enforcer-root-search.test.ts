@@ -219,6 +219,15 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('printf x | rg -e needle', { cwd: homeDir }))).toBe('allow');
   });
 
+  it('recognizes known stdin redirections before falling back to cwd', () => {
+    expect(verdictOf(bash("rg needle <<< 'needle'", { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('rg needle < input.txt', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash("rg -f - <<< 'needle'", { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg --files < input.txt', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg needle > out.txt', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('rg needle 3< input.txt', { cwd: homeDir }))).toBe('deny');
+  });
+
   it('allows a search limited to a shallow depth', () => {
     expect(verdictOf(bash('find / -maxdepth 1 -name x'))).toBe('allow');
     expect(verdictOf(bash('tree -L 1 ~'))).toBe('allow');
@@ -230,6 +239,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('rg --max-depth 9 --max-depth 1 needle /'))).toBe('allow');
     expect(verdictOf(bash('find / -maxdepth 1 -maxdepth 9 -name x'))).toBe('deny');
     expect(verdictOf(bash('find / -maxdepth 9 -maxdepth 1 -name x'))).toBe('allow');
+  });
+
+  it('does not read option values as depth limits', () => {
+    expect(verdictOf(bash("rg -e '--max-depth=1' /"))).toBe('deny');
+    expect(verdictOf(bash("rg --regexp '--max-depth=1' /"))).toBe('deny');
+    expect(verdictOf(bash("rg -e '-d' /"))).toBe('deny');
   });
 
   it("does not treat du's display depth as a traversal limit", () => {
@@ -252,6 +267,9 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
       expect(verdictOf(bash(`${name} --base-directory="$HOME" needle`)), name).toBe('deny');
       expect(verdictOf(bash(`${name} --search-path="$HOME" needle`)), name).toBe('deny');
       expect(verdictOf(bash(`${name} -C"$HOME" needle`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} needle /`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} needle ~`)), name).toBe('deny');
+      expect(verdictOf(bash(`${name} --base-directory ${homeDir} needle /`)), name).toBe('deny');
       expect(verdictOf(bash(`${name} needle src`)), name).toBe('allow');
     }
   });
@@ -294,9 +312,23 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('reads the command of a shell -c string, of a control word and of a loop body', () => {
     expect(verdictOf(bash("bash -c 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash("sh -lc 'grep -r foo ~'"))).toBe('deny');
+    expect(verdictOf(bash("bash -o pipefail -c 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("bash --rcfile /dev/null -c 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash('if true; then find / -name x; fi'))).toBe('deny');
     expect(verdictOf(bash('for f in a b; do find / -name "$f"; done'))).toBe('deny');
     expect(verdictOf(bash("OMC_ALLOW_ROOT_SEARCH=1 bash -c 'find / -name x'"))).toBe('allow');
+  });
+
+  it('reads recursive tree roots and ANSI-C quoted literal paths', () => {
+    expect(verdictOf(bash('tree /'))).toBe('deny');
+    expect(verdictOf(bash('tree ~'))).toBe('deny');
+    expect(verdictOf(bash('tree -L 9 ~'))).toBe('deny');
+    expect(verdictOf(bash('tree src'))).toBe('allow');
+    expect(verdictOf(bash('tree -L 9 src'))).toBe('allow');
+    expect(verdictOf(bash("find $'/' -name x"))).toBe('deny');
+    expect(verdictOf(bash(`find $'${homeDir}' -name x`))).toBe('deny');
+    expect(verdictOf(bash("find $'\\x2f' -name x"))).toBe('deny');
+    expect(verdictOf(bash("find $'src' -name x"))).toBe('allow');
   });
 
   it('handles the Bash tilde aliases for the working directory', () => {

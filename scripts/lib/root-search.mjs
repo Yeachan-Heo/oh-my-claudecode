@@ -6,7 +6,7 @@ import { realpathSync } from 'fs';
 import { homedir } from 'os';
 import { isAbsolute, parse, resolve } from 'path';
 import { isBroadDirectory } from './broad-directory.mjs';
-import { tokenizeBash, wordValue } from './shell-parse.mjs';
+import { ansiValue, tokenizeBash, wordValue } from './shell-parse.mjs';
 import { GIT_WRAPPERS, wrapperTakesValue } from './shell-wrappers.mjs';
 
 const ALLOW_PREFIX = 'OMC_ALLOW_ROOT_SEARCH=1';
@@ -162,7 +162,11 @@ function bashWordText(word, ctx) {
   for (const part of word.parts) {
     if (part.kind === 'lit') appendLit(part.text, true);
     else if (part.kind === 'single') text += part.text;
-    else if (part.kind === 'double') {
+    else if (part.kind === 'ansi') {
+      const decoded = part.closed ? ansiValue(part.text) : null;
+      if (decoded === null) unknown = true;
+      else text += decoded;
+    } else if (part.kind === 'double') {
       for (const inner of part.parts) {
         if (inner.kind === 'lit') appendLit(inner.text.replace(/\\([$`"\\\n])/g, '$1'), false);
         else if (inner.kind === 'param') {
@@ -252,7 +256,13 @@ function bashList(tokens, src, ctx, heredocs = []) {
         else words.push(token);
       }
     }
-    const hit = commandTarget(words, src, scope, piped);
+    const stdinRedirected = tokensInCommand.some(
+      (token) =>
+        token.type === 'redir' &&
+        (token.fd === null || token.fd === undefined || token.fd === '0') &&
+        ['<', '<<', '<<-', '<<<', '<>'].includes(token.value),
+    );
+    const hit = commandTarget(words, src, scope, piped || stdinRedirected);
     if (hit) return hit;
     // A pipeline runs each command in its own subshell: its cd does not change the directory of later commands.
     if (!piped && !pipeNext) scope = afterCd(words, src, scope) ?? scope;
@@ -497,19 +507,32 @@ const DEPTH_FLAGS = {
   rg: ['-d', '--max-depth'],
 };
 
-// True when the effective (last) depth limit of the search is SHALLOW_DEPTH levels or fewer.
+// True when the effective (last) depth limit of the search is SHALLOW_DEPTH levels or fewer. Values of other options are
+// skipped, so a pattern such as rg -e --max-depth=1 is not read as a traversal option.
 function isShallow(name, args) {
   const flags = Object.hasOwn(DEPTH_FLAGS, name) ? DEPTH_FLAGS[name] : [];
+  const valued = Object.hasOwn(VALUE_OPTIONS, name) ? VALUE_OPTIONS[name] : { short: '', long: [] };
   const options = optionArgs(args);
   let depth = null;
   for (let i = 0; i < options.length; i += 1) {
     const text = options[i].text;
+    let isDepth = false;
     for (const flag of flags) {
       let value;
       if (text === flag) value = options[i + 1]?.text;
       else if (flag.startsWith('--') && text.startsWith(`${flag}=`)) value = text.slice(flag.length + 1);
       else if (!flag.startsWith('--') && text.startsWith(flag) && text.length > flag.length) value = text.slice(flag.length);
-      if (value !== undefined && /^\d+$/.test(value)) depth = Number(value);
+      if (value === undefined) continue;
+      isDepth = true;
+      if (/^\d+$/.test(value)) depth = Number(value);
+      if (text === flag) i += 1;
+    }
+    if (isDepth) continue;
+    if (text.startsWith('--')) {
+      if (!text.includes('=') && valued.long.includes(text)) i += 1;
+    } else if (isShortCluster(text)) {
+      const letter = valueLetter(text, valued);
+      if (letter !== undefined && text.indexOf(letter) === text.length - 1) i += 1;
     }
   }
   return depth !== null && depth <= SHALLOW_DEPTH;
@@ -600,14 +623,14 @@ function fdTarget(args, valued, ctx) {
   const { words, searchPaths, base } = fdRoots(args, valued);
   if (base === null) {
     const roots = words.slice(1);
-    if (roots.length > 0) return roots.map((word) => rootAt(bashOperand(word, ctx), ctx)).find(Boolean) ?? null;
+    if (roots.length > 0) return roots.map((entry) => rootAt(bashOperand(entry.word, ctx), ctx)).find(Boolean) ?? null;
     if (searchPaths.length > 0) return searchPaths.map((entry) => rootAt(optionPath(entry, ctx, ctx.cwd), ctx)).find(Boolean) ?? null;
     return rootAt(ctx.cwd, ctx);
   }
   const basePath = optionPath(base, ctx, ctx.cwd);
   if (basePath === null) return null;
   const roots = words.slice(1);
-  if (roots.length > 0) return roots.map((word) => rootAt(bashOperand(word, ctx, basePath), ctx)).find(Boolean) ?? null;
+  if (roots.length > 0) return roots.map((entry) => rootAt(bashOperand(entry.word, ctx, basePath), ctx)).find(Boolean) ?? null;
   if (searchPaths.length > 0) return searchPaths.map((entry) => rootAt(optionPath(entry, ctx, basePath), ctx)).find(Boolean) ?? null;
   return rootAt(basePath, ctx);
 }
@@ -653,9 +676,9 @@ function envContext(words, values, from, to, ctx) {
   return scope;
 }
 
-// The root a Bash simple command searches, or null. A leading OMC_ALLOW_ROOT_SEARCH=1 assignment lets this one command run. piped: a pipe
-// feeds the command its input.
-function commandTarget(words, src, ctx, piped) {
+// The root a Bash simple command searches, or null. A leading OMC_ALLOW_ROOT_SEARCH=1 assignment lets this one command run.
+// stdinInput: a pipe or input redirection feeds the command its input.
+function commandTarget(words, src, ctx, stdinInput) {
   const values = words.map((word) => wordValue(word, src));
   let allowed = false;
   let i = 0;
@@ -673,10 +696,24 @@ function commandTarget(words, src, ctx, piped) {
     }
     const name = commandName(text);
     if (SHELLS.has(name)) {
-      // bash -c 'script' (and -lc, -xc...) runs the script as a command line of its own.
+      // bash -c 'script' (and -lc, -xc...) runs the script as a command line of its own. Options that take a value (-o pipefail,
+      // --rcfile file...) consume the word after them before -c is located.
       if (allowed) return null;
       let k = i + 1;
-      while (k < values.length && isOption(values[k]) && !(isShortCluster(values[k]) && values[k].includes('c'))) k += 1;
+      while (k < values.length) {
+        const option = values[k];
+        if (!option.startsWith('-') && !option.startsWith('+')) break;
+        if (option === '--') {
+          k += 1;
+          break;
+        }
+        if (isShortCluster(option) && option.includes('c')) break;
+        if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || option === '--rcfile' || option === '--init-file') {
+          k += 2;
+          continue;
+        }
+        k += 1;
+      }
       const runsScript = k + 1 < values.length && isShortCluster(values[k]) && values[k].includes('c');
       return runsScript ? bashTarget(values[k + 1], ctx) : null;
     }
@@ -691,7 +728,7 @@ function commandTarget(words, src, ctx, piped) {
       if (allowed || isShallow(name, args)) return null;
       const operands = SEARCHERS[name](args, VALUE_OPTIONS[name]);
       if (operands === null) return null;
-      if (operands.length === 0) return piped && stdinSearchesInput(name, args, VALUE_OPTIONS[name]) ? null : rootAt(ctx.cwd, ctx);
+      if (operands.length === 0) return stdinInput && stdinSearchesInput(name, args, VALUE_OPTIONS[name]) ? null : rootAt(ctx.cwd, ctx);
       return operands.map((arg) => rootAt(bashOperand(arg.word, ctx), ctx)).find(Boolean) ?? null;
     }
     const spec = Object.hasOwn(GIT_WRAPPERS, name) ? GIT_WRAPPERS[name] : null;
