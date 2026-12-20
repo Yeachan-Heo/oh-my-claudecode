@@ -6,8 +6,9 @@
 // Default --date: the last completed UTC day, so its seven-day window is complete.
 // Default FILE: repo-health/<repository-id>/metrics-timeseries.csv under the OMC state root, which is
 // resolved from the working directory (OMC_STATE_DIR, the .omc-workspace parent, or the git root).
-// <repository-id> is the Git top-level directory name and a short hash of its path, so repositories that
-// share one workspace state root keep separate series. The collector prints the written file on success.
+// <repository-id> follows the repository gh queries: GH_REPO when set, else the Git top-level directory name and
+// a short hash of its path, so repositories that share one workspace state root keep separate series.
+// The collector prints the written file on success.
 // Merge windows are UTC days: the 7 days that end on --date.
 // A rerun for a date that already has a row replaces that row atomically, so one date stays one sample.
 // A gh list that returns the full row limit is incomplete, so it is an error (exit 2) and no row is written.
@@ -17,9 +18,20 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { atomicWriteFileSync, ensureDirSync, withStateFileLockSync } from '../../../scripts/lib/atomic-write.mjs';
-import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
-import { hardenWindowsExeSearch } from '../../../scripts/lib/windows-search.mjs';
+import { fileURLToPath } from 'node:url';
+
+// Shared helpers live in scripts/lib in a checkout or plugin install, and in hooks/lib in a standalone install.
+async function loadSharedHelper(name) {
+  const [url] = ['../../../scripts/lib', '../../../hooks/lib']
+    .map((dir) => new URL(`${dir}/${name}`, import.meta.url))
+    .filter((candidate) => existsSync(fileURLToPath(candidate)));
+  if (!url) throw new Error(`shared helper not found: ${name}`);
+  return import(url.href);
+}
+
+const { atomicWriteFileSync, ensureDirSync, withStateFileLockSync } = await loadSharedHelper('atomic-write.mjs');
+const { resolveOmcStateRoot } = await loadSharedHelper('state-root.mjs');
+const { hardenWindowsExeSearch } = await loadSharedHelper('windows-search.mjs');
 
 hardenWindowsExeSearch();
 
@@ -30,7 +42,7 @@ const WINDOW_DAYS = 7;
 const GH_LIMIT = '1000';
 // A concurrent collector holds the series lock only for one read and one atomic write, so wait longer than the
 // default before giving up: a parallel backfill then queues instead of failing with exit 2.
-const LOCK_ATTEMPTS = 400;
+const LOCK_ATTEMPTS = 200;
 
 // The window of this date ends at the UTC midnight that has most recently passed.
 function lastCompletedUtcDay() {
@@ -66,10 +78,18 @@ function repositoryRoot(directory) {
   return resolve(directory);
 }
 
-// A stable, readable identity for one repository inside a state root that sibling repositories share.
-function repositoryId(root) {
-  const name = basename(root).replace(/[^a-zA-Z0-9_-]/g, '_') || 'repository';
-  return `${name}-${createHash('sha256').update(root).digest('hex').slice(0, 16)}`;
+// The series identity follows the repository gh queries: GH_REPO overrides the local checkout.
+function seriesIdentity(directory) {
+  const ghRepo = process.env.GH_REPO?.trim();
+  if (ghRepo) return { key: `gh:${ghRepo}`, name: ghRepo.replace(/[^a-zA-Z0-9_-]+/g, '_') };
+  const root = repositoryRoot(directory);
+  return { key: root, name: basename(root) };
+}
+
+// A stable, readable directory name for one repository inside a state root that sibling repositories share.
+function seriesDirectory(identity) {
+  const name = identity.name.replace(/[^a-zA-Z0-9_-]/g, '_').slice(-60) || 'repository';
+  return `${name}-${createHash('sha256').update(identity.key).digest('hex').slice(0, 16)}`;
 }
 
 // Window start (inclusive) and end (exclusive) in epoch milliseconds, and the first day of the window as YYYY-MM-DD.
@@ -152,7 +172,7 @@ async function main(argv) {
     const out = options.out ?? join(
       await resolveOmcStateRoot(process.cwd()),
       'repo-health',
-      repositoryId(repositoryRoot(process.cwd())),
+      seriesDirectory(seriesIdentity(process.cwd())),
       'metrics-timeseries.csv',
     );
     writeRow(out, row);
