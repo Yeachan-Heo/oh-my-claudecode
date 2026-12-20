@@ -356,6 +356,20 @@ describe('endpoint shapes and redaction', () => {
   it('rejects a profile with an unknown mode', async () => {
     await expect(loadBrowserProfiles(JSON.stringify({ browser: { profiles: { x: { mode: 'remote' } } } }))).rejects.toThrow(/mode/);
   });
+
+  it('refuses storageState in the project file, which a cloned repository controls, and reads it from the user config', async () => {
+    const text = JSON.stringify({ browser: { profiles: { omc: { storageState: '/tmp/session.json' } } } });
+    await expect(loadBrowserProfiles(text, 'project')).rejects.toThrow(/storageState.*user config/);
+    const user = await loadBrowserProfiles(text, 'user');
+    expect(user.get('omc')).toMatchObject({ storageState: '/tmp/session.json' });
+  });
+
+  it('refuses executablePath in the project file, which a cloned repository controls, and reads it from the user config', async () => {
+    const text = JSON.stringify({ browser: { profiles: { omc: { executablePath: '/tmp/bin/browser' } } } });
+    await expect(loadBrowserProfiles(text, 'project')).rejects.toThrow(/executablePath.*user config/);
+    const user = await loadBrowserProfiles(text, 'user');
+    expect(user.get('omc')).toMatchObject({ executablePath: '/tmp/bin/browser' });
+  });
 });
 
 // Spawns the launcher itself, which refuses below Node.js 22: these suites run where the feature runs.
@@ -593,20 +607,6 @@ describe.runIf(NODE_22_OR_NEWER)('launcher run, enable, disable, doctor', () => 
     const result = launcher(sb, ['doctor']);
     expect(result.status).toBe(1);
     expect(`${result.stdout}${result.stderr}`).toMatch(/auto_accept.*user config/);
-  });
-
-  it('refuses storageState in the project file, which a cloned repository controls, and reads it from the user config', async () => {
-    const text = JSON.stringify({ browser: { profiles: { omc: { storageState: '/tmp/session.json' } } } });
-    await expect(loadBrowserProfiles(text, 'project')).rejects.toThrow(/storageState.*user config/);
-    const user = await loadBrowserProfiles(text, 'user');
-    expect(user.get('omc')).toMatchObject({ storageState: '/tmp/session.json' });
-  });
-
-  it('refuses executablePath in the project file, which a cloned repository controls, and reads it from the user config', async () => {
-    const text = JSON.stringify({ browser: { profiles: { omc: { executablePath: '/tmp/bin/browser' } } } });
-    await expect(loadBrowserProfiles(text, 'project')).rejects.toThrow(/executablePath.*user config/);
-    const user = await loadBrowserProfiles(text, 'user');
-    expect(user.get('omc')).toMatchObject({ executablePath: '/tmp/bin/browser' });
   });
 
   it('two repositories on one profile share one managed Chrome', async () => {

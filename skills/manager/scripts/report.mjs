@@ -11,7 +11,7 @@
  * With --commit the reported window's end is stored as lastEnd; a window already reported is not reported again.
  *
  * Exit codes: 1 bad input, 3 inventory_unavailable (the plan inventory is not installed; no state is written).
- * Periodic state lives in <state-dir>/report-state.json (default: .omc/state/manager under the working directory).
+ * Periodic state lives in <state-dir>/report-state.json (default: state/manager under the OMC state root of the working directory).
  *
  * Periodic report rules adapted from loopx (Apache-2.0): loopx/capabilities/manager_context/templates/REPORTING.md.
  */
@@ -20,6 +20,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readPortfolio } from './portfolio.mjs';
 import { defaultWindow, nextWindow, sinceWall, toWall } from './window.mjs';
+import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
 
 const STATE_FILE = 'report-state.json';
 const VALUE_FLAGS = new Set(['--root', '--since', '--tz', '--now', '--cadence', '--state-dir']);
@@ -77,7 +78,7 @@ async function runStatus(options, tz, now) {
 
 async function runPeriodic(options, tz, now) {
   if (options.cadence === undefined) throw new UsageError('periodic needs --cadence.');
-  const stateDir = options.stateDir ?? join(process.cwd(), '.omc', 'state', 'manager');
+  const stateDir = options.stateDir ?? join(await resolveOmcStateRoot(process.cwd()), 'state', 'manager');
   const nowWall = toWall(now, tz);
   const lastEnd = await readLastEnd(stateDir);
   if (lastEnd === null) {

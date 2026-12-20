@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,8 @@ import { readPortfolio } from '../../skills/manager/scripts/portfolio.mjs';
 import { defaultWindow, nextWindow } from '../../skills/manager/scripts/window.mjs';
 
 const REPORT_CLI = fileURLToPath(new URL('../../skills/manager/scripts/report.mjs', import.meta.url));
+const MANAGER_SCRIPTS = fileURLToPath(new URL('../../skills/manager/scripts/', import.meta.url));
+const STATE_ROOT = fileURLToPath(new URL('../../scripts/lib/state-root.mjs', import.meta.url));
 
 function writeLedger(root: string, planId: string, lines: unknown[]): void {
   const dir = join(root, '.omc', 'ultragoal', 'plans', planId);
@@ -80,11 +82,23 @@ describe('manager portfolio', () => {
   });
 
   it('finds the plan inventory beside the script when neither plugin root variable is set, as in a Bash call from a skill', () => {
+    // A copy outside the repo: its package name cannot resolve to this checkout, so only the script's own dist is left.
+    const plugin = join(work, 'plugin');
+    const scripts = join(plugin, 'skills', 'manager', 'scripts');
+    mkdirSync(scripts, { recursive: true });
+    mkdirSync(join(plugin, 'scripts', 'lib'), { recursive: true });
+    mkdirSync(join(plugin, 'dist', 'features', 'boulder-state'), { recursive: true });
+    for (const file of ['report.mjs', 'portfolio.mjs', 'window.mjs']) copyFileSync(join(MANAGER_SCRIPTS, file), join(scripts, file));
+    copyFileSync(STATE_ROOT, join(plugin, 'scripts', 'lib', 'state-root.mjs'));
+    writeFileSync(
+      join(plugin, 'dist', 'features', 'boulder-state', 'inventory.js'),
+      'export async function listPlanInventory() {\n  return { total: 1, complete: 0, inProgress: 0, pending: 1, unreadable: 0 };\n}\n',
+    );
     const env = { ...process.env, HOME: work };
     delete env.CLAUDE_PLUGIN_ROOT;
     delete env.OMC_PLUGIN_ROOT;
     const result = spawnSync(process.execPath, [
-      REPORT_CLI, 'status', '--root', rootWithPlan, '--since', '2026-12-17', '--tz', 'Europe/Berlin', '--now', '2026-12-18T09:00',
+      join(scripts, 'report.mjs'), 'status', '--root', rootWithPlan, '--since', '2026-12-17', '--tz', 'Europe/Berlin', '--now', '2026-12-18T09:00',
     ], { encoding: 'utf8', timeout: 15000, env });
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain(rootWithPlan);
