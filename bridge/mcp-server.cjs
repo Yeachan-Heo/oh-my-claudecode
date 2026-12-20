@@ -1079,52 +1079,52 @@ var require_util = __commonJS({
       return hash;
     }
     exports2.toHash = toHash;
-    function alwaysValidSchema(it, schema) {
-      if (typeof schema == "boolean")
-        return schema;
-      if (Object.keys(schema).length === 0)
+    function alwaysValidSchema(it, schema2) {
+      if (typeof schema2 == "boolean")
+        return schema2;
+      if (Object.keys(schema2).length === 0)
         return true;
-      checkUnknownRules(it, schema);
-      return !schemaHasRules(schema, it.self.RULES.all);
+      checkUnknownRules(it, schema2);
+      return !schemaHasRules(schema2, it.self.RULES.all);
     }
     exports2.alwaysValidSchema = alwaysValidSchema;
-    function checkUnknownRules(it, schema = it.schema) {
+    function checkUnknownRules(it, schema2 = it.schema) {
       const { opts, self } = it;
       if (!opts.strictSchema)
         return;
-      if (typeof schema === "boolean")
+      if (typeof schema2 === "boolean")
         return;
       const rules = self.RULES.keywords;
-      for (const key in schema) {
+      for (const key in schema2) {
         if (!rules[key])
           checkStrictMode(it, `unknown keyword: "${key}"`);
       }
     }
     exports2.checkUnknownRules = checkUnknownRules;
-    function schemaHasRules(schema, rules) {
-      if (typeof schema == "boolean")
-        return !schema;
-      for (const key in schema)
+    function schemaHasRules(schema2, rules) {
+      if (typeof schema2 == "boolean")
+        return !schema2;
+      for (const key in schema2)
         if (rules[key])
           return true;
       return false;
     }
     exports2.schemaHasRules = schemaHasRules;
-    function schemaHasRulesButRef(schema, RULES) {
-      if (typeof schema == "boolean")
-        return !schema;
-      for (const key in schema)
+    function schemaHasRulesButRef(schema2, RULES) {
+      if (typeof schema2 == "boolean")
+        return !schema2;
+      for (const key in schema2)
         if (key !== "$ref" && RULES.all[key])
           return true;
       return false;
     }
     exports2.schemaHasRulesButRef = schemaHasRulesButRef;
-    function schemaRefOrVal({ topSchemaRef, schemaPath }, schema, keyword, $data) {
+    function schemaRefOrVal({ topSchemaRef, schemaPath }, schema2, keyword, $data) {
       if (!$data) {
-        if (typeof schema == "number" || typeof schema == "boolean")
-          return schema;
-        if (typeof schema == "string")
-          return (0, codegen_1._)`${schema}`;
+        if (typeof schema2 == "number" || typeof schema2 == "boolean")
+          return schema2;
+        if (typeof schema2 == "string")
+          return (0, codegen_1._)`${schema2}`;
       }
       return (0, codegen_1._)`${topSchemaRef}${schemaPath}${(0, codegen_1.getProperty)(keyword)}`;
     }
@@ -1405,10 +1405,10 @@ var require_boolSchema = __commonJS({
       message: "boolean schema is false"
     };
     function topBoolOrEmptySchema(it) {
-      const { gen, schema, validateName } = it;
-      if (schema === false) {
+      const { gen, schema: schema2, validateName } = it;
+      if (schema2 === false) {
         falseSchemaError(it, false);
-      } else if (typeof schema == "object" && schema.$async === true) {
+      } else if (typeof schema2 == "object" && schema2.$async === true) {
         gen.return(names_1.default.data);
       } else {
         gen.assign((0, codegen_1._)`${validateName}.errors`, null);
@@ -1417,8 +1417,8 @@ var require_boolSchema = __commonJS({
     }
     exports2.topBoolOrEmptySchema = topBoolOrEmptySchema;
     function boolOrEmptySchema(it, valid) {
-      const { gen, schema } = it;
-      if (schema === false) {
+      const { gen, schema: schema2 } = it;
+      if (schema2 === false) {
         gen.var(valid, false);
         falseSchemaError(it);
       } else {
@@ -1480,18 +1480,18 @@ var require_applicability = __commonJS({
     "use strict";
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.shouldUseRule = exports2.shouldUseGroup = exports2.schemaHasRulesForType = void 0;
-    function schemaHasRulesForType({ schema, self }, type) {
+    function schemaHasRulesForType({ schema: schema2, self }, type) {
       const group = self.RULES.types[type];
-      return group && group !== true && shouldUseGroup(schema, group);
+      return group && group !== true && shouldUseGroup(schema2, group);
     }
     exports2.schemaHasRulesForType = schemaHasRulesForType;
-    function shouldUseGroup(schema, group) {
-      return group.rules.some((rule) => shouldUseRule(schema, rule));
+    function shouldUseGroup(schema2, group) {
+      return group.rules.some((rule) => shouldUseRule(schema2, rule));
     }
     exports2.shouldUseGroup = shouldUseGroup;
-    function shouldUseRule(schema, rule) {
+    function shouldUseRule(schema2, rule) {
       var _a;
-      return schema[rule.keyword] !== void 0 || ((_a = rule.definition.implements) === null || _a === void 0 ? void 0 : _a.some((kwd) => schema[kwd] !== void 0));
+      return schema2[rule.keyword] !== void 0 || ((_a = rule.definition.implements) === null || _a === void 0 ? void 0 : _a.some((kwd) => schema2[kwd] !== void 0));
     }
     exports2.shouldUseRule = shouldUseRule;
   }
@@ -1513,17 +1513,17 @@ var require_dataType = __commonJS({
       DataType2[DataType2["Correct"] = 0] = "Correct";
       DataType2[DataType2["Wrong"] = 1] = "Wrong";
     })(DataType || (exports2.DataType = DataType = {}));
-    function getSchemaTypes(schema) {
-      const types = getJSONTypes(schema.type);
+    function getSchemaTypes(schema2) {
+      const types = getJSONTypes(schema2.type);
       const hasNull = types.includes("null");
       if (hasNull) {
-        if (schema.nullable === false)
+        if (schema2.nullable === false)
           throw new Error("type: null contradicts nullable: false");
       } else {
-        if (!types.length && schema.nullable !== void 0) {
+        if (!types.length && schema2.nullable !== void 0) {
           throw new Error('"nullable" cannot be used without "type"');
         }
-        if (schema.nullable === true)
+        if (schema2.nullable === true)
           types.push("null");
       }
       return types;
@@ -1655,8 +1655,8 @@ var require_dataType = __commonJS({
     }
     exports2.checkDataTypes = checkDataTypes;
     var typeError = {
-      message: ({ schema }) => `must be ${schema}`,
-      params: ({ schema, schemaValue }) => typeof schema == "string" ? (0, codegen_1._)`{type: ${schema}}` : (0, codegen_1._)`{type: ${schemaValue}}`
+      message: ({ schema: schema2 }) => `must be ${schema2}`,
+      params: ({ schema: schema2, schemaValue }) => typeof schema2 == "string" ? (0, codegen_1._)`{type: ${schema2}}` : (0, codegen_1._)`{type: ${schemaValue}}`
     };
     function reportTypeError(it) {
       const cxt = getTypeErrorContext(it);
@@ -1664,16 +1664,16 @@ var require_dataType = __commonJS({
     }
     exports2.reportTypeError = reportTypeError;
     function getTypeErrorContext(it) {
-      const { gen, data, schema } = it;
-      const schemaCode = (0, util_1.schemaRefOrVal)(it, schema, "type");
+      const { gen, data, schema: schema2 } = it;
+      const schemaCode = (0, util_1.schemaRefOrVal)(it, schema2, "type");
       return {
         gen,
         keyword: "type",
         data,
-        schema: schema.type,
+        schema: schema2.type,
         schemaCode,
         schemaValue: schemaCode,
-        parentSchema: schema,
+        parentSchema: schema2,
         params: {},
         it
       };
@@ -1826,15 +1826,15 @@ var require_code2 = __commonJS({
     }
     exports2.validateArray = validateArray;
     function validateUnion(cxt) {
-      const { gen, schema, keyword, it } = cxt;
-      if (!Array.isArray(schema))
+      const { gen, schema: schema2, keyword, it } = cxt;
+      if (!Array.isArray(schema2))
         throw new Error("ajv implementation error");
-      const alwaysValid = schema.some((sch) => (0, util_1.alwaysValidSchema)(it, sch));
+      const alwaysValid = schema2.some((sch) => (0, util_1.alwaysValidSchema)(it, sch));
       if (alwaysValid && !it.opts.unevaluated)
         return;
       const valid = gen.let("valid", false);
       const schValid = gen.name("_valid");
-      gen.block(() => schema.forEach((_sch, i) => {
+      gen.block(() => schema2.forEach((_sch, i) => {
         const schCxt = cxt.subschema({
           keyword,
           schemaProp: i,
@@ -1862,8 +1862,8 @@ var require_keyword = __commonJS({
     var code_1 = require_code2();
     var errors_1 = require_errors();
     function macroKeywordCode(cxt, def) {
-      const { gen, keyword, schema, parentSchema, it } = cxt;
-      const macroSchema = def.macro.call(it.self, schema, parentSchema, it);
+      const { gen, keyword, schema: schema2, parentSchema, it } = cxt;
+      const macroSchema = def.macro.call(it.self, schema2, parentSchema, it);
       const schemaRef = useKeyword(gen, keyword, macroSchema);
       if (it.opts.validateSchema !== false)
         it.self.validateSchema(macroSchema, true);
@@ -1880,9 +1880,9 @@ var require_keyword = __commonJS({
     exports2.macroKeywordCode = macroKeywordCode;
     function funcKeywordCode(cxt, def) {
       var _a;
-      const { gen, keyword, schema, parentSchema, $data, it } = cxt;
+      const { gen, keyword, schema: schema2, parentSchema, $data, it } = cxt;
       checkAsyncKeyword(it, def);
-      const validate = !$data && def.compile ? def.compile.call(it.self, schema, parentSchema, it) : def.validate;
+      const validate = !$data && def.compile ? def.compile.call(it.self, schema2, parentSchema, it) : def.validate;
       const validateRef = useKeyword(gen, keyword, validate);
       const valid = gen.let("valid");
       cxt.block$data(valid, validateKeyword);
@@ -1942,20 +1942,20 @@ var require_keyword = __commonJS({
         throw new Error(`keyword "${keyword}" failed to compile`);
       return gen.scopeValue("keyword", typeof result == "function" ? { ref: result } : { ref: result, code: (0, codegen_1.stringify)(result) });
     }
-    function validSchemaType(schema, schemaType, allowUndefined = false) {
-      return !schemaType.length || schemaType.some((st) => st === "array" ? Array.isArray(schema) : st === "object" ? schema && typeof schema == "object" && !Array.isArray(schema) : typeof schema == st || allowUndefined && typeof schema == "undefined");
+    function validSchemaType(schema2, schemaType, allowUndefined = false) {
+      return !schemaType.length || schemaType.some((st) => st === "array" ? Array.isArray(schema2) : st === "object" ? schema2 && typeof schema2 == "object" && !Array.isArray(schema2) : typeof schema2 == st || allowUndefined && typeof schema2 == "undefined");
     }
     exports2.validSchemaType = validSchemaType;
-    function validateKeywordUsage({ schema, opts, self, errSchemaPath }, def, keyword) {
+    function validateKeywordUsage({ schema: schema2, opts, self, errSchemaPath }, def, keyword) {
       if (Array.isArray(def.keyword) ? !def.keyword.includes(keyword) : def.keyword !== keyword) {
         throw new Error("ajv implementation error");
       }
       const deps = def.dependencies;
-      if (deps === null || deps === void 0 ? void 0 : deps.some((kwd) => !Object.prototype.hasOwnProperty.call(schema, kwd))) {
+      if (deps === null || deps === void 0 ? void 0 : deps.some((kwd) => !Object.prototype.hasOwnProperty.call(schema2, kwd))) {
         throw new Error(`parent schema must have dependencies of ${keyword}: ${deps.join(",")}`);
       }
       if (def.validateSchema) {
-        const valid = def.validateSchema(schema[keyword]);
+        const valid = def.validateSchema(schema2[keyword]);
         if (!valid) {
           const msg = `keyword "${keyword}" value is invalid at path "${errSchemaPath}": ` + self.errorsText(def.validateSchema.errors);
           if (opts.validateSchema === "log")
@@ -1977,8 +1977,8 @@ var require_subschema = __commonJS({
     exports2.extendSubschemaMode = exports2.extendSubschemaData = exports2.getSubschema = void 0;
     var codegen_1 = require_codegen();
     var util_1 = require_util();
-    function getSubschema(it, { keyword, schemaProp, schema, schemaPath, errSchemaPath, topSchemaRef }) {
-      if (keyword !== void 0 && schema !== void 0) {
+    function getSubschema(it, { keyword, schemaProp, schema: schema2, schemaPath, errSchemaPath, topSchemaRef }) {
+      if (keyword !== void 0 && schema2 !== void 0) {
         throw new Error('both "keyword" and "schema" passed, only one allowed');
       }
       if (keyword !== void 0) {
@@ -1993,12 +1993,12 @@ var require_subschema = __commonJS({
           errSchemaPath: `${it.errSchemaPath}/${keyword}/${(0, util_1.escapeFragment)(schemaProp)}`
         };
       }
-      if (schema !== void 0) {
+      if (schema2 !== void 0) {
         if (schemaPath === void 0 || errSchemaPath === void 0 || topSchemaRef === void 0) {
           throw new Error('"schemaPath", "errSchemaPath" and "topSchemaRef" are required with "schema"');
         }
         return {
-          schema,
+          schema: schema2,
           schemaPath,
           topSchemaRef,
           errSchemaPath
@@ -2091,7 +2091,7 @@ var require_fast_deep_equal = __commonJS({
 var require_json_schema_traverse = __commonJS({
   "node_modules/json-schema-traverse/index.js"(exports2, module2) {
     "use strict";
-    var traverse = module2.exports = function(schema, opts, cb) {
+    var traverse = module2.exports = function(schema2, opts, cb) {
       if (typeof opts == "function") {
         cb = opts;
         opts = {};
@@ -2101,7 +2101,7 @@ var require_json_schema_traverse = __commonJS({
       };
       var post = cb.post || function() {
       };
-      _traverse(opts, pre, post, schema, "", schema);
+      _traverse(opts, pre, post, schema2, "", schema2);
     };
     traverse.keywords = {
       additionalItems: true,
@@ -2147,26 +2147,26 @@ var require_json_schema_traverse = __commonJS({
       maxProperties: true,
       minProperties: true
     };
-    function _traverse(opts, pre, post, schema, jsonPtr, rootSchema, parentJsonPtr, parentKeyword, parentSchema, keyIndex) {
-      if (schema && typeof schema == "object" && !Array.isArray(schema)) {
-        pre(schema, jsonPtr, rootSchema, parentJsonPtr, parentKeyword, parentSchema, keyIndex);
-        for (var key in schema) {
-          var sch = schema[key];
+    function _traverse(opts, pre, post, schema2, jsonPtr, rootSchema, parentJsonPtr, parentKeyword, parentSchema, keyIndex) {
+      if (schema2 && typeof schema2 == "object" && !Array.isArray(schema2)) {
+        pre(schema2, jsonPtr, rootSchema, parentJsonPtr, parentKeyword, parentSchema, keyIndex);
+        for (var key in schema2) {
+          var sch = schema2[key];
           if (Array.isArray(sch)) {
             if (key in traverse.arrayKeywords) {
               for (var i = 0; i < sch.length; i++)
-                _traverse(opts, pre, post, sch[i], jsonPtr + "/" + key + "/" + i, rootSchema, jsonPtr, key, schema, i);
+                _traverse(opts, pre, post, sch[i], jsonPtr + "/" + key + "/" + i, rootSchema, jsonPtr, key, schema2, i);
             }
           } else if (key in traverse.propsKeywords) {
             if (sch && typeof sch == "object") {
               for (var prop in sch)
-                _traverse(opts, pre, post, sch[prop], jsonPtr + "/" + key + "/" + escapeJsonPtr(prop), rootSchema, jsonPtr, key, schema, prop);
+                _traverse(opts, pre, post, sch[prop], jsonPtr + "/" + key + "/" + escapeJsonPtr(prop), rootSchema, jsonPtr, key, schema2, prop);
             }
           } else if (key in traverse.keywords || opts.allKeys && !(key in traverse.skipKeywords)) {
-            _traverse(opts, pre, post, sch, jsonPtr + "/" + key, rootSchema, jsonPtr, key, schema);
+            _traverse(opts, pre, post, sch, jsonPtr + "/" + key, rootSchema, jsonPtr, key, schema2);
           }
         }
-        post(schema, jsonPtr, rootSchema, parentJsonPtr, parentKeyword, parentSchema, keyIndex);
+        post(schema2, jsonPtr, rootSchema, parentJsonPtr, parentKeyword, parentSchema, keyIndex);
       }
     }
     function escapeJsonPtr(str) {
@@ -2202,14 +2202,14 @@ var require_resolve = __commonJS({
       "enum",
       "const"
     ]);
-    function inlineRef(schema, limit = true) {
-      if (typeof schema == "boolean")
+    function inlineRef(schema2, limit = true) {
+      if (typeof schema2 == "boolean")
         return true;
       if (limit === true)
-        return !hasRef(schema);
+        return !hasRef(schema2);
       if (!limit)
         return false;
-      return countKeys(schema) <= limit;
+      return countKeys(schema2) <= limit;
     }
     exports2.inlineRef = inlineRef;
     var REF_KEYWORDS = /* @__PURE__ */ new Set([
@@ -2219,11 +2219,11 @@ var require_resolve = __commonJS({
       "$dynamicRef",
       "$dynamicAnchor"
     ]);
-    function hasRef(schema) {
-      for (const key in schema) {
+    function hasRef(schema2) {
+      for (const key in schema2) {
         if (REF_KEYWORDS.has(key))
           return true;
-        const sch = schema[key];
+        const sch = schema2[key];
         if (Array.isArray(sch) && sch.some(hasRef))
           return true;
         if (typeof sch == "object" && hasRef(sch))
@@ -2231,16 +2231,16 @@ var require_resolve = __commonJS({
       }
       return false;
     }
-    function countKeys(schema) {
+    function countKeys(schema2) {
       let count = 0;
-      for (const key in schema) {
+      for (const key in schema2) {
         if (key === "$ref")
           return Infinity;
         count++;
         if (SIMPLE_INLINED.has(key))
           continue;
-        if (typeof schema[key] == "object") {
-          (0, util_1.eachItem)(schema[key], (sch) => count += countKeys(sch));
+        if (typeof schema2[key] == "object") {
+          (0, util_1.eachItem)(schema2[key], (sch) => count += countKeys(sch));
         }
         if (count === Infinity)
           return Infinity;
@@ -2270,16 +2270,16 @@ var require_resolve = __commonJS({
     }
     exports2.resolveUrl = resolveUrl;
     var ANCHOR = /^[a-z_][-a-z0-9._]*$/i;
-    function getSchemaRefs(schema, baseId) {
-      if (typeof schema == "boolean")
+    function getSchemaRefs(schema2, baseId) {
+      if (typeof schema2 == "boolean")
         return {};
       const { schemaId, uriResolver } = this.opts;
-      const schId = normalizeId(schema[schemaId] || baseId);
+      const schId = normalizeId(schema2[schemaId] || baseId);
       const baseIds = { "": schId };
       const pathPrefix = getFullPath(uriResolver, schId, false);
       const localRefs = {};
       const schemaRefs = /* @__PURE__ */ new Set();
-      traverse(schema, { allKeys: true }, (sch, jsonPtr, _, parentJsonPtr) => {
+      traverse(schema2, { allKeys: true }, (sch, jsonPtr, _, parentJsonPtr) => {
         if (parentJsonPtr === void 0)
           return;
         const fullPath = pathPrefix + jsonPtr;
@@ -2360,15 +2360,15 @@ var require_validate = __commonJS({
       validateFunction(it, () => (0, boolSchema_1.topBoolOrEmptySchema)(it));
     }
     exports2.validateFunctionCode = validateFunctionCode;
-    function validateFunction({ gen, validateName, schema, schemaEnv, opts }, body) {
+    function validateFunction({ gen, validateName, schema: schema2, schemaEnv, opts }, body) {
       if (opts.code.es5) {
         gen.func(validateName, (0, codegen_1._)`${names_1.default.data}, ${names_1.default.valCxt}`, schemaEnv.$async, () => {
-          gen.code((0, codegen_1._)`"use strict"; ${funcSourceUrl(schema, opts)}`);
+          gen.code((0, codegen_1._)`"use strict"; ${funcSourceUrl(schema2, opts)}`);
           destructureValCxtES5(gen, opts);
           gen.code(body);
         });
       } else {
-        gen.func(validateName, (0, codegen_1._)`${names_1.default.data}, ${destructureValCxt(opts)}`, schemaEnv.$async, () => gen.code(funcSourceUrl(schema, opts)).code(body));
+        gen.func(validateName, (0, codegen_1._)`${names_1.default.data}, ${destructureValCxt(opts)}`, schemaEnv.$async, () => gen.code(funcSourceUrl(schema2, opts)).code(body));
       }
     }
     function destructureValCxt(opts) {
@@ -2392,9 +2392,9 @@ var require_validate = __commonJS({
       });
     }
     function topSchemaObjCode(it) {
-      const { schema, opts, gen } = it;
+      const { schema: schema2, opts, gen } = it;
       validateFunction(it, () => {
-        if (opts.$comment && schema.$comment)
+        if (opts.$comment && schema2.$comment)
           commentKeyword(it);
         checkNoDefault(it);
         gen.let(names_1.default.vErrors, null);
@@ -2412,8 +2412,8 @@ var require_validate = __commonJS({
       gen.if((0, codegen_1._)`${it.evaluated}.dynamicProps`, () => gen.assign((0, codegen_1._)`${it.evaluated}.props`, (0, codegen_1._)`undefined`));
       gen.if((0, codegen_1._)`${it.evaluated}.dynamicItems`, () => gen.assign((0, codegen_1._)`${it.evaluated}.items`, (0, codegen_1._)`undefined`));
     }
-    function funcSourceUrl(schema, opts) {
-      const schId = typeof schema == "object" && schema[opts.schemaId];
+    function funcSourceUrl(schema2, opts) {
+      const schId = typeof schema2 == "object" && schema2[opts.schemaId];
       return schId && (opts.code.source || opts.code.process) ? (0, codegen_1._)`/*# sourceURL=${schId} */` : codegen_1.nil;
     }
     function subschemaCode(it, valid) {
@@ -2426,10 +2426,10 @@ var require_validate = __commonJS({
       }
       (0, boolSchema_1.boolOrEmptySchema)(it, valid);
     }
-    function schemaCxtHasRules({ schema, self }) {
-      if (typeof schema == "boolean")
-        return !schema;
-      for (const key in schema)
+    function schemaCxtHasRules({ schema: schema2, self }) {
+      if (typeof schema2 == "boolean")
+        return !schema2;
+      for (const key in schema2)
         if (self.RULES.all[key])
           return true;
       return false;
@@ -2438,8 +2438,8 @@ var require_validate = __commonJS({
       return typeof it.schema != "boolean";
     }
     function subSchemaObjCode(it, valid) {
-      const { schema, gen, opts } = it;
-      if (opts.$comment && schema.$comment)
+      const { schema: schema2, gen, opts } = it;
+      if (opts.$comment && schema2.$comment)
         commentKeyword(it);
       updateContext(it);
       checkAsyncSchema(it);
@@ -2459,14 +2459,14 @@ var require_validate = __commonJS({
       schemaKeywords(it, types, !checkedTypes, errsCount);
     }
     function checkRefsAndKeywords(it) {
-      const { schema, errSchemaPath, opts, self } = it;
-      if (schema.$ref && opts.ignoreKeywordsWithRef && (0, util_1.schemaHasRulesButRef)(schema, self.RULES)) {
+      const { schema: schema2, errSchemaPath, opts, self } = it;
+      if (schema2.$ref && opts.ignoreKeywordsWithRef && (0, util_1.schemaHasRulesButRef)(schema2, self.RULES)) {
         self.logger.warn(`$ref: keywords ignored in schema at path "${errSchemaPath}"`);
       }
     }
     function checkNoDefault(it) {
-      const { schema, opts } = it;
-      if (schema.default !== void 0 && opts.useDefaults && opts.strictSchema) {
+      const { schema: schema2, opts } = it;
+      if (schema2.default !== void 0 && opts.useDefaults && opts.strictSchema) {
         (0, util_1.checkStrictMode)(it, "default is ignored in the schema root");
       }
     }
@@ -2479,8 +2479,8 @@ var require_validate = __commonJS({
       if (it.schema.$async && !it.schemaEnv.$async)
         throw new Error("async schema in sync schema");
     }
-    function commentKeyword({ gen, schemaEnv, schema, errSchemaPath, opts }) {
-      const msg = schema.$comment;
+    function commentKeyword({ gen, schemaEnv, schema: schema2, errSchemaPath, opts }) {
+      const msg = schema2.$comment;
       if (opts.$comment === true) {
         gen.code((0, codegen_1._)`${names_1.default.self}.logger.log(${msg})`);
       } else if (typeof opts.$comment == "function") {
@@ -2507,9 +2507,9 @@ var require_validate = __commonJS({
         gen.assign((0, codegen_1._)`${evaluated}.items`, items);
     }
     function schemaKeywords(it, types, typeErrors, errsCount) {
-      const { gen, schema, data, allErrors, opts, self } = it;
+      const { gen, schema: schema2, data, allErrors, opts, self } = it;
       const { RULES } = self;
-      if (schema.$ref && (opts.ignoreKeywordsWithRef || !(0, util_1.schemaHasRulesButRef)(schema, RULES))) {
+      if (schema2.$ref && (opts.ignoreKeywordsWithRef || !(0, util_1.schemaHasRulesButRef)(schema2, RULES))) {
         gen.block(() => keywordCode(it, "$ref", RULES.all.$ref.definition));
         return;
       }
@@ -2521,7 +2521,7 @@ var require_validate = __commonJS({
         groupKeywords(RULES.post);
       });
       function groupKeywords(group) {
-        if (!(0, applicability_1.shouldUseGroup)(schema, group))
+        if (!(0, applicability_1.shouldUseGroup)(schema2, group))
           return;
         if (group.type) {
           gen.if((0, dataType_2.checkDataType)(group.type, data, opts.strictNumbers));
@@ -2539,12 +2539,12 @@ var require_validate = __commonJS({
       }
     }
     function iterateKeywords(it, group) {
-      const { gen, schema, opts: { useDefaults } } = it;
+      const { gen, schema: schema2, opts: { useDefaults } } = it;
       if (useDefaults)
         (0, defaults_1.assignDefaults)(it, group.type);
       gen.block(() => {
         for (const rule of group.rules) {
-          if ((0, applicability_1.shouldUseRule)(schema, rule)) {
+          if ((0, applicability_1.shouldUseRule)(schema2, rule)) {
             keywordCode(it, rule.keyword, rule.definition, group.type);
           }
         }
@@ -2889,17 +2889,17 @@ var require_compile = __commonJS({
         var _a;
         this.refs = {};
         this.dynamicAnchors = {};
-        let schema;
+        let schema2;
         if (typeof env.schema == "object")
-          schema = env.schema;
+          schema2 = env.schema;
         this.schema = env.schema;
         this.schemaId = env.schemaId;
         this.root = env.root || this;
-        this.baseId = (_a = env.baseId) !== null && _a !== void 0 ? _a : (0, resolve_1.normalizeId)(schema === null || schema === void 0 ? void 0 : schema[env.schemaId || "$id"]);
+        this.baseId = (_a = env.baseId) !== null && _a !== void 0 ? _a : (0, resolve_1.normalizeId)(schema2 === null || schema2 === void 0 ? void 0 : schema2[env.schemaId || "$id"]);
         this.schemaPath = env.schemaPath;
         this.localRefs = env.localRefs;
         this.meta = env.meta;
-        this.$async = schema === null || schema === void 0 ? void 0 : schema.$async;
+        this.$async = schema2 === null || schema2 === void 0 ? void 0 : schema2.$async;
         this.refs = {};
       }
     };
@@ -2996,12 +2996,12 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve25.call(this, root, ref);
+      let _sch = resolve28.call(this, root, ref);
       if (_sch === void 0) {
-        const schema = (_a = root.localRefs) === null || _a === void 0 ? void 0 : _a[ref];
+        const schema2 = (_a = root.localRefs) === null || _a === void 0 ? void 0 : _a[ref];
         const { schemaId } = this.opts;
-        if (schema)
-          _sch = new SchemaEnv({ schema, schemaId, root, baseId });
+        if (schema2)
+          _sch = new SchemaEnv({ schema: schema2, schemaId, root, baseId });
       }
       if (_sch === void 0)
         return;
@@ -3023,7 +3023,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve25(root, ref) {
+    function resolve28(root, ref) {
       let sch;
       while (typeof (sch = this.refs[ref]) == "string")
         ref = sch;
@@ -3049,12 +3049,12 @@ var require_compile = __commonJS({
       if (!schOrRef.validate)
         compileSchema.call(this, schOrRef);
       if (id === (0, resolve_1.normalizeId)(ref)) {
-        const { schema } = schOrRef;
+        const { schema: schema2 } = schOrRef;
         const { schemaId } = this.opts;
-        const schId = schema[schemaId];
+        const schId = schema2[schemaId];
         if (schId)
           baseId = (0, resolve_1.resolveUrl)(this.opts.uriResolver, baseId, schId);
-        return new SchemaEnv({ schema, schemaId, root, baseId });
+        return new SchemaEnv({ schema: schema2, schemaId, root, baseId });
       }
       return getJsonPointer.call(this, p, schOrRef);
     }
@@ -3066,29 +3066,29 @@ var require_compile = __commonJS({
       "dependencies",
       "definitions"
     ]);
-    function getJsonPointer(parsedRef, { baseId, schema, root }) {
+    function getJsonPointer(parsedRef, { baseId, schema: schema2, root }) {
       var _a;
       if (((_a = parsedRef.fragment) === null || _a === void 0 ? void 0 : _a[0]) !== "/")
         return;
       for (const part of parsedRef.fragment.slice(1).split("/")) {
-        if (typeof schema === "boolean")
+        if (typeof schema2 === "boolean")
           return;
-        const partSchema = schema[(0, util_1.unescapeFragment)(part)];
+        const partSchema = schema2[(0, util_1.unescapeFragment)(part)];
         if (partSchema === void 0)
           return;
-        schema = partSchema;
-        const schId = typeof schema === "object" && schema[this.opts.schemaId];
+        schema2 = partSchema;
+        const schId = typeof schema2 === "object" && schema2[this.opts.schemaId];
         if (!PREVENT_SCOPE_CHANGE.has(part) && schId) {
           baseId = (0, resolve_1.resolveUrl)(this.opts.uriResolver, baseId, schId);
         }
       }
       let env;
-      if (typeof schema != "boolean" && schema.$ref && !(0, util_1.schemaHasRulesButRef)(schema, this.RULES)) {
-        const $ref = (0, resolve_1.resolveUrl)(this.opts.uriResolver, baseId, schema.$ref);
+      if (typeof schema2 != "boolean" && schema2.$ref && !(0, util_1.schemaHasRulesButRef)(schema2, this.RULES)) {
+        const $ref = (0, resolve_1.resolveUrl)(this.opts.uriResolver, baseId, schema2.$ref);
         env = resolveSchema.call(this, root, $ref);
       }
       const { schemaId } = this.opts;
-      env = env || new SchemaEnv({ schema, schemaId, root, baseId });
+      env = env || new SchemaEnv({ schema: schema2, schemaId, root, baseId });
       if (env.schema !== env.root.schema)
         return env;
       return void 0;
@@ -3887,7 +3887,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve25(baseURI, relativeURI, options) {
+    function resolve28(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -4278,7 +4278,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize: normalize8,
-      resolve: resolve25,
+      resolve: resolve28,
       resolveComponent,
       equal,
       serialize,
@@ -4470,16 +4470,16 @@ var require_core = __commonJS({
           this.errors = v.errors;
         return valid;
       }
-      compile(schema, _meta) {
-        const sch = this._addSchema(schema, _meta);
+      compile(schema2, _meta) {
+        const sch = this._addSchema(schema2, _meta);
         return sch.validate || this._compileSchemaEnv(sch);
       }
-      compileAsync(schema, meta) {
+      compileAsync(schema2, meta) {
         if (typeof this.opts.loadSchema != "function") {
           throw new Error("options.loadSchema should be a function");
         }
         const { loadSchema } = this.opts;
-        return runCompileAsync.call(this, schema, meta);
+        return runCompileAsync.call(this, schema2, meta);
         async function runCompileAsync(_schema, _meta) {
           await loadMetaSchema.call(this, _schema.$schema);
           const sch = this._addSchema(_schema, _meta);
@@ -4525,37 +4525,37 @@ var require_core = __commonJS({
         }
       }
       // Adds schema to the instance
-      addSchema(schema, key, _meta, _validateSchema = this.opts.validateSchema) {
-        if (Array.isArray(schema)) {
-          for (const sch of schema)
+      addSchema(schema2, key, _meta, _validateSchema = this.opts.validateSchema) {
+        if (Array.isArray(schema2)) {
+          for (const sch of schema2)
             this.addSchema(sch, void 0, _meta, _validateSchema);
           return this;
         }
         let id;
-        if (typeof schema === "object") {
+        if (typeof schema2 === "object") {
           const { schemaId } = this.opts;
-          id = schema[schemaId];
+          id = schema2[schemaId];
           if (id !== void 0 && typeof id != "string") {
             throw new Error(`schema ${schemaId} must be string`);
           }
         }
         key = (0, resolve_1.normalizeId)(key || id);
         this._checkUnique(key);
-        this.schemas[key] = this._addSchema(schema, _meta, key, _validateSchema, true);
+        this.schemas[key] = this._addSchema(schema2, _meta, key, _validateSchema, true);
         return this;
       }
       // Add schema that will be used to validate other schemas
       // options in META_IGNORE_OPTIONS are alway set to false
-      addMetaSchema(schema, key, _validateSchema = this.opts.validateSchema) {
-        this.addSchema(schema, key, true, _validateSchema);
+      addMetaSchema(schema2, key, _validateSchema = this.opts.validateSchema) {
+        this.addSchema(schema2, key, true, _validateSchema);
         return this;
       }
       //  Validate schema against its meta-schema
-      validateSchema(schema, throwOrLogError) {
-        if (typeof schema == "boolean")
+      validateSchema(schema2, throwOrLogError) {
+        if (typeof schema2 == "boolean")
           return true;
         let $schema;
-        $schema = schema.$schema;
+        $schema = schema2.$schema;
         if ($schema !== void 0 && typeof $schema != "string") {
           throw new Error("$schema must be a string");
         }
@@ -4565,7 +4565,7 @@ var require_core = __commonJS({
           this.errors = null;
           return true;
         }
-        const valid = this.validate($schema, schema);
+        const valid = this.validate($schema, schema2);
         if (!valid && throwOrLogError) {
           const message = "schema is invalid: " + this.errorsText();
           if (this.opts.validateSchema === "log")
@@ -4708,9 +4708,9 @@ var require_core = __commonJS({
             if (typeof rule != "object")
               continue;
             const { $data } = rule.definition;
-            const schema = keywords[key];
-            if ($data && schema)
-              keywords[key] = schemaOrData(schema);
+            const schema2 = keywords[key];
+            if ($data && schema2)
+              keywords[key] = schemaOrData(schema2);
           }
         }
         return metaSchema;
@@ -4728,23 +4728,23 @@ var require_core = __commonJS({
           }
         }
       }
-      _addSchema(schema, meta, baseId, validateSchema = this.opts.validateSchema, addSchema = this.opts.addUsedSchema) {
+      _addSchema(schema2, meta, baseId, validateSchema = this.opts.validateSchema, addSchema = this.opts.addUsedSchema) {
         let id;
         const { schemaId } = this.opts;
-        if (typeof schema == "object") {
-          id = schema[schemaId];
+        if (typeof schema2 == "object") {
+          id = schema2[schemaId];
         } else {
           if (this.opts.jtd)
             throw new Error("schema must be object");
-          else if (typeof schema != "boolean")
+          else if (typeof schema2 != "boolean")
             throw new Error("schema must be object or boolean");
         }
-        let sch = this._cache.get(schema);
+        let sch = this._cache.get(schema2);
         if (sch !== void 0)
           return sch;
         baseId = (0, resolve_1.normalizeId)(id || baseId);
-        const localRefs = resolve_1.getSchemaRefs.call(this, schema, baseId);
-        sch = new compile_1.SchemaEnv({ schema, schemaId, meta, baseId, localRefs });
+        const localRefs = resolve_1.getSchemaRefs.call(this, schema2, baseId);
+        sch = new compile_1.SchemaEnv({ schema: schema2, schemaId, meta, baseId, localRefs });
         this._cache.set(sch.schema, sch);
         if (addSchema && !baseId.startsWith("#")) {
           if (baseId)
@@ -4752,7 +4752,7 @@ var require_core = __commonJS({
           this.refs[baseId] = sch;
         }
         if (validateSchema)
-          this.validateSchema(schema, true);
+          this.validateSchema(schema2, true);
         return sch;
       }
       _checkUnique(id) {
@@ -4906,8 +4906,8 @@ var require_core = __commonJS({
     var $dataRef = {
       $ref: "https://raw.githubusercontent.com/ajv-validator/ajv/master/lib/refs/data.json#"
     };
-    function schemaOrData(schema) {
-      return { anyOf: [schema, $dataRef] };
+    function schemaOrData(schema2) {
+      return { anyOf: [schema2, $dataRef] };
     }
   }
 });
@@ -5207,7 +5207,7 @@ var require_pattern = __commonJS({
       $data: true,
       error: error2,
       code(cxt) {
-        const { gen, data, $data, schema, schemaCode, it } = cxt;
+        const { gen, data, $data, schema: schema2, schemaCode, it } = cxt;
         const u = it.opts.unicodeRegExp ? "u" : "";
         if ($data) {
           const { regExp } = it.opts.code;
@@ -5216,7 +5216,7 @@ var require_pattern = __commonJS({
           gen.try(() => gen.assign(valid, (0, codegen_1._)`${regExpCode}(${schemaCode}, ${u}).test(${data})`), () => gen.assign(valid, false));
           cxt.fail$data((0, codegen_1._)`!${valid}`);
         } else {
-          const regExp = (0, code_1.usePattern)(cxt, schema);
+          const regExp = (0, code_1.usePattern)(cxt, schema2);
           cxt.fail$data((0, codegen_1._)`!${regExp}.test(${data})`);
         }
       }
@@ -5273,11 +5273,11 @@ var require_required = __commonJS({
       $data: true,
       error: error2,
       code(cxt) {
-        const { gen, schema, schemaCode, data, $data, it } = cxt;
+        const { gen, schema: schema2, schemaCode, data, $data, it } = cxt;
         const { opts } = it;
-        if (!$data && schema.length === 0)
+        if (!$data && schema2.length === 0)
           return;
-        const useLoop = schema.length >= opts.loopRequired;
+        const useLoop = schema2.length >= opts.loopRequired;
         if (it.allErrors)
           allErrorsMode();
         else
@@ -5285,7 +5285,7 @@ var require_required = __commonJS({
         if (opts.strictRequired) {
           const props = cxt.parentSchema.properties;
           const { definedProperties } = cxt.it;
-          for (const requiredKey of schema) {
+          for (const requiredKey of schema2) {
             if ((props === null || props === void 0 ? void 0 : props[requiredKey]) === void 0 && !definedProperties.has(requiredKey)) {
               const schemaPath = it.schemaEnv.baseId + it.errSchemaPath;
               const msg = `required property "${requiredKey}" is not defined at "${schemaPath}" (strictRequired)`;
@@ -5297,7 +5297,7 @@ var require_required = __commonJS({
           if (useLoop || $data) {
             cxt.block$data(codegen_1.nil, loopAllRequired);
           } else {
-            for (const prop of schema) {
+            for (const prop of schema2) {
               (0, code_1.checkReportMissingProp)(cxt, prop);
             }
           }
@@ -5309,7 +5309,7 @@ var require_required = __commonJS({
             cxt.block$data(valid, () => loopUntilMissing(missing, valid));
             cxt.ok(valid);
           } else {
-            gen.if((0, code_1.checkMissingProp)(cxt, schema, missing));
+            gen.if((0, code_1.checkMissingProp)(cxt, schema2, missing));
             (0, code_1.reportMissingProp)(cxt, missing);
             gen.else();
           }
@@ -5396,8 +5396,8 @@ var require_uniqueItems = __commonJS({
       $data: true,
       error: error2,
       code(cxt) {
-        const { gen, data, $data, schema, parentSchema, schemaCode, it } = cxt;
-        if (!$data && !schema)
+        const { gen, data, $data, schema: schema2, parentSchema, schemaCode, it } = cxt;
+        if (!$data && !schema2)
           return;
         const valid = gen.let("valid");
         const itemTypes = parentSchema.items ? (0, dataType_1.getSchemaTypes)(parentSchema.items) : [];
@@ -5460,11 +5460,11 @@ var require_const = __commonJS({
       $data: true,
       error: error2,
       code(cxt) {
-        const { gen, data, $data, schemaCode, schema } = cxt;
-        if ($data || schema && typeof schema == "object") {
+        const { gen, data, $data, schemaCode, schema: schema2 } = cxt;
+        if ($data || schema2 && typeof schema2 == "object") {
           cxt.fail$data((0, codegen_1._)`!${(0, util_1.useFunc)(gen, equal_1.default)}(${data}, ${schemaCode})`);
         } else {
-          cxt.fail((0, codegen_1._)`${schema} !== ${data}`);
+          cxt.fail((0, codegen_1._)`${schema2} !== ${data}`);
         }
       }
     };
@@ -5490,10 +5490,10 @@ var require_enum = __commonJS({
       $data: true,
       error: error2,
       code(cxt) {
-        const { gen, data, $data, schema, schemaCode, it } = cxt;
-        if (!$data && schema.length === 0)
+        const { gen, data, $data, schema: schema2, schemaCode, it } = cxt;
+        if (!$data && schema2.length === 0)
           throw new Error("enum must have non-empty array");
-        const useLoop = schema.length >= it.opts.loopEnum;
+        const useLoop = schema2.length >= it.opts.loopEnum;
         let eql;
         const getEql = () => eql !== null && eql !== void 0 ? eql : eql = (0, util_1.useFunc)(gen, equal_1.default);
         let valid;
@@ -5501,10 +5501,10 @@ var require_enum = __commonJS({
           valid = gen.let("valid");
           cxt.block$data(valid, loopEnum);
         } else {
-          if (!Array.isArray(schema))
+          if (!Array.isArray(schema2))
             throw new Error("ajv implementation error");
           const vSchema = gen.const("vSchema", schemaCode);
-          valid = (0, codegen_1.or)(...schema.map((_x, i) => equalCode(vSchema, i)));
+          valid = (0, codegen_1.or)(...schema2.map((_x, i) => equalCode(vSchema, i)));
         }
         cxt.pass(valid);
         function loopEnum() {
@@ -5512,7 +5512,7 @@ var require_enum = __commonJS({
           gen.forOf("v", schemaCode, (v) => gen.if((0, codegen_1._)`${getEql()}(${data}, ${v})`, () => gen.assign(valid, true).break()));
         }
         function equalCode(vSchema, i) {
-          const sch = schema[i];
+          const sch = schema2[i];
           return typeof sch === "object" && sch !== null ? (0, codegen_1._)`${getEql()}(${data}, ${vSchema}[${i}])` : (0, codegen_1._)`${data} === ${sch}`;
         }
       }
@@ -5588,13 +5588,13 @@ var require_additionalItems = __commonJS({
       }
     };
     function validateAdditionalItems(cxt, items) {
-      const { gen, schema, data, keyword, it } = cxt;
+      const { gen, schema: schema2, data, keyword, it } = cxt;
       it.items = true;
       const len = gen.const("len", (0, codegen_1._)`${data}.length`);
-      if (schema === false) {
+      if (schema2 === false) {
         cxt.setParams({ len: items.length });
         cxt.pass((0, codegen_1._)`${len} <= ${items.length}`);
-      } else if (typeof schema == "object" && !(0, util_1.alwaysValidSchema)(it, schema)) {
+      } else if (typeof schema2 == "object" && !(0, util_1.alwaysValidSchema)(it, schema2)) {
         const valid = gen.var("valid", (0, codegen_1._)`${len} <= ${items.length}`);
         gen.if((0, codegen_1.not)(valid), () => validateItems(valid));
         cxt.ok(valid);
@@ -5627,11 +5627,11 @@ var require_items = __commonJS({
       schemaType: ["object", "array", "boolean"],
       before: "uniqueItems",
       code(cxt) {
-        const { schema, it } = cxt;
-        if (Array.isArray(schema))
-          return validateTuple(cxt, "additionalItems", schema);
+        const { schema: schema2, it } = cxt;
+        if (Array.isArray(schema2))
+          return validateTuple(cxt, "additionalItems", schema2);
         it.items = true;
-        if ((0, util_1.alwaysValidSchema)(it, schema))
+        if ((0, util_1.alwaysValidSchema)(it, schema2))
           return;
         cxt.ok((0, code_1.validateArray)(cxt));
       }
@@ -5706,10 +5706,10 @@ var require_items2020 = __commonJS({
       before: "uniqueItems",
       error: error2,
       code(cxt) {
-        const { schema, parentSchema, it } = cxt;
+        const { schema: schema2, parentSchema, it } = cxt;
         const { prefixItems } = parentSchema;
         it.items = true;
-        if ((0, util_1.alwaysValidSchema)(it, schema))
+        if ((0, util_1.alwaysValidSchema)(it, schema2))
           return;
         if (prefixItems)
           (0, additionalItems_1.validateAdditionalItems)(cxt, prefixItems);
@@ -5740,7 +5740,7 @@ var require_contains = __commonJS({
       trackErrors: true,
       error: error2,
       code(cxt) {
-        const { gen, schema, parentSchema, data, it } = cxt;
+        const { gen, schema: schema2, parentSchema, data, it } = cxt;
         let min;
         let max;
         const { minContains, maxContains } = parentSchema;
@@ -5761,7 +5761,7 @@ var require_contains = __commonJS({
           cxt.fail();
           return;
         }
-        if ((0, util_1.alwaysValidSchema)(it, schema)) {
+        if ((0, util_1.alwaysValidSchema)(it, schema2)) {
           let cond = (0, codegen_1._)`${len} >= ${min}`;
           if (max !== void 0)
             cond = (0, codegen_1._)`${cond} && ${len} <= ${max}`;
@@ -5846,14 +5846,14 @@ var require_dependencies = __commonJS({
         validateSchemaDeps(cxt, schDeps);
       }
     };
-    function splitDependencies({ schema }) {
+    function splitDependencies({ schema: schema2 }) {
       const propertyDeps = {};
       const schemaDeps = {};
-      for (const key in schema) {
+      for (const key in schema2) {
         if (key === "__proto__")
           continue;
-        const deps = Array.isArray(schema[key]) ? propertyDeps : schemaDeps;
-        deps[key] = schema[key];
+        const deps = Array.isArray(schema2[key]) ? propertyDeps : schemaDeps;
+        deps[key] = schema2[key];
       }
       return [propertyDeps, schemaDeps];
     }
@@ -5926,8 +5926,8 @@ var require_propertyNames = __commonJS({
       schemaType: ["object", "boolean"],
       error: error2,
       code(cxt) {
-        const { gen, schema, data, it } = cxt;
-        if ((0, util_1.alwaysValidSchema)(it, schema))
+        const { gen, schema: schema2, data, it } = cxt;
+        if ((0, util_1.alwaysValidSchema)(it, schema2))
           return;
         const valid = gen.name("valid");
         gen.forIn("key", data, (key) => {
@@ -5973,12 +5973,12 @@ var require_additionalProperties = __commonJS({
       trackErrors: true,
       error: error2,
       code(cxt) {
-        const { gen, schema, parentSchema, data, errsCount, it } = cxt;
+        const { gen, schema: schema2, parentSchema, data, errsCount, it } = cxt;
         if (!errsCount)
           throw new Error("ajv implementation error");
         const { allErrors, opts } = it;
         it.props = true;
-        if (opts.removeAdditional !== "all" && (0, util_1.alwaysValidSchema)(it, schema))
+        if (opts.removeAdditional !== "all" && (0, util_1.alwaysValidSchema)(it, schema2))
           return;
         const props = (0, code_1.allSchemaProperties)(parentSchema.properties);
         const patProps = (0, code_1.allSchemaProperties)(parentSchema.patternProperties);
@@ -6011,18 +6011,18 @@ var require_additionalProperties = __commonJS({
           gen.code((0, codegen_1._)`delete ${data}[${key}]`);
         }
         function additionalPropertyCode(key) {
-          if (opts.removeAdditional === "all" || opts.removeAdditional && schema === false) {
+          if (opts.removeAdditional === "all" || opts.removeAdditional && schema2 === false) {
             deleteAdditional(key);
             return;
           }
-          if (schema === false) {
+          if (schema2 === false) {
             cxt.setParams({ additionalProperty: key });
             cxt.error();
             if (!allErrors)
               gen.break();
             return;
           }
-          if (typeof schema == "object" && !(0, util_1.alwaysValidSchema)(it, schema)) {
+          if (typeof schema2 == "object" && !(0, util_1.alwaysValidSchema)(it, schema2)) {
             const valid = gen.name("valid");
             if (opts.removeAdditional === "failing") {
               applyAdditionalSchema(key, valid, false);
@@ -6072,18 +6072,18 @@ var require_properties = __commonJS({
       type: "object",
       schemaType: "object",
       code(cxt) {
-        const { gen, schema, parentSchema, data, it } = cxt;
+        const { gen, schema: schema2, parentSchema, data, it } = cxt;
         if (it.opts.removeAdditional === "all" && parentSchema.additionalProperties === void 0) {
           additionalProperties_1.default.code(new validate_1.KeywordCxt(it, additionalProperties_1.default, "additionalProperties"));
         }
-        const allProps = (0, code_1.allSchemaProperties)(schema);
+        const allProps = (0, code_1.allSchemaProperties)(schema2);
         for (const prop of allProps) {
           it.definedProperties.add(prop);
         }
         if (it.opts.unevaluated && allProps.length && it.props !== true) {
           it.props = util_1.mergeEvaluated.props(gen, (0, util_1.toHash)(allProps), it.props);
         }
-        const properties = allProps.filter((p) => !(0, util_1.alwaysValidSchema)(it, schema[p]));
+        const properties = allProps.filter((p) => !(0, util_1.alwaysValidSchema)(it, schema2[p]));
         if (properties.length === 0)
           return;
         const valid = gen.name("valid");
@@ -6101,7 +6101,7 @@ var require_properties = __commonJS({
           cxt.ok(valid);
         }
         function hasDefault(prop) {
-          return it.opts.useDefaults && !it.compositeRule && schema[prop].default !== void 0;
+          return it.opts.useDefaults && !it.compositeRule && schema2[prop].default !== void 0;
         }
         function applyPropertySchema(prop) {
           cxt.subschema({
@@ -6130,10 +6130,10 @@ var require_patternProperties = __commonJS({
       type: "object",
       schemaType: "object",
       code(cxt) {
-        const { gen, schema, data, parentSchema, it } = cxt;
+        const { gen, schema: schema2, data, parentSchema, it } = cxt;
         const { opts } = it;
-        const patterns = (0, code_1.allSchemaProperties)(schema);
-        const alwaysValidPatterns = patterns.filter((p) => (0, util_1.alwaysValidSchema)(it, schema[p]));
+        const patterns = (0, code_1.allSchemaProperties)(schema2);
+        const alwaysValidPatterns = patterns.filter((p) => (0, util_1.alwaysValidSchema)(it, schema2[p]));
         if (patterns.length === 0 || alwaysValidPatterns.length === patterns.length && (!it.opts.unevaluated || it.props === true)) {
           return;
         }
@@ -6201,8 +6201,8 @@ var require_not = __commonJS({
       schemaType: ["object", "boolean"],
       trackErrors: true,
       code(cxt) {
-        const { gen, schema, it } = cxt;
-        if ((0, util_1.alwaysValidSchema)(it, schema)) {
+        const { gen, schema: schema2, it } = cxt;
+        if ((0, util_1.alwaysValidSchema)(it, schema2)) {
           cxt.fail();
           return;
         }
@@ -6255,12 +6255,12 @@ var require_oneOf = __commonJS({
       trackErrors: true,
       error: error2,
       code(cxt) {
-        const { gen, schema, parentSchema, it } = cxt;
-        if (!Array.isArray(schema))
+        const { gen, schema: schema2, parentSchema, it } = cxt;
+        if (!Array.isArray(schema2))
           throw new Error("ajv implementation error");
         if (it.opts.discriminator && parentSchema.discriminator)
           return;
-        const schArr = schema;
+        const schArr = schema2;
         const valid = gen.let("valid", false);
         const passing = gen.let("passing", null);
         const schValid = gen.name("_valid");
@@ -6306,11 +6306,11 @@ var require_allOf = __commonJS({
       keyword: "allOf",
       schemaType: "array",
       code(cxt) {
-        const { gen, schema, it } = cxt;
-        if (!Array.isArray(schema))
+        const { gen, schema: schema2, it } = cxt;
+        if (!Array.isArray(schema2))
           throw new Error("ajv implementation error");
         const valid = gen.name("valid");
-        schema.forEach((sch, i) => {
+        schema2.forEach((sch, i) => {
           if ((0, util_1.alwaysValidSchema)(it, sch))
             return;
           const schCxt = cxt.subschema({ keyword: "allOf", schemaProp: i }, valid);
@@ -6385,8 +6385,8 @@ var require_if = __commonJS({
       }
     };
     function hasSchema(it, keyword) {
-      const schema = it.schema[keyword];
-      return schema !== void 0 && !(0, util_1.alwaysValidSchema)(it, schema);
+      const schema2 = it.schema[keyword];
+      return schema2 !== void 0 && !(0, util_1.alwaysValidSchema)(it, schema2);
     }
     exports2.default = def;
   }
@@ -6475,7 +6475,7 @@ var require_format = __commonJS({
       $data: true,
       error: error2,
       code(cxt, ruleType) {
-        const { gen, data, $data, schema, schemaCode, it } = cxt;
+        const { gen, data, $data, schema: schema2, schemaCode, it } = cxt;
         const { opts, errSchemaPath, schemaEnv, self } = it;
         if (!opts.validateFormats)
           return;
@@ -6505,7 +6505,7 @@ var require_format = __commonJS({
           }
         }
         function validateFormat() {
-          const formatDef = self.formats[schema];
+          const formatDef = self.formats[schema2];
           if (!formatDef) {
             unknownFormat();
             return;
@@ -6522,12 +6522,12 @@ var require_format = __commonJS({
             }
             throw new Error(unknownMsg());
             function unknownMsg() {
-              return `unknown format "${schema}" ignored in schema at path "${errSchemaPath}"`;
+              return `unknown format "${schema2}" ignored in schema at path "${errSchemaPath}"`;
             }
           }
           function getFormat(fmtDef) {
-            const code = fmtDef instanceof RegExp ? (0, codegen_1.regexpCode)(fmtDef) : opts.code.formats ? (0, codegen_1._)`${opts.code.formats}${(0, codegen_1.getProperty)(schema)}` : void 0;
-            const fmt = gen.scopeValue("formats", { key: schema, ref: fmtDef, code });
+            const code = fmtDef instanceof RegExp ? (0, codegen_1.regexpCode)(fmtDef) : opts.code.formats ? (0, codegen_1._)`${opts.code.formats}${(0, codegen_1.getProperty)(schema2)}` : void 0;
+            const fmt = gen.scopeValue("formats", { key: schema2, ref: fmtDef, code });
             if (typeof fmtDef == "object" && !(fmtDef instanceof RegExp)) {
               return [fmtDef.type || "string", fmtDef.validate, (0, codegen_1._)`${fmt}.validate`];
             }
@@ -6638,15 +6638,15 @@ var require_discriminator = __commonJS({
       schemaType: "object",
       error: error2,
       code(cxt) {
-        const { gen, data, schema, parentSchema, it } = cxt;
+        const { gen, data, schema: schema2, parentSchema, it } = cxt;
         const { oneOf } = parentSchema;
         if (!it.opts.discriminator) {
           throw new Error("discriminator: requires discriminator option");
         }
-        const tagName = schema.propertyName;
+        const tagName = schema2.propertyName;
         if (typeof tagName != "string")
           throw new Error("discriminator: requires propertyName");
-        if (schema.mapping)
+        if (schema2.mapping)
           throw new Error("discriminator: mapping is not supported");
         if (!oneOf)
           throw new Error("discriminator: requires oneOf keyword");
@@ -9612,9 +9612,9 @@ var ZodArray = class _ZodArray extends ZodType {
     return this.min(1, message);
   }
 };
-ZodArray.create = (schema, params) => {
+ZodArray.create = (schema2, params) => {
   return new ZodArray({
-    type: schema,
+    type: schema2,
     minLength: null,
     maxLength: null,
     exactLength: null,
@@ -9622,30 +9622,30 @@ ZodArray.create = (schema, params) => {
     ...processCreateParams(params)
   });
 };
-function deepPartialify(schema) {
-  if (schema instanceof ZodObject) {
+function deepPartialify(schema2) {
+  if (schema2 instanceof ZodObject) {
     const newShape = {};
-    for (const key in schema.shape) {
-      const fieldSchema = schema.shape[key];
+    for (const key in schema2.shape) {
+      const fieldSchema = schema2.shape[key];
       newShape[key] = ZodOptional.create(deepPartialify(fieldSchema));
     }
     return new ZodObject({
-      ...schema._def,
+      ...schema2._def,
       shape: () => newShape
     });
-  } else if (schema instanceof ZodArray) {
+  } else if (schema2 instanceof ZodArray) {
     return new ZodArray({
-      ...schema._def,
-      type: deepPartialify(schema.element)
+      ...schema2._def,
+      type: deepPartialify(schema2.element)
     });
-  } else if (schema instanceof ZodOptional) {
-    return ZodOptional.create(deepPartialify(schema.unwrap()));
-  } else if (schema instanceof ZodNullable) {
-    return ZodNullable.create(deepPartialify(schema.unwrap()));
-  } else if (schema instanceof ZodTuple) {
-    return ZodTuple.create(schema.items.map((item) => deepPartialify(item)));
+  } else if (schema2 instanceof ZodOptional) {
+    return ZodOptional.create(deepPartialify(schema2.unwrap()));
+  } else if (schema2 instanceof ZodNullable) {
+    return ZodNullable.create(deepPartialify(schema2.unwrap()));
+  } else if (schema2 instanceof ZodTuple) {
+    return ZodTuple.create(schema2.items.map((item) => deepPartialify(item)));
   } else {
-    return schema;
+    return schema2;
   }
 }
 var ZodObject = class _ZodObject extends ZodType {
@@ -9861,8 +9861,8 @@ var ZodObject = class _ZodObject extends ZodType {
   //   }) as any;
   //   return merged;
   // }
-  setKey(key, schema) {
-    return this.augment({ [key]: schema });
+  setKey(key, schema2) {
+    return this.augment({ [key]: schema2 });
   }
   // merge<Incoming extends AnyZodObject>(
   //   merging: Incoming
@@ -10308,10 +10308,10 @@ var ZodTuple = class _ZodTuple extends ZodType {
       status.dirty();
     }
     const items = [...ctx.data].map((item, itemIndex) => {
-      const schema = this._def.items[itemIndex] || this._def.rest;
-      if (!schema)
+      const schema2 = this._def.items[itemIndex] || this._def.rest;
+      if (!schema2)
         return null;
-      return schema._parse(new ParseInputLazyPath(ctx, item, ctx.path, itemIndex));
+      return schema2._parse(new ParseInputLazyPath(ctx, item, ctx.path, itemIndex));
     }).filter((x) => !!x);
     if (ctx.common.async) {
       return Promise.all(items).then((results) => {
@@ -10825,9 +10825,9 @@ var ZodPromise = class extends ZodType {
     }));
   }
 };
-ZodPromise.create = (schema, params) => {
+ZodPromise.create = (schema2, params) => {
   return new ZodPromise({
-    type: schema,
+    type: schema2,
     typeName: ZodFirstPartyTypeKind.ZodPromise,
     ...processCreateParams(params)
   });
@@ -10955,17 +10955,17 @@ var ZodEffects = class extends ZodType {
     util.assertNever(effect);
   }
 };
-ZodEffects.create = (schema, effect, params) => {
+ZodEffects.create = (schema2, effect, params) => {
   return new ZodEffects({
-    schema,
+    schema: schema2,
     typeName: ZodFirstPartyTypeKind.ZodEffects,
     effect,
     ...processCreateParams(params)
   });
 };
-ZodEffects.createWithPreprocess = (preprocess2, schema, params) => {
+ZodEffects.createWithPreprocess = (preprocess2, schema2, params) => {
   return new ZodEffects({
-    schema,
+    schema: schema2,
     effect: { type: "preprocess", transform: preprocess2 },
     typeName: ZodFirstPartyTypeKind.ZodEffects,
     ...processCreateParams(params)
@@ -11710,9 +11710,9 @@ var BIGINT_FORMAT_RANGES = {
   int64: [/* @__PURE__ */ BigInt("-9223372036854775808"), /* @__PURE__ */ BigInt("9223372036854775807")],
   uint64: [/* @__PURE__ */ BigInt(0), /* @__PURE__ */ BigInt("18446744073709551615")]
 };
-function pick(schema, mask) {
+function pick(schema2, mask) {
   const newShape = {};
-  const currDef = schema._zod.def;
+  const currDef = schema2._zod.def;
   for (const key in mask) {
     if (!(key in currDef.shape)) {
       throw new Error(`Unrecognized key: "${key}"`);
@@ -11721,15 +11721,15 @@ function pick(schema, mask) {
       continue;
     newShape[key] = currDef.shape[key];
   }
-  return clone(schema, {
-    ...schema._zod.def,
+  return clone(schema2, {
+    ...schema2._zod.def,
     shape: newShape,
     checks: []
   });
 }
-function omit(schema, mask) {
-  const newShape = { ...schema._zod.def.shape };
-  const currDef = schema._zod.def;
+function omit(schema2, mask) {
+  const newShape = { ...schema2._zod.def.shape };
+  const currDef = schema2._zod.def;
   for (const key in mask) {
     if (!(key in currDef.shape)) {
       throw new Error(`Unrecognized key: "${key}"`);
@@ -11738,27 +11738,27 @@ function omit(schema, mask) {
       continue;
     delete newShape[key];
   }
-  return clone(schema, {
-    ...schema._zod.def,
+  return clone(schema2, {
+    ...schema2._zod.def,
     shape: newShape,
     checks: []
   });
 }
-function extend(schema, shape) {
+function extend(schema2, shape) {
   if (!isPlainObject(shape)) {
     throw new Error("Invalid input to extend: expected a plain object");
   }
   const def = {
-    ...schema._zod.def,
+    ...schema2._zod.def,
     get shape() {
-      const _shape = { ...schema._zod.def.shape, ...shape };
+      const _shape = { ...schema2._zod.def.shape, ...shape };
       assignProp(this, "shape", _shape);
       return _shape;
     },
     checks: []
     // delete existing checks
   };
-  return clone(schema, def);
+  return clone(schema2, def);
 }
 function merge(a, b) {
   return clone(a, {
@@ -11773,8 +11773,8 @@ function merge(a, b) {
     // delete existing checks
   });
 }
-function partial(Class2, schema, mask) {
-  const oldShape = schema._zod.def.shape;
+function partial(Class2, schema2, mask) {
+  const oldShape = schema2._zod.def.shape;
   const shape = { ...oldShape };
   if (mask) {
     for (const key in mask) {
@@ -11796,14 +11796,14 @@ function partial(Class2, schema, mask) {
       }) : oldShape[key];
     }
   }
-  return clone(schema, {
-    ...schema._zod.def,
+  return clone(schema2, {
+    ...schema2._zod.def,
     shape,
     checks: []
   });
 }
-function required(Class2, schema, mask) {
-  const oldShape = schema._zod.def.shape;
+function required(Class2, schema2, mask) {
+  const oldShape = schema2._zod.def.shape;
   const shape = { ...oldShape };
   if (mask) {
     for (const key in mask) {
@@ -11825,8 +11825,8 @@ function required(Class2, schema, mask) {
       });
     }
   }
-  return clone(schema, {
-    ...schema._zod.def,
+  return clone(schema2, {
+    ...schema2._zod.def,
     shape,
     // optional: [],
     checks: []
@@ -11977,9 +11977,9 @@ function formatError(error2, _mapper) {
 }
 
 // node_modules/zod/v4/core/parse.js
-var _parse = (_Err) => (schema, value, _ctx, _params) => {
+var _parse = (_Err) => (schema2, value, _ctx, _params) => {
   const ctx = _ctx ? Object.assign(_ctx, { async: false }) : { async: false };
-  const result = schema._zod.run({ value, issues: [] }, ctx);
+  const result = schema2._zod.run({ value, issues: [] }, ctx);
   if (result instanceof Promise) {
     throw new $ZodAsyncError();
   }
@@ -11990,9 +11990,9 @@ var _parse = (_Err) => (schema, value, _ctx, _params) => {
   }
   return result.value;
 };
-var _parseAsync = (_Err) => async (schema, value, _ctx, params) => {
+var _parseAsync = (_Err) => async (schema2, value, _ctx, params) => {
   const ctx = _ctx ? Object.assign(_ctx, { async: true }) : { async: true };
-  let result = schema._zod.run({ value, issues: [] }, ctx);
+  let result = schema2._zod.run({ value, issues: [] }, ctx);
   if (result instanceof Promise)
     result = await result;
   if (result.issues.length) {
@@ -12002,9 +12002,9 @@ var _parseAsync = (_Err) => async (schema, value, _ctx, params) => {
   }
   return result.value;
 };
-var _safeParse = (_Err) => (schema, value, _ctx) => {
+var _safeParse = (_Err) => (schema2, value, _ctx) => {
   const ctx = _ctx ? { ..._ctx, async: false } : { async: false };
-  const result = schema._zod.run({ value, issues: [] }, ctx);
+  const result = schema2._zod.run({ value, issues: [] }, ctx);
   if (result instanceof Promise) {
     throw new $ZodAsyncError();
   }
@@ -12014,9 +12014,9 @@ var _safeParse = (_Err) => (schema, value, _ctx) => {
   } : { success: true, data: result.value };
 };
 var safeParse = /* @__PURE__ */ _safeParse($ZodRealError);
-var _safeParseAsync = (_Err) => async (schema, value, _ctx) => {
+var _safeParseAsync = (_Err) => async (schema2, value, _ctx) => {
   const ctx = _ctx ? Object.assign(_ctx, { async: true }) : { async: true };
-  let result = schema._zod.run({ value, issues: [] }, ctx);
+  let result = schema2._zod.run({ value, issues: [] }, ctx);
   if (result instanceof Promise)
     result = await result;
   return result.issues.length ? {
@@ -13874,14 +13874,14 @@ var $ZodRegistry = class {
     this._map = /* @__PURE__ */ new Map();
     this._idmap = /* @__PURE__ */ new Map();
   }
-  add(schema, ..._meta) {
+  add(schema2, ..._meta) {
     const meta = _meta[0];
-    this._map.set(schema, meta);
+    this._map.set(schema2, meta);
     if (meta && typeof meta === "object" && "id" in meta) {
       if (this._idmap.has(meta.id)) {
         throw new Error(`ID ${meta.id} already exists in the registry`);
       }
-      this._idmap.set(meta.id, schema);
+      this._idmap.set(meta.id, schema2);
     }
     return this;
   }
@@ -13890,25 +13890,25 @@ var $ZodRegistry = class {
     this._idmap = /* @__PURE__ */ new Map();
     return this;
   }
-  remove(schema) {
-    const meta = this._map.get(schema);
+  remove(schema2) {
+    const meta = this._map.get(schema2);
     if (meta && typeof meta === "object" && "id" in meta) {
       this._idmap.delete(meta.id);
     }
-    this._map.delete(schema);
+    this._map.delete(schema2);
     return this;
   }
-  get(schema) {
-    const p = schema._zod.parent;
+  get(schema2) {
+    const p = schema2._zod.parent;
     if (p) {
       const pm = { ...this.get(p) ?? {} };
       delete pm.id;
-      return { ...pm, ...this._map.get(schema) };
+      return { ...pm, ...this._map.get(schema2) };
     }
-    return this._map.get(schema);
+    return this._map.get(schema2);
   }
-  has(schema) {
-    return this._map.has(schema);
+  has(schema2) {
+    return this._map.has(schema2);
   }
 };
 function registry() {
@@ -14337,47 +14337,47 @@ function _array(Class2, element, params) {
 function _custom(Class2, fn, _params) {
   const norm = normalizeParams(_params);
   norm.abort ?? (norm.abort = true);
-  const schema = new Class2({
+  const schema2 = new Class2({
     type: "custom",
     check: "custom",
     fn,
     ...norm
   });
-  return schema;
+  return schema2;
 }
 function _refine(Class2, fn, _params) {
-  const schema = new Class2({
+  const schema2 = new Class2({
     type: "custom",
     check: "custom",
     fn,
     ...normalizeParams(_params)
   });
-  return schema;
+  return schema2;
 }
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/server/zod-compat.js
 function isZ4Schema(s) {
-  const schema = s;
-  return !!schema._zod;
+  const schema2 = s;
+  return !!schema2._zod;
 }
-function safeParse2(schema, data) {
-  if (isZ4Schema(schema)) {
-    const result2 = safeParse(schema, data);
+function safeParse2(schema2, data) {
+  if (isZ4Schema(schema2)) {
+    const result2 = safeParse(schema2, data);
     return result2;
   }
-  const v3Schema = schema;
+  const v3Schema = schema2;
   const result = v3Schema.safeParse(data);
   return result;
 }
-function getObjectShape(schema) {
-  if (!schema)
+function getObjectShape(schema2) {
+  if (!schema2)
     return void 0;
   let rawShape;
-  if (isZ4Schema(schema)) {
-    const v4Schema = schema;
+  if (isZ4Schema(schema2)) {
+    const v4Schema = schema2;
     rawShape = v4Schema._zod?.def?.shape;
   } else {
-    const v3Schema = schema;
+    const v3Schema = schema2;
     rawShape = v3Schema.shape;
   }
   if (!rawShape)
@@ -14391,9 +14391,9 @@ function getObjectShape(schema) {
   }
   return rawShape;
 }
-function getLiteralValue(schema) {
-  if (isZ4Schema(schema)) {
-    const v4Schema = schema;
+function getLiteralValue(schema2) {
+  if (isZ4Schema(schema2)) {
+    const v4Schema = schema2;
     const def2 = v4Schema._zod?.def;
     if (def2) {
       if (def2.value !== void 0)
@@ -14403,7 +14403,7 @@ function getLiteralValue(schema) {
       }
     }
   }
-  const v3Schema = schema;
+  const v3Schema = schema2;
   const def = v3Schema._def;
   if (def) {
     if (def.value !== void 0)
@@ -14412,7 +14412,7 @@ function getLiteralValue(schema) {
       return def.values[0];
     }
   }
-  const directValue = schema.value;
+  const directValue = schema2.value;
   if (directValue !== void 0)
     return directValue;
   return void 0;
@@ -15106,8 +15106,8 @@ function superRefine(fn) {
   });
   return ch;
 }
-function preprocess(fn, schema) {
-  return pipe(transform(fn), schema);
+function preprocess(fn, schema2) {
+  return pipe(transform(fn), schema2);
 }
 
 // node_modules/zod/v4/classic/external.js
@@ -16641,8 +16641,8 @@ function isTerminal(status) {
 var ALPHA_NUMERIC = new Set("ABCDEFGHIJKLMNOPQRSTUVXYZabcdefghijklmnopqrstuvxyz0123456789");
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/server/zod-json-schema-compat.js
-function getMethodLiteral(schema) {
-  const shape = getObjectShape(schema);
+function getMethodLiteral(schema2) {
+  const shape = getObjectShape(schema2);
   const methodSchema = shape?.method;
   if (!methodSchema) {
     throw new Error("Schema is missing a method literal");
@@ -16653,8 +16653,8 @@ function getMethodLiteral(schema) {
   }
   return value;
 }
-function parseWithCompat(schema, data) {
-  const result = safeParse2(schema, data);
+function parseWithCompat(schema2, data) {
+  const result = safeParse2(schema2, data);
   if (!result.success) {
     throw result.error;
   }
@@ -17183,7 +17183,7 @@ var Protocol = class {
           return;
         }
         const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-        await new Promise((resolve25) => setTimeout(resolve25, pollInterval));
+        await new Promise((resolve28) => setTimeout(resolve28, pollInterval));
         options?.signal?.throwIfAborted();
       }
     } catch (error2) {
@@ -17200,7 +17200,7 @@ var Protocol = class {
    */
   request(request, resultSchema, options) {
     const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-    return new Promise((resolve25, reject) => {
+    return new Promise((resolve28, reject) => {
       const earlyReject = (error2) => {
         reject(error2);
       };
@@ -17278,7 +17278,7 @@ var Protocol = class {
           if (!parseResult.success) {
             reject(parseResult.error);
           } else {
-            resolve25(parseResult.data);
+            resolve28(parseResult.data);
           }
         } catch (error2) {
           reject(error2);
@@ -17540,12 +17540,12 @@ var Protocol = class {
       }
     } catch {
     }
-    return new Promise((resolve25, reject) => {
+    return new Promise((resolve28, reject) => {
       if (signal.aborted) {
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
         return;
       }
-      const timeoutId = setTimeout(resolve25, interval);
+      const timeoutId = setTimeout(resolve28, interval);
       signal.addEventListener("abort", () => {
         clearTimeout(timeoutId);
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -17685,8 +17685,8 @@ var AjvJsonSchemaValidator = class {
    * @param schema - Standard JSON Schema object
    * @returns A validator function that validates input data
    */
-  getValidator(schema) {
-    const ajvValidator = "$id" in schema && typeof schema.$id === "string" ? this._ajv.getSchema(schema.$id) ?? this._ajv.compile(schema) : this._ajv.compile(schema);
+  getValidator(schema2) {
+    const ajvValidator = "$id" in schema2 && typeof schema2.$id === "string" ? this._ajv.getSchema(schema2.$id) ?? this._ajv.compile(schema2) : this._ajv.compile(schema2);
     return (input) => {
       const valid = ajvValidator(input);
       if (valid) {
@@ -18421,12 +18421,12 @@ var StdioServerTransport = class {
     this.onclose?.();
   }
   send(message) {
-    return new Promise((resolve25) => {
+    return new Promise((resolve28) => {
       const json = serializeMessage(message);
       if (this._stdout.write(json)) {
-        resolve25();
+        resolve28();
       } else {
-        this._stdout.once("drain", resolve25);
+        this._stdout.once("drain", resolve28);
       }
     });
   }
@@ -18991,7 +18991,7 @@ async function renameWithRetry(tempPath, filePath, maxAttempts = 10, delayMs = 3
       }
       lastError = error2;
       if (attempt < maxAttempts - 1) {
-        await new Promise((resolve25) => setTimeout(resolve25, delayMs));
+        await new Promise((resolve28) => setTimeout(resolve28, delayMs));
       }
     }
   }
@@ -20125,7 +20125,7 @@ async function removeFileIfExists(filePath) {
   }
 }
 function sleep(ms) {
-  return new Promise((resolve25) => setTimeout(resolve25, ms));
+  return new Promise((resolve28) => setTimeout(resolve28, ms));
 }
 
 // src/tools/lsp-tools.ts
@@ -20807,7 +20807,7 @@ var LspClient = class _LspClient {
 Install with: ${this.serverConfig.installHint}`
       );
     }
-    return new Promise((resolve25, reject) => {
+    return new Promise((resolve28, reject) => {
       const command = this.devContainerContext ? "docker" : this.serverConfig.command;
       const args = this.devContainerContext ? ["exec", "-i", "-w", this.devContainerContext.containerWorkspaceRoot, this.devContainerContext.containerId, this.serverConfig.command, ...this.serverConfig.args] : this.serverConfig.args;
       this.process = (0, import_child_process6.spawn)(command, args, {
@@ -20856,7 +20856,7 @@ Install with: ${this.serverConfig.installHint}`
           return;
         }
         this.initialized = true;
-        resolve25();
+        resolve28();
       }).catch((error2) => {
         if (this.process === child && this.connectionGeneration === connectionGeneration) {
           this.forceKill();
@@ -21115,13 +21115,13 @@ ${content}`;
     const message = `Content-Length: ${Buffer.byteLength(content)}\r
 \r
 ${content}`;
-    return new Promise((resolve25, reject) => {
+    return new Promise((resolve28, reject) => {
       const timeoutHandle = setTimeout(() => {
         this.pendingRequests.delete(id);
         reject(new Error(`LSP request '${method}' timed out after ${effectiveTimeout}ms`));
       }, effectiveTimeout);
       this.pendingRequests.set(id, {
-        resolve: resolve25,
+        resolve: resolve28,
         reject,
         timeout: timeoutHandle
       });
@@ -21315,7 +21315,7 @@ ${content}`;
     this.assertCurrentConnection(child, connectionGeneration);
     this.openDocuments.set(key, hostUri);
     this.openTexts.set(key, content);
-    await new Promise((resolve25) => setTimeout(resolve25, 100));
+    await new Promise((resolve28) => setTimeout(resolve28, 100));
     this.assertCurrentConnection(child, connectionGeneration);
     this.throwIfTerminal();
   }
@@ -21561,7 +21561,7 @@ ${content}`;
     if (this.diagnostics.has(key)) {
       return Promise.resolve();
     }
-    return new Promise((resolve25, reject) => {
+    return new Promise((resolve28, reject) => {
       let resolved = false;
       const removeWaiter = (waiter2) => {
         const waiters = this.diagnosticWaiters.get(key);
@@ -21580,7 +21580,7 @@ ${content}`;
           if (error2) {
             reject(error2);
           } else {
-            resolve25();
+            resolve28();
           }
         }
       };
@@ -21588,7 +21588,7 @@ ${content}`;
         if (!resolved) {
           resolved = true;
           removeWaiter(waiter);
-          resolve25();
+          resolve28();
         }
       }, timeoutMs);
       const existing = this.diagnosticWaiters.get(key) || [];
@@ -23637,12 +23637,12 @@ function getSessionStateDir(sessionId, worktreeRoot) {
   return (0, import_path13.join)(getOmcRoot(worktreeRoot), "state", "sessions", sessionId);
 }
 function listSessionIds(worktreeRoot) {
-  const sessionsDir = (0, import_path13.join)(getOmcRoot(worktreeRoot), "state", "sessions");
-  if (!(0, import_fs13.existsSync)(sessionsDir)) {
+  const sessionsDir2 = (0, import_path13.join)(getOmcRoot(worktreeRoot), "state", "sessions");
+  if (!(0, import_fs13.existsSync)(sessionsDir2)) {
     return [];
   }
   try {
-    const entries = (0, import_fs13.readdirSync)(sessionsDir, { withFileTypes: true });
+    const entries = (0, import_fs13.readdirSync)(sessionsDir2, { withFileTypes: true });
     return entries.filter((entry) => entry.isDirectory() && SESSION_ID_REGEX.test(entry.name)).map((entry) => entry.name);
   } catch {
     return [];
@@ -25462,7 +25462,7 @@ var SessionLock = class {
   }
 };
 function sleep2(ms) {
-  return new Promise((resolve25) => setTimeout(resolve25, ms));
+  return new Promise((resolve28) => setTimeout(resolve28, ms));
 }
 
 // src/tools/python-repl/socket-client.ts
@@ -25492,7 +25492,7 @@ var JsonRpcError = class extends Error {
   }
 };
 async function sendSocketRequest(socketPath, method, params, timeout = 6e4) {
-  return new Promise((resolve25, reject) => {
+  return new Promise((resolve28, reject) => {
     const id = (0, import_crypto3.randomUUID)();
     const request = {
       jsonrpc: "2.0",
@@ -25582,7 +25582,7 @@ async function sendSocketRequest(socketPath, method, params, timeout = 6e4) {
           }
           if (!settled) {
             settled = true;
-            resolve25(response.result);
+            resolve28(response.result);
           }
         } catch (e) {
           if (!settled) {
@@ -28763,12 +28763,12 @@ function readLock(path13) {
 async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
   const reclaimPath = `${lockPath}.reclaim`;
   (0, import_node_fs3.mkdirSync)((0, import_node_path3.dirname)(lockPath), { recursive: true, mode: 448 });
-  const processStartedAt = currentProcessStartIdentity();
-  if (!processStartedAt) throw new Error("process_start_identity_unavailable");
+  const processStartedAt2 = currentProcessStartIdentity();
+  if (!processStartedAt2) throw new Error("process_start_identity_unavailable");
   const owner = {
     schema_version: 1,
     pid: process.pid,
-    process_started_at: processStartedAt,
+    process_started_at: processStartedAt2,
     nonce: (0, import_node_crypto.randomUUID)(),
     created_at: (/* @__PURE__ */ new Date()).toISOString()
   };
@@ -28788,7 +28788,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
           continue;
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve25) => setTimeout(resolve25, 25));
+        await new Promise((resolve28) => setTimeout(resolve28, 25));
         continue;
       }
       try {
@@ -28809,7 +28809,7 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
           }
         }
         if (Date.now() >= deadline) throw new Error("process_identity_lock_timeout");
-        await new Promise((resolve25) => setTimeout(resolve25, 25));
+        await new Promise((resolve28) => setTimeout(resolve28, 25));
       }
     }
     return await fn();
@@ -28835,12 +28835,12 @@ async function withProcessIdentityFileLock(lockPath, fn, timeoutMs = 1e4) {
 function withProcessIdentityFileLockSync(lockPath, fn) {
   const reclaimPath = `${lockPath}.reclaim`;
   (0, import_node_fs3.mkdirSync)((0, import_node_path3.dirname)(lockPath), { recursive: true, mode: 448 });
-  const processStartedAt = currentProcessStartIdentity();
-  if (!processStartedAt) throw new Error("process_start_identity_unavailable");
+  const processStartedAt2 = currentProcessStartIdentity();
+  if (!processStartedAt2) throw new Error("process_start_identity_unavailable");
   const owner = {
     schema_version: 1,
     pid: process.pid,
-    process_started_at: processStartedAt,
+    process_started_at: processStartedAt2,
     nonce: (0, import_node_crypto.randomUUID)(),
     created_at: (/* @__PURE__ */ new Date()).toISOString()
   };
@@ -29050,12 +29050,12 @@ function matchesNamedPauseTarget(current, sessionId, workflowRunId, stateDigest2
   return current.active === true && current.workflowRunId === workflowRunId && hasValidatedNamedWorkflowTuple(current) && getStateSessionOwner(current) === sessionId && (stateDigest2 === void 0 || (0, import_crypto10.createHash)("sha256").update(JSON.stringify(current)).digest("hex") === stateDigest2);
 }
 function listSessionIdsUnderOmcRoot(omcRoot) {
-  const sessionsDir = (0, import_path33.join)(omcRoot, "state", "sessions");
-  if (!(0, import_fs29.existsSync)(sessionsDir)) {
+  const sessionsDir2 = (0, import_path33.join)(omcRoot, "state", "sessions");
+  if (!(0, import_fs29.existsSync)(sessionsDir2)) {
     return [];
   }
   try {
-    return (0, import_fs29.readdirSync)(sessionsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).filter((name) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(name));
+    return (0, import_fs29.readdirSync)(sessionsDir2, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).filter((name) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(name));
   } catch {
     return [];
   }
@@ -30906,8 +30906,8 @@ function acquireFileLockSync(lockPath, opts) {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
   const timeoutMs = opts?.timeoutMs ?? 0;
   const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
-  const handle = tryAcquireSync(lockPath, staleLockMs);
-  if (handle || timeoutMs <= 0) return handle;
+  const handle2 = tryAcquireSync(lockPath, staleLockMs);
+  if (handle2 || timeoutMs <= 0) return handle2;
   const deadline = Date.now() + timeoutMs;
   const sharedBuf = new SharedArrayBuffer(4);
   const sharedArr = new Int32Array(sharedBuf);
@@ -30925,36 +30925,36 @@ function acquireFileLockSync(lockPath, opts) {
   }
   return null;
 }
-function releaseFileLockSync(handle) {
+function releaseFileLockSync(handle2) {
   try {
-    (0, import_fs30.closeSync)(handle.fd);
+    (0, import_fs30.closeSync)(handle2.fd);
   } catch {
   }
   try {
-    (0, import_fs30.unlinkSync)(handle.path);
+    (0, import_fs30.unlinkSync)(handle2.path);
   } catch {
   }
 }
 function withFileLockSync(lockPath, fn, opts) {
-  const handle = acquireFileLockSync(lockPath, opts);
-  if (!handle) {
+  const handle2 = acquireFileLockSync(lockPath, opts);
+  if (!handle2) {
     throw new Error(`Failed to acquire file lock: ${lockPath}`);
   }
   try {
     return fn();
   } finally {
-    releaseFileLockSync(handle);
+    releaseFileLockSync(handle2);
   }
 }
 function sleep3(ms) {
-  return new Promise((resolve25) => setTimeout(resolve25, ms));
+  return new Promise((resolve28) => setTimeout(resolve28, ms));
 }
 async function acquireFileLock(lockPath, opts) {
   const staleLockMs = opts?.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
   const timeoutMs = opts?.timeoutMs ?? 0;
   const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
-  const handle = tryAcquireSync(lockPath, staleLockMs);
-  if (handle || timeoutMs <= 0) return handle;
+  const handle2 = tryAcquireSync(lockPath, staleLockMs);
+  if (handle2 || timeoutMs <= 0) return handle2;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await sleep3(Math.min(retryDelayMs, deadline - Date.now()));
@@ -30963,18 +30963,18 @@ async function acquireFileLock(lockPath, opts) {
   }
   return null;
 }
-function releaseFileLock(handle) {
-  releaseFileLockSync(handle);
+function releaseFileLock(handle2) {
+  releaseFileLockSync(handle2);
 }
 async function withFileLock(lockPath, fn, opts) {
-  const handle = await acquireFileLock(lockPath, opts);
-  if (!handle) {
+  const handle2 = await acquireFileLock(lockPath, opts);
+  if (!handle2) {
     throw new Error(`Failed to acquire file lock: ${lockPath}`);
   }
   try {
     return await fn();
   } finally {
-    releaseFileLock(handle);
+    releaseFileLock(handle2);
   }
 }
 
@@ -31903,7 +31903,7 @@ function mergeArrays(fieldName, base, incoming) {
       return mergeScalarArray(base, incoming);
   }
 }
-function mergeByKey(base, incoming, keyFn, resolve25) {
+function mergeByKey(base, incoming, keyFn, resolve28) {
   const seen = /* @__PURE__ */ new Map();
   for (const item of base) {
     seen.set(keyFn(item), item);
@@ -31912,7 +31912,7 @@ function mergeByKey(base, incoming, keyFn, resolve25) {
     const key = keyFn(item);
     const existing = seen.get(key);
     if (existing) {
-      seen.set(key, resolve25(existing, item));
+      seen.set(key, resolve28(existing, item));
     } else {
       seen.set(key, item);
     }
@@ -33873,6 +33873,8 @@ var TOOL_CATEGORIES = {
   RESEARCH: "research",
   SSH: "ssh",
   IMAGE: "image",
+  AGENT: "agent",
+  ACP: "acp",
   BINARY: "binary",
   ARTIFACT: "artifact"
 };
@@ -35751,6 +35753,7 @@ var agentResultSchema = {
   id: external_exports.string().optional().describe("agent_id of the subagent; omit to list the saved results"),
   session: external_exports.string().optional().describe("Session that holds the result; needed when the id is saved in more than one session other than your own"),
   query: external_exports.string().min(1).optional().describe("Dotted path into the first JSON of the report, e.g. items.0.n; the JSON is the whole text or a ```json block"),
+  structured: external_exports.boolean().optional().describe("true: the value the agent yielded through agent_yield (its structured result) instead of the report text; query then reads into that value"),
   offset: external_exports.number().int().min(0).optional().describe("Character to start from (default 0)"),
   limit: external_exports.number().int().min(1).max(MAX_LIMIT).optional().describe("Characters to return (default 4000, at most 20000)")
 };
@@ -35910,7 +35913,7 @@ async function agentResultHandler(args) {
   if (!parsed.success) {
     return fail(parsed.error.issues.map((issue2) => `${issue2.path.join(".") || "arguments"}: ${issue2.message}`).join("; "));
   }
-  const { id, session, query, offset = 0, limit = DEFAULT_LIMIT2 } = parsed.data;
+  const { id, session, query, structured = false, offset = 0, limit = DEFAULT_LIMIT2 } = parsed.data;
   const root = sessionsRoot();
   if (id === void 0) {
     if (query !== void 0) return fail("query needs id.");
@@ -35922,6 +35925,10 @@ async function agentResultHandler(args) {
   const read = readResult(located.file);
   if ("error" in read) return fail(read.error);
   let text = read.record.text;
+  if (structured) {
+    if (read.record.structured === void 0) return fail(`${id} yielded no structured result.`);
+    text = JSON.stringify(read.record.structured, null, 2);
+  }
   if (query !== void 0) {
     const json = firstJson(text);
     if (!json) return fail("No JSON in the report: the text is not JSON and has no ```json block.");
@@ -35936,9 +35943,77 @@ async function agentResultHandler(args) {
 }
 var agentResultTool = {
   name: "agent_result",
-  description: "Saved final report of a subagent, by its agent_id (saved only with OMC_AGENT_RESULT=1). Returns 4000 characters from offset; the footer gives the next offset. Without id, lists the saved results. query reads one field of the JSON in the report. A report that came back through SubagentHandback holds only its closing text.",
+  description: "Saved final report of a subagent, by its agent_id (saved only with OMC_AGENT_RESULT=1). Returns 4000 characters from offset; the footer gives the next offset. Without id, lists the saved results. query reads one field of the JSON in the report; structured: true returns the value the agent yielded through agent_yield instead of the report. A report that came back through SubagentHandback holds only its closing text.",
   schema: agentResultSchema,
   handler: async (args) => agentResultHandler(args)
+};
+
+// scripts/lib/agent-yield-shape.mjs
+var CONFLICT_MESSAGE = 'yield cannot contain both data and error. Resubmit exactly one outcome: `{"data": <your output>}` for success, or `{"error": "message"}` for failure.';
+function classifyYield(input) {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    return refusalShape('yield takes an object: {"data": <your output>} or {"error": "message"}.');
+  }
+  const hasData = input.data !== void 0;
+  const hasError = input.error !== void 0;
+  if (hasData && hasError) return refusalShape(CONFLICT_MESSAGE);
+  if (input.key !== void 0) {
+    if (!Number.isInteger(input.key) || input.key < 1) {
+      return refusalShape("key is the 1-based number of a workpool item.");
+    }
+    if (input.type !== void 0) return refusalShape('a workpool item takes no type: send {"key": N, "data": ...}.');
+    if (!hasData && !hasError) return refusalShape(`workpool item ${input.key} needs data or error.`);
+    return { ok: true, kind: "item", failed: hasError, key: input.key };
+  }
+  if (input.type === "result") {
+    if (hasData || hasError) {
+      return refusalShape('type "result" finalizes the sections and takes no data or error. Send the whole result as data without type.');
+    }
+    return { ok: true, kind: "result", failed: false };
+  }
+  if (input.type !== void 0) {
+    const names = typeof input.type === "string" ? [input.type] : input.type;
+    const valid = Array.isArray(names) && names.length > 0 && names.every((name) => typeof name === "string" && name.length > 0);
+    if (!valid) return refusalShape("type is a field name or a non-empty array of field names.");
+    if (hasError) return refusalShape("a section takes data; a failure is a terminal yield with error and no type.");
+    if (!hasData) return refusalShape(`section ${names.join(", ")} needs data.`);
+    return { ok: true, kind: "section", failed: false, names };
+  }
+  if (!hasData && !hasError) {
+    return refusalShape('yield needs data or error: {"data": <your output>} for success, or {"error": "message"} for failure.');
+  }
+  return { ok: true, kind: "terminal", failed: hasError };
+}
+function refusalShape(reason) {
+  return { ok: false, reason };
+}
+
+// src/tools/agent-yield-tools.ts
+var agentYieldSchema = {
+  data: external_exports.unknown().optional().describe("The output: the terminal result, a section named in type, or a workpool item. Never together with error."),
+  error: external_exports.string().optional().describe("Failure reason of the terminal result or of a workpool item. Never together with data."),
+  type: external_exports.unknown().optional().describe('A section name, or an array of section names, with data; "result" without data finalizes the sections. Omit for the terminal result.'),
+  key: external_exports.number().int().optional().describe("The 1-based number of a workpool item; one item per call.")
+};
+function agentYieldHandler(args) {
+  const shape = classifyYield(args ?? {});
+  if (!shape.ok) return { content: [{ type: "text", text: shape.reason }], isError: true };
+  if (shape.kind === "item") {
+    return { content: [{ type: "text", text: `Accepted: workpool item ${shape.key}${shape.failed ? " as a failure" : ""}.` }] };
+  }
+  if (shape.kind === "section") {
+    return { content: [{ type: "text", text: `Accepted: section ${(shape.names ?? []).join(", ")}.` }] };
+  }
+  if (shape.kind === "result") {
+    return { content: [{ type: "text", text: "Accepted: the sections are finalized." }] };
+  }
+  return { content: [{ type: "text", text: shape.failed ? "Accepted: the terminal failure." : "Accepted: the terminal result." }] };
+}
+var agentYieldTool = {
+  name: "agent_yield",
+  description: 'Submit the structured result of your assignment. Send {"data": <output>} for the terminal result or {"error": "message"} for a failure, never both. For a workpool, send one item as {"key": N, "data": ...} or {"key": N, "error": ...}. type names a non-terminal section sent with data; {"type": "result"} finalizes the sections. Calls are refused when they do not match the schema or order the parent declared; the reply then says why.',
+  schema: agentYieldSchema,
+  handler: async (args) => agentYieldHandler(args)
 };
 
 // scripts/lib/tool-groups.mjs
@@ -35960,6 +36035,7 @@ var DISABLE_TOOLS_GROUP_MAP = {
   "wiki": "wiki",
   "task-list": "task-list",
   "agent-result": "agent-result",
+  "agent": "agent",
   "sqlite": "sqlite",
   "mermaid": "mermaid",
   "archive": "archive",
@@ -35971,6 +36047,7 @@ var DISABLE_TOOLS_GROUP_MAP = {
   "research": "research",
   "ssh": "ssh",
   "image": "image",
+  "acp": "acp",
   "binary": "binary",
   "artifact": "artifact"
 };
@@ -35986,6 +36063,7 @@ var OPT_IN_GROUPS = [
   "research",
   "ssh",
   "image",
+  "acp",
   "binary",
   "artifact"
 ];
@@ -36034,6 +36112,889 @@ function filterDisabledTools(tools, envValue) {
   if (disabledGroups.size === 0) return tools;
   return tools.filter((tool) => !tool.category || !disabledGroups.has(tool.category));
 }
+
+// src/acp/config.ts
+var import_node_fs6 = require("node:fs");
+var import_node_path7 = require("node:path");
+
+// src/acp/jsonrpc.ts
+var ACP_MESSAGE_TOO_LARGE = "ACP_MESSAGE_TOO_LARGE";
+var DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
+var AcpError = class extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+    this.name = "AcpError";
+  }
+};
+function maxMessageBytes(env = process.env) {
+  const raw = env.OMC_ACP_MAX_MESSAGE_BYTES;
+  if (raw === void 0 || raw.trim() === "") return DEFAULT_MAX_MESSAGE_BYTES;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new AcpError("ACP_CONFIG_INVALID", `OMC_ACP_MAX_MESSAGE_BYTES must be a non-negative integer, got "${raw}"`);
+  }
+  return value;
+}
+var JsonRpcPeer = class {
+  constructor(input, output, handlers, limit) {
+    this.output = output;
+    this.handlers = handlers;
+    this.limit = limit;
+    input.on("data", (chunk) => this.onData(chunk));
+    input.on("end", () => this.fail(new AcpError("ACP_CLOSED", "the agent closed its output")));
+    input.on("error", (error2) => this.fail(new AcpError("ACP_CLOSED", error2.message)));
+    output.on("error", (error2) => this.fail(new AcpError("ACP_CLOSED", error2.message)));
+  }
+  nextId = 1;
+  pending = /* @__PURE__ */ new Map();
+  chunks = [];
+  chunkBytes = 0;
+  failed;
+  request(method, params) {
+    if (this.failed) return Promise.reject(this.failed);
+    const id = this.nextId++;
+    return new Promise((resolve28, reject) => {
+      this.pending.set(id, { method, resolve: resolve28, reject });
+      this.write({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+  notify(method, params) {
+    if (this.failed) return;
+    this.write({ jsonrpc: "2.0", method, params });
+  }
+  respond(id, result) {
+    if (this.failed) return;
+    this.write({ jsonrpc: "2.0", id, result });
+  }
+  respondError(id, code, message) {
+    if (this.failed) return;
+    this.write({ jsonrpc: "2.0", id, error: { code, message } });
+  }
+  /** Rejects every pending request and ignores further input (message too large, a failed handler, or the stream ended). Safe to call more than once. */
+  fail(error2) {
+    if (this.failed) return;
+    this.failed = error2;
+    this.chunks = [];
+    this.chunkBytes = 0;
+    for (const entry of this.pending.values()) entry.reject(error2);
+    this.pending.clear();
+  }
+  write(message) {
+    this.output.write(`${JSON.stringify(message)}
+`);
+  }
+  onData(chunk) {
+    if (this.failed) return;
+    let start = 0;
+    for (; ; ) {
+      const newline = chunk.indexOf(10, start);
+      const piece = chunk.subarray(start, newline === -1 ? chunk.length : newline);
+      this.chunkBytes += piece.length;
+      if (this.limit > 0 && this.chunkBytes > this.limit) {
+        this.fail(tooLarge(this.limit));
+        return;
+      }
+      if (newline === -1) {
+        if (piece.length > 0) this.chunks.push(piece);
+        return;
+      }
+      const line = this.chunks.length > 0 ? Buffer.concat([...this.chunks, piece]) : piece;
+      this.chunks = [];
+      this.chunkBytes = 0;
+      if (line.length > 0) {
+        try {
+          this.handleLine(line.toString("utf8"));
+        } catch (error2) {
+          this.fail(new AcpError("ACP_PROTOCOL", `a handler of the agent message failed: ${error2 instanceof Error ? error2.message : String(error2)}`));
+          return;
+        }
+      }
+      if (this.failed) return;
+      start = newline + 1;
+    }
+  }
+  handleLine(text) {
+    if (text.trim() === "") return;
+    let message;
+    try {
+      message = JSON.parse(text);
+    } catch {
+      this.fail(new AcpError("ACP_PROTOCOL", "the agent sent a line that is not JSON"));
+      return;
+    }
+    const { id, method, params } = message;
+    if (typeof method === "string" && (typeof id === "number" || typeof id === "string")) {
+      Promise.resolve().then(() => this.handlers.onRequest(method, params, id)).then(
+        (result) => this.respond(id, result),
+        (error2) => this.respondError(id, -32603, error2 instanceof Error ? error2.message : String(error2))
+      );
+      return;
+    }
+    if (typeof method === "string") {
+      this.handlers.onNotification(method, params);
+      return;
+    }
+    if (typeof id === "number") {
+      const entry = this.pending.get(id);
+      if (!entry) return;
+      this.pending.delete(id);
+      const error2 = message.error;
+      if (error2) {
+        entry.reject(new AcpError("ACP_RPC_ERROR", `${entry.method} failed: ${error2.message ?? `code ${error2.code}`}`));
+      } else {
+        entry.resolve(message.result);
+      }
+    }
+  }
+};
+function tooLarge(limit) {
+  return new AcpError(
+    ACP_MESSAGE_TOO_LARGE,
+    `${ACP_MESSAGE_TOO_LARGE}: an incoming message exceeds ${limit} bytes (OMC_ACP_MAX_MESSAGE_BYTES)`
+  );
+}
+
+// src/acp/config.ts
+var DEFAULT_AGENTS = {
+  claude: { command: "npx", args: ["-y", "@agentclientprotocol/claude-agent-acp"], envAllow: [] },
+  codex: { command: "npx", args: ["-y", "@agentclientprotocol/codex-acp"], envAllow: [] },
+  gemini: { command: "npx", args: ["-y", "@google/gemini-cli", "--acp"], envAllow: [] },
+  opencode: { command: "npx", args: ["-y", "opencode-ai", "acp"], envAllow: [] }
+};
+var POLICIES = ["approve-reads", "deny", "approve-all", "ask"];
+function isAcpEnabled(env = process.env) {
+  return env.OMC_ACP === "1";
+}
+function assertAcpEnabled(env = process.env) {
+  if (!isAcpEnabled(env)) {
+    throw new AcpError("ACP_DISABLED", "ACP is off. Set OMC_ACP=1 to use omc acp.");
+  }
+}
+function loadAcpConfig(cwd) {
+  const file = (0, import_node_path7.join)(getOmcRoot(cwd), "config.json");
+  let acp = {};
+  if ((0, import_node_fs6.existsSync)(file)) {
+    const parsed = JSON.parse((0, import_node_fs6.readFileSync)(file, "utf8"));
+    acp = parsed.acp ?? {};
+  }
+  const userAgents = {};
+  for (const [alias, entry] of Object.entries(acp.agents ?? {})) {
+    if (typeof entry?.command !== "string" || entry.command === "") {
+      throw new AcpError("ACP_CONFIG_INVALID", `acp.agents.${alias}.command must be a non-empty string`);
+    }
+    userAgents[alias] = { command: entry.command, args: entry.args ?? [], envAllow: entry.envAllow ?? [] };
+  }
+  const permissions = acp.permissions ?? "approve-reads";
+  if (!POLICIES.includes(permissions)) {
+    throw new AcpError("ACP_CONFIG_INVALID", `acp.permissions must be one of ${POLICIES.join(", ")}`);
+  }
+  const nonInteractive = acp.nonInteractivePermissions;
+  return {
+    agents: { ...DEFAULT_AGENTS, ...userAgents },
+    permissions,
+    ...nonInteractive === "deny" ? { nonInteractivePermissions: "deny" } : {}
+  };
+}
+function resolveAgentSpec(config2, alias) {
+  const spec = config2.agents[alias];
+  if (!spec) {
+    throw new AcpError("ACP_UNKNOWN_AGENT", `ACP_UNKNOWN_AGENT: Unknown ACP agent alias "${alias}" (set it under acp.agents in .omc/config.json)`);
+  }
+  return spec;
+}
+
+// src/tools/acp-tools.ts
+var import_node_path10 = require("node:path");
+
+// src/acp/permissions.ts
+var ACP_PERMISSION_PROMPT_UNAVAILABLE = "ACP_PERMISSION_PROMPT_UNAVAILABLE";
+var PermissionPromptUnavailableError = class extends AcpError {
+  constructor() {
+    super(
+      ACP_PERMISSION_PROMPT_UNAVAILABLE,
+      "PermissionPromptUnavailableError: permission prompt unavailable in non-interactive mode (set acp.permissions or acp.nonInteractivePermissions)"
+    );
+    this.name = "PermissionPromptUnavailableError";
+  }
+};
+var READ_KINDS = /* @__PURE__ */ new Set(["read", "search", "think"]);
+function permissionContext(config2, interactive) {
+  return {
+    policy: config2.permissions,
+    nonInteractiveDeny: config2.nonInteractivePermissions === "deny",
+    interactive
+  };
+}
+function decidePermission(params, context) {
+  switch (context.policy) {
+    case "approve-all":
+      return "allow";
+    case "deny":
+      return "refuse";
+    case "approve-reads":
+      return READ_KINDS.has(params.toolCall?.kind ?? "") ? "allow" : "refuse";
+    case "ask":
+      if (context.interactive) return "hold";
+      if (context.nonInteractiveDeny) return "refuse";
+      throw new PermissionPromptUnavailableError();
+  }
+}
+var CANCELLED_PERMISSION_RESULT = { outcome: { outcome: "cancelled" } };
+function resultFor(verdict, params) {
+  const kinds = verdict === "allow" ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"];
+  const option = (params.options ?? []).find((entry) => kinds.includes(entry.kind ?? ""));
+  if (option) return { outcome: { outcome: "selected", optionId: option.optionId } };
+  return CANCELLED_PERMISSION_RESULT;
+}
+var PermissionGate = class {
+  constructor(context, onFatal) {
+    this.context = context;
+    this.onFatal = onFatal;
+  }
+  held = /* @__PURE__ */ new Set();
+  answer(params) {
+    let verdict;
+    try {
+      verdict = decidePermission(params, this.context);
+    } catch (error2) {
+      this.onFatal(error2);
+      return Promise.reject(error2);
+    }
+    if (verdict !== "hold") return Promise.resolve(resultFor(verdict, params));
+    return new Promise((resolve28) => {
+      const release = (result) => {
+        this.held.delete(release);
+        resolve28(result);
+      };
+      this.held.add(release);
+    });
+  }
+  /** Answers every held request as cancelled. */
+  cancelHeld() {
+    for (const release of [...this.held]) release(CANCELLED_PERMISSION_RESULT);
+  }
+};
+
+// src/acp/registry.ts
+var import_node_fs7 = require("node:fs");
+var import_node_path8 = require("node:path");
+var SOCKET_PATH_MAX = 100;
+function acpDir(cwd) {
+  return (0, import_node_path8.join)(getOmcRoot(cwd), "state", "acp");
+}
+function sessionsDir(cwd) {
+  const dir = (0, import_node_path8.join)(acpDir(cwd), "sessions");
+  (0, import_node_fs7.mkdirSync)(dir, { recursive: true });
+  return dir;
+}
+function claimSessionTurn(cwd, id) {
+  const path13 = (0, import_node_path8.join)(acpDir(cwd), `${id}.claim`);
+  (0, import_node_fs7.mkdirSync)((0, import_node_path8.dirname)(path13), { recursive: true });
+  const busy = () => new AcpError("ACP_SESSION_BUSY", `ACP_SESSION_BUSY: session ${id} has a running turn`);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = (0, import_node_fs7.openSync)(path13, "wx");
+      try {
+        (0, import_node_fs7.writeSync)(fd, String(process.pid));
+      } finally {
+        (0, import_node_fs7.closeSync)(fd);
+      }
+      return () => {
+        try {
+          (0, import_node_fs7.unlinkSync)(path13);
+        } catch {
+        }
+      };
+    } catch (error2) {
+      if (error2.code !== "EEXIST") throw error2;
+      const owner = Number((0, import_node_fs7.readFileSync)(path13, "utf8"));
+      if (Number.isInteger(owner) && owner > 0 && isPidAlive(owner)) throw busy();
+      try {
+        (0, import_node_fs7.unlinkSync)(path13);
+      } catch {
+      }
+    }
+  }
+  throw busy();
+}
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error2) {
+    return error2.code === "EPERM";
+  }
+}
+function socketPathFor(cwd, id) {
+  const path13 = (0, import_node_path8.join)(acpDir(cwd), `${id}.sock`);
+  if (path13.length > SOCKET_PATH_MAX) {
+    throw new AcpError("ACP_SOCKET_PATH_TOO_LONG", `control socket path is ${path13.length} bytes, over ${SOCKET_PATH_MAX}: ${path13}`);
+  }
+  return path13;
+}
+function saveSession(record2) {
+  atomicWriteJsonSync((0, import_node_path8.join)(sessionsDir(record2.cwd), `${record2.id}.json`), record2);
+}
+function readSession(cwd, id) {
+  const file = (0, import_node_path8.join)(sessionsDir(cwd), `${id}.json`);
+  if (!(0, import_node_fs7.existsSync)(file)) return void 0;
+  return JSON.parse((0, import_node_fs7.readFileSync)(file, "utf8"));
+}
+function listSessions(cwd) {
+  const dir = sessionsDir(cwd);
+  const records = (0, import_node_fs7.readdirSync)(dir).filter((name) => name.endsWith(".json")).map((name) => JSON.parse((0, import_node_fs7.readFileSync)((0, import_node_path8.join)(dir, name), "utf8")));
+  return records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+function resolveSessionTarget(cwd, target) {
+  const records = listSessions(cwd);
+  const found = target === void 0 ? records.find((record2) => record2.cwd === (0, import_node_path8.resolve)(cwd)) : records.find((record2) => record2.id === target || record2.label === target);
+  if (!found) {
+    const named = target === void 0 ? "" : ` "${target}"`;
+    throw new AcpError("ACP_TARGET_UNRESOLVED", `Unable to resolve session target${named} in ${(0, import_node_path8.resolve)(cwd)}`);
+  }
+  return found;
+}
+function touch(record2) {
+  return { ...record2, updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+}
+
+// src/acp/turn.ts
+var import_node_fs9 = require("node:fs");
+var import_node_crypto3 = require("node:crypto");
+var import_node_path9 = require("node:path");
+
+// src/acp/client.ts
+var import_node_child_process2 = require("node:child_process");
+var import_node_events = require("node:events");
+var PROTOCOL_VERSION = 1;
+var STDERR_TAIL_CHARS = 2e3;
+var KILL_ESCALATION_MS = 2e3;
+var BASE_ENV_NAMES = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "LANGUAGE",
+  "TZ",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "SYSTEMROOT",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "USERPROFILE",
+  "USERNAME",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMDATA"
+];
+var BASE_ENV_PREFIXES = ["LC_", "XDG_"];
+function adapterEnv(envAllow, env = process.env, platform = process.platform) {
+  const fold = (name) => platform === "win32" ? name.toUpperCase() : name;
+  const allowed = new Set(envAllow.map(fold));
+  const out = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === void 0) continue;
+    const name = fold(key);
+    const base = BASE_ENV_NAMES.includes(name) || BASE_ENV_PREFIXES.some((prefix) => name.startsWith(prefix));
+    if (base || allowed.has(name)) out[key] = value;
+  }
+  return out;
+}
+function signalAdapter(child, signal, platform = process.platform, spawnTaskkill = killTreeWithTaskkill) {
+  if (child.pid === void 0) return;
+  if (platform === "win32") {
+    const killer = spawnTaskkill(child.pid);
+    const fallback = () => {
+      try {
+        child.kill(signal);
+      } catch {
+      }
+    };
+    killer.on("error", fallback);
+    killer.on("exit", (code) => {
+      if (code !== 0) fallback();
+    });
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {
+    }
+  }
+}
+async function stopChild(child) {
+  if (child.pid === void 0 || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = (0, import_node_events.once)(child, "exit");
+  signalAdapter(child, "SIGKILL");
+  await exited;
+}
+function killTreeWithTaskkill(pid) {
+  return (0, import_node_child_process2.spawn)("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+}
+function withDeadline(promise, ms, what) {
+  if (ms === void 0) return promise;
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new AcpError("ACP_TURN_TIMEOUT", `ACP_TURN_TIMEOUT: ACP turn exceeded ${ms} ms while waiting for ${what}`)), ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+function withAdapterStderr(error2, stderr) {
+  const tail = stderr.trim();
+  if (!(error2 instanceof AcpError) || tail === "" || error2.code === "ACP_TURN_TIMEOUT") return error2;
+  if (error2.message.includes("(adapter stderr:")) return error2;
+  return new AcpError(error2.code, `${error2.message} (adapter stderr: ${tail})`);
+}
+var AcpConnection = class _AcpConnection {
+  constructor(child, peer, gate, protocolVersion, loadSession, stderrOf) {
+    this.child = child;
+    this.peer = peer;
+    this.gate = gate;
+    this.protocolVersion = protocolVersion;
+    this.loadSession = loadSession;
+    this.stderrOf = stderrOf;
+  }
+  static async open(options) {
+    const env = options.env ?? process.env;
+    const limit = maxMessageBytes(env);
+    const child = (0, import_node_child_process2.spawn)(options.spec.command, options.spec.args, {
+      cwd: options.cwd,
+      env: adapterEnv(options.spec.envAllow, env),
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      // Windows starts a command such as npx through its .cmd shim, which needs a shell (as in hooks/plugin-patterns). The command and
+      // its args come from the local config, never from the task: the task travels over the JSON-RPC stream.
+      ...process.platform === "win32" ? { shell: true } : {},
+      // Own process group, so close() can reach the adapter's children too.
+      ...process.platform === "win32" ? {} : { detached: true }
+    });
+    const gate = new PermissionGate(options.permission, (error2) => peer.fail(error2));
+    const peer = new JsonRpcPeer(
+      child.stdout,
+      child.stdin,
+      {
+        onRequest: async (method, params) => {
+          if (method === "session/request_permission") return gate.answer(params);
+          throw new Error(`unsupported client method ${method}`);
+        },
+        onNotification: (method, params) => {
+          if (method === "session/update") options.onUpdate(params);
+        }
+      },
+      limit
+    );
+    const failure = (error2) => new AcpError("ACP_ADAPTER_FAILED", `cannot start the adapter "${options.spec.command}": ${error2.message}`);
+    child.on("error", (error2) => peer.fail(failure(error2)));
+    let stderrTail = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk) => {
+      stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
+    });
+    try {
+      await withDeadline(
+        new Promise((resolve28, reject) => {
+          child.once("spawn", () => resolve28());
+          child.once("error", (error2) => reject(failure(error2)));
+        }),
+        options.timeoutMs,
+        "the adapter to start"
+      );
+      const init = await withDeadline(
+        peer.request("initialize", {
+          protocolVersion: PROTOCOL_VERSION,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }
+        }),
+        options.timeoutMs,
+        "initialize"
+      );
+      return new _AcpConnection(
+        child,
+        peer,
+        gate,
+        init.protocolVersion ?? PROTOCOL_VERSION,
+        init.agentCapabilities?.loadSession === true,
+        () => stderrTail
+      );
+    } catch (error2) {
+      await stopChild(child);
+      if (error2 instanceof AcpError && error2.code === "ACP_TURN_TIMEOUT") throw error2;
+      const reason = error2 instanceof Error ? error2.message : String(error2);
+      const tail = stderrTail.trim();
+      throw new AcpError("ACP_ADAPTER_FAILED", tail ? `${reason} (adapter stderr: ${tail})` : reason);
+    }
+  }
+  get pid() {
+    return this.child.pid;
+  }
+  /** Stops the adapter's process group at once, without waiting: for a signal handler, which cannot await. */
+  stopNow() {
+    signalAdapter(this.child, "SIGTERM");
+  }
+  async newSession(cwd) {
+    const result = await this.peer.request("session/new", { cwd, mcpServers: [] });
+    if (typeof result?.sessionId !== "string") {
+      throw new AcpError("ACP_PROTOCOL", "session/new returned no sessionId");
+    }
+    return result.sessionId;
+  }
+  /**
+   * Continues an agent session from an earlier turn: session/resume on protocol v2, session/load on v1 when the
+   * agent advertises loadSession. Any other agent cannot continue it, and the error says so.
+   */
+  async resumeSession(sessionId, cwd) {
+    const params = { sessionId, cwd, mcpServers: [] };
+    if (this.protocolVersion >= 2) await this.peer.request("session/resume", params);
+    else if (this.loadSession) await this.peer.request("session/load", params);
+    else {
+      throw new AcpError(
+        "ACP_RESUME_UNSUPPORTED",
+        `ACP_RESUME_UNSUPPORTED: the agent (protocol ${this.protocolVersion}) cannot resume session ${sessionId}: it does not advertise loadSession`
+      );
+    }
+    return sessionId;
+  }
+  /** Reply text of one prompt turn; resolves with the stop reason when the turn ends. */
+  async prompt(sessionId, text) {
+    const result = await this.peer.request("session/prompt", {
+      sessionId,
+      prompt: [{ type: "text", text }]
+    });
+    return result?.stopReason ?? "end_turn";
+  }
+  async setModel(sessionId, modelId) {
+    try {
+      await this.peer.request("session/set_model", { sessionId, modelId });
+    } catch (error2) {
+      const reason = error2 instanceof Error ? error2.message : String(error2);
+      throw new AcpError("ACP_MODEL_UNSUPPORTED", `Model option "${modelId}" is not supported by this agent: ${reason}`);
+    }
+  }
+  /** Notification: the adapter answers the turn with stopReason "cancelled". Held permission requests are cancelled too. */
+  cancel(sessionId) {
+    this.peer.notify("session/cancel", { sessionId });
+    this.gate.cancelHeld();
+  }
+  /** Kills the adapter's process group and waits for the leader to exit. Safe to call twice. */
+  async close() {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
+    const exited = (0, import_node_events.once)(this.child, "exit");
+    signalAdapter(this.child, "SIGTERM");
+    const escalation = setTimeout(() => signalAdapter(this.child, "SIGKILL"), KILL_ESCALATION_MS);
+    await exited;
+    clearTimeout(escalation);
+  }
+  get stderr() {
+    return this.stderrOf();
+  }
+};
+
+// src/acp/control.ts
+var import_node_fs8 = require("node:fs");
+var import_node_net = require("node:net");
+function isLive(path13) {
+  return new Promise((resolve28) => {
+    const probe = (0, import_node_net.createConnection)(path13);
+    probe.once("connect", () => {
+      probe.destroy();
+      resolve28(true);
+    });
+    probe.once("error", () => resolve28(false));
+  });
+}
+async function listenControl(path13, handlers) {
+  if ((0, import_node_fs8.existsSync)(path13)) {
+    if (await isLive(path13)) throw new AcpError("ACP_SESSION_BUSY", `ACP_SESSION_BUSY: a turn is already listening on ${path13}`);
+    (0, import_node_fs8.unlinkSync)(path13);
+  }
+  const sockets = /* @__PURE__ */ new Set();
+  const server2 = (0, import_node_net.createServer)((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    let buffered = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      buffered += chunk;
+      const end = buffered.indexOf("\n");
+      if (end === -1) return;
+      const reply = handle(buffered.slice(0, end), handlers);
+      socket.end(`${JSON.stringify(reply)}
+`);
+    });
+    socket.on("error", () => socket.destroy());
+  });
+  await new Promise((resolve28, reject) => {
+    server2.once("error", reject);
+    server2.listen(path13, () => resolve28());
+  });
+  return {
+    close: () => new Promise((resolve28) => {
+      server2.close(() => {
+        if ((0, import_node_fs8.existsSync)(path13)) (0, import_node_fs8.unlinkSync)(path13);
+        resolve28();
+      });
+      for (const socket of sockets) socket.destroy();
+    })
+  };
+}
+function handle(line, handlers) {
+  let request;
+  try {
+    request = JSON.parse(line);
+  } catch {
+    return { ok: false, error: "control request is not JSON" };
+  }
+  if (request.op === "steer" && typeof request.text === "string" && request.text.trim() !== "") {
+    return handlers.steer(request.text);
+  }
+  if (request.op === "cancel") return handlers.cancel();
+  return { ok: false, error: `unknown control request ${JSON.stringify(request).slice(0, 80)}` };
+}
+
+// src/acp/process-identity.ts
+var import_node_child_process3 = require("node:child_process");
+function processStartedAt(pid) {
+  if (process.platform === "win32") return void 0;
+  try {
+    const started = (0, import_node_child_process3.execFileSync)("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2e3
+    }).trim();
+    return started === "" ? void 0 : started;
+  } catch {
+    return void 0;
+  }
+}
+
+// src/acp/turn.ts
+var CANCEL_GRACE_MS = 1e3;
+var HEARTBEAT_MS = 6e4;
+var STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+function newRunId() {
+  return `acp-${Date.now().toString(36)}-${(0, import_node_crypto3.randomBytes)(3).toString("hex")}`;
+}
+function eventsPathFor(cwd, id) {
+  const dir = (0, import_node_path9.join)(getOmcRoot(cwd), "state", "acp");
+  (0, import_node_fs9.mkdirSync)(dir, { recursive: true });
+  return (0, import_node_path9.join)(dir, `${id}.jsonl`);
+}
+async function runAcpTurn(options) {
+  const cwd = (0, import_node_path9.resolve)(options.cwd);
+  const resume = options.resume;
+  const isSession = options.mode === "session";
+  if (resume?.status === "closed") throw new AcpError("ACP_SESSION_CLOSED", `ACP_SESSION_CLOSED: session ${resume.id} is closed`);
+  if (resume?.status === "running" && resume.ownerPid !== void 0 && isPidAlive(resume.ownerPid)) {
+    throw new AcpError("ACP_SESSION_BUSY", `ACP_SESSION_BUSY: session ${resume.id} has a running turn`);
+  }
+  if (resume && !resume.agentSessionId) {
+    throw new AcpError("ACP_RESUME_UNSUPPORTED", `ACP_RESUME_UNSUPPORTED: session ${resume.id} has no agent session to continue`);
+  }
+  if (isSession && process.platform === "win32") {
+    throw new AcpError("ACP_PLATFORM_UNSUPPORTED", "ACP_PLATFORM_UNSUPPORTED: session mode needs a POSIX host (its control socket is a file path)");
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const base = resume ?? {
+    id: newRunId(),
+    ...options.label ? { label: options.label } : {},
+    alias: options.alias,
+    cwd,
+    mode: options.mode,
+    status: "idle",
+    createdAt: now,
+    updatedAt: now
+  };
+  const eventsPath = eventsPathFor(cwd, base.id);
+  const releaseClaim = claimSessionTurn(cwd, base.id);
+  let text = "";
+  const queue = [];
+  let accepting = true;
+  let cancelRequested = false;
+  let fireCancel = () => void 0;
+  const cancelled = new Promise((resolveCancel) => {
+    fireCancel = resolveCancel;
+  });
+  let control;
+  let connection;
+  let heartbeat;
+  let stopReason;
+  const onSignal = (signal) => {
+    connection?.stopNow();
+    if (connection) recordTurnEnd(cwd, base, isSession, `interrupted by ${signal}`);
+    releaseClaim();
+    for (const stop of STOP_SIGNALS) process.off(stop, onSignal);
+    process.kill(process.pid, signal);
+  };
+  for (const stop of STOP_SIGNALS) process.on(stop, onSignal);
+  try {
+    connection = await AcpConnection.open({
+      spec: options.spec,
+      cwd,
+      ...options.env ? { env: options.env } : {},
+      onUpdate: (params) => {
+        (0, import_node_fs9.appendFileSync)(eventsPath, `${JSON.stringify({ method: "session/update", params })}
+`);
+        const update = params?.update;
+        if (update?.sessionUpdate === "agent_message_chunk" && update.content?.type === "text") {
+          text += update.content.text ?? "";
+        }
+      },
+      permission: options.permission,
+      ...options.timeoutMs !== void 0 ? { timeoutMs: options.timeoutMs } : {}
+    });
+    const sessionId = resume ? await withDeadline(connection.resumeSession(resume.agentSessionId, cwd), options.timeoutMs, "session/resume") : await withDeadline(connection.newSession(cwd), options.timeoutMs, "session/new");
+    const adapterStartedAt = connection.pid !== void 0 ? processStartedAt(connection.pid) : void 0;
+    const running = {
+      ...base,
+      agentSessionId: sessionId,
+      protocolVersion: connection.protocolVersion,
+      loadSession: connection.loadSession,
+      status: "running",
+      ownerPid: process.pid,
+      ...connection.pid !== void 0 ? { adapterPid: connection.pid } : {},
+      ...adapterStartedAt !== void 0 ? { adapterStartedAt } : {}
+    };
+    saveSession(touch(running));
+    heartbeat = setInterval(() => beatSession(cwd, running.id), HEARTBEAT_MS);
+    heartbeat.unref();
+    if (isSession) {
+      control = await listenControl(socketPathFor(cwd, running.id), {
+        steer: (instruction) => {
+          if (!accepting) return { ok: false, error: "the turn has ended; start a new turn with spawn --resume" };
+          queue.push(instruction);
+          return { ok: true };
+        },
+        cancel: () => {
+          if (!accepting) return { ok: false, error: "the turn has ended" };
+          cancelRequested = true;
+          queue.length = 0;
+          fireCancel();
+          return { ok: true };
+        }
+      });
+    }
+    if (options.model) await withDeadline(connection.setModel(sessionId, options.model), options.timeoutMs, "session/set_model");
+    stopReason = await promptWithLimits(connection, sessionId, options.task, cancelled, options.timeoutMs);
+    while (queue.length > 0 && !cancelRequested) {
+      const instruction = queue.shift();
+      stopReason = await promptWithLimits(connection, sessionId, instruction, cancelled, options.timeoutMs);
+    }
+    accepting = false;
+    return { text, stopReason, record: running, eventsPath };
+  } catch (error2) {
+    throw connection ? withAdapterStderr(error2, connection.stderr) : error2;
+  } finally {
+    accepting = false;
+    if (heartbeat) clearInterval(heartbeat);
+    await control?.close();
+    await connection?.close();
+    if (connection) recordTurnEnd(cwd, base, isSession, stopReason);
+    releaseClaim();
+    for (const stop of STOP_SIGNALS) process.off(stop, onSignal);
+  }
+}
+function beatSession(cwd, id) {
+  try {
+    const latest = readSession(cwd, id);
+    if (latest) saveSession(touch(latest));
+  } catch {
+  }
+}
+function recordTurnEnd(cwd, base, isSession, stopReason) {
+  const latest = readSession(cwd, base.id) ?? base;
+  const closed = !isSession || latest.status === "closed";
+  const next = { ...latest, status: closed ? "closed" : "idle" };
+  delete next.ownerPid;
+  delete next.adapterPid;
+  delete next.adapterStartedAt;
+  if (stopReason !== void 0) next.lastStopReason = stopReason;
+  saveSession(touch(next));
+}
+async function promptWithLimits(connection, sessionId, text, cancelled, timeoutMs) {
+  const turn = connection.prompt(sessionId, text);
+  const stopped = cancelled.then(async () => {
+    connection.cancel(sessionId);
+    await Promise.race([turn, delay(CANCEL_GRACE_MS)]);
+    return "cancelled";
+  });
+  if (!timeoutMs) return Promise.race([turn, stopped]);
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      connection.cancel(sessionId);
+      reject(new AcpError("ACP_TURN_TIMEOUT", `ACP_TURN_TIMEOUT: ACP turn exceeded ${timeoutMs} ms`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([turn, stopped, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function delay(ms) {
+  return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+}
+
+// src/tools/acp-tools.ts
+var ACP_REPLY_MAX_BYTES = 8e3;
+var ACP_TOOL_DEFAULT_TIMEOUT_SECONDS = 600;
+function clipReply(text, eventsPath) {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= ACP_REPLY_MAX_BYTES) return text;
+  let end = ACP_REPLY_MAX_BYTES;
+  while (end > 0 && (bytes[end] & 192) === 128) end -= 1;
+  return `${bytes.subarray(0, end).toString("utf8")}
+[truncated: the full stream is in ${eventsPath}]`;
+}
+var schema = {
+  agent: external_exports.string().min(1).describe("Alias of an agent under acp.agents in .omc/config.json"),
+  task: external_exports.string().min(1).describe("The prompt"),
+  cwd: external_exports.string().optional().describe("Project directory (default: the server working directory)"),
+  mode: external_exports.enum(["run", "session"]).optional().describe("run (default) is one-shot; session keeps the agent session for resume"),
+  resume: external_exports.string().optional().describe("Continue this session: its id, its label, or the project last session"),
+  timeout: external_exports.number().positive().optional().describe(`Seconds (default ${ACP_TOOL_DEFAULT_TIMEOUT_SECONDS})`)
+};
+var acpRunTool = {
+  name: "acp_run",
+  description: 'Send one prompt to an external coding agent (ACP) and return its reply. The agent works with its own permissions. Pass mode "session" to keep the session, and resume to continue it.',
+  annotations: { openWorldHint: true },
+  schema,
+  handler: async (args) => {
+    try {
+      const input = external_exports.object(schema).parse(args);
+      assertAcpEnabled();
+      const cwd = (0, import_node_path10.resolve)(input.cwd ?? process.cwd());
+      const config2 = loadAcpConfig(cwd);
+      const resumed = input.resume === void 0 ? void 0 : resolveSessionTarget(cwd, input.resume);
+      if (resumed && resumed.alias !== input.agent) {
+        throw new AcpError("ACP_CONFIG_INVALID", `session ${resumed.id} belongs to agent "${resumed.alias}", not "${input.agent}"`);
+      }
+      const result = await runAcpTurn({
+        alias: input.agent,
+        spec: resolveAgentSpec(config2, input.agent),
+        cwd,
+        task: input.task,
+        permission: permissionContext(config2, false),
+        mode: resumed || input.mode === "session" ? "session" : "run",
+        ...resumed ? { resume: resumed } : {},
+        timeoutMs: Math.round((input.timeout ?? ACP_TOOL_DEFAULT_TIMEOUT_SECONDS) * 1e3)
+      });
+      const stopped = result.stopReason === "end_turn" ? "" : `
+[stopped: ${result.stopReason}]`;
+      return { content: [{ type: "text", text: `${clipReply(result.text, result.eventsPath)}${stopped}` }] };
+    } catch (error2) {
+      return { content: [{ type: "text", text: error2 instanceof Error ? error2.message : String(error2) }], isError: true };
+    }
+  }
+};
+var acpTools = [acpRunTool];
 
 // src/tools/binary/tools.ts
 var import_fs49 = require("fs");
@@ -36186,12 +37147,12 @@ var GhidraWorker = class {
     const installDir = ghidraInstallDir(env);
     const child = this.child ?? this.start(env, installDir);
     const id = this.nextId++;
-    return new Promise((resolve25, reject) => {
+    return new Promise((resolve28, reject) => {
       const timer = setTimeout(() => {
         this.fail(new Error(`Ghidra task ${op} timed out after ${timeoutMs} ms`));
         this.kill();
       }, timeoutMs);
-      this.current = { id, op, timeoutMs, resolve: resolve25, reject, timer };
+      this.current = { id, op, timeoutMs, resolve: resolve28, reject, timer };
       child.stdin.write(`${JSON.stringify({ ...payload, id, op })}
 `);
     });
@@ -36960,8 +37921,8 @@ var publishShape = {
 };
 var publishObject = external_exports.object(publishShape);
 var deleteObject = external_exports.object({ id: external_exports.string().describe("ID of the artifact, as listed by artifact_list.") });
-function parseWith(schema, args) {
-  const parsed = schema.safeParse(args ?? {});
+function parseWith(schema2, args) {
+  const parsed = schema2.safeParse(args ?? {});
   if (!parsed.success) {
     throw new Error(parsed.error.issues.map((issue2) => `${issue2.path.join(".") || "(args)"}: ${issue2.message}`).join("; "));
   }
@@ -37598,7 +38559,7 @@ async function settle(call, deployment, deadline) {
     );
   }
   if (Date.now() > deadline) throw new Error(`Vercel deployment ${deployment.id} was not ready after 10 minutes.`);
-  await new Promise((resolve25) => setTimeout(resolve25, POLL_MS));
+  await new Promise((resolve28) => setTimeout(resolve28, POLL_MS));
   return settle(call, await call("GET", `/v13/deployments/${deployment.id}`), deadline);
 }
 async function blobStores(call, projectId, name, request, kept) {
@@ -37709,19 +38670,23 @@ var GROUP_INSTRUCTIONS = {
   [TOOL_CATEGORIES.RESEARCH]: "research: research_start, research_ledger, research_exec, research_complete.",
   [TOOL_CATEGORIES.SSH]: "ssh: ssh_exec runs a command on a registered host.",
   [TOOL_CATEGORIES.IMAGE]: "image: generate_image creates and edits images.",
+  [TOOL_CATEGORIES.ACP]: "acp: acp_run sends one prompt to an external coding agent and returns its reply.",
   [TOOL_CATEGORIES.BINARY]: "binary: binary_open analyzes a binary with Ghidra; the other binary tools work on it.",
   [TOOL_CATEGORIES.ARTIFACT]: "artifact: artifact_publish, artifact_list and artifact_delete publish files to a public URL."
 };
 function buildOptInTools(env = process.env) {
   return [
+    ...groupOn(TOOL_CATEGORIES.ACP, env) ? tagCategory(acpTools, TOOL_CATEGORIES.ACP) : [],
     ...isToolGroupEnabled(TOOL_CATEGORIES.BINARY, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS) ? tagCategory(binaryTools, TOOL_CATEGORIES.BINARY) : [],
     ...isToolGroupEnabled(TOOL_CATEGORIES.ARTIFACT, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS) ? tagCategory(artifactTools({ providers: artifactProviders(env) }), TOOL_CATEGORIES.ARTIFACT) : []
   ];
 }
+function groupOn(group, env = process.env) {
+  if (!isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)) return false;
+  return group !== TOOL_CATEGORIES.ACP || isAcpEnabled(env);
+}
 function optInInstructions(env = process.env) {
-  const lines = OPT_IN_GROUPS.filter(
-    (group) => isToolGroupEnabled(group, env.OMC_ENABLE_TOOLS, env.OMC_DISABLE_TOOLS)
-  ).map((group) => GROUP_INSTRUCTIONS[group]);
+  const lines = OPT_IN_GROUPS.filter((group) => groupOn(group, env)).map((group) => GROUP_INSTRUCTIONS[group]);
   return lines.length > 0 ? lines.join("\n") : void 0;
 }
 
@@ -37775,8 +38740,8 @@ function zodTypeToJsonSchema(zodType) {
   }
   return result;
 }
-function zodToJsonSchema2(schema) {
-  const rawShape = schema instanceof external_exports.ZodObject ? schema.shape : schema;
+function zodToJsonSchema2(schema2) {
+  const rawShape = schema2 instanceof external_exports.ZodObject ? schema2.shape : schema2;
   const properties = {};
   const required2 = [];
   for (const [key, value] of Object.entries(rawShape)) {
@@ -37809,6 +38774,8 @@ function buildAllTools(env = process.env) {
     ...env.OMC_TASK_LIST === "1" ? [{ ...taskListTool, category: TOOL_CATEGORIES.TASK_LIST }] : [],
     // Opt-in: the agent-result tool is registered only when OMC_AGENT_RESULT=1 is set when the server starts.
     ...env.OMC_AGENT_RESULT === "1" ? [{ ...agentResultTool, category: TOOL_CATEGORIES.AGENT_RESULT }] : [],
+    // Opt-in: the agent_yield tool is registered only when OMC_AGENT_YIELD=1 is set when the server starts.
+    ...env.OMC_AGENT_YIELD === "1" ? [{ ...agentYieldTool, category: TOOL_CATEGORIES.AGENT }] : [],
     // Opt-in groups (OMC_ENABLE_TOOLS): off unless named.
     ...buildOptInTools(env)
   ];
