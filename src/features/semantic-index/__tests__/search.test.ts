@@ -158,6 +158,7 @@ describe('semanticIndexDbPath', () => {
   it('puts the index under the OMC state directory of the project', () => {
     const path = semanticIndexDbPath(root);
 
-    expect(path.endsWith(join('state', 'semantic-index', 'index.db'))).toBe(true);
+    expect(path).toContain(join('state', 'semantic-index'));
+    expect(path.endsWith('index.db')).toBe(true);
   });
 });

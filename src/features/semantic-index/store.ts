@@ -6,8 +6,9 @@
 
 import type { Database } from 'better-sqlite3';
 import { createRequire } from 'module';
+import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
-import { dirname, join } from 'path';
+import { dirname, join, resolve } from 'path';
 import { formatSwallowedError } from '../../lib/swallowed-error.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
@@ -58,9 +59,18 @@ export interface VectorRow {
   vector: Float32Array;
 }
 
-/** The index file of a project: <omcRoot>/state/semantic-index/index.db. */
+/**
+ * The index file of a project: <omcRoot>/state/semantic-index/index.db. When the state directory is not the root's own
+ * <root>/.omc (several repositories under one workspace marker, a submodule that resolves to its superproject, a
+ * centralized state directory), the file goes in a subdirectory named after the root, so a build of one root never
+ * prunes the rows of another.
+ */
 export function semanticIndexDbPath(root: string): string {
-  return join(getOmcRoot(root), 'state', 'semantic-index', 'index.db');
+  const literal = resolve(root);
+  const omcRoot = getOmcRoot(root);
+  const directory = join(omcRoot, 'state', 'semantic-index');
+  if (resolve(omcRoot) === join(literal, '.omc')) return join(directory, 'index.db');
+  return join(directory, createHash('sha256').update(literal).digest('hex').slice(0, 16), 'index.db');
 }
 
 /** Why the last automatic (SessionStart) build failed. `at` is an ISO time. */
@@ -202,8 +212,10 @@ export function loadVectorRows(db: Database): VectorRow[] {
   }));
 }
 
-export function chunkText(db: Database, id: number): string {
-  return (db.prepare('SELECT text FROM chunks WHERE id = ?').get(id) as { text: string }).text;
+/** The text of a chunk, or null when a build replaced the chunk since its id was read. */
+export function chunkText(db: Database, id: number): string | null {
+  const row = db.prepare('SELECT text FROM chunks WHERE id = ?').get(id) as { text: string } | undefined;
+  return row === undefined ? null : row.text;
 }
 
 /** The paths of the indexed files, sorted. Empty when there is no index. */
