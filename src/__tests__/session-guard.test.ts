@@ -333,19 +333,36 @@ describe('guard skill resolves the CLI', () => {
     return result.stdout;
   }
 
-  it('finds the CLI through the omc binary when neither plugin variable is set', () => {
-    // A standalone install: the omc binary sits in <package>/bin and the CLI in <package>/scripts.
-    const pkg = join(tmp, 'standalone', 'pkg');
+  it('finds the CLI through the omc binary when neither plugin variable is set, following the link npm installs', () => {
+    // A global npm install: <prefix>/bin/omc is a symlink to the package's bin entry, and the CLI sits in the package's scripts.
+    const prefix = join(tmp, 'standalone', 'prefix');
+    const pkg = join(prefix, 'lib', 'node_modules', 'oh-my-claude-sisyphus');
     mkdirSync(join(pkg, 'bin'), { recursive: true });
     mkdirSync(join(pkg, 'scripts'), { recursive: true });
+    mkdirSync(join(prefix, 'bin'), { recursive: true });
     writeFileSync(join(pkg, 'scripts', 'session-guard-cli.mjs'), '');
-    writeFileSync(join(pkg, 'bin', 'omc'), '#!/bin/sh\nexit 0\n');
-    chmodSync(join(pkg, 'bin', 'omc'), 0o755);
+    writeFileSync(join(pkg, 'bin', 'oh-my-claudecode.js'), '#!/usr/bin/env node\n');
+    chmodSync(join(pkg, 'bin', 'oh-my-claudecode.js'), 0o755);
+    symlinkSync('../lib/node_modules/oh-my-claude-sisyphus/bin/oh-my-claudecode.js', join(prefix, 'bin', 'omc'));
 
-    const resolved = resolveCli({ PATH: `${join(pkg, 'bin')}:${process.env.PATH ?? ''}`, CLAUDE_PLUGIN_ROOT: '', OMC_PLUGIN_ROOT: '' });
+    const resolved = resolveCli({ PATH: `${join(prefix, 'bin')}:${process.env.PATH ?? ''}`, CLAUDE_PLUGIN_ROOT: '', OMC_PLUGIN_ROOT: '' });
 
     expect(resolved).not.toBe('');
     expect(realpathSync(resolved)).toBe(realpathSync(join(pkg, 'scripts', 'session-guard-cli.mjs')));
+  });
+
+  it('falls back to the global npm root when no omc binary is on PATH', () => {
+    const root = join(tmp, 'npm-root', 'lib', 'node_modules');
+    mkdirSync(join(root, 'oh-my-claude-sisyphus', 'scripts'), { recursive: true });
+    writeFileSync(join(root, 'oh-my-claude-sisyphus', 'scripts', 'session-guard-cli.mjs'), '');
+    const stubBin = join(tmp, 'npm-stub');
+    mkdirSync(stubBin, { recursive: true });
+    writeFileSync(join(stubBin, 'npm'), `#!/bin/sh\n[ "$1" = root ] && [ "$2" = -g ] && echo '${root}'\n`);
+    chmodSync(join(stubBin, 'npm'), 0o755);
+
+    const resolved = resolveCli({ PATH: `${stubBin}:/usr/bin:/bin`, CLAUDE_PLUGIN_ROOT: '', OMC_PLUGIN_ROOT: '' });
+
+    expect(resolved).toBe(join(root, 'oh-my-claude-sisyphus', 'scripts', 'session-guard-cli.mjs'));
   });
 
   it('uses CLAUDE_PLUGIN_ROOT when it is set', () => {
