@@ -88,12 +88,12 @@ describe('collectDiscord', () => {
   it('retries one 429 after retry_after and reads the channel', async () => {
     const inner = twoPageChannel();
     let limited = false;
-    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+    const fetchImpl = vi.fn(async (url: string) => {
       if (!limited) {
         limited = true;
         return jsonResponse({ message: 'You are being rate limited.', retry_after: 0 }, 429);
       }
-      return inner(url, init);
+      return inner(url);
     });
     const messages = await collectDiscord({
       channelId: DISCORD_CHANNEL,
