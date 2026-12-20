@@ -16,6 +16,7 @@ import { mediaFrameTool } from '../../src/tools/media-tools.js';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO, 'scripts', 'media-understanding.mjs');
+const SKILL_INJECTOR = join(REPO, 'scripts', 'skill-injector.mjs');
 const SLEEP = ['/bin/sleep', '/usr/bin/sleep'].find((path) => existsSync(path)) ?? 'sleep';
 const CAT = ['/bin/cat', '/usr/bin/cat'].find((path) => existsSync(path)) ?? 'cat';
 
@@ -65,9 +66,9 @@ function fakeRecognizer(name: string, text: string, exit = 0): void {
   fake(name, `echo call >> "${callsFile(name)}"\n${PARSE_OUT}\nprintf '%s' '${text}' > "$out/a.txt"\nexit ${exit}`);
 }
 
-function runHook(prompt: string, env: Record<string, string> = {}, cwd = paths.project) {
+function runHook(prompt: string, env: Record<string, string> = {}, cwd = paths.project, hook = HOOK) {
   const started = Date.now();
-  const result = spawnSync(process.execPath, [HOOK], {
+  const result = spawnSync(process.execPath, [hook], {
     cwd,
     input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 'media-test', cwd, prompt }),
     encoding: 'utf8',
@@ -282,5 +283,43 @@ describe('media_frame registration', () => {
   it('is registered only with OMC_MEDIA_UNDERSTANDING=1', () => {
     expect(buildOptInTools({ OMC_MEDIA_UNDERSTANDING: '1' }).map((tool) => tool.name)).toContain('media_frame');
     expect(buildOptInTools({}).map((tool) => tool.name)).not.toContain('media_frame');
+  });
+});
+
+describe('media understanding step of skill-injector', () => {
+  it('adds the transcript to the context that skill-injector answers with, while the switch is on', () => {
+    fakeRecognizer('whisper', 'ala ma kota');
+    const context = contextOf(runHook(`przeczytaj ${paths.audio}`, {}, paths.project, SKILL_INJECTOR).stdout);
+    expect(context).toContain('[Audio]');
+    expect(context).toContain('ala ma kota');
+  });
+
+  it('adds no media context and runs no recognizer while the switch is off', () => {
+    fakeRecognizer('whisper', 'ala ma kota');
+    const result = runHook(`przeczytaj ${paths.audio}`, { OMC_MEDIA_UNDERSTANDING: '' }, paths.project, SKILL_INJECTOR);
+    expect(result.stdout.trim()).toBe('{"continue":true,"suppressOutput":true}');
+    expect(calls('whisper')).toBe(0);
+  });
+});
+
+describe('media understanding hook: .omc root', () => {
+  it('keeps the cache and the contact sheet in the repository .omc when the prompt runs in a subdirectory', () => {
+    spawnSync('git', ['init', '-q', paths.project]);
+    fakeRecognizer('whisper', 'ala ma kota');
+    const sub = join(paths.project, 'sub');
+    mkdirSync(sub);
+    const audio = join(sub, 'b.mp3');
+    writeFileSync(audio, Buffer.alloc(4096, 'x'));
+    const result = runHook(`przeczytaj ${audio}`, {}, sub);
+    expect(contextOf(result.stdout)).toContain('ala ma kota');
+    expect(existsSync(join(paths.project, '.omc', 'state', 'media-cache'))).toBe(true);
+    expect(existsSync(join(sub, '.omc'))).toBe(false);
+  });
+
+  it('outside git, keeps the cache in the project .omc and never in the home directory', () => {
+    fakeRecognizer('whisper', 'ala ma kota');
+    runHook(`przeczytaj ${paths.audio}`);
+    expect(existsSync(join(paths.project, '.omc', 'state', 'media-cache'))).toBe(true);
+    expect(existsSync(join(paths.home, '.omc'))).toBe(false);
   });
 });

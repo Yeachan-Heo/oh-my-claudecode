@@ -199,3 +199,122 @@ describe("transcribeQueued", () => {
     expect(seen.body).toMatch(/name="language"\r\n\r\npl\r\n/);
   });
 });
+
+describe("transcribeQueued order, empty text, limits and deadline", () => {
+  let dir: string;
+  let audio: string;
+  const names = ["OMC_VOICE_STT_CMD", "OMC_VOICE_STT_URL", "OMC_VOICE_LANG"] as const;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omc-queue-order-"));
+    audio = join(dir, "a.mp3");
+    writeFileSync(audio, Buffer.alloc(2048, "x"));
+    for (const name of names) saved[name] = process.env[name];
+    for (const name of names) delete process.env[name];
+  });
+
+  afterEach(() => {
+    for (const name of names) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A local recognizer stand-in: logs each call and writes `text` as the transcript in its --output_dir. */
+  function localRecognizer(bins: string, name: string, text: string, exit = 0): void {
+    mkdirSync(bins, { recursive: true });
+    const file = join(bins, name);
+    writeFileSync(
+      file,
+      [
+        "#!/bin/sh",
+        `echo call >> "${join(dir, `${name}.calls`)}"`,
+        'out=""; while [ $# -gt 0 ]; do case "$1" in --output_dir|--output-dir) out="$2"; shift;; esac; shift; done',
+        `printf '%s' '${text}' > "$out/a.txt"`,
+        `exit ${exit}`,
+        "",
+      ].join("\n"),
+    );
+    chmodSync(file, 0o755);
+  }
+
+  /** The configured recognizer (OMC_VOICE_STT_CMD): logs each call and prints `text` on stdout. */
+  function configuredRecognizer(text: string, exit = 0): string {
+    const file = join(dir, "configured-stt");
+    writeFileSync(
+      file,
+      ["#!/bin/sh", `echo call >> "${join(dir, "configured.calls")}"`, exit === 0 ? `echo '${text}'` : "", `exit ${exit}`, ""].join("\n"),
+    );
+    chmodSync(file, 0o755);
+    return `${file} {audio_path}`;
+  }
+
+  const calls = (name: string): number =>
+    existsSync(join(dir, `${name}.calls`)) ? readFileSync(join(dir, `${name}.calls`), "utf8").split("\n").filter(Boolean).length : 0;
+
+  it("runs the configured recognizer before the local ones", async () => {
+    const bins = join(dir, "bin");
+    localRecognizer(bins, "parakeet-mlx", "local");
+    const env = { ...process.env, PATH: bins, OMC_VOICE_STT_CMD: configuredRecognizer("configured") };
+    await expect(transcribeQueued(audio, { env })).resolves.toEqual({ text: "configured" });
+    expect(calls("parakeet-mlx")).toBe(0);
+  });
+
+  it("tries parakeet-mlx before whisper when both are on the PATH", async () => {
+    const bins = join(dir, "bin");
+    localRecognizer(bins, "parakeet-mlx", "parakeet");
+    localRecognizer(bins, "whisper", "whisper");
+    await expect(transcribeQueued(audio, { env: { ...process.env, PATH: bins } })).resolves.toEqual({ text: "parakeet" });
+    expect(calls("whisper")).toBe(0);
+  });
+
+  it("returns empty text only when every recognizer printed none, and calls each one", async () => {
+    const bins = join(dir, "bin");
+    localRecognizer(bins, "parakeet-mlx", "");
+    localRecognizer(bins, "whisper", "");
+    await expect(transcribeQueued(audio, { env: { ...process.env, PATH: bins } })).resolves.toEqual({ text: "" });
+    expect(calls("parakeet-mlx")).toBe(1);
+    expect(calls("whisper")).toBe(1);
+  });
+
+  it("throws, and does not return empty text, when one recognizer printed none and another failed", async () => {
+    const bins = join(dir, "bin");
+    localRecognizer(bins, "parakeet-mlx", "");
+    localRecognizer(bins, "whisper", "nie", 1);
+    const failure = transcribeQueued(audio, { env: { ...process.env, PATH: bins } }).then(
+      () => null,
+      (error: Error) => error,
+    );
+    expect((await failure)?.message).toMatch(/returned no text.*exit code 1/);
+  });
+
+  it("accepts a file of exactly maxBytes and refuses one byte more before any recognizer runs", async () => {
+    const bins = join(dir, "bin");
+    localRecognizer(bins, "whisper", "w");
+    const env = { ...process.env, PATH: bins };
+    await expect(transcribeQueued(audio, { env, maxBytes: 2048 })).resolves.toEqual({ text: "w" });
+    await expect(transcribeQueued(audio, { env, maxBytes: 2047 })).rejects.toThrow(/larger than OMC_MEDIA_MAX_BYTES/);
+    expect(calls("whisper")).toBe(1);
+  });
+
+  it("starts no recognizer when the deadline has already passed", async () => {
+    const bins = join(dir, "bin");
+    localRecognizer(bins, "whisper", "w");
+    const env = { ...process.env, PATH: bins };
+    await expect(transcribeQueued(audio, { env, deadlineAt: 1000, now: () => 2000 })).rejects.toThrow(/deadline reached/);
+    expect(calls("whisper")).toBe(0);
+  });
+
+  it("ends the queue at the deadline between two recognizers, without starting the second", async () => {
+    const bins = join(dir, "bin");
+    localRecognizer(bins, "whisper", "w");
+    const times = [0, 2000];
+    const now = () => times.shift() ?? 2000;
+    const env = { ...process.env, PATH: bins, OMC_VOICE_STT_CMD: configuredRecognizer("", 1) };
+    await expect(transcribeQueued(audio, { env, deadlineAt: 1000, now })).rejects.toThrow(/deadline reached/);
+    expect(calls("configured")).toBe(1);
+    expect(calls("whisper")).toBe(0);
+  });
+});
