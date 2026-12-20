@@ -13,7 +13,7 @@ describe('comment-checker comment detection', () => {
   it('still flags a real line comment that follows a string literal', () => {
     const result = checkForComments(
       'src/api.ts',
-      'const endpoint = "https://api.example.com/v1"; // unnecessary note\n'
+      'const endpoint = "https://api.example.com/v1"; // unnecessary explanation\n'
     );
     expect(result.hasComments).toBe(true);
     expect(result.count).toBe(1);
