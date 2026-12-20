@@ -668,6 +668,67 @@ describe('workflow-drift-guard Stop hook', () => {
     }
   });
 
+  it('does not read an unimplemented throw that sits in a string or a comment', () => {
+    for (const body of [
+      "const sample = \"throw new Error('TODO')\";\n",
+      '// throw new Error("Not implemented");\nexport const ok = 1;\n',
+      '/* throw new Error("stub"); */\nexport const ok = 2;\n',
+      '/**\n * throw new Error("Not implemented");\n */\nexport const ok = 3;\n',
+      "const fixture = 'export function f() {\\n  throw new Error(\"Not implemented\");\\n}\\n';\n",
+    ]) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, 'index.ts'), body);
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd }));
+    }
+  });
+
+  it('blocks a completion claim that shares a clause with a trailing question', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const message of ['Done, want me to push?', 'Everything is fixed, anything else?']) {
+      expect(runGuard({ hook_event_name: 'Stop', last_assistant_message: message, cwd }).decision).toBe('block');
+    }
+  });
+
+  it('treats a question closed by brackets, quotes or !? marks as a question', () => {
+    const cwd = makeRepo();
+    writeFileSync(join(cwd, 'index.ts'), 'export function next() {\n  // TODO: implement follow-up\n  return 1;\n}\n');
+
+    for (const question of ['(Is it done in the other file?)', '"Should I mark it done?"', 'Is it done?!', 'Is it done?"']) {
+      expectPass(runGuard({ hook_event_name: 'Stop', last_assistant_message: question, cwd }));
+    }
+  });
+
+  it('reads a TODO after an apostrophe inside a block comment', () => {
+    const cases: Array<[string, string]> = [
+      ['index.ts', "export function next() {\n  /* don't ship: TODO: implement auth */\n  return 1;\n}\n"],
+      ['index.ts', "/**\n * it's a TODO: implement auth\n */\nexport const next = 1;\n"],
+    ];
+    for (const [path, body] of cases) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, path), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain('placeholder TODO');
+    }
+  });
+
+  it('reads a line comment after a path, a postfix increment or a shell home path', () => {
+    const cases: Array<[string, string]> = [
+      ['deploy.sh', './deploy.sh   # TODO: implement rollback\n'],
+      ['index.ts', 'export const half = i++ / 2; // TODO: implement follow-up\n'],
+      ['setup.sh', 'cd ~/proj # TODO: implement rollback\n'],
+    ];
+    for (const [path, body] of cases) {
+      const cwd = makeRepo();
+      writeFileSync(join(cwd, path), body);
+      const result = runGuard({ hook_event_name: 'Stop', last_assistant_message: 'Implemented and complete.', cwd });
+      expect(result.decision).toBe('block');
+      expect(result.reason).toContain('placeholder TODO');
+    }
+  });
+
   it.each([
     '작업을 모두 완료했습니다.',
     '버그를 고쳤습니다.',
