@@ -116,11 +116,14 @@ describe('alias-retirement registry', () => {
     // Raised 98 -> 99 canonical when annotate shipped as a real skill directory; an addition, not an alias retirement.
     // Raised 99 -> 100 canonical when streamdeck-cmux shipped as a real skill directory; an addition, not an alias retirement.
     // Raised 100 -> 101 canonical when webchat shipped as a real skill directory; an addition, not an alias retirement.
+    // Raised 101 -> 102 canonical when km shipped as a real skill directory; an addition, not an alias retirement.
+    // Raised 102 -> 103 canonical when doc-delivery shipped as a real skill directory; an addition, not an alias retirement.
+    // Raised 103 -> 104 canonical when whats-new shipped as a real skill directory; an addition, not an alias retirement.
     const all = createBuiltinSkills();
-    expect(all).toHaveLength(103);
+    expect(all).toHaveLength(106);
     const canonical = all.filter((s) => !s.aliasOf);
     const aliases = all.filter((s) => !!s.aliasOf);
-    expect(canonical).toHaveLength(101);
+    expect(canonical).toHaveLength(104);
     expect(aliases).toHaveLength(2);
     expect(aliases.map((s) => s.name).sort()).toEqual(['cancel-ralph', 'psm'].sort());
   });

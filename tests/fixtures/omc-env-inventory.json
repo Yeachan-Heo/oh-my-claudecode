@@ -522,6 +522,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_KNOWLEDGE_MODE",
+      "class": "public"
+    },
+    {
       "name": "OMC_LOCK_DEBUG",
       "class": "internal"
     },
@@ -1134,6 +1138,14 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TERM_CONTEXT_WINDOW",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TERM_SESSION",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEST_BOOT_ID",
       "class": "internal"
     },
@@ -1250,6 +1262,58 @@
       "class": "internal"
     },
     {
+      "name": "OMC_VOICE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_LANG",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_LIST_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REC_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_REWRITE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_KEY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_STT_URL",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TELEGRAM_REPLY",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_TTS_WAV_CMD",
+      "class": "public"
+    },
+    {
+      "name": "OMC_VOICE_WAKE_CMD",
+      "class": "public"
+    },
+    {
       "name": "OMC_WATCH",
       "class": "public"
     },
@@ -1272,6 +1336,10 @@
     {
       "name": "OMC_WEBHOOK",
       "class": "internal"
+    },
+    {
+      "name": "OMC_WHATS_NEW_NOTICE",
+      "class": "public"
     },
     {
       "name": "OMC_WORKER_LAUNCH_ATTEMPT_ID",
