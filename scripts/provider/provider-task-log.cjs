@@ -22,8 +22,9 @@
 // assistant row has non-empty text), success_without_changes (git diff base..branch empty with status success;
 // without the branch or the repo the git fields stay null and there is no warning), model_mismatch. The failure
 // class comes from the worker event journal (the class field). Extra fields: branch, base_sha (12 characters, so
-// it survives the redaction of 40+ character blobs; the base is the merge-base with HEAD, or the task-start SHA
-// recorded in the task file when the worker branch is already an ancestor of HEAD), files_changed/added/removed
+// it survives the redaction of 40+ character blobs; the base is the merge-base with HEAD, or when the worker branch
+// is already an ancestor of HEAD the worktree baseCommit (the branch's actual base) and then the task-start SHA
+// recorded in the task file), files_changed/added/removed
 // (numbers only, from git diff --shortstat, no file paths) and the options of taskRow(id, opts) and writeRow(id, opts): { env, profile,
 // git: false (skips git), gitBin }; the git binary is opts.gitBin, then OMC_PROVIDER_TASK_GIT_BIN, then 'git'.
 // Redaction (mask) is applied to every text field of the row and of the header: no task text, answers, paths or secrets.
@@ -35,7 +36,7 @@
 const { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const { homedir } = require('node:os');
-const { join } = require('node:path');
+const { dirname, join } = require('node:path');
 const { loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
 const { liveChange } = require('./lib/git-integrity.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -195,9 +196,56 @@ const parseShortstat = (text) => {
 // Branch or repo missing: the fields stay null and there is no success_without_changes warning.
 // The base is the merge-base with HEAD of the lead repo. When the lead has already merged the worker branch into HEAD
 // (or OMC_TEAMS_AUTO_MERGE did), the branch tip is an ancestor of HEAD and merge-base returns that tip, so the diff
-// would be empty despite committed work; the task-start SHA recorded in the task file (start_sha) is then the base.
-// Without start_sha (older task files or a non-git cwd at start) the merge-base stays the base.
+// would be empty despite committed work; the worktree baseCommit recorded when ensureWorkerWorktree created the branch
+// is then the base (the task-start SHA is the fallback when the metadata is missing). The worktree baseCommit is used
+// before start_sha because the lead can commit between the task-start snapshot and worktree creation: the branch is
+// then created from that newer HEAD, and start_sha would count the lead commit as worker work.
+// Without worktree metadata or start_sha (older task files or a non-git cwd at start) the merge-base stays the base.
 const SHA_RE = /^[0-9a-f]{40,}$/;
+const sanitizeName = (name) => String(name).replace(/[^a-zA-Z0-9-]/g, '');
+// Actual base of a worker branch from the team worktree metadata (worktrees.json, state/team or legacy team-bridge).
+// Only a valid commit that is an ancestor of the branch is accepted; null when no metadata entry matches.
+const worktreeBaseCommit = (team, worker, branch, cwd, env, opts) => {
+  const safeTeam = sanitizeName(team);
+  if (!safeTeam) return null;
+  const roots = [cwd];
+  const add = (list, value) => { if (typeof value === 'string' && value && !list.includes(value)) list.push(value); };
+  const top = git(['rev-parse', '--show-toplevel'], cwd, env, opts);
+  if (top.code === 0 && top.out) add(roots, top.out);
+  const superTop = git(['rev-parse', '--show-superproject-working-tree'], cwd, env, opts);
+  if (superTop.code === 0 && superTop.out) add(roots, superTop.out);
+  let dir = cwd;
+  for (let i = 0; i < 64; i++) {
+    if (existsSync(join(dir, '.omc-workspace'))) { add(roots, dir); break; }
+    const up = dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  const omcRoots = [];
+  for (const root of roots) add(omcRoots, join(root, '.omc'));
+  if (env.OMC_STATE_DIR) {
+    add(omcRoots, env.OMC_STATE_DIR);
+    try { for (const entry of readdirSync(env.OMC_STATE_DIR)) add(omcRoots, join(env.OMC_STATE_DIR, entry)); } catch { /* no centralized state */ }
+  }
+  for (const root of omcRoots) {
+    const files = [join(root, 'state', 'team', safeTeam, 'worktrees.json'), join(root, 'state', 'team-bridge', safeTeam, 'worktrees.json')];
+    for (const file of files) {
+      let entries;
+      try { entries = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!entry || entry.workerName !== worker) continue;
+        const base = typeof entry.baseCommit === 'string' && SHA_RE.test(entry.baseCommit) ? entry.baseCommit : null;
+        if (!base) continue;
+        const verified = git(['rev-parse', '--verify', '--quiet', `${base}^{commit}`], cwd, env, opts);
+        if (verified.code !== 0 || verified.out !== base) continue;
+        if (git(['merge-base', '--is-ancestor', base, branch], cwd, env, opts).code !== 0) continue;
+        return base;
+      }
+    }
+  }
+  return null;
+};
 const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const out = { branch: null, base_sha: null, files_changed: null, added: null, removed: null, success_without_changes: false };
   if (opts?.git === false || !worker || !cwd) return out;
@@ -206,11 +254,11 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   out.branch = branch;
   let baseSha = null;
   const start = typeof startSha === 'string' && SHA_RE.test(startSha) ? startSha : null;
-  if (start) {
-    const verified = git(['rev-parse', '--verify', '--quiet', `${start}^{commit}`], cwd, env, opts);
-    if (verified.code === 0 && verified.out === start) {
-      const integrated = git(['merge-base', '--is-ancestor', branch, 'HEAD'], cwd, env, opts);
-      if (integrated.code === 0) baseSha = start;
+  if (git(['merge-base', '--is-ancestor', branch, 'HEAD'], cwd, env, opts).code === 0) {
+    baseSha = worktreeBaseCommit(team, worker, branch, cwd, env, opts);
+    if (!baseSha && start) {
+      const verified = git(['rev-parse', '--verify', '--quiet', `${start}^{commit}`], cwd, env, opts);
+      if (verified.code === 0 && verified.out === start) baseSha = start;
     }
   }
   if (!baseSha) {

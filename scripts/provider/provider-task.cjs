@@ -24,7 +24,8 @@
 // start [--cwd DIR] [--brief FILE] [--max-tool-calls N] [--] TEXT: quota gate (refusal: exit 4), a check of a free
 // session slot without taking it (none: exit 3), the task file, then a detached `_start` process; prints the id at
 // once. Once `_start` holds the start lock and the cwd is a git repository, the task file records start_sha (HEAD at
-// that moment) for the journal's diff base after a worker branch merge. `_start` takes the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock (starts in one directory do
+// that moment) as the journal's fallback diff base after a worker branch merge (the worktree metadata baseCommit wins
+// when present). `_start` takes the start lock <stateDir>/locks/start-<sha1(realpath cwd)>.lock (starts in one directory do
 // not run in parallel), records omc_started_at, runs provider-team with `1:claude:executor --no-decompose TEXT`,
 // confirms the real team name from the team state directory (a state that appears after the name poll is looked up
 // again after provider-team ends: the record and the self-removal of a cancelled task use its actual name). The

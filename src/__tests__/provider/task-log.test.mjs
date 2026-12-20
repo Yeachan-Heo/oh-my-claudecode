@@ -568,4 +568,54 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     assert.equal(w.removed, 1);
     assert.ok(!w.warnings.includes('success_without_changes'), 'a valid success with work outside the cwd is not downgraded');
   });
+
+  it('(24) a lead commit between task start and worktree creation: the worktree baseCommit is the diff base, so an empty worker branch is zero changes and worker work counts only itself', () => {
+    const { taskRow } = logModule();
+    const runCase = (label, workerCommit, merge) => {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${label}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'base\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${label}: git add base`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${label}: git commit base`);
+      const startSha = git('rev-parse', 'HEAD').stdout.trim();
+      // Lead commit after the task-start snapshot, before ensureWorkerWorktree creates the branch from the newer HEAD.
+      writeFileSync(join(repo, 'b.txt'), 'lead\n');
+      assert.equal(git('add', 'b.txt').status, 0, `${label}: git add lead`);
+      assert.equal(git('commit', '-q', '-m', 'lead').status, 0, `${label}: git commit lead`);
+      const worktreeBase = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      assert.equal(git('checkout', '-q', '-b', branch).status, 0, `${label}: checkout branch`);
+      if (workerCommit) {
+        writeFileSync(join(repo, 'a.txt'), 'worker work\n');
+        assert.equal(git('commit', '-q', '-am', 'worker').status, 0, `${label}: worker commit`);
+      }
+      assert.equal(git('checkout', '-q', main).status, 0, `${label}: back to main`);
+      if (merge) assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge worker', branch).status, 0, `${label}: merge`);
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo, start_sha: startSha }));
+      const metaDir = join(repo, '.omc', 'state', 'team', z.team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: worktreeBase }]));
+      const w = taskRow(z.id, { env: f.env });
+      assert.equal(w.branch, branch, `${label}: branch`);
+      assert.equal(w.base_sha, worktreeBase.slice(0, 12), `${label}: worktree baseCommit is the base, not the earlier start_sha`);
+      if (workerCommit) {
+        assert.equal(w.files_changed, 1, `${label}: only the worker change counts`);
+        assert.equal(w.added, 1, `${label}: added`);
+        assert.equal(w.removed, 1, `${label}: removed`);
+        assert.ok(!w.warnings.includes('success_without_changes'), `${label}: worker work is not downgraded`);
+      } else {
+        assert.equal(w.files_changed, 0, `${label}: no worker commit reads as zero changes`);
+        assert.equal(w.added, 0, `${label}: added zero`);
+        assert.equal(w.removed, 0, `${label}: removed zero`);
+        assert.ok(w.warnings.includes('success_without_changes'), `${label}: empty success is downgraded`);
+      }
+    };
+    runCase('no worker commit, branch is an ancestor of HEAD', false, false);
+    runCase('worker commit, branch merged into HEAD', true, true);
+  });
 });
