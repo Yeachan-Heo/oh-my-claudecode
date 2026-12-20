@@ -2185,6 +2185,13 @@ describe('task list: the open tasks line of SessionStart', () => {
     expect(L.openTasksLine(null)).toBe('');
   });
 
+  it('openTasksLine leaves abandoned tasks out, like renderList, and lists the in-progress task before the overflow', () => {
+    expect(L.openTasksLine({ items: [{ content: 'ship the report', status: 'abandoned' }, { content: 'write the tests', status: 'in_progress' }] })).toBe('Open tasks: [in progress] write the tests');
+    expect(L.openTasksLine({ items: [{ content: 'ship the report', status: 'abandoned' }] })).toBe('');
+    const dropped = Array.from({ length: 10 }, (_, i) => ({ content: `drop ${i}`, status: 'abandoned' }));
+    expect(L.openTasksLine({ items: [...dropped, { content: 'write the tests', status: 'in_progress' }] })).toBe('Open tasks: [in progress] write the tests');
+  });
+
   it('openTasksLine shows at most 10 open tasks of at most 120 characters each, and counts the rest', () => {
     const many = Array.from({ length: 12 }, (_, i) => ({ content: `task ${i + 1} ${'z'.repeat(200)}`, status: 'pending' }));
     const parts = L.openTasksLine({ items: many }).split('; ');
