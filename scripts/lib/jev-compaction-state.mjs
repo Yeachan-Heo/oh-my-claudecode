@@ -9,7 +9,7 @@
  *
  * 1. Work-state registry. PostToolUse (post-tool-verifier.mjs) and PostToolUseFailure
  *    (post-tool-use-failure.mjs) append small events per session and agent to
- *    <state dir>/compaction-registry/<session>--<agent|main>.jsonl: files changed by
+ *    <state dir>/compaction-registry/<session>.<agent|main>.jsonl: files changed by
  *    Write/Edit/MultiEdit/NotebookEdit, git commands that change a repository, open tasks (TodoWrite,
  *    TaskCreate, TaskUpdate, a plan tool's `items`) and the last tool error until a successful call of
  *    the same tool with the same key. Appending keeps parallel hooks from losing each other's events;
@@ -157,13 +157,14 @@ function archiveSegment(id) {
 const oneLine = (s, max) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '…' : t; };
 const sleepSync = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* no wait */ } };
 
+// The session and the agent are joined by a dot: safeName never yields a dot, so the join is unambiguous, while a `--` could also occur inside an id.
 export function registryPath(sessionId, agentId, env = process.env) {
-  return join(stateDirOf(env), 'compaction-registry', `${safeName(sessionId)}--${agentId ? safeName(agentId) : 'main'}.jsonl`);
+  return join(stateDirOf(env), 'compaction-registry', `${safeName(sessionId)}.${agentId ? safeName(agentId) : 'main'}.jsonl`);
 }
 
 /** The file the module writes the owner's prohibitions to before the host's summary runs (OMC_JEV_COMPACT_BINDING=active). */
 export function bindingPath(sessionId, agentId, env = process.env) {
-  return join(stateDirOf(env), 'compaction-binding', `${safeName(sessionId)}--${agentId ? safeName(agentId) : 'main'}.json`);
+  return join(stateDirOf(env), 'compaction-binding', `${safeName(sessionId)}.${agentId ? safeName(agentId) : 'main'}.json`);
 }
 
 // Small whole-file state; a failed write keeps the old content (the next event writes again).
@@ -534,13 +535,13 @@ export function restoreJevCheckpoint(sessionId, env = process.env, omcRoot, writ
     if (!picked) return null;
     const target = join(omcRoot, 'state', 'checkpoints'); // the directory the upstream restore reads
     mkdirSync(target, { recursive: true });
-    const base = `checkpoint-${picked.checkpoint.created_at.replace(/[:.]/g, '-')}`; // the upstream file name
+    // The upstream file name, with the session: two sessions can share a created_at, and writeAtomic would replace the other one's file.
+    const base = `checkpoint-${picked.checkpoint.created_at.replace(/[:.]/g, '-')}-${archiveSegment(sessionId)}`;
     let destination = join(target, `${base}.json`);
     if (!writeAtomic(destination, picked.raw)) {
       destination = join(target, `${base}-${process.pid}.json`); // name clash fallback
       if (!writeAtomic(destination, picked.raw)) return null;
     }
-    try { rmSync(join(dir, picked.name), { force: true }); } catch { /* the marker claims the checkpoint anyway */ }
     try {
       for (const name of readdirSync(target)) { // retention of the checkpoints directory
         if (!/^checkpoint-.+\.json$/.test(name)) continue; // the file pattern the upstream restore reads
@@ -548,16 +549,21 @@ export function restoreJevCheckpoint(sessionId, env = process.env, omcRoot, writ
       }
     } catch { /* retention never breaks the restore */ }
     const prepared = preparePreCompactCheckpointRestore(omcRoot, sessionId, writers);
-    if (!prepared) return null;
+    if (!prepared) return null; // the source stays in the state dir
     const status = claimPreCompactCheckpointRestore(omcRoot, sessionId, prepared.path, prepared.created_at, prepared.mtime_ms, prepared.checkpoint_sha256);
-    return status === 'written' ? prepared.text : null; // contended: the next SessionStart restores it
+    if (status !== 'written') return null; // contended: the source stays, the next SessionStart restores it
+    try { rmSync(join(dir, picked.name), { force: true }); } catch { /* the marker claims the checkpoint anyway */ }
+    return prepared.text;
   } catch { return null; }
 }
 
 // The session's spool files: [{name, record}], record undefined for an unreadable file.
 function readSpool(spoolDir, sessionId) {
+  // The hook writes <safe session>--<Date.now()>-<base36>.json; the rest after the prefix must have exactly that shape, so the
+  // records of a session whose id starts with this one and contains -- are not taken.
+  const prefix = `${safeName(sessionId)}--`;
   let names = [];
-  try { names = readdirSync(spoolDir).filter((n) => n.startsWith(`${safeName(sessionId)}--`) && n.endsWith('.json')).sort(); } catch { return []; }
+  try { names = readdirSync(spoolDir).filter((n) => n.startsWith(prefix) && /^\d+-[A-Za-z0-9]*\.json$/.test(n.slice(prefix.length))).sort(); } catch { return []; }
   return names.map((name) => {
     let record;
     try { record = JSON.parse(readRegularFile(join(spoolDir, name))); } catch { record = undefined; }

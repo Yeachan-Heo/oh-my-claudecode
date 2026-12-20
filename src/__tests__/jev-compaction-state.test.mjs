@@ -983,7 +983,7 @@ describe('jev-compaction-state: the Jev checkpoint restored after a compaction (
     expect(out.context).toContain('- Last action: Edit (/work/app/parser.ts)');
     expect(out.context).toContain('- Recent files: /work/app/parser.ts');
     expect(jevFiles(dir)).toEqual([]);
-    expect(readdirSync(join(omcRoot, 'state', 'checkpoints'))).toEqual([`checkpoint-${created.replace(/[:.]/g, '-')}.json`]);
+    expect(readdirSync(join(omcRoot, 'state', 'checkpoints'))).toEqual([`checkpoint-${created.replace(/[:.]/g, '-')}-${sid}.json`]);
     spoolRecord(spool, sid, { result: 'jev', window: 1_000_000 });
     expect(afterSessionStart({ session_id: sid, source: 'compact' }, { omcRoot }, env)).toEqual({});
   });

@@ -755,7 +755,7 @@ describe('session-start with the text cleaning switch', () => {
       if (workspaceId) writeFileSync(join(fixture.project, '.omc-workspace'), `{"id":"${workspaceId}"}\n`);
       const registry = join(fixture.stateDir, 'jev-log', 'compaction-registry');
       mkdirSync(registry, { recursive: true });
-      writeFileSync(join(registry, `${sessionId}--main.jsonl`), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+      writeFileSync(join(registry, `${sessionId}.main.jsonl`), rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
       const out = runHook('session-start.mjs', {
         hook_event_name: 'SessionStart', session_id: sessionId, cwd: fixture.project, source: 'compact',
       // parseJevEnv turns the point off without a key; the placeholder enables the local compaction point only (OMC_JEV names no other point).
