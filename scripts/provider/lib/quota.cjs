@@ -45,16 +45,17 @@ function quotaLevel(windowPercent, weekPercent, limits) {
   return a === QUOTA_LEVELS.STOP || b === QUOTA_LEVELS.STOP ? QUOTA_LEVELS.STOP : a ?? b;
 }
 
-// The 5 h and week buckets of a quota response. A TOKENS_LIMIT with unit 3 or 6 is classed by its unit.
-// One without a unit is classed by reset time as parseZaiResponse (src/hud/usage-api.ts) does: the earliest
-// reset is the 5 h window and the next one the week.
+// The 5 h and week buckets of a quota response. The 5 h window is the unit 3 bucket, or else the unitless
+// bucket with the earliest reset; the week is the unit 6 bucket, or else the next unitless bucket.
+// Other units and TIME_LIMIT are ignored. parseZaiResponse (src/hud/usage-api.ts) also counts other units
+// and can pick other buckets, so the HUD and this gate can disagree on mixed responses.
 function windowBuckets(limits) {
-  const tokens = limits.filter((l) => (l?.type === 'TOKENS_LIMIT' || l?.type === 'TIME_LIMIT') && typeof l.percentage === 'number');
+  const tokens = limits.filter((l) => l?.type === 'TOKENS_LIMIT' && typeof l.percentage === 'number');
   const resetKey = (l) => (Number.isFinite(l.nextResetTime) && l.nextResetTime > 0 ? l.nextResetTime : Infinity);
   const unitless = tokens
-    .filter((l) => l.unit !== 3 && l.unit !== 6)
-    .sort((a, b) => (resetKey(a) === resetKey(b) ? b.percentage - a.percentage : resetKey(a) - resetKey(b)));
-  const windowLimit = unitless[0] ?? tokens.find((l) => l.unit === 3);
+    .filter((l) => l.unit == null)
+    .sort((a, b) => (resetKey(a) === resetKey(b) ? a.percentage - b.percentage : resetKey(a) - resetKey(b)));
+  const windowLimit = tokens.find((l) => l.unit === 3) ?? unitless[0];
   const weekLimit = tokens.find((l) => l.unit === 6) ?? unitless.find((l) => l !== windowLimit);
   return { windowLimit, weekLimit };
 }
