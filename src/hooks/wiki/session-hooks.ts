@@ -174,11 +174,13 @@ export function commitWikiSessionEndCaptureIntent(
             content: `\n# Session Log ${dateSlug}\n\nAuto-captured session metadata.\nSession ID: ${intent.sessionId}\n<!-- omc-wiki-capture:${captureKey} -->\n\nReview and promote significant findings to curated wiki pages via \`wiki_ingest\`.\n`,
           });
         }
-        updateIndexUnsafe(intent.root);
       }
 
       if (!isBeforeDeadline(options.deadlineAt)) return;
       if (!logHasCaptureKey(intent.root, captureKey)) {
+        // The log entry is the last write of a capture, so a commit cut short anywhere
+        // leaves the log missing and the replay refreshes index.md here.
+        updateIndexUnsafe(intent.root);
         appendLogUnsafe(intent.root, {
           timestamp: intent.capturedAt,
           operation: 'ingest',
