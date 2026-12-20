@@ -75,7 +75,7 @@ describe.skipIf(process.platform === 'win32')('provider hook rescue', () => {
 
   it('(1c) an operator inside a quoted argument is not a pipe or a chain; a real pipe, chain or substitution still is', () => {
     const yes = ['jest -t "a|b"', "pytest -k 'a|b'", "jest -t 'a&&b'", 'pytest -k "a;b"'];
-    const no = ['npm test -- --testNamePattern=a|b', 'jest --testPathPattern=a&&b', 'pytest "x" && echo ok', 'pytest "$(a && b)"', 'pytest a\\"b && rm "c"'];
+    const no = ['npm test -- --testNamePattern=a|b', 'jest --testPathPattern=a&&b', 'pytest "x" && echo ok', 'pytest "$(a && b)"', 'pytest a\\"b && rm "c"', 'pytest | "tee"', 'pytest;"echo"', 'jest & "x"'];
     expect(yes.filter((c) => !R.isCheckRun(c)), 'quoted operator wrongly rejected').toEqual([]);
     expect(no.filter((c) => R.isCheckRun(c)), 'real pipe or chain wrongly accepted').toEqual([]);
   });
