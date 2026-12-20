@@ -1665,7 +1665,7 @@ def command_programs(command, exclude=None, depth=0, inherited=(), values=None, 
                     if program and path_values and has_unsettled(piece, settled_at[k][index]):   # the program is a name that only the session gives (`PATH=dir $CMD`): a file of the guard that is absent in a directory of that PATH may be it (a known name with a PATH that is not known is refused in session_dependent, as a ScanIncomplete)
                         raise UnknownProgram('command runs a program whose name only the session of the hook can give, and it may be a file the guard writes in a directory of its PATH', search_dirs, named_by_path(piece))
                     # an operand of a program with a known path (`/usr/bin/python audit.py`) is a file in the directory that a cd of the command names: the literal recovery looks it up there
-                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece), cwd=named if prog is not None and index > prog and (os.path.isabs(words[prog]) or (here and path_values)) else [d for kk in range(k + 1, len(simple)) for d in moved_dirs[kk] if os.path.isabs(d)])
+                    raise UnknownProgram('command runs a file that only the session of the hook can find, and it may be a file the guard writes (a path relative to its working directory, or a program that is not on the PATH of the guard)', search_dirs, (named_by_path(piece) if (os.sep in piece or '$' in piece or unsettled) else []) + cwd_hits, name=bare_name(piece), cwd=named if prog is not None and index > prog and (os.path.isabs(words[prog]) or (here and path_values)) else [d for kk in range(len(simple)) for d in moved_dirs[kk] if os.path.isabs(d)])
                 if cwd_hits and any(c in piece for c in '*?['):   # a glob that `source` or `.` runs is expanded in the working directory of the shell before the PATH is searched: a file of the guard that it matches there is refused as a bare glob is
                     raise UnknownProgram('command sources a glob that the shell expands in its working directory, and a file of the guard that it matches may be there', search_dirs, cwd_hits, name=bare_name(piece))
                 for path in word_files(piece, directories, named):
@@ -1945,6 +1945,10 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     for value in ([path_values] if isinstance(path_values, str) else path_values if isinstance(path_values, (list, tuple)) else []):
         if isinstance(value, str):
             directories.update(dict.fromkeys(d for d in path_entries(value) if os.path.isabs(d)))
+    for value in assigned.get('PATH', []):
+        if isinstance(value, str):
+            for variant in literal_parameter_variants(value, assigned):
+                directories.update(dict.fromkeys(d for d in path_entries(variant) if os.path.isabs(d)))
     directories.update(dict.fromkeys(cwd_dirs))
     # Check output joins directly: unrelated arguments can consume the entire
     # budget before the script name is reached in the Cartesian product.
