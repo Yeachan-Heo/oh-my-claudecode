@@ -5932,7 +5932,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(mocks.sendToWorker).not.toHaveBeenCalled();
   });
 
-  describe('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
+  describe.skipIf(process.platform === 'win32')('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
     async function startWithBinaryReplacedAfterPreflight(
       swapAt: 'before_lifecycle_lock' | 'before_first_spawn' = 'before_first_spawn',
     ): Promise<Error | undefined> {

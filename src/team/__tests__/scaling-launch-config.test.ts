@@ -618,7 +618,7 @@ describe('scaleUp launch config', () => {
     expect(existsSync(join(resolve(cwd), '.omc', 'state', 'team', 'demo-team', 'workers', 'worker-1'))).toBe(false);
   });
 
-  it('refuses a scale-up whose worker binary was replaced between preflight and spawn', async () => {
+  it.skipIf(process.platform === 'win32')('refuses a scale-up whose worker binary was replaced between preflight and spawn', async () => {
     vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
     try {
       const binDir = join(cwd, 'bin');

@@ -11,7 +11,7 @@ import {
 
 // Another user owns the selected path: a fabricated owner keeps the refusal testable without root, on any host.
 const otherUid = BigInt((process.getuid?.() ?? 0) + 4242);
-const ownerOverride = vi.hoisted(() => ({ path: '', uid: 0n }));
+const ownerOverride = vi.hoisted(() => ({ path: '', uid: 0n, mode: null as bigint | null }));
 
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
@@ -20,7 +20,10 @@ vi.mock('fs', async (importOriginal) => {
     return Object.assign(
       Object.create(Object.getPrototypeOf(stat)) as BigIntStats,
       stat,
-      { uid: ownerOverride.uid },
+      {
+        uid: ownerOverride.uid,
+        ...(ownerOverride.mode === null ? {} : { mode: ownerOverride.mode }),
+      },
     );
   };
   return {
@@ -58,6 +61,7 @@ function refusalCode(run: () => unknown): string | undefined {
 afterEach(() => {
   ownerOverride.path = '';
   ownerOverride.uid = 0n;
+  ownerOverride.mode = null;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -67,6 +71,14 @@ describe.skipIf(process.platform === 'win32')('attestBinary owner refusals', () 
     ownerOverride.path = sep;
     ownerOverride.uid = otherUid;
     expect(refusalCode(() => attestBinary(binary))).toBe('owner_untrusted');
+  });
+
+  it('refuses a non-sticky filesystem root another user can write', () => {
+    const { binary } = fixture();
+    ownerOverride.path = sep;
+    ownerOverride.uid = 0n;
+    ownerOverride.mode = 0o40777n;
+    expect(refusalCode(() => attestBinary(binary))).toBe('ancestor_writable');
   });
 
   it('refuses an executable owned by neither root nor the current user', () => {
@@ -122,6 +134,17 @@ describe.skipIf(process.platform === 'win32')('attestation verification after an
   afterEach(() => {
     if (previous === undefined) delete process.env.OMC_WORKER_BINARY_ATTEST;
     else process.env.OMC_WORKER_BINARY_ATTEST = previous;
+  });
+
+  it('refuses a spawn when the filesystem root became writable after preflight', () => {
+    process.env.OMC_WORKER_BINARY_ATTEST = '1';
+    const { binary } = fixture();
+    const attestation = attestWorkerBinary('codex', binary);
+    ownerOverride.path = sep;
+    ownerOverride.uid = 0n;
+    ownerOverride.mode = 0o40777n;
+    expect(() => assertWorkerBinaryAttested('codex', attestation))
+      .toThrow('worker_binary_attestation_failed:codex:ancestor_writable');
   });
 
   it('refuses a spawn when the binary owner changed after preflight', () => {
