@@ -66,25 +66,25 @@ export function frameWebSearch(rows: WebRow[], meta: WebSearchMeta, budget: numb
   const metaLine = (truncated: boolean): string => JSON.stringify({ ...meta, truncated });
   // The flag is written as true or false, so the room is reserved for the longer of the two meta lines.
   const reserved = Math.max(byteLength(metaLine(false)), byteLength(metaLine(true)));
-  // An envelope around an empty body is its fixed overhead; the body goes between its lines.
-  const overhead = byteLength(untrustedEnvelopeAround('', 'unknown'));
-  const room = budget - reserved - 1 - overhead; // 1: the line break after the meta line
+  const room = budget - reserved - 1; // 1: the line break after the meta line
+  // The size is measured on the framed body: the envelope escapes every closing marker in the body, which grows it.
+  const fits = (body: string): boolean => byteLength(untrustedEnvelopeAround(body, 'unknown')) <= room;
 
   // Whole rows first: the URLs of the longest prefix that fits without any text are kept.
   let kept = rows.length;
-  while (kept > 0 && byteLength(bodyAt(rows.slice(0, kept), 0)) > room) kept -= 1;
+  while (kept > 0 && !fits(bodyAt(rows.slice(0, kept), 0))) kept -= 1;
   const shown = rows.slice(0, kept);
   let truncated = kept < rows.length;
 
   let body = bodyAt(shown, Infinity);
-  if (byteLength(body) > room) {
+  if (!fits(body)) {
     // The texts then share one cap: a text shorter than the cap stays whole, a longer one is cut to the cap.
     truncated = true;
     let low = 0;
     let high = longestText(shown);
     while (low < high) {
       const mid = Math.ceil((low + high) / 2);
-      if (byteLength(bodyAt(shown, mid)) <= room) low = mid;
+      if (fits(bodyAt(shown, mid))) low = mid;
       else high = mid - 1;
     }
     body = bodyAt(shown, low);

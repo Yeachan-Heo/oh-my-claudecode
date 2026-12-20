@@ -26,6 +26,7 @@ export interface FetchInit {
   headers?: Record<string, string>;
   body?: string;
   signal?: AbortSignal;
+  redirect?: 'manual' | 'follow' | 'error';
 }
 
 export interface FetchResponse {
