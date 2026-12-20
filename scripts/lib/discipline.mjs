@@ -2,10 +2,10 @@
 // Discipline mode (OMC_DISCIPLINE=1, or ~/.omc/discipline.json written by `omc discipline on`). Off by default.
 // The PostToolUse hook counts edits and passing checks per session in state/sessions/<id>/discipline.json. The Stop gate
 // blocks a completion claim while the last edit has no passing check after it, at most MAX_BLOCKS_PER_EDIT times per edit.
-// Ported from claude-octopus (MIT), .cursor-plugin/commands/octo-discipline.md: the gate list and the switch idea.
+// The gate names and the switch idea follow claude-octopus (MIT), .cursor-plugin/commands/octo-discipline.md; the text is written here.
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, extname, join } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { claimsCompletion } from './completion-claim.mjs';
 import { tokenizeBash, wordValue } from './shell-parse.mjs';
@@ -17,6 +17,10 @@ const MAX_BLOCKS_PER_EDIT = 3;
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const VERIFY_TOOLS = new Set(['vitest', 'jest', 'tsc', 'eslint', 'ruff', 'mypy', 'pytest', 'phpunit', 'rspec']);
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
+// Flags that make a runner print or list instead of checking: `eslint --version` verifies nothing.
+const NO_CHECK_FLAGS = new Set(['--version', '-v', '-V', '--help', '-h', '--listTests', '--list', '--collect-only', '--watch']);
+// Edits of these files are not counted: docs and the state of the workflow are not what a check verifies.
+const NON_CODE_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.rst', '.adoc']);
 
 export const DISCIPLINE_DIRECTIVE = [
   '<discipline>',
@@ -67,6 +71,7 @@ export function isVerifyCommand(command) {
   if (errors.length > 0 || tokens.some((token) => token.type === 'op')) return false;
   const words = tokens.filter((token) => token.type === 'word').map((token) => String(wordValue(token, command) ?? ''));
   while (words.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
+  if (words.some((word) => NO_CHECK_FLAGS.has(word))) return false;
   const [first, second, third] = words;
   if (first === undefined) return false;
   if ((first === 'npx' || first === 'bunx') && VERIFY_TOOLS.has(second)) return true;
@@ -89,11 +94,20 @@ function update(path, change) {
   });
 }
 
-/** Counts one successful edit (`lastEditSeq`) or one passing check (`lastVerifySeq`). Sequence numbers only grow. */
-export function recordDisciplineEvent(path, { toolName, command, failed = false }) {
+/** True for an edit of code: not a Markdown or text file, and not a file under `.omc`. */
+function isCodeEdit(filePath) {
+  if (typeof filePath !== 'string' || filePath === '') return true;
+  const normalized = filePath.replace(/\\/g, '/');
+  if (normalized.split('/').includes('.omc')) return false;
+  return !NON_CODE_EXTENSIONS.has(extname(normalized).toLowerCase());
+}
+
+/** Counts one successful edit of code (`lastEditSeq`) or one passing check (`lastVerifySeq`). Sequence numbers only grow. */
+export function recordDisciplineEvent(path, { toolName, command, filePath, failed = false }) {
   if (failed) return;
-  if (!EDIT_TOOLS.has(toolName) && !(toolName === 'Bash' && isVerifyCommand(command))) return;
-  const field = EDIT_TOOLS.has(toolName) ? 'lastEditSeq' : 'lastVerifySeq';
+  const isEdit = EDIT_TOOLS.has(toolName);
+  if (isEdit ? !isCodeEdit(filePath) : !(toolName === 'Bash' && isVerifyCommand(command))) return;
+  const field = isEdit ? 'lastEditSeq' : 'lastVerifySeq';
   update(path, (state) => {
     const seq = (Number.isInteger(state.seq) ? state.seq : 0) + 1;
     return { ...state, seq, [field]: seq };

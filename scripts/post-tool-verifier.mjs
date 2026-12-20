@@ -1463,7 +1463,12 @@ async function main() {
       const discipline = await import(pathToFileURL(join(__dirname, 'lib', 'discipline.mjs')).href);
       if (discipline.disciplineOn()) {
         const { writePath } = await resolveSessionStatePathsForHook(directory, discipline.DISCIPLINE_STATE_NAME, data.session_id || data.sessionId || undefined, { fileName: discipline.DISCIPLINE_STATE_FILE });
-        discipline.recordDisciplineEvent(writePath, { toolName, command: toolInput?.command, failed: structuredWriteFailure === true });
+        discipline.recordDisciplineEvent(writePath, {
+          toolName,
+          command: toolInput?.command,
+          filePath: toolInput?.file_path ?? toolInput?.notebook_path,
+          failed: structuredWriteFailure === true,
+        });
       }
     } catch { /* never breaks the hook */ }
 

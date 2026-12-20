@@ -13,6 +13,8 @@ const DOC_EXTENSIONS = ['.md', '.mdx', '.txt', '.rst', '.json', '.yaml', '.yml']
 const isJs = (filePath) => JS_EXTENSIONS.some((extension) => filePath.endsWith(extension));
 const isPy = (filePath) => PY_EXTENSIONS.some((extension) => filePath.endsWith(extension));
 const isNotDoc = (filePath) => !DOC_EXTENSIONS.some((extension) => filePath.endsWith(extension));
+// The browser sinks (innerHTML and the rest) are JavaScript or markup, not Markdown, JSON or Python.
+const isWeb = (filePath) => isJs(filePath) || /\.html?$/i.test(filePath);
 
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
 
@@ -20,18 +22,23 @@ export const SECURITY_PATTERNS = [
   {
     name: 'github_actions_workflow',
     hint: 'Pass untrusted event fields through env instead of interpolating them into run steps, and validate ref inputs.',
-    pathCheck: (filePath) => filePath.includes('.github/workflows/') && (filePath.endsWith('.yml') || filePath.endsWith('.yaml')),
+    pathCheck: (filePath) => {
+      const path = filePath.replace(/\\/g, '/');
+      return path.includes('.github/workflows/') && (path.endsWith('.yml') || path.endsWith('.yaml'));
+    },
+    regex: /\$\{\{\s*github\.(event\.|head_ref)/,
   },
   {
     name: 'child_process_exec',
     hint: 'Use execFile or spawn with an argument array instead of exec with a shell string.',
     pathFilter: isJs,
-    substrings: ['child_process.exec', 'execSync('],
+    substrings: ['child_process.exec(', 'execSync('],
     regex: /(?<![a-zA-Z0-9_.])exec\(/,
   },
   {
     name: 'new_function_injection',
     hint: 'Do not build new Function() bodies from strings; use a safe parser or a property lookup.',
+    pathFilter: isJs,
     substrings: ['new Function'],
   },
   {
@@ -43,16 +50,19 @@ export const SECURITY_PATTERNS = [
   {
     name: 'react_dangerously_set_html',
     hint: 'Sanitize the HTML with a sanitizer library before it reaches dangerouslySetInnerHTML.',
+    pathFilter: isWeb,
     substrings: ['dangerouslySetInnerHTML'],
   },
   {
     name: 'document_write_xss',
     hint: 'Use createElement and appendChild instead of document.write().',
+    pathFilter: isWeb,
     substrings: ['document.write'],
   },
   {
     name: 'innerHTML_xss',
     hint: 'Use textContent, or sanitize the HTML before assigning innerHTML.',
+    pathFilter: isWeb,
     substrings: ['.innerHTML =', '.innerHTML='],
   },
   {
@@ -121,11 +131,13 @@ export const SECURITY_PATTERNS = [
   {
     name: 'outerHTML_xss',
     hint: 'Use textContent, or sanitize the HTML first; outerHTML is an XSS sink like innerHTML.',
+    pathFilter: isWeb,
     substrings: ['.outerHTML =', '.outerHTML='],
   },
   {
     name: 'insertAdjacentHTML_xss',
     hint: 'Use insertAdjacentText, or sanitize the HTML first; insertAdjacentHTML is an XSS sink.',
+    pathFilter: isWeb,
     substrings: ['.insertAdjacentHTML('],
   },
   {
@@ -160,7 +172,7 @@ function newTextOf(toolName, input) {
 }
 
 function ruleFires(rule, filePath, text) {
-  if (rule.pathCheck) return rule.pathCheck(filePath);
+  if (rule.pathCheck && !rule.pathCheck(filePath)) return false;
   if (rule.pathFilter && !rule.pathFilter(filePath)) return false;
   if (rule.substrings && rule.substrings.some((substring) => text.includes(substring))) return true;
   return rule.regex !== undefined && rule.regex.test(text);

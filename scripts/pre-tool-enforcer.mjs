@@ -3182,6 +3182,13 @@ function planWritePathAllowed(filePath, cwd) {
     && planEntryAllowed(walkKernelPath(target, cwd, false), nativePlansDir);
 }
 
+// The switch files of lib/tool-policy.mjs (scopePath): the project, the local and the user file. Same paths, kept here so that the
+// catalog module stays unloaded while none of them exists.
+function toolPolicySwitchFileExists(cwd) {
+  return [join(cwd, '.omc', 'tool-policies.json'), join(cwd, '.omc', 'tool-policies.local.json'), join(homedir(), '.omc', 'tool-policies.json')]
+    .some((path) => existsSync(path));
+}
+
 // One row of a guard's log: <point>.jsonl in OMC_JEV_LOG_DIR or <state dir>/jev.
 function appendGuardLogRow(data, toolName, stateDir, point, row) {
   try {
@@ -3635,14 +3642,16 @@ async function main() {
     }
 
     // Opt-in tool policy catalog (lib/tool-policy.mjs): the policies that a .omc/tool-policies*.json file or ~/.omc/tool-policies.json
-    // enables decide the call. OMC_TOOL_POLICIES=0 turns it off. Fail-open: an error here leaves the hook as without the catalog.
-    if (process.env.OMC_TOOL_POLICIES !== '0') {
+    // enables decide the call. OMC_TOOL_POLICIES=0 turns it off. The catalog is imported only when a switch file exists, so a user
+    // without one pays no import. Fail-open: an error here leaves the hook as without the catalog.
+    const toolPolicyCwd = typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
+    if (process.env.OMC_TOOL_POLICIES !== '0' && toolPolicySwitchFileExists(toolPolicyCwd)) {
       try {
         const { evaluateToolPolicies } = await import('./lib/tool-policy.mjs');
         const verdict = evaluateToolPolicies({
           toolName,
           toolInput: data.toolInput || data.tool_input || {},
-          cwd: typeof data.cwd === 'string' && data.cwd !== '' ? data.cwd : directory,
+          cwd: toolPolicyCwd,
           permissionMode: typeof data.permission_mode === 'string' ? data.permission_mode : '',
           careful: sessionId !== '' && process.env.OMC_SESSION_GUARD === '1' && readGuardState(stateDir, sessionId)?.careful === true,
           stateDir,
@@ -4057,6 +4066,36 @@ async function main() {
       }
     }
 
+    // Opt-in injection scan (OMC_INJECTION_SCAN=on, injection-scan.mjs): a call whose text scores at or above the threshold is asked about,
+    // or denied in bypassPermissions and dontAsk, where no question reaches anyone. The log keeps the identifier, never the text.
+    if (injectionScanEnabled()) {
+      const verdict = await injectionVerdict({
+        toolName,
+        toolInput: data.toolInput || data.tool_input || {},
+        permissionMode: data.permission_mode,
+      });
+      if (verdict) {
+        appendGuardLogRow(data, toolName, stateDir, 'injection-scan', {
+          decision: verdict.decision,
+          id: verdict.id,
+          source: verdict.source,
+          score: verdict.score,
+          error: verdict.error,
+        });
+        if (verdict.decision !== 'pass') {
+          emitPreToolUseOutput({
+            continue: true,
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: verdict.decision,
+              permissionDecisionReason: verdict.reason,
+            },
+          }, data);
+          return;
+        }
+      }
+    }
+
     // Read budget (issue #4054): enforce the <Context_Budget> rule that has only
     // existed as prose in agents/explore.md. A full-file Read of an oversized file
     // is warned once and denied afterwards; targeted reads, small files,
@@ -4088,36 +4127,6 @@ async function main() {
         },
       }, data);
       return;
-    }
-
-    // Opt-in injection scan (OMC_INJECTION_SCAN=on, injection-scan.mjs): a call whose text scores at or above the threshold is asked about,
-    // or denied in bypassPermissions and dontAsk, where no question reaches anyone. The log keeps the identifier, never the text.
-    if (injectionScanEnabled()) {
-      const verdict = await injectionVerdict({
-        toolName,
-        toolInput: data.toolInput || data.tool_input || {},
-        permissionMode: data.permission_mode,
-      });
-      if (verdict) {
-        appendGuardLogRow(data, toolName, stateDir, 'injection-scan', {
-          decision: verdict.decision,
-          id: verdict.id,
-          source: verdict.source,
-          score: verdict.score,
-          error: verdict.error,
-        });
-        if (verdict.decision !== 'pass') {
-          emitPreToolUseOutput({
-            continue: true,
-            hookSpecificOutput: {
-              hookEventName: 'PreToolUse',
-              permissionDecision: verdict.decision,
-              permissionDecisionReason: verdict.reason,
-            },
-          }, data);
-          return;
-        }
-      }
     }
 
     // Opt-in security patterns (OMC_SECURITY_PATTERNS=block, security-patterns.mjs): a write whose new text or path trips a rule is denied

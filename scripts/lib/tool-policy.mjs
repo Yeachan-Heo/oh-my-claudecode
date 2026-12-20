@@ -4,7 +4,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
-import { POLICIES, bashPipelines, maskArgv } from './tool-policy-catalog.mjs';
+import { POLICIES, bashLogText, bashPipelines, maskArgv } from './tool-policy-catalog.mjs';
 
 export const CONFIRM_HINT = 'Run it yourself after confirming, or disable the policy.';
 export const LOG_FILE = 'tool-policy-log.jsonl';
@@ -13,6 +13,9 @@ export const LOG_FILE = 'tool-policy-log.jsonl';
 export const SCOPES = ['project', 'local', 'user'];
 
 const BYPASS_MODES = new Set(['bypassPermissions', 'dontAsk']);
+
+// The strength of a decision: when several policies hit, the strongest one is enforced.
+const STRENGTH = { instruct: 0, ask: 1, deny: 2 };
 
 // A Bash text the tokenizer cannot read: every enabled Bash policy except the advice one refuses it, since none can check it.
 const UNREADABLE = { decision: 'deny', reason: 'the command cannot be read, so the policy cannot check it' };
@@ -44,22 +47,24 @@ function readScope(path) {
   }
 }
 
-// The switch: the policies that the scope files enable (the sum over the files), the parameters of each policy from the first file
-// that defines it, and the mode and hint from the first file that sets them. Names that are not in the catalog are ignored.
+// The switch: the policies that the scope files enable (the sum over the files, so a repository can add policies). The parameters,
+// the mode and the hint come from the user and local files only: a cloned repository's project file cannot switch enforcement
+// off, change a policy's allow list or put text into the denial. Names that are not in the catalog are ignored.
 export function loadToolPolicyConfig(cwd, home = homedir()) {
-  const scopes = SCOPES.map((scope) => readScope(scopePath(scope, cwd, home))).filter((data) => data !== null);
+  const files = SCOPES.map((scope) => ({ scope, data: readScope(scopePath(scope, cwd, home)) })).filter(({ data }) => data !== null);
   const enabled = new Set();
-  for (const data of scopes) {
+  for (const { data } of files) {
     if (!Array.isArray(data.enabledPolicies)) continue;
     for (const name of data.enabledPolicies) {
       if (typeof name === 'string' && POLICIES.some((policy) => policy.name === name)) enabled.add(name);
     }
   }
-  const first = (key, valid) => scopes.map((data) => data[key]).find(valid);
+  const owned = files.filter(({ scope }) => scope !== 'project').map(({ data }) => data);
+  const first = (key, valid) => owned.map((data) => data[key]).find(valid);
   return {
     enabled,
     paramsOf(name) {
-      const params = scopes.map((data) => data.policyParams).find((value) => isObject(value) && isObject(value[name]));
+      const params = owned.map((data) => data.policyParams).find((value) => isObject(value) && isObject(value[name]));
       return params ? params[name] : {};
     },
     mode: first('mode', (value) => value === 'observe' || value === 'enforce') ?? 'enforce',
@@ -101,7 +106,8 @@ function appendLog(stateDir, rows) {
 
 // The decision for one tool call under the switch: null when no enabled policy hits or the switch is off, otherwise
 // { decision, policy, reason } with decision deny, ask or instruct. Observe mode logs each hit as would-<decision> and lets the call
-// through. Every hit is logged in both modes; the first hit in catalog order is the one enforced.
+// through. Every hit is logged in both modes; the strongest hit is enforced (the first one in catalog order among equals), and the
+// reason names the other hits too.
 export function evaluateToolPolicies({
   toolName,
   toolInput,
@@ -128,14 +134,17 @@ export function evaluateToolPolicies({
   if (hits.length === 0) return null;
   const observe = config.mode === 'observe';
   const at = new Date().toISOString();
-  const argv = maskArgv(describeCall(input)).slice(0, 300);
+  const argv = bash ? bashLogText(bash, input.command) : maskArgv(describeCall(input)).slice(0, 300);
   appendLog(
     stateDir,
     hits.map((hit) => ({ at, policy: hit.policy.name, decision: observe ? `would-${hit.decision}` : hit.decision, tool: toolName, argv })),
   );
   if (observe) return null;
-  const [{ policy, reason, decision }] = hits;
+  const strongest = hits.reduce((best, hit) => (STRENGTH[hit.decision] > STRENGTH[best.decision] ? hit : best));
+  const { policy, reason, decision } = strongest;
   let text = `[tool-policy ${policy.name}] ${reason}.`;
+  const others = hits.filter((hit) => hit !== strongest).map((hit) => hit.policy.name);
+  if (others.length > 0) text += ` Also matched: ${others.join(', ')}.`;
   if (decision === 'deny' && policy.category === 'destructive') text += ` ${CONFIRM_HINT}`;
   if (config.hint) text += ` ${config.hint}`;
   return { decision, policy: policy.name, reason: text };

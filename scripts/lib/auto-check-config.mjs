@@ -2,7 +2,9 @@
  * Settings of the auto lint and test hook (scripts/auto-check.mjs): the `autoCheck` section of the OMC config.
  *
  * Only the user file in the Claude config directory is read. A project file never sets a command, so a cloned repository cannot
- * make the hook run one; a file that does not parse is skipped.
+ * choose the command that runs. The command still runs the repository's own code and configuration (a linter reads
+ * eslint.config.js, a test runner runs package.json scripts), so the hook is for repositories the user trusts. A file that
+ * does not parse is skipped.
  *
  * Commands are argv arrays run without a shell. `{file}` in an argument is replaced by the absolute path of the edited file.
  * The presets name the linter for a language; an explicit `lint` entry for the same extension wins over the preset.
@@ -19,7 +21,8 @@ export const MAX_TEST_TIMEOUT_MS = 120_000;
 // The lint step of one edit has a 30 s hook budget; the command gets 20 s of it.
 export const LINT_TIMEOUT_MS = 20_000;
 
-// Linter presets (the idea of tdd-guard's LINTER_TYPE). Each command takes the file as its last argument.
+// Linter presets (the idea of tdd-guard's LINTER_TYPE). Each command takes the file as its last argument. The linter reads the
+// configuration of the repository it runs in.
 const PRESETS = {
   eslint: {
     '.js': ['npx', '--no-install', 'eslint', '{file}'],
