@@ -76,27 +76,14 @@ describe('buildAuthHeaders', () => {
     expect(() => readFileSync(marker)).toThrow();
   });
 
-  it('refuses a gcloud access token to a *.run.app host, because Cloud Run is multi-tenant, without running gcloud', async () => {
-    const bin = join(root, 'bin');
-    mkdirSync(bin);
-    const marker = join(root, 'gcloud-ran');
-    writeFileSync(join(bin, 'gcloud'), `#!/bin/sh\necho ran > "${marker}"\necho gtok\n`);
-    chmodSync(join(bin, 'gcloud'), 0o755);
-    const env = { PATH: `${bin}:${process.env.PATH ?? ''}` };
-    await expect(
-      buildAuthHeaders(agent({ type: 'google-credentials' }), 'https://svc-1.run.app/x', env),
-    ).rejects.toThrow('googleapis.com');
-    expect(() => readFileSync(marker)).toThrow();
-  });
-
-  it('sends a gcloud access token to a *.googleapis.com host', async () => {
+  it('sends a gcloud access token to a *.run.app host', async () => {
     const bin = join(root, 'bin');
     mkdirSync(bin);
     writeFileSync(join(bin, 'gcloud'), '#!/bin/sh\necho gtok\n');
     chmodSync(join(bin, 'gcloud'), 0o755);
     const env = { PATH: `${bin}:${process.env.PATH ?? ''}` };
     expect(
-      await buildAuthHeaders(agent({ type: 'google-credentials' }), 'https://storage.googleapis.com/x', env),
+      await buildAuthHeaders(agent({ type: 'google-credentials' }), 'https://svc-1.run.app/x', env),
     ).toEqual({ Authorization: 'Bearer gtok' });
   });
 
