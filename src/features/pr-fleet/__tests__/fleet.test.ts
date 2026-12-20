@@ -190,6 +190,25 @@ describe('PR fleet record', () => {
     expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
   });
 
+  it('claims an escalation once when two round records overlap', () => {
+    const fake = fakeGh();
+    for (let round = 1; round <= 7; round++) record(fake.runner, round, 'progress');
+    let nested = false;
+    const gh: GhRunner = (args) => {
+      const result = fake.runner(args);
+      // Round 9 starts while round 8 has already looked up whether a marker comment exists.
+      if (!nested && args[0] === 'pr' && args[1] === 'view' && args.includes('comments')) {
+        nested = true;
+        record(fake.runner, 9, 'progress');
+      }
+      return result;
+    };
+    record(gh, 8, 'progress');
+
+    expect((fake.comments.get(12) ?? []).filter((c) => c.body.includes(NEEDS_HUMAN_MARKER))).toHaveLength(1);
+    expect(readFleetState(stateDir).prs['o/r#12']).toMatchObject({ rounds: 9, needsHumanAt: expect.any(String) });
+  });
+
   it('does not commit a stale escalation when the PR is rearmed during the label edit', () => {
     const fake = fakeGh();
     const at = Date.now();

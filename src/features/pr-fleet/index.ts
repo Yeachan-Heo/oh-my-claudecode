@@ -211,12 +211,16 @@ function markerCommentSince(ctx: FleetContext, repo: string, pr: number, marker:
   return (view.comments ?? []).some((c) => (c.body ?? '').includes(marker) && Date.parse(c.createdAt ?? '') >= sinceMs);
 }
 
-function escalate(ctx: FleetContext, entry: FleetEntry): { entry: FleetEntry; stale: boolean } {
+function escalate(ctx: FleetContext, entry: FleetEntry): boolean {
   const key = prKey(entry.repo, entry.pr);
-  const stillCurrent = () => escalationArmStillCurrent(readFleetState(ctx.stateDir).prs[key], entry);
+  const claim = entry.needsHumanAt;
+  const stillCurrent = () => {
+    const current = readFleetState(ctx.stateDir).prs[key];
+    return escalationArmStillCurrent(current, entry) && current.needsHumanAt === claim;
+  };
   const discardStaleSideEffects = () => {
     removeLabelToleratingMissing(ctx, entry.repo, entry.pr, FLEET_NEEDS_HUMAN_LABEL);
-    return { entry, stale: true };
+    return true;
   };
 
   editLabel(ctx, entry.repo, entry.pr, '--add-label', FLEET_NEEDS_HUMAN_LABEL);
@@ -232,7 +236,7 @@ function escalate(ctx: FleetContext, entry: FleetEntry): { entry: FleetEntry; st
     run(ctx, ['pr', 'comment', String(entry.pr), '--repo', entry.repo, '--body', body]);
     if (!stillCurrent()) return discardStaleSideEffects();
   }
-  return { entry: { ...entry, needsHumanAt: iso(ctx.now) }, stale: false };
+  return false;
 }
 
 export interface RoundInput {
@@ -282,25 +286,33 @@ export function recordFleetRound(ctx: FleetContext, input: RoundInput): FleetEnt
 
   const stopped = entry.rounds >= ctx.settings.maxRounds || entry.consecutiveFailures >= CONSECUTIVE_FAILURE_LIMIT;
   if (entry.needsHumanAt === null && stopped) {
-    const expected = entry;
-    const escalation = escalate(ctx, expected);
-    if (escalation.stale) {
-      return readFleetState(ctx.stateDir).prs[key] ?? entry;
-    }
-    const committed = withFleetStateLock(ctx, () => {
+    const claimAt = iso(ctx.now);
+    const claimed = withFleetStateLock(ctx, () => {
       const state = readFleetState(ctx.stateDir);
       const current = state.prs[key];
-      if (!escalationArmStillCurrent(current, expected)) return { committed: false, entry: current };
-      // Merge into the stored entry: a round recorded while escalate's gh calls ran must survive this write.
-      current.needsHumanAt = escalation.entry.needsHumanAt;
+      if (!escalationArmStillCurrent(current, entry) || current.needsHumanAt !== null) {
+        return { claimed: false, entry: current };
+      }
+      current.needsHumanAt = claimAt;
       writeFleetState(ctx.stateDir, state);
-      return { committed: true, entry: current };
+      return { claimed: true, entry: current };
     });
-    if (!committed.committed) {
-      removeLabelToleratingMissing(ctx, input.repo, input.pr, FLEET_NEEDS_HUMAN_LABEL);
-      return readFleetState(ctx.stateDir).prs[key] ?? entry;
+    if (!claimed.claimed || !claimed.entry) return claimed.entry ?? entry;
+    const escalationEntry = claimed.entry;
+    try {
+      escalate(ctx, escalationEntry);
+      return readFleetState(ctx.stateDir).prs[key] ?? escalationEntry;
+    } catch (error) {
+      withFleetStateLock(ctx, () => {
+        const state = readFleetState(ctx.stateDir);
+        const current = state.prs[key];
+        if (current && escalationArmStillCurrent(current, escalationEntry) && current.needsHumanAt === claimAt) {
+          current.needsHumanAt = null;
+          writeFleetState(ctx.stateDir, state);
+        }
+      });
+      throw error;
     }
-    return committed.entry ?? entry;
   }
   return entry;
 }
