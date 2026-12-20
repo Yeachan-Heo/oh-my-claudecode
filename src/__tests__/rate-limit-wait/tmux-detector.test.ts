@@ -5,6 +5,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
   analyzePaneContent,
+  sendToPaneOutcome,
   isTmuxAvailable,
   listTmuxPanes,
   capturePaneContent,
@@ -1107,6 +1108,79 @@ describe('tmux-detector', () => {
       const blocked = scanForBlockedPanes(15);
 
       expect(blocked).toHaveLength(0);
+    });
+  });
+
+  describe('review findings: text sent to a pane and menu cursor', () => {
+    const availableTmux = {
+      status: 0,
+      stdout: '/usr/bin/tmux',
+      stderr: '',
+      signal: null,
+      pid: 1234,
+      output: [],
+    };
+
+    it('ends tmux option parsing before text that starts with a hyphen', () => {
+      vi.mocked(tmuxSpawn).mockReturnValue(availableTmux);
+      vi.mocked(tmuxExec).mockReturnValue('');
+
+      expect(sendToPaneOutcome('%0', '-R', false)).toBe('delivered');
+      expect(vi.mocked(tmuxExec)).toHaveBeenCalledWith(
+        ['send-keys', '-t', '%0', '-l', '--', '-R'],
+        expect.anything(),
+      );
+    });
+
+    it('types an apostrophe as written, without shell quoting', () => {
+      vi.mocked(tmuxSpawn).mockReturnValue(availableTmux);
+      vi.mocked(tmuxExec).mockReturnValue('');
+
+      expect(sendToPaneOutcome('%0', "don't stop", false)).toBe('delivered');
+      expect(vi.mocked(tmuxExec)).toHaveBeenCalledWith(
+        ['send-keys', '-t', '%0', '-l', '--', "don't stop"],
+        expect.anything(),
+      );
+    });
+
+    it('does not take a saved transcript that names Claude Code for a blocked live pane', () => {
+      const content = [
+        '$ cat claude-transcript.txt',
+        "● You've hit your session limit · resets 12pm (Asia/Tokyo)",
+        '❯ 1. Stop and wait for limit to reset',
+        'Enter to confirm',
+      ].join('\n');
+
+      const result = analyzePaneContent(content);
+
+      expect(result.hasClaudeCode).toBe(false);
+      expect(result.isBlocked).toBe(false);
+    });
+
+    it('rejects a limit menu whose cursor is on an option after continue', () => {
+      vi.mocked(tmuxSpawn).mockReturnValue(availableTmux);
+      const trackedPane: BlockedPane = {
+        id: '%0',
+        session: 'main',
+        windowIndex: 0,
+        windowName: 'dev',
+        paneIndex: 0,
+        isActive: true,
+        analysis: { hasClaudeCode: true, hasRateLimitMessage: true, isBlocked: true, confidence: 1 },
+        firstDetectedAt: new Date('2026-01-01T00:00:00.000Z'),
+        resumeAttempted: false,
+      };
+      vi.mocked(tmuxExec)
+        .mockReturnValueOnce('main:0.0 %0 1 dev Claude\n')
+        .mockReturnValueOnce([
+          'Claude Code',
+          "You've hit your 5-hour limit",
+          '  1. Stop and wait for limit to reset',
+          '❯ 2. Switch to extra usage',
+          'Enter to confirm',
+        ].join('\n'));
+
+      expect(revalidateBlockedPanes([trackedPane])).toEqual([]);
     });
   });
 });
