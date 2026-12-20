@@ -314,6 +314,8 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           if (opener) j = findSubstitutionEnd(opener.index, opener.ch) + 1;
           else j++;
         }
+      } else if (casePatternOpens.has(j) || caseArmClosers.has(j)) {
+        j++;
       } else if (openChar === '(' && ch === '(') {
         depth++;
         j++;
@@ -449,6 +451,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           } else {
             top.buf += ch;
           }
+        } else if (ch === '`' && sub.kind === 'backtick') {
+          const raw = top.buf.slice(sub.childStart);
+          top.buf = top.buf.slice(0, sub.childStart) + collapseShellWhitespace(raw, shell) + '`';
+          top.regexSubShells.pop();
         } else if (ch === '\\' && i + 1 < command.length) {
           const next = command[i + 1];
           if (next === '\n') i++;
@@ -539,6 +545,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
           const opened = enterRegexSubstitution(top, i);
           if (opened >= 0) i = opened;
           else top.buf += ch;
+        } else if (ch === '`') {
+          top.buf += ch;
+          top.regexSubShells = top.regexSubShells ?? [];
+          top.regexSubShells.push({ kind: 'backtick', quote: null, parenDepth: 0, childStart: top.buf.length });
         } else {
           top.buf += ch;
         }
@@ -557,6 +567,10 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
         } else {
           top.buf += ch;
         }
+      } else if (ch === '`') {
+        top.buf += ch;
+        top.regexSubShells = top.regexSubShells ?? [];
+        top.regexSubShells.push({ kind: 'backtick', quote: null, parenDepth: 0, childStart: top.buf.length });
       } else if (ch === '[') {
         if (!top.regexBracket) {
           top.regexBracket = 1;
@@ -970,7 +984,9 @@ const collapseShellWhitespace = (command, shell = 'Bash') => {
     } else if (ch === '\n' || (shell === 'PowerShell' && ch === '\r' && command[i + 1] === '\n')) {
       if (ch === '\r') i++;
       pendingSpace = false;
-      if (afterListOperator) {
+      if (top.arrayGroup) {
+        pendingSpace = out.length > top.start; // an array-element separator, not a command break
+      } else if (afterListOperator) {
         pendingSpace = true; // a newline after &&, ||, | or |& continues the command
       } else if (out.length > top.start) {
         if (!out.endsWith('\n')) out += '\n'; // a command separator, not a space

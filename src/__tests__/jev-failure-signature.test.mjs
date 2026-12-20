@@ -224,6 +224,42 @@ describe('errorSeriesKey', () => {
     const globSubstQuote = 'a=(@("$(printf ")  abc")")); test -f "${a[0]}"';
     expect(exit(globSubstQuote)).not.toBe(exit(globSubstQuote.replace(')  abc', ') abc')));
     expect(exit(globSubstQuote)).toBe(exit(globSubstQuote.replace('; test -f', ';   test   -f')));
+    const bs = '\\';
+    const globTail = '; test -f "${a[0]}"';
+    const globWrap = (child) => 'a=(@("$(' + child + ')"))' + globTail;
+    const globCaseSubst = globWrap('case x in x) printf ")  abc" ;; esac');
+    expect(exit(globCaseSubst)).not.toBe(exit(globCaseSubst.replace(')  abc', ') abc')));
+    expect(exit(globCaseSubst)).toBe(exit(globCaseSubst.replace('; test -f', ';   test   -f')));
+    const globCaseParens = globWrap('case x in (x|y) printf ")  abc" ;; esac');
+    expect(exit(globCaseParens)).not.toBe(exit(globCaseParens.replace(')  abc', ') abc')));
+    expect(exit(globCaseParens)).toBe(exit(globCaseParens.replace('; test -f', ';   test   -f')));
+    const globChildParens = globWrap(" (printf '%s' 'a  b') ");
+    expect(exit(globChildParens)).not.toBe(exit(globChildParens.replace("'a  b'", "'a b'")));
+    expect(exit(globChildParens)).toBe(exit(globChildParens.replace('; test -f', ';   test   -f')));
+    const globChildSingle = globWrap("printf '%s' 'a  b'");
+    expect(exit(globChildSingle)).not.toBe(exit(globChildSingle.replace("'a  b'", "'a b'")));
+    expect(exit(globChildSingle)).toBe(exit(globChildSingle.replace('; test -f', ';   test   -f')));
+    const globChildAnsi = globWrap(String.raw`printf '%s' $'a\'t  b'`);
+    expect(exit(globChildAnsi)).not.toBe(exit(globChildAnsi.replace('  b', ' b')));
+    expect(exit(globChildAnsi)).toBe(exit(globChildAnsi.replace('; test -f', ';   test   -f')));
+    const globChildEscDouble = globWrap(String.raw`printf '%s' "a\"  q"`);
+    expect(exit(globChildEscDouble)).not.toBe(exit(globChildEscDouble.replace('  q', ' q')));
+    expect(exit(globChildEscDouble)).toBe(exit(globChildEscDouble.replace('; test -f', ';   test   -f')));
+    const globChildEscape = globWrap(String.raw`printf '%s' a\ b`);
+    expect(exit(globChildEscape)).not.toBe(exit(globChildEscape.replace('a\\ b', 'a\\  b')));
+    expect(exit(globChildEscape)).toBe(exit(globChildEscape.replace('; test -f', ';   test   -f')));
+    const globChildNested = globWrap(String.raw`printf '%s' "$(printf 'a  b')"`);
+    expect(exit(globChildNested)).not.toBe(exit(globChildNested.replace("'a  b'", "'a b'")));
+    expect(exit(globChildNested)).toBe(exit(globChildNested.replace('; test -f', ';   test   -f')));
+    const globChildBrace = globWrap("printf '%s' \"${undefined:-a  b}\"");
+    expect(exit(globChildBrace)).not.toBe(exit(globChildBrace.replace('a  b', 'a b')));
+    expect(exit(globChildBrace)).toBe(exit(globChildBrace.replace('; test -f', ';   test   -f')));
+    const globChildNestedBrace = globWrap("printf '%s' \"${undefined:-${other:-a  b}}\"");
+    expect(exit(globChildNestedBrace)).not.toBe(exit(globChildNestedBrace.replace('a  b', 'a b')));
+    expect(exit(globChildNestedBrace)).toBe(exit(globChildNestedBrace.replace('; test -f', ';   test   -f')));
+    const globHeredocChild = "cat <<'EOF'\na" + bs + "\nb\nEOF\n";
+    const globHeredocJoined = "cat <<'EOF'\nab\nEOF\n";
+    expect(exit(globWrap(globHeredocChild))).not.toBe(exit(globWrap(globHeredocJoined)));
     // Spaces in Bash regex operands are data.
     const regex = "[[ 'a  b' =~ (a  b) ]] && echo matched || false";
     expect(exit(regex)).not.toBe(exit(regex.replace('(a  b)', '(a b)')));
@@ -368,6 +404,13 @@ describe('errorSeriesKey', () => {
     const heredocRegexChild = "echo banner; [[ x =~ \"$(cat <<'EOF'\na" + bs + "\nb\nEOF\n)\" ]] && echo matched; false";
     const heredocRegexJoined = "echo banner; [[ x =~ \"$(cat <<'EOF'\nab\nEOF\n)\" ]] && echo matched; false";
     expect(exit(heredocRegexChild)).not.toBe(exit(heredocRegexJoined));
+    // Backtick substitutions inside regex operands keep their own quote context.
+    const regexBacktickChild = 'echo banner; [[ "&&  x" =~ "`printf "&&  x"`" ]] && echo matched; false';
+    expect(exit(regexBacktickChild)).not.toBe(exit(regexBacktickChild.replace('printf "&&  x"', 'printf "&& x"')));
+    expect(exit(regexBacktickChild)).toBe(exit(regexBacktickChild.replace(']] && echo', ']]   &&   echo')));
+    // Array-element separator newlines normalize like blanks.
+    const arrayBlankSep = 'a=(/__omc_missing__ x); test -f "${a[0]}"';
+    expect(exit(arrayBlankSep)).toBe(exit(arrayBlankSep.replace('__ x', '__\nx')));
   });
 
   it('opens regex frames only for conditional operators, after any command-start context', () => {
