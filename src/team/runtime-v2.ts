@@ -5933,6 +5933,26 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             return { ok: false, error: "spawn_failed" };
           }
         }
+        try {
+          assertWorkerBinaryAttested(
+            launchDescriptor.provider,
+            launchDescriptor.binary_attestation,
+          );
+        } catch (error) {
+          if (isWorkerBinaryAttestationRefusal(error)) {
+            return {
+              ok: false,
+              error: await refuseUnspawnedRecoveryPane(
+                instance,
+                input,
+                sagaInput.recoveryId,
+                ownershipResult.ownership,
+                paneAttemptId,
+                error,
+              ),
+            };
+          }
+        }
         let pending: PendingRecoveryPane;
         try {
           pending = await buildRecoveryPaneContext(

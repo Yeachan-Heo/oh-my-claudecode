@@ -6521,6 +6521,30 @@ describe('runtime v2 startup inbox dispatch', () => {
       }
     });
 
+    it('stops the split pane when the binary vanishes during the split, and ends the refusal cleanly', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const { binaryPath, fixture } = await setUpAttestedCodexRecovery('vanished-during-split');
+        await seedOwnedRecoveryTask(fixture.teamName);
+        const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
+        mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
+          // The binary passes the pre-split check, then vanishes while the pane is split.
+          await rm(binaryPath);
+          return splitDefault(...args);
+        });
+        const result = await executeRecovery(fixture);
+        expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
+        expect(mocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+        expect(mocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+        expect(await splitMarkers(fixture.teamName, fixture.recoveryId)).toEqual([]);
+        const task = JSON.parse(await readFile(absPath(cwd, TeamPaths.taskFile(fixture.teamName, '1')), 'utf8'));
+        expect(task).toMatchObject({ status: 'pending' });
+        expect(task.recovery_reservation).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('releases the task reservation of a recovery refused after the reservation, and ends it as final', async () => {
       vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
       try {

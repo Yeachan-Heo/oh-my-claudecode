@@ -16,6 +16,7 @@ import { checkHostLoadGate } from '../lib/host-load-gate.js';
 import { isHerdrPaneId } from './pane-id.js';
 import { assertWorkerBinaryAttested, workerBinaryAttestationSchema, type WorkerBinaryAttestation } from './binary-attestation.js';
 import { gzipSync } from 'node:zlib';
+import { z } from 'zod';
 
 const WORKER_LAUNCH_SCHEMA_VERSION = 1 as const;
 
@@ -2000,14 +2001,28 @@ export async function isWorkerLaunchProviderStarted(attempt: WorkerLaunchAttempt
   return (await readValidProviderStarted(attempt)) !== null;
 }
 
+const workerLaunchBinaryAttestationFailureSchema = z.object({
+  schema_version: z.literal(1),
+  attempt_id: z.string().min(1),
+  nonce: z.string().min(1),
+  instance_id: z.string().min(1),
+  team_name: z.string().min(1),
+  worker_name: z.string().min(1),
+  pane_id: z.string().min(1),
+  provider: z.string().min(1),
+  created_at: z.string().refine(value => Number.isFinite(Date.parse(value))),
+  kind: z.literal('worker_launch_binary_attestation_failed'),
+  error: z.string().min(1),
+  authority_digest: z.string().regex(/^[0-9a-f]{64}$/),
+  written_at: z.string().refine(value => Number.isFinite(Date.parse(value))),
+});
+
 export async function readWorkerLaunchBinaryAttestationFailure(attempt: WorkerLaunchAttempt): Promise<string | null> {
   const failure = await readJson(`${attempt.startedPath}.binary-attestation-failed`);
-  if (failure.kind !== 'value' || !failure.value || typeof failure.value !== 'object' || Array.isArray(failure.value)) return null;
-  const value = failure.value as Partial<WorkerLaunchIdentity> & Record<string, unknown>;
-  if (!identityMatches(value, attempt)
-    || value.kind !== 'worker_launch_binary_attestation_failed'
-    || !isExactText(value.error)) return null;
-  return value.error;
+  if (failure.kind !== 'value') return null;
+  const parsed = workerLaunchBinaryAttestationFailureSchema.safeParse(failure.value);
+  if (!parsed.success || !identityMatches(parsed.data, attempt)) return null;
+  return parsed.data.error;
 }
 
 function isDeterministicTransportPath(expectedPath: string, candidate: unknown, fileName: string): candidate is string {
