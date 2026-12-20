@@ -11,9 +11,9 @@ import { afterAll, beforeAll, describe, it } from 'vitest';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeTmp, writeProfile } from './_helpers.mjs';
 
@@ -942,5 +942,96 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     assert.equal(w.added, 1, 'added');
     assert.equal(w.removed, 1, 'removed');
     assert.ok(!w.warnings.includes('success_without_changes'), 'worker work is not downgraded');
+  });
+
+  it('(32) canonical worktree metadata root: centralized OMC_STATE_DIR wins over a stale local .omc, and legacy team-bridge metadata is read', () => {
+    const { taskRow } = logModule();
+    const runCase = (label, kind) => {
+      const f = fixture();
+      const repo = join(f.dir, 'repo');
+      const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, `${label}: git init`);
+      writeFileSync(join(repo, 'a.txt'), 'base\n');
+      assert.equal(git('add', 'a.txt').status, 0, `${label}: git add base`);
+      assert.equal(git('commit', '-q', '-m', 'base').status, 0, `${label}: git commit base`);
+      const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+      const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+      const z = buildTask(f, {});
+      const branch = `omc-team/${z.team}/executor`;
+      assert.equal(git('checkout', '-q', '-b', branch).status, 0, `${label}: checkout branch`);
+      writeFileSync(join(repo, 'a.txt'), 'worker\n');
+      assert.equal(git('commit', '-q', '-am', 'worker').status, 0, `${label}: worker commit`);
+      const workerTip = git('rev-parse', 'HEAD').stdout.trim();
+      assert.equal(git('checkout', '-q', main).status, 0, `${label}: back to main`);
+      assert.equal(git('merge', '-q', '--ff-only', branch).status, 0, `${label}: fast-forward merge`);
+      const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+      writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo }));
+      let env = f.env;
+      if (kind === 'legacy') {
+        const legacyDir = join(repo, '.omc', 'state', 'team-bridge', z.team);
+        mkdirSync(legacyDir, { recursive: true });
+        writeFileSync(join(legacyDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+      } else {
+        const central = join(f.dir, 'central');
+        const commonDir = git('rev-parse', '--path-format=absolute', '--git-common-dir').stdout.trim();
+        const primaryRoot = basename(commonDir) === '.git' ? dirname(commonDir) : repo;
+        const projectId = `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${createHash('sha256').update(primaryRoot).digest('hex').slice(0, 16)}`;
+        const metaDir = join(central, projectId, 'state', 'team', z.team);
+        mkdirSync(metaDir, { recursive: true });
+        writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
+        if (kind === 'conflict') {
+          const staleDir = join(repo, '.omc', 'state', 'team', z.team);
+          mkdirSync(staleDir, { recursive: true });
+          writeFileSync(join(staleDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: workerTip }]));
+        }
+        env = { ...f.env, OMC_STATE_DIR: central };
+      }
+      const w = taskRow(z.id, { env });
+      assert.equal(w.branch, branch, `${label}: branch`);
+      assert.equal(w.base_sha, baseSha.slice(0, 12), `${label}: canonical metadata base`);
+      assert.equal(w.files_changed, 1, `${label}: change count`);
+      assert.equal(w.added, 1, `${label}: added`);
+      assert.equal(w.removed, 1, `${label}: removed`);
+      assert.ok(!w.warnings.includes('success_without_changes'), `${label}: worker work is not downgraded`);
+    };
+    runCase('centralized metadata', 'centralized');
+    runCase('centralized metadata wins over stale local metadata', 'conflict');
+    runCase('legacy team-bridge metadata', 'legacy');
+  });
+
+  it('(33) without worktree metadata, a task-start commit outside the leader first-parent chain keeps the merge-base/start fallback', () => {
+    const f = fixture();
+    const { taskRow } = logModule();
+    const repo = join(f.dir, 'repo');
+    const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, 'git init');
+    writeFileSync(join(repo, 'a.txt'), 'old\n');
+    assert.equal(git('add', 'a.txt').status, 0, 'git add root');
+    assert.equal(git('commit', '-q', '-m', 'root').status, 0, 'git commit root');
+    const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    const z = buildTask(f, {});
+    assert.equal(git('checkout', '-q', '-b', 'taskbase').status, 0, 'checkout taskbase');
+    writeFileSync(join(repo, 'a.txt'), 'start\n');
+    assert.equal(git('commit', '-q', '-am', 'task start').status, 0, 'commit task start');
+    const startSha = git('rev-parse', 'HEAD').stdout.trim();
+    assert.equal(git('checkout', '-q', main).status, 0, 'back to main');
+    writeFileSync(join(repo, 'm.txt'), 'lead\n');
+    assert.equal(git('add', 'm.txt').status, 0, 'git add lead');
+    assert.equal(git('commit', '-q', '-m', 'lead').status, 0, 'commit lead');
+    assert.equal(git('merge', '-q', '--no-ff', '-m', 'merge side', 'taskbase').status, 0, 'side-branch merge');
+    const branch = `omc-team/${z.team}/executor`;
+    assert.equal(git('checkout', '-q', '-b', branch, startSha).status, 0, 'checkout worker branch');
+    writeFileSync(join(repo, 'a.txt'), 'old\n');
+    assert.equal(git('commit', '-q', '-am', 'worker fix').status, 0, 'worker fix commit');
+    assert.equal(git('checkout', '-q', main).status, 0, 'back to main');
+    const taskPath = join(f.state, 'tasks', `${z.id}.json`);
+    writeFileSync(taskPath, JSON.stringify({ ...JSON.parse(readFileSync(taskPath, 'utf8')), cwd: repo, start_sha: startSha }));
+    const w = taskRow(z.id, { env: f.env });
+    assert.equal(w.branch, branch, 'branch');
+    assert.equal(w.base_sha, startSha.slice(0, 12), 'base is the real fork point (merge-base / task-start SHA)');
+    assert.equal(w.files_changed, 1, 'the worker fix counts despite the first-parent boundary being older');
+    assert.equal(w.added, 1, 'added');
+    assert.equal(w.removed, 1, 'removed');
+    assert.ok(!w.warnings.includes('success_without_changes'), 'the worker fix is not read as zero changes');
   });
 });

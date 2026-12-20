@@ -35,8 +35,9 @@
 'use strict';
 const { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const { homedir } = require('node:os');
-const { dirname, join } = require('node:path');
+const { basename, dirname, join, resolve } = require('node:path');
 const { loadProfile, stateDirOf, statePath } = require('./lib/profile.cjs');
 const { liveChange } = require('./lib/git-integrity.cjs');
 const { mask } = require('./lib/redact.cjs');
@@ -202,56 +203,111 @@ const parseShortstat = (text) => {
 // worktree creation (the branch is created from that newer HEAD, so start_sha would count the lead commit as worker
 // work). When the worker branch incorporates a newer leader tip (merge-base -h: is-ancestor; rebased or merged), the
 // newest first-parent ancestor of the branch on HEAD is the base instead, so inherited leader changes are excluded.
-// When the branch is fully integrated and the metadata is missing, the task-start SHA is the fallback.
-// Without worktree metadata or start_sha (older task files or a non-git cwd at start) the merge-base stays the base.
+// Only with the worktree metadata; without it the previous fallbacks stay: the verified task-start SHA when the branch
+// is an ancestor of HEAD, then the merge-base with HEAD.
 const SHA_RE = /^[0-9a-f]{40,}$/;
 const sanitizeName = (name) => String(name).replace(/[^a-zA-Z0-9-]/g, '');
 const isAncestor = (ancestor, descendant, cwd, env, opts) => git(['merge-base', '--is-ancestor', ancestor, descendant], cwd, env, opts).code === 0;
-// Actual base of a worker branch from the team worktree metadata (worktrees.json, state/team or legacy team-bridge).
-// Only a valid commit that is an ancestor of the branch is accepted; null when no metadata entry matches.
-const worktreeBaseCommit = (team, worker, branch, cwd, env, opts) => {
-  const safeTeam = sanitizeName(team);
-  if (!safeTeam) return null;
-  const roots = [cwd];
-  const add = (list, value) => { if (typeof value === 'string' && value && !list.includes(value)) list.push(value); };
-  const top = git(['rev-parse', '--show-toplevel'], cwd, env, opts);
-  if (top.code === 0 && top.out) add(roots, top.out);
-  // getOmcRoot() anchors at the outermost superproject (src/lib/worktree-paths.ts resolveSuperprojectRoot).
-  let probe = cwd;
+// Mirrors findWorkspaceRoot of src/lib/worktree-paths.ts (the walk stops before $HOME).
+const findWorkspaceRoot = (startDir, env) => {
+  if (env.OMC_DISABLE_MULTIREPO === '1') return null;
+  let current;
+  try { current = resolve(startDir); } catch { return null; }
+  const home = (() => { try { return resolve(env.HOME || homedir()); } catch { return null; } })();
+  let cursor = current;
+  for (let i = 0; i < 64; i++) {
+    if (home && cursor === home) break;
+    if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return null;
+};
+const workspaceId = (workspaceRoot) => {
+  try {
+    const raw = readFileSync(join(workspaceRoot, '.omc-workspace'), 'utf8').trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.id === 'string' && parsed.id.trim()) return parsed.id.trim();
+  } catch { /* no id */ }
+  return null;
+};
+// Mirrors getProjectIdentifier of src/lib/worktree-paths.ts for the centralized OMC_STATE_DIR root.
+const projectIdentifier = (root, workspaceRoot, env, opts) => {
+  if (workspaceRoot) {
+    const id = workspaceId(workspaceRoot);
+    if (id) {
+      const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
+      return `${safeId}-${createHash('sha256').update(safeId).digest('hex').slice(0, 16)}`;
+    }
+    const hash = createHash('sha256').update(workspaceRoot).digest('hex').slice(0, 16);
+    return `${basename(workspaceRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
+  }
+  let remoteUrl = '';
+  const remote = git(['remote', 'get-url', 'origin'], root, env, opts);
+  if (remote.code === 0) remoteUrl = remote.out;
+  let primaryRoot = root;
+  const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], root, env, opts);
+  if (common.code === 0 && common.out) {
+    const commonDir = common.out;
+    const normalized = commonDir.replace(/\\/g, '/');
+    const isSubmodule = normalized.includes('/.git/modules/');
+    if (basename(commonDir) === '.git' && !isSubmodule) {
+      const resolved = dirname(commonDir);
+      if (resolved && resolved !== root) primaryRoot = resolved;
+    }
+  }
+  const source = remoteUrl || primaryRoot;
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+  return `${basename(primaryRoot).replace(/[^a-zA-Z0-9_-]/g, '_')}-${hash}`;
+};
+// Canonical .omc root of getOmcRoot() in src/lib/worktree-paths.ts: OMC_STATE_DIR selects the centralized project
+// root (never local .omc), else a workspace marker, else the outermost superproject of the task cwd, else the cwd.
+const omcRootFor = (cwd, env, opts) => {
+  const root = resolve(cwd);
+  if (env.OMC_STATE_DIR) {
+    const workspaceRoot = findWorkspaceRoot(root, env);
+    let gitTop = null;
+    if (!workspaceRoot) {
+      const top = git(['rev-parse', '--show-toplevel'], root, env, opts);
+      if (top.code === 0 && top.out) gitTop = top.out;
+    }
+    const id = !gitTop && !workspaceRoot ? 'non-git' : projectIdentifier(root, workspaceRoot, env, opts);
+    return join(env.OMC_STATE_DIR, id);
+  }
+  const workspaceRoot = findWorkspaceRoot(root, env);
+  if (workspaceRoot) return join(workspaceRoot, '.omc');
+  // resolveStateAnchorRoot(worktreeRoot): the outermost superproject of cwd, else cwd.
+  let probe = root;
+  let outer = null;
   for (let depth = 0; depth < 32; depth++) {
     const superTop = git(['rev-parse', '--show-superproject-working-tree'], probe, env, opts);
     if (superTop.code !== 0 || !superTop.out) break;
-    add(roots, superTop.out);
+    outer = superTop.out;
     probe = superTop.out;
   }
-  let dir = cwd;
-  for (let i = 0; i < 64; i++) {
-    if (existsSync(join(dir, '.omc-workspace'))) { add(roots, dir); break; }
-    const up = dirname(dir);
-    if (up === dir) break;
-    dir = up;
-  }
-  const omcRoots = [];
-  for (const root of roots) add(omcRoots, join(root, '.omc'));
-  if (env.OMC_STATE_DIR) {
-    add(omcRoots, env.OMC_STATE_DIR);
-    try { for (const entry of readdirSync(env.OMC_STATE_DIR)) add(omcRoots, join(env.OMC_STATE_DIR, entry)); } catch { /* no centralized state */ }
-  }
-  for (const root of omcRoots) {
-    const files = [join(root, 'state', 'team', safeTeam, 'worktrees.json'), join(root, 'state', 'team-bridge', safeTeam, 'worktrees.json')];
-    for (const file of files) {
-      let entries;
-      try { entries = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
-      if (!Array.isArray(entries)) continue;
-      for (const entry of entries) {
-        if (!entry || entry.workerName !== worker) continue;
-        const base = typeof entry.baseCommit === 'string' && SHA_RE.test(entry.baseCommit) ? entry.baseCommit : null;
-        if (!base) continue;
-        const verified = git(['rev-parse', '--verify', '--quiet', `${base}^{commit}`], cwd, env, opts);
-        if (verified.code !== 0 || verified.out !== base) continue;
-        if (!isAncestor(base, branch, cwd, env, opts)) continue;
-        return base;
-      }
+  return join(outer || root, '.omc');
+};
+// Actual base of a worker branch from the team worktree metadata (worktrees.json, state/team or legacy team-bridge)
+// at the canonical root. Only a valid commit that is an ancestor of the branch is accepted.
+const worktreeBaseCommit = (team, worker, branch, cwd, env, opts) => {
+  const safeTeam = sanitizeName(team);
+  if (!safeTeam) return null;
+  const omcRoot = omcRootFor(cwd, env, opts);
+  const files = [join(omcRoot, 'state', 'team', safeTeam, 'worktrees.json'), join(omcRoot, 'state', 'team-bridge', safeTeam, 'worktrees.json')];
+  for (const file of files) {
+    let entries;
+    try { entries = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (!entry || entry.workerName !== worker) continue;
+      const base = typeof entry.baseCommit === 'string' && SHA_RE.test(entry.baseCommit) ? entry.baseCommit : null;
+      if (!base) continue;
+      const verified = git(['rev-parse', '--verify', '--quiet', `${base}^{commit}`], cwd, env, opts);
+      if (verified.code !== 0 || verified.out !== base) continue;
+      if (!isAncestor(base, branch, cwd, env, opts)) continue;
+      return base;
     }
   }
   return null;
@@ -282,18 +338,17 @@ const gitPart = (team, worker, cwd, status, env, opts, startSha) => {
   const branchTip = SHA_RE.test(branchRev.out) ? branchRev.out : null;
   out.branch = branch;
   const wtBase = worktreeBaseCommit(team, worker, branch, cwd, env, opts);
-  const boundary = firstParentBase(branch, cwd, env, opts);
   let baseSha = null;
-  if (boundary && boundary !== branchTip) {
-    if (wtBase && wtBase !== boundary) {
+  if (wtBase) {
+    const boundary = firstParentBase(branch, cwd, env, opts);
+    if (boundary && boundary !== branchTip && wtBase !== boundary) {
       if (isAncestor(wtBase, boundary, cwd, env, opts)) baseSha = boundary; // the branch incorporated a newer leader tip
       else if (isAncestor(boundary, wtBase, cwd, env, opts)) baseSha = wtBase;
       else baseSha = boundary;
-    } else baseSha = boundary;
+    } else baseSha = wtBase;
   } else {
-    baseSha = wtBase;
     const start = typeof startSha === 'string' && SHA_RE.test(startSha) ? startSha : null;
-    if (!baseSha && start && git(['merge-base', '--is-ancestor', branch, 'HEAD'], cwd, env, opts).code === 0) {
+    if (start && git(['merge-base', '--is-ancestor', branch, 'HEAD'], cwd, env, opts).code === 0) {
       const verified = git(['rev-parse', '--verify', '--quiet', `${start}^{commit}`], cwd, env, opts);
       if (verified.code === 0 && verified.out === start) baseSha = start;
     }

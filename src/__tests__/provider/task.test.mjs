@@ -769,6 +769,100 @@ process.exit(code);
     check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
     check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
   });
+  const runSuccessResult = (f, id, team) => {
+    writeFileSync(join(f.state, 'workers.jsonl'), `${js({ ts: '2026-11-14T10:00:01.000Z', point: 'team-worker', role: 'executor', name: `${team}/executor`, team, session_id: `5e5e5e5e-0000-4000-8000-0000000000${id.slice(-2)}`, started_with: { model: 'haiku' } })}\n`);
+    const scenario = f.scenario({
+      listTasks: { ok: true, data: { count: 1, tasks: [{ id: 'task-1', subject: `ptask-${id} Test canonical`, status: 'completed', owner: 'worker-1' }] } },
+      readTask: { 'task-1': { id: 'task-1', status: 'completed', owner: 'worker-1', result: 'Summary: changed a.txt.\nStatus: success' } },
+    });
+    return f.run(['result', id], scenario, { OMC_PROVIDER_TASK_RESULT_MODULE: RESULT_MODULE, OMC_PROVIDER_TASK_LOG_MODULE: LOG_MODULE });
+  };
+  const canonicalMetadataResult = async ({ id, kind }) => {
+    const f = fixture();
+    const git = (...args) => spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    check(git('init', '-q').status === 0, 'git init failed');
+    writeFileSync(join(f.cwd, 'a.txt'), 'base\n');
+    check(git('add', 'a.txt').status === 0, 'git add failed');
+    check(git('commit', '-q', '-m', 'base').status === 0, 'git commit base failed');
+    const baseSha = git('rev-parse', 'HEAD').stdout.trim();
+    const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    const team = `ptask-${id}-x`;
+    const branch = `omc-team/${team}/executor`;
+    check(git('checkout', '-q', '-b', branch).status === 0, 'git checkout branch failed');
+    writeFileSync(join(f.cwd, 'a.txt'), 'worker\n');
+    check(git('commit', '-q', '-am', 'worker').status === 0, 'git commit worker failed');
+    const workerTip = git('rev-parse', 'HEAD').stdout.trim();
+    check(git('checkout', '-q', main).status === 0, 'git checkout main failed');
+    check(git('merge', '-q', '--ff-only', branch).status === 0, 'git merge failed');
+    f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: f.cwd, start_exit_code: 0 });
+    let rr;
+    if (kind === 'legacy') {
+      const metaDir = join(f.cwd, '.omc', 'state', 'team-bridge', team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+      const savedStateDir = f.env.OMC_STATE_DIR;
+      delete f.env.OMC_STATE_DIR;
+      try { rr = runSuccessResult(f, id, team); } finally { if (savedStateDir !== undefined) f.env.OMC_STATE_DIR = savedStateDir; }
+    } else {
+      const metaDir = join(await teamDirOf(f), team);
+      mkdirSync(metaDir, { recursive: true });
+      writeFileSync(join(metaDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: baseSha }]));
+      if (kind === 'conflict') {
+        const staleDir = join(f.cwd, '.omc', 'state', 'team', team);
+        mkdirSync(staleDir, { recursive: true });
+        writeFileSync(join(staleDir, 'worktrees.json'), js([{ workerName: 'executor', baseCommit: workerTip }]));
+      }
+      rr = runSuccessResult(f, id, team);
+    }
+    check(rr.status === 0, `result exit code ${rr.status}, err ${rr.stderr.slice(0, 300)}`);
+    const w = JSON.parse(rr.stdout);
+    check(w.status === 'success' && w.handoff === false && !w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
+    check(typeof w.header === 'string' && w.header.includes(`base ${baseSha.slice(0, 12)}`), `base: ${js(w.header)}`);
+    check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
+    check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
+  };
+  it('(L8l) result with centralized OMC_STATE_DIR worktree metadata: the centralized base, counts and success verdict are used', async () => {
+    await canonicalMetadataResult({ id: 'e0000049', kind: 'centralized' });
+  });
+  it('(L8m) result with centralized metadata conflicting with a stale local .omc record: the canonical centralized root wins', async () => {
+    await canonicalMetadataResult({ id: 'e0000050', kind: 'conflict' });
+  });
+  it('(L8n) result with legacy team-bridge worktree metadata: the legacy record is read', async () => {
+    await canonicalMetadataResult({ id: 'e0000051', kind: 'legacy' });
+  });
+  it('(L8o) result without worktree metadata when the task-start commit entered the leader through a side-branch merge: the merge-base/task-start fallback keeps success', async () => {
+    const f = fixture();
+    const id = 'e0000052';
+    const team = `ptask-${id}-x`;
+    const git = (...args) => spawnSync('git', ['-C', f.cwd, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+    check(git('init', '-q').status === 0, 'git init failed');
+    writeFileSync(join(f.cwd, 'a.txt'), 'old\n');
+    check(git('add', 'a.txt').status === 0, 'git add root failed');
+    check(git('commit', '-q', '-m', 'root').status === 0, 'git commit root failed');
+    const main = git('rev-parse', '--abbrev-ref', 'HEAD').stdout.trim();
+    check(git('checkout', '-q', '-b', 'taskbase').status === 0, 'git checkout taskbase failed');
+    writeFileSync(join(f.cwd, 'a.txt'), 'start\n');
+    check(git('commit', '-q', '-am', 'task start').status === 0, 'git commit task start failed');
+    const startSha = git('rev-parse', 'HEAD').stdout.trim();
+    check(git('checkout', '-q', main).status === 0, 'git checkout main failed');
+    writeFileSync(join(f.cwd, 'm.txt'), 'lead\n');
+    check(git('add', 'm.txt').status === 0, 'git add lead failed');
+    check(git('commit', '-q', '-m', 'lead').status === 0, 'git commit lead failed');
+    check(git('merge', '-q', '--no-ff', '-m', 'merge side', 'taskbase').status === 0, 'git merge side failed');
+    const branch = `omc-team/${team}/executor`;
+    check(git('checkout', '-q', '-b', branch, startSha).status === 0, 'git checkout worker branch failed');
+    writeFileSync(join(f.cwd, 'a.txt'), 'old\n');
+    check(git('commit', '-q', '-am', 'worker fix').status === 0, 'git commit worker fix failed');
+    check(git('checkout', '-q', main).status === 0, 'git checkout main failed');
+    f.put(id, { id, team, start: '2026-11-14T10:00:00.000Z', cwd: f.cwd, start_sha: startSha, start_exit_code: 0 });
+    const rr = runSuccessResult(f, id, team);
+    check(rr.status === 0, `result exit code ${rr.status}, err ${rr.stderr.slice(0, 300)}`);
+    const w = JSON.parse(rr.stdout);
+    check(w.status === 'success' && w.handoff === false && !w.errors.some((b) => b.startsWith('success_without_changes')), js(w));
+    check(typeof w.header === 'string' && w.header.includes(`base ${startSha.slice(0, 12)}`), `base: ${js(w.header)}`);
+    check(w.header.includes('changes: 1 file(s), +1/-1 lines'), `changes: ${js(w.header)}`);
+    check(f.task(id).verdict && f.task(id).verdict.status === 'success', js(f.task(id).verdict));
+  });
   it('(L9) kill: killed (ISO) written to the task file BEFORE shutdown --force (the fake omc confirms from the file); the argv of shutdown exactly; exit code 0', async () => {
     const f = fixture();
     const stop = join(f.dir, 'stop-z9');
