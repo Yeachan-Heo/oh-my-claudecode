@@ -345,6 +345,11 @@ export function pruneOldStateFiles(directory: string, maxAgeDays: number = DEFAU
 
         // Check file age
         if (stats.mtimeMs < cutoffTime) {
+          // Persistent user preferences are not runtime state; age-based pruning must not reset them.
+          if (file === 'work-context.json') {
+            continue;
+          }
+
           // For mode state files, only skip if the mode is still active.
           // Inactive (cancelled/completed) mode states should be pruned
           // to prevent stale state reuse across sessions (issue #609).

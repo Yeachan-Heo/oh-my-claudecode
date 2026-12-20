@@ -14,6 +14,14 @@ import {
 const REPORT_PROMPT = 'Napisz raport badawczy z podsumowaniem literatury';
 
 describe('detectWorkContext', () => {
+  it('handles a prompt with many repeated term matches without spreading them into a call', () => {
+    const prompt = 'api '.repeat(100000);
+    let result: ReturnType<typeof detectWorkContext> | undefined;
+    expect(() => { result = detectWorkContext({ prompt, files: [], state: 'dev' }); }).not.toThrow();
+    expect(result?.context).toBe('dev');
+    expect(result?.signals.dev_terms).toContain('api');
+  });
+
   it('reads a Polish knowledge prompt with document files as knowledge with high confidence', () => {
     const result = detectWorkContext({ prompt: REPORT_PROMPT, files: ['docs/a.md', 'docs/b.pdf'], state: 'auto' });
 
@@ -144,6 +152,14 @@ describe('scanProjectFiles', () => {
       }),
     );
     expect(files.sort()).toEqual(['a/b/shallow.md', 'top.md']);
+  });
+
+  it('resolves the project root before scanning from a subdirectory', () => {
+    const root = tree({ 'package.json': '{}', 'docs/guide.md': '', 'docs/spec.pdf': '' });
+    execFileSync('git', ['init', '--quiet'], { cwd: root, stdio: 'pipe' });
+    const files = scanProjectFiles(join(root, 'docs'));
+    expect(files).toContain('package.json');
+    expect(files).toContain('docs/guide.md');
   });
 
   it('caps scheduled directories as well as directory reads', () => {
@@ -373,6 +389,12 @@ describe('keyword detector work context note (OMC_KNOWLEDGE_MODE=1)', () => {
   it('gives no note for a document project while the switch is off', () => {
     const cwd = projectWith({ 'notes/a.md': '', 'notes/b.docx': '' });
     expect(runKeywordHook(cwd, 'hello there', 'session-docs-off')).not.toContain(NOTE_START);
+  });
+
+  it('scans the project root when the hook runs in a subdirectory', () => {
+    const cwd = projectWith({ 'package.json': '{}', 'docs/guide.md': '', 'docs/spec.pdf': '' });
+    expect(runKeywordHook(cwd, 'help me', 'session-root', ON)).not.toContain(NOTE_START);
+    expect(runKeywordHook(join(cwd, 'docs'), 'help me', 'session-subdir', ON)).not.toContain(NOTE_START);
   });
 
   it('does not record the note when an early return drops it', () => {

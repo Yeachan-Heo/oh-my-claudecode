@@ -12,7 +12,7 @@ import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { readRegularFile } from './regular-file.mjs';
-import { resolveSessionStatePathsForHook } from './state-root.mjs';
+import { resolveProjectRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 
 const MODES = new Set(['dev', 'knowledge', 'auto']);
 const SESSION_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
@@ -47,14 +47,14 @@ const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '
 
 function findTerms(text, stems) {
   const matchedStems = [];
-  const words = [];
+  const words = new Set();
   for (const stem of stems) {
     const found = text.match(new RegExp(`(?<!\\p{L})${stem}\\p{L}*`, 'gu'));
     if (!found) continue;
     matchedStems.push(stem);
-    words.push(...found);
+    for (const word of found) words.add(word);
   }
-  return { count: matchedStems.length, words: [...new Set(words)] };
+  return { count: matchedStems.length, words: [...words] };
 }
 
 function fileSignals(files) {
@@ -101,13 +101,14 @@ export function writeWorkContextMode(omcRoot, mode) {
 }
 
 /**
- * Project file paths relative to the project root, with forward slashes. The scan is breadth first, so the root's files
- * are listed before any subdirectory's, and it stops at `limit` files or at SCAN_DIRECTORY_LIMIT directories read and
- * scheduled. It goes two directory levels down; dot directories and node_modules are skipped.
+ * Project file paths relative to the project root, with forward slashes. The scan resolves the project/worktree root
+ * from `directory` first, then is breadth first, so the root's files are listed before any subdirectory's, and it stops
+ * at `limit` files or at SCAN_DIRECTORY_LIMIT directories read and scheduled. It goes two directory levels down; dot
+ * directories and node_modules are skipped.
  */
 export function scanProjectFiles(directory, limit = SCAN_FILE_LIMIT) {
   const files = [];
-  const queue = [{ dir: directory, prefix: '', depth: 0 }];
+  const queue = [{ dir: resolveProjectRoot(directory), prefix: '', depth: 0 }];
   for (let index = 0; index < queue.length && index < SCAN_DIRECTORY_LIMIT; index += 1) {
     const { dir, prefix, depth } = queue[index];
     let entries;

@@ -96,6 +96,28 @@ function findGitRootFs(directory) {
   }
 }
 
+/**
+ * Resolve the project/worktree root from a possibly nested directory. Git
+ * worktrees win over package markers so a monorepo subpackage does not stop
+ * the walk; non-git workspaces use the .omc-workspace root, then the nearest
+ * package manifest, and finally the directory itself.
+ */
+export function resolveProjectRoot(directory) {
+  const gitRoot = findGitRootFs(directory);
+  if (gitRoot) return gitRoot;
+  const workspaceRoot = findWorkspaceRoot(directory);
+  if (workspaceRoot && isSafeWorkspaceRoot(workspaceRoot)) return workspaceRoot;
+  let cursor = resolve(directory);
+  while (true) {
+    if (['package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod'].some((marker) => existsSync(join(cursor, marker)))) {
+      return cursor;
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) return resolve(directory);
+    cursor = parent;
+  }
+}
+
 function probeGitRoot(directory) {
   // The filesystem walk is the primary probe. The git spawn is a refinement
   // for exotic layouts only, and its failure must NEVER degrade the answer

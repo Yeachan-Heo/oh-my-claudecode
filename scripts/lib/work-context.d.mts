@@ -65,9 +65,9 @@ export function writeWorkContextMode(omcRoot: string, mode: WorkContextMode): vo
 export const KNOWLEDGE_WORK_NOTE: string;
 
 /**
- * Project file paths relative to the project root, with forward slashes. Breadth first, so root files come first; two
- * directory levels at most; at most `limit` files and 200 directories read and scheduled. Dot directories and node_modules
- * are skipped. A directory that cannot be read contributes nothing.
+ * Project file paths relative to the resolved project/worktree root, with forward slashes. Breadth first, so root files
+ * come first; two directory levels at most; at most `limit` files and 200 directories read and scheduled. Dot directories
+ * and node_modules are skipped. A directory that cannot be read contributes nothing.
  */
 export function scanProjectFiles(directory: string, limit?: number): string[];
 

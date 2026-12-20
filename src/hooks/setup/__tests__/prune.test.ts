@@ -47,6 +47,15 @@ describe('pruneOldStateFiles', () => {
     expect(existsSync(join(stateDir, 'some-other-state.json'))).toBe(false);
   });
 
+  it('should NOT prune an old work-context.json preference', () => {
+    const filePath = writeStateFile('work-context.json', { mode: 'knowledge' }, 10);
+
+    const deleted = pruneOldStateFiles(testDir, 7);
+
+    expect(deleted).toBe(0);
+    expect(existsSync(filePath)).toBe(true);
+  });
+
   it('should NOT prune fresh state files', () => {
     writeStateFile('autopilot-state.json', { active: false, phase: 'expansion' }, 0);
 
