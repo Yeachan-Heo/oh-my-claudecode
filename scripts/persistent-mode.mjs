@@ -23,6 +23,7 @@ import {
 } from "fs";
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { recordTurnCompleted } from './lib/coordinator-events.mjs';
+import { clearDeckEntry } from './lib/deck-events.mjs';
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "child_process";
 import { join, dirname, resolve, normalize, sep } from "path";
@@ -2754,12 +2755,19 @@ async function main() {
     }
 
     // No blocking needed
+    // Channel stream (OMC_CHANNEL_STREAM): the turn ends here, before the cooldown, so every end reaches the reply daemon.
+    if (process.env.OMC_CHANNEL_STREAM) {
+      try {
+        (await import(new URL("./lib/progress-draft.mjs", import.meta.url).href)).recordChannelStreamRow("Stop", data, directory);
+      } catch { /* never breaks the hook */ }
+    }
     if (sessionId && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }
     }
     // No mode blocked: a child Ralph that Jev released was what let this Stop through.
+    clearDeckEntry(data.session_id || data.sessionId); // the turn ended without a block: no action is pending (Stream Deck entry)
     writeChildRalphRelease();
     emit(await releaseOutput(directory, sessionId, hasValidSessionId));
   } catch (error) {
