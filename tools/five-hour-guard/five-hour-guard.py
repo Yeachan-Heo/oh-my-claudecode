@@ -501,16 +501,20 @@ def command_word(words):
     return None
 
 
-def assignment_builtin_index(words):
-    """The index of the assignment builtin (export, declare, typeset, readonly, local) that a simple command runs, through `builtin` and wrapper words, or None."""
+def effective_builtin_index(words):
+    """The index of the builtin that a simple command runs, through `builtin` and its options, or None."""
     index = command_word(words)
-    while index is not None and index < len(words):
-        if words[index] != 'builtin':
-            return index if words[index] in ASSIGNMENT_BUILTINS else None
+    while index is not None and index < len(words) and words[index] == 'builtin':
         index += 1
         while index < len(words) and (is_operator(words[index]) or words[index].startswith('-')):
             index += 1
-    return None
+    return index if index is not None and index < len(words) else None
+
+
+def assignment_builtin_index(words):
+    """The index of the assignment builtin (export, declare, typeset, readonly, local) that a simple command runs, through `builtin` and wrapper words, or None."""
+    index = effective_builtin_index(words)
+    return index if index is not None and words[index] in ASSIGNMENT_BUILTINS else None
 
 
 def standalone_assignment_words(plain_words):
@@ -552,12 +556,15 @@ def sets_by_name(words, run, assigned):
     the shell that ran it: `read`, `mapfile`, `readarray`, `getopts`, `let`, `printf -v NAME` and `declare`, `typeset`, `local` with the option `-n` (a name
     reference, through which another variable is assigned). `words[run]` is the word that the command runs, and each of its names counts (program_names): a word whose names cannot be computed is
     left to the scan of the program word."""
+    index = effective_builtin_index(words)
+    if index is None:
+        return False
     try:
-        names = program_names(words[run], assigned)
+        names = program_names(words[index], assigned)
     except ScanIncomplete:
         return False
     options = []
-    for word in words[run + 1:]:
+    for word in words[index + 1:]:
         if not word.startswith('-') or word in ('-', '--'):
             break
         options.append(word)
@@ -1944,6 +1951,42 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             resolved = grown
         return resolved
 
+    path_dir_cache = {}
+
+    def ranking_path_dirs(context=None):
+        source = assigned if context is None else context
+        values = source.get('PATH', [])
+        if isinstance(values, str):
+            values = [values]
+        key = tuple(value for value in values if isinstance(value, str))
+        if key in path_dir_cache:
+            return path_dir_cache[key]
+        dirs = []
+        for value in key:
+            try:
+                variants = literal_parameter_variants(value, source)
+            except ScanIncomplete:
+                variants = [value]
+            for variant in variants:
+                for entry in path_entries(variant):
+                    if not entry:
+                        continue
+                    if os.path.isabs(entry):
+                        dirs.append(entry)
+                    else:
+                        for directory in cwd_dirs:
+                            dirs.append(os.path.join(directory, entry))
+        for directory in search:
+            if isinstance(directory, str) and directory:
+                if os.path.isabs(directory):
+                    dirs.append(directory)
+                else:
+                    for cwd in cwd_dirs:
+                        dirs.append(os.path.join(cwd, directory))
+        result = list(dict.fromkeys(dirs))
+        path_dir_cache[key] = result
+        return result
+
     def output_candidate_rank(token, context=None):
         """0 for a definite configured-output path/identity/glob match, 1 for a basename-only guess, 2 otherwise."""
         text = token
@@ -1963,7 +2006,8 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         for resolved in resolved_candidates:
             candidates.append(resolved)
             if not os.path.isabs(msys_drive(resolved)):
-                for directory in cwd_dirs:
+                directories = cwd_dirs if os.path.dirname(resolved) else [*cwd_dirs, *ranking_path_dirs(context)]
+                for directory in directories:
                     candidates.append(os.path.join(directory, resolved))
         basename_match = False
         for candidate in candidates:
@@ -2007,15 +2051,39 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
     def is_output_candidate(token):
         return output_candidate_rank(token) < 2
 
-    def limited_indices(seq, limit, nested=None):
+    def limited_indices(seq, limit, nested=None, base_context=None, contexts=None):
         """Indices of seq within limit, keeping definite output candidates, nested commands, assignments, and basename guesses ahead of ordinary tokens."""
         if limit <= 0:
             return []
+        source = assigned if base_context is None else base_context
+        context = {name: list(values) for name, values in source.items()}
+
+        def remember_contexts(i, token, context):
+            if contexts is not None and nested is not None and nested(token):
+                contexts[i] = {name: list(values) for name, values in context.items()}
+
+        def apply_assignment(token, context):
+            name, equals, value = token.partition('=')
+            if equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name):
+                try:
+                    values = context.setdefault(name, [])
+                    own = own_value(name, value)
+                    if own not in values:
+                        values.append(own)
+                except Exception:
+                    pass
+                return True
+            return False
+
         if len(seq) <= limit:
+            if contexts is not None and nested is not None:
+                for i, token in enumerate(seq):
+                    remember_contexts(i, token, context)
+                    apply_assignment(token, context)
             return list(range(len(seq)))
-        context = {name: list(values) for name, values in assigned.items()}
         ranks = {}
         for i, token in enumerate(seq):
+            remember_contexts(i, token, context)
             base = output_candidate_rank(token, context)
             name, equals, value = token.partition('=')
             is_assignment = bool(equals and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name))
@@ -2030,13 +2098,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             else:
                 ranks[i] = 4
             if is_assignment:
-                try:
-                    values = context.setdefault(name, [])
-                    own = own_value(name, value)
-                    if own not in values:
-                        values.append(own)
-                except Exception:
-                    pass
+                apply_assignment(token, context)
 
         picked = set()
         for desired in range(5):
@@ -2051,7 +2113,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
             picked.add(i)
         return sorted(picked)
 
-    def nested_priority(token):
+    def nested_priority(token, base_context=None):
         try:
             try:
                 parts = command_tokens(token)
@@ -2059,7 +2121,8 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 parts = command_tokens(e.decoded)
         except ScanIncomplete:
             return 2
-        context = {name: list(values) for name, values in assigned.items()}
+        source = assigned if base_context is None else base_context
+        context = {name: list(values) for name, values in source.items()}
         best = 2
         for part in parts or []:
             if part and not is_operator(part):
@@ -2079,7 +2142,7 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                     pass
         return best
 
-    def collect(text, depth, budget):
+    def collect(text, depth, budget, base_context=None):
         """The words of text (in order) followed by those of its nested commands, at most `budget` in all. At the top level,
         256 slots are kept for nested command words past many outer operands; slots that no nested command uses go back to the
         outer words."""
@@ -2093,12 +2156,13 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
         kept = [token for token in found or [] if token not in excluded and token.strip('\'"') not in excluded]
         is_nested = lambda token: depth < 2 and re.search(r'[ \t\n]', token) and not is_operator(token)
         outer_budget = budget - 256 if depth < 2 and budget > 256 and any(is_nested(token) for token in kept) else budget
-        selected = limited_indices(kept, outer_budget, is_nested)
+        nested_contexts = {}
+        selected = limited_indices(kept, outer_budget, is_nested, base_context, nested_contexts)
         words = []
         expanded = set()
         while True:
             pending = [index for index in selected if index not in expanded and is_nested(kept[index])]
-            pending.sort(key=lambda index: (nested_priority(kept[index]), index))
+            pending.sort(key=lambda index: (nested_priority(kept[index], nested_contexts.get(index)), index))
             for pos, index in enumerate(pending):
                 token = kept[index]
                 room = budget - len(selected) - len(words)
@@ -2107,9 +2171,9 @@ def windows_literal_entries(command, env, recovered, search=(), cwd=(), exclude=
                 if room <= 0:
                     continue
                 share = max(1, room // (remaining + 1))
-                words.extend(collect(token, depth + 1, min(room, share)))
+                words.extend(collect(token, depth + 1, min(room, share), nested_contexts.get(index)))
             # Reclaim the slots the nested commands left unused, and read any nested command the reclaimed prefix added.
-            selected = limited_indices(kept, min(len(kept), budget - len(words)), is_nested)
+            selected = limited_indices(kept, min(len(kept), budget - len(words)), is_nested, base_context, nested_contexts)
             if all(index in expanded or not is_nested(kept[index]) for index in selected):
                 return [kept[index] for index in selected] + words
 
