@@ -609,3 +609,19 @@ describe("formatAskUserQuestion", () => {
     expect(result).toContain("3. Other — reply with free text");
   });
 });
+
+describe("parseTmuxTail with non-Latin and bracketed log lines", () => {
+  it("keeps meaningful output lines written in CJK, Korean, Japanese or Cyrillic", () => {
+    expect(parseTmuxTail("任务已完成，所有测试全部通过")).toContain("任务已完成，所有测试全部通过");
+    expect(parseTmuxTail("작업이 완료되었습니다. 모든 테스트가 통과했습니다.")).toContain("작업이 완료되었습니다.");
+    expect(parseTmuxTail("タスクが完了しました。すべてのテストに合格しました。")).toContain("タスクが完了しました。");
+    expect(parseTmuxTail("Задача выполнена успешно, все тесты пройдены")).toContain("Задача выполнена успешно");
+  });
+
+  it("keeps bracketed runtime error and test failure log lines", () => {
+    expect(parseTmuxTail("[ERROR] Connection refused to database")).toContain("[ERROR] Connection refused to database");
+    expect(parseTmuxTail("[2026-12-20 10:00:00] Build failed with exit code 1")).toContain("Build failed with exit code 1");
+    expect(parseTmuxTail("[FAIL] src/auth.test.ts")).toContain("[FAIL] src/auth.test.ts");
+    expect(parseTmuxTail("[vitest] 3 tests failed")).toContain("[vitest] 3 tests failed");
+  });
+});
