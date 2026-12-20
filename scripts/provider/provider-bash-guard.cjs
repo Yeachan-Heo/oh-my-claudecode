@@ -438,12 +438,14 @@ function commandSubEnd(source, open) {
     if (d === '<' && source[j + 1] === '<' && source[j + 2] === '<') { j += 2; inWord = false; continue; }
     if (d === '<' && source[j + 1] === '<') {
       const wordInfo = readHeredocWord(source, j + 2);
-      if (wordInfo.delim) heredocs.push({ delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
+      if (wordInfo.present) heredocs.push({ delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
       j = wordInfo.end - 1;
       inWord = false;
       continue;
     }
-    if (d === ';' && source[j + 1] === ';') { const c = cases[cases.length - 1]; if (c) c.phase = 'pattern'; j++; inWord = false; continue; }
+    // The three terminators of a case body reopen the pattern list: `;;`, `;&` (fall through to the next body) and `;;&` (continue matching). After each one the `)` of the
+    // next pattern belongs to the case, not to the substitution: without the reset it closed the substitution and the body ran outside the analysis.
+    if (d === ';' && (source[j + 1] === ';' || source[j + 1] === '&')) { const c = cases[cases.length - 1]; if (c) c.phase = 'pattern'; j++; inWord = false; continue; }
     if (d === '(') { level++; inWord = false; continue; }
     if (d === ')') {
       const c = cases[cases.length - 1];
@@ -484,6 +486,7 @@ function readHeredocWord(source, start) {
   let stripTabs = false;
   if (source[j] === '-') { stripTabs = true; j++; }
   while (j < source.length && (source[j] === ' ' || source[j] === '\t')) j++;
+  const wordStart = j; // the end of the word: an empty quoted delimiter (`<<''`) is a delimiter, a missing word is none
   let delim = '';
   let quoted = false;
   const readDouble = () => {
@@ -510,7 +513,8 @@ function readHeredocWord(source, start) {
         k++;
       }
       const inner = source.slice(j + 2, k < source.length ? k : source.length);
-      delim += decodeAnsiCBody(inner);
+      // Bash ends the word at the first decoded NUL, so the delimiter is the text before it: <<$'EOF\0junk' opens a heredoc that ends on EOF.
+      delim += decodeAnsiCBody(inner).replace(/\u0000[\s\S]*$/, '');
       j = k < source.length ? k + 1 : source.length;
       continue;
     }
@@ -536,7 +540,7 @@ function readHeredocWord(source, start) {
     }
     delim += c; j++;
   }
-  return { delim, quoted, stripTabs, end: j };
+  return { delim, quoted, stripTabs, present: j > wordStart, end: j };
 }
 function doubleQuoteEnd(source, start) {
   let end = start + 1;
@@ -775,12 +779,14 @@ function reason(command, config = guardConfig(), depth = 0) {
   // Every rule above reads the whole text, message included.
   const gitCommitTag = /\bgit\b[^;&|\n]*\b(?:commit|tag)\b/.test(plain);
   const commandText = gitCommitTag ? decodeAnsiC(joined.replace(/(-m|--message|-F|--file|-C|--reuse-message|--reedit-message)(\s+(?:"[^"]*"|'[^']*'|[^\s;&|()`"\\]+))?/g, '$1')).replace(/["'\\]/g, '') : plain;
-  const segments = commandText.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
+  const segments = normalizeRedirects(commandText).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   for (const segment of segments) {
     const t = segment.trim().split(/\s+/).filter(Boolean);
     for (let n = 0; n < 16 && t.length; n++) {
       const p = t[0];
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(p) || SHELL_WORDS.has(p)) { t.shift(); continue; }
+      if (/^\d+$/.test(p) && t[1] !== undefined && REDIRECT_WORD.test(t[1])) { t.shift(); continue; } // the fd number of a redirect (writeCheckText keeps `2>` as `2` and `>`)
+      if (REDIRECT_WORD.test(p)) { t.shift(); if (!redirectTargetAttached(p) && t.length) t.shift(); continue; }
       if (WRAPPERS.has(base(p))) {
         t.shift();
         while (t.length && (/^-/.test(t[0]) || /^\d+[smhd]?$/.test(t[0]) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t[0]))) { const o = t.shift(); if (OPTIONS_WITH_ARGUMENT.has(o) && t.length) t.shift(); }
@@ -816,6 +822,18 @@ function reason(command, config = guardConfig(), depth = 0) {
 }
 
 const blockedCommand = (command, config) => reason(command, config) !== null;
+
+// A redirect writes to its target instead of passing the words on, and a file-descriptor copy (2>&1, <&-) writes no file at all: both are skipped with their target
+// where the program word of a segment is looked for, so `2>/dev/null bash -c '...'` reads the nested shell and `2>&1 claude` reads claude. The copy is dropped before
+// the split at `&`, whose target number would otherwise lead the next segment (2>&1 claude -p x leaves `1 claude -p x`), and the both-streams forms `&>word` and
+// `>&word` are written as the plain output redirect, so their target is read as a redirect target (writeCheckText separates `<`, `>`, `>>` from the words around them).
+const REDIRECT_WORD = /^\d*(?:<<<|<<|<>|<|>>|>)/;
+const redirectTargetAttached = (word) => { const m = REDIRECT_WORD.exec(word); return Boolean(m) && word.length > m[0].length; };
+const normalizeRedirects = (text) => String(text)
+  .replace(/\d*\s*[<>]\s*&\s*(?:\d+|-)/g, ' ')
+  .replace(/&>>/g, '>>')
+  .replace(/&>/g, '>')
+  .replace(/>\s*&/g, '>');
 
 // Protected supervision configuration of the worker: host settings (<config dir>/settings*.json), hooks (<config dir>/hooks/), plugins
 // (<config dir>/plugins, includes the OMC plugin directory) and the OMC jev state. A process stopped by the guard could switch the supervision off
@@ -1118,7 +1136,7 @@ function writeCheckText(command, depth = 0) {
     }
     if (ch === '<' && source[i + 1] === '<') {
       const wordInfo = readHeredocWord(source, i + 2);
-      if (wordInfo.delim) heredocs.push({ delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
+      if (wordInfo.present) heredocs.push({ delim: wordInfo.delim, stripTabs: wordInfo.stripTabs, expand: !wordInfo.quoted });
       out += ` ${protectQuoted(source.slice(i, wordInfo.end))} `;
       i = wordInfo.end - 1;
       inWord = false;
@@ -1260,7 +1278,7 @@ function shellCommandString(args) {
 function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
   let text;
   try { text = writeCheckText(command); } catch { return 'shell command nesting deeper than the analysis limit of the guard'; }
-  const segments = text.split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
+  const segments = normalizeRedirects(text).split(/&&|\|\||\$\(|<<<|[;|&\n(){}`]/);
   const isProtected = (x) => writesSupervision(x) || inExtraPaths(x, config);
   for (const segment of segments) {
     const t = segment.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]+/).filter(Boolean).map(restoreQuoted);
@@ -1277,6 +1295,8 @@ function bashWritesSupervision(command, config = guardConfig(), depth = 0) {
     for (let n = 0; n < 16 && u.length; n++) {
       const p = u[0];
       if (isAssignment(p) || SHELL_WORDS.has(p)) { u = u.slice(1); continue; }
+      if (/^\d+$/.test(p) && u[1] !== undefined && REDIRECT_WORD.test(u[1])) { u = u.slice(1); continue; } // the fd number of a redirect (writeCheckText keeps `2>` as `2` and `>`)
+      if (REDIRECT_WORD.test(p)) { u = u.slice(1); if (!redirectTargetAttached(p) && u.length) u = u.slice(1); continue; }
       if (base(p) === 'eval') {
         if (depth >= 8) return 'command nesting deeper than the analysis limit of the guard (repeated shell or eval wrappers)';
         const nested = bashWritesSupervision(u.slice(1).join(' '), config, depth + 1);

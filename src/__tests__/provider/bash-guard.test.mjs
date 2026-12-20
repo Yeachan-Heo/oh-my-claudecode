@@ -1021,4 +1021,17 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
     expect(refusedOf(['kill $PID', 'kill -9 -1', 'kill 1', 'echo x | kill $PID', 'cat /proc/self/status', 'cat /proc/thread-self/status', 'cat /proc/1234/status', 'k?ll 1', '/bin/k[i]ll -9 1', "k$'\\0'ill -9 -1", 'bash -c "k\\$\'\\\\0\'ill -9 -1"', "bash -c 'k$'\\''\\0'\\''ill -9 -1'"])).toEqual([]);
     expect(passedOf(['ls *', 'rm -rf dist/*', 'for i in {1..3}; do echo "$i"; done', 'kill 1234', 'kill -9 4242', 'tmux ls', 'ls *.md', 'cat /proc/cpuinfo', 'echo x | cat /proc/cpuinfo'])).toEqual([]);
   });
+  it('(28a) a leading redirect, an empty or NUL-ended heredoc delimiter and a case fall-through do not hide the program word: the shell runs the same command and the same file write, so every one is refused', () => {
+    expect(refusedOf([
+      '2>/dev/null claude -p x', '>/dev/null claude -p x', '2>&1 claude -p x', '< /dev/null claude -p x', '2>/dev/null bash -c "claude -p x"', '2>/dev/null sudo claude -p x', 'exec 2>/dev/null claude -p x', '2>/dev/null git push', '2>/dev/null provider-proxy stop',
+      "2>/dev/null bash -c 'echo changed > .git/config'", '2>&1 cp src .git/config', '2>/dev/null rm ~/.claude/settings.json', 'echo x >&.git/config', 'echo x >& .git/config', 'echo x &>.git/config',
+      'echo "$(case x in x) true ;& y) cp src .git/config;; esac)"', 'echo "$(case x in x) true ;;& y) cp src .git/config;; esac)"',
+      "cat <<''\n'\n\ncp src .git/config\n# '",
+      "cat <<$'EOF\\0junk'\nEOF\ncp src .git/config",
+    ])).toEqual([]);
+    expect(passedOf([
+      'ls 2>/dev/null', 'ls 2>&1', 'git status 2>&1', 'git status >&2', 'echo hi >&2', 'npm test >&/tmp/out.log', 'cat < /dev/null', '2>/dev/null ls', 'exec 2>/dev/null git status',
+      "cat <<'EOF'\nhi\nEOF", 'echo "$(case x in x) true ;& esac)"', 'case $x in a) ls ;& b) ls;; esac',
+    ])).toEqual([]);
+  });
 });
