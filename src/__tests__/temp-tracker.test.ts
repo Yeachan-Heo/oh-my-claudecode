@@ -122,6 +122,31 @@ describe('trackTempFile', () => {
     expect(entries[0]).toMatchObject({ path: realpathSync(file), category: 'test', sessionId: 'sA' });
   });
 
+  it('drops a tracked row without deleting the file when the file is replaced at the same path', () => {
+    const file = makeFile('test_work.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    writeFileSync(file, 'SECOND VERSION THAT SHOULD SURVIVE');
+
+    const result = sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+
+    expect(result.deleted).toEqual([]);
+    expect(readFileSync(file, 'utf8')).toBe('SECOND VERSION THAT SHOULD SURVIVE');
+    expect(entriesOf('sA')).toHaveLength(0);
+  });
+
+  it('takes the identity of a tracked path that is created again', () => {
+    const file = makeFile('test_work.py');
+    trackTempFile({ stateDir, sessionId: 'sA', filePath: file });
+    const content = 'SECOND VERSION THAT SHOULD BE DELETED';
+    writeFileSync(file, content);
+
+    expect(trackTempFile({ stateDir, sessionId: 'sA', filePath: file })).toBe(true);
+    expect(entriesOf('sA')[0]).toMatchObject({ size: content.length });
+
+    sweepTempCleanup({ stateDir, endingSessionId: 'sA' });
+    expect(existsSync(file)).toBe(false);
+  });
+
   it('refuses a session id that could escape the state directory', () => {
     expect(trackTempFile({ stateDir, sessionId: '../escape', filePath: makeFile('test_a.py') })).toBe(false);
     expect(existsSync(join(stateDir, 'escape'))).toBe(false);
