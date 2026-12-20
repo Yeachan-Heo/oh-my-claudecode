@@ -23,4 +23,4 @@ export type {
   SnapshotRequest,
 } from './spi.js';
 
-export { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from './local-worktree.js';
+export { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryKeyFor, registryPathFor } from './local-worktree.js';

@@ -74,6 +74,21 @@ describe("createCheckpoint", () => {
     expect(entries[0].createdAt).toBeTruthy();
   });
 
+  it("publishes the shadow commit under a custom ref prefix", () => {
+    const dir = makeRepo();
+    const id = createCheckpoint(dir, "scoped", { refPrefix: "refs/omc/sandboxes/abc/" });
+
+    expect(git(dir, ["for-each-ref", "refs/omc/checkpoints/"])).toBe("");
+    expect(git(dir, ["for-each-ref", "refs/omc/sandboxes/abc/"])).toContain(id);
+    // The checkpoint namespace, and so list and rollback, does not see a scoped snapshot.
+    expect(listCheckpoints(dir)).toEqual([]);
+  });
+
+  it("rejects a ref prefix outside refs/", () => {
+    const dir = makeRepo();
+    expect(() => createCheckpoint(dir, "x", { refPrefix: "heads/main/" })).toThrow(CheckpointError);
+  });
+
   it("fails outside a git repository", () => {
     const outside = mkdtempSync(join(tmpdir(), "omc-no-repo-"));
     tempDirs.push(outside);

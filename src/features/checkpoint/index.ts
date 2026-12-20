@@ -80,6 +80,12 @@ function repoToplevel(cwd: string): string {
 export interface CheckpointOptions {
   /** Paths relative to the repository toplevel that the checkpoint leaves out, whatever the ignore rules say. */
   readonly exclude?: readonly string[];
+  /**
+   * Namespace the shadow commit is published under: it is stored at `<refPrefix><commit>`. Defaults to
+   * `refs/omc/checkpoints/`, where `list` and rollback look. A caller that keeps its own holders names its own
+   * namespace, so dropping its last holder never deletes a ref another caller relies on.
+   */
+  readonly refPrefix?: string;
 }
 
 /**
@@ -91,6 +97,10 @@ export interface CheckpointOptions {
 export function createCheckpoint(cwd: string, label: string, options: CheckpointOptions = {}): string {
   if (typeof label !== "string" || label.trim().length === 0) {
     throw new CheckpointError("checkpoint label must not be empty");
+  }
+  const refPrefix = options.refPrefix ?? REF_PREFIX;
+  if (!/^refs\/[^\s]+$/.test(refPrefix)) {
+    throw new CheckpointError(`checkpoint ref prefix "${refPrefix}" is not a ref under refs/`);
   }
   const toplevel = repoToplevel(cwd);
   // Build a tree from the live worktree using a temporary index so the
@@ -132,7 +142,7 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
       [...SHADOW_IDENTITY, "commit-tree", tree, ...parentArgs, "-m", `omc checkpoint: ${label}`],
       { cwd: toplevel },
     );
-    git(["update-ref", `${REF_PREFIX}${commit}`, commit], { cwd: toplevel });
+    git(["update-ref", `${refPrefix}${commit}`, commit], { cwd: toplevel });
     return commit.slice(0, 12);
   } finally {
     rmSync(tmpIndexDir, { recursive: true, force: true });

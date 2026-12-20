@@ -547,15 +547,16 @@ Provider-neutral snapshots and branches for a sandbox, and the `local_worktree` 
 and fidelity tiers, `local-worktree.ts` the provider, and `registry.ts` the registry file. Record shapes and tiers
 follow the loopx RFC provider-neutral-sandbox-snapshot-fork-spi-v0 (Apache-2.0).
 
-A snapshot is a checkpoint (`createCheckpoint` in `src/features/checkpoint/`): a git shadow commit under
-`refs/omc/checkpoints/` that holds the tracked, modified and untracked-but-not-ignored files. A fork is a detached git
-worktree under `.omc/sandboxes/<branchIsolationId>`. Fidelity is `filesystem_only`: no process state is captured.
+A snapshot is a checkpoint (`createCheckpoint` in `src/features/checkpoint/`): a git shadow commit published under
+`refs/omc/sandboxes/<registry key>/` that holds the tracked, modified and untracked-but-not-ignored files. A fork is a
+detached git worktree under `.omc/sandboxes/<branchIsolationId>`. Fidelity is `filesystem_only`: no process state is
+captured.
 
 ### API
 
 - `createLocalWorktreeProvider(cwd)`: the provider of the repository that contains `cwd`; throws `git_failed` outside one.
 - `LOCAL_WORKTREE_HANDLE`: the repository's own worktree, the only parent a `local_worktree` snapshot is taken from.
-- `registryPathFor(root)`: `.omc/state/sandbox/registry-<key>.json`, one registry per repository (`key` is a digest of the toplevel, so sub-repositories that share a workspace `.omc/` never see each other's snapshots).
+- `registryKeyFor(root)`, `registryPathFor(root)`: the key of a repository's registry and the path of the file, `.omc/state/sandbox/registry-<key>.json` (`key` is a digest of the toplevel, so sub-repositories that share a workspace `.omc/` never see each other's snapshots).
 - `snapshot(handle, request)`: takes a snapshot at `request.target_tier` and returns its `SandboxSnapshotDescriptor` (`snapshot_id`, `parent_sandbox_id`, `fidelity_tier`, `rootfs_digest` — the git tree id — and `byte_size`, the summed blob sizes).
 - `fork(snapshotId)`: adds a detached worktree of the snapshot and returns its `SandboxBranchHandle` (`branch_isolation_id`, `snapshot_id`, `location`, `egress_policy_id` — null, the provider enforces none — and `achieved_fidelity`).
 - `destroy(branchIsolationId)`: removes the branch's worktree and its registry entry; `false` when there was no such branch.
@@ -566,7 +567,11 @@ worktree under `.omc/sandboxes/<branchIsolationId>`. Fidelity is `filesystem_onl
 
 ### Rules
 
-- Snapshots are held by holder tokens: `parent` once the parent takes the snapshot, `branch:<branchIsolationId>` for as long as a branch lives. A snapshot goes when its last holder is dropped, and only then is its `refs/omc/checkpoints/` ref deleted, so one branch leaving never removes a snapshot another holder still forks from. Re-snapshotting an unchanged tree yields the same shadow commit and keeps the holders it already has.
+- Snapshots are held by holder tokens: `parent` once the parent takes the snapshot, `branch:<branchIsolationId>` for as long as a branch lives. A snapshot goes when its last holder is dropped, and only then is the retention ref in this worktree's namespace deleted, so one branch leaving never removes a snapshot another holder still forks from. Re-snapshotting an unchanged tree yields the same shadow commit and keeps the holders it already has.
+- Each worktree keeps its snapshots under its own ref namespace (`refs/omc/sandboxes/<registry key>/`) and never deletes the `refs/omc/checkpoints/` ref, so calling `createCheckpoint` for a sandbox does not add an entry to `omc checkpoint list`. Linked worktrees share one object database: an unchanged tree snapshotted at the same timestamp is the same shadow commit in both, and a shared ref name would let one worktree's `release` delete the commit the other still holds. The per-registry lock cannot reach across registries, so the namespace, not the lock, is what isolates them.
+- A fork whose `git worktree add` fails still cleans up: a failing `post-checkout` hook leaves the worktree registered and populated while the command exits nonzero, so the branch's checkout is removed before the error is reported and no branch record is written.
+
+The `snapshot`, `fork`, `destroy`, `release` and `list` contract and its rules are in this section; `createCheckpoint` takes an optional `refPrefix` for a caller that names its own retention namespace.
 - The checkpoint and the registry entry that holds it are made under the registry lock (`.lock` next to the registry file, `src/lib/file-lock.ts`), as is every other read-modify-write, so a concurrent `release` or `destroy` cannot delete a ref that a `snapshot` is about to register. Commands wait up to 30 seconds for the lock.
 - A snapshot id is a prefix of at least four hex characters of the short id or of the native ref. A prefix that matches more than one snapshot is `snapshot_ambiguous` rather than a guess; no match is `snapshot_not_found`.
 - The registry is validated when it is read: the file, both maps, every branch record and every field of every snapshot descriptor, and the tier names. A record that is not fully shaped, or a snapshot whose `native_ref` is not its key, is `registry_invalid` — a clear failure instead of a crash in a later lookup. Writes go through a temporary file and a rename, so a registry file is never half written.

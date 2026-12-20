@@ -32,7 +32,6 @@ import {
 } from './spi.js';
 
 const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
-const CHECKPOINT_REF_PREFIX = 'refs/omc/checkpoints/';
 /** How long a registry update waits for another sandbox command to finish its own. */
 const REGISTRY_LOCK_TIMEOUT_MS = 30_000;
 
@@ -43,12 +42,25 @@ export const LOCAL_WORKTREE_HANDLE: SandboxHandle = {
 };
 
 /**
- * The registry of one repository. Sub-repositories that share a workspace `.omc/` each keep their own, so one never
- * lists, resolves or removes another's snapshots and branches.
+ * The key of a sandbox registry: a digest of the worktree's toplevel. Sub-repositories that share a workspace `.omc/`
+ * each get their own, so one never lists, resolves or removes another's snapshots and branches.
  */
+export function registryKeyFor(root: string): string {
+  return createHash('sha256').update(root).digest('hex').slice(0, 16);
+}
+
+/** The registry of one repository. */
 export function registryPathFor(root: string): string {
-  const key = createHash('sha256').update(root).digest('hex').slice(0, 16);
-  return resolveOmcPath(`state/sandbox/registry-${key}.json`, root);
+  return resolveOmcPath(`state/sandbox/registry-${registryKeyFor(root)}.json`, root);
+}
+
+/**
+ * The refs that keep one worktree's snapshots reachable. Every worktree names its own namespace: linked worktrees of
+ * one repository share an object database, so an unchanged tree snapshotted at the same timestamp is the same shadow
+ * commit in both, and a ref under a shared name would let one worktree's release delete the commit the other holds.
+ */
+function retentionRefPrefix(registryKey: string): string {
+  return `refs/omc/sandboxes/${registryKey}/`;
 }
 
 /** Whether `path` is strictly below `parent`. */
@@ -83,9 +95,9 @@ function treeByteSize(root: string, tree: string): number {
   return total;
 }
 
-/** Keeps the shadow commit reachable only through holders: deleting its ref is what lets it go. */
-function removeShadowRef(root: string, nativeRef: string): void {
-  git(root, ['update-ref', '-d', `${CHECKPOINT_REF_PREFIX}${nativeRef}`]);
+/** Keeps a snapshot's shadow commit reachable only through holders: deleting its ref is what lets it go. */
+function removeShadowRef(root: string, refPrefix: string, nativeRef: string): void {
+  git(root, ['update-ref', '-d', `${refPrefix}${nativeRef}`]);
 }
 
 /** Removes a branch's worktree and its directory. A worktree already deleted by hand is pruned from git. */
@@ -129,7 +141,9 @@ function assertRemovableBranchLocation(
 
 export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
   const root = repoToplevel(cwd);
+  const registryKey = registryKeyFor(root);
   const registryPath = registryPathFor(root);
+  const refPrefix = retentionRefPrefix(registryKey);
   const sandboxesRoot = resolveOmcPath('sandboxes', root);
   // The sandbox's own files must not enter a snapshot, or a fork would restore them into the branch.
   const ownPaths = [sandboxesRoot, dirname(registryPath)]
@@ -152,7 +166,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
       // the same shadow commit, so a release that ran between the two could delete that very ref, and the update would
       // then register a snapshot whose commit no longer exists.
       return update((registry) => {
-        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths });
+        const shortId = createCheckpoint(root, `sandbox:${handle.sandbox_id}`, { exclude: ownPaths, refPrefix });
         const nativeRef = git(root, ['rev-parse', '--verify', `${shortId}^{commit}`]);
         const tree = git(root, ['rev-parse', `${nativeRef}^{tree}`]);
         const descriptor: SandboxSnapshotDescriptor = {
@@ -186,11 +200,12 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
 
         const branchIsolationId = randomBytes(6).toString('hex');
         const location = join(sandboxesRoot, branchIsolationId);
-        git(root, ['worktree', 'add', '--detach', location, found.ref]);
-
         const achieved = 'filesystem_only' as const;
         const snapshot_id = found.record.descriptor.snapshot_id;
         try {
+          // The add is inside the try too: a `post-checkout` hook that fails leaves the worktree registered and
+          // populated while `git worktree add` exits nonzero, and nothing else would ever remove that checkout.
+          git(root, ['worktree', 'add', '--detach', location, found.ref]);
           found.record.holders.push(branchHolder(branchIsolationId));
           registry.branches[branchIsolationId] = {
             provider_id: 'local_worktree',
@@ -207,7 +222,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
           try {
             removeBranchWorktree(root, location);
           } catch {
-            // The save error is the one to report.
+            // The add or the save error is the one to report.
           }
           throw error;
         }
@@ -234,7 +249,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         delete registry.branches[branchIsolationId];
         const gone = dropHolder(registry, branch.snapshot_ref, branchHolder(branchIsolationId));
         save(registry);
-        if (gone) removeShadowRef(root, gone.native_ref);
+        if (gone) removeShadowRef(root, refPrefix, gone.native_ref);
         return true;
       });
     },
@@ -245,7 +260,7 @@ export function createLocalWorktreeProvider(cwd: string): SandboxProvider {
         if (!found?.record.holders.includes(PARENT_HOLDER)) return false;
         const gone = dropHolder(registry, found.ref, PARENT_HOLDER);
         save(registry);
-        if (gone) removeShadowRef(root, gone.native_ref);
+        if (gone) removeShadowRef(root, refPrefix, gone.native_ref);
         return true;
       });
     },

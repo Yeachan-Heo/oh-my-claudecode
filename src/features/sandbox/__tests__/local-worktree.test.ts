@@ -1,7 +1,7 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LOCAL_WORKTREE_HANDLE, createLocalWorktreeProvider, registryPathFor } from '../local-worktree.js';
 import { SandboxError } from '../spi.js';
@@ -146,13 +146,63 @@ describe('local_worktree sandbox provider', () => {
     provider.destroy(third.branch_isolation_id);
 
     provider.release(snapshot.snapshot_id);
-    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).not.toBe('');
+    expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).not.toBe('');
 
     provider.destroy(second.branch_isolation_id);
     provider.release(snapshot.snapshot_id);
-    expect(git(repo, ['for-each-ref', 'refs/omc/checkpoints/'])).toBe('');
+    expect(git(repo, ['for-each-ref', 'refs/omc/sandboxes/'])).toBe('');
     expect(codeOf(() => provider.fork(snapshot.snapshot_id))).toBe('snapshot_not_found');
     expect(() => provider.release(snapshot.snapshot_id)).not.toThrow();
+  });
+
+  it('keeps a snapshot another linked worktree holds when one worktree releases its own', () => {
+    // Linked worktrees share the object database: the same tree at the same timestamp is the same shadow commit in
+    // both, so one worktree's release must not delete the commit the other still holds.
+    const linked = join(mkdtempSync(join(tmpdir(), 'omc-sandbox-linked-')), 'checkout');
+    git(repo, ['worktree', 'add', '--detach', linked, 'HEAD']);
+    // The same untracked file in both, so both worktrees hold the same tree.
+    writeFileSync(join(linked, 'b.txt'), 'untracked\n');
+    try {
+      withFixedCommitClock(() => {
+        const providerA = createLocalWorktreeProvider(repo);
+        const providerB = createLocalWorktreeProvider(linked);
+        const snapshotA = providerA.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        const snapshotB = providerB.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+        expect(snapshotB.snapshot_id).toBe(snapshotA.snapshot_id);
+
+        providerA.release(snapshotA.snapshot_id);
+        // The commit survives only through the other worktree's own retention ref.
+        git(repo, ['prune', '--expire=now']);
+        const branch = providerB.fork(snapshotB.snapshot_id);
+
+        expect(readFileSync(join(branch.location, 'a.txt'), 'utf8')).toBe('original\n');
+        providerB.release(snapshotB.snapshot_id);
+        providerB.destroy(branch.branch_isolation_id);
+      });
+    } finally {
+      rmSync(dirname(linked), { recursive: true, force: true });
+    }
+  });
+
+  it('removes the worktree when git worktree add fails after creating it', () => {
+    // A failing post-checkout hook leaves the worktree registered and populated while `git worktree add` exits nonzero.
+    const provider = createLocalWorktreeProvider(repo);
+    const snapshot = provider.snapshot(LOCAL_WORKTREE_HANDLE, { target_tier: 'filesystem_only' });
+    const hook = join(repo, '.git', 'hooks', 'post-checkout');
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    chmodSync(hook, 0o755);
+
+    try {
+      expect(codeOf(() => provider.fork(snapshot.snapshot_id))).toBe('git_failed');
+    } finally {
+      rmSync(hook, { force: true });
+    }
+
+    const worktrees = git(repo, ['worktree', 'list', '--porcelain'])
+      .split('\n')
+      .filter((line) => line.startsWith('worktree '));
+    expect(worktrees).toHaveLength(1);
+    expect(provider.list().branches).toEqual([]);
   });
 
   it('keeps a branch holder when the same unchanged tree is snapshotted again', () => {
