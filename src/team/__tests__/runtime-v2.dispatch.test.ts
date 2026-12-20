@@ -5934,7 +5934,7 @@ describe('runtime v2 startup inbox dispatch', () => {
 
   describe.skipIf(process.platform === 'win32')('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
     async function startWithBinaryReplacedAfterPreflight(
-      swapAt: 'before_lifecycle_lock' | 'before_first_spawn' = 'before_first_spawn',
+      swapAt: 'before_lifecycle_lock' | 'before_first_spawn' | 'none' = 'before_first_spawn',
     ): Promise<Error | undefined> {
       cwd = await mkdtempFixture('omc-runtime-v2-binary-attest-');
       const binDir = join(cwd, 'bin');
@@ -5949,7 +5949,9 @@ describe('runtime v2 startup inbox dispatch', () => {
         await chmod(`${binaryPath}.new`, 0o755);
         await rename(`${binaryPath}.new`, binaryPath);
       };
-      if (swapAt === 'before_lifecycle_lock') {
+      if (swapAt === 'none') {
+        // No swap: the attested binary stays as it was, so an enabled launch must proceed.
+      } else if (swapAt === 'before_lifecycle_lock') {
         // Runs after preflight attestation, before the lock body reserves any state.
         mocks.beforeLifecycleLock = replaceBinary;
       } else {
@@ -6012,6 +6014,17 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(existsSync(absPath(cwd, TeamPaths.config('dispatch-team')))).toBe(false);
       } finally {
         mocks.beforeLifecycleLock = undefined;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('starts an unchanged attested binary when the switch is on', async () => {
+      vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+      try {
+        const error = await startWithBinaryReplacedAfterPreflight('none');
+        expect(error).toBeUndefined();
+        expect(mocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+      } finally {
         vi.unstubAllEnvs();
       }
     });

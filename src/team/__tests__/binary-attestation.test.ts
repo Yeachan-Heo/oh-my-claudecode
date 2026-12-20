@@ -350,6 +350,14 @@ describe.skipIf(process.platform === 'win32')('worker binary attestation switch'
       .toThrow('worker_binary_attestation_failed:codex:ancestor_writable');
   });
 
+  it('accepts a spawn when the switch is on and the binary is unchanged', () => {
+    process.env.OMC_WORKER_BINARY_ATTEST = '1';
+    const { binary } = fixture();
+    const attestation = attestWorkerBinary('codex', binary);
+    expect(attestation?.status).toBe('attested');
+    expect(() => assertWorkerBinaryAttested('codex', attestation)).not.toThrow();
+  });
+
   it('refuses a spawn when the stored identity no longer matches', () => {
     process.env.OMC_WORKER_BINARY_ATTEST = '1';
     const { binary } = fixture();

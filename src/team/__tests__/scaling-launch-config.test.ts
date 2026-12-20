@@ -650,6 +650,28 @@ describe('scaleUp launch config', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('starts a scale-up whose attested binary is unchanged', async () => {
+    vi.stubEnv('OMC_WORKER_BINARY_ATTEST', '1');
+    try {
+      const binDir = join(cwd, 'bin');
+      await mkdir(binDir, { recursive: true });
+      const binaryPath = join(binDir, 'codex');
+      await writeFile(binaryPath, '#!/bin/sh\nexit 0\n');
+      await chmod(binaryPath, 0o755);
+      await chmod(binDir, 0o755);
+      modelContractMocks.resolveValidatedBinaryPath.mockReturnValueOnce(binaryPath);
+      modelContractMocks.buildWorkerArgv.mockReturnValue([binaryPath]);
+
+      const result = await scaleUp('demo-team', 1, 'codex', [{ subject: 'demo', description: 'demo task' }], cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      expect(tmuxSessionMocks.spawnOwnedWorkerInPane).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('rejects scale-up before external effects when recovery is already reserved', async () => {
     config = makeConfig({ state_revision: 4, next_worker_index: 2,
       active_recovery: { request_id: 'request-1', recovery_id: 'recovery-1', worker_name: 'worker-1', owner_epoch: 1,
