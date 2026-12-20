@@ -148,6 +148,26 @@ describe('parseJevEnv tri-state parity', () => {
   });
 });
 
+describe('entry modifiers: the script channel reads them as the TS config does', () => {
+  it.each([
+    'model-routing:Active',
+    'model-routing:SHADOW',
+    'model-routing:disabled',
+    'model-routing:',
+    'all:false',
+    'all:',
+    'all:active,model-routing:disabled',
+    'all:active,all:disabled',
+    'model-routing:active,model-routing',
+    'OFF,all:active',
+  ])('OMC_JEV=%j matches the TS config for every point', (value) => {
+    const env = { TYPESAFE_API_KEY: 'test-key', OMC_JEV: value };
+    for (const point of ['model-routing', 'task-size', 'compaction']) {
+      expect(parseJevEnv(point, env), `${value} ${point}`).toBe(pointState(point, parseJevConfig(env)));
+    }
+  });
+});
+
 describe('point:shadow: a named shadow entry wins over all:active; the last entry of the name decides', () => {
   const env = (omcJev, extra = {}) => ({ OMC_JEV: omcJev, TYPESAFE_API_KEY: 'test-key', ...extra });
 
