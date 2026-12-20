@@ -204,7 +204,10 @@ describe('quota horizon note', () => {
 
   it('sends the packet again when the posture changes', () => {
     writeHudCache('s1', 78, 30, Math.floor(Date.now() / 1000) + 42 * 60);
-    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })?.text).toContain('tight');
+    const tight = quotaHorizonNote({ omcRoot, sessionId: 's1', env });
+    expect(tight?.text).toContain('tight');
+    tight?.commit();
+    expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })).toBeNull();
     writeHudCache('s1', 95, 30, Math.floor(Date.now() / 1000) + 42 * 60);
     expect(quotaHorizonNote({ omcRoot, sessionId: 's1', env })?.text).toContain('critical');
   });

@@ -22,6 +22,19 @@ function linksIn(text: string): string[] {
   return [...text.matchAll(RELATIVE_LINK)].map((match) => (match[1] ?? '').replace(/\.+$/, ''));
 }
 
+describe('refine controller switch', () => {
+  const text = readFileSync(join(ROOT, 'skills', 'refine', 'SKILL.md'), 'utf8');
+
+  it('names the OMC_REFINE=1 switch and the manual steps it falls back to', () => {
+    expect(text).toContain('OMC_REFINE=1');
+    expect(text).toContain('Steps 0-4');
+  });
+
+  it('says that an unknown command means the switch is off, not a refusal to report', () => {
+    expect(text).toContain("unknown command 'refine'");
+  });
+});
+
 describe('manual skill contract', () => {
   it('lists skills sorted by name', () => {
     const names = MANUAL_SKILLS.map((skill) => skill.name);

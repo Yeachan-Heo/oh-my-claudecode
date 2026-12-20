@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { commandLabels, deliveryTargets, MERGE_LABEL } from '../../scripts/git-guardrails.mjs';
-import { GIT_TIMEOUT_MS, MAX_TIMEOUT_S } from '../../scripts/lib/delivery-check.mjs';
+import { checkTimeoutMs, GIT_TIMEOUT_MS, MAX_TIMEOUT_S } from '../../scripts/lib/delivery-check.mjs';
 
 const root = process.cwd();
 const hookScript = join(root, 'scripts', 'delivery-check-hook.mjs');
@@ -30,15 +30,18 @@ const GIT_ENV = {
   GIT_CONFIG_GLOBAL: '/dev/null',
 };
 
-function makeRepo(): string {
+// The message is part of the commit, so two repositories made with different messages have different HEAD commits.
+function makeRepo(message = 'init'): string {
   const repo = tempDir('omc-wiring-repo-');
   const env = { ...process.env, ...GIT_ENV };
   execFileSync('git', ['init', '-q'], { cwd: repo, env });
   writeFileSync(join(repo, 'README.md'), 'x\n');
   execFileSync('git', ['add', 'README.md'], { cwd: repo, env });
-  execFileSync('git', ['commit', '-qm', 'init'], { cwd: repo, env });
+  execFileSync('git', ['commit', '-qm', message], { cwd: repo, env });
   return repo;
 }
+
+const headOf = (repo: string): string => execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
 
 // A check outside any repository that records its stdin and prints an accepted verdict.
 function recordingCheck(verdict: string): { script: string; record: string } {
@@ -73,15 +76,15 @@ function runHook(command: string, cwd: string, env: Record<string, string>): num
   return result.status;
 }
 
-// The `if` rule of a Bash hook entry: `Bash(<prefix> *)` matches a command that starts with the prefix; any other rule matches the text exactly.
+// The `if` rule of a Bash hook entry: `Bash(<pattern>)`, where each `*` matches any text and the rest is literal.
 function matchesIf(rule: string, command: string): boolean {
   const match = /^Bash\((.*)\)$/.exec(rule);
   if (!match) return false;
-  const pattern = match[1] as string;
-  return pattern.endsWith(' *') ? command.startsWith(pattern.slice(0, -1)) : command === pattern;
+  const source = (match[1] as string).split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+  return new RegExp(`^${source}$`).test(command);
 }
 
-type HookEntry = { if?: string; onFailure?: string; args: string[] };
+type HookEntry = { if?: string; onFailure?: string; timeout?: number; args: string[] };
 const HOOKS = JSON.parse(readFileSync(join(root, 'hooks', 'hooks.json'), 'utf8')) as {
   hooks: Record<string, Array<{ matcher?: string; hooks: HookEntry[] }>>;
 };
@@ -97,8 +100,20 @@ describe('hooks.json delivery entries', () => {
     'gh -R owner/repo pr merge 7 --squash',
     'git push origin main',
     'gh pr merge 7 --squash',
+    'env GIT_TRACE=1 git push origin main',
+    "bash -c 'git push origin main'",
+    'sudo gh pr merge 7',
+    'command git push origin main',
+    '/usr/bin/git push origin main',
+    'echo ok && xargs git push',
   ])('start the hook for %s', (command) => {
     expect(DELIVERY_ENTRIES.some((hook) => hook.if !== undefined && matchesIf(hook.if, command))).toBe(true);
+  });
+
+  it('gives each entry a timeout that covers the whole check budget of one hook call', () => {
+    const budget = MAX_TIMEOUT_S + (6 * GIT_TIMEOUT_MS) / 1000;
+    expect(DELIVERY_ENTRIES.length).toBeGreaterThan(0);
+    for (const hook of DELIVERY_ENTRIES) expect(hook.timeout).toBeGreaterThanOrEqual(budget);
   });
 
   it('has no onFailure of its own: a failing hook must not block users who did not switch the check on', () => {
@@ -134,17 +149,31 @@ describe('deliveryTargets', () => {
   it('marks a push nested in a shell text as uncertain', () => {
     expect(deliveryTargets("bash -c 'git push origin main'", '/here')[0]?.targetUncertain).toBe(true);
   });
+
+  it.each([
+    'git --git-dir=../B/.git push origin main',
+    'git --git-dir ../B/.git push origin main',
+    'GIT_DIR=../B/.git git push origin main',
+    'env GIT_WORK_TREE=../B git push origin main',
+    'export GIT_DIR=../B/.git; git push origin main',
+  ])('marks the push of %s as uncertain: the directory it judges is not the one it pushes', (command) => {
+    expect(deliveryTargets(command, '/here').every((target) => target.targetUncertain)).toBe(true);
+    expect(deliveryTargets(command, '/here').length).toBeGreaterThan(0);
+  });
 });
 
 describe('delivery check hook targets', () => {
   it('checks the repository that git -C names, not the working directory', () => {
-    const here = makeRepo();
-    const other = makeRepo();
+    const here = makeRepo('here');
+    const other = makeRepo('other');
+    expect(headOf(other)).not.toBe(headOf(here));
     const { script, record } = recordingCheck('accepted');
     const status = runHook(`git -C ${other} push origin main`, here, { OMC_DELIVERY_CHECK_COMMAND: script });
     expect(status).toBe(0);
     const request = JSON.parse(readFileSync(record, 'utf8'));
-    expect(request.head_revision).toBe(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: other, encoding: 'utf8' }).trim());
+    expect(request.cwd).toBe(other);
+    expect(request.head_revision).toBe(headOf(other));
+    expect(request.head_revision).not.toBe(headOf(here));
   });
 
   it('runs the merge check for gh -R owner/repo pr merge and blocks a repair verdict', () => {
@@ -154,10 +183,20 @@ describe('delivery check hook targets', () => {
   });
 });
 
-describe('delivery check timeouts', () => {
-  it('keeps the six git calls and the check inside the 600 s hook budget', () => {
-    const gitSeconds = (6 * GIT_TIMEOUT_MS) / 1000;
-    expect(MAX_TIMEOUT_S + gitSeconds).toBeLessThan(599.5);
+describe('delivery check budget', () => {
+  const now = 1_000_000;
+
+  it('gives a check its own timeout when the hook budget has room', () => {
+    expect(checkTimeoutMs({ OMC_DELIVERY_CHECK_TIMEOUT_S: '60' }, now + MAX_TIMEOUT_S * 1000, now)).toBe(60_000);
+  });
+
+  it('gives the second check of one hook call only the time the first one left', () => {
+    const deadline = now + MAX_TIMEOUT_S * 1000;
+    expect(checkTimeoutMs({}, deadline, now + 400_000)).toBe(80_000);
+  });
+
+  it('refuses to start a check when less than the minimum is left of the hook budget', () => {
+    expect(checkTimeoutMs({}, now + 5_000, now)).toBeNull();
   });
 });
 

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { bordaRound, bordaSums, MAX_BORDA_RUNS, pickWinner, presentationOrder } from '../borda.js';
-import { initRun } from '../ledger.js';
+import { initRun, loadRun } from '../ledger.js';
 
 let root: string;
 let runDir: string;
@@ -88,5 +88,27 @@ describe('borda round log', () => {
     expect(MAX_BORDA_RUNS).toBe(25);
     expect(() => bordaRound({ runDir, ranks: [['A', 'AB', 'B']], seed: 3 })).toThrow(/borda-ceiling/);
     expect(readFileSync(join(runDir, 'borda.jsonl'), 'utf8').trim().split('\n')).toHaveLength(25);
+  });
+
+  it('records borda-converged as the stop reason after two rounds won by A', () => {
+    bordaRound({ runDir, ranks: [['A', 'AB', 'B']], seed: 1 });
+    expect(loadRun(runDir).stop).toBeUndefined();
+    bordaRound({ runDir, ranks: [['A', 'B', 'AB']], seed: 2 });
+    expect(loadRun(runDir).stop?.reason).toBe('borda-converged');
+  });
+
+  it('records borda-ceiling as the stop reason at the 25th round, when no round converged', () => {
+    for (let run = 1; run <= MAX_BORDA_RUNS; run += 1) bordaRound({ runDir, ranks: [['B', 'AB', 'A']], seed: run });
+    expect(loadRun(runDir).stop?.reason).toBe('borda-ceiling');
+  });
+});
+
+describe('borda ranking labels', () => {
+  it('refuses one element that packs the three labels into a single string', () => {
+    expect(() => bordaSums([['A,AB,B']])).toThrow(/exactly once/);
+  });
+
+  it('refuses a ranking longer than the three labels', () => {
+    expect(() => bordaSums([['A', 'AB', 'B', 'A']])).toThrow(/exactly once/);
   });
 });
