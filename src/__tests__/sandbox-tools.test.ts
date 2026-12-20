@@ -121,6 +121,14 @@ describe('sandbox_run: a child process with a 30 s limit', () => {
     expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
   });
 
+  it('gives an output of 3 001 to 4 096 bytes no whole reply that is cut, so its end and its sha are kept', async () => {
+    const reply = await call('sandbox_run', { language: 'python', code: "print('HEADMARK' + 'z'*3500 + 'ENDMARK')" });
+    const text = replyText(reply);
+    expect(text).toMatch(SHA_IN_TEXT);
+    expect(text).toContain('ENDMARK');
+    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+  });
+
   it('stops a program that runs longer than 30 s, below 32 s', async () => {
     const started = Date.now();
     const reply = await call('sandbox_run', { language: 'bash', code: 'sleep 60' });

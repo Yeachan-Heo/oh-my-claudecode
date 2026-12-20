@@ -240,6 +240,49 @@ describe('fts-store: retention', () => {
   });
 });
 
+// The schema of a file made before the row columns (schema 1): the sources table has no ref, row_key or pos.
+const SCHEMA_1 = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sources (
+  id INTEGER PRIMARY KEY,
+  source_key TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL,
+  session TEXT,
+  agent TEXT,
+  tool TEXT,
+  sha TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  created INTEGER NOT NULL,
+  body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sources_sha ON sources (sha, created);
+CREATE INDEX IF NOT EXISTS sources_created ON sources (created);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_porter USING fts5(text, source_id UNINDEXED, ord UNINDEXED, tokenize = 'porter unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_trigram USING fts5(text, source_id UNINDEXED, ord UNINDEXED, tokenize = 'trigram');
+`;
+
+describe('fts-store: schema 1 file', () => {
+  it('adds the row columns to a file made before them, and keeps its sources searchable and upsertable', () => {
+    const stateRoot = makeStateRoot();
+    mkdirSync(join(stateRoot, 'state', 'fts'), { recursive: true });
+    const old = new Database(indexFile(stateRoot, 'mem'));
+    old.exec(SCHEMA_1);
+    old.prepare(
+      "INSERT INTO sources (source_key, kind, session, agent, tool, sha, bytes, created, body) VALUES ('run:legacy', 'run:bash', NULL, NULL, 'sandbox_run', 'aaaaaaaaaaaa', 6, 1000, 'legacy')",
+    ).run();
+    old.prepare("INSERT INTO chunks_porter (text, source_id, ord) VALUES ('legacy', 1, 0)").run();
+    old.prepare("INSERT INTO chunks_trigram (text, source_id, ord) VALUES ('legacy', 1, 0)").run();
+    old.pragma('user_version = 1');
+    old.close();
+
+    const store = openStore('mem', { stateRoot, retentionDays: null })!;
+    expect(search(store, 'legacy').map((hit) => hit.sha)).toEqual(['aaaaaaaaaaaa']);
+    expect(upsert(store, 'transcript', 'ref-a', [{ key: 'row1', pos: 1, text: 'fresh row', created: 1_000 }])).toEqual({ added: 1, removed: 0 });
+    expect(getRow(store, 'row1')).toMatchObject({ key: 'row1', ref: 'ref-a', pos: 1, text: 'fresh row' });
+    closeStore(store);
+  });
+});
+
 describe('fts-store: row index (upsert)', () => {
   const rowsOf = (texts: string[]) =>
     texts.map((text, index) => ({ key: `row${index + 1}`, pos: index + 1, text, created: 1_000 + index }));
