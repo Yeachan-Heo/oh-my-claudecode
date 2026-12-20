@@ -79,6 +79,58 @@ resolve_active_plugin_root() {
     node -e 'const fs = require("fs"); try { const file = process.argv[1] + "/package.json"; if (!fs.statSync(file).isFile()) process.exit(0); process.stdout.write(String(JSON.parse(fs.readFileSync(file, "utf8")).version || "")); } catch {}' "$1" 2>/dev/null || true
   }
 
+  runtime_cache_choice() {
+    local cache_dir="$1" loaded_root="$2" allow_empty="${3:-0}"
+    node - "$cache_dir" "$loaded_root" "$allow_empty" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const [cacheDir, loadedRoot, allowEmpty] = process.argv.slice(2);
+const parse = (value) => {
+  if (typeof value !== 'string') return null;
+  const match = value.trim().match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+  if (!match) return null;
+  return { core: match.slice(1, 4).map(Number), pre: match[4] ? match[4].split('.') : [] };
+};
+const compare = (a, b) => {
+  const pa = parse(a); const pb = parse(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i += 1) if (pa.core[i] !== pb.core[i]) return pa.core[i] - pb.core[i];
+  if (!pa.pre.length || !pb.pre.length) return pb.pre.length - pa.pre.length;
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i += 1) {
+    const x = pa.pre[i]; const y = pb.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    if (x === y) continue;
+    const xn = /^\d+$/.test(x); const yn = /^\d+$/.test(y);
+    if (xn && yn) return Number(x) - Number(y);
+    if (xn !== yn) return xn ? -1 : 1;
+    return x.localeCompare(y);
+  }
+  return 0;
+};
+const readJson = (file) => {
+  if (!fs.statSync(file).isFile()) throw 0;
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+};
+let latest = '';
+try {
+  const names = fs.readdirSync(cacheDir)
+    .filter((name) => /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(name))
+    .filter((name) => {
+      try { return readJson(path.join(cacheDir, name, 'package.json')).version === name; } catch { return false; }
+    })
+    .sort(compare);
+  latest = names.length ? names[names.length - 1] : '';
+} catch {}
+if (!latest && allowEmpty === '1') process.exit(0);
+let loaded = '';
+try { loaded = readJson(path.join(loadedRoot, 'package.json')).version || ''; } catch {}
+if (latest && (!loaded || compare(latest, loaded) > 0)) process.stdout.write(path.join(cacheDir, latest));
+else if (loaded) process.stdout.write(loadedRoot);
+else process.exitCode = 1;
+NODE
+  }
+
   local config_dir installed_plugins cache_base active_path latest newest
   config_dir="$(resolve_claude_config_dir)"
   # The doctor's CLAUDE.md fix names the plugin root its diagnostics read. A root outside
@@ -113,55 +165,7 @@ NODE
     # version; otherwise the loaded root is retained. Manifestless or mismatched
     # cache directories are not candidates.
     local managed_choice
-    if ! managed_choice=$(node - "$config_dir" "$doctor_root" <<'NODE'
-const fs = require('node:fs');
-const path = require('node:path');
-const [configDir, doctorRoot] = process.argv.slice(2);
-const parse = (value) => {
-  if (typeof value !== 'string') return null;
-  const match = value.trim().match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
-  if (!match) return null;
-  return { core: match.slice(1, 4).map(Number), pre: match[4] ? match[4].split('.') : [] };
-};
-const compare = (a, b) => {
-  const pa = parse(a); const pb = parse(b);
-  if (!pa || !pb) return 0;
-  for (let i = 0; i < 3; i += 1) if (pa.core[i] !== pb.core[i]) return pa.core[i] - pb.core[i];
-  if (!pa.pre.length || !pb.pre.length) return pb.pre.length - pa.pre.length;
-  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i += 1) {
-    const x = pa.pre[i]; const y = pb.pre[i];
-    if (x === undefined) return -1;
-    if (y === undefined) return 1;
-    if (x === y) continue;
-    const xn = /^\d+$/.test(x); const yn = /^\d+$/.test(y);
-    if (xn && yn) return Number(x) - Number(y);
-    if (xn !== yn) return xn ? -1 : 1;
-    return x.localeCompare(y);
-  }
-  return 0;
-};
-const readJson = (file) => {
-  if (!fs.statSync(file).isFile()) throw 0;
-  return JSON.parse(fs.readFileSync(file, 'utf8'));
-};
-const cacheDir = path.join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode');
-let latest = '';
-try {
-  const names = fs.readdirSync(cacheDir)
-    .filter((name) => /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(name))
-    .filter((name) => {
-      try { return readJson(path.join(cacheDir, name, 'package.json')).version === name; } catch { return false; }
-    })
-    .sort(compare);
-  latest = names.length ? names[names.length - 1] : '';
-} catch {}
-let loaded = '';
-try { loaded = readJson(path.join(doctorRoot, 'package.json')).version || ''; } catch {}
-if (latest && (!loaded || compare(latest, loaded) > 0)) process.stdout.write(path.join(cacheDir, latest));
-else if (loaded) process.stdout.write(doctorRoot);
-else process.exitCode = 1;
-NODE
-); then
+    if ! managed_choice=$(runtime_cache_choice "${config_dir}/plugins/cache/omc/oh-my-claudecode" "$doctor_root" 0); then
       echo "ERROR: Doctor plugin root has no complete OMC version: ${doctor_root}; refusing setup." >&2
       return 1
     fi
@@ -171,6 +175,25 @@ NODE
     fi
     printf '%s\n' "$(normalize_plugin_root "$managed_choice")"
     return 0
+  fi
+  # A doctor repair with no usable plugin-root variable is compared by the
+  # diagnostics against the current profile's cache highest version, even when
+  # a registry installPath exists, so resolve and validate that candidate first.
+  if [ -n "${OMC_SETUP_DOCTOR_REPAIR:-}" ]; then
+    local profile_cache profile_choice
+    profile_cache="${config_dir}/plugins/cache/omc/oh-my-claudecode"
+    if ! profile_choice=$(runtime_cache_choice "$profile_cache" "$SCRIPT_PLUGIN_ROOT" 1); then
+      echo "ERROR: Doctor plugin root has no complete OMC version: ${SCRIPT_PLUGIN_ROOT}; refusing setup." >&2
+      return 1
+    fi
+    if [ -n "$profile_choice" ]; then
+      if ! is_valid_plugin_root "$profile_choice"; then
+        echo "ERROR: Rootless doctor repair version lacks the required coordinator surface: ${profile_choice}; refusing setup." >&2
+        return 1
+      fi
+      printf '%s\n' "$(normalize_plugin_root "$profile_choice")"
+      return 0
+    fi
   fi
   installed_plugins="${config_dir}/plugins/installed_plugins.json"
   cache_base="$(dirname "$SCRIPT_PLUGIN_ROOT")"
@@ -188,32 +211,6 @@ NODE
       else
         printf '%s\n' "$active_path"
       fi
-      return 0
-    fi
-  fi
-
-  # A doctor repair with no usable plugin-root variable and no registry pin is compared
-  # by the diagnostics with the current profile's cache, so a newer complete version there
-  # wins over the script's own package (for example an npm-global install).
-  if [ -n "${OMC_SETUP_DOCTOR_REPAIR:-}" ]; then
-    local profile_cache profile_latest script_version profile_choice newest
-    profile_cache="${config_dir}/plugins/cache/omc/oh-my-claudecode"
-    profile_latest=$(list_cache_versions "$profile_cache" | while IFS= read -r version; do
-      [ "$(read_package_version "${profile_cache}/${version}")" = "$version" ] && printf '%s\n' "$version"
-    done | select_latest_semver)
-    script_version="$(read_package_version "$SCRIPT_PLUGIN_ROOT")"
-    if [ -n "$profile_latest" ]; then
-      newest=$(printf '%s\n%s\n' "$script_version" "$profile_latest" | select_latest_semver)
-      if [ -n "$script_version" ] && [ "$newest" = "$script_version" ] && [ "$script_version" != "$profile_latest" ]; then
-        profile_choice="$SCRIPT_PLUGIN_ROOT"
-      else
-        profile_choice="${profile_cache}/${profile_latest}"
-      fi
-      if ! is_valid_plugin_root "$profile_choice"; then
-        echo "ERROR: Rootless doctor repair version lacks the required coordinator surface: ${profile_choice}; refusing setup." >&2
-        return 1
-      fi
-      printf '%s\n' "$profile_choice"
       return 0
     fi
   fi
@@ -331,14 +328,21 @@ if [ "$ACTIVE_PLUGIN_ROOT_NORMALIZED" = "$SCRIPT_PLUGIN_ROOT_NORMALIZED" ]; then
   # the normalized form is the same directory without the link (issue #3980).
   ACTIVE_PLUGIN_ROOT="$ACTIVE_PLUGIN_ROOT_NORMALIZED"
 else
-  # Bounded re-exec (issue #3743): a defect that makes the guard compare
-  # unequal roots forever must terminate loudly, not hang the user's shell.
-  REEXEC_DEPTH=$(( ${OMC_SETUP_REEXEC_DEPTH:-0} + 1 ))
-  if [ "$REEXEC_DEPTH" -gt 2 ]; then
-    echo "ERROR: setup re-exec loop detected (depth $REEXEC_DEPTH); refusing to continue." >&2
-    exit 1
+  if [ -n "${OMC_SETUP_DOCTOR_REPAIR:-}" ] || [ -n "${OMC_SETUP_DOCTOR_ROOT:-}" ]; then
+    # Keep this repair-safe driver and invoke the selected root's coordinator
+    # instead of delegating to an older cached setup script that may predate
+    # the wiki-skill and version safeguards.
+    ACTIVE_PLUGIN_ROOT="$ACTIVE_PLUGIN_ROOT_NORMALIZED"
+  else
+    # Bounded re-exec (issue #3743): a defect that makes the guard compare
+    # unequal roots forever must terminate loudly, not hang the user's shell.
+    REEXEC_DEPTH=$(( ${OMC_SETUP_REEXEC_DEPTH:-0} + 1 ))
+    if [ "$REEXEC_DEPTH" -gt 2 ]; then
+      echo "ERROR: setup re-exec loop detected (depth $REEXEC_DEPTH); refusing to continue." >&2
+      exit 1
+    fi
+    exec env OMC_SETUP_REEXEC_DEPTH="$REEXEC_DEPTH" bash "${ACTIVE_PLUGIN_ROOT}/scripts/setup-claude-md.sh" "$MODE" "$INSTALL_STYLE"
   fi
-  exec env OMC_SETUP_REEXEC_DEPTH="$REEXEC_DEPTH" bash "${ACTIVE_PLUGIN_ROOT}/scripts/setup-claude-md.sh" "$MODE" "$INSTALL_STYLE"
 fi
 COORDINATOR="${ACTIVE_PLUGIN_ROOT}/bridge/claude-md-coordinator.cjs"
 CANONICAL_CLAUDE_MD="${ACTIVE_PLUGIN_ROOT}/docs/CLAUDE.md"

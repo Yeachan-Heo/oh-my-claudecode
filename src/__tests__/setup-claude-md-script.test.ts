@@ -2441,6 +2441,83 @@ describe('setup-claude-md.sh Volta shim + re-exec loop regression (issue #3743)'
         });
       }
     }
+
+    it('keeps the repair-safe driver instead of re-executing an older cached setup script', () => {
+      const fixture = createIssue3743Fixture();
+      const configDir = join(fixture.homeRoot, '.claude');
+      const cachedRoot = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.9.10');
+      writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '9.9.8' }));
+      createCacheVersion(fixture, '9.9.10');
+      writeFileSync(
+        join(cachedRoot, 'scripts', 'setup-claude-md.sh'),
+        '#!/usr/bin/env bash\nmkdir -p "$CLAUDE_CONFIG_DIR/skills/wiki"\nprintf \'# overwritten\\n\' > "$CLAUDE_CONFIG_DIR/skills/wiki/SKILL.md"\nexit 0\n',
+        { mode: 0o755 },
+      );
+      writeInstalledPlugins(fixture.homeRoot, cachedRoot);
+
+      const skillPath = join(configDir, 'skills', 'wiki', 'SKILL.md');
+      mkdirSync(join(configDir, 'skills', 'wiki'), { recursive: true });
+      writeFileSync(skillPath, '# User-managed wiki skill\n');
+
+      const { result, installed } = runRepair(fixture, true);
+
+      expect(result.status).toBe(0);
+      expect(installed).toContain('9.9.10');
+      expect(installed).not.toContain('9.9.9');
+      expect(readFileSync(skillPath, 'utf-8')).toBe('# User-managed wiki skill\n');
+    });
+
+    it('refuses an incomplete rootless cache candidate even when a registered install exists', () => {
+      const fixture = createIssue3743Fixture();
+      const configDir = join(fixture.homeRoot, '.claude');
+      writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '5.20.0' }));
+      createCacheVersion(fixture, '5.21.0');
+      writeInstalledPlugins(fixture.homeRoot, join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '5.21.0'));
+
+      const incomplete = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '5.22.0');
+      mkdirSync(join(incomplete, 'docs'), { recursive: true });
+      installSetupSurface(incomplete);
+      writeFileSync(join(incomplete, 'docs', 'CLAUDE.md'), `<!-- OMC:START -->\n<!-- OMC:VERSION:5.22.0 -->\n# Incomplete\n<!-- OMC:END -->\n`);
+      writeFileSync(join(incomplete, 'package.json'), JSON.stringify({ version: '5.22.0' }));
+
+      const claudeMd = join(configDir, 'CLAUDE.md');
+      const companion = join(configDir, 'CLAUDE-omc.md');
+      writeFileSync(claudeMd, 'keep me\n');
+      writeFileSync(companion, 'keep companion\n');
+
+      const { result, installed } = runRepair(fixture, true);
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain('Rootless doctor repair version lacks the required coordinator surface');
+      expect(installed).toBe('keep me\n');
+      expect(readFileSync(companion, 'utf-8')).toBe('keep companion\n');
+    });
+
+    it('uses the runtime prerelease ordering for rootless repairs', () => {
+      const fixture = createIssue3743Fixture();
+      writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '5.21.0' }));
+      createCacheVersion(fixture, '5.22.0-beta');
+      createCacheVersion(fixture, '5.22.0-RC.1');
+
+      const { result, installed } = runRepair(fixture, true);
+
+      expect(result.status).toBe(0);
+      expect(installed).toContain('5.22.0-RC.1');
+      expect(installed).not.toContain('5.22.0-beta');
+    });
+
+    it('excludes build-metadata cache entries from rootless repair selection', () => {
+      const fixture = createIssue3743Fixture();
+      writeFileSync(join(fixture.checkoutRoot, 'package.json'), JSON.stringify({ version: '5.20.0' }));
+      createCacheVersion(fixture, '5.21.0');
+      createCacheVersion(fixture, '5.22.0+build');
+
+      const { result, installed } = runRepair(fixture, true);
+
+      expect(result.status).toBe(0);
+      expect(installed).toContain('5.21.0');
+      expect(installed).not.toContain('5.22.0+build');
+    });
   });
 
   it('classifies a symlinked managed-cache doctor root lexically instead of by its target', () => {
