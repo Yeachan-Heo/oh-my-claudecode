@@ -108,12 +108,12 @@ describe('recovery sidecar of an adopted task', () => {
   const active = {
     recovery_id: 'rec-1',
     request_id: 'req-1',
-    worker_name: 'worker-2',
+    worker_name: 'worker-1',
     phase: 'active',
     state_revision: 1,
     updated_at: timestamp,
   } as unknown as NonNullable<TeamConfig['active_recovery']>;
-  const input = { requestId: 'req-1', workerName: 'worker-2', instanceId: 'instance-1' } as unknown as RecoverDeadWorkerOwnerInput;
+  const input = { requestId: 'req-1', workerName: 'worker-1', instanceId: 'instance-1' } as unknown as RecoverDeadWorkerOwnerInput;
   const sidecar = {
     schema_version: 1,
     recovery_id: 'rec-1',
@@ -126,7 +126,7 @@ describe('recovery sidecar of an adopted task', () => {
     continuation_sequence: 1,
     checkpoint_path: '/checkpoints/task-1.json',
     checkpoint_hash: checkpointHash,
-    replacement_worker: 'worker-2',
+    replacement_worker: 'worker-1',
     replacement_generation: 1,
     adoption_token_hash: createHash('sha256').update(adoptionToken).digest('hex'),
     created_at: '2026-12-20T10:30:00.000Z',
@@ -137,11 +137,11 @@ describe('recovery sidecar of an adopted task', () => {
     continuation_sequence: 1,
     checkpoint_path: '/checkpoints/task-1.json',
     checkpoint_hash: checkpointHash,
-    replacement_worker: 'worker-2',
+    replacement_worker: 'worker-1',
     replacement_generation: 1,
     adopted_at: '2026-12-20T10:40:00.000Z',
   };
-  // Adoption moves the task to version old+2 with a claim owned by the successor.
+  // Adoption moves the task to version old+2 with a claim held by the replacement, which keeps the dead worker's name.
   const adoptedTask = (overrides: Partial<TeamTask> = {}): TeamTask => ({
     id: 'task-1',
     subject: 'Adopted task',
@@ -149,8 +149,8 @@ describe('recovery sidecar of an adopted task', () => {
     status: 'in_progress',
     created_at: timestamp,
     version: 3,
-    owner: 'worker-2',
-    claim: { owner: 'worker-2', token: 'successor-token', leased_until: '2099-01-01T00:00:00.000Z' },
+    owner: 'worker-1',
+    claim: { owner: 'worker-1', token: 'successor-token', leased_until: '2099-01-01T00:00:00.000Z' },
     recovery_adoption: adoption,
     ...overrides,
   });
@@ -158,7 +158,7 @@ describe('recovery sidecar of an adopted task', () => {
   it('accepts an adopted claim that was rebound to a new launch attempt (version old+3)', () => {
     const rebound = adoptedTask({
       version: 4,
-      claim: { owner: 'worker-2', token: 'successor-token', leased_until: '2099-01-01T00:00:00.000Z', launch_attempt_id: 'attempt-2' },
+      claim: { owner: 'worker-1', token: 'successor-token', leased_until: '2099-01-01T00:00:00.000Z', launch_attempt_id: 'attempt-2' },
     });
     expect(isExactRecoverySidecar(sidecar, rebound, input, active, 1, adoptionToken)).toBe(true);
   });
