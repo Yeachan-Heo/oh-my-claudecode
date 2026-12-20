@@ -1063,6 +1063,11 @@ const LITERAL_PATH = /^[^-$`~*?[{][^$`~*?[{]*$/;
 // A variable that points git at another repository or work tree. Set before git, or exported, it changes the repository the push or merge targets.
 const GIT_LOCATION_ENV = /^GIT_(DIR|WORK_TREE)=/;
 
+// A location variable set before the command word (GIT_DIR=... cmd, env GIT_DIR=... cmd) makes the command read another repository: git and gh alike.
+function setsGitLocation(tokens, command) {
+  return tokens.slice(0, command.index).some((word) => GIT_LOCATION_ENV.test(word));
+}
+
 function gitTarget(tokens) {
   const invocation = gitInvocation(tokens);
   return invocation && invocation.subcommand !== undefined ? invocation : null;
@@ -1077,7 +1082,7 @@ function destructiveTarget(label, tokens, location) {
   let dir = location.dir;
   // Under xargs the input can add words to the command (its arguments, a clean option): the arguments read here may not be the ones that run.
   let uncertain = location.uncertain || invocation.xargs === true || invocation.gitDir === true;
-  if (tokens.slice(0, command.index).some((word) => GIT_LOCATION_ENV.test(word))) uncertain = true;
+  if (setsGitLocation(tokens, command)) uncertain = true;
   for (const value of invocation.chdirs) {
     if (LITERAL_PATH.test(value)) dir = resolve(dir, value);
     else uncertain = true;
@@ -1150,7 +1155,8 @@ export function deliveryTargets(command, cwd) {
       const target = nested ? { dir: location.dir, targetUncertain: true } : destructiveTarget(LABELS.push, tokens, location);
       found.push({ stage: 'push', dir: target.dir, targetUncertain: target.targetUncertain });
     } else if (isGhPrMerge(tokens)) {
-      found.push({ stage: 'merge', dir: location.dir, targetUncertain: nested || location.uncertain });
+      const uncertain = nested || location.uncertain || setsGitLocation(tokens, commandStart(tokens));
+      found.push({ stage: 'merge', dir: location.dir, targetUncertain: uncertain });
     }
     if (!nested) location = moveLocation(location, tokens, grouped);
   }
