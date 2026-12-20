@@ -101,6 +101,6 @@ export function gradeGate(gate: GateName, facts: GateFacts): GateVerdict {
   for (const [key, label] of CRITERIA) {
     if (facts[key] !== false) return { kind: 'human', criterion: label };
   }
-  if (!facts.mechanicalChecksPassed) return { kind: 'human', criterion: '机械验证项未全部通过' };
+  if (facts.mechanicalChecksPassed !== true) return { kind: 'human', criterion: '机械验证项未全部通过' };
   return { kind: 'auto-pass', signerFact: '分级判据均未触发，机械验证项全部通过，自动过' };
 }
