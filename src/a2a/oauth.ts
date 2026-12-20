@@ -34,12 +34,19 @@ const storedTokensSchema = z.object({
   token_url: z.string().url(),
 });
 
+// expires_in is read by lifetimeSeconds: a bad value must not fail the whole response.
 const tokenResponseSchema = z.object({
   access_token: z.string().min(1),
   token_type: z.string().optional(),
-  expires_in: z.number().positive().optional(),
+  expires_in: z.unknown().optional(),
   refresh_token: z.string().min(1).optional(),
 });
+
+/** The token lifetime in seconds when the server sends a positive number or a numeric string; otherwise the lifetime is unknown. */
+function lifetimeSeconds(value: unknown): number | undefined {
+  const seconds = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? seconds : undefined;
+}
 
 export type StoredTokens = z.infer<typeof storedTokensSchema>;
 type TokenResponse = z.infer<typeof tokenResponseSchema>;
@@ -96,6 +103,8 @@ async function requestTokens(tokenUrl: string, form: Record<string, string>): Pr
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
     body: new URLSearchParams(form).toString(),
+    // A redirect is not followed: the form holds the client secret and the refresh token, and would be sent again.
+    redirect: 'manual',
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   // The body is not echoed: an error page may repeat what was sent.
@@ -106,11 +115,12 @@ async function requestTokens(tokenUrl: string, form: Record<string, string>): Pr
 }
 
 function toStored(response: TokenResponse, tokenUrl: string, keptRefreshToken?: string): StoredTokens {
+  const lifetime = lifetimeSeconds(response.expires_in);
   return {
     access_token: response.access_token,
     token_type: response.token_type,
     refresh_token: response.refresh_token ?? keptRefreshToken,
-    expires_at: response.expires_in === undefined ? undefined : Date.now() + response.expires_in * 1000,
+    expires_at: lifetime === undefined ? undefined : Date.now() + lifetime * 1000,
     token_url: tokenUrl,
   };
 }
@@ -255,20 +265,24 @@ export async function runAuthorizationCodeFlow(input: AuthorizationCodeInput): P
 /**
  * The access token to send now. A stored token that is near expiry is
  * refreshed first and the new tokens are written back; the refresh token is
- * kept when the server does not issue a new one.
+ * kept when the server does not issue a new one. With `forceRefresh` the token
+ * is refreshed even when it is not near expiry, because the resource refused it.
  */
 export async function oauthAccessToken(
   name: string,
   auth: OAuthAuth,
   source: SecretSource,
   env: NodeJS.ProcessEnv,
+  options: { forceRefresh?: boolean } = {},
 ): Promise<string> {
   const stored = readStoredTokens(name);
   if (!stored) throw new Error(`no OAuth token is stored for "${name}"; run omc a2a login ${name}`);
-  if (stored.expires_at === undefined || stored.expires_at - Date.now() > REFRESH_MARGIN_MS) {
+  if (!options.forceRefresh && (stored.expires_at === undefined || stored.expires_at - Date.now() > REFRESH_MARGIN_MS)) {
     return stored.access_token;
   }
   if (!stored.refresh_token) {
+    // Nothing to refresh with: the token is sent as it is and the resource gives the final answer.
+    if (options.forceRefresh) return stored.access_token;
     throw new Error(`the OAuth token for "${name}" has expired and has no refresh token; run omc a2a login ${name}`);
   }
   requireSecureEndpoint(stored.token_url);

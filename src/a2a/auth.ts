@@ -19,13 +19,14 @@ export function isGoogleOwnedHost(hostname: string): boolean {
 
 function runGcloudAccessToken(env: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((resolve, reject) => {
+    // On Windows gcloud is a .cmd file, which only a shell can start.
     execFile(
       'gcloud',
       ['auth', 'print-access-token'],
-      { env, timeout: GCLOUD_TIMEOUT_MS, windowsHide: true },
+      { env, timeout: GCLOUD_TIMEOUT_MS, windowsHide: true, shell: process.platform === 'win32' },
       (error, stdout) => {
         if (error) {
-          reject(new Error('gcloud auth print-access-token failed; run `gcloud auth application-default login`'));
+          reject(new Error('gcloud auth print-access-token failed; run `gcloud auth login`'));
           return;
         }
         const token = stdout.trim();
@@ -48,6 +49,7 @@ export async function buildAuthHeaders(
   agent: A2aAgentEntry,
   url: string,
   env: NodeJS.ProcessEnv = process.env,
+  options: { forceRefresh?: boolean } = {},
 ): Promise<Record<string, string>> {
   const auth = agent.auth;
   if (!auth) return {};
@@ -70,14 +72,17 @@ export async function buildAuthHeaders(
       return { Authorization: `${auth.scheme} ${await resolveSecret(auth.value, source, env)}` };
     }
     case 'google-credentials': {
-      const hostname = new URL(url).hostname;
-      if (!isGoogleOwnedHost(hostname)) {
-        throw new Error(`google-credentials is only sent to *.googleapis.com, not to ${hostname}`);
+      const target = new URL(url);
+      if (!isGoogleOwnedHost(target.hostname)) {
+        throw new Error(`google-credentials is only sent to *.googleapis.com, not to ${target.hostname}`);
+      }
+      if (target.protocol !== 'https:') {
+        throw new Error(`google-credentials is only sent over https, not to ${target.origin}`);
       }
       return { Authorization: `Bearer ${await runGcloudAccessToken(env)}` };
     }
     case 'oauth': {
-      return { Authorization: `Bearer ${await oauthAccessToken(agent.name, auth, source, env)}` };
+      return { Authorization: `Bearer ${await oauthAccessToken(agent.name, auth, source, env, options)}` };
     }
   }
 }

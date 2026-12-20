@@ -1,6 +1,7 @@
 // Fingerprint of the SessionStart context. One line per hook run goes to <omc root>/state/start-fingerprints.jsonl: for each
-// section that went out in the run, its marker (the first line when it is a bracketed heading or an opening tag), its byte
-// count, its sha256 and its position. No section text is written. The last START_FINGERPRINT_RUNS runs are kept.
+// section that went out in the run, its marker (the first line when it is a bracketed heading or an opening tag, up to 60
+// characters, or the word (unlabelled)), its byte count, its sha256 and its position. No section body is written. The last
+// START_FINGERPRINT_RUNS runs are kept.
 //
 // OMC_START_STABLE_FIRST=1 prints the sections whose hash held for the last STABLE_WINDOW runs before the others. It orders the
 // sections that the budget has already selected, so the set of sections does not change; only the order of the output does.
@@ -22,8 +23,8 @@ export function startFingerprintPath(omcRoot) {
   return join(omcRoot, 'state', START_FINGERPRINT_FILE);
 }
 
-// The marker of a section: a heading or an opening tag from its first line. Anything else is written as a fixed word, so the
-// file never holds section text.
+// The marker of a section: a heading or an opening tag from its first line, at most 60 characters of it. Anything else is
+// written as a fixed word. The heading itself is stored, so a heading must not carry a secret.
 export function sectionMarker(text) {
   const firstLine = String(text).split('\n', 1)[0].trim();
   for (const pattern of MARKER_PATTERNS) {
@@ -47,7 +48,11 @@ export function fingerprintSections(texts) {
   }));
 }
 
-// The runs on file, oldest first. A line that is not a run is left out.
+function isFingerprintSection(section) {
+  return Boolean(section) && typeof section === 'object' && typeof section.marker === 'string' && typeof section.sha256 === 'string';
+}
+
+// The runs on file, oldest first. A line that is not a run, or a run with a section that is not a fingerprint, is left out.
 export function readStartFingerprintRuns(file) {
   if (!existsSync(file)) return [];
   const runs = [];
@@ -55,7 +60,7 @@ export function readStartFingerprintRuns(file) {
     if (!line.trim()) continue;
     try {
       const run = JSON.parse(line);
-      if (run && Array.isArray(run.sections)) runs.push(run);
+      if (run && Array.isArray(run.sections) && run.sections.every(isFingerprintSection)) runs.push(run);
     } catch {
       // A torn line is left out; the next run rewrites the file whole.
     }
@@ -100,17 +105,21 @@ export function sectionReport(runs) {
   const entries = new Map();
   let previous = null;
   for (const run of runs) {
+    // A marker that repeats in one run gets a row for each occurrence: the second one is shown as "marker #2".
     const current = new Map();
+    const occurrences = new Map();
     for (const section of run.sections) {
-      if (!current.has(section.marker)) current.set(section.marker, section);
+      const count = (occurrences.get(section.marker) ?? 0) + 1;
+      occurrences.set(section.marker, count);
+      current.set(count === 1 ? section.marker : `${section.marker} #${count}`, section);
     }
-    for (const [marker, section] of current) {
-      const entry = entries.get(marker) ?? { marker, present: 0, changed: 0, bytes: 0, position: 0 };
+    for (const [key, section] of current) {
+      const entry = entries.get(key) ?? { marker: key, present: 0, changed: 0, bytes: 0, position: 0 };
       entry.present += 1;
-      if (previous && previous.get(marker)?.sha256 !== section.sha256) entry.changed += 1;
+      if (previous && previous.get(key)?.sha256 !== section.sha256) entry.changed += 1;
       entry.bytes = section.bytes;
       entry.position = section.position;
-      entries.set(marker, entry);
+      entries.set(key, entry);
     }
     previous = current;
   }

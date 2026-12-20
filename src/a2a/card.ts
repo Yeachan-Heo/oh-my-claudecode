@@ -31,10 +31,12 @@ export async function fetchWithAuthRetry(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<Response> {
   const retries = hasAuth(agent) ? MAX_AUTH_RETRIES : 0;
-  let response = await sendOnce(agent, url, init, env);
+  let response = await sendOnce(agent, url, init, env, false);
   for (let attempt = 0; attempt < retries && AUTH_STATUSES.has(response.status); attempt++) {
+    // A 401 refuses the token itself, so an OAuth token is refreshed before the retry; a 403 is retried as it is.
+    const refreshToken = response.status === 401;
     await response.body?.cancel();
-    response = await sendOnce(agent, url, init, env);
+    response = await sendOnce(agent, url, init, env, refreshToken);
   }
   if (AUTH_STATUSES.has(response.status)) {
     throw new Error(`remote agent "${agent.name}" refused the request with HTTP ${response.status}`);
@@ -42,14 +44,22 @@ export async function fetchWithAuthRetry(
   return response;
 }
 
-async function sendOnce(agent: A2aAgentEntry, url: string, init: RequestInit, env: NodeJS.ProcessEnv): Promise<Response> {
+async function sendOnce(
+  agent: A2aAgentEntry,
+  url: string,
+  init: RequestInit,
+  env: NodeJS.ProcessEnv,
+  forceRefresh: boolean,
+): Promise<Response> {
   const headers = new Headers(init.headers);
-  for (const [key, value] of Object.entries(await buildAuthHeaders(agent, url, env))) {
+  for (const [key, value] of Object.entries(await buildAuthHeaders(agent, url, env, { forceRefresh }))) {
     headers.set(key, value);
   }
+  // A redirect is not followed: the credential headers would go wherever it points, for example to another origin.
   return fetch(url, {
     ...init,
     headers,
+    redirect: 'manual',
     signal: AbortSignal.timeout(agent.timeoutSeconds * 1000),
   });
 }

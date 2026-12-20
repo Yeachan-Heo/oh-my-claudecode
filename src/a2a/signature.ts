@@ -10,10 +10,12 @@
  * bind the same non-empty content, because the second one only removes values
  * that carry none.
  *
- * Env: OMC_A2A_TRUSTED_SIGNERS names a JWKS file. Set it, and every signature
- * present on a card must verify against it. OMC_A2A_REQUIRE_CARD_SIGNATURE=1
- * also refuses a card with no signature. Without the trusted set nothing is
- * checked. The jku header is not followed: keys come only from the local file.
+ * Env: OMC_A2A_TRUSTED_SIGNERS names a JWKS file. Set it, and a card that has
+ * signatures is accepted when at least one of them verifies against it; the
+ * others are not required to verify. A card whose signatures were removed is
+ * accepted unless OMC_A2A_REQUIRE_CARD_SIGNATURE=1, which also refuses a card
+ * with no signature. Without the trusted set nothing is checked. The jku header
+ * is not followed: keys come only from the local file.
  */
 
 import { createPublicKey, verify as cryptoVerify, type KeyObject } from 'crypto';

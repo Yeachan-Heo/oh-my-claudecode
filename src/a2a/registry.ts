@@ -168,6 +168,8 @@ export function loadA2aRegistry(options: { cwd: string; userConfigDir?: string }
       continue;
     }
     const entry = result.data;
+    // The project checks here run before any entry is built. resolveSecret repeats them for a project entry built some other
+    // way, so a later change to this loader cannot open the project file to a command or an environment read on its own.
     if (source === 'project') {
       const command = secretFields(entry.auth).find(([, value]) => isCommandValue(value));
       if (command) {
@@ -194,15 +196,19 @@ export function loadA2aRegistry(options: { cwd: string; userConfigDir?: string }
     });
   }
 
-  const counts = new Map<string, number>();
-  for (const agent of loaded) counts.set(agent.name, (counts.get(agent.name) ?? 0) + 1);
-  const agents = loaded.filter((agent) => {
-    if ((counts.get(agent.name) ?? 0) < 2) return true;
-    if (agent.source === 'project') {
-      diagnostics.push(`entry "${agent.name}" is defined in both ${projectFile} and ${userFile}; remove one (both are dropped)`);
+  // A name that occurs twice is dropped, with one diagnostic for the name: in one file, or in both files.
+  const byName = new Map<string, A2aAgentEntry[]>();
+  for (const agent of loaded) byName.set(agent.name, [...(byName.get(agent.name) ?? []), agent]);
+  for (const [name, same] of byName) {
+    if (same.length < 2) continue;
+    const files = [...new Set(same.map((agent) => agent.file))];
+    if (files.length === 1) {
+      diagnostics.push(`entry "${name}" is defined ${same.length} times in ${files[0]}; remove the extra entries (all are dropped)`);
+    } else {
+      diagnostics.push(`entry "${name}" is defined in both ${projectFile} and ${userFile}; remove one (both are dropped)`);
     }
-    return false;
-  });
+  }
+  const agents = loaded.filter((agent) => (byName.get(agent.name)?.length ?? 0) < 2);
   return { agents, diagnostics };
 }
 
