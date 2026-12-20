@@ -264,6 +264,9 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('uses the effective (last) depth limit when options repeat', () => {
     expect(verdictOf(bash('rg --max-depth 1 --max-depth 9 needle /'))).toBe('deny');
     expect(verdictOf(bash('rg --max-depth 9 --max-depth 1 needle /'))).toBe('allow');
+    expect(verdictOf(bash('rg --max-depth 1 --maxdepth 9 needle "$HOME"', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('rg --maxdepth 1 needle "$HOME"', { cwd: projectDir }))).toBe('allow');
+    expect(verdictOf(bash('rg --maxdepth=1 needle "$HOME"', { cwd: projectDir }))).toBe('allow');
     expect(verdictOf(bash('find / -maxdepth 1 -maxdepth 9 -name x'))).toBe('deny');
     expect(verdictOf(bash('find / -maxdepth 9 -maxdepth 1 -name x'))).toBe('allow');
   });
@@ -360,6 +363,13 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('fdfind --base-directory ~- needle src', { cwd: projectDir }))).toBe('deny');
   });
 
+  it('keeps cwd when a redirection prevents cd from executing', () => {
+    expect(verdictOf(bash('cd "$HOME/projekty" < missing; find -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('cd "$HOME/projekty" < input.txt; find -name needle', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash('cd "$HOME/projekty" > missing-dir/out; find -name needle', { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('cd "$HOME/projekty" > out.txt; find -name needle', { cwd: homeDir }))).toBe('allow');
+  });
+
   it('keeps hyphen-leading operands after the option terminator', () => {
     expect(verdictOf(bash('rg -- -x /'))).toBe('deny');
     expect(verdictOf(bash('grep -r -- -x /'))).toBe('deny');
@@ -450,6 +460,13 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash(`{ cd ${projectDir}; }; find . -name needle`, { cwd: homeDir }))).toBe('allow');
   });
 
+  it('persists stdin changes from redirection-only exec commands', () => {
+    expect(verdictOf(bash("printf needle | bash -c 'exec < /dev/null; rg needle'", { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash("printf needle | bash -c 'exec < input.txt; rg needle'", { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash(`printf needle | bash -c 'exec < /dev/null; bash -c "rg needle"'`, { cwd: homeDir }))).toBe('deny');
+    expect(verdictOf(bash('printf needle | { exec < /dev/null; rg needle; }', { cwd: homeDir }))).toBe('deny');
+  });
+
   it('preserves inherited stdin across grouped command separators', () => {
     expect(verdictOf(bash('printf needle | (true; rg needle)', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('printf needle | { true; rg needle; }', { cwd: homeDir }))).toBe('allow');
@@ -482,6 +499,12 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
   it('keeps shell expansion separate from the env child cwd', () => {
     expect(verdictOf(bash(`env -C ${projectDir} find ~+ -name needle`, { cwd: homeDir }))).toBe('deny');
     expect(verdictOf(bash(`env -C ${projectDir} find ~+ -name needle`, { cwd: projectDir }))).toBe('allow');
+  });
+
+  it('resolves multiple env directory options from the incoming cwd', () => {
+    expect(verdictOf(bash('env -Csrc -C.. find . -name needle', { cwd: join(homeDir, 'projekty') }))).toBe('deny');
+    expect(verdictOf(bash('env -Csrc -C.. find . -name needle', { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash('env -C.. -Cproject find . -name needle', { cwd: projectDir }))).toBe('allow');
   });
 
   it('normalizes abbreviated env directory options and ignores unrelated options safely', () => {
@@ -520,6 +543,9 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("bash --rcfile /dev/null -c 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash("bash -c -e 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash("bash -c -o pipefail 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash(`bash -euo pipefail -c 'find "$HOME" -name needle'`, { cwd: projectDir }))).toBe('deny');
+    expect(verdictOf(bash("bash -eo pipefail -c 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("bash -euo pipefail -c 'find . -name needle'", { cwd: projectDir }))).toBe('allow');
     expect(verdictOf(bash('if true; then find / -name x; fi'))).toBe('deny');
     expect(verdictOf(bash('for f in a b; do find / -name "$f"; done'))).toBe('deny');
     expect(verdictOf(bash("OMC_ALLOW_ROOT_SEARCH=1 bash -c 'find / -name x'"))).toBe('allow');

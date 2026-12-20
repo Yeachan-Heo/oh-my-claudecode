@@ -4,7 +4,7 @@
 // OMC_ALLOW_ROOT_SEARCH=1 of a Bash command replaces its -allow-root flag, which find and rg do not have.
 import { lstatSync, readlinkSync, statSync } from 'fs';
 import { homedir } from 'os';
-import { isAbsolute, parse, resolve, sep } from 'path';
+import { dirname, isAbsolute, parse, resolve, sep } from 'path';
 import { isBroadDirectory } from './broad-directory.mjs';
 import { ansiValue, tokenizeBash, wordValue } from './shell-parse.mjs';
 import { GIT_WRAPPERS, longOption, wrapperTakesValue } from './shell-wrappers.mjs';
@@ -428,6 +428,54 @@ function stdinRedirection(tokens, src, ctx) {
   return seen ? supplied : null;
 }
 
+// Whether a redirection fails before the command (such as cd) can run. Input files must exist; output parents must exist and
+// the output cannot be an existing directory.
+function redirectionFailure(tokens, src, ctx) {
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.type !== 'redir') continue;
+    if (token.value !== '<' && token.value !== '>' && token.value !== '>>' && token.value !== '>|') continue;
+    const target = token.target ?? (tokens[i + 1]?.type === 'word' ? tokens[i + 1] : null);
+    if (target === null) continue;
+    const path = bashOperand(target, ctx);
+    if (typeof path !== 'string') return true;
+    const resolved = realOf(path) ?? path;
+    if (token.value === '<') {
+      try {
+        if (statSync(resolved).isDirectory()) return true;
+      } catch {
+        return true;
+      }
+      continue;
+    }
+    let stat = null;
+    try {
+      stat = statSync(resolved);
+    } catch {
+      // A missing output file is created if its parent directory exists.
+    }
+    if (stat?.isDirectory()) return true;
+    try {
+      if (!statSync(dirname(resolved)).isDirectory()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether a command is redirection-only exec (`exec < file`), which changes the current shell's stdin for later commands.
+function redirectionOnlyExec(words, src) {
+  let i = 0;
+  while (i < words.length) {
+    const text = wordValue(words[i], src);
+    if (ASSIGNMENT.test(text) || CONTROL_WORDS.has(text) || text === 'time') i += 1;
+    else break;
+  }
+  if (i !== words.length - 1) return false;
+  return commandName(wordValue(words[i], src)) === 'exec';
+}
+
 // The root a token list searches, following cd between simple commands and substitutions in the scope they run in. heredocs:
 // the here-documents of this text, matched to their redirection tokens so unquoted body expansions run in the command's scope.
 // A conditional cd keeps the incoming working directory as a possible scope; subshells, pipelines, async lists and function
@@ -436,6 +484,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
   let scopes = [ctx];
   let listScopes = scopes;
   let piped = false;
+  let execStdin = null;
   let pipelineStage = false;
   let conditionalNext = false;
   let blockDepth = 0;
@@ -482,6 +531,8 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
     }
     for (const text of leading) if (BLOCK_STARTS.has(text)) blockDepth += 1;
     const conditional = conditionalNext || blockDepth > 0;
+    const redirOnlyExec = redirectionOnlyExec(words, src);
+    let execStdinResult = null;
     for (const scope of scopes) {
       for (const token of tokensInCommand) {
         if (token.type === 'word') {
@@ -501,15 +552,19 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         }
       }
       const redirected = stdinRedirection(tokensInCommand, src, scope);
-      const stdinInput = redirected === null ? piped || groupStdin() : redirected;
+      const stdinInput = redirected === null ? (piped ? true : execStdin !== null ? execStdin : groupStdin()) : redirected;
       const hit = commandTarget(words, src, scope, stdinInput);
       if (hit) return hit;
+      if (redirOnlyExec && redirected !== null) {
+        execStdinResult = execStdinResult === null ? redirected : execStdinResult && redirected;
+      }
     }
+    if (redirOnlyExec && !pipelineStage && !pipeNext && execStdinResult !== null) execStdin = execStdinResult;
     // A pipeline runs each command in its own subshell: its cd does not change the directory of later commands.
     if (!pipelineStage && !pipeNext) {
       const nextScopes = [];
       for (const scope of scopes) {
-        const next = afterCd(words, src, scope);
+        const next = redirectionFailure(tokensInCommand, src, scope) ? undefined : afterCd(words, src, scope);
         if (next === undefined) addScope(nextScopes, scope);
         else {
           if (conditional) addScope(nextScopes, scope);
@@ -614,7 +669,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const closeIndex = findGroupClose(ti, 'paren');
         const redir = groupRedirValue(trailingGroupRedir(closeIndex));
         groupPipes.push({ pipe: piped, redir });
-        scopeStack.push({ scopes, blockDepth, listScopes });
+        scopeStack.push({ scopes, blockDepth, listScopes, execStdin });
         listScopes = scopes;
         // Inside a subshell, commands run sequentially; a pipeline stage's subshell tracks its own cd.
         pipelineStage = false;
@@ -628,6 +683,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
           scopes = saved.scopes;
           blockDepth = saved.blockDepth;
           listScopes = saved.listScopes;
+          execStdin = saved.execStdin;
         }
         piped = false;
         pipelineStage = false;
@@ -689,7 +745,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         const stage = pipelineStage || piped;
         const closeIndex = findGroupClose(ti, 'brace');
         const redir = groupRedirValue(trailingGroupRedir(closeIndex));
-        braceStack.push({ scopes, listScopes, blockDepth, stage });
+        braceStack.push({ scopes, listScopes, blockDepth, stage, execStdin });
         groupPipes.push({ pipe: piped, redir });
         if (stage) {
           pipelineStage = false;
@@ -705,6 +761,7 @@ function bashList(tokens, src, ctx, heredocs = [], inheritedStdin = false) {
         if (frame.stage || trailingPipe) {
           scopes = frame.scopes;
           blockDepth = frame.blockDepth;
+          execStdin = frame.execStdin;
           piped = false;
           pipelineStage = false;
         }
@@ -938,7 +995,7 @@ const VALUE_OPTIONS = {
     long: [
       '--after-context', '--before-context', '--color', '--colors', '--context', '--context-separator', '--dfa-size-limit',
       '--encoding', '--engine', '--field-context-separator', '--field-match-separator', '--file', '--glob', '--hostname-bin',
-      '--hyperlink-format', '--iglob', '--ignore-file', '--max-columns', '--max-count', '--max-depth', '--max-filesize',
+      '--hyperlink-format', '--iglob', '--ignore-file', '--max-columns', '--max-count', '--max-depth', '--maxdepth', '--max-filesize',
       '--path-separator', '--pre', '--pre-glob', '--regex-size-limit', '--regexp', '--replace', '--sort', '--sortr', '--threads',
       '--type', '--type-add', '--type-clear', '--type-not',
     ],
@@ -991,7 +1048,7 @@ const DEPTH_FLAGS = {
   tree: ['-L'],
   fd: ['-d', '--max-depth'],
   fdfind: ['-d', '--max-depth'],
-  rg: ['-d', '--max-depth'],
+  rg: ['-d', '--max-depth', '--maxdepth'],
 };
 
 // True when the effective (last) depth limit of the search is SHALLOW_DEPTH levels or fewer. Values of other options are
@@ -1216,7 +1273,8 @@ function wrapperEnd(values, at, spec) {
 // the wrapped command's words in its own cwd (so ~+ stays the shell PWD); env only changes the child process's cwd.
 function envContext(words, values, from, to, ctx) {
   let scope = ctx;
-  const base = () => processCwd(scope);
+  const incomingCwd = processCwd(ctx);
+  const base = () => incomingCwd;
   const envValues = ['-u', '-C', '-S', '-a', '--unset', '--chdir', '--argv0'];
   for (let j = from + 1; j < to; ) {
     const text = values[j];
@@ -1343,9 +1401,21 @@ function commandTarget(words, src, ctx, stdinInput) {
           k += 1;
           break;
         }
-        if (isShortCluster(option) && option.includes('c')) runsScript = true;
         if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || option === '--rcfile' || option === '--init-file') {
           k += 2;
+          continue;
+        }
+        if (isShortCluster(option)) {
+          let consumesNext = false;
+          for (let ci = 1; ci < option.length; ci += 1) {
+            const letter = option[ci];
+            if (letter === 'c') runsScript = true;
+            if (letter === 'o' || letter === 'O') {
+              if (ci === option.length - 1) consumesNext = true;
+              break;
+            }
+          }
+          k += consumesNext ? 2 : 1;
           continue;
         }
         k += 1;
