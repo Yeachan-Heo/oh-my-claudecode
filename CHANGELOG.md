@@ -1,17 +1,21 @@
-# oh-my-claudecode v5.24.0: add repo map,
+# oh-my-claudecode v5.25.0: Bug Fixes
 
 ## Release Notes
 
-Release with **1 new feature** across **1 merged PR**.
+Release with **1 bug fix** across **2 merged PRs**.
 
 ### Highlights
 
-- **feat: add repo map, compaction start notice and agent-quality skill** (#5690)
+- **fix(hooks): raise the workflow drift guard Stop timeout to 10s** (#5361)
 
-### New Features
+### Bug Fixes
 
-- **feat: add repo map, compaction start notice and agent-quality skill** (#5690)
+- **fix(hooks): raise the workflow drift guard Stop timeout to 10s** (#5361)
+
+### Documentation
+
+- **docs(i18n): add Arabic README** (#5730)
 
 ### Stats
 
-- **1 PR merged** | **1 new feature** | **0 bug fixes** | **0 security/hardening improvements** | **0 other changes**
+- **2 PRs merged** | **0 new features** | **1 bug fix** | **0 security/hardening improvements** | **0 other changes**
