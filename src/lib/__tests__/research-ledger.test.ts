@@ -149,4 +149,14 @@ describe('validateResearchEvidenceEntry', () => {
     expect(result.valid).toBe(false);
     expect(result.errors).toContain('confidence must be one of: low, medium, high');
   });
+
+  it.each<[string, Record<string, unknown>, string]>([
+    ['unknown confidence', { source: 'a', confidence: 'certain', verdict: 'support' }, 'confidence must be one of: low, medium, high'],
+    ['missing source', { confidence: 'high', verdict: 'support' }, 'source must be a non-empty string'],
+    ['missing verdict', { source: 'a', confidence: 'high' }, 'verdict must be one of: support, contradict, uncertain'],
+  ])('rejects an entry with %s', (_, entry, message) => {
+    const result = validateResearchEvidenceEntry(entry as Partial<ResearchEvidenceEntry>);
+    expect(result.valid).toBe(false);
+    expect(result.errors).toContain(message);
+  });
 });
